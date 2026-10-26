@@ -40,7 +40,9 @@ registration_test_() ->
       {timeout, 60, {"a burst of refused registrations leaves the supervisor running",
                      fun refusal_burst_keeps_the_supervisor/0}},
       {"start_link reports a refusal without killing its linked caller",
-       fun start_link_refusal_spares_the_caller/0}]}.
+       fun start_link_refusal_spares_the_caller/0},
+      {"the RegisterRequest is stored once; the replay reads it from the owner row",
+       fun register_request_stored_once/0}]}.
 
 setup() ->
     yuzu_gw_test_registry:ensure(),
@@ -203,6 +205,35 @@ start_link_refusal_spares_the_caller() ->
 %%%===================================================================
 %%% Helpers
 %%%===================================================================
+
+%% Phase 1c G2a (2026-10-26): a supervised owner's RegisterRequest is kept in
+%% its owner-table row only. The registry row names that row, the replay reads
+%% resolve it to the full request, and once the owner has ended for good (row
+%% gone) they resolve to nothing, which the replay skips.
+register_request_stored_once() ->
+    Id = <<"reg-once-1">>,
+    Marker = <<"MARKER-g2a-token">>,
+    Req = #{info => #{agent_id => Id, hostname => <<"h">>,
+                      plugins => [#{name => <<"svc">>}]},
+            enrollment_token => Marker},
+    Args = (args(Id))#{register_req => Req, agent_info => maps:get(info, Req)},
+    {ok, Pid} = yuzu_gw_agent_sup:start_agent(Args),
+    Sid = maps:get(session_id, Args),
+    [Row] = ets:lookup(yuzu_gw_agents, Id),
+    ?assertMatch({owner, Key} when is_reference(Key), element(8, Row)),
+    ?assertEqual(nomatch, binary:match(term_to_binary(Row), Marker)),
+    ?assertEqual([{Id, Sid, Req}], yuzu_gw_registry:entries_for_sessions([Sid])),
+    ?assert(lists:member({Id, Sid, Req}, yuzu_gw_registry:all_register_reqs())),
+    %% The owner process keeps no copy either.
+    {_State, Data} = sys:get_state(Pid),
+    ?assertEqual(nomatch, binary:match(term_to_binary(Data), Marker)),
+    %% The owner ends for good: its row goes, and a registry row still naming
+    %% it (here, the moment before the registry sees the DOWN) resolves to #{}.
+    {owner, Key} = element(8, Row),
+    Mon = monitor(process, Pid),
+    yuzu_gw_agent:disconnect(Pid),
+    receive {'DOWN', Mon, process, Pid, _} -> ok after 5000 -> error(owner_alive) end,
+    ?assertEqual(#{}, yuzu_gw_agent_sup:owner_register_req(Key)).
 
 args(Id) ->
     #{agent_id     => Id,

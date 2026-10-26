@@ -95,6 +95,8 @@
 -export([init/1]).
 %% The owner table (yuzu_gw_agent, yuzu_gw_sup).
 -export([ensure_owner_table/0, owner_row/1, owner_set/2, owner_delete/1]).
+%% The stored RegisterRequest of a row, for the registration replay (yuzu_gw_registry).
+-export([owner_register_req/1]).
 %% Heartbeat admission while an owner is being restarted (yuzu_gw_heartbeat_admission).
 -export([held_session/1]).
 
@@ -186,6 +188,20 @@ owner_row(Key) ->
             none
     catch
         error:badarg -> none
+    end.
+
+%% @doc The RegisterRequest kept in the row under Key, or `#{}' when there is no
+%% row (the owner ended for good) or no table. The registration replay reads it
+%% here (Phase 1c G2a, 2026-10-26): the registry row keeps only the row's key,
+%% so the request is stored once per agent. Reads the start arguments only, not
+%% the whole row restored.
+-spec owner_register_req(reference()) -> map().
+owner_register_req(Key) ->
+    try ets:lookup_element(?OWNERS, Key, 2) of
+        #{register_req := Req} when is_map(Req) -> Req;
+        _                                       -> #{}
+    catch
+        error:badarg -> #{}
     end.
 
 %% @doc Update fields of the row under Key (a missing row or table is ignored).

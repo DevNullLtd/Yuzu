@@ -338,12 +338,12 @@ registering(enter, _OldState, _Data) ->
 
 registering(internal, {register, ConnKey, Ack},
             #data{agent_id = AgentId, session_id = SessionId, hostname = Hostname,
-                  plugins = Plugins, register_req = RegisterReq} = Data) ->
-    %% Register in the routing table. The RegisterRequest is stashed in the
-    %% registry so yuzu_gw_upstream can re-proxy it when the upstream
-    %% connection re-establishes.
+                  plugins = Plugins} = Data) ->
+    %% Register in the routing table, with what yuzu_gw_upstream needs to
+    %% re-proxy the RegisterRequest when the upstream connection
+    %% re-establishes (replay_ref/1).
     case yuzu_gw_registry:register_agent(AgentId, self(), SessionId, Plugins,
-                                         Hostname, RegisterReq, ConnKey) of
+                                         Hostname, replay_ref(Data), ConnKey) of
         ok ->
             %% The cross-node lookup group, joined here and not by the registry
             %% (yuzu_gw_registry's module doc).
@@ -469,11 +469,22 @@ try_recover(Predecessor, #data{agent_id = AgentId, stream_pid = StreamPid} = Dat
             give_up(Data, disconnected_only, Why)
     end.
 
-%% A supervised owner's RegisterRequest is kept by the registry (replay) and the
-%% owner table (restart): the process does not keep a third copy (it is 10-20 KB
-%% for an agent with 70 plugins). An owner started directly keeps it.
+%% A supervised owner's RegisterRequest is kept once, in its owner-table row
+%% (restart and replay both read it there, see replay_ref/1): the process does
+%% not keep another copy (it is 10-20 KB for an agent with 70 plugins). An
+%% owner started directly keeps it.
 drop_request(#data{owner_key = undefined} = Data) -> Data;
 drop_request(Data)                                -> Data#data{register_req = #{}}.
+
+%% What the registry row keeps for the registration replay (Phase 1c G2a,
+%% 2026-10-26). A supervised owner's request is already in its owner-table
+%% row, so the registry keeps that row's key and the replay reads the request
+%% from the row (yuzu_gw_registry:entries_for_sessions/1): one stored copy,
+%% not two. An owner started directly (start_link/1) has no row and hands the
+%% request over itself. Both go when the gateway stops storing the request for
+%% replay at all (ids-only replay, ADR-0073 S1).
+replay_ref(#data{owner_key = undefined, register_req = Req}) -> Req;
+replay_ref(#data{owner_key = Key})                          -> {owner, Key}.
 
 %% End a restarted owner for good: undo what recovery did (the registry row,
 %% the group), close the stream (the agent reconnects by itself) and stop
@@ -546,9 +557,9 @@ await_settled(#data{agent_id = AgentId, session_id = SessionId, stream_home_id =
     end.
 
 register_again(#data{agent_id = AgentId, session_id = SessionId, plugins = Plugins,
-                     hostname = Hostname, register_req = RegisterReq} = Data) ->
+                     hostname = Hostname} = Data) ->
     case yuzu_gw_registry:recover_agent(AgentId, self(), SessionId, Plugins, Hostname,
-                                        RegisterReq, conn_key(Data)) of
+                                        replay_ref(Data), conn_key(Data)) of
         ok ->
             ok = yuzu_gw_registry:join_agent_group(AgentId);
         {error, _} = Refused ->

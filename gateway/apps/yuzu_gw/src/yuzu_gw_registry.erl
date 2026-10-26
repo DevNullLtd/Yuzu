@@ -2,10 +2,15 @@
 %%% @doc Agent routing registry — ETS + pg.
 %%%
 %%% ETS (`yuzu_gw_agents`): fast O(1) lookup by agent_id. Each row also
-%%%   carries the verbatim `RegisterRequest` the agent first sent, so
+%%%   says where the verbatim `RegisterRequest` the agent first sent is, so
 %%%   `yuzu_gw_upstream` can re-proxy it byte-for-byte when the upstream
 %%%   connection re-establishes (the server comes back with an empty
-%%%   registry and must relearn every agent the gateway already holds).
+%%%   registry and must relearn every agent the gateway already holds). For an
+%%%   agent owner started by yuzu_gw_agent_sup that is `{owner, Key}', the key
+%%%   of its owner-table row, which holds the one stored copy (Phase 1c G2a,
+%%%   2026-10-26: the row used to hold a second, about 27 KB for an agent with
+%%%   69 plugins); for an owner started directly it is the request itself. The
+%%%   replay reads resolve it (stored_request/1).
 %%% ETS (`yuzu_gw_pending`): pending Register→Subscribe state with TTL.
 %%% ETS (`yuzu_gw_sessions`): session index `{SessionId, AgentId, Pid, ConnKey}`
 %%%   for heartbeat admission. ConnKey is the connection key (see
@@ -208,6 +213,12 @@
 %% stand-in that ignores it.
 -define(UNROUTED(AgentId), {?MODULE, unrouted, AgentId}).
 
+%% Where a registration's RegisterRequest is kept for the replay: the request
+%% itself, or `{owner, Key}' naming the owner-table row that holds it (see the
+%% module doc).
+-type stored_request() :: map() | {owner, reference()}.
+-export_type([stored_request/0]).
+
 %%%===================================================================
 %%% API
 %%%===================================================================
@@ -237,7 +248,7 @@ register_agent(AgentId, Pid, SessionId, Plugins, Hostname) ->
 %% agent originally sent; it is stashed so the upstream client can
 %% re-proxy it on reconnect (see all_register_reqs/0).
 -spec register_agent(binary(), pid(), binary() | undefined,
-                     [binary()], binary(), map()) ->
+                     [binary()], binary(), stored_request()) ->
           ok | {error, registry_unavailable | session_limit}.
 register_agent(AgentId, Pid, SessionId, Plugins, Hostname, RegisterReq) ->
     register_agent(AgentId, Pid, SessionId, Plugins, Hostname, RegisterReq, undefined).
@@ -258,7 +269,7 @@ register_agent(AgentId, Pid, SessionId, Plugins, Hostname, RegisterReq) ->
 %% exit of a gen_server:call carries the request, which here holds the stored
 %% RegisterRequest (enrollment token, certificate, CSR). See yuzu_gw_safe_call.
 -spec register_agent(binary(), pid(), binary() | undefined,
-                     [binary()], binary(), map(), yuzu_gw_conn:key()) ->
+                     [binary()], binary(), stored_request(), yuzu_gw_conn:key()) ->
           ok | {error, registry_unavailable | session_limit}.
 register_agent(AgentId, Pid, SessionId, Plugins, Hostname, RegisterReq, ConnKey) ->
     yuzu_gw_safe_call:call(?SERVER,
@@ -273,8 +284,8 @@ register_agent(AgentId, Pid, SessionId, Plugins, Hostname, RegisterReq, ConnKey)
 %% reconnected while its old owner was being restarted): the answer is then
 %% `{error, superseded}' and nothing is changed. A row of a dead process (the
 %% predecessor's, not yet removed by its DOWN) is replaced as usual.
--spec recover_agent(binary(), pid(), binary() | undefined, [binary()], binary(), map(),
-                    yuzu_gw_conn:key()) ->
+-spec recover_agent(binary(), pid(), binary() | undefined, [binary()], binary(),
+                    stored_request(), yuzu_gw_conn:key()) ->
           ok | {error, registry_unavailable | session_limit | superseded}.
 recover_agent(AgentId, Pid, SessionId, Plugins, Hostname, RegisterReq, ConnKey) ->
     yuzu_gw_safe_call:call(?SERVER,
@@ -534,8 +545,8 @@ entry_for_session(SessionId) ->
     case lookup_session(SessionId) of
         {ok, #{agent_id := AgentId, pid := Pid}} ->
             try ets:lookup(?TABLE, AgentId) of
-                [{_, Pid, _, SessionId, _, _, _, RegisterReq}] ->
-                    {true, {AgentId, SessionId, RegisterReq}};
+                [{_, Pid, _, SessionId, _, _, _, Stored}] ->
+                    {true, {AgentId, SessionId, stored_request(Stored)}};
                 _ ->
                     false
             catch
@@ -569,9 +580,15 @@ all_register_reqs() ->
         undefined ->
             [];
         _ ->
-            [{AgentId, SessionId, RegisterReq}
-             || {AgentId, _, _, SessionId, _, _, _, RegisterReq} <- ets:tab2list(?TABLE)]
+            [{AgentId, SessionId, stored_request(Stored)}
+             || {AgentId, _, _, SessionId, _, _, _, Stored} <- ets:tab2list(?TABLE)]
     end.
+
+%% The RegisterRequest a row's last element names (see stored_request()): `#{}'
+%% when the owner row is gone (the agent is ending), which the replay skips.
+stored_request({owner, Key}) -> yuzu_gw_agent_sup:owner_register_req(Key);
+stored_request(Req) when is_map(Req) -> Req;
+stored_request(_Other) -> #{}.
 
 %% @doc Total number of connected agents on this node.
 -spec agent_count() -> non_neg_integer().
@@ -1005,8 +1022,10 @@ handle_call({admitted_register, AgentId, Pid, SessionId, Plugins, Hostname, Regi
     %% Remove any stale entry for this agent_id, and its monitor.
     State1 = maybe_cleanup(AgentId, Pid, State),
 
-    %% Insert into ETS. The trailing field is the verbatim RegisterRequest,
-    %% kept so yuzu_gw_upstream can re-proxy it on upstream reconnect.
+    %% Insert into ETS. The trailing field says where the verbatim
+    %% RegisterRequest is (stored_request()), so yuzu_gw_upstream can re-proxy
+    %% it on upstream reconnect: for a supervised owner the key of its
+    %% owner-table row, which holds the one copy.
     Now = erlang:system_time(millisecond),
     ets:insert(?TABLE, {AgentId, Pid, node(Pid), SessionId, Plugins, Now,
                         Hostname, RegisterReq}),
