@@ -43,6 +43,8 @@ owner_restart_test_() ->
                      "the agent, with no reconnect", fun open_stream_is_recovered/0}},
       {timeout, 60, {"after a restart the registration replay still reads the one stored "
                      "RegisterRequest (G2a)", fun restarted_owner_replay_reads_one_copy/0}},
+      {timeout, 60, {"a restarted owner keeps the agent's hostname, in its info and in the "
+                     "registry row", fun restarted_owner_keeps_hostname/0}},
       {timeout, 60, {"stream gone: DISCONNECTED only, no resurrection, no child left",
                      fun gone_stream_is_not_resurrected/0}},
       {timeout, 60, {"an owner that crashes on every start gives up after its budget with one "
@@ -189,6 +191,31 @@ restarted_owner_replay_reads_one_copy() ->
     ?assertEqual([{Id, S, Req}], yuzu_gw_registry:entries_for_sessions([S])),
     ?assert(lists:member({Id, S, Req}, yuzu_gw_registry:all_register_reqs())),
     ?assertEqual([recovered], outcomes()).
+
+%% The owner keeps the hostname alone, so a restarted owner must
+%% rebuild it from the owner table's copy of the start arguments. Both the
+%% successor's get_info/1 and the registry row (list_agents/2, which
+%% ListAgents and QueryInventory read) carry the original hostname.
+restarted_owner_keeps_hostname() ->
+    {ok, _} = application:ensure_all_started(yuzu_gw),
+    Id = <<"or-hostname">>,
+    Info = #{agent_id => Id, hostname => <<"h-or-restart">>},
+    #{owner := Owner, session := S} =
+        start_with_stream(Id, <<Id/binary, "-session">>, fun relay_stream/1,
+                          #{agent_info => Info}),
+    ?assertEqual([<<"h-or-restart">>], row_hostnames(Id)),
+    exit(Owner, kill),
+    ?assertEqual(ok, wait_until(fun() -> length(notices(S, 'CONNECTED')) >= 2 end, ?PROMPT_MS)),
+    {ok, New} = yuzu_gw_registry:lookup(Id),
+    ?assertNotEqual(Owner, New),
+    {ok, NewInfo} = yuzu_gw_agent:get_info(New),
+    ?assertEqual(<<"h-or-restart">>, maps:get(hostname, NewInfo)),
+    ?assertEqual([<<"h-or-restart">>], row_hostnames(Id)),
+    ?assertEqual([recovered], outcomes()).
+
+row_hostnames(Id) ->
+    {Agents, _} = yuzu_gw_registry:list_agents(100000, undefined),
+    [H || #{agent_id := I, hostname := H} <- Agents, I =:= Id].
 
 gone_stream_is_not_resurrected() ->
     {ok, _} = application:ensure_all_started(yuzu_gw),
@@ -552,15 +579,19 @@ start_with_stream(Id, Session, Fun) ->
 %% A stream process (Fun(Conn) is its body once its owner is known) whose owner
 %% is started through the agent supervisor, as the Subscribe handler does.
 %% Opts: bind => true binds the session to the stand-in connection (its
-%% heartbeats are then admitted on that connection only).
+%% heartbeats are then admitted on that connection only); agent_info => Map
+%% replaces the default AgentInfo (#{agent_id => Id}). The same
+%% AgentInfo term is both agent_info and register_req.info, as the Subscribe
+%% handler passes it, so the owner table stores it once (agent_info_from_req).
 start_with_stream(Id, Session, Fun, Opts) ->
     Parent = self(),
     Conn = spawn(fun conn_loop/0),
     Stream = spawn(fun() ->
-                           Args0 = #{agent_id => Id, agent_info => #{agent_id => Id},
+                           AgentInfo = maps:get(agent_info, Opts, #{agent_id => Id}),
+                           Args0 = #{agent_id => Id, agent_info => AgentInfo,
                                      stream_pid => self(), peer_addr => <<"127.0.0.1">>,
                                      session_id => Session,
-                                     register_req => #{info => #{agent_id => Id}}},
+                                     register_req => #{info => AgentInfo}},
                            Args = case maps:get(bind, Opts, false) of
                                       true  -> Args0#{conn_key => Conn};
                                       false -> Args0

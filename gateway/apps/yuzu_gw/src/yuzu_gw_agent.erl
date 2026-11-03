@@ -125,12 +125,17 @@
     session_id  :: binary() | undefined,
     stream_pid  :: pid() | undefined,     %% subscribe handler process
     stream_mon  :: reference() | undefined, %% monitor ref for stream_pid
-    %% The agent's hostname, the only part of the RegisterRequest's AgentInfo
-    %% this process reads (registry row, re-register, get_info). The whole
-    %% AgentInfo (26 KB for an agent with 69 plugins, measured 2026-10-26) is
-    %% NOT kept: nothing here reads the rest, and the owner table keeps the
-    %% request for a restart. Same tuple position as the old `agent_info'
-    %% field, so #data.stream_pid stays element 4 (yuzu_gw_scale_probe reads it).
+    %% The agent's hostname. It replaces the whole AgentInfo the field used to
+    %% hold (about 26 KB for an agent with 69 plugins, measured
+    %% 2026-10-26): this process reads only the hostname of it (registry
+    %% row, re-register, get_info), and the owner table keeps the start
+    %% arguments for a restart. A supervised owner holds no AgentInfo at all
+    %% once it has registered, because drop_request/1 empties register_req; an
+    %% owner started directly (no owner_key) keeps the request, and so its
+    %% AgentInfo, in register_req. The tuple position is unchanged, so the
+    %% code_change/4 clause for a record from before the owner kept the
+    %% hostname alone finds the old AgentInfo map here.
+    %% (stream_pid's position does not depend on this: it precedes the field.)
     hostname    :: binary(),
     register_req :: map(),                %% verbatim RegisterRequest (for upstream-reconnect replay)
     plugins     :: [binary()],
@@ -853,9 +858,9 @@ code_change(_OldVsn, State, Data0, Extra) when is_tuple(Data0), element(1, Data0
 code_change(_OldVsn, State, Data0, Extra) when is_tuple(Data0), element(1, Data0) =:= data,
                                                 tuple_size(Data0) =:= tuple_size(#data{}),
                                                 is_map(element(#data.hostname, Data0)) ->
-    %% A record from before Phase 1c (2026-10-26): the field held the whole
-    %% AgentInfo; only its hostname is kept. Matched as a tuple, not as
-    %% #data{}, whose field is now typed binary().
+    %% A record from before the owner kept the hostname alone (2026-10-26):
+    %% the field held the whole AgentInfo; only its hostname is kept. Matched
+    %% as a tuple, not as #data{}, whose field is now typed binary().
     Info = element(#data.hostname, Data0),
     code_change(_OldVsn, State, setelement(#data.hostname, Data0, hostname_of(Info)), Extra);
 code_change(_OldVsn, State, #data{pending = Pending} = Data, _Extra) ->
