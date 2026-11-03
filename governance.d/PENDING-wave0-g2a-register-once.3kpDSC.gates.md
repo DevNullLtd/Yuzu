@@ -62,3 +62,4 @@ No C++. Erlang-only; no new process, port, socket, ETS table or file. New ETS re
 
 ## Gate log
 - Gate 1: PASS (written by orchestrator), 2026-11-03.
+- Gate 2: PASS, no blocking. security-guardian: 7 questions answered, no defect (same bytes incl. gateway_observed_peer; no cross-resolution; no new leak; mgmt reads list_agents/get_agent/query_inventory never return element 8; G2-SEC-3 path untouched; empty request skipped by upstream stored_request/2); 1 NICE (g2-sec-1). docs-writer: 3 NICE + 1 INFO (g2-doc-1..4), no missing required doc.
