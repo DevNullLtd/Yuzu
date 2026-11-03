@@ -42,7 +42,7 @@ owner_restart_test_() ->
       {timeout, 60, {"stream still open: the session is re-established and a command reaches "
                      "the agent, with no reconnect", fun open_stream_is_recovered/0}},
       {timeout, 60, {"after a restart the registration replay still reads the one stored "
-                     "RegisterRequest (G2a)", fun restarted_owner_replay_reads_one_copy/0}},
+                     "RegisterRequest", fun restarted_owner_replay_reads_one_copy/0}},
       {timeout, 60, {"a restarted owner keeps the agent's hostname, in its info and in the "
                      "registry row", fun restarted_owner_keeps_hostname/0}},
       {timeout, 60, {"stream gone: DISCONNECTED only, no resurrection, no child left",
@@ -167,7 +167,7 @@ open_stream_is_recovered() ->
     ?assertEqual(ok, wait_until(fun() -> frames_with(Conn, <<"or-cmd-1">>) > 0 end, ?PROMPT_MS)),
     ?assertEqual([recovered], outcomes()).
 
-%% Phase 1c G2a: the RegisterRequest is stored once, in the owner-table row.
+%% The RegisterRequest is stored once, in the owner-table row.
 %% A restarted owner re-registers from that row, the registry row still names
 %% it rather than holding a second copy, and the replay reads resolve it to the
 %% request the agent sent; the agent is routable by id throughout.
@@ -273,7 +273,13 @@ mass_crash_escalates() ->
     %% ... and each agent ends consistent: routable with CONNECTED as the last
     %% notice, or unroutable with DISCONNECTED as the last notice and its stream
     %% ended.
-    ?assertEqual(ok, wait_until(fun() -> lists:all(fun consistent/1, Agents) end, 15000)).
+    ?assertEqual(ok, wait_until(fun() -> lists:all(fun consistent/1, Agents) end, 15000)),
+    %% The replay still reads the full stored request of every agent that is
+    %% routable again, through the supervisor that replaced the escalated one.
+    Routable = [A || #{agent := Id} = A <- Agents, yuzu_gw_registry:lookup(Id) =/= error],
+    [?assertEqual([{Id, S, #{info => #{agent_id => Id}}}],
+                  yuzu_gw_registry:entries_for_sessions([S]))
+     || #{agent := Id, session := S} <- Routable].
 
 %% Between the owner's death (the registry drops its session index row at once)
 %% and the restarted owner registering again (after its predecessor's

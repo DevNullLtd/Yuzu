@@ -44,7 +44,9 @@ registration_test_() ->
       {"start_link reports a refusal without killing its linked caller",
        fun start_link_refusal_spares_the_caller/0},
       {"the RegisterRequest is stored once; the replay reads it from the owner row",
-       fun register_request_stored_once/0}]}.
+       fun register_request_stored_once/0},
+      {"a registry row naming no owner row, or holding garbage, resolves to no request",
+       fun unresolvable_stored_request_is_empty/0}]}.
 
 setup() ->
     yuzu_gw_test_registry:ensure(),
@@ -221,7 +223,7 @@ start_link_refusal_spares_the_caller() ->
 %%% Helpers
 %%%===================================================================
 
-%% Phase 1c G2a (2026-10-26): a supervised owner's RegisterRequest is kept in
+%% A supervised owner's RegisterRequest is kept in
 %% its owner-table row only. The registry row names that row, the replay reads
 %% resolve it to the full request, and once the owner has ended for good (row
 %% gone) they resolve to nothing, which the replay skips.
@@ -251,6 +253,20 @@ register_request_stored_once() ->
     yuzu_gw_agent:disconnect(Pid),
     receive {'DOWN', Mon, process, Pid, _} -> ok after 5000 -> error(owner_alive) end,
     ?assertEqual(#{}, yuzu_gw_agent_sup:owner_register_req(Key)).
+
+%% The replay reads resolve a row whose element 8 names a key with no owner row
+%% (the owner ended for good) to `#{}', which the replay skips. So is a garbage
+%% element 8: the routing table is public, so it is written here directly.
+unresolvable_stored_request_is_empty() ->
+    Id = <<"reg-once-gone">>,
+    Sid = <<Id/binary, "-s">>,
+    ok = yuzu_gw_registry:register_agent(Id, holder(), Sid, [<<"svc">>], <<"h">>,
+                                         {owner, make_ref()}, holder()),
+    ?assertEqual([{Id, Sid, #{}}], yuzu_gw_registry:entries_for_sessions([Sid])),
+    true = ets:update_element(yuzu_gw_agents, Id, {8, not_a_request}),
+    ?assertEqual([{Id, Sid, #{}}], yuzu_gw_registry:entries_for_sessions([Sid])),
+    yuzu_gw_registry:deregister_agent(Id),
+    ?assertEqual(ok, wait_until(fun() -> yuzu_gw_registry:lookup(Id) =:= error end, 2000)).
 
 args(Id) ->
     #{agent_id     => Id,
