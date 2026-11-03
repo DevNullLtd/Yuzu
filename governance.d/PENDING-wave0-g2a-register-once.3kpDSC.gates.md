@@ -1,0 +1,64 @@
+# Governance run PENDING-wave0-g2a-register-once.3kpDSC
+
+Read rule for the .jsonl: field-wise last-write-wins per finding_id, ordered by recorded_at (SKILL.md Gate 8 step 3). Every reviewer is a subagent of the orchestrating session (independence is asserted, not enforced).
+
+Step 0: SKILL.md, access-control, security-posture tables and CLAUDE.md match origin/dev (d3f3d5686). routed-concerns.md and routed-concerns-software-estate.md DIFFER in unrelated plugin rows; routing used git show origin/dev: copies.
+
+# Gate 1 Change Summary: perf/gateway-wave0-g2a-register-once (branch 4 of the wave-0 gateway memory set)
+
+Worktree: /Users/nathan/yz/wave0-mem-4-g2a-register-once (LOCAL ONLY, never pushed).
+Review range: 8d4e9533a..b14a04478 (8d4e9533a = branch 3 governance head; branch 4 is stacked on branch 3).
+Merge-base with origin/dev: 3f4eea595.
+
+## Commits in scope (none pushed)
+| sha | subject |
+|---|---|
+| d31016229 | perf(gateway): store the RegisterRequest once; the replay reads the owner row (Phase 1c G2a) |
+| b711d3723 | test(gateway): replay and restart work from the one stored RegisterRequest |
+| 50a2e7dfb | merge of branch 3 (changelog only) |
+| 90b4cf5bf | merge of branch 3 (code_change/4 tuple fix) |
+| b14a04478 | merge of branch 3 governance head 8d4e9533a; CONFLICT in yuzu_gw_owner_restart_tests.erl resolved by keeping both test entries and both functions (G2a restarted_owner_replay_reads_one_copy; G1 restarted_owner_keeps_hostname + row_hostnames/1). The conflict resolution is in scope. |
+
+`git diff 8d4e9533a..b14a04478` is the net change (7 files, +142/-25).
+
+## Files touched
+| path | delta |
+|---|---|
+| gateway/apps/yuzu_gw/src/yuzu_gw_agent.erl | registering/3 and register_again/1 pass replay_ref(Data) instead of register_req; new replay_ref/1: `{owner, Key}` for a supervised owner (owner_key set), the request itself for a directly-started owner; drop_request comment |
+| gateway/apps/yuzu_gw/src/yuzu_gw_agent_sup.erl | new exported owner_register_req/1: ets:lookup_element(OWNERS, Key, 2) -> the start-args map's register_req, `#{}` on no row / no table / non-map |
+| gateway/apps/yuzu_gw/src/yuzu_gw_registry.erl | registry row position 8 is now stored_request() = map() \| {owner, reference()}; register_agent/6,7 and recover_agent/7 specs widened; entry_for_session/1 and all_register_reqs/0 resolve via new stored_request/1 (owner -> owner_register_req, map -> itself, other -> #{}); module doc |
+| gateway/apps/yuzu_gw/src/yuzu_gw_upstream.erl | comment only (walk_chunk/1 row-shape description) |
+| gateway/apps/yuzu_gw/test/yuzu_gw_agent_registration_tests.erl | new register_request_stored_once/0: registry row holds `{owner, Key}`, no copy of a marker token in the registry row or the owner process state, lookup/entries_for_sessions/all_register_reqs resolve to the full request, after the owner ends owner_register_req(Key) = #{} |
+| gateway/apps/yuzu_gw/test/yuzu_gw_owner_restart_tests.erl | new restarted_owner_replay_reads_one_copy/0 (after kill+restart the key is kept, the registry row still names it, replay reads resolve to the request); merge kept branch 3's restarted_owner_keeps_hostname/0 |
+| changelog.d/PENDING-gateway-register-request-once.changed.md | new fragment (rename to <PR#>-<slug> owed once a PR exists) |
+
+## Interfaces affected
+- Internal Erlang only: yuzu_gw_registry row element 8 changes meaning (map -> map | {owner, Key}); register_agent/recover_agent accept stored_request(); new yuzu_gw_agent_sup:owner_register_req/1; new exported type yuzu_gw_registry:stored_request().
+- No proto, no wire, no REST/MCP, no config, no metric change. The re-proxied RegisterRequest bytes are meant to be identical.
+- Consumers of the registry row that must stay correct: the registration replay (yuzu_gw_upstream walk_chunk -> entries_for_sessions), all_register_reqs/0, and the three management reads ListAgents / GetAgent / QueryInventory (yuzu_gw_mgmt_service; decision 97 keeps them served, so they must still answer correctly). Any other reader of element 8 or of the 8-tuple shape (pattern matches on the row elsewhere, cross-node rows, code_change).
+
+## Security surface
+- The stored RegisterRequest carries enrollment token, machine certificate, CSR. Fewer copies is net-positive. Questions: the re-proxied request must be the same bytes as before (including the gateway-overwritten `gateway_observed_peer`, origin-trust row clause 3); crash redaction (yuzu_gw_crash_redact, yuzu_gw_safe_call) of a row that now holds `{owner, Key}`; no path by which a replay reads ANOTHER agent's owner row (key reuse, stale key after restart, superseded session).
+- Related prior LOW from branch 2's governance, G2-SEC-3: an accepted=false Register stores a pending row under an empty session. Check whether this branch touches that path or changes how it interacts.
+
+## User-facing impact
+- None operator-visible except memory: about -26 KiB live per agent at 69 plugins (measured 99.5 -> 73.3 KiB at 3,000 agents). A row whose owner has ended is skipped by the replay (as an empty request already was). Interim until ADR-0073 slice 7b (owner decision 98 accepts the throwaway work).
+
+## Resource Ledger
+No C++. Erlang-only; no new process, port, socket, ETS table or file. New ETS read (lookup_element on the existing owner table, owned by yuzu_gw_agent_sup / yuzu_gw_sup) in the replay path.
+
+## Prior validation
+- eunit `rebar3 eunit --dir apps/yuzu_gw/test` on b14a04478's tree: All 2486 tests passed (OTP 28.4).
+- `rebar3 dialyzer`: exit 0, no warnings.
+
+## Routed concerns (matched row by row against `git show origin/dev:` of all four tables; the working-tree copies of routed-concerns.md and routed-concerns-software-estate.md DIFFER from origin/dev in unrelated plugin rows, so origin/dev was used)
+- No row matches any changed path by name. Closest rows checked: PKI/internal CA (access-control; names yuzu_gw_authz, yuzu_gw_mgmt_service, yuzu_grpc_* and sys.config, none touched); Gateway origin trust (security-posture; names yuzu_gw_agent_service.erl, not touched, but clause 3 about RegisterRequest.gateway_observed_peer is semantically relevant to what the replay re-sends: checked as a question, not a trigger); Gateway mgmt-plane peer authorization (not touched); Gateway-upstream peer authorization (server C++, not touched).
+- docs-writer runs at Gate 2 regardless.
+
+## Governance domains triggered
+- Gate 2: security-guardian, docs-writer (mandatory).
+- Gate 3: gateway-erlang (gateway/, *.erl), quality-engineer (test files), architect (cross-module contract change of the registry row between yuzu_gw_agent / _agent_sup / _registry / _upstream / _mgmt_service), performance (gateway scaling: the replay now does an extra ETS lookup per agent). No C++, so cpp-expert/cpp-safety not triggered.
+- Gate 4: happy-path, unhappy-path, consistency-auditor. Gate 5 conditional. Gate 6: compliance-officer, sre, enterprise-readiness.
+
+## Gate log
+- Gate 1: PASS (written by orchestrator), 2026-11-03.
