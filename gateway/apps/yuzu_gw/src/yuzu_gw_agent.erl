@@ -137,7 +137,10 @@
     %% hostname alone finds the old AgentInfo map here.
     %% (stream_pid's position does not depend on this: it precedes the field.)
     hostname    :: binary(),
-    register_req :: map(),                %% verbatim RegisterRequest (for upstream-reconnect replay)
+    %% The verbatim RegisterRequest. An owner started directly keeps it for the
+    %% upstream-reconnect replay; a supervised owner holds it only until it has
+    %% registered (drop_request/1), its owner-table row holds the copy.
+    register_req :: map(),
     plugins     :: [binary()],
     %% command_id => {reply_to, fanout_ref, dispatched_at, plugin}. The plugin
     %% is the one the command was dispatched for: a CommandResponse carries
@@ -476,18 +479,17 @@ try_recover(Predecessor, #data{agent_id = AgentId, stream_pid = StreamPid} = Dat
 
 %% A supervised owner's RegisterRequest is kept once, in its owner-table row
 %% (restart and replay both read it there, see replay_ref/1): the process does
-%% not keep another copy (it is 10-20 KB for an agent with 70 plugins). An
+%% not keep another copy (it is about 27 KiB for an agent with 69 plugins). An
 %% owner started directly keeps it.
 drop_request(#data{owner_key = undefined} = Data) -> Data;
 drop_request(Data)                                -> Data#data{register_req = #{}}.
 
-%% What the registry row keeps for the registration replay (Phase 1c G2a,
-%% 2026-10-26). A supervised owner's request is already in its owner-table
+%% What the registry row keeps for the registration replay. A supervised owner's request is already in its owner-table
 %% row, so the registry keeps that row's key and the replay reads the request
 %% from the row (yuzu_gw_registry:entries_for_sessions/1): one stored copy,
 %% not two. An owner started directly (start_link/1) has no row and hands the
 %% request over itself. Both go when the gateway stops storing the request for
-%% replay at all (ids-only replay, ADR-0073 S1).
+%% replay at all (the ids-only replay, ADR-0073, slice 7b).
 replay_ref(#data{owner_key = undefined, register_req = Req}) -> Req;
 replay_ref(#data{owner_key = Key})                          -> {owner, Key}.
 

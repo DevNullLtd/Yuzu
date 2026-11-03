@@ -7,10 +7,10 @@
 %%%   connection re-establishes (the server comes back with an empty
 %%%   registry and must relearn every agent the gateway already holds). For an
 %%%   agent owner started by yuzu_gw_agent_sup that is `{owner, Key}', the key
-%%%   of its owner-table row, which holds the one stored copy (Phase 1c G2a,
-%%%   2026-10-26: the row used to hold a second, about 27 KB for an agent with
-%%%   69 plugins); for an owner started directly it is the request itself. The
-%%%   replay reads resolve it (stored_request/1).
+%%%   of its owner-table row, which holds the one stored copy (the row used to
+%%%   hold a second, about 27 KiB for an agent with 69 plugins); for an owner
+%%%   started directly it is the request itself. The replay reads resolve it
+%%%   through stored_request/1.
 %%% ETS (`yuzu_gw_pending`): pending Register→Subscribe state with TTL.
 %%% ETS (`yuzu_gw_sessions`): session index `{SessionId, AgentId, Pid, ConnKey}`
 %%%   for heartbeat admission. ConnKey is the connection key (see
@@ -242,11 +242,13 @@ register_agent(AgentId, Pid, SessionId, Plugins, Hostname) ->
     register_agent(AgentId, Pid, SessionId, Plugins, Hostname, #{}).
 
 %% @doc Register an agent process in the routing table.
-%% Called by yuzu_gw_agent:init/1 from the agent process itself.
+%% Called by the agent process itself, from yuzu_gw_agent's registering/3 state.
 %%
-%% RegisterReq is the verbatim `yuzu.agent.v1.RegisterRequest' map the
-%% agent originally sent; it is stashed so the upstream client can
-%% re-proxy it on reconnect (see all_register_reqs/0).
+%% RegisterReq is a stored_request(): the verbatim
+%% `yuzu.agent.v1.RegisterRequest' map the agent originally sent (an owner
+%% started directly), or `{owner, Key}' naming the owner-table row that holds
+%% it. It is kept so the upstream client can re-proxy the request on reconnect
+%% (see entries_for_sessions/1).
 -spec register_agent(binary(), pid(), binary() | undefined,
                      [binary()], binary(), stored_request()) ->
           ok | {error, registry_unavailable | session_limit}.
@@ -266,8 +268,10 @@ register_agent(AgentId, Pid, SessionId, Plugins, Hostname, RegisterReq) ->
 %%
 %% Never exits the caller: a registry that is not running, stalls past the call
 %% timeout or dies serving the call gives `{error, registry_unavailable}'. The
-%% exit of a gen_server:call carries the request, which here holds the stored
-%% RegisterRequest (enrollment token, certificate, CSR). See yuzu_gw_safe_call.
+%% exit of a gen_server:call carries the request, which here holds the
+%% stored_request(): for an owner started directly the RegisterRequest itself
+%% (enrollment token, certificate, CSR), for a supervised one `{owner, Key}'.
+%% See yuzu_gw_safe_call.
 -spec register_agent(binary(), pid(), binary() | undefined,
                      [binary()], binary(), stored_request(), yuzu_gw_conn:key()) ->
           ok | {error, registry_unavailable | session_limit}.
@@ -557,8 +561,8 @@ entry_for_session(SessionId) ->
     end.
 
 %% @doc Return {AgentId, SessionId, RegisterRequest} for every
-%% currently-registered agent. Used by yuzu_gw_upstream to re-proxy
-%% registrations when the upstream connection re-establishes. Because
+%% currently-registered agent. Not used by the replay, which reads
+%% entries_for_sessions/1 (yuzu_gw_upstream); kept for tests. Because
 %% this reads straight from ETS at call time, an agent that
 %% deregistered during the outage is already absent — it will not be
 %% replayed.
@@ -612,7 +616,8 @@ list_agents(Limit, Cursor) ->
     %% the table is a `set` — so we use a guard condition on the key
     %% and fetch Limit+1 to detect whether more pages exist.
     %%
-    %% '$8' (the verbatim RegisterRequest) is matched but deliberately
+    %% '$8' (the stored_request(): the RegisterRequest or `{owner, Key}'
+    %% naming the owner-table row that holds it) is matched but deliberately
     %% not projected — it is an internal replay artifact, not dashboard
     %% data — so we select only the seven display fields explicitly.
     MatchHead = {'$1', '$2', '$3', '$4', '$5', '$6', '$7', '$8'},
