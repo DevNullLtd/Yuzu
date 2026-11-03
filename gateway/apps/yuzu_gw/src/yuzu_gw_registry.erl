@@ -241,8 +241,9 @@ start_link() ->
 register_agent(AgentId, Pid, SessionId, Plugins, Hostname) ->
     register_agent(AgentId, Pid, SessionId, Plugins, Hostname, #{}).
 
-%% @doc Register an agent process in the routing table.
-%% Called by the agent process itself, from yuzu_gw_agent's registering/3 state.
+%% @doc Register an agent process in the routing table, without a
+%% connection key: the form of register_agent/7 with an undefined key, used
+%% by tests.
 %%
 %% RegisterReq is a stored_request(): the verbatim
 %% `yuzu.agent.v1.RegisterRequest' map the agent originally sent (an owner
@@ -256,6 +257,7 @@ register_agent(AgentId, Pid, SessionId, Plugins, Hostname, RegisterReq) ->
     register_agent(AgentId, Pid, SessionId, Plugins, Hostname, RegisterReq, undefined).
 
 %% @doc Register an agent process and bind its session to ConnKey.
+%% Called by the agent process itself, from yuzu_gw_agent's registering/3 state.
 %%
 %% ConnKey is the connection key of the Subscribe stream that created the
 %% session (`yuzu_gw_conn:key_from_stream/1'); heartbeat admission admits a
@@ -562,10 +564,9 @@ entry_for_session(SessionId) ->
 
 %% @doc Return {AgentId, SessionId, RegisterRequest} for every
 %% currently-registered agent. Not used by the replay, which reads
-%% entries_for_sessions/1 (yuzu_gw_upstream); kept for tests. Because
-%% this reads straight from ETS at call time, an agent that
-%% deregistered during the outage is already absent — it will not be
-%% replayed.
+%% entries_for_sessions/1 (yuzu_gw_upstream); kept for tests. It reads
+%% the table directly at call time, so an agent that has deregistered is
+%% absent.
 %%
 %% SessionId (HA WS-4 4.1) is the session the agent originally
 %% registered with; the replay carries it as `x-yuzu-session-id`

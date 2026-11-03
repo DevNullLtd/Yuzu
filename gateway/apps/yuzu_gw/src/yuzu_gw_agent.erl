@@ -484,11 +484,12 @@ try_recover(Predecessor, #data{agent_id = AgentId, stream_pid = StreamPid} = Dat
 drop_request(#data{owner_key = undefined} = Data) -> Data;
 drop_request(Data)                                -> Data#data{register_req = #{}}.
 
-%% What the registry row keeps for the registration replay. A supervised owner's request is already in its owner-table
-%% row, so the registry keeps that row's key and the replay reads the request
-%% from the row (yuzu_gw_registry:entries_for_sessions/1): one stored copy,
-%% not two. An owner started directly (start_link/1) has no row and hands the
-%% request over itself. Both go when the gateway stops storing the request for
+%% What the registry row keeps for the registration replay. A supervised
+%% owner's request is already in its owner-table row, so the registry keeps
+%% that row's key and the replay reads the request from the row
+%% (yuzu_gw_registry:entries_for_sessions/1): one stored copy, not two. An
+%% owner started directly (start_link/1) has no row and hands the request
+%% over itself. Both go when the gateway stops storing the request for
 %% replay at all (the ids-only replay, ADR-0073, slice 7b).
 replay_ref(#data{owner_key = undefined, register_req = Req}) -> Req;
 replay_ref(#data{owner_key = Key})                          -> {owner, Key}.
