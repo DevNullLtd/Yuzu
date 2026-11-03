@@ -222,6 +222,8 @@ register_request_stored_once() ->
     [Row] = ets:lookup(yuzu_gw_agents, Id),
     ?assertMatch({owner, Key} when is_reference(Key), element(8, Row)),
     ?assertEqual(nomatch, binary:match(term_to_binary(Row), Marker)),
+    %% Routing by agent id is unaffected by where the request is kept.
+    ?assertEqual({ok, Pid}, yuzu_gw_registry:lookup(Id)),
     ?assertEqual([{Id, Sid, Req}], yuzu_gw_registry:entries_for_sessions([Sid])),
     ?assert(lists:member({Id, Sid, Req}, yuzu_gw_registry:all_register_reqs())),
     %% The owner process keeps no copy either.

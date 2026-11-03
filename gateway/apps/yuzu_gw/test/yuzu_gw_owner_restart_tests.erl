@@ -41,6 +41,8 @@ owner_restart_test_() ->
                      fun crashed_owner_sends_disconnected/0}},
       {timeout, 60, {"stream still open: the session is re-established and a command reaches "
                      "the agent, with no reconnect", fun open_stream_is_recovered/0}},
+      {timeout, 60, {"after a restart the registration replay still reads the one stored "
+                     "RegisterRequest (G2a)", fun restarted_owner_replay_reads_one_copy/0}},
       {timeout, 60, {"stream gone: DISCONNECTED only, no resurrection, no child left",
                      fun gone_stream_is_not_resurrected/0}},
       {timeout, 60, {"an owner that crashes on every start gives up after its budget with one "
@@ -161,6 +163,31 @@ open_stream_is_recovered() ->
                                                     plugin => <<"p">>, action => <<"a">>},
                                              #{}),
     ?assertEqual(ok, wait_until(fun() -> frames_with(Conn, <<"or-cmd-1">>) > 0 end, ?PROMPT_MS)),
+    ?assertEqual([recovered], outcomes()).
+
+%% Phase 1c G2a: the RegisterRequest is stored once, in the owner-table row.
+%% A restarted owner re-registers from that row, the registry row still names
+%% it rather than holding a second copy, and the replay reads resolve it to the
+%% request the agent sent; the agent is routable by id throughout.
+restarted_owner_replay_reads_one_copy() ->
+    {ok, _} = application:ensure_all_started(yuzu_gw),
+    Id = <<"or-g2a">>,
+    #{owner := Owner, session := S} = start_relayed(Id),
+    Req = #{info => #{agent_id => Id}},
+    Key = owner_key(S),
+    [Row0] = ets:lookup(yuzu_gw_agents, Id),
+    ?assertEqual({owner, Key}, element(8, Row0)),
+    ?assertEqual([{Id, S, Req}], yuzu_gw_registry:entries_for_sessions([S])),
+    exit(Owner, kill),
+    ?assertEqual(ok, wait_until(fun() -> length(notices(S, 'CONNECTED')) >= 2 end, ?PROMPT_MS)),
+    ?assertMatch([_ | _], presented(Id, S)),
+    {ok, New} = yuzu_gw_registry:lookup(Id),
+    ?assertNotEqual(Owner, New),
+    [Row1] = ets:lookup(yuzu_gw_agents, Id),
+    ?assertEqual({owner, Key}, element(8, Row1)),
+    ?assertEqual(Req, yuzu_gw_agent_sup:owner_register_req(Key)),
+    ?assertEqual([{Id, S, Req}], yuzu_gw_registry:entries_for_sessions([S])),
+    ?assert(lists:member({Id, S, Req}, yuzu_gw_registry:all_register_reqs())),
     ?assertEqual([recovered], outcomes()).
 
 gone_stream_is_not_resurrected() ->
