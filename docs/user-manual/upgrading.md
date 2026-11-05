@@ -2,6 +2,15 @@
 
 This guide covers upgrading Yuzu components (server, agent, gateway) between versions.
 
+## Behaviour change: the gateway's release VM flags (idle memory and CPU fall)
+
+- **What changed:** the release `vm.args` (`gateway/config/vm.args.src`, used by every gateway image and package) adds `+MHsbct 8`, `+Muacful de`, `+Mumadtn true`, `+sbwt none`, `+sbwtdcpu none` and `+sbwtdio none`. On the test host the gateway held less memory per idle agent and used about 55 to 60 percent less idle CPU. The figures come from a development build, not this release's configuration; read the scope in the gateway manual before using them for sizing.
+- **What you need to do:** nothing. No configuration changes and no restart sequence beyond the usual image or package upgrade.
+- **A `VMARGS_PATH` override file keeps its old settings.** The start script uses that file as it is, so a gateway started with one gets none of these flags, and none that a later release adds. To adopt them, copy the six lines above into your file.
+- **Rolling upgrade:** safe. The flags are node-local VM settings, not part of the distribution protocol, so gateways with and without them can run side by side.
+- **Not breaking:** nothing is removed or renamed. Size container memory limits for the storm peak; the per-agent figures are idle steady state.
+- Details, measurements and how to run without a flag: [Gateway guide](gateway.md#idle-memory-and-cpu-the-vm-settings).
+
 ## Behaviour change: installed-software schema v10 (the server accepts the sectioned report)
 
 This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page); it is not a procedure for carrying a database forward.

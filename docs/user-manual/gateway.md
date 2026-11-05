@@ -1477,6 +1477,8 @@ VM can hand that memory back to the OS. It repeats the pass `followup_ms` later,
 because the count falls before the closing connections' processes and buffers have
 gone. On glibc Linux it then also calls `malloc_trim(0)`, which returns the free pages
 of the C allocator (OpenSSL's, for one), after each pass and every `trim_interval_ms`.
+The release's VM flags also bear on how much memory comes back; see "Idle memory and
+CPU: the VM settings".
 
 *Which builds trim.* The `malloc_trim` call is a small NIF compiled only when the
 gateway is built on glibc Linux: the chiselled image (`Dockerfile.gateway.chisel`) and
@@ -1515,30 +1517,6 @@ gateway starting.
 | `followup_ms` | The second pass runs this long after the first; `0` runs no second pass. | `30000` |
 | `trim` | `false` stops every `malloc_trim` call (after passes and periodic); the passes still collect. | `true` |
 | `trim_interval_ms` | `malloc_trim(0)` on its own this often, whatever the count does; `0` never. | `300000` |
-
-**Idle memory and CPU: the VM settings.** The release's `vm.args` (from
-`gateway/config/vm.args.src`, used by every image and package) sets six Erlang VM
-flags for a node whose agents are mostly idle. They are settings of the Erlang VM's
-own allocators and schedulers, not of the C library, so they behave the same on the
-Alpine (musl) image and the glibc builds.
-
-| Flag | What it does | Why |
-|---|---|---|
-| `+MHsbct 8` | A process heap larger than 8 KiB gets a carrier of its own, unmapped when the heap is freed or shrinks. | A heap that grew for a moment (a registration, a large command) does not leave its pages held in a shared carrier. |
-| `+Muacful de` | Free blocks in poorly used pooled carriers are handed back to the OS (off by default; `de` uses the VM's chosen limit). | Returns memory the VM still holds but no longer uses. |
-| `+Mumadtn true` | Pages are handed back with `madvise(MADV_DONTNEED)` rather than the default `MADV_FREE`. | On Linux a `MADV_FREE` page stays counted in resident memory until the host is short of memory, so the cgroup and RSS would not show the return. |
-| `+sbwt none`, `+sbwtdcpu none`, `+sbwtdio none` | Normal, dirty CPU and dirty I/O schedulers go to sleep as soon as they run out of work instead of spinning first. | With tens of thousands of quiet connections the spinning is most of the gateway's idle CPU. |
-
-Measured on a 16-core Linux host (OTP 28.4.2) with idle TLS agents. Memory, 5,000
-agents, each allocator setting added alone (2026-11-03): `+MHsbct 8` took gateway
-memory from 76.0 to 43.0 KiB per agent (two runs), `+Muacful de` with `+Mumadtn
-true` from 76.0 to 57.8 (one run). CPU, 20,000 agents with the allocator settings
-on, two runs each (2026-11-04): turning busy-wait off took gateway CPU from 1.45 to
-0.65 cores, and memory, command round-trip latency (p50 about 1.4 ms) and the time
-for all 20,000 agents to reconnect after a mass drop (about 24 s) did not change.
-These are single-host measurements, not sizing figures. To run without a flag, set
-`VMARGS_PATH` to a copy of the release's `vm.args` without it (the start script then
-reads that file instead).
 
 A leftover `{grpcbox, [{servers, ...}]}` block **refuses boot**: nothing reads it, so
 it would configure no listener while the file reads as if it did. The same goes for a
@@ -1981,6 +1959,66 @@ container picked a surprising address):
 4. Default `127.0.0.1` (matches the pre-`#4555` single-node behavior).
 
 See `deploy/docker/gateway-entrypoint.sh` for the exact logic.
+
+### Idle memory and CPU: the VM settings
+
+The release's `vm.args` (from `gateway/config/vm.args.src`, used by every image and
+package) sets six Erlang VM flags for a node whose agents are mostly idle. They tune
+the VM's own allocators and schedulers. The flags are accepted and applied the same
+way on the Alpine (musl) image and on glibc builds; what the C library does with
+memory the VM gives up is not the same (see "Glibc and musl" below).
+
+| Flag | What it does | Why |
+|---|---|---|
+| `+MHsbct 8` | A process heap larger than 8 KiB gets a carrier of its own, mapped from the OS, up to 256 per scheduler allocator instance. Past that the carrier comes from the C library's `malloc`. A freed carrier is cached briefly before it is unmapped. | A heap that grew for a moment (a registration, a large command) does not leave its pages held in a shared carrier. |
+| `+Muacful de` | Free blocks in poorly used pooled carriers are handed back to the OS (off by default; `de` uses the VM's chosen limit). | Returns memory the VM still holds but no longer uses. |
+| `+Mumadtn true` | Pages are handed back with `madvise(MADV_DONTNEED)` rather than the default `MADV_FREE`. | On Linux a `MADV_FREE` page stays counted in resident memory until the host is short of memory, so the cgroup and RSS would not show the return. |
+| `+sbwt none`, `+sbwtdcpu none`, `+sbwtdio none` | Normal, dirty CPU and dirty I/O schedulers go to sleep as soon as they run out of work instead of spinning first. | With tens of thousands of quiet connections the spinning is most of the gateway's idle CPU. |
+
+*What the figures cover.* They come from a development build with the kTLS transport
+and hibernating idle connections, not this release's configuration, on one 16-core
+Linux host (glibc, OTP 28.4.2) with idle TLS agents. The direction carries over; the
+absolute per-agent figures do not. They are single-host figures, not sizing figures,
+and they are idle steady state: size container memory limits for the storm peak, not
+for them. The Alpine image has not been measured.
+
+- *Memory (2026-11-04, two runs, the whole set above together).* About 42 KiB per
+  agent at 5,000 agents and about 35.5 KiB at 20,000, all-in (the process's own memory
+  plus the gateway's share of kernel memory). `+MHsbct 8` alone did most of it: 76.0
+  to 43.0 KiB at 5,000 (two runs, 2026-11-03). Adding `+Muacful de` and `+Mumadtn
+  true` showed no further measurable saving on top of it.
+- *CPU (2026-11-04, two runs each).* At 20,000 idle agents, turning busy-wait off took
+  gateway CPU from 1.45 to 0.65 cores. Memory and the time for all 20,000 agents to
+  reconnect after a mass drop (about 24 s) did not change. Command round-trip time
+  did not change either (p50 about 1.4 ms), measured one command at a time, about 4
+  per second, at 20,000 agents. A gateway with few agents and bursty fan-out was not
+  measured.
+- *After a drop.* Two minutes after all 20,000 agents dropped and reconnected, memory
+  (all-in) was still 15 to 26 percent above its level before the drop, with these
+  flags, and had not recovered at five minutes. No run without the flags exists, so
+  it is not known whether they change this. See "Giving memory back after a drop".
+- *Bursts.* With `+MHsbct 8`, garbage collection of process heaps larger than 8 KiB
+  costs more CPU during bursts: a synthetic burst over 20,000 processes was several
+  times slower (2026-11-05). This has not been measured on the gateway itself.
+- *Glibc and musl.* Carriers past the cap above come from the C library's `malloc`,
+  and how that memory returns depends on it. On glibc it returns through the
+  `malloc_trim` pass of `yuzu_gw_mem_reclaim`, which is built only for glibc (see
+  "Which builds trim"). On Linux `MADV_DONTNEED` takes pages out of resident memory
+  when it is called; other systems may treat it as a hint.
+
+*Running without a flag.* This replaces the whole file; you cannot subtract one flag.
+The release ships `vm.args.src`, and the start script renders it at every boot into
+`releases/<version>/vm.args`, filling in that boot's advertise address and cookie. When
+`VMARGS_PATH` names a file with no `.src` beside it, the start script uses that file
+as it is, with no substitution. So the file must be complete, with literal `-name`
+and `-setcookie` values. A copy of `vm.args.src` will not do (its `-name` still
+holds `${YUZU_GW_ADVERTISE_ADDR:-...}`), and a copy of a running node's rendered
+`vm.args` freezes that node's address and cookie. Write the full file, delete the
+flag, and set `VMARGS_PATH` to it (in a container, mount the file and set the
+variable to its path inside the container). An upgrade never updates that file, so it
+also misses flags a later release adds. If you see more CPU during reconnect bursts,
+`+MHsbct 8` is the flag tied to it; the busy-wait flags showed nothing harmful in the
+measurements above.
 
 ### The upstream client
 
