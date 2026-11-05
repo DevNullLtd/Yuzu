@@ -1996,8 +1996,8 @@ for them. The Alpine image has not been measured.
 - *After a drop.* Two minutes after all 20,000 agents dropped and reconnected, memory
   (all-in) was still 15 to 26 percent above its level before the drop, with these
   flags, and had not recovered at five minutes. The busy-wait flags were compared:
-  a run with busy-wait on and a run with it off both stayed above the pre-drop level.
-  No run without the allocator flags exists, so it is not known whether they change
+  two runs with busy-wait on and two with it off stayed above the pre-drop level by
+  the same amount, within run-to-run spread. No run without the allocator flags exists, so it is not known whether they change
   this. See "Giving
   memory back after a drop".
 - *Bursts.* With `+MHsbct 8`, garbage collection of process heaps larger than 8 KiB
@@ -2042,17 +2042,27 @@ the gateway creates. Other local users could read the cookie from a file left re
 So the file and its `.orig` or `.src` copy must be owned by `yuzu-gw` with mode `0600`
 (or `0640`, group `yuzu-gw`). The render also needs `yuzu-gw` to own the file and its
 directory: a root-owned file makes the boot fail with a permission error. For the
-systemd package, for example:
+systemd package, for example (`vm.args` is the file you wrote and
+`/opt/yuzu_gw/custom` an example directory; adjust both):
 
 ```bash
 sudo install -d -o yuzu-gw -g yuzu-gw -m 0700 /opt/yuzu_gw/custom
 sudo install -o yuzu-gw -g yuzu-gw -m 0600 vm.args /opt/yuzu_gw/custom/vm.args
 # after the first boot, or if you keep a .src beside the file:
-sudo chown yuzu-gw:yuzu-gw /opt/yuzu_gw/custom/vm.args*
-sudo chmod 0600 /opt/yuzu_gw/custom/vm.args*
+sudo sh -c 'chown yuzu-gw:yuzu-gw /opt/yuzu_gw/custom/vm.args*; chmod 0600 /opt/yuzu_gw/custom/vm.args*'
 ```
 
-and set `VMARGS_PATH=/opt/yuzu_gw/custom/vm.args`. In a container, mount the file as a
+The glob runs inside `sudo sh -c` because the directory is `0700` and owned by
+`yuzu-gw`, so a non-root shell cannot list it to expand `vm.args*` itself. A `.orig`
+the gateway creates on first boot is already owned by `yuzu-gw` with a mode limited by
+the unit's umask, so this step matters mainly for a copy you placed yourself, such as a
+`.src`.
+
+Then set `VMARGS_PATH=/opt/yuzu_gw/custom/vm.args`. Under systemd the unit
+(`deploy/systemd/yuzu-gateway.service`) reads `EnvironmentFile=-/etc/yuzu/gateway.env`,
+so add the line `VMARGS_PATH=/opt/yuzu_gw/custom/vm.args` there (or set
+`Environment=VMARGS_PATH=...` in a drop-in from `systemctl edit yuzu-gateway`), then
+run `sudo systemctl restart yuzu-gateway`. In a container, mount the file as a
 secret readable only by the gateway's user. Keep the file out of version control.
 
 An upgrade never updates that file, so it also misses flags a later release adds. If
