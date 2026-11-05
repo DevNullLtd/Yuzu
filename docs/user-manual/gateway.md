@@ -1995,9 +1995,10 @@ for them. The Alpine image has not been measured.
   measured.
 - *After a drop.* Two minutes after all 20,000 agents dropped and reconnected, memory
   (all-in) was still 15 to 26 percent above its level before the drop, with these
-  flags, and had not recovered at five minutes. The busy-wait flags were compared
-  (storms with busy-wait on and off showed the same miss); no run without the
-  allocator flags exists, so it is not known whether they change this. See "Giving
+  flags, and had not recovered at five minutes. The busy-wait flags were compared:
+  a run with busy-wait on and a run with it off both stayed above the pre-drop level.
+  No run without the allocator flags exists, so it is not known whether they change
+  this. See "Giving
   memory back after a drop".
 - *Bursts.* With `+MHsbct 8`, garbage collection of process heaps larger than 8 KiB
   costs more CPU during bursts: a synthetic burst over 20,000 processes whose heaps
@@ -2033,9 +2034,26 @@ gateway is started (relx 4.10.0 `extended_bin`):
   `<file>` at every boot, whatever `RELX_REPLACE_OS_VARS` says, and the directory must
   be writable. That keeps a literal cookie out of the file you keep.
 
-A file with a literal `-setcookie` holds the distribution secret. Make it readable only
-by the gateway's user, mount it as a secret in a container, and keep it out of version
-control.
+In every case the file the gateway reads holds the distribution cookie: in the
+container case you write it in, and in the other two the boot renders the real value
+of `${YUZU_GW_COOKIE}` into it. Rendering rewrites the existing file in place, so the
+file keeps the owner and mode it already had; the unit's `UMask=0027` covers only files
+the gateway creates. Other local users could read the cookie from a file left readable.
+So the file and its `.orig` or `.src` copy must be owned by `yuzu-gw` with mode `0600`
+(or `0640`, group `yuzu-gw`). The render also needs `yuzu-gw` to own the file and its
+directory: a root-owned file makes the boot fail with a permission error. For the
+systemd package, for example:
+
+```bash
+sudo install -d -o yuzu-gw -g yuzu-gw -m 0700 /opt/yuzu_gw/custom
+sudo install -o yuzu-gw -g yuzu-gw -m 0600 vm.args /opt/yuzu_gw/custom/vm.args
+# after the first boot, or if you keep a .src beside the file:
+sudo chown yuzu-gw:yuzu-gw /opt/yuzu_gw/custom/vm.args*
+sudo chmod 0600 /opt/yuzu_gw/custom/vm.args*
+```
+
+and set `VMARGS_PATH=/opt/yuzu_gw/custom/vm.args`. In a container, mount the file as a
+secret readable only by the gateway's user. Keep the file out of version control.
 
 An upgrade never updates that file, so it also misses flags a later release adds. If
 you see more CPU during reconnect bursts, `+MHsbct 8` is the flag tied to it; the

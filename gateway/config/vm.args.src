@@ -75,9 +75,9 @@
 ##   - After a drop of all 20,000 agents and their reconnect, memory (all-in)
 ##     was still 15 to 26 percent above its level before the drop two minutes
 ##     later, with these flags, and had not recovered at five minutes. The
-##     busy-wait flags were compared (storms with busy-wait on and off showed
-##     the same miss); no run without the allocator flags exists, so whether
-##     they change this is not known.
+##     busy-wait flags were compared: a run with busy-wait on and a run with it
+##     off both stayed above the pre-drop level. No run without the allocator
+##     flags exists, so whether they change this is not known.
 ##   - With +MHsbct 8, garbage collection of process heaps larger than 8 KiB
 ##     costs more CPU during bursts: a synthetic burst over 20,000 processes
 ##     whose heaps grew past 8 KiB at once was about 8 times slower on glibc
