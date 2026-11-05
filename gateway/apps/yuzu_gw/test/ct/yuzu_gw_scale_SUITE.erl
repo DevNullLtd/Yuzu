@@ -1122,6 +1122,8 @@ start_gateway(#{log := Log, fds := Fds, upstream_port := UpPort, n := N,
     %% The production VM flags (config/vm.args.src) less the node name/cookie.
     Args = ["+K", "true", "+A", "128", "+SDio", "128", "+P", "4194304", "+Q", "2097152",
             "+MBas", "aobf", "+MBlmbcs", "512", "+MEas", "aobf",
+            "+MHsbct", "8", "+Muacful", "de", "+Mumadtn", "true",
+            "+sbwt", "none", "+sbwtdcpu", "none", "+sbwtdio", "none",
             "-env", "ERL_FULLSWEEP_AFTER", "20", "+zdbbl", "32768"],
     {ok, Peer} = ?PEER:start(gateway, #{fds => Fds, log => Log, args => Args}),
     track(gateway, Peer),

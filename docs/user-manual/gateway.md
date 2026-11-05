@@ -1516,6 +1516,30 @@ gateway starting.
 | `trim` | `false` stops every `malloc_trim` call (after passes and periodic); the passes still collect. | `true` |
 | `trim_interval_ms` | `malloc_trim(0)` on its own this often, whatever the count does; `0` never. | `300000` |
 
+**Idle memory and CPU: the VM settings.** The release's `vm.args` (from
+`gateway/config/vm.args.src`, used by every image and package) sets six Erlang VM
+flags for a node whose agents are mostly idle. They are settings of the Erlang VM's
+own allocators and schedulers, not of the C library, so they behave the same on the
+Alpine (musl) image and the glibc builds.
+
+| Flag | What it does | Why |
+|---|---|---|
+| `+MHsbct 8` | A process heap larger than 8 KiB gets a carrier of its own, unmapped when the heap is freed or shrinks. | A heap that grew for a moment (a registration, a large command) does not leave its pages held in a shared carrier. |
+| `+Muacful de` | Free blocks in poorly used pooled carriers are handed back to the OS (off by default; `de` uses the VM's chosen limit). | Returns memory the VM still holds but no longer uses. |
+| `+Mumadtn true` | Pages are handed back with `madvise(MADV_DONTNEED)` rather than the default `MADV_FREE`. | On Linux a `MADV_FREE` page stays counted in resident memory until the host is short of memory, so the cgroup and RSS would not show the return. |
+| `+sbwt none`, `+sbwtdcpu none`, `+sbwtdio none` | Normal, dirty CPU and dirty I/O schedulers go to sleep as soon as they run out of work instead of spinning first. | With tens of thousands of quiet connections the spinning is most of the gateway's idle CPU. |
+
+Measured on a 16-core Linux host (OTP 28.4.2) with idle TLS agents. Memory, 5,000
+agents, each allocator setting added alone (2026-11-03): `+MHsbct 8` took gateway
+memory from 76.0 to 43.0 KiB per agent (two runs), `+Muacful de` with `+Mumadtn
+true` from 76.0 to 57.8 (one run). CPU, 20,000 agents with the allocator settings
+on, two runs each (2026-11-04): turning busy-wait off took gateway CPU from 1.45 to
+0.65 cores, and memory, command round-trip latency (p50 about 1.4 ms) and the time
+for all 20,000 agents to reconnect after a mass drop (about 24 s) did not change.
+These are single-host measurements, not sizing figures. To run without a flag, set
+`VMARGS_PATH` to a copy of the release's `vm.args` without it (the start script then
+reads that file instead).
+
 A leftover `{grpcbox, [{servers, ...}]}` block **refuses boot**: nothing reads it, so
 it would configure no listener while the file reads as if it did. The same goes for a
 leftover `{grpcbox, [{client, ...}]}` block (the upstream channel to the C++ server, now

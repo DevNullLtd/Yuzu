@@ -40,6 +40,39 @@
 +MBlmbcs 512
 +MEas aobf
 
+## Idle-memory allocator settings. Most of a gateway's agents are idle, each
+## holding a small process heap; these settings let the VM give back pages it
+## no longer uses instead of keeping them in its carriers. Measured 2026-11-03
+## on a 16-core Linux host (OTP 28.4.2) with 5,000 idle TLS agents, each
+## setting added alone to the lines above: +MHsbct 8 took gateway memory from
+## 76.0 to 43.0 KiB per agent (two runs); +Muacful de with +Mumadtn true from
+## 76.0 to 57.8 (one run).
+##   +MHsbct 8   a process heap larger than 8 KiB gets its own carrier, which
+##               is unmapped when the heap is freed or shrinks, so a heap that
+##               grew for a moment does not leave its pages behind.
+##   +Muacful de  free blocks in poorly used pooled carriers are handed back
+##               to the OS (off by default; `de` is the VM's chosen limit).
+##   +Mumadtn true  hand them back with madvise(MADV_DONTNEED), which leaves
+##               resident memory at once; the default MADV_FREE leaves them
+##               counted on Linux until the host is short of memory.
+## These are BEAM allocator settings, not C-library ones, so they apply the
+## same on the Alpine (musl) image and the glibc builds.
++MHsbct 8
++Muacful de
++Mumadtn true
+
+## Scheduler busy-wait off. An idle scheduler normally spins for a while
+## before it sleeps; with tens of thousands of quiet connections that spinning
+## is most of a gateway's idle CPU. Measured 2026-11-04 on the same host, with
+## the allocator settings above, two runs each: at 20,000 idle agents gateway
+## CPU fell from 1.45 to 0.65 cores, and memory, command round-trip latency
+## (p50 about 1.4 ms) and the time for all 20,000 to reconnect after a mass
+## drop (about 24 s) did not change. One setting each for the normal, dirty
+## CPU and dirty I/O schedulers.
++sbwt none
++sbwtdcpu none
++sbwtdio none
+
 ## Kernel poll (epoll on Linux)
 +K true
 
