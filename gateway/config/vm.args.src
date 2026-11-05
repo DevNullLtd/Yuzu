@@ -45,7 +45,7 @@
 ## holding a small process heap; these settings let the VM give back pages it
 ## no longer uses instead of keeping them in its carriers.
 ## What was measured: the shipped set together (the three settings below and
-## the busy-wait settings after them), 2026-11-04, two runs, 16-core Linux host,
+## the busy-wait settings after them), 2026-11-04, two runs, Linux host, 16 schedulers,
 ## OTP 28.4.2, glibc, idle TLS agents: about 42 KiB per agent at 5,000 agents
 ## and about 35.5 KiB at 20,000. That is all-in: the process's own memory plus
 ## the gateway's share of kernel memory. +MHsbct 8 alone did most of it, 76.0
@@ -74,12 +74,15 @@
 ## Two costs not seen in the idle figures:
 ##   - After a drop of all 20,000 agents and their reconnect, memory (all-in)
 ##     was still 15 to 26 percent above its level before the drop two minutes
-##     later, with these flags, and had not recovered at five minutes. No run
-##     without the flags exists, so whether they change this is not known.
+##     later, with these flags, and had not recovered at five minutes. The
+##     busy-wait flags were compared (storms with busy-wait on and off showed
+##     the same miss); no run without the allocator flags exists, so whether
+##     they change this is not known.
 ##   - With +MHsbct 8, garbage collection of process heaps larger than 8 KiB
 ##     costs more CPU during bursts: a synthetic burst over 20,000 processes
-##     was several times slower (2026-11-05). This has not been measured on the
-##     gateway itself.
+##     whose heaps grew past 8 KiB at once was about 8 times slower on glibc
+##     and up to 13 times on musl (2026-11-05); a burst of small heaps was not
+##     slower. This has not been measured on the gateway itself.
 +MHsbct 8
 +Muacful de
 +Mumadtn true

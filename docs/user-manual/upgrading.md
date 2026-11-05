@@ -4,9 +4,9 @@ This guide covers upgrading Yuzu components (server, agent, gateway) between ver
 
 ## Behaviour change: the gateway's release VM flags (idle memory and CPU fall)
 
-- **What changed:** the release `vm.args` (`gateway/config/vm.args.src`, used by every gateway image and package) adds `+MHsbct 8`, `+Muacful de`, `+Mumadtn true`, `+sbwt none`, `+sbwtdcpu none` and `+sbwtdio none`. On the test host the gateway held less memory per idle agent and used about 55 to 60 percent less idle CPU. The figures come from a development build, not this release's configuration; read the scope in the gateway manual before using them for sizing.
+- **What changed:** the release `vm.args` (`gateway/config/vm.args.src`, used by every gateway image and package) adds `+MHsbct 8`, `+Muacful de`, `+Mumadtn true`, `+sbwt none`, `+sbwtdcpu none` and `+sbwtdio none`. On the test host the gateway held less memory per idle agent and used about half the idle CPU. The figures come from a development build, not this release's configuration; read the scope in the gateway manual before using them for sizing.
 - **What you need to do:** nothing. No configuration changes and no restart sequence beyond the usual image or package upgrade.
-- **A `VMARGS_PATH` override file keeps its old settings.** The start script uses that file as it is, so a gateway started with one gets none of these flags, and none that a later release adds. To adopt them, copy the six lines above into your file.
+- **A `VMARGS_PATH` override file keeps its old settings.** A gateway started with one gets none of these flags, and none that a later release adds. To adopt them, copy the six lines above into your file. Under the systemd package, edit the `<file>.orig` copy the first boot made; the file itself is rendered from it at every boot. The container image uses the file as it is. See "Running without a flag" in the gateway guide.
 - **Rolling upgrade:** safe. The flags are node-local VM settings, not part of the distribution protocol, so gateways with and without them can run side by side.
 - **Not breaking:** nothing is removed or renamed. Size container memory limits for the storm peak; the per-agent figures are idle steady state.
 - Details, measurements and how to run without a flag: [Gateway guide](gateway.md#idle-memory-and-cpu-the-vm-settings).

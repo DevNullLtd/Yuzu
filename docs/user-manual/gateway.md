@@ -1976,8 +1976,8 @@ memory the VM gives up is not the same (see "Glibc and musl" below).
 | `+sbwt none`, `+sbwtdcpu none`, `+sbwtdio none` | Normal, dirty CPU and dirty I/O schedulers go to sleep as soon as they run out of work instead of spinning first. | With tens of thousands of quiet connections the spinning is most of the gateway's idle CPU. |
 
 *What the figures cover.* They come from a development build with the kTLS transport
-and hibernating idle connections, not this release's configuration, on one 16-core
-Linux host (glibc, OTP 28.4.2) with idle TLS agents. The direction carries over; the
+and hibernating idle connections, not this release's configuration, on one Linux host
+with 16 schedulers (glibc, OTP 28.4.2) with idle TLS agents. The direction carries over; the
 absolute per-agent figures do not. They are single-host figures, not sizing figures,
 and they are idle steady state: size container memory limits for the storm peak, not
 for them. The Alpine image has not been measured.
@@ -1995,11 +1995,15 @@ for them. The Alpine image has not been measured.
   measured.
 - *After a drop.* Two minutes after all 20,000 agents dropped and reconnected, memory
   (all-in) was still 15 to 26 percent above its level before the drop, with these
-  flags, and had not recovered at five minutes. No run without the flags exists, so
-  it is not known whether they change this. See "Giving memory back after a drop".
+  flags, and had not recovered at five minutes. The busy-wait flags were compared
+  (storms with busy-wait on and off showed the same miss); no run without the
+  allocator flags exists, so it is not known whether they change this. See "Giving
+  memory back after a drop".
 - *Bursts.* With `+MHsbct 8`, garbage collection of process heaps larger than 8 KiB
-  costs more CPU during bursts: a synthetic burst over 20,000 processes was several
-  times slower (2026-11-05). This has not been measured on the gateway itself.
+  costs more CPU during bursts: a synthetic burst over 20,000 processes whose heaps
+  grew past 8 KiB at once was about 8 times slower on glibc and up to 13 times on musl
+  (2026-11-05); a burst of small heaps was not slower. This has not been measured on
+  the gateway itself.
 - *Glibc and musl.* Carriers past the cap above come from the C library's `malloc`,
   and how that memory returns depends on it. On glibc it returns through the
   `malloc_trim` pass of `yuzu_gw_mem_reclaim`, which is built only for glibc (see
@@ -2008,17 +2012,34 @@ for them. The Alpine image has not been measured.
 
 *Running without a flag.* This replaces the whole file; you cannot subtract one flag.
 The release ships `vm.args.src`, and the start script renders it at every boot into
-`releases/<version>/vm.args`, filling in that boot's advertise address and cookie. When
-`VMARGS_PATH` names a file with no `.src` beside it, the start script uses that file
-as it is, with no substitution. So the file must be complete, with literal `-name`
-and `-setcookie` values. A copy of `vm.args.src` will not do (its `-name` still
+`releases/<version>/vm.args`, filling in that boot's advertise address and cookie. A
+copy of `vm.args.src` as it is will not do for the container image (its `-name` still
 holds `${YUZU_GW_ADVERTISE_ADDR:-...}`), and a copy of a running node's rendered
-`vm.args` freezes that node's address and cookie. Write the full file, delete the
-flag, and set `VMARGS_PATH` to it (in a container, mount the file and set the
-variable to its path inside the container). An upgrade never updates that file, so it
-also misses flags a later release adds. If you see more CPU during reconnect bursts,
-`+MHsbct 8` is the flag tied to it; the busy-wait flags showed nothing harmful in the
-measurements above.
+`vm.args` freezes that node's address and cookie. Write the full file, delete the flag,
+and set `VMARGS_PATH` to it. What the start script then does depends on how the
+gateway is started (relx 4.10.0 `extended_bin`):
+
+- *Container image.* `RELX_REPLACE_OS_VARS` is not set, so the file is used as it is,
+  with no substitution. It must hold literal `-name` and `-setcookie` values. Mount
+  the file and set `VMARGS_PATH` to its path inside the container.
+- *systemd package.* The unit sets `RELX_REPLACE_OS_VARS=true`, so the first boot
+  copies the file to `<file>.orig` and renders it from that copy at every boot, which
+  needs the directory to be writable. The unit allows writes only under
+  `/var/log/yuzu` and `/opt/yuzu_gw`, so put the file under `/opt/yuzu_gw`, not
+  `/etc/yuzu`. `${YUZU_GW_COOKIE}` and `${YUZU_GW_ADVERTISE_ADDR:-...}` are filled in
+  from the environment, as in the shipped file. Edit the `.orig` copy afterwards: a
+  change to the file itself is overwritten at the next boot.
+- *Either.* If `<file>.src` sits beside the file, the start script renders it into
+  `<file>` at every boot, whatever `RELX_REPLACE_OS_VARS` says, and the directory must
+  be writable. That keeps a literal cookie out of the file you keep.
+
+A file with a literal `-setcookie` holds the distribution secret. Make it readable only
+by the gateway's user, mount it as a secret in a container, and keep it out of version
+control.
+
+An upgrade never updates that file, so it also misses flags a later release adds. If
+you see more CPU during reconnect bursts, `+MHsbct 8` is the flag tied to it; the
+busy-wait flags showed nothing harmful in the measurements above.
 
 ### The upstream client
 
