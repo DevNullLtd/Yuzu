@@ -1997,9 +1997,9 @@ for them. The Alpine image has not been measured.
   (all-in) was still 15 to 26 percent above its level before the drop, with these
   flags, and had not recovered at five minutes. The busy-wait flags were compared:
   two runs with busy-wait on and two with it off stayed above the pre-drop level by
-  the same amount, within run-to-run spread. No run without the allocator flags exists, so it is not known whether they change
-  this. See "Giving
-  memory back after a drop".
+  the same amount, within run-to-run spread. No run without the allocator flags
+  exists, so it is not known whether they change this. See "Giving memory back after
+  a drop".
 - *Bursts.* With `+MHsbct 8`, garbage collection of process heaps larger than 8 KiB
   costs more CPU during bursts: a synthetic burst over 20,000 processes whose heaps
   grew past 8 KiB at once was about 8 times slower on glibc and up to 13 times on musl
@@ -2017,8 +2017,10 @@ The release ships `vm.args.src`, and the start script renders it at every boot i
 copy of `vm.args.src` as it is will not do for the container image (its `-name` still
 holds `${YUZU_GW_ADVERTISE_ADDR:-...}`), and a copy of a running node's rendered
 `vm.args` freezes that node's address and cookie. Write the full file, delete the flag,
-and set `VMARGS_PATH` to it. What the start script then does depends on how the
-gateway is started (relx 4.10.0 `extended_bin`):
+and set `VMARGS_PATH` to it. The file name must have an extension, for example
+`vm.args`: a name without one, such as `gwargs`, is rendered to `gwargs.` and gets no
+`.orig`. What the start script then does depends on how the gateway is started (relx
+4.10.0 `extended_bin`):
 
 - *Container image.* `RELX_REPLACE_OS_VARS` is not set, so the file is used as it is,
   with no substitution. It must hold literal `-name` and `-setcookie` values. Mount
@@ -2048,22 +2050,24 @@ systemd package, for example (`vm.args` is the file you wrote and
 ```bash
 sudo install -d -o yuzu-gw -g yuzu-gw -m 0700 /opt/yuzu_gw/custom
 sudo install -o yuzu-gw -g yuzu-gw -m 0600 vm.args /opt/yuzu_gw/custom/vm.args
-# after the first boot, or if you keep a .src beside the file:
-sudo sh -c 'chown yuzu-gw:yuzu-gw /opt/yuzu_gw/custom/vm.args*; chmod 0600 /opt/yuzu_gw/custom/vm.args*'
+# only if you keep a .src beside the file:
+sudo install -o yuzu-gw -g yuzu-gw -m 0600 vm.args.src /opt/yuzu_gw/custom/vm.args.src
 ```
 
-The glob runs inside `sudo sh -c` because the directory is `0700` and owned by
-`yuzu-gw`, so a non-root shell cannot list it to expand `vm.args*` itself. A `.orig`
-the gateway creates on first boot is already owned by `yuzu-gw` with a mode limited by
-the unit's umask, so this step matters mainly for a copy you placed yourself, such as a
-`.src`.
+Place every file in that directory with `install` as above, and do not run `chown` or
+`chmod` as root inside it afterwards. A `.orig` the gateway creates on first boot is
+already owned by `yuzu-gw` with a mode limited by the unit's umask and needs no step;
+to tighten a mode later, run it as the owner, for example
+`sudo -u yuzu-gw chmod 0600 /opt/yuzu_gw/custom/vm.args.orig`.
 
 Then set `VMARGS_PATH=/opt/yuzu_gw/custom/vm.args`. Under systemd the unit
 (`deploy/systemd/yuzu-gateway.service`) reads `EnvironmentFile=-/etc/yuzu/gateway.env`,
 so add the line `VMARGS_PATH=/opt/yuzu_gw/custom/vm.args` there (or set
 `Environment=VMARGS_PATH=...` in a drop-in from `systemctl edit yuzu-gateway`), then
-run `sudo systemctl restart yuzu-gateway`. In a container, mount the file as a
-secret readable only by the gateway's user. Keep the file out of version control.
+run `sudo systemctl restart yuzu-gateway`. `VMARGS_PATH` is only a path, so a drop-in
+is fine for it, but never put `YUZU_GW_COOKIE` in a drop-in: drop-ins are
+world-readable. In a container, mount the file as a secret readable only by the
+gateway's user. Keep the file out of version control.
 
 An upgrade never updates that file, so it also misses flags a later release adds. If
 you see more CPU during reconnect bursts, `+MHsbct 8` is the flag tied to it; the
