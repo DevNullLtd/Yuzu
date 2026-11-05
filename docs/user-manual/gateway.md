@@ -2031,8 +2031,10 @@ gets no `.orig`. What the start script then does depends on how the gateway is s
   needs the directory to be writable. The unit allows writes only under
   `/var/log/yuzu` and `/opt/yuzu_gw`, so put the file under `/opt/yuzu_gw`, not
   `/etc/yuzu`. `${YUZU_GW_COOKIE}` and `${YUZU_GW_ADVERTISE_ADDR:-...}` are filled in
-  from the environment, as in the shipped file. Edit the `.orig` copy afterwards: a
-  change to the file itself is overwritten at the next boot.
+  from the environment, as in the shipped file. Edit the `.orig` copy afterwards, and
+  only as `yuzu-gw`, for example
+  `sudoedit -u yuzu-gw /opt/yuzu_gw/custom/vm.args.orig`: a change to the file itself
+  is overwritten at the next boot.
 - *Either.* If `<file>.src` sits beside the file, the start script renders it into
   `<file>` at every boot, whatever `RELX_REPLACE_OS_VARS` says, and the directory must
   be writable. That keeps a literal cookie out of the file you keep.
@@ -2050,16 +2052,16 @@ write every file there as `yuzu-gw`. For the systemd package, for example (`vm.a
 the file you wrote and `/opt/yuzu_gw/custom` an example directory; adjust both):
 
 ```bash
-sudo -u yuzu-gw sh -c 'umask 077 && mkdir -p /opt/yuzu_gw/custom && chmod 0700 /opt/yuzu_gw/custom && cat > /opt/yuzu_gw/custom/vm.args && chmod 0600 /opt/yuzu_gw/custom/vm.args' < vm.args
+sudo -u yuzu-gw sh -c 'umask 077 && mkdir -p /opt/yuzu_gw/custom && chmod 0700 /opt/yuzu_gw/custom && rm -f /opt/yuzu_gw/custom/vm.args && cat > /opt/yuzu_gw/custom/vm.args && chmod 0600 /opt/yuzu_gw/custom/vm.args' < vm.args
 # only if you keep a .src beside it:
-sudo -u yuzu-gw sh -c 'umask 077 && cat > /opt/yuzu_gw/custom/vm.args.src && chmod 0600 /opt/yuzu_gw/custom/vm.args.src' < vm.args.src
+sudo -u yuzu-gw sh -c 'umask 077 && rm -f /opt/yuzu_gw/custom/vm.args.src && cat > /opt/yuzu_gw/custom/vm.args.src && chmod 0600 /opt/yuzu_gw/custom/vm.args.src' < vm.args.src
 ```
 
 The `< vm.args` redirect is opened by your own shell, so the source file can stay where
 you wrote it; every file operation under `/opt/yuzu_gw` runs as `yuzu-gw`, and the new
-files are `yuzu-gw`-owned with mode `0600`. Write every file under `/opt/yuzu_gw` as
-`yuzu-gw`, as above; never run a root command (`install`, `chown`, `chmod`, `cp`) on any
-path under `/opt/yuzu_gw`. A `.orig` the gateway creates on first boot is already owned
+files are `yuzu-gw`-owned with mode `0600`. Never run a root command of any kind on any
+path under `/opt/yuzu_gw`, including an editor, `tee`, a shell redirect, `install`,
+`chown`, `chmod` or `cp`. A `.orig` the gateway creates on first boot is already owned
 by `yuzu-gw` with a mode limited by the unit's umask and needs no step; to tighten a
 mode later, run it as the owner, for example
 `sudo -u yuzu-gw chmod 0600 /opt/yuzu_gw/custom/vm.args.orig`.
@@ -2070,8 +2072,9 @@ so add the line `VMARGS_PATH=/opt/yuzu_gw/custom/vm.args` there (or set
 `Environment=VMARGS_PATH=...` in a drop-in from `systemctl edit yuzu-gateway`), then
 run `sudo systemctl restart yuzu-gateway`. `VMARGS_PATH` is only a path, so a drop-in
 is fine for it, but never put `YUZU_GW_COOKIE` in a drop-in: drop-ins are
-world-readable. Its home is `/etc/yuzu/gateway.env` (`root:yuzu-gw`, mode `0640`).
-In a container, mount the file as a secret readable only by the gateway's user. Keep the file out of version control.
+world-readable. `YUZU_GW_COOKIE` belongs in `/etc/yuzu/gateway.env` (`root:yuzu-gw`,
+mode `0640`). In a container, mount the file as a secret readable only by the
+gateway's user. Keep the file out of version control.
 
 An upgrade never updates that file, so it also misses flags a later release adds. If
 you see more CPU during reconnect bursts, `+MHsbct 8` is the flag tied to it; the
