@@ -2017,10 +2017,11 @@ The release ships `vm.args.src`, and the start script renders it at every boot i
 copy of `vm.args.src` as it is will not do for the container image (its `-name` still
 holds `${YUZU_GW_ADVERTISE_ADDR:-...}`), and a copy of a running node's rendered
 `vm.args` freezes that node's address and cookie. Write the full file, delete the flag,
-and set `VMARGS_PATH` to it. The file name must have an extension, for example
-`vm.args`: a name without one, such as `gwargs`, is rendered to `gwargs.` and gets no
-`.orig`. What the start script then does depends on how the gateway is started (relx
-4.10.0 `extended_bin`):
+and set `VMARGS_PATH` to it. Where the start script renders the file (the systemd
+package, or a `.src` beside it, both below), the file name must have an extension, for
+example `vm.args`: a name without one, such as `gwargs`, is rendered to `gwargs.` and
+gets no `.orig`. What the start script then does depends on how the gateway is started
+(relx 4.10.0 `extended_bin`):
 
 - *Container image.* `RELX_REPLACE_OS_VARS` is not set, so the file is used as it is,
   with no substitution. It must hold literal `-name` and `-setcookie` values. Mount
@@ -2043,21 +2044,24 @@ file keeps the owner and mode it already had; the unit's `UMask=0027` covers onl
 the gateway creates. Other local users could read the cookie from a file left readable.
 So the file and its `.orig` or `.src` copy must be owned by `yuzu-gw` with mode `0600`
 (or `0640`, group `yuzu-gw`). The render also needs `yuzu-gw` to own the file and its
-directory: a root-owned file makes the boot fail with a permission error. For the
-systemd package, for example (`vm.args` is the file you wrote and
-`/opt/yuzu_gw/custom` an example directory; adjust both):
+directory: a root-owned file makes the boot fail with a permission error. The packages
+give `yuzu-gw` the whole of `/opt/yuzu_gw`, so the service account controls that tree;
+write every file there as `yuzu-gw`. For the systemd package, for example (`vm.args` is
+the file you wrote and `/opt/yuzu_gw/custom` an example directory; adjust both):
 
 ```bash
-sudo install -d -o yuzu-gw -g yuzu-gw -m 0700 /opt/yuzu_gw/custom
-sudo install -o yuzu-gw -g yuzu-gw -m 0600 vm.args /opt/yuzu_gw/custom/vm.args
-# only if you keep a .src beside the file:
-sudo install -o yuzu-gw -g yuzu-gw -m 0600 vm.args.src /opt/yuzu_gw/custom/vm.args.src
+sudo -u yuzu-gw sh -c 'umask 077 && mkdir -p /opt/yuzu_gw/custom && chmod 0700 /opt/yuzu_gw/custom && cat > /opt/yuzu_gw/custom/vm.args && chmod 0600 /opt/yuzu_gw/custom/vm.args' < vm.args
+# only if you keep a .src beside it:
+sudo -u yuzu-gw sh -c 'umask 077 && cat > /opt/yuzu_gw/custom/vm.args.src && chmod 0600 /opt/yuzu_gw/custom/vm.args.src' < vm.args.src
 ```
 
-Place every file in that directory with `install` as above, and do not run `chown` or
-`chmod` as root inside it afterwards. A `.orig` the gateway creates on first boot is
-already owned by `yuzu-gw` with a mode limited by the unit's umask and needs no step;
-to tighten a mode later, run it as the owner, for example
+The `< vm.args` redirect is opened by your own shell, so the source file can stay where
+you wrote it; every file operation under `/opt/yuzu_gw` runs as `yuzu-gw`, and the new
+files are `yuzu-gw`-owned with mode `0600`. Write every file under `/opt/yuzu_gw` as
+`yuzu-gw`, as above; never run a root command (`install`, `chown`, `chmod`, `cp`) on any
+path under `/opt/yuzu_gw`. A `.orig` the gateway creates on first boot is already owned
+by `yuzu-gw` with a mode limited by the unit's umask and needs no step; to tighten a
+mode later, run it as the owner, for example
 `sudo -u yuzu-gw chmod 0600 /opt/yuzu_gw/custom/vm.args.orig`.
 
 Then set `VMARGS_PATH=/opt/yuzu_gw/custom/vm.args`. Under systemd the unit
@@ -2066,8 +2070,8 @@ so add the line `VMARGS_PATH=/opt/yuzu_gw/custom/vm.args` there (or set
 `Environment=VMARGS_PATH=...` in a drop-in from `systemctl edit yuzu-gateway`), then
 run `sudo systemctl restart yuzu-gateway`. `VMARGS_PATH` is only a path, so a drop-in
 is fine for it, but never put `YUZU_GW_COOKIE` in a drop-in: drop-ins are
-world-readable. In a container, mount the file as a secret readable only by the
-gateway's user. Keep the file out of version control.
+world-readable. Its home is `/etc/yuzu/gateway.env` (`root:yuzu-gw`, mode `0640`).
+In a container, mount the file as a secret readable only by the gateway's user. Keep the file out of version control.
 
 An upgrade never updates that file, so it also misses flags a later release adds. If
 you see more CPU during reconnect bursts, `+MHsbct 8` is the flag tied to it; the
