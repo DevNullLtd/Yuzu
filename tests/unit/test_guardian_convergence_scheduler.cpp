@@ -14,9 +14,11 @@
 #include <atomic>
 #include <memory>
 #include <chrono>
+#include <expected>
 #include <random>
 #include <string>
 #include <thread>
+#include <vector>
 
 using namespace yuzu::agent;
 
@@ -243,4 +245,119 @@ TEST_CASE("jittered returns base_ms unchanged when jitter_pct is zero",
     std::mt19937 rng{0x5eed};
     REQUIRE(sched.jittered(kGuardianServiceLaneCadenceMs, rng).count() ==
             static_cast<std::int64_t>(kGuardianServiceLaneCadenceMs));
+}
+
+// ── #5718: forced-verdict keys on the priority lane ───────────────────────────────────────
+// An Armed skip under VerdictResync::Yes marks the committed generation owed a fresh verdict and
+// invokes the pending-initial waker; the priority sweep then evaluates the key once. These cases
+// drain the rule's first verdict BEFORE the forced step, so a verdict seen afterwards is a new one.
+
+namespace {
+std::size_t drain_count_5718(GuardianSparkRuntime& rt) {
+    std::size_t n = 0;
+    rt.drain([&](const OutboxEntry& e) {
+        if (e.domain != OutboxDomain::Lifecycle)
+            ++n;
+        return SendResult::Sent;
+    });
+    return n;
+}
+// Arm one file rule, take its first verdict, and leave it Known with an empty outbox.
+void arm_known_5718(GuardianSparkRuntime& rt, const std::string& rid, const std::string& path) {
+    REQUIRE(rt.attach_rule(rid, file_spec(path), file_rule(rid), true));
+    rt.evaluate_key(spark_key(file_spec(path)), EvalReason::Initial);
+    REQUIRE(rt.pending_initial(spark_key(file_spec(path))).empty());
+    REQUIRE(drain_count_5718(rt) == 1);
+}
+std::expected<GuardianSparkRuntime::ArmOutcome, GuardianSparkRuntime::ArmError>
+resync_5718(GuardianSparkRuntime& rt, const std::string& rid, const std::string& path,
+            GuardianSparkRuntime::VerdictResync mode) {
+    return rt.attach_rule(GuardianSparkRuntime::NonWaiting{}, rid, file_spec(path), file_rule(rid),
+                          true, mode);
+}
+} // namespace
+
+TEST_CASE("#5718 case 14a: the pending-initial waker fires on a forced skip and on nothing else",
+          "[spark][convergence][5718]") {
+    auto r = std::make_shared<FakeReader>();
+    auto b = std::make_shared<FakeBackend>();
+    auto rt = std::make_shared<GuardianSparkRuntime>(r, b);
+    arm_known_5718(*rt, "f1", "/a");
+
+    std::atomic<int> wakes{0};
+    rt->set_pending_initial_waker([&wakes] { wakes.fetch_add(1); });
+    using Mode = GuardianSparkRuntime::VerdictResync;
+
+    const auto plain = resync_5718(*rt, "f1", "/a", Mode::No);
+    REQUIRE(plain.has_value());
+    CHECK(plain->skipped);
+    CHECK_FALSE(plain->verdict_forced);
+    CHECK(wakes.load() == 0); // a No skip wakes nobody
+
+    const auto forced = resync_5718(*rt, "f1", "/a", Mode::Yes);
+    REQUIRE(forced.has_value());
+    CHECK(forced->verdict_forced);
+    CHECK(wakes.load() == 1);
+    rt->set_pending_initial_waker({});
+}
+
+TEST_CASE("#5718 case 14b: a key both pending and forced is evaluated once per sweep",
+          "[spark][convergence][5718]") {
+    auto r = std::make_shared<FakeReader>();
+    auto b = std::make_shared<FakeBackend>();
+    auto rt = std::make_shared<GuardianSparkRuntime>(r, b);
+    ConvergenceScheduler sched{*rt};
+    const auto key = spark_key(file_spec("/a"));
+
+    // Armed but never evaluated (owes its first verdict), then forced as well.
+    REQUIRE(rt->attach_rule("f1", file_spec("/a"), file_rule("f1"), true));
+    REQUIRE(resync_5718(*rt, "f1", "/a", GuardianSparkRuntime::VerdictResync::Yes)->verdict_forced);
+    REQUIRE(rt->keys_with_pending_initial() == std::vector<std::string>{key});
+    REQUIRE(rt->keys_with_forced_verdict() == std::vector<std::string>{key});
+
+    const int reads = r->file_reads.load();
+    sched.sweep_pending_initial();
+    CHECK(r->file_reads.load() == reads + 1);
+    CHECK(drain_count_5718(*rt) == 1);
+
+    // A key that is only forced (Known, drained) is also swept, once, and then is done.
+    REQUIRE(resync_5718(*rt, "f1", "/a", GuardianSparkRuntime::VerdictResync::Yes)->verdict_forced);
+    REQUIRE(rt->keys_with_pending_initial().empty());
+    sched.sweep_pending_initial();
+    CHECK(r->file_reads.load() == reads + 2);
+    CHECK(drain_count_5718(*rt) == 1);
+    sched.sweep_pending_initial();
+    CHECK(r->file_reads.load() == reads + 2);
+    CHECK(drain_count_5718(*rt) == 0);
+}
+
+TEST_CASE("#5718 case 14c: a forced skip wakes the running priority lane promptly",
+          "[spark][convergence][5718][tsan]") {
+    auto r = std::make_shared<FakeReader>();
+    auto b = std::make_shared<FakeBackend>();
+    auto rt = std::make_shared<GuardianSparkRuntime>(r, b);
+    ConvergenceScheduler::Config cfg;
+    // Long cadences and poll, so ONLY the CV wake from the forced skip can service the key.
+    cfg.service_cadence_ms = 1'000'000;
+    cfg.registry_cadence_ms = 1'000'000;
+    cfg.file_cadence_ms = 1'000'000;
+    cfg.priority_poll_ms = 1'000'000;
+    cfg.jitter_pct = 0;
+    ConvergenceScheduler sched{*rt, cfg};
+    sched.start();
+
+    REQUIRE(rt->attach_rule("f1", file_spec("/a"), file_rule("f1"), true)); // wakes the lane
+    const auto key = spark_key(file_spec("/a"));
+    REQUIRE(wait_until([&] { return rt->pending_initial(key).empty(); }));
+    REQUIRE(drain_count_5718(*rt) == 1);
+
+    const int reads = r->file_reads.load();
+    const auto forced =
+        resync_5718(*rt, "f1", "/a", GuardianSparkRuntime::VerdictResync::Yes);
+    REQUIRE(forced.has_value());
+    REQUIRE(forced->verdict_forced);
+    REQUIRE(wait_until([&] { return rt->keys_with_forced_verdict().empty(); }));
+    sched.stop();
+    CHECK(r->file_reads.load() == reads + 1);
+    CHECK(drain_count_5718(*rt) == 1); // the new verdict, from the woken sweep
 }
