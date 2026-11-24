@@ -7903,9 +7903,12 @@ TEST_CASE("MCP Guardian: push_guardian_rules fans out via the SAME GuardianPushF
     ts.guaranteed_state_store_for_test = &store;
     int call_count = 0;
     std::vector<std::pair<std::string, bool>> calls; // (scope, full_sync) per call
-    ts.guardian_push_fn_for_test = [&](const std::string& scope, bool full_sync) -> int {
+    std::vector<bool> emit_verdicts_per_call;        // #5718: the third argument, per call
+    ts.guardian_push_fn_for_test = [&](const std::string& scope, bool full_sync,
+                                       bool emit_verdicts) -> int {
         ++call_count;
         calls.emplace_back(scope, full_sync);
+        emit_verdicts_per_call.push_back(emit_verdicts);
         return 3; // 3 agents reached, deterministic per call
     };
     ts.start("");
@@ -7937,6 +7940,11 @@ TEST_CASE("MCP Guardian: push_guardian_rules fans out via the SAME GuardianPushF
     CHECK(call_count == 2);
     REQUIRE(calls.size() == 2);
     CHECK(calls[0] == calls[1]); // same args both times — replaying, not converging
+    // The closure takes emit_verdicts as a third argument. Neither call asked for it, so both
+    // read false; this holds before and after the MCP tool accepts the argument.
+    REQUIRE(emit_verdicts_per_call.size() == 2);
+    CHECK_FALSE(emit_verdicts_per_call[0]);
+    CHECK_FALSE(emit_verdicts_per_call[1]);
 }
 
 TEST_CASE("MCP Guardian: push_guardian_rules maps the degraded-store sentinel to a retryable "
@@ -7948,7 +7956,7 @@ TEST_CASE("MCP Guardian: push_guardian_rules maps the degraded-store sentinel to
     mcp_seed_rule(store, "r1", "rule-one");
     McpTestServer ts;
     ts.guaranteed_state_store_for_test = &store;
-    ts.guardian_push_fn_for_test = [](const std::string&, bool) -> int { return -2; };
+    ts.guardian_push_fn_for_test = [](const std::string&, bool, bool) -> int { return -2; };
     ts.start("");
 
     auto res = ts.call(
@@ -7975,7 +7983,7 @@ TEST_CASE("MCP Guardian: push_guardian_rules denies a service-scoped token",
     McpTestServer ts;
     ts.mock_token_scope_service = "printers";
     bool push_called = false;
-    ts.guardian_push_fn_for_test = [&](const std::string&, bool) -> int {
+    ts.guardian_push_fn_for_test = [&](const std::string&, bool, bool) -> int {
         push_called = true;
         return 0;
     };

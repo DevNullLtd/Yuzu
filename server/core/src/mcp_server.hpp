@@ -748,7 +748,8 @@ public:
     /// own null-callback contract: `push_guardian_rules` degrades to ack-only
     /// with `agents:0` rather than failing (dispatch isn't wired — production
     /// always wires this; the unwired path is a test-only affordance).
-    using GuardianPushFn = std::function<int(const std::string& scope, bool full_sync)>;
+    using GuardianPushFn =
+        std::function<int(const std::string& scope, bool full_sync, bool emit_verdicts)>;
     void set_guardian_push_fn(GuardianPushFn fn) { guardian_push_fn_ = std::move(fn); }
 
     /// The fleet "Sync now" run behind `sync_hardware_software` - the SAME instance

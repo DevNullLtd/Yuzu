@@ -20945,7 +20945,9 @@ McpServer::HandlerFn McpServer::build_handler(
                 };
                 int pushed = 0;
                 if (guardian_push_fn_) {
-                    pushed = guardian_push_fn_(scope, full_sync);
+                    // #5718: the MCP twin does not yet accept emit_verdicts, so it always
+                    // passes false until its tool schema and handler gain the argument.
+                    pushed = guardian_push_fn_(scope, full_sync, /*emit_verdicts=*/false);
                     // -2 is the ADR-0038 degraded-store sentinel (distinct from -1's
                     // "unparseable scope") — a guaranteed-state read degrade must
                     // render an internal/retryable error, never the misleading

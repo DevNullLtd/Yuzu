@@ -405,6 +405,41 @@ TEST_CASE("openapi_spec_json(): GET /hardware-ci and DELETE /sle/agents state th
     CHECK(r500.find("retry_after_ms is 60000") != std::string::npos);
 }
 
+TEST_CASE("openapi_spec_json(): POST /guaranteed-state/push documents emit_verdicts in the request "
+          "and both flags in the 202 body",
+          "[openapi][5718]") {
+    json spec = json::parse(yuzu::server::openapi_spec_json(), nullptr, /*allow_exceptions=*/false);
+    REQUIRE_FALSE(spec.is_discarded());
+    const json& op = spec["paths"]["/guaranteed-state/push"]["post"];
+
+    const json& req_props =
+        op["requestBody"]["content"]["application/json"]["schema"]["properties"];
+    REQUIRE(req_props.contains("emit_verdicts"));
+    CHECK(req_props["emit_verdicts"]["type"] == "boolean");
+    CHECK(req_props["emit_verdicts"]["default"] == false);
+    const std::string desc = req_props["emit_verdicts"]["description"].get<std::string>();
+    // The cost, the never-automatic rule and the verification read are the operator-facing
+    // parts: a description that drops them reads as a free retry button.
+    CHECK(desc.find("one event per healthy rule per agent") != std::string::npos);
+    CHECK(desc.find("never sent automatically") != std::string::npos);
+    CHECK(desc.find("GET /guaranteed-state/rules/{rule_id}/status") != std::string::npos);
+    CHECK(desc.find("refused with 400") != std::string::npos);
+    // The read it names exists in the same document.
+    CHECK(spec["paths"].contains("/guaranteed-state/rules/{rule_id}/status"));
+
+    const json& data =
+        op["responses"]["202"]["content"]["application/json"]["schema"]["properties"]["data"];
+    for (const char* field : {"full_sync", "emit_verdicts"}) {
+        INFO(field);
+        REQUIRE(data["properties"].contains(field));
+        CHECK(data["properties"][field]["type"] == "boolean");
+        const auto& required = data["required"];
+        CHECK(std::find(required.begin(), required.end(), json(field)) != required.end());
+    }
+    CHECK(op["responses"]["400"]["description"].get<std::string>().find("emit_verdicts") !=
+          std::string::npos);
+}
+
 TEST_CASE("openapi_spec_json(): the strict instruction create requests are closed schemas",
           "[openapi]") {
     // The routes refuse an unknown key (build_*_from_*_body), so a schema that omits

@@ -49,6 +49,7 @@
 
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <httplib.h>
 #include <libpq-fe.h>
@@ -221,6 +222,11 @@ struct RestGsHarness {
     // Calls the wired guardian_push_fn received (POST /push's fan-out), so a test can prove a
     // refused request never reached it.
     int guardian_push_calls{0};
+    // The arguments of the LAST guardian_push_fn call (#5718), so a test can prove the route
+    // handed the fan-out the values the request carried, in the right positions.
+    std::string last_push_scope;
+    bool last_push_full_sync{false};
+    bool last_push_emit_verdicts{false};
     // What the wired guardian_push_fn returns: an agent count, -1 for an unparseable scope or
     // -2 for a degraded store the fan-out reads.
     int guardian_push_result{0};
@@ -773,8 +779,11 @@ struct RestGsHarness {
                                 return !step_up || step_up(req, res, session, action);
                             },
                             /*guardian_push_fn=*/
-                            [this](const std::string&, bool) {
+                            [this](const std::string& scope, bool full_sync, bool emit_verdicts) {
                                 ++guardian_push_calls;
+                                last_push_scope = scope;
+                                last_push_full_sync = full_sync;
+                                last_push_emit_verdicts = emit_verdicts;
                                 return guardian_push_result;
                             },
                             dex_perf_fn_,
@@ -1350,6 +1359,9 @@ TEST_CASE("REST gs.push: sanitizes scope before embedding in audit detail",
     CHECK(d.find("rules=0") != std::string::npos);
     CHECK(d.find("full_sync=false") != std::string::npos);
     CHECK(d.find("agents=") != std::string::npos);
+    // #5718: the new suffix sits at the very end, after the sanitised scope, so an injected
+    // fragment inside the scope cannot stand in for it.
+    CHECK(d.ends_with(" emit_verdicts=false"));
 }
 
 TEST_CASE("REST gs.events: filter + limit pagination", "[pg][rest][guaranteed_state][events]") {
@@ -2001,6 +2013,178 @@ TEST_CASE("REST gs.push: a failing step-up with a cross-site Origin is the step-
     REQUIRE(h.step_up_actions.size() == 1);
     CHECK(h.step_up_actions[0] == "POST /api/v1/guaranteed-state/push");
     CHECK(h.guardian_push_calls == 0);
+}
+
+// ---- #5718: emit_verdicts on POST /api/v1/guaranteed-state/push -------------------------------
+
+TEST_CASE("REST gs.push: emit_verdicts and full_sync reach the fan-out in their own positions",
+          "[pg][rest][guaranteed_state][push][5718]") {
+    RestGsHarness h;
+
+    SECTION("emit_verdicts true with full_sync false") {
+        auto res = h.sink.Post("/api/v1/guaranteed-state/push",
+                               R"({"scope":"tag:env=prod","full_sync":false,"emit_verdicts":true})");
+        REQUIRE(res);
+        CHECK(res->status == 202);
+        REQUIRE(h.guardian_push_calls == 1);
+        CHECK(h.last_push_scope == "tag:env=prod");
+        CHECK_FALSE(h.last_push_full_sync);
+        CHECK(h.last_push_emit_verdicts);
+    }
+    SECTION("full_sync true with emit_verdicts omitted") {
+        auto res = h.sink.Post("/api/v1/guaranteed-state/push", R"({"full_sync":true})");
+        REQUIRE(res);
+        CHECK(res->status == 202);
+        REQUIRE(h.guardian_push_calls == 1);
+        CHECK(h.last_push_full_sync);
+        CHECK_FALSE(h.last_push_emit_verdicts);
+    }
+    SECTION("both true") {
+        auto res = h.sink.Post("/api/v1/guaranteed-state/push",
+                               R"({"full_sync":true,"emit_verdicts":true})");
+        REQUIRE(res);
+        CHECK(res->status == 202);
+        REQUIRE(h.guardian_push_calls == 1);
+        CHECK(h.last_push_full_sync);
+        CHECK(h.last_push_emit_verdicts);
+    }
+    SECTION("an explicit false is read as false, and an empty body defaults both to false") {
+        auto res = h.sink.Post("/api/v1/guaranteed-state/push", R"({"emit_verdicts":false})");
+        REQUIRE(res);
+        CHECK(res->status == 202);
+        REQUIRE(h.guardian_push_calls == 1);
+        CHECK_FALSE(h.last_push_emit_verdicts);
+
+        auto res2 = h.sink.Post("/api/v1/guaranteed-state/push", R"({})");
+        REQUIRE(res2);
+        CHECK(res2->status == 202);
+        REQUIRE(h.guardian_push_calls == 2);
+        CHECK_FALSE(h.last_push_full_sync);
+        CHECK_FALSE(h.last_push_emit_verdicts);
+    }
+}
+
+TEST_CASE("REST gs.push: a present emit_verdicts that is not a JSON boolean is 400 with one "
+          "denied audit row and no fan-out",
+          "[pg][rest][guaranteed_state][push][5718]") {
+    RestGsHarness h;
+    const auto bad = GENERATE(as<std::string>{}, R"("true")", "1", "0", "null", "[true]",
+                              R"({"v":true})", R"("")");
+    INFO("emit_verdicts = " << bad);
+    auto res = h.sink.Post("/api/v1/guaranteed-state/push",
+                           R"({"full_sync":true,"emit_verdicts":)" + bad + "}");
+    REQUIRE(res);
+    CHECK(res->status == 400);
+    const auto j = nlohmann::json::parse(res->body, nullptr, false);
+    REQUIRE_FALSE(j.is_discarded());
+    CHECK(j["error"]["message"] == "emit_verdicts must be a JSON boolean");
+    CHECK(h.guardian_push_calls == 0);
+    REQUIRE(push_rows(h) == 1);
+    REQUIRE(h.audit_log.size() == 1);
+    CHECK(h.audit_log[0].result == "denied");
+    CHECK(h.audit_log[0].detail == "invalid emit_verdicts");
+}
+
+TEST_CASE("REST gs.push: the audit detail ends with emit_verdicts and the 202 body echoes both flags",
+          "[pg][rest][guaranteed_state][push][5718]") {
+    RestGsHarness h;
+    for (const bool emit : {true, false}) {
+        INFO("emit_verdicts " << emit);
+        h.audit_log.clear();
+        nlohmann::json push;
+        push["scope"] = "tag:env=prod";
+        push["full_sync"] = !emit; // asymmetric, so a swap of the two flags is caught
+        push["emit_verdicts"] = emit;
+        auto res = h.sink.Post("/api/v1/guaranteed-state/push", push.dump());
+        REQUIRE(res);
+        CHECK(res->status == 202);
+
+        REQUIRE(push_rows(h) == 1);
+        const auto& d = h.audit_log.back().detail;
+        CHECK(d.ends_with(std::string{" emit_verdicts="} + (emit ? "true" : "false")));
+        // The prefix SIEM parsers already read is unchanged: agents=<N> still precedes the suffix.
+        CHECK(d.find("agents=0 emit_verdicts=") != std::string::npos);
+        CHECK(d.find(std::string{"full_sync="} + (!emit ? "true" : "false")) != std::string::npos);
+
+        const auto j = nlohmann::json::parse(res->body, nullptr, false);
+        REQUIRE_FALSE(j.is_discarded());
+        const auto& data = j["data"];
+        REQUIRE(data.contains("full_sync"));
+        REQUIRE(data.contains("emit_verdicts"));
+        CHECK(data["full_sync"].is_boolean());
+        CHECK(data["emit_verdicts"].is_boolean());
+        CHECK(data["full_sync"].get<bool>() == !emit);
+        CHECK(data["emit_verdicts"].get<bool>() == emit);
+    }
+}
+
+TEST_CASE("REST gs.push: a service-scoped token is still 403 with emit_verdicts set, and the "
+          "fan-out never runs",
+          "[pg][rest][guaranteed_state][push][rbac][5718]") {
+    RestGsHarness h;
+    h.session_token_scope_service = "printers";
+    auto res = h.sink.Post("/api/v1/guaranteed-state/push", R"({"emit_verdicts":true})");
+    REQUIRE(res);
+    CHECK(res->status == 403);
+    CHECK(nlohmann::json::parse(res->body)["error"]["permission"] == "GuaranteedState:Push");
+    CHECK(h.guardian_push_calls == 0);
+    REQUIRE(h.audit_log.size() == 1);
+    CHECK(h.audit_log[0].result == "denied");
+}
+
+// Characterisation of the sibling fields (#5718). Before this change a present, wrong-typed
+// `full_sync` or `scope` made nlohmann's value() throw out of the handler. The route now answers
+// a clean 400 with a denied audit row and no fan-out, the same as emit_verdicts.
+TEST_CASE("REST gs.push: a wrong-typed full_sync or scope is a clean 400, not an exception",
+          "[pg][rest][guaranteed_state][push][5718]") {
+    RestGsHarness h;
+    std::string body;
+    std::string message;
+    SECTION("full_sync as a string") {
+        body = R"({"full_sync":"yes"})";
+        message = "full_sync must be a JSON boolean";
+    }
+    SECTION("full_sync as a number") {
+        body = R"({"full_sync":1})";
+        message = "full_sync must be a JSON boolean";
+    }
+    SECTION("full_sync as null") {
+        body = R"({"full_sync":null})";
+        message = "full_sync must be a JSON boolean";
+    }
+    SECTION("scope as a number") {
+        body = R"({"scope":7})";
+        message = "scope must be a JSON string";
+    }
+    SECTION("scope as null") {
+        body = R"({"scope":null})";
+        message = "scope must be a JSON string";
+    }
+    SECTION("scope as an array") {
+        body = R"({"scope":["tag:a"]})";
+        message = "scope must be a JSON string";
+    }
+    INFO("body = " << body);
+
+    // TestRouteSink runs the handler with no exception handler of its own, so a throw out of
+    // the handler surfaces here as `threw` (production's httplib handler would turn it into a
+    // generic server error instead).
+    std::unique_ptr<httplib::Response> res;
+    bool threw = false;
+    try {
+        res = h.sink.Post("/api/v1/guaranteed-state/push", body);
+    } catch (...) {
+        threw = true;
+    }
+    REQUIRE_FALSE(threw);
+    REQUIRE(res);
+    CHECK(res->status == 400);
+    const auto j = nlohmann::json::parse(res->body, nullptr, false);
+    REQUIRE_FALSE(j.is_discarded());
+    CHECK(j["error"]["message"] == message);
+    CHECK(h.guardian_push_calls == 0);
+    REQUIRE(push_rows(h) == 1);
+    CHECK(h.audit_log[0].result == "denied");
 }
 
 TEST_CASE("REST gs.status: returns store rule_count rollup", "[pg][rest][guaranteed_state][status]") {

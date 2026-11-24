@@ -2524,7 +2524,7 @@ const std::string& openapi_spec() {
 )json"
         R"json(
     "/guaranteed-state/push": {
-      "post": {"operationId": "postGuaranteedStatePush", "summary": "Queue a Guaranteed State rule push to agents", "tags": ["Guaranteed State"], "description": "Requires GuaranteedState:Push. Returns 202 Accepted — agent delivery is asynchronous. The server resolves the scope and delivers each in-scope agent a per-agent filtered rule set (os_target + scope_expr).", "requestBody": {"content": {"application/json": {"schema": {"type": "object", "properties": {"scope": {"type": "string", "description": "Scope DSL selector (empty = all agents)"}, "full_sync": {"type": "boolean", "default": false, "description": "true replaces the agent's rule set; false merges and does not retry a still-unresolved rule the push omits"}}}}}}, "responses": {"202": {"description": "Push queued", "content": {"application/json": {"schema": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"type": "object", "properties": {"queued": {"type": "boolean", "enum": [true]}, "rules": {"type": "integer", "description": "Rule count in the store at push time."}, "agents": {"type": "integer", "description": "Agents the push was delivered to; 0 when dispatch is not wired."}, "scope": {"type": "string", "description": "The scope expression echoed from the request; empty when none was sent."}}, "required": ["queued", "rules", "agents", "scope"]}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}}}}}, "400": {"description": "Invalid JSON body"}, "401": {"description": "MFA step-up required (stale/absent proof) — see meta.challenge_url"}, "403": {"description": "Service-scoped API token — a full_sync push is fleet-wide by nature and cannot be confined to the token's service; the single most severe instance of this confinement-gap class on this branch."}, "503": {"description": "Guaranteed-state rule store degraded or unreachable. The push is refused rather than fanned out empty; retryable (standard error envelope, retry_after_ms)"}}}
+      "post": {"operationId": "postGuaranteedStatePush", "summary": "Queue a Guaranteed State rule push to agents", "tags": ["Guaranteed State"], "description": "Requires GuaranteedState:Push. Returns 202 Accepted — agent delivery is asynchronous. The server resolves the scope and delivers each in-scope agent a per-agent filtered rule set (os_target + scope_expr).", "requestBody": {"content": {"application/json": {"schema": {"type": "object", "properties": {"scope": {"type": "string", "description": "Scope DSL selector (empty = all agents)"}, "full_sync": {"type": "boolean", "default": false, "description": "true replaces the agent's rule set; false merges and does not retry a still-unresolved rule the push omits"}, "emit_verdicts": {"type": "boolean", "default": false, "description": "true asks each agent that receives this push for a fresh verdict from every healthy rule the push would otherwise leave untouched, so a server census row lost with the server's state is written again. It costs about one event per healthy rule per agent, is never sent automatically, and is meant to be sent once rather than in a loop. Read the result with GET /guaranteed-state/rules/{rule_id}/status. A value that is present and not a boolean is refused with 400."}}}}}}, "responses": {"202": {"description": "Push queued", "content": {"application/json": {"schema": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"type": "object", "properties": {"queued": {"type": "boolean", "enum": [true]}, "rules": {"type": "integer", "description": "Rule count in the store at push time."}, "agents": {"type": "integer", "description": "Agents the push was delivered to; 0 when dispatch is not wired."}, "scope": {"type": "string", "description": "The scope expression echoed from the request; empty when none was sent."}, "full_sync": {"type": "boolean", "description": "The full_sync value the push used."}, "emit_verdicts": {"type": "boolean", "description": "The emit_verdicts value the push used."}}, "required": ["queued", "rules", "agents", "scope", "full_sync", "emit_verdicts"]}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}}}}}, "400": {"description": "Invalid JSON body, an unparseable scope expression, or a scope that is present and not a string, or a full_sync or emit_verdicts that is present and not a boolean"}, "401": {"description": "MFA step-up required (stale/absent proof) — see meta.challenge_url"}, "403": {"description": "Service-scoped API token — a full_sync push is fleet-wide by nature and cannot be confined to the token's service; the single most severe instance of this confinement-gap class on this branch."}, "503": {"description": "Guaranteed-state rule store degraded or unreachable. The push is refused rather than fanned out empty; retryable (standard error envelope, retry_after_ms)"}}}
     })json"
         // Split here (MSVC C2026 16,380-byte cap): keeps the segment above under the
         // 16,000-byte working ceiling. Byte-identical emit, as for the split above.
@@ -19151,8 +19151,44 @@ void RestApiV1::register_routes(
         }
         if (body.is_null())
             body = nlohmann::json::object();
-        std::string scope = body.value("scope", std::string{""});
-        bool full_sync = body.value("full_sync", false);
+        // A present field of the wrong JSON type is a 400 with a denied audit row, never an
+        // exception out of the handler: nlohmann's value() throws type_error on a present,
+        // wrong-typed member (pinned by the [5718] case on this route). scope and full_sync
+        // are checked the same way as the new emit_verdicts, in the order they are read.
+        const auto refuse_field = [&](const char* message, const char* audit_detail) {
+            res.status = 400;
+            res.set_content(detail::a4_error(res, message), "application/json");
+            audit_fn(req, "guaranteed_state.push", "denied", "GuaranteedState", "", audit_detail);
+        };
+        std::string scope;
+        if (const auto it = body.find("scope"); it != body.end()) {
+            if (!it->is_string()) {
+                refuse_field("scope must be a JSON string", "invalid scope type");
+                return;
+            }
+            scope = it->get<std::string>();
+        }
+        bool full_sync = false;
+        if (const auto it = body.find("full_sync"); it != body.end()) {
+            if (!it->is_boolean()) {
+                refuse_field("full_sync must be a JSON boolean", "invalid full_sync");
+                return;
+            }
+            full_sync = it->get<bool>();
+        }
+        // #5718: emit_verdicts asks each agent for a fresh verdict from every healthy,
+        // unchanged rule (a census resync). It is operator-only (this route, and the MCP twin
+        // once its tool accepts it; a Baseline deploy or delete never sets it) and is refused
+        // when present and not a
+        // JSON boolean, rather than read as false, so a typo cannot silently skip the resync.
+        bool emit_verdicts = false;
+        if (const auto it = body.find("emit_verdicts"); it != body.end()) {
+            if (!it->is_boolean()) {
+                refuse_field("emit_verdicts must be a JSON boolean", "invalid emit_verdicts");
+                return;
+            }
+            emit_verdicts = it->get<bool>();
+        }
         const auto rule_count = guaranteed_state_store->rule_count();
         // Sanitize scope before embedding in the audit detail: operators
         // with GuaranteedState:Push can otherwise post a scope containing
@@ -19192,7 +19228,7 @@ void RestApiV1::register_routes(
         // in `detail` to preserve the SIEM join semantics.
         int pushed = 0;
         if (guardian_push_fn) {
-            pushed = guardian_push_fn(scope, full_sync);
+            pushed = guardian_push_fn(scope, full_sync, emit_verdicts);
             // -2 is the ADR-0038 degraded-store sentinel (distinct from -1's
             // "unparseable scope") — a guaranteed-state read degrade must render
             // 503, never the misleading 400 "invalid scope expression".
@@ -19224,13 +19260,16 @@ void RestApiV1::register_routes(
         audit_fn(req, "guaranteed_state.push", "success", "GuaranteedState", "",
                  "rules=" + std::to_string(rule_count) + " full_sync=" +
                      (full_sync ? "true" : "false") + " scope=\"" + sanitize_audit_string(scope) +
-                     "\" agents=" + std::to_string(pushed));
+                     "\" agents=" + std::to_string(pushed) +
+                     " emit_verdicts=" + (emit_verdicts ? "true" : "false"));
         res.status = 202;
         res.set_content(ok_json(JObj()
                                     .add("queued", true)
                                     .add("rules", static_cast<int64_t>(rule_count))
                                     .add("agents", static_cast<int64_t>(pushed))
                                     .add("scope", scope)
+                                    .add("full_sync", full_sync)
+                                    .add("emit_verdicts", emit_verdicts)
                                     .str()),
                         "application/json");
     });

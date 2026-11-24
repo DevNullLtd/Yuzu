@@ -7228,6 +7228,21 @@ public:
                               "by exception rather than through its normal degraded path",
                               "counter");
             metrics_.counter("yuzu_server_guardian_reconcile_exceptions_total");
+            // #5718: one increment per agent a Guardian push was dispatched to. The `reason` set
+            // is closed (guardian::kGuardianPushDispatchReasons), so every value is pre-seeded
+            // to 0, including the two that predate #5718. No alert rule is attached to this
+            // family: census_resync is operator-initiated, and the heartbeat reconcile (which
+            // counts here under reason=reconcile) has its own outcome family above.
+            metrics_.describe("yuzu_server_guardian_pushes_dispatched_total",
+                              "Guardian pushes dispatched to an agent, by reason: policy_change "
+                              "(a push without emit_verdicts: an operator push, or a Baseline "
+                              "deploy or delete), reconcile (heartbeat re-push), census_resync "
+                              "(operator push with emit_verdicts, which asks the agent for a "
+                              "fresh verdict from every healthy rule)",
+                              "counter");
+            for (const char* reason : guardian::kGuardianPushDispatchReasons)
+                metrics_.counter("yuzu_server_guardian_pushes_dispatched_total",
+                                 {{"reason", reason}});
             metrics_.describe("yuzu_server_guardian_reconcile_duration_seconds",
                               "Wall time of an ADMITTED Guardian heartbeat reconcile (from "
                               "admission to every exit, including aborted ones); the sizing "
@@ -21047,9 +21062,12 @@ private:
             // Baseline deploy / delete of a deployed Baseline push via the same fan-out the
             // REST endpoint uses. guardian_push_fn_ is assigned just below during
             // REST wiring; this lambda reads it when called (runtime), never at
-            // registration time, so the ordering is fine.
+            // registration time, so the ordering is fine. The third argument is the plain
+            // literal `false` (#5718: emit_verdicts is an operator-only flag), so a Baseline
+            // deploy or delete cannot ask an agent for verdicts; the lexical gate pins the
+            // literal.
             [this](const std::string& scope, bool full_sync) -> int {
-                return guardian_push_fn_ ? guardian_push_fn_(scope, full_sync) : -1;
+                return guardian_push_fn_ ? guardian_push_fn_(scope, full_sync, false) : -1;
             },
             &metrics_, // #4252 — platform-support-matrix-stale counter
             step_up_fn); // Guard edit/delete twins: same MFA step-up as the REST PUT/DELETE
@@ -24516,7 +24534,11 @@ private:
             // Also stored into guardian_push_fn_ (member) so baseline deploy / delete of a
             // deployed Baseline push via this exact fan-out. The parenthesised assignment
             // yields the assigned std::function, which is what gets passed here by value.
-            (guardian_push_fn_ = [this](const std::string& scope, bool full_sync) -> int {
+            // `emit_verdicts` (#5718) asks each agent for a fresh verdict from every healthy,
+            // unchanged rule; only the operator push twins pass it through (REST today, MCP
+            // once its tool accepts the argument), and the dashboard wrapper above passes false.
+            (guardian_push_fn_ = [this](const std::string& scope, bool full_sync,
+                                        bool emit_verdicts) -> int {
                 if (!guaranteed_state_store_)
                     return 0;
                 // Parse an explicit scope FIRST. It is a pure check (no store read), and an
@@ -24689,10 +24711,10 @@ private:
                 for (const auto& aid : targets) {
                     auto sess = registry_.get_session(aid);
                     const std::string agent_os = sess ? sess->os : std::string{};
-                    auto push = guardian::build_agent_push(
+                    auto push = guardian::build_operator_push(
                         rules, agent_os,
                         [&](const std::string& expr) { return agent_in_scope(aid, expr); },
-                        full_sync, generation, &metrics_);
+                        full_sync, generation, emit_verdicts, &metrics_);
 
                     // Unique per push (random suffix) so two pushes in the same second
                     // can't collide on the agent's replay-dedup set (hp-F2/cons-S1).
@@ -24719,7 +24741,7 @@ private:
                         ++sent;
                         metrics_
                             .counter("yuzu_server_guardian_pushes_dispatched_total",
-                                     {{"reason", "policy_change"}})
+                                     {{"reason", guardian::push_dispatch_reason(emit_verdicts)}})
                             .increment();
                     }
                 }
@@ -26456,7 +26478,10 @@ private:
     // configured" (REST maps this to 503, distinctly from -1's 400). The two
     // guardian_routes.cpp call sites (baseline deploy and delete) do not need to distinguish
     // -1 from -2 — both already collapse to "push not wired/failed" there.
-    std::function<int(const std::string&, bool)> guardian_push_fn_;
+    // Parameters: (scope, full_sync, emit_verdicts). emit_verdicts (#5718) is per push and never
+    // persisted; the dashboard wrapper passes the literal false, only the operator push twins
+    // pass it through (REST today, MCP once its tool accepts the argument).
+    std::function<int(const std::string&, bool, bool)> guardian_push_fn_;
 
     // Guardian heartbeat-reconcile admission (#1209 hardening: sec-MED1 / perf-S1 / perf-S2,
     // then #5513). Without it, a lagging (or hostile, tight-looping) agent turns EVERY

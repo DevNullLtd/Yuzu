@@ -344,7 +344,11 @@ public:
     /// in-scope agents, build the GuaranteedStatePush from the store, and deliver via
     /// the agent dispatch path. Returns the number of agents pushed to, or -1 on an
     /// invalid scope expression. Injected from server.cpp where the registry/scope live.
-    using GuardianPushFn = std::function<int(const std::string& scope, bool full_sync)>;
+    /// `emit_verdicts` (#5718) is the per-push census-resync flag: it asks each agent for a
+    /// fresh verdict from every healthy, unchanged rule. It rides GuaranteedStatePush field 4
+    /// and is never persisted.
+    using GuardianPushFn =
+        std::function<int(const std::string& scope, bool full_sync, bool emit_verdicts)>;
     // ADR-0031 WS-A4 (fifth family): the former `DexFleetFn` register_routes
     // param is RETIRED. The DEX read handlers now route through the `DexApi`
     // seam, which obtains the fleet denominator via its OWN FleetFn (wired into

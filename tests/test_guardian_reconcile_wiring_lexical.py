@@ -14,11 +14,11 @@ the behavioural guard and this gate is the cheap tripwire that stays beside it):
 
   FLOW = the body of `void run(` in server/core/src/guardian_reconcile_flow.hpp (comments
   removed, string-literal contents reduced to [A-Za-z0-9_], whitespace collapsed): invariants
-  a-h, j-o, r, s, w below.
+  a-h, j-o, r, s, w, ad below.
   WIRING = server.cpp: the `set_guardian_reconcile_fn(` call, the `GuardianReconcileFlowDeps`
   construction feeding it, the maintenance tick, the cache-invalidation wrapper, the two stores'
   post-mutation hooks, the push fan-out and the member declaration order: invariants i, o
-  (second half), p, q, t, u, v, x, y, z, aa.
+  (second half), p, q, t, u, v, x, y, z, aa, ab, ac.
   WRITERS = server/core/src/baseline_store.cpp: the BaselineStore writer guard, "bw" below.
 
 LETTERS. "p" names two invariants over server.cpp, "p (invalidation)" (the fan-out invalidates) and
@@ -207,8 +207,22 @@ Invariants over the WIRING (server.cpp):
      comes BEFORE the generation read (`current_policy_generation(`): an invalid-scope push must
      not withhold in-flight reconciles, and the fan-out order stays safe.
      The callable handed to `GuardianRoutes` is pinned too: it is exactly
-     `guardian_push_fn_ ? guardian_push_fn_(scope, full_sync) : -1`, so an unwired push reads as
-     -1 ("not wired or failed") and never as -2 ("a store read degraded").
+     `guardian_push_fn_ ? guardian_push_fn_(scope, full_sync, false) : -1`, so an unwired push reads as
+     -1 ("not wired or failed") and never as -2 ("a store read degraded"). The third argument is the
+     PLAIN literal `false` (#5718): a Baseline deploy or delete can never ask an agent for verdicts,
+     so `true` or any identifier there is red. (The gate strips comments, so the literal must be code.)
+  ab. The `emit_verdicts` flag (#5718) reaches the wire through ONE builder call. The
+     `guardian_push_fn_` lambda declares `bool emit_verdicts`, calls `guardian::build_operator_push(`
+     exactly once with its arguments ending `full_sync, generation, emit_verdicts, &metrics_`, never
+     calls `build_agent_push(` (which cannot write the field), and labels the dispatched counter
+     `reason` with `guardian::push_dispatch_reason(emit_verdicts)`, so a flagged push counts only as
+     `census_resync`. Extend that call, never add a second builder call.
+  ac. `yuzu_server_guardian_pushes_dispatched_total` is pre-seeded to 0 for EVERY value of
+     `guardian::kGuardianPushDispatchReasons` by one loop in server.cpp, not under a constant-false
+     `if` (the family has a closed `reason` set, docs/observability-conventions.md).
+  ad. (FLOW) The heartbeat reconcile flow body contains neither `emit_verdicts` nor
+     `build_operator_push`: the reconcile re-push is a plain `build_agent_push` and can never carry
+     the census-resync flag.
 
 Invariants over the WRITERS (baseline_store.cpp):
 
@@ -491,6 +505,11 @@ def flow_problems(src):
     if decide and shed_body is not None and not (
             re.search(r"\bShedCause::InFlightCap\b", shed_body) and re.search(r"\bshed_cause\b", shed_body)):
         out.append("the Shed case no longer words its log by shed_cause (k)")
+
+    # (ad) the reconcile re-push can never carry the census-resync flag.
+    if re.search(r"\bemit_verdicts\b|\bbuild_operator_push\b", b):
+        out.append("the reconcile flow mentions emit_verdicts or build_operator_push: the heartbeat re-push must "
+                   "stay a plain build_agent_push and never carry the census-resync flag (ad)")
 
     # (l) the push is labelled with the FRESH generation.
     fresh_read = re.search(r"guardian_generation_cache_\.get_fresh\(\)", b)
@@ -993,6 +1012,40 @@ def problems(src):
         if calls and gen_read and not calls[-1].start() < gen_read.start():
             out.append("the guardian_push_fn_ cache invalidation no longer comes BEFORE the generation read (y)")
 
+    # (ab) the census-resync flag reaches the wire through ONE operator-push builder call.
+    if push_body is not None:
+        if not re.search(r"\bbool emit_verdicts\b", push_fn.group(0)):
+            out.append("the guardian_push_fn_ lambda no longer declares `bool emit_verdicts` (ab)")
+        op_calls = list(re.finditer(r"\bguardian::build_operator_push\(", push_body))
+        if len(op_calls) != 1:
+            out.append("guardian_push_fn_ no longer calls guardian::build_operator_push( exactly once (ab)")
+        else:
+            op_end = match_close(push_body, op_calls[0].end() - 1, "(", ")")
+            op_args = "" if op_end < 0 else push_body[op_calls[0].end():op_end]
+            if not re.search(r"full_sync, ?generation, ?emit_verdicts, ?& ?metrics_ ?$", op_args.strip()):
+                out.append("the guardian::build_operator_push( call no longer ends `full_sync, generation, "
+                           "emit_verdicts, &metrics_` (ab)")
+        if re.search(r"\bbuild_agent_push\(", push_body):
+            out.append("guardian_push_fn_ calls build_agent_push( again, which can never write the "
+                       "emit_verdicts wire field (ab)")
+        if not re.search(r'\.counter\( ?"yuzu_server_guardian_pushes_dispatched_total", ?\{ ?\{ ?"reason", ?'
+                         r"guardian::push_dispatch_reason\( ?emit_verdicts ?\) ?\} ?\} ?\) ?\. ?increment\( ?\)", push_body):
+            out.append("the pushes_dispatched counter is no longer labelled "
+                       "`reason` = guardian::push_dispatch_reason(emit_verdicts) (ab)")
+        if len(re.findall(r'"yuzu_server_guardian_pushes_dispatched_total"', push_body)) != 1:
+            out.append("guardian_push_fn_ no longer names yuzu_server_guardian_pushes_dispatched_total exactly once: "
+                       "a flagged push counts only as census_resync, never also under another reason (ab)")
+
+    # (ac) the closed `reason` set is pre-seeded to 0 by one loop.
+    seeds = [m.start() for m in re.finditer(
+        r"\bfor ?\( ?(?:const )?(?:auto ?&?|char ?\*) ?(\w+) ?: ?guardian::kGuardianPushDispatchReasons ?\) ?\{? ?"
+        r'metrics_ ?\. ?counter\( ?"yuzu_server_guardian_pushes_dispatched_total", ?\{ ?\{ ?"reason", ?\1 ?\} ?\} ?\) ?;', t)]
+    if len(seeds) != 1:
+        out.append("yuzu_server_guardian_pushes_dispatched_total is no longer pre-seeded exactly once by a loop over "
+                   "guardian::kGuardianPushDispatchReasons (ac)")
+    elif under_dead_condition(t, braces, seeds[0]):
+        out.append("the yuzu_server_guardian_pushes_dispatched_total pre-seed loop sits under a dead condition (ac)")
+
     # (v)/(x) the two post-mutation hooks: each wired exactly once, with a lambda that does nothing but call the
     # wrapper, not under a dead condition; and cleared again at stop() time.
     for setter, what, letter in (("set_on_rule_mutation", "GuaranteedStateStore::set_on_rule_mutation", "(v)"),
@@ -1034,11 +1087,12 @@ def problems(src):
     # (y) the dashboard (GuardianRoutes) push callable reports "push not wired" as -1, never -2: -2
     # means "a store read degraded", and the routes audit and toast the two differently.
     dash = re.findall(r"\[this\] ?\( ?const std::string& scope, ?bool full_sync ?\) ?-> ?int ?\{ ?"
-                      r"return guardian_push_fn_ ?\? ?guardian_push_fn_\( ?scope, ?full_sync ?\) ?: ?-1 ?; ?\}", t)
+                      r"return guardian_push_fn_ ?\? ?guardian_push_fn_\( ?scope, ?full_sync, ?false ?\) ?: ?-1 ?; ?\}", t)
     if len(dash) != 1:
         out.append("the GuardianRoutes push callable is no longer exactly "
-                   "`[this](scope, full_sync) -> int { return guardian_push_fn_ ? guardian_push_fn_(scope, full_sync) : -1; }` (y)")
-    if re.search(r"guardian_push_fn_\( ?scope, ?full_sync ?\) ?: ?-2", t):
+                   "`[this](scope, full_sync) -> int { return guardian_push_fn_ ? guardian_push_fn_(scope, full_sync, false) : -1; }` "
+                   "(the third argument must be the plain literal false) (y)")
+    if re.search(r"guardian_push_fn_\( ?scope, ?full_sync(?:, ?\w+)? ?\) ?: ?-2", t):
         out.append("a push callable returns -2 (a degraded store read) when guardian_push_fn_ is unset: "
                    "unset must be -1 (y)")
 
@@ -1420,7 +1474,7 @@ MUTATIONS += [
 ]
 
 # Invariants that live in server.cpp; every other lettered entry above mutates the flow header.
-SERVER_LETTERS = ("(i)", "(p)", "(q)", "(v)", "(x)", "(y)", "(z)")
+SERVER_LETTERS = ("(i)", "(p)", "(q)", "(v)", "(x)", "(y)", "(z)", "(ab)", "(ac)")
 # (aa) is over server.cpp too, but it is checked by declaration_order_problems alone (not part of
 # problems()), in the light half, so its mutations (ORDER_MUTATIONS, below) stay out of this
 # lettered list and out of the heavy full-problems() sweep.
@@ -1530,11 +1584,21 @@ MUTATIONS += [
      _sub('metrics_.counter("yuzu_server_guardian_reconcile_exceptions_total");',
           'if (false) metrics_.counter("yuzu_server_guardian_reconcile_exceptions_total");'), "(x)"),
     ("dashboard push callable reports an unwired push as -2",
-     _wsub("guardian_push_fn_ ? guardian_push_fn_(scope, full_sync) : -1;",
-           "guardian_push_fn_ ? guardian_push_fn_(scope, full_sync) : -2;"), "(y)"),
+     _wsub("guardian_push_fn_ ? guardian_push_fn_(scope, full_sync, false) : -1;",
+           "guardian_push_fn_ ? guardian_push_fn_(scope, full_sync, false) : -2;"), "(y)"),
     ("dashboard push callable no longer falls back when unwired",
-     _wsub("guardian_push_fn_ ? guardian_push_fn_(scope, full_sync) : -1;",
-           "guardian_push_fn_(scope, full_sync);"), "(y)"),
+     _wsub("guardian_push_fn_ ? guardian_push_fn_(scope, full_sync, false) : -1;",
+           "guardian_push_fn_(scope, full_sync, false);"), "(y)"),
+    # #5718: no dashboard path can set the flag.
+    ("dashboard push callable passes true for emit_verdicts",
+     _wsub("guardian_push_fn_ ? guardian_push_fn_(scope, full_sync, false) : -1;",
+           "guardian_push_fn_ ? guardian_push_fn_(scope, full_sync, true) : -1;"), "(y)"),
+    ("dashboard push callable passes an identifier for emit_verdicts",
+     _wsub("guardian_push_fn_ ? guardian_push_fn_(scope, full_sync, false) : -1;",
+           "guardian_push_fn_ ? guardian_push_fn_(scope, full_sync, full_sync) : -1;"), "(y)"),
+    ("dashboard push callable drops the emit_verdicts argument",
+     _wsub("guardian_push_fn_ ? guardian_push_fn_(scope, full_sync, false) : -1;",
+           "guardian_push_fn_ ? guardian_push_fn_(scope, full_sync) : -1;"), "(y)"),
     # (p)/(y) the fan-out
     ("push fan-out stops dropping the caches", _sub(PUSH_ANCHOR, "                const auto now_s"), "(p)"),
     ("push fan-out repeats the pair instead of calling the wrapper",
@@ -1555,6 +1619,46 @@ MUTATIONS += [
      _sub("if (!scope.empty() && !(scope.starts_with(\"group:\") && mgmt_group_store_)) {", "if (!scope.empty()) {"), "(y)"),
     ("hoisted scope parse always runs (an empty scope would be refused)",
      _sub("if (!scope.empty() && !(scope.starts_with(\"group:\") && mgmt_group_store_)) {", "if (true) {"), "(y)"),
+]
+
+# (ab)/(ac)/(ad) #5718: the census-resync flag has one builder call, one counter label, one seed
+# loop, and the heartbeat reconcile flow cannot reach any of it.
+_PUSH_REASON_COUNTER = '{{"reason", guardian::push_dispatch_reason(emit_verdicts)}})'
+_PUSH_REASON_SEED = (r"for \(const char\* reason : guardian::kGuardianPushDispatchReasons\)\s*"
+                     r"metrics_\.counter\(\s*\"yuzu_server_guardian_pushes_dispatched_total\",\s*"
+                     r"\{\{\"reason\", reason\}\}\);")
+MUTATIONS += [
+    ("push fan-out builds the push with build_agent_push (it can never write the flag)",
+     _sub("guardian::build_operator_push(", "guardian::build_agent_push("), "(ab)"),
+    ("push fan-out ignores its emit_verdicts argument in the builder call",
+     _wsub("full_sync, generation, emit_verdicts, &metrics_);", "full_sync, generation, false, &metrics_);"), "(ab)"),
+    ("push fan-out swaps the two adjacent bool arguments",
+     _wsub("full_sync, generation, emit_verdicts, &metrics_);", "emit_verdicts, generation, full_sync, &metrics_);"), "(ab)"),
+    ("push fan-out labels every push policy_change again",
+     _wsub(_PUSH_REASON_COUNTER, '{{"reason", "policy_change"}})'), "(ab)"),
+    ("push fan-out labels a flagged push census_resync AND counts it a second time",
+     _after("guardian_push_fn_ = [this]", "++sent;",
+            "++sent; metrics_.counter(\"yuzu_server_guardian_pushes_dispatched_total\", {{\"reason\", \"policy_change\"}}).increment();"),
+     "(ab)"),
+    ("push fan-out makes a second operator-push builder call",
+     _after("guardian_push_fn_ = [this]", "++sent;",
+            "++sent; (void)guardian::build_operator_push(rules, agent_os, nullptr, full_sync, generation, emit_verdicts, &metrics_);"),
+     "(ab)"),
+    ("push fan-out lambda stops declaring emit_verdicts",
+     _resub(r"bool emit_verdicts\) -> int \{", "bool other_flag) -> int {"), "(ab)"),
+    ("pushes_dispatched pre-seed loop removed", _resub(_PUSH_REASON_SEED, "(void)0;"), "(ac)"),
+    ("pushes_dispatched pre-seed loop under if (false)",
+     _resub("(" + _PUSH_REASON_SEED + ")", r"if (false) \1"), "(ac)"),
+    ("pushes_dispatched pre-seed loop seeds only the pre-existing label",
+     _sub("reason : guardian::kGuardianPushDispatchReasons)", 'reason : std::array<const char*, 1>{"policy_change"})'), "(ac)"),
+]
+
+# (ad) over the FLOW header: the reconcile re-push stays a plain build_agent_push.
+MUTATIONS += [
+    ("reconcile flow builds its push with build_operator_push",
+     _sub("auto push = guardian::build_agent_push(", "auto push = guardian::build_operator_push("), "(ad)"),
+    ("reconcile flow declares an emit_verdicts of its own",
+     _sub("bool scope_degraded = false;", "bool scope_degraded = false; const bool emit_verdicts = true;"), "(ad)"),
 ]
 
 # (s) the delivered-push branch.
@@ -1767,6 +1871,10 @@ BENIGN_FLOW = [
 ]
 
 BENIGN_FLOW += [
+    ("(ad) a comment and a string that merely mention emit_verdicts and build_operator_push",
+     _sub("bool scope_degraded = false;",
+          'bool scope_degraded = false; // never emit_verdicts, never build_operator_push(\n'
+          ' const char* note = "emit_verdicts build_operator_push";')),
     # (w) tolerated spellings of the epoch pin: they do not change what it does.
     ("(w) bundle_epoch spelled with std::uint64_t and a this-> prefix",
      _sub(EPOCH_READ, "const std::uint64_t bundle_epoch = this->guardian_rule_bundle_cache_.epoch();")),
@@ -1779,6 +1887,10 @@ BENIGN_FLOW += [
 ]
 
 BENIGN_SERVER = [
+    # (ab)/(ac) a comment or string that merely mentions the tokens neither trips nor satisfies them.
+    ("(ab) a comment mentions build_agent_push( and a string mentions the seed loop",
+     _after("guardian_push_fn_ = [this]", "++sent;",
+            '++sent; // build_agent_push( never writes emit_verdicts\n const char* note = "kGuardianPushDispatchReasons";')),
     # (u) exact bodies must accept reflow and comments, only values matter.
     ("scope dependency call re-wrapped, one argument per line",
      _wafter(FLOW_CTOR, "evaluate_scope_for_agent(agent_id, expr, tag_store_.get(), custom_properties_store_.get());",
@@ -2027,8 +2139,8 @@ class GuardianReconcileWiringLexical(unittest.TestCase):
         # added to exactly one of them by hand (this test is red until it is), which is what stops a
         # mutation being run against the wrong file or silently skipped.
         flow_set = {"(a)", "(b)", "(c)", "(d)", "(e)", "(f)", "(g)", "(h)", "(j)", "(k)", "(l)", "(m)",
-                    "(n)", "(o)", "(r)", "(s)", "(w)"}
-        server_set = {"(i)", "(p)", "(q)", "(v)", "(x)", "(y)", "(z)"}
+                    "(n)", "(o)", "(r)", "(s)", "(w)", "(ad)"}
+        server_set = {"(i)", "(p)", "(q)", "(v)", "(x)", "(y)", "(z)", "(ab)", "(ac)"}
         self.assertEqual(flow_set & server_set, set())
         self.assertEqual({m[2] for m in MUTATIONS}, flow_set | server_set)
         self.assertEqual({m[2] for m in FLOW_MUTATIONS}, flow_set)
