@@ -8467,13 +8467,29 @@ TEST_CASE("MCP #5718: push_guardian_rules advertises emit_verdicts in both schem
                     "not made\" means nothing was dispatched and may be retried after "
                     "retry_after_ms (retryable), unlike -32602 (terminal).") != std::string::npos);
     CHECK(desc.find("never retry blindly") != std::string::npos); // the retry warning
-    // A repeat sends a fresh burst, but overlapping repeats and still-undrained verdicts for the
-    // same rule coalesce (a boolean owed bit plus per-(domain, rule_id) outbox coalescing): N
-    // calls can produce fewer than N bursts, never zero. The old "whole burst" wording claimed
-    // every repeat re-sends everything, which the engine does not do.
-    CHECK(desc.find("repeats that overlap an in-flight pass, and verdicts still undrained in the "
-                    "outbox for the same rule, coalesce, so N calls can produce fewer than N "
-                    "bursts but never zero") != std::string::npos);
+    // A repeat sends a fresh burst, but overlapping repeats and still-waiting verdicts for the
+    // same rule and kind coalesce (a boolean owed mark per rule plus per-(domain, rule_id) send
+    // queue coalescing): on an agent that honours the flag, N calls can produce fewer than N
+    // bursts, never zero. The "never zero" half is only true for such an agent, so the text says
+    // so. The old "whole burst" wording claimed every repeat re-sends everything, which the
+    // engine does not do. Plain words: the agent's send queue, not the internal word "outbox".
+    CHECK(desc.find("repeats that overlap an in-flight pass, and verdicts still waiting in the "
+                    "agent's send queue for the same rule and verdict kind, coalesce, so on an "
+                    "agent that honours the flag N calls can produce fewer than N bursts but "
+                    "never zero") != std::string::npos);
+    CHECK(desc.find("outbox") == std::string::npos);
+    CHECK(desc.find("undrained") == std::string::npos);
+    // The retry warning appears once, where it is tied to its reason (a repeat sends a fresh
+    // burst), not twice.
+    {
+        std::size_t blind = 0;
+        for (auto at = desc.find("retry blindly"); at != std::string::npos;
+             at = desc.find("retry blindly", at + 1))
+            ++blind;
+        CHECK(blind == 1);
+    }
+    CHECK(desc.find("not safe to retry") == std::string::npos);
+    CHECK(desc.size() < 4096);
     CHECK(desc.find("a repeat sends a fresh burst") != std::string::npos);
     CHECK(desc.find("whole burst") == std::string::npos);
     CHECK(desc.find("whole verdict burst") == std::string::npos);
