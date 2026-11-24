@@ -6,7 +6,7 @@ Range: `origin/dev..HEAD` (branch `feat/5718-census-resync-emit-verdicts`). The 
 - Series B, the malformed-at-boot tag (#8019): `f0e7047591`, `e234ddde39`.
 - Documentation of both series: `ba3f121e2b`.
 - The governance fix round, which follows the first full governance run over the 9 commits above: `fcc5550a17`, `23bac0d646`, `b880fef574`, `3478a23f1c`, `20c0f62339`, `e7eb2685a7`, `2a0c9de56b`, `9d73cd1f95`, `550ea6b54c`, and the documentation commits of that round `c4b9946974`, `a2a46ec8d7`, `1df6fecf32`, `5b3c66f6b2`, `fe3e3941e7`, `ba1eb2918d`, `84456c4359`, and `93f4c90fbc` (a server text change).
-- Governance fix round 2, which follows the Gate 8 re-review of the round above: `a84a64e07f`, `57f19879f2`, `33d4f25e20`, `dc2bf07a64`, `5d00d3079d`, `914e6e52ba`, and the commits of the same round that follow them. The commit that updates this ledger, and any later one, is not named here: `git log origin/dev..HEAD` is the authority, and this list is a convenience that is only as current as its last edit.
+- Governance fix round 2, which follows the Gate 8 re-review of the round above, and the later rounds, listed mechanically from `git log --reverse origin/dev..HEAD` minus every hash named above: `a84a64e07f`, `57f19879f2`, `33d4f25e20`, `dc2bf07a64`, `5d00d3079d`, `914e6e52ba`, `528385c4aa`, `b5ca20305e`, `9e41ec80a3`, `9419e79384`. The commit that updates this ledger, and any later one, is not named here: `git log origin/dev..HEAD` is the authority, and this list is a convenience that is only as current as its last edit.
 
 Authorship. Drafted by the documentation junior of the authoring session (the same model family and session as the code), from the committed diff and a re-read of the code it describes. It is NOT independent of the authoring session. The governance run's review findings are recorded in the run ledger fragment of that run (a `governance.d/*.jsonl` file beside this one; it did not exist when this ledger was updated), not in this document. Every figure marked ESTIMATE is reasoned from the code, not measured.
 
@@ -87,6 +87,39 @@ Test code adds Catch2 locals and the one test-only thread of `HeldRead5718` (see
 
 ## Sanitizer coverage needed
 
-- ThreadSanitizer: the new bits are read and written under `registry_mu_` from three threads (the apply thread, the priority thread and an evaluation thread); run the `[5718]` agent cases under TSan (the nightly Tier 3 run is the standing evidence if no local TSan tree exists). No TSan run is recorded for this ledger.
+- ThreadSanitizer: the new bits are read and written under `registry_mu_` from three threads (the apply thread, the priority thread and an evaluation thread); run the `[5718]` agent cases under TSan (the nightly Tier 3 run is the standing evidence if no local TSan tree exists). A local agent-only TSan run at the tip is recorded under "Validation at tip" below; the server was not TSan-built.
 - A default no-Postgres run proves none of the `[pg]` pins (the census pins on `guardian_agent_rule_status`, and the MCP push cases that use the Postgres fixture): each reports SKIPPED through `YUZU_REQUIRE_PG_DB_TPL` without a DSN, which is a visible skip and not a pass.
-- The fix round adds no new production cross-thread state; the per-key firewall changes only what a throw does on the existing priority thread. The only new cross-thread state is test-only: `HeldRead5718` in `tests/unit/test_guardian_spark_runtime.cpp` shares a mutex, a condition variable and two flags between the test thread and one `std::thread` that runs `evaluate_key` while the reader is held. No TSan run is recorded for it either.
+- The fix round adds no new production cross-thread state; the per-key firewall changes only what a throw does on the existing priority thread. The only new cross-thread state is test-only: `HeldRead5718` in `tests/unit/test_guardian_spark_runtime.cpp` shares a mutex, a condition variable and two flags between the test thread and one `std::thread` that runs `evaluate_key` while the reader is held. The TSan run recorded under "Validation at tip" covers it.
+
+## Validation at tip
+
+Recorded facts from the authoring session, at tip `9e41ec80a3` (the commits after it in the list above are not re-covered by the runs below). The authoring session is not independent: these are its own runs, with its own judgement of what a failure means.
+
+PostgreSQL-enabled targeted suites. Every run below used the DSN from `scripts/ci/ensure-postgres.sh`, and every one finished with 0 skipped. Figures are assertions and test cases.
+
+| Binary | Filter | Assertions | Cases |
+|---|---|---|---|
+| server | `[5718]` | 1238 | 35 |
+| server | `[guardian]` | 422402 | 462 |
+| server | `[mcp][guardian]` | 2865 | 96 |
+| server | `[rest][guaranteed_state]` | 6582 | 147 |
+| server | `[openapi]` | 37770 | 69 |
+| server | `[guaranteed_state_store]` | 21029 | 271 |
+| server | `[guardian_routes]` | 1567 | 73 |
+| server | health store | 66842 | 56 |
+| agent | `[5718]` | 2443 | 39 |
+| agent | `[convergence]` | 2067 | 12 |
+| agent | `[spark]` | 34571 | 1225 |
+| agent | `[heartbeat]` | 350 | 52 |
+| agent | `[guardian]` | 21528 | 882 |
+
+ThreadSanitizer. An agent-only TSan build, linked against an older gRPC 1.76 TSan dependency tree (the server was not TSan-built), reported 0 warnings on `[5718]`, `[spark][convergence]`, `[spark][runtime][tsan]`, cases 14d and 16 to 19, `[tsan-heavy]`, `[tsan]`, `[spark]` and `[guardian]`. This does not cover the server.
+
+The `/test` default run had two classes of non-pass. Both are stated as facts, and neither is settled:
+
+- Server `pg` shard timeouts. Shard A run alone took 692 s against a 700 s cap. The same timeouts were seen on other branches on 11-12 and 11-13, so the recorded reading is capacity, not this branch.
+- Eight `Instructions` failures. All eight ids passed in every earlier run and none is touched by this diff. The root cause is UNKNOWN. The first failing run follows a 10-day, 145-commit gap on `dev`, which is a coincidence in time, not an explanation. Not settled.
+
+Evidence run ids in the `/test` history database for the two classes above: `1795486046-3518857`, `1794666153-3336003`, `1794523029-2309662`, `1794535500-322292`. The ledger author did not re-derive which id carries which fact.
+
+Mutation evidence for case 18 (a rule detached or rebuilt with the bit set) is PARTIAL. The recorded mutation is a file-static set keyed by rule id that re-sets the bit on the new generation, which simulates a keyed carry that the per-generation design cannot produce, so it shows the case can fail but not that it catches the realistic regression. The faithful mutation is a copy of the old generation's `force_verdict` into the new one at rebuild; the mutation record of lane A3 (`GOV-mutations.txt`, read when this section was written) does NOT contain it, so it is NOT recorded as run. Case 18 is therefore known to be able to fail, and is not shown to catch the copy-at-rebuild regression. The same record does show a sleep-injection mutation going RED on the measured 10 s no-wait bound in cases 17 and 18 (a 12 s sleep in `begin_stop`, `detach_rule` and `attach_rule`). If a later commit records the faithful mutation, this paragraph is stale.
