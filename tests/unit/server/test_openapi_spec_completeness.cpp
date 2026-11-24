@@ -424,6 +424,10 @@ TEST_CASE("openapi_spec_json(): POST /guaranteed-state/push documents emit_verdi
     CHECK(desc.find("never sent automatically") != std::string::npos);
     CHECK(desc.find("GET /guaranteed-state/rules/{rule_id}/status") != std::string::npos);
     CHECK(desc.find("refused with 400") != std::string::npos);
+    // The Spark-only caveat travels with the property: a reader of the OpenAPI document alone
+    // must not take "written again" as a promise any released agent keeps.
+    CHECK(desc.find("Effective only on agents that run the Spark detection path, which no "
+                    "released agent does today; other agents ignore it.") != std::string::npos);
     // The read it names exists in the same document.
     CHECK(spec["paths"].contains("/guaranteed-state/rules/{rule_id}/status"));
 
@@ -438,6 +442,18 @@ TEST_CASE("openapi_spec_json(): POST /guaranteed-state/push documents emit_verdi
     }
     CHECK(op["responses"]["400"]["description"].get<std::string>().find("emit_verdicts") !=
           std::string::npos);
+
+    // The additive `note` (present in the 202 body only when emit_verdicts was true) is
+    // documented, and is OPTIONAL: listing it in `required` would make the schema lie for every
+    // unflagged push.
+    REQUIRE(data["properties"].contains("note"));
+    CHECK(data["properties"]["note"]["type"] == "string");
+    const auto& required_fields = data["required"];
+    CHECK(std::find(required_fields.begin(), required_fields.end(), json("note")) ==
+          required_fields.end());
+    const std::string note_desc = data["properties"]["note"]["description"].get<std::string>();
+    CHECK(note_desc.find("emit_verdicts") != std::string::npos);
+    CHECK(note_desc.find("Spark") != std::string::npos);
 }
 
 TEST_CASE("openapi_spec_json(): the strict instruction create requests are closed schemas",

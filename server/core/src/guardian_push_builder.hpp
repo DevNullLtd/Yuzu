@@ -321,4 +321,14 @@ constexpr const char* push_dispatch_reason(bool emit_verdicts) noexcept {
     return emit_verdicts ? "census_resync" : "policy_change";
 }
 
+// The additive `note` an operator push answer carries when, and only when, emit_verdicts was
+// true (#5718): the REST 202 `data` object and the MCP structured payload. It exists because
+// `agents` counts dispatches, not honoured requests: an agent that does not run the Spark
+// detection path ignores the flag, and today that is every released agent. One definition so
+// the two twins cannot word it differently; the tests compare against the literal text.
+inline constexpr const char* kPushEmitVerdictsNote =
+    "agents counts dispatches, not honoured requests: an agent that does not run the Spark "
+    "detection path (every released agent today) ignores emit_verdicts. Verify per rule with the "
+    "rule-status route.";
+
 } // namespace yuzu::server::guardian

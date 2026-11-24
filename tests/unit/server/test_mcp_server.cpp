@@ -8089,6 +8089,43 @@ TEST_CASE("MCP #5718: push_guardian_rules echoes emit_verdicts in the payload an
     }
 }
 
+TEST_CASE("MCP #5718: push_guardian_rules carries the Spark-only note in the payload exactly "
+          "when emit_verdicts is true",
+          "[pg][mcp][integration][guardian][5718]") {
+    const std::string expected =
+        "agents counts dispatches, not honoured requests: an agent that does not run the Spark "
+        "detection path (every released agent today) ignores emit_verdicts. Verify per rule with "
+        "the rule-status route.";
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_guardian_read_twins_pg_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    mcp_seed_rule(store, "r1", "rule-one");
+    McpTestServer ts;
+    ts.guaranteed_state_store_for_test = &store;
+    ts.guardian_push_fn_for_test = [](const std::string&, bool, bool) -> int { return 3; };
+    ts.start("");
+
+    for (const bool flag : {true, false}) {
+        INFO("emit_verdicts=" << flag);
+        auto res = ts.call(
+            R"({"jsonrpc":"2.0","method":"tools/call","id":217,"params":{"name":"push_guardian_rules",)"
+            R"("arguments":{"full_sync":true,"emit_verdicts":)" +
+            std::string(flag ? "true" : "false") + "}}}");
+        REQUIRE(res);
+        auto body = nlohmann::json::parse(res->body);
+        REQUIRE(body.contains("result"));
+        auto data = nlohmann::json::parse(body["result"]["content"][0]["text"].get<std::string>());
+        if (flag) {
+            REQUIRE(data.contains("note"));
+            REQUIRE(data["note"].is_string());
+            CHECK(data["note"].get<std::string>() == expected);
+        } else {
+            CHECK_FALSE(data.contains("note"));
+        }
+        CHECK(data["agents"].get<int>() == 3);
+    }
+}
+
 TEST_CASE("MCP #5718: push_guardian_rules advertises emit_verdicts in both schemas and states "
           "the effect, the cost and the verification read",
           "[mcp][integration][guardian][5718]") {
@@ -8116,6 +8153,15 @@ TEST_CASE("MCP #5718: push_guardian_rules advertises emit_verdicts in both schem
     const auto required = out["required"].dump();
     CHECK(required.find("\"emit_verdicts\"") != std::string::npos);
     CHECK(required.find("\"full_sync\"") != std::string::npos);
+    // The additive `note` (flagged pushes only) is declared and OPTIONAL: a `required` entry
+    // would make the schema wrong for every unflagged push.
+    REQUIRE(out["properties"].contains("note"));
+    CHECK(out["properties"]["note"]["type"] == "string");
+    CHECK(required.find("\"note\"") == std::string::npos);
+    // The Spark-only caveat travels with the input property (A5: metadata, not docs alone).
+    CHECK(in_props["emit_verdicts"]["description"].get<std::string>().find(
+              "Effective only on agents that run the Spark detection path, which no released "
+              "agent does today; other agents ignore it.") != std::string::npos);
 
     const auto desc = (*tool)["description"].get<std::string>();
     CHECK(desc.find("emit_verdicts") != std::string::npos);

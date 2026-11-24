@@ -2118,6 +2118,46 @@ TEST_CASE("REST gs.push: the audit detail ends with emit_verdicts and the 202 bo
     }
 }
 
+TEST_CASE("REST gs.push: the 202 body carries the Spark-only note exactly when emit_verdicts is "
+          "true",
+          "[pg][rest][guaranteed_state][push][5718]") {
+    // The literal text is the contract: an operator reads agents=N as "N honoured the request"
+    // unless the response itself says that N counts dispatches (no released agent runs the
+    // Spark detection path, so each ignores the flag).
+    const std::string expected =
+        "agents counts dispatches, not honoured requests: an agent that does not run the Spark "
+        "detection path (every released agent today) ignores emit_verdicts. Verify per rule with "
+        "the rule-status route.";
+    RestGsHarness h;
+
+    SECTION("flagged: note present, exactly the contract text, and the other fields unchanged") {
+        auto res = h.sink.Post("/api/v1/guaranteed-state/push",
+                               R"({"full_sync":true,"emit_verdicts":true})");
+        REQUIRE(res);
+        CHECK(res->status == 202);
+        const auto j = nlohmann::json::parse(res->body, nullptr, false);
+        REQUIRE_FALSE(j.is_discarded());
+        const auto& data = j["data"];
+        REQUIRE(data.contains("note"));
+        REQUIRE(data["note"].is_string());
+        CHECK(data["note"].get<std::string>() == expected);
+        CHECK(data["queued"] == true);
+        CHECK(data["emit_verdicts"] == true);
+    }
+    SECTION("unflagged: the note key is absent, not empty") {
+        for (const char* body : {R"({"full_sync":true})", R"({"emit_verdicts":false})", R"({})"}) {
+            INFO(body);
+            auto res = h.sink.Post("/api/v1/guaranteed-state/push", body);
+            REQUIRE(res);
+            CHECK(res->status == 202);
+            const auto j = nlohmann::json::parse(res->body, nullptr, false);
+            REQUIRE_FALSE(j.is_discarded());
+            CHECK_FALSE(j["data"].contains("note"));
+            CHECK(res->body.find("\"note\"") == std::string::npos);
+        }
+    }
+}
+
 TEST_CASE("REST gs.push: a service-scoped token is still 403 with emit_verdicts set, and the "
           "fan-out never runs",
           "[pg][rest][guaranteed_state][push][rbac][5718]") {

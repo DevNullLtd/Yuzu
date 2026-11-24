@@ -54,6 +54,7 @@
 #include "baseline_store.hpp"            // #2146 Batch B1: BaselineStore (get_guardian_device_compliance)
 #include "revocation_source_admin_gate.hpp" // ADR-0070 R1: decide_admin + RevocationSourceService (shared REST+MCP)
 #include "guardian_generation_raise.hpp"   // raise_guardian_policy_generation: shared REST+MCP parse/audit-detail/result builders
+#include "guardian_push_builder.hpp"      // kPushEmitVerdictsNote (the flagged-push payload note)
 #include "store_errors.hpp"              // #2146 Batch B1: is_conflict_error/strip_conflict_prefix (create/update)
 #include "software_catalogue_model.hpp" // M.9: shared REST+MCP software catalogue model
 #include "software_catalog_rules.hpp"   // M.10b: kEcosystemFamilies + expand_ecosystem_tokens (ecosystem enums/pipe list)
@@ -2118,9 +2119,9 @@ static const ToolDef kTools[] = {
      R"j({"type":"object","properties":{)j"
      R"j("scope":{"type":"string","maxLength":2048,"default":"","description":"Scope DSL expression selecting target agents; empty = fleet-wide"},)j"
      R"j("full_sync":{"type":"boolean","default":false,"description":"Force a full re-sync of the enabled rule set to in-scope agents. When false the push is a merge that does not retry a still-unresolved rule it omits"},)j"
-     R"j("emit_verdicts":{"type":"boolean","default":false,"description":"true asks each receiving agent for a fresh verdict from every healthy rule the push would otherwise leave untouched, so a server census row lost with the server's state is written again. Costs about one event per healthy rule per agent; send once, never in a loop, never retry blindly. Verify with get_guardian_rule_status. A non-boolean value is refused with -32602"})j"
+     R"j("emit_verdicts":{"type":"boolean","default":false,"description":"true asks each receiving agent for a fresh verdict from every healthy rule the push would otherwise leave untouched, so a server census row lost with the server's state is written again. Effective only on agents that run the Spark detection path, which no released agent does today; other agents ignore it. Costs about one event per healthy rule per agent; send once, never in a loop, never retry blindly. Verify with get_guardian_rule_status. A non-boolean value is refused with -32602"})j"
      R"j(}})j",
-     R"j({"type":"object","properties":{"queued":{"const":true},"rules":{"type":"integer"},"agents":{"type":"integer"},"scope":{"type":"string"},"full_sync":{"type":"boolean"},"emit_verdicts":{"type":"boolean","description":"The emit_verdicts value the push used"}},"required":["queued","rules","agents","scope","full_sync","emit_verdicts"]})j"},
+     R"j({"type":"object","properties":{"queued":{"const":true},"rules":{"type":"integer"},"agents":{"type":"integer"},"scope":{"type":"string"},"full_sync":{"type":"boolean"},"emit_verdicts":{"type":"boolean","description":"The emit_verdicts value the push used"},"note":{"type":"string","description":"Present only when emit_verdicts was true: agents counts dispatches, not honoured requests, because an agent that does not run the Spark detection path (every released agent today) ignores emit_verdicts. Verify per rule with get_guardian_rule_status"}},"required":["queued","rules","agents","scope","full_sync","emit_verdicts"]})j"},
 
     {"get_guardian_policy_generation",
      "Read the persisted Guardian policy generation, the fleet-wide counter that "
@@ -21015,6 +21016,10 @@ McpServer::HandlerFn McpServer::build_handler(
                     .add("scope", scope)
                     .add("full_sync", full_sync)
                     .add("emit_verdicts", emit_verdicts);
+                // Additive and present only for a flagged push: `agents` counts dispatches, and
+                // no released agent honours the flag (guardian_push_builder.hpp).
+                if (emit_verdicts)
+                    payload.add("note", yuzu::server::guardian::kPushEmitVerdictsNote);
                 if (!audit_ok)
                     payload.add("audit_persisted", false);
                 res.set_content(

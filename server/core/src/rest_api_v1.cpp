@@ -80,6 +80,7 @@
 #include "rest_audit.hpp"            // detail::emit_behavioral_audit (Sec-Audit-Failed, #1647)
 #include "audited_write.hpp"        // detail::audit_attempted (the `attempted` row written before a mutation)
 #include "guardian_generation_raise.hpp" // parse_raise_request / raise_result_json / kRaiseAuditAction
+#include "guardian_push_builder.hpp" // kPushEmitVerdictsNote (the flagged-push 202 note)
 #include "password_policy.hpp"       // #5342 — check_password_policy for the password routes
 #include "credential_change_owner.hpp" // #5342 — CredentialChangeRequest/Outcome (the one-transaction write)
 #include "rotation_sweep_naming.hpp" // kApiTokenConfirmTotalMetric
@@ -2524,7 +2525,7 @@ const std::string& openapi_spec() {
 )json"
         R"json(
     "/guaranteed-state/push": {
-      "post": {"operationId": "postGuaranteedStatePush", "summary": "Queue a Guaranteed State rule push to agents", "tags": ["Guaranteed State"], "description": "Requires GuaranteedState:Push. Returns 202 Accepted — agent delivery is asynchronous. The server resolves the scope and delivers each in-scope agent a per-agent filtered rule set (os_target + scope_expr).", "requestBody": {"content": {"application/json": {"schema": {"type": "object", "properties": {"scope": {"type": "string", "description": "Scope DSL selector (empty = all agents)"}, "full_sync": {"type": "boolean", "default": false, "description": "true replaces the agent's rule set; false merges and does not retry a still-unresolved rule the push omits"}, "emit_verdicts": {"type": "boolean", "default": false, "description": "true asks each agent that receives this push for a fresh verdict from every healthy rule the push would otherwise leave untouched, so a server census row lost with the server's state is written again. It costs about one event per healthy rule per agent, is never sent automatically, and is meant to be sent once rather than in a loop. Read the result with GET /guaranteed-state/rules/{rule_id}/status. A value that is present and not a boolean is refused with 400."}}}}}}, "responses": {"202": {"description": "Push queued", "content": {"application/json": {"schema": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"type": "object", "properties": {"queued": {"type": "boolean", "enum": [true]}, "rules": {"type": "integer", "description": "Rule count in the store at push time."}, "agents": {"type": "integer", "description": "Agents the push was delivered to; 0 when dispatch is not wired."}, "scope": {"type": "string", "description": "The scope expression echoed from the request; empty when none was sent."}, "full_sync": {"type": "boolean", "description": "The full_sync value the push used."}, "emit_verdicts": {"type": "boolean", "description": "The emit_verdicts value the push used."}}, "required": ["queued", "rules", "agents", "scope", "full_sync", "emit_verdicts"]}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}}}}}, "400": {"description": "Invalid JSON body, an unparseable scope expression, or a scope that is present and not a string, or a full_sync or emit_verdicts that is present and not a boolean"}, "401": {"description": "MFA step-up required (stale/absent proof) — see meta.challenge_url"}, "403": {"description": "Service-scoped API token — a full_sync push is fleet-wide by nature and cannot be confined to the token's service; the single most severe instance of this confinement-gap class on this branch."}, "503": {"description": "Guaranteed-state rule store degraded or unreachable. The push is refused rather than fanned out empty; retryable (standard error envelope, retry_after_ms)"}}}
+      "post": {"operationId": "postGuaranteedStatePush", "summary": "Queue a Guaranteed State rule push to agents", "tags": ["Guaranteed State"], "description": "Requires GuaranteedState:Push. Returns 202 Accepted — agent delivery is asynchronous. The server resolves the scope and delivers each in-scope agent a per-agent filtered rule set (os_target + scope_expr).", "requestBody": {"content": {"application/json": {"schema": {"type": "object", "properties": {"scope": {"type": "string", "description": "Scope DSL selector (empty = all agents)"}, "full_sync": {"type": "boolean", "default": false, "description": "true replaces the agent's rule set; false merges and does not retry a still-unresolved rule the push omits"}, "emit_verdicts": {"type": "boolean", "default": false, "description": "true asks each agent that receives this push for a fresh verdict from every healthy rule the push would otherwise leave untouched, so a server census row lost with the server's state is written again. Effective only on agents that run the Spark detection path, which no released agent does today; other agents ignore it. It costs about one event per healthy rule per agent, is never sent automatically, and is meant to be sent once rather than in a loop. Read the result with GET /guaranteed-state/rules/{rule_id}/status. A value that is present and not a boolean is refused with 400."}}}}}}, "responses": {"202": {"description": "Push queued", "content": {"application/json": {"schema": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"type": "object", "properties": {"queued": {"type": "boolean", "enum": [true]}, "rules": {"type": "integer", "description": "Rule count in the store at push time."}, "agents": {"type": "integer", "description": "Agents the push was delivered to; 0 when dispatch is not wired."}, "scope": {"type": "string", "description": "The scope expression echoed from the request; empty when none was sent."}, "full_sync": {"type": "boolean", "description": "The full_sync value the push used."}, "emit_verdicts": {"type": "boolean", "description": "The emit_verdicts value the push used."}, "note": {"type": "string", "description": "Present only when emit_verdicts was true: agents counts dispatches, not honoured requests, because an agent that does not run the Spark detection path (every released agent today) ignores emit_verdicts. Verify per rule with the rule-status route."}}, "required": ["queued", "rules", "agents", "scope", "full_sync", "emit_verdicts"]}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}}}}}, "400": {"description": "Invalid JSON body, an unparseable scope expression, or a scope that is present and not a string, or a full_sync or emit_verdicts that is present and not a boolean"}, "401": {"description": "MFA step-up required (stale/absent proof) — see meta.challenge_url"}, "403": {"description": "Service-scoped API token — a full_sync push is fleet-wide by nature and cannot be confined to the token's service; the single most severe instance of this confinement-gap class on this branch."}, "503": {"description": "Guaranteed-state rule store degraded or unreachable. The push is refused rather than fanned out empty; retryable (standard error envelope, retry_after_ms)"}}}
     })json"
         // Split here (MSVC C2026 16,380-byte cap): keeps the segment above under the
         // 16,000-byte working ceiling. Byte-identical emit, as for the split above.
@@ -19263,15 +19264,18 @@ void RestApiV1::register_routes(
                      "\" agents=" + std::to_string(pushed) +
                      " emit_verdicts=" + (emit_verdicts ? "true" : "false"));
         res.status = 202;
-        res.set_content(ok_json(JObj()
-                                    .add("queued", true)
-                                    .add("rules", static_cast<int64_t>(rule_count))
-                                    .add("agents", static_cast<int64_t>(pushed))
-                                    .add("scope", scope)
-                                    .add("full_sync", full_sync)
-                                    .add("emit_verdicts", emit_verdicts)
-                                    .str()),
-                        "application/json");
+        JObj push_result;
+        push_result.add("queued", true)
+            .add("rules", static_cast<int64_t>(rule_count))
+            .add("agents", static_cast<int64_t>(pushed))
+            .add("scope", scope)
+            .add("full_sync", full_sync)
+            .add("emit_verdicts", emit_verdicts);
+        // Additive and present only for a flagged push: `agents` counts dispatches, and no
+        // released agent honours the flag (guardian_push_builder.hpp).
+        if (emit_verdicts)
+            push_result.add("note", guardian::kPushEmitVerdictsNote);
+        res.set_content(ok_json(push_result.str()), "application/json");
     });
 
     // POST /policy-generation/raise - raise the fleet-wide Guardian policy generation to a
