@@ -1,8 +1,13 @@
 # Resource Ledger, census resync (`emit_verdicts`, #5718) and the malformed-at-boot baseline tag (#8019)
 
-Range: `origin/dev..HEAD` (branch `feat/5718-census-resync-emit-verdicts`; the commits are `fe3628de22`, `6930816825`, `01b9130adb`, `26534ed016`, `1645606058`, `99764f42ca` and, for Series B, `f0e7047591`). The filename prefix is the issue number, to be renamed to the PR number when it exists.
+Range: `origin/dev..HEAD` (branch `feat/5718-census-resync-emit-verdicts`). The filename prefix is the issue number, to be renamed to the PR number when it exists. The commits, oldest first, as of this update:
 
-Authorship. Drafted by the documentation junior of the authoring session (the same model family and session as the code), from the committed diff and a re-read of the code it describes. It is NOT independent of the authoring session, and no governance agent has read it yet. Every figure marked ESTIMATE is reasoned from the code, not measured.
+- Series A, the resync (#5718): `fe3628de22`, `6930816825`, `01b9130adb`, `26534ed016`, `1645606058`, `99764f42ca`.
+- Series B, the malformed-at-boot tag (#8019): `f0e7047591`, `e234ddde39`.
+- Documentation of both series: `ba3f121e2b`.
+- The governance fix round, which follows the first full governance run over the 9 commits above: `fcc5550a17`, `23bac0d646`, `b880fef574`, `3478a23f1c`, `20c0f62339`, `e7eb2685a7`, `2a0c9de56b`, `9d73cd1f95`, `550ea6b54c`, and the documentation commits of that round `c4b9946974`, `a2a46ec8d7`, `1df6fecf32`, `5b3c66f6b2`, `fe3e3941e7`. A later commit that touches this ledger is not listed here; `git log origin/dev..HEAD` is the authority.
+
+Authorship. Drafted by the documentation junior of the authoring session (the same model family and session as the code), from the committed diff and a re-read of the code it describes. It is NOT independent of the authoring session. The governance run's review findings are recorded in the run ledger fragment of that run (a `governance.d/*.jsonl` file beside this one; it did not exist when this ledger was updated), not in this document. Every figure marked ESTIMATE is reasoned from the code, not measured.
 
 ## Summary
 
@@ -38,6 +43,21 @@ This diff adds **no thread, subprocess, socket, file descriptor, HANDLE, `FILE*`
 | `refuse_field` lambda in the REST push handler | Stack lambda capturing the handler locals by reference | The handler frame | Called only inside the same synchronous handler call; never stored |
 | MCP handler locals (`emit_verdicts_opt`, `emit_verdicts`) | Stack values | The handler frame | None stored |
 
+## Fix round (governance findings, after the first run)
+
+This round adds no thread, subprocess, socket, file descriptor, HANDLE, `FILE*`, `sqlite3*`, OpenSSL or BCrypt object, mapped library, allocated C string, temp path or new mutex, and no source file, so no `meson.build` changes for a source file (the test-only `meson.build` change is the lexical split below). Lock orders are unchanged.
+
+| Item | Type and owner | Notes |
+|---|---|---|
+| The `attempted` audit row before an operator push | A call on the request thread, REST (`audit_attempted`) and MCP (`try_persist_audit`) | A stack and handler action, not a resource: one extra audit-store write through the existing `audit_fn`, before the fan-out and before the outcome row, and no new resource. A failure to store it ends the handler with a `503` (REST) or an internal error (MCP) and dispatches nothing. The only locals are the detail string and the response. |
+| `kPushEmitVerdictsNote` | `inline constexpr const char*` in `guardian_push_builder.hpp` | A string literal with static storage, shared by the two push twins, so they cannot word the note differently. The REST handler builds the `202` body in a stack `JObj` named `push_result`. |
+| MCP `scope` read as strict | `param_string_strict` in the `push_guardian_rules` handler | Returns before any store read or fan-out when `scope` is present and not a string (`-32602`); no row is written for it. |
+| Per-key firewall in `ConvergenceScheduler::sweep_pending_initial` | The existing `firewalled_sweep` wrapper, applied once per key inside the loop | The lambda captures `this` and the loop's key by reference and runs synchronously inside the call; nothing is stored. `sweep_exceptions_` (the existing `std::atomic<std::uint64_t>`, the `yuzu.guardian_sweep_exceptions` heartbeat tag) now counts each throwing key separately: one poisoned key adds one per priority sweep, about every 5 s, instead of ending the sweep. The one-time `spdlog::error` is unchanged (first occurrence only). The `std::function` for each key is built at the call site, outside the wrapper's own `try`; that conversion is small enough for the library's inline storage in practice (INFERRED, not guaranteed), and a throw there is still caught by the outer firewall around the whole sweep. |
+| `FakeReader::throw_for_path` | Test-only `std::string` member of the fake reader in `test_guardian_convergence_scheduler.cpp` | Written before any thread starts and read only from the evaluating thread; no production caller. |
+| Lexical gate split (`LEXICAL_GATE_PART`) | Test-only: `tests/meson.build` gains a third `test()` entry and the Python file a `_PART_TESTS` table | Each part is its own process; no shared state between parts. |
+
+Tests added in this round add Catch2 locals only (fake backends, readers, a manual clock, a `std::vector` of audit rows); the new `[pg]` cases (the MCP push cases and the same-state census cases) use the existing template-database fixture and report SKIPPED, visibly, without a DSN.
+
 ## Lock orders (unchanged)
 
 - Runtime: `drain_mu_ -> per-key eval_mu -> registry_mu_ -> outbox_mu_`.
@@ -66,4 +86,5 @@ Test code adds Catch2 locals only: fake backends and readers, `std::vector` outb
 ## Sanitizer coverage needed
 
 - ThreadSanitizer: the new bits are read and written under `registry_mu_` from three threads (the apply thread, the priority thread and an evaluation thread); run the `[5718]` agent cases under TSan (the nightly Tier 3 run is the standing evidence if no local TSan tree exists). No TSan run is recorded for this ledger.
-- A default no-Postgres run proves none of the `[pg]` census pins: they skip silently without a DSN.
+- A default no-Postgres run proves none of the `[pg]` pins (the census pins on `guardian_agent_rule_status`, and the MCP push cases that use the Postgres fixture): each reports SKIPPED through `YUZU_REQUIRE_PG_DB_TPL` without a DSN, which is a visible skip and not a pass.
+- The fix round adds no new cross-thread state; the per-key firewall changes only what a throw does on the existing priority thread. No TSan run is recorded for it either.
