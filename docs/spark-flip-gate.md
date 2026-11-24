@@ -1837,9 +1837,30 @@ flip, with a red-first test each:
     drift but never `guard.compliant`, so a compliant Linux Service rule cannot be resynced there
     (legacy File and Registry guards do not arm off Windows; legacy compliant re-emission on Windows
     is a code-read claim, not measured); a full outbox defers a forced verdict to the rule's normal
-    convergence pass after one priority-lane attempt per request; the cost is about agents x Known
-    rules events per resync, an estimate and not a measurement; no rig run of the flag is recorded
-    here; (e) a per-mechanism deaf-watch test (watched directory
+    convergence pass after one priority-lane attempt per request; the cost is about one event per
+    marked rule per in-scope agent per resync, an estimate and not a measurement. Status:
+    implemented, not rig-verified in committed evidence. A one-off local rig run of the flag was
+    performed on 2026-11-24 in a private network namespace with `prefer_spark` flipped locally and
+    never committed; its transcript is not committed evidence, this document does not rely on it,
+    and no CI leg exercises the flag end to end. Residuals added by the #5718 governance round:
+    (i) a verdict lost on the server is lost for good: agents send compliance verdicts through an
+    in-memory outbox with no acknowledgement from the server, the forced-verdict request clears
+    when the verdict is accepted into that local outbox, and an ingest that times out on the
+    server's 500 ms database-pool wait, or a census projection that fails, is never re-sent
+    (the verify step, a per-rule `updated_at` check, finds it; nothing alerts on it);
+    (ii) the push fan-out is unpaced: one request loop dispatches to every in-scope agent with no
+    delay, the agent answers a protective `__guard__` command at once so no stagger can be asked
+    of it, and each agent's events are stored one database transaction per event on its own
+    stream thread against a shared pool of 16 by default; the runbook gives batch advice
+    (about 1,000 agents per push, an estimate) in place of a mechanism; (iii) one push can be
+    delivered up to 3 times to a gateway-connected agent (the server's gateway forward retries
+    with the same command id and the agent does not duplicate-check Guardian commands), each
+    delivery a burst; (iv) every dispatched target uses one dispatch position, so a very large
+    push can end waiting scheduled-run retries. Follow-ups, not yet done: a pacing design for
+    the fan-out, a heartbeat tag reporting how many agents are capable of honouring the flag
+    (`agents_capable`), and a counter for a baseline read error at boot (the baseline-persistence
+    tags count a malformed or absent record, not a read error). Done in this change: an
+    `attempted` audit row before every operator push; (e) a per-mechanism deaf-watch test (watched directory
     deleted and recreated, stale handle) proving each shipped mechanism calls `fault()` (loss (6);
     #5719); (e) is tracked in #5719, and its tests are #5719 item 5 (not every mechanism is covered: the Windows Service mechanism is uncovered; status below); (b) is implemented by #5719 PR-A (inactive in production; observed only on rig-flipped agents, see precondition (b)).
     **(e) status, #5719 item 5 (per-mechanism deaf-watch cases, one File-mechanism fix and its fault paths, and one Registry-mechanism fix; (e) stays OPEN, and not every mechanism is covered).**
