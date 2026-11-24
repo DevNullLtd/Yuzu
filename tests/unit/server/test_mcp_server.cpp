@@ -8426,6 +8426,15 @@ TEST_CASE("MCP #5718: push_guardian_rules advertises emit_verdicts in both schem
     REQUIRE(out["properties"].contains("note"));
     CHECK(out["properties"]["note"]["type"] == "string");
     CHECK(required.find("\"note\"") == std::string::npos);
+    // The conditional degraded-success field the handler can add after dispatch
+    // (`payload.add("audit_persisted", false)`) is declared, boolean and OPTIONAL, with the
+    // same shape as create_management_group's.
+    REQUIRE(out["properties"].contains("audit_persisted"));
+    CHECK(out["properties"]["audit_persisted"]["type"] == "boolean");
+    CHECK(required.find("\"audit_persisted\"") == std::string::npos);
+    CHECK(out["properties"]["audit_persisted"]["description"].get<std::string>() ==
+          "Present (false) only when the push was dispatched but the closing audit row could not "
+          "be stored; the attempted row stands");
     // The Spark-only caveat travels with the input property (A5: metadata, not docs alone).
     CHECK(in_props["emit_verdicts"]["description"].get<std::string>().find(
               "Effective only on agents that run the Spark detection path, which no released "
@@ -8458,6 +8467,16 @@ TEST_CASE("MCP #5718: push_guardian_rules advertises emit_verdicts in both schem
                     "not made\" means nothing was dispatched and may be retried after "
                     "retry_after_ms (retryable), unlike -32602 (terminal).") != std::string::npos);
     CHECK(desc.find("never retry blindly") != std::string::npos); // the retry warning
+    // A repeat sends a fresh burst, but overlapping repeats and still-undrained verdicts for the
+    // same rule coalesce (a boolean owed bit plus per-(domain, rule_id) outbox coalescing): N
+    // calls can produce fewer than N bursts, never zero. The old "whole burst" wording claimed
+    // every repeat re-sends everything, which the engine does not do.
+    CHECK(desc.find("repeats that overlap an in-flight pass, and verdicts still undrained in the "
+                    "outbox for the same rule, coalesce, so N calls can produce fewer than N "
+                    "bursts but never zero") != std::string::npos);
+    CHECK(desc.find("a repeat sends a fresh burst") != std::string::npos);
+    CHECK(desc.find("whole burst") == std::string::npos);
+    CHECK(desc.find("whole verdict burst") == std::string::npos);
     CHECK(desc.find("get_guardian_rule_status") != std::string::npos); // the verification read
     // The fleet status counts are always 0 for compliant and drifted agents, so the
     // description must not point the caller at them as the verification.
@@ -8470,7 +8489,7 @@ TEST_CASE("MCP #5718: push_guardian_rules advertises emit_verdicts in both schem
     // step-up and MCP applies none, and a "Mirrors ... exactly" sentence says otherwise.
     CHECK(desc.find("Mirrors POST") == std::string::npos);
     CHECK(desc.find("exactly") == std::string::npos);
-    // A flagged push is not idempotent (each repeat re-sends the burst); the sentence that
+    // A flagged push is not idempotent (each repeat sends a fresh burst); the sentence that
     // said agents accept a re-delivery idempotently contradicted the rest of the text.
     CHECK(desc.find("accept idempotently") == std::string::npos);
     // The empty-result rule, the terminal-error rule and the chaining rule.
