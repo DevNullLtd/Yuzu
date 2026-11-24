@@ -12197,7 +12197,7 @@ Queue a push of the active rule set to scoped agents. Returns `202 Accepted` —
 curl -sS -X POST "$YUZU_URL/api/v1/guaranteed-state/push" \
   -H "Authorization: Bearer $YUZU_TOKEN" \
   -H 'Content-Type: application/json' \
-  -d '{"scope":"tag:env=prod","full_sync":true,"emit_verdicts":true}'
+  -d '{"scope":"tag:env == \"prod\"","full_sync":true,"emit_verdicts":true}'
 ```
 
 ```json
@@ -12206,7 +12206,7 @@ curl -sS -X POST "$YUZU_URL/api/v1/guaranteed-state/push" \
     "queued": true,
     "rules": 42,
     "agents": 180,
-    "scope": "tag:env=prod",
+    "scope": "tag:env == \"prod\"",
     "full_sync": true,
     "emit_verdicts": true,
     "note": "agents counts dispatches, not honoured requests: an agent that does not run the Spark detection path (every released agent today) ignores emit_verdicts. Verify per rule with the rule-status route."

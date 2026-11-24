@@ -47,7 +47,7 @@ metadata:
 spec:
   os_target: windows
   enforcement_mode: enforce
-  scope: "tag:env=prod"
+  scope: 'tag:env == "prod"'
   guard:
     type: windows_registry
     hive: HKLM
@@ -163,7 +163,7 @@ curl -X POST https://yuzu.example.com/api/v1/guaranteed-state/rules \
     "yaml_source": "apiVersion: yuzu.io/v1alpha1\nkind: GuaranteedStateRule\n...",
     "severity": "high",
     "os_target": "windows",
-    "scope_expr": "tag:env=prod"
+    "scope_expr": "tag:env == \"prod\""
   }'
 ```
 
@@ -195,7 +195,7 @@ Version is auto-incremented on every successful update. Requires `GuaranteedStat
 curl -X POST https://yuzu.example.com/api/v1/guaranteed-state/push \
   -H "Authorization: Bearer $YUZU_TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{"scope": "tag:env=prod", "full_sync": true}'
+  -d '{"scope": "tag:env == \"prod\"", "full_sync": true}'
 ```
 
 Requires `GuaranteedState:Push`. The example uses an API token; a call authorised by a session cookie must instead carry an `Origin` or `Referer` header naming this site (or an entry from `--csrf-trusted-origin`) and is otherwise refused `403` `cross-site request refused`, audited as `csrf.denied`. Returns `202 Accepted`. Audits `guaranteed_state.push` with `result=success` and `detail=rules=<N> full_sync=<bool> scope="<expr>" agents=<count> emit_verdicts=<bool>`, where `agents` is the number of in-scope agents the push was dispatched to (across the direct gRPC and gateway transports). `emit_verdicts` is last, so the earlier part of the detail is unchanged for parsers that read it.
@@ -358,7 +358,7 @@ curl -H "Authorization: Bearer $YUZU_TOKEN" \
   curl -X POST https://yuzu.example.com/api/v1/guaranteed-state/push \
     -H "Authorization: Bearer $YUZU_TOKEN" \
     -H "Content-Type: application/json" \
-    -d '{"scope": "tag:env=prod", "full_sync": true, "emit_verdicts": true}'
+    -d '{"scope": "tag:env == \"prod\"", "full_sync": true, "emit_verdicts": true}'
   ```
 
   ```json
@@ -367,7 +367,7 @@ curl -H "Authorization: Bearer $YUZU_TOKEN" \
       "queued": true,
       "rules": 42,
       "agents": 180,
-      "scope": "tag:env=prod",
+      "scope": "tag:env == \"prod\"",
       "full_sync": true,
       "emit_verdicts": true,
       "note": "agents counts dispatches, not honoured requests: an agent that does not run the Spark detection path (every released agent today) ignores emit_verdicts. Verify per rule with the rule-status route."
@@ -385,6 +385,7 @@ curl -H "Authorization: Bearer $YUZU_TOKEN" \
 - **Each agent's events are stored one database transaction per event, on that agent's own stream thread.** Storing an event takes a connection from the server's shared database pool (16 by default, `--postgres-pool-size`) and waits at most 500 ms for one. A burst from many agents at once can exhaust the pool; the same pool serves every other part of the server.
 - **A verdict that times out waiting for a connection is lost, and nothing re-sends it.** The agent sends compliance verdicts through an in-memory queue and gets no acknowledgement from the server, and it clears the forced-verdict request as soon as the verdict is accepted into that local queue. An event that is dropped on the server, or whose census row could not be written, is therefore not repaired by the agent. Both failures can look like a successful push: `202`, `agents=<N>` and the audit row do not change.
 - **How much to send at once (an estimate, not a measurement).** About 1,000 agents per push, chosen by tag in `scope`. The size comes from reasoning about the pool: with 16 connections and about 2 ms per insert, a 1,000-agent burst queues for about 125 ms; at about 5 ms per insert the wait passes the 500 ms limit at roughly 1,600 agents. A slow or remote database makes the safe size smaller. Wait for the signals below to return to normal before sending the next batch.
+- **Creating the batch tags.** `scope` selects by tag, so give every agent a batch tag before the first push. Use a tag key of your own, a free-form key that no category validates (see the [Asset Tagging Guide](../asset-tagging-guide.md)), and a different value per batch: set `resync_batch` to `1` on the first 1,000 agents, `2` on the next 1,000, and so on, with `PUT /api/v1/tags` (body `{"agent_id": "<id>", "key": "resync_batch", "value": "1"}`, permission `Tag:Write`, one agent per call) or the MCP tool `set_tag`. Then push batch 1 with `"scope": "tag:resync_batch == \"1\""`, wait for the signals below, and push batch 2 with the next value. A scope is a Scope DSL expression, so the equality is `==` and the value is quoted; a single `=` does not parse and the push is refused with `400`. Remove the tag with `DELETE /api/v1/tags/{agent_id}/resync_batch` when the resync is finished.
 - **What to watch while a batch runs, and before the next one.** `yuzu_pg_pool_in_use` (at or near the pool size is the warning), `yuzu_pg_acquire_wait_seconds` (rising), `yuzu_server_guardian_event_store_duration_seconds{status="error"}` (any new samples), and `yuzu_server_guardian_events_ingest_errors_total` (it must not rise); the server log line `Guardian: event ingest error (agent=<id>, rule=<id>): ...` names an agent and rule whose event was not stored. See [Metrics](metrics.md).
 - **Finding what was lost.** `GET /api/v1/guaranteed-state/rules/{rule_id}/status` lists every agent's row for the rule with its `updated_at`. After a batch, agents whose `updated_at` is older than the push were missed or lost their verdict. Repeat the flagged push for just those agents, by tag. `updated_at` is taken from the agent's clock: a fast clock can make an old row look refreshed, so for a doubtful agent compare the event ids and times in `GET /api/v1/guaranteed-state/events`. On the agent side, the sparse heartbeat tag `yuzu.guardian_outbox_backpressure_drops` (fleet gauge `yuzu_fleet_guardian_outbox_backpressure_drops`) counts entries the agent's main outbox rejected because it was full; it is an aggregate for the whole agent, not a count per resync, and a rise after a push points at the deferral case under "Limits".
 - **A repeat is not idempotent.** A second flagged push writes the whole burst again with new event ids. After a partial failure do not repeat the whole push: narrow it to the agents that did not refresh.
