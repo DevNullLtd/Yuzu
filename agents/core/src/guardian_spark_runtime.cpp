@@ -4705,7 +4705,15 @@ void GuardianSparkRuntime::evaluate_key(const std::string& key, EvalReason reaso
             rg->eval = std::move(scratch); // COMMIT
             // #5718: any committed pass satisfies the request: a Known compliant read (the
             // guard.compliant entry), a Known drifted read (drift.detected) or an Unknown edge
-            // (guard.unhealthy, itself a census verdict). Both bits clear together.
+            // (guard.unhealthy, itself a census verdict). Both bits clear together. A REPEAT
+            // Unknown (no edge, refresh not due, so no entry) cannot clear the bit silently:
+            // the bit is only ever SET on a committed generation whose eval.in_unknown is false
+            // (reuse_existing_locked rebuilds an in_unknown rule with UnknownEpisode, so such a
+            // rule is never marked); in_unknown is written only on the scratch copy, which this
+            // section commits in the same registry_mu_ hold that clears the bit; and this is the
+            // only commit of rg->eval. So the first committed pass after a SET always starts
+            // from in_unknown == false, and an Unknown read there is the edge and emits. A pass
+            // whose enqueue is rejected commits nothing and defers the bit instead (above).
             if (forced) {
                 rg->force_verdict = false;
                 rg->force_verdict_deferred = false;

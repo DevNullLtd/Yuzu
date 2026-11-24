@@ -1160,12 +1160,13 @@ std::expected<void, std::string> GuardianEngine::start_local() {
     // #5605: mark the boot re-arm walk so reconcile_rule_locked's shared seed block counts a
     // rule whose boot seed lookup found no persisted baseline (boot_rebaselined_) or a malformed
     // one (boot_malformed_, #8019). The flag is mtx_-guarded (start_local and apply_rules both
-    // hold it), so apply_rules can never see it set. The scope guard is function-scoped, so it clears the flag when start_local returns
-    // (including on the catch arms below and an un-firewalled throw; the journal_flush pattern
-    // above; declared after it, so it fires first, with mtx_ still held). The flag therefore
-    // stays set through the summary logging after the loop, which never reaches
-    // reconcile_rule_locked. The handler is assigned BEFORE the flag is set: a throwing
-    // std::function assignment would otherwise leave the flag set with no guard to clear it.
+    // hold it), so apply_rules can never see it set. The scope guard is function-scoped, so it
+    // clears the flag when start_local returns (including on the catch arms below and an
+    // un-firewalled throw; the journal_flush pattern above; declared after it, so it fires
+    // first, with mtx_ still held). The flag therefore stays set through the summary logging
+    // after the loop, which never reaches reconcile_rule_locked. The handler is assigned
+    // BEFORE the flag is set: a throwing std::function assignment would otherwise leave the
+    // flag set with no guard to clear it.
     GuardianRollback boot_walk_clear;
     boot_walk_clear.fn = [this] { boot_rearm_walk_ = false; };
     boot_rearm_walk_ = true;
