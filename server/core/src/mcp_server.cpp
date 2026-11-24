@@ -2087,35 +2087,39 @@ static const ToolDef kTools[] = {
      R"j({"type":"object","properties":{"deleted":{"const":true},"rule_id":{"type":"string"}},"required":["deleted","rule_id"]})j"},
 
     {"push_guardian_rules",
-     "Push the current enabled Guard set to in-scope agents. Mirrors POST "
-     "/api/v1/guaranteed-state/push exactly — same scope-to-agents fan-out, same "
-     "GuaranteedState:Push gate. NOT idempotent: each call re-derives and re-dispatches "
-     "against the current rule set and policy generation, and full_sync forces a full "
-     "re-sync (the agent rebuilds its rule set from the push instead of merging into it), "
-     "so two calls in quick succession both "
-     "dispatch (this is by design — a push is an action, not a state to converge on; a "
-     "concurrent/replayed push simply re-delivers the same-or-newer generation, which "
-     "agents accept idempotently on THEIR side, but the tool call itself is not safe to "
-     "retry blindly assuming no-op). With full_sync=false the agent merges the pushed rules "
-     "and does not retry a still-unresolved rule the push omits (it holds its policy "
-     "generation instead); only a full push or a push naming the rule does, and this tool "
-     "does not bump the policy generation, so a delta at the generation an agent already "
-     "holds is not followed by an automatic full push. Fleet-wide; requires the distinct GuaranteedState:Push "
-     "verb (not Write), denied outright to a service-scoped API token. REST's twin applies "
-     "an MFA step-up check; MCP applies none. Requires a tiered bearer token (a tierless "
-     "credential is refused at /mcp/v1/ admission). emit_verdicts=true is the census resync: "
-     "each agent that receives the push sends a fresh verdict (guard.compliant or "
-     "drift.detected) from every healthy rule the push would otherwise leave untouched, so a "
-     "server census row lost with the server's state is written again. It is meant to be sent "
-     "once, after the server's state was lost, never in a loop and never automatically. Cost: "
-     "about agents x Known rules events (one per healthy rule per in-scope agent), and never "
-     "retry blindly: a repeat sends the whole burst again, so after a timeout or an error read "
-     "the result first. Verify with get_guardian_rule_status (per-rule agent states) or "
-     "list_guardian_events, not the fleet status counts: get_guardian_status reports "
-     "compliant_rules and drifted_rules as 0 regardless of the census. Only an agent that "
-     "arms rules through the Spark detection path answers; one that does not, or an agent "
-     "that predates the field, ignores it. Absent means false. A value that is not a JSON "
-     "boolean is refused with -32602.",
+     "Push the current enabled Guard set to in-scope agents. Same scope-to-agents fan-out and "
+     "same GuaranteedState:Push gate as POST /api/v1/guaranteed-state/push, and the same strict "
+     "typing of scope, full_sync and emit_verdicts (a present value of the wrong JSON type is "
+     "refused, with -32602 here and 400 there); unlike REST it applies no MFA step-up. NOT "
+     "idempotent: each call re-derives and re-dispatches against the current rule set and policy "
+     "generation, and full_sync forces a full re-sync (the agent rebuilds its rule set from the "
+     "push instead of merging into it), so two calls in quick succession both dispatch. A push is "
+     "an action, not a state to converge on: a repeat re-delivers the whole rule set and, with "
+     "emit_verdicts, re-sends the whole verdict burst, so the tool call is not safe to retry "
+     "blindly. With full_sync=false the agent merges the pushed rules and does not retry a "
+     "still-unresolved rule the push omits (it holds its policy generation instead); only a full "
+     "push or a push naming the rule does, and this tool does not bump the policy generation, so "
+     "a delta at the generation an agent already holds is not followed by an automatic full "
+     "push. After a database restore, raise the policy generation first "
+     "(raise_guardian_policy_generation), then send a full_sync push with emit_verdicts, never a "
+     "delta: a delta after a restore applies older rule content. Fleet-wide; requires the "
+     "distinct GuaranteedState:Push verb (not Write), denied outright to a service-scoped API "
+     "token. Requires a tiered bearer token (a tierless credential is refused at /mcp/v1/ "
+     "admission). Result: agents is the number of agents the push was dispatched to; agents: 0 "
+     "means nothing was dispatched, so repeating the call is harmless. -32602 is terminal: fix "
+     "the argument, do not retry the same call. emit_verdicts=true is the census resync: each "
+     "agent that receives the push sends a fresh verdict (guard.compliant or drift.detected) "
+     "from every healthy rule the push would otherwise leave untouched, so a server census row "
+     "lost with the server's state is written again. It is meant to be sent once, after the "
+     "server's state was lost, never in a loop and never automatically. Cost: about agents x "
+     "Known rules events (one per healthy rule per in-scope agent), and never retry blindly: a "
+     "repeat sends the whole burst again, so after a timeout or an error read the result first. "
+     "Verify with get_guardian_rule_status (per-rule agent states) or list_guardian_events, not "
+     "the fleet status counts: get_guardian_status reports compliant_rules and drifted_rules as "
+     "0 regardless of the census. Only an agent that arms rules through the Spark detection path "
+     "answers; one that does not, or an agent that predates the field, ignores it, and the "
+     "result of a flagged push carries a note saying so: agents counts dispatches, not honoured "
+     "requests. Absent means false. A value that is not a JSON boolean is refused with -32602.",
      R"j({"type":"object","properties":{)j"
      R"j("scope":{"type":"string","maxLength":2048,"default":"","description":"Scope DSL expression selecting target agents; empty = fleet-wide"},)j"
      R"j("full_sync":{"type":"boolean","default":false,"description":"Force a full re-sync of the enabled rule set to in-scope agents. When false the push is a merge that does not retry a still-unresolved rule it omits"},)j"
@@ -20925,7 +20929,17 @@ McpServer::HandlerFn McpServer::build_handler(
                         "application/json");
                     return;
                 }
-                const std::string scope = param_str(args, "scope");
+                // #5718: a present, non-string scope is refused rather than read as "", which the fan-out
+                // treats as FLEET-WIDE (REST answers a clean 400 for the same input). Absent is "".
+                const auto scope_opt = param_string_strict(args, "scope");
+                if (!scope_opt) {
+                    res.set_content(
+                        // retry-hint-exempt: caller-input type rejection, not a store/query fault.
+                        error_response(id, kInvalidParams, "scope must be a JSON string"),
+                        "application/json");
+                    return;
+                }
+                const std::string scope = *scope_opt;
                 // A wrong-typed full_sync made args.value() throw out of the handler (a bare empty-body HTTP
                 // 500); reject it as -32602 instead (#4644).
                 const auto full_sync_opt = param_bool_strict(args, "full_sync", false);

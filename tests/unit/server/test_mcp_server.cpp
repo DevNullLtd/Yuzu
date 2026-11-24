@@ -8045,6 +8045,74 @@ TEST_CASE("MCP #5718: push_guardian_rules refuses a present, non-boolean emit_ve
     CHECK(push_calls == 1);
 }
 
+// A present, wrong-typed `scope` used to read as "" through param_str, which the fan-out treats as
+// FLEET-WIDE. With emit_verdicts that is a fleet-wide verdict burst from a typo. REST answers a clean
+// 400 for the same input; MCP now answers -32602 and never reaches the push function.
+TEST_CASE("MCP #5718: push_guardian_rules refuses a present, non-string scope and a present, "
+          "non-boolean full_sync as -32602 before the push function runs",
+          "[pg][mcp][integration][guardian][5718]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_guardian_read_twins_pg_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    mcp_seed_rule(store, "r1", "rule-one");
+    McpTestServer ts;
+    ts.guaranteed_state_store_for_test = &store;
+    int push_calls = 0;
+    std::string last_scope = "<unset>";
+    ts.guardian_push_fn_for_test = [&](const std::string& scope, bool, bool) -> int {
+        ++push_calls;
+        last_scope = scope;
+        return 1;
+    };
+    ts.start("");
+    const auto push_call = [&ts](int rpc_id, const std::string& args_json) {
+        auto res = ts.call(R"({"jsonrpc":"2.0","method":"tools/call","id":)" +
+                           std::to_string(rpc_id) +
+                           R"(,"params":{"name":"push_guardian_rules","arguments":)" + args_json +
+                           "}}");
+        REQUIRE(res);
+        return nlohmann::json::parse(res->body);
+    };
+
+    int rpc = 100;
+    for (const char* bad : {"7", "0", "null", "[\"tag:a\"]", "{}", "true", "false", "1.5"}) {
+        INFO("scope=" << bad);
+        ts.audit_log.clear();
+        auto r = push_call(++rpc, std::string(R"({"emit_verdicts":true,"scope":)") + bad + "}");
+        REQUIRE(r.contains("error"));
+        CHECK(r["error"]["code"] == yuzu::server::mcp::kInvalidParams);
+        CHECK(r["error"]["message"].get<std::string>() == "scope must be a JSON string");
+        // Terminal input error: no audit row of the guaranteed_state.push family is written.
+        for (const auto& row : ts.audit_log)
+            CHECK(row.rfind("guaranteed_state.push|", 0) != 0);
+    }
+    for (const char* bad : {"\"true\"", "1", "0", "null", "[true]", "{}"}) {
+        INFO("full_sync=" << bad);
+        auto r = push_call(++rpc, std::string(R"({"scope":"s","full_sync":)") + bad + "}");
+        REQUIRE(r.contains("error"));
+        CHECK(r["error"]["code"] == yuzu::server::mcp::kInvalidParams);
+        CHECK(r["error"]["message"].get<std::string>() == "full_sync must be a JSON boolean");
+    }
+    // None of the refusals reached the fan-out, so none could have become a fleet-wide push.
+    CHECK(push_calls == 0);
+
+    // Control: a real string scope, an empty string scope and an ABSENT scope all reach the
+    // push function; absent and "" are the documented fleet-wide forms.
+    auto ok1 = push_call(++rpc, R"({"scope":"tag:role=printer"})");
+    CHECK(ok1.contains("result"));
+    CHECK(push_calls == 1);
+    CHECK(last_scope == "tag:role=printer");
+    auto ok2 = push_call(++rpc, R"({"scope":""})");
+    CHECK(ok2.contains("result"));
+    CHECK(push_calls == 2);
+    CHECK(last_scope.empty());
+    last_scope = "<unset>";
+    auto ok3 = push_call(++rpc, R"({})");
+    CHECK(ok3.contains("result"));
+    CHECK(push_calls == 3);
+    CHECK(last_scope.empty());
+}
+
 TEST_CASE("MCP #5718: push_guardian_rules echoes emit_verdicts in the payload and ends the audit "
           "detail with it",
           "[pg][mcp][integration][guardian][5718]") {
@@ -8172,6 +8240,26 @@ TEST_CASE("MCP #5718: push_guardian_rules advertises emit_verdicts in both schem
     // description must not point the caller at them as the verification.
     CHECK(desc.find("not the fleet status counts") != std::string::npos);
     CHECK((*tool)["annotations"]["destructiveHint"] == true);
+    CHECK((*tool)["annotations"]["idempotentHint"] == false);
+
+    // The decision-grade text a caller acts on (A5), none of it left to the docs alone.
+    // It must not claim a likeness to REST that the code does not have: REST applies an MFA
+    // step-up and MCP applies none, and a "Mirrors ... exactly" sentence says otherwise.
+    CHECK(desc.find("Mirrors POST") == std::string::npos);
+    CHECK(desc.find("exactly") == std::string::npos);
+    // A flagged push is not idempotent (each repeat re-sends the burst); the sentence that
+    // said agents accept a re-delivery idempotently contradicted the rest of the text.
+    CHECK(desc.find("accept idempotently") == std::string::npos);
+    // The empty-result rule, the terminal-error rule and the chaining rule.
+    CHECK(desc.find("agents: 0 means nothing was dispatched") != std::string::npos);
+    CHECK(desc.find("-32602 is terminal") != std::string::npos);
+    CHECK(desc.find("raise_guardian_policy_generation") != std::string::npos);
+    CHECK(desc.find("then send a full_sync push with emit_verdicts") != std::string::npos);
+    CHECK(desc.find("never a delta") != std::string::npos);
+    // The strict typing it now shares with REST is stated, not implied.
+    CHECK(desc.find("scope, full_sync and emit_verdicts") != std::string::npos);
+    // Bounded: the per-tool description cap other tool tests pin.
+    CHECK(desc.size() < 4096);
 }
 
 TEST_CASE("MCP #5718: push_guardian_rules with emit_verdicts is still denied to a "
