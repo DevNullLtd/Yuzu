@@ -3272,7 +3272,7 @@ since they're hardening ON TOP OF an already-correct #2818 fix, not a defect in 
   exists to catch. (2) `revalidate_subscriptions()`'s own tick has no liveness/repair
   telemetry - no counter/log distinguishes "ticked, found nothing" from "ticked, repaired
   N" from "didn't tick" (the nearest signal, `ConvergenceScheduler`'s shared
-  `sweep_exceptions_`, is shared across five call sites and can't attribute a throw to
+  `sweep_exceptions_`, is shared across six call sites (the priority sweep counts each throwing key separately, #5718) and can't attribute a throw to
   this sweep specifically). (3) an errored rule has no age/duration gauge, breaking house
   convention (`GuardianJournalAgeStats`'s AGE-gauge pattern, flip item 6/#2364, is the
   established shape for "a single stuck instance is the fleet signal" and has no
