@@ -17293,3 +17293,47 @@ TEST_CASE("#5718 case 19: a deferred bit stays owed while the outbox is full and
     CHECK(drain_all(*rig.rt).empty());
     CHECK(rig.rt->keys_with_forced_verdict().empty());
 }
+
+TEST_CASE("#5718 case 20: a rule that cannot emit a compliant verdict is never marked for a "
+          "resync, so the request is refused at the set site and never consumed silently",
+          "[spark][runtime][5718]") {
+    // A generation attached with emit_compliant_edge == false cannot produce a compliant
+    // verdict, so a forced pass over a healthy rule would emit nothing and still clear the
+    // bits. The bit must therefore never be set for such a generation.
+    ResyncRig5718 rig;
+    const auto spec = file_spec("/a");
+    const auto key = spark_key(spec);
+    const auto assertion = file_exists_rule("r1", true);
+    REQUIRE(rig.rt->attach_rule("r1", spec, assertion, /*emit_compliant_edge=*/false));
+    rig.rt->evaluate_key(key, EvalReason::Initial);
+    REQUIRE(rig.rt->pending_initial(key).empty());
+    (void)drain_all(*rig.rt); // the armed lifecycle entry; a compliant first read emits no edge
+
+    const auto res = rig.rt->attach_rule(GuardianSparkRuntime::NonWaiting{}, "r1", spec, assertion,
+                                         /*emit_compliant_edge=*/false, VResync5718::Yes);
+    REQUIRE(res.has_value());
+    CHECK(res->kind == GuardianSparkRuntime::ArmOutcomeKind::Armed);
+    CHECK(res->skipped);
+    CHECK_FALSE(res->verdict_forced); // reported honestly, so the engine's marked count is true
+    {
+        const auto st = rig.rt->force_verdict_state_for_test("r1");
+        REQUIRE(st.has_value());
+        CHECK_FALSE(st->forced);
+        CHECK_FALSE(st->deferred);
+    }
+    CHECK(rig.rt->keys_with_forced_verdict().empty());
+
+    // A later sweep and passes of every reason emit nothing extra.
+    sweep_priority_5718(*rig.rt);
+    rig.rt->evaluate_key(key, EvalReason::Event);
+    rig.rt->evaluate_key(key, EvalReason::Convergence);
+    CHECK(drain_all(*rig.rt).empty());
+    CHECK(rig.rt->keys_with_forced_verdict().empty());
+
+    // Positive control: the same sequence on an emit_compliant_edge == true rule is marked.
+    const auto spec2 = file_spec("/b");
+    const auto first = rig.arm_and_drain("r2", spec2, file_exists_rule("r2", true));
+    REQUIRE(first.size() == 1);
+    REQUIRE(rig.resync_marks("r2", spec2, file_exists_rule("r2", true)));
+    CHECK(rig.rt->keys_with_forced_verdict() == std::vector<std::string>{spark_key(spec2)});
+}

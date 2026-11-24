@@ -3356,7 +3356,14 @@ GuardianSparkRuntime::attach_core(const std::string& key, std::string rule_id, S
                 // The waker copy can throw; nothing has been mutated yet, so a throw leaves
                 // nothing behind (the property stated before the first mutation below).
                 waker = pending_initial_waker_;
-                if (const auto live = rules_.find(rule_id); live != rules_.end()) {
+                // Only a generation that can emit a compliant verdict is ever marked: a
+                // generation attached with emit_compliant_edge == false reads compliant as zero
+                // decider entries, so a forced pass over it would clear the bits having emitted
+                // nothing and the request would be consumed with no verdict (#5718). Refusing
+                // here leaves no bit that could be consumed that way and reports
+                // verdict_forced=false, so the caller's marked count stays honest.
+                if (const auto live = rules_.find(rule_id);
+                    live != rules_.end() && live->second->emit_compliant_edge) {
                     live->second->force_verdict = true;
                     live->second->force_verdict_deferred = false; // a new request: one more attempt
                     reuse->verdict_forced = true;
@@ -4538,7 +4545,9 @@ void GuardianSparkRuntime::evaluate_key(const std::string& key, EvalReason reaso
             // re-emit inside its debounce window; `suppressed` is left alone so the forced
             // drift.detected carries the true collapsed_count, and `in_unknown` is left alone.
             // A generation with emit_compliant_edge == false cannot produce a compliant verdict
-            // (production always passes true).
+            // (production always passes true), so attach_core never sets force_verdict on one:
+            // the request is refused at the set site, and this commit can only consume a bit
+            // that a verdict-capable generation was given.
             const bool forced = rg->force_verdict;
             RuleEvalState scratch = rg->eval;
             if (forced) {

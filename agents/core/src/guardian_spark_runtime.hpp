@@ -1696,6 +1696,9 @@ public:
     /// skip) also marks it owed a fresh verdict. Yes comes only from a push carrying
     /// emit_verdicts; every other caller passes No (the default), which leaves the skip exactly
     /// as it was. A bool-backed enum so it cannot be confused with emit_compliant_edge.
+    /// Yes marks only a LIVE generation whose emit_compliant_edge is true: one that cannot emit
+    /// a compliant verdict is left unmarked (verdict_forced=false), because a forced pass over it
+    /// would consume the request having emitted nothing.
     enum class VerdictResync : bool { No, Yes };
 
     /// An OBSERVATION handle onto a claim the non-waiting attach_rule() overload
@@ -1906,7 +1909,9 @@ public:
         GuardianRebuildReason rebuild_reason{GuardianRebuildReason::None};
         /// #5718: true iff this call was an Armed skip under VerdictResync::Yes and marked the
         /// committed generation owed a fresh verdict. False for every other outcome, including
-        /// a Reobserved skip (the in-flight arm seeds pending_initial itself when it commits).
+        /// a Reobserved skip (the in-flight arm seeds pending_initial itself when it commits)
+        /// and an Armed skip over a live generation with emit_compliant_edge == false (it cannot
+        /// emit a compliant verdict, so no bit is set and the request is never consumed silently).
         bool verdict_forced{false};
     };
 
