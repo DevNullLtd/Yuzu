@@ -20984,6 +20984,25 @@ McpServer::HandlerFn McpServer::build_handler(
                 };
                 int pushed = 0;
                 if (guardian_push_fn_) {
+                    // #5718: "no audit row, no mutation", as REST's push route and the sibling
+                    // raise_guardian_policy_generation tool. The attempted row is written before
+                    // the fan-out; a failure to store it refuses the push with a retryable error
+                    // and nothing is dispatched. The outcome row follows. A -32602 on an argument
+                    // is decided above and writes no row at all.
+                    if (!yuzu::server::detail::try_persist_audit(
+                            audit_fn, req, "guaranteed_state.push", "attempted", "GuaranteedState",
+                            "", "rules=" + std::to_string(rule_count) + " full_sync=" +
+                                    (full_sync ? "true" : "false") + " scope=\"" +
+                                    sanitize_audit_string(scope) + "\" emit_verdicts=" +
+                                    (emit_verdicts ? "true" : "false"))) {
+                        res.set_content(
+                            a4_error(kInternalError, "audit log unavailable; the change was not made",
+                                     "retry once the audit log is available",
+                                     /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs,
+                                     /*cid_override=*/{}, /*audit_ok=*/false),
+                            "application/json");
+                        return;
+                    }
                     pushed = guardian_push_fn_(scope, full_sync, emit_verdicts);
                     // -2 is the ADR-0038 degraded-store sentinel (distinct from -1's
                     // "unparseable scope") — a guaranteed-state read degrade must

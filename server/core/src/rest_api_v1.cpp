@@ -19229,6 +19229,20 @@ void RestApiV1::register_routes(
         // in `detail` to preserve the SIEM join semantics.
         int pushed = 0;
         if (guardian_push_fn) {
+            // #5718: "no audit row, no mutation", the posture of the sibling policy-generation
+            // raise route below. The fan-out is a fleet-wide dispatch that cannot be taken back,
+            // so the `attempted` row is written first and a failure to store it refuses the push
+            // (503, Sec-Audit-Failed, nothing dispatched). The outcome row below follows it; losing
+            // that one leaves this row standing, which reads as "started, outcome unknown". A
+            // fan-out that then answers -1/-2 leaves attempted + the unchanged denied row. Arguments
+            // refused above write only their denied row and never reach this point.
+            if (!detail::audit_attempted(
+                    audit_fn, req, res, "guaranteed_state.push", "GuaranteedState", "",
+                    "rules=" + std::to_string(rule_count) + " full_sync=" +
+                        (full_sync ? "true" : "false") + " scope=\"" +
+                        sanitize_audit_string(scope) +
+                        "\" emit_verdicts=" + (emit_verdicts ? "true" : "false")))
+                return;
             pushed = guardian_push_fn(scope, full_sync, emit_verdicts);
             // -2 is the ADR-0038 degraded-store sentinel (distinct from -1's
             // "unparseable scope") — a guaranteed-state read degrade must render

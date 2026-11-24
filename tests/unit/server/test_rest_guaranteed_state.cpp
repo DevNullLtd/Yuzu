@@ -1292,8 +1292,17 @@ TEST_CASE("REST gs.push: returns 202 + audits the operator action",
     CHECK(res->body.find("\"rules\":1") != std::string::npos);
     CHECK(res->body.find("\"agents\":") != std::string::npos);
 
-    REQUIRE(h.audit_log.size() == 2); // create + push
-    const auto& push_audit = h.audit_log[1];
+    // create, then the push's `attempted` row (written before the fan-out, #5718), then its
+    // outcome row.
+    REQUIRE(h.audit_log.size() == 3);
+    const auto& attempted_audit = h.audit_log[1];
+    CHECK(attempted_audit.action == "guaranteed_state.push");
+    CHECK(attempted_audit.result == "attempted");
+    CHECK(attempted_audit.target_type == "GuaranteedState");
+    CHECK(attempted_audit.target_id == "");
+    CHECK(attempted_audit.detail ==
+          "rules=1 full_sync=true scope=\"tag:env=prod\" emit_verdicts=false");
+    const auto& push_audit = h.audit_log[2];
     CHECK(push_audit.action == "guaranteed_state.push");
     // Vocabulary matches sibling handlers: "success" (not the prior novel
     // "accepted"), target_id is empty because a push is fleet-level rather
@@ -1333,8 +1342,19 @@ TEST_CASE("REST gs.push: sanitizes scope before embedding in audit detail",
     REQUIRE(res);
     CHECK(res->status == 202);
 
-    REQUIRE(h.audit_log.size() == 1);
-    const auto& push_audit = h.audit_log[0];
+    // The attempted row (#5718) and the outcome row both embed the scope, so both are checked.
+    REQUIRE(h.audit_log.size() == 2);
+    CHECK(h.audit_log[0].action == "guaranteed_state.push");
+    CHECK(h.audit_log[0].result == "attempted");
+    for (const auto& row : h.audit_log) {
+        CHECK(row.detail.find('\r') == std::string::npos);
+        CHECK(row.detail.find('\n') == std::string::npos);
+        CHECK(row.detail.find('\0') == std::string::npos);
+        CHECK(row.detail.find(" result=\"denied\"") == std::string::npos);
+        CHECK(row.detail.find("bar\\\\") != std::string::npos);
+    }
+    CHECK(h.audit_log[0].detail.ends_with(" emit_verdicts=false"));
+    const auto& push_audit = h.audit_log[1];
     CHECK(push_audit.action == "guaranteed_state.push");
     CHECK(push_audit.result == "success");
     // Control bytes (CR/LF/NUL/TAB and the rest of C0) are dropped entirely
@@ -1917,10 +1937,13 @@ TEST_CASE("REST gs.push: the degraded-store sentinel is a retryable 503 whose me
     for (const char* cause : {"Baseline", "tag", "custom-property", "management-group"})
         CHECK(message.find(cause) != std::string::npos);
     CHECK(j["error"]["retry_after_ms"] == 5000);
-    REQUIRE(push_rows(h) == 1);
-    REQUIRE(h.audit_log.size() == 1);
-    CHECK(h.audit_log[0].result == "denied");
-    CHECK(h.audit_log[0].detail.rfind("store degraded scope=", 0) == 0);
+    // The attempted row (#5718) is written before the fan-out is asked, so a fan-out that then
+    // reports a degraded store leaves attempted + denied; the denied row is unchanged.
+    REQUIRE(push_rows(h) == 2);
+    REQUIRE(h.audit_log.size() == 2);
+    CHECK(h.audit_log[0].result == "attempted");
+    CHECK(h.audit_log[1].result == "denied");
+    CHECK(h.audit_log[1].detail.rfind("store degraded scope=", 0) == 0);
 }
 
 TEST_CASE("REST gs.push: the same-site gate runs before the body is read, so a cross-site request "
@@ -2099,7 +2122,9 @@ TEST_CASE("REST gs.push: the audit detail ends with emit_verdicts and the 202 bo
         REQUIRE(res);
         CHECK(res->status == 202);
 
-        REQUIRE(push_rows(h) == 1);
+        // The attempted row (#5718) precedes the outcome row; the outcome row is the last.
+        REQUIRE(push_rows(h) == 2);
+        REQUIRE(h.audit_log.back().result == "success");
         const auto& d = h.audit_log.back().detail;
         CHECK(d.ends_with(std::string{" emit_verdicts="} + (emit ? "true" : "false")));
         // The prefix SIEM parsers already read is unchanged: agents=<N> still precedes the suffix.
@@ -2155,6 +2180,92 @@ TEST_CASE("REST gs.push: the 202 body carries the Spark-only note exactly when e
             CHECK_FALSE(j["data"].contains("note"));
             CHECK(res->body.find("\"note\"") == std::string::npos);
         }
+    }
+}
+
+// #5718: "no audit row, no mutation" for the fleet-wide push, the same posture as the sibling
+// policy-generation raise route. The attempted row is written before the fan-out is asked; the
+// outcome row follows; a failure to persist the attempted row refuses with 503 and no dispatch.
+TEST_CASE("REST gs.push: the attempted audit row is written before the fan-out and the outcome "
+          "row follows it",
+          "[pg][rest][guaranteed_state][push][5718]") {
+    RestGsHarness h;
+    // (result, fan-out calls so far) at each row write, in order.
+    std::vector<std::pair<std::string, int>> order;
+    h.on_audit = [&](const std::string& result) { order.emplace_back(result, h.guardian_push_calls); };
+    h.guardian_push_result = 4;
+    for (const bool emit : {true, false}) {
+        INFO("emit_verdicts " << emit);
+        order.clear();
+        h.audit_log.clear();
+        h.guardian_push_calls = 0;
+        auto res = h.sink.Post(
+            "/api/v1/guaranteed-state/push",
+            std::string(R"({"scope":"tag:env=prod","full_sync":true,"emit_verdicts":)") +
+                (emit ? "true" : "false") + "}");
+        REQUIRE(res);
+        CHECK(res->status == 202);
+        REQUIRE(order.size() == 2);
+        CHECK(order[0].first == "attempted");
+        CHECK(order[0].second == 0); // no fan-out yet when the attempted row is written
+        CHECK(order[1].first == "success");
+        CHECK(order[1].second == 1); // the outcome row follows the fan-out
+        REQUIRE(h.audit_log.size() == 2);
+        const std::string flag = std::string("emit_verdicts=") + (emit ? "true" : "false");
+        CHECK(h.audit_log[0].action == "guaranteed_state.push");
+        CHECK(h.audit_log[0].target_type == "GuaranteedState");
+        CHECK(h.audit_log[0].target_id == "");
+        CHECK(h.audit_log[0].detail ==
+              "rules=0 full_sync=true scope=\"tag:env=prod\" " + flag);
+        CHECK(h.audit_log[1].detail ==
+              "rules=0 full_sync=true scope=\"tag:env=prod\" agents=4 " + flag);
+    }
+}
+
+TEST_CASE("REST gs.push: an attempted row that cannot persist refuses with 503 and no fan-out",
+          "[pg][rest][guaranteed_state][push][5718]") {
+    RestGsHarness h;
+    h.on_audit = [&](const std::string& result) {
+        if (result == "attempted")
+            h.audit_succeeds = false; // the evidence row cannot be stored
+    };
+    auto res = h.sink.Post("/api/v1/guaranteed-state/push",
+                           R"({"scope":"tag:env=prod","full_sync":true,"emit_verdicts":true})");
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
+    const auto j = nlohmann::json::parse(res->body, nullptr, false);
+    REQUIRE_FALSE(j.is_discarded());
+    CHECK(j["error"]["message"] == "audit log unavailable; the change was not made");
+    CHECK(j["error"]["retry_after_ms"] == 5000);
+    CHECK(h.guardian_push_calls == 0); // nothing was dispatched
+    REQUIRE(h.audit_log.size() == 1);  // and no outcome row was written
+    CHECK(h.audit_log[0].result == "attempted");
+}
+
+TEST_CASE("REST gs.push: an unparseable scope leaves attempted then the unchanged denied row, and a "
+          "wrong-typed field still writes only its denied row",
+          "[pg][rest][guaranteed_state][push][5718]") {
+    RestGsHarness h;
+    SECTION("the fan-out answers -1 (unparseable scope expression)") {
+        h.guardian_push_result = -1;
+        auto res = h.sink.Post("/api/v1/guaranteed-state/push", R"({"scope":"((bad"})");
+        REQUIRE(res);
+        CHECK(res->status == 400);
+        CHECK(nlohmann::json::parse(res->body)["error"]["message"] == "invalid scope expression");
+        REQUIRE(h.audit_log.size() == 2);
+        CHECK(h.audit_log[0].result == "attempted");
+        CHECK(h.audit_log[1].result == "denied");
+        CHECK(h.audit_log[1].detail == "invalid scope=\"((bad\"");
+        CHECK(h.guardian_push_calls == 1);
+    }
+    SECTION("a wrong-typed scope is refused before the attempted row") {
+        auto res = h.sink.Post("/api/v1/guaranteed-state/push", R"({"scope":7})");
+        REQUIRE(res);
+        CHECK(res->status == 400);
+        REQUIRE(h.audit_log.size() == 1);
+        CHECK(h.audit_log[0].result == "denied");
+        CHECK(h.guardian_push_calls == 0);
     }
 }
 

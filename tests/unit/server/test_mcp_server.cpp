@@ -8113,6 +8113,156 @@ TEST_CASE("MCP #5718: push_guardian_rules refuses a present, non-string scope an
     CHECK(last_scope.empty());
 }
 
+// #5718: "no audit row, no mutation" for the fleet-wide push, the same posture as the sibling
+// raise_guardian_policy_generation tool and the REST twin: the attempted row is written before the
+// fan-out is asked, the outcome row follows it, and an attempted row that cannot persist refuses
+// the push.
+TEST_CASE("MCP #5718: push_guardian_rules writes the attempted audit row before the push function "
+          "and the outcome row after it",
+          "[pg][mcp][integration][guardian][5718]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_guardian_read_twins_pg_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    mcp_seed_rule(store, "r1", "rule-one");
+    McpTestServer ts;
+    ts.guaranteed_state_store_for_test = &store;
+    // The push-family audit rows and their details, as they stand when the push function runs.
+    std::vector<std::string> rows_at_push;
+    std::vector<std::string> details_at_push;
+    ts.guardian_push_fn_for_test = [&](const std::string&, bool, bool) -> int {
+        for (std::size_t i = 0; i < ts.audit_log.size(); ++i)
+            if (ts.audit_log[i].rfind("guaranteed_state.push|", 0) == 0) {
+                rows_at_push.push_back(ts.audit_log[i]);
+                details_at_push.push_back(ts.audit_details[i]);
+            }
+        return 5;
+    };
+    ts.start("");
+
+    for (const bool flag : {true, false}) {
+        INFO("emit_verdicts=" << flag);
+        rows_at_push.clear();
+        details_at_push.clear();
+        ts.audit_log.clear();
+        ts.audit_details.clear();
+        auto res = ts.call(
+            R"({"jsonrpc":"2.0","method":"tools/call","id":218,"params":{"name":"push_guardian_rules",)"
+            R"("arguments":{"scope":"tag:role=printer","full_sync":true,"emit_verdicts":)" +
+            std::string(flag ? "true" : "false") + "}}}");
+        REQUIRE(res);
+        REQUIRE(nlohmann::json::parse(res->body).contains("result"));
+
+        const std::string tail = std::string("emit_verdicts=") + (flag ? "true" : "false");
+        // At the moment the fan-out ran, exactly the attempted row existed, not yet the outcome.
+        REQUIRE(rows_at_push.size() == 1);
+        CHECK(rows_at_push[0] == "guaranteed_state.push|attempted");
+        CHECK(details_at_push[0] ==
+              "rules=1 full_sync=true scope=\"tag:role=printer\" " + tail);
+
+        // In the finished log the attempted row precedes the outcome row.
+        std::vector<std::string> family;
+        std::vector<std::string> family_details;
+        for (std::size_t i = 0; i < ts.audit_log.size(); ++i)
+            if (ts.audit_log[i].rfind("guaranteed_state.push|", 0) == 0) {
+                family.push_back(ts.audit_log[i]);
+                family_details.push_back(ts.audit_details[i]);
+            }
+        REQUIRE(family.size() == 2);
+        CHECK(family[0] == "guaranteed_state.push|attempted");
+        CHECK(family[1] == "guaranteed_state.push|success");
+        CHECK(family_details[1] ==
+              "rules=1 full_sync=true scope=\"tag:role=printer\" agents=5 " + tail);
+    }
+}
+
+TEST_CASE("MCP #5718: push_guardian_rules refuses, with no fan-out, when the attempted audit row "
+          "cannot persist",
+          "[pg][mcp][integration][guardian][5718]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_guardian_read_twins_pg_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    mcp_seed_rule(store, "r1", "rule-one");
+    McpTestServer ts;
+    ts.guaranteed_state_store_for_test = &store;
+    ts.audit_fail_action_result_ = "guaranteed_state.push|attempted";
+    int push_calls = 0;
+    ts.guardian_push_fn_for_test = [&](const std::string&, bool, bool) -> int {
+        ++push_calls;
+        return 1;
+    };
+    ts.start("");
+
+    auto res = ts.call(
+        R"({"jsonrpc":"2.0","method":"tools/call","id":219,"params":{"name":"push_guardian_rules",)"
+        R"("arguments":{"scope":"tag:role=printer","full_sync":true,"emit_verdicts":true}}})");
+    REQUIRE(res);
+    const auto body = nlohmann::json::parse(res->body, nullptr, false);
+    REQUIRE_FALSE(body.is_discarded());
+    REQUIRE(body.contains("error"));
+    CHECK_FALSE(body.contains("result"));
+    CHECK(body["error"]["code"] == yuzu::server::mcp::kInternalError);
+    CHECK(body["error"]["message"] == "audit log unavailable; the change was not made");
+    // Retryable once the audit log is back: the hint is on the envelope, not prose alone.
+    REQUIRE(body["error"].contains("data"));
+    CHECK(body["error"]["data"]["retry_after_ms"] == yuzu::server::mcp::kMcpStoreFaultRetryMs);
+    CHECK(push_calls == 0); // nothing was dispatched
+    // Only the refused attempt: no outcome row of any kind.
+    std::vector<std::string> family;
+    for (const auto& row : ts.audit_log)
+        if (row.rfind("guaranteed_state.push|", 0) == 0)
+            family.push_back(row);
+    CHECK(family == std::vector<std::string>{"guaranteed_state.push|attempted"});
+}
+
+TEST_CASE("MCP #5718: push_guardian_rules answers an unparseable scope with attempted then the "
+          "unchanged denied row, and refuses bad arguments before any row",
+          "[pg][mcp][integration][guardian][5718]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_guardian_read_twins_pg_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    mcp_seed_rule(store, "r1", "rule-one");
+    McpTestServer ts;
+    ts.guaranteed_state_store_for_test = &store;
+    int push_result = -1;
+    ts.guardian_push_fn_for_test = [&](const std::string&, bool, bool) -> int {
+        return push_result;
+    };
+    ts.start("");
+    const auto family = [&ts] {
+        std::vector<std::string> rows;
+        for (const auto& row : ts.audit_log)
+            if (row.rfind("guaranteed_state.push|", 0) == 0)
+                rows.push_back(row);
+        return rows;
+    };
+
+    // -1 from the fan-out: attempted, then the denied row with its unchanged detail.
+    auto res = ts.call(
+        R"({"jsonrpc":"2.0","method":"tools/call","id":220,"params":{"name":"push_guardian_rules",)"
+        R"("arguments":{"scope":"((bad"}}})");
+    REQUIRE(res);
+    auto body = nlohmann::json::parse(res->body);
+    REQUIRE(body.contains("error"));
+    CHECK(body["error"]["code"] == yuzu::server::mcp::kInvalidParams);
+    CHECK(family() == std::vector<std::string>{"guaranteed_state.push|attempted",
+                                               "guaranteed_state.push|denied"});
+    std::string denied_detail;
+    for (std::size_t i = 0; i < ts.audit_log.size(); ++i)
+        if (ts.audit_log[i] == "guaranteed_state.push|denied")
+            denied_detail = ts.audit_details[i];
+    CHECK(denied_detail == "invalid scope=\"((bad\"");
+
+    // -32602 on a bad argument is decided before any row is written (documented behaviour).
+    ts.audit_log.clear();
+    ts.audit_details.clear();
+    auto bad = ts.call(
+        R"({"jsonrpc":"2.0","method":"tools/call","id":221,"params":{"name":"push_guardian_rules",)"
+        R"("arguments":{"scope":7,"emit_verdicts":true}}})");
+    REQUIRE(bad);
+    CHECK(nlohmann::json::parse(bad->body)["error"]["code"] == yuzu::server::mcp::kInvalidParams);
+    CHECK(family().empty());
+}
+
 TEST_CASE("MCP #5718: push_guardian_rules echoes emit_verdicts in the payload and ends the audit "
           "detail with it",
           "[pg][mcp][integration][guardian][5718]") {
