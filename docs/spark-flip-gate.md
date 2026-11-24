@@ -1661,7 +1661,11 @@ flip, with a red-first test each:
     losses (operator decision, 2026-10-12): (1) an identical re-push no longer re-emits
     `guard.compliant` for a skipped rule, so it no longer repairs a lost recovery event by
     accident, and server-state loss (a Postgres restore, an outbox drop) no longer self-heals by
-    re-push; an explicit census resync mechanism is a flip precondition, tracked in #5718 (since
+    re-push; an explicit census resync mechanism is a flip precondition, and its mechanism is
+    the operator push flag `emit_verdicts` (#5718: `GuaranteedStatePush` field 4, set only by the
+    REST and MCP push twins; an Armed skip marks a healthy, unchanged, committed rule and its
+    next evaluation pass sends one fresh stamped `guard.compliant` or `drift.detected`; see
+    precondition (d) for what it does not cover) (since
     #5674 PR1 the census write is in the event transaction under a savepoint, and since #5690
     PR2a-1 a Redelivered event repairs a census write that failed (the event is stored with
     pending evidence), though it still does not repair a row the re-push loss left stale; and `guard.errored` is now a census state, #5667
@@ -1821,7 +1825,21 @@ flip, with a red-first test each:
     to measure (the File, Registry and Service factories return nothing there). Not done: a
     run on a quiet box, and the real Linux Service mechanism above R=400 (D-Bus match-rule
     limit); (d) an explicit census resync mechanism for
-    server-state loss (loss (1); #5718); (e) a per-mechanism deaf-watch test (watched directory
+    server-state loss (loss (1)): implemented by #5718 as the operator push flag `emit_verdicts`
+    (REST `POST /api/v1/guaranteed-state/push`, MCP `push_guardian_rules`; inactive in production
+    while `prefer_spark` is off; runbook: "Resyncing the compliance census" in
+    `docs/user-manual/guaranteed-state.md`). Residuals, each stated plainly: there is no agent-side
+    counter or heartbeat tag for a forced verdict, and the only agent-side evidence is the log line
+    `Guardian: census resync requested (marked=N, ...)`; the server has no feedback channel, so a
+    flagged push to an agent that predates the field, or to one that is unreachable at push time,
+    looks the same as a success or is never resynced, and nothing lists the agents that were missed;
+    on the legacy path the flag is ignored, and on legacy Linux the systemd Service guard re-emits
+    drift but never `guard.compliant`, so a compliant Linux Service rule cannot be resynced there
+    (legacy File and Registry guards do not arm off Windows; legacy compliant re-emission on Windows
+    is a code-read claim, not measured); a full outbox defers a forced verdict to the rule's normal
+    convergence pass after one priority-lane attempt per request; the cost is about agents x Known
+    rules events per resync, an estimate and not a measurement; no rig run of the flag is recorded
+    here; (e) a per-mechanism deaf-watch test (watched directory
     deleted and recreated, stale handle) proving each shipped mechanism calls `fault()` (loss (6);
     #5719); (e) is tracked in #5719, and its tests are #5719 item 5 (not every mechanism is covered: the Windows Service mechanism is uncovered; status below); (b) is implemented by #5719 PR-A (inactive in production; observed only on rig-flipped agents, see precondition (b)).
     **(e) status, #5719 item 5 (per-mechanism deaf-watch cases, one File-mechanism fix and its fault paths, and one Registry-mechanism fix; (e) stays OPEN, and not every mechanism is covered).**
@@ -3423,8 +3441,15 @@ since they're hardening ON TOP OF an already-correct #2818 fix, not a defect in 
   `file-hash-equals` rule with no authored hash, whose seed read found NO persisted record (an
   Absent read). It does NOT see:
 
-  - (a) a Malformed record, a boot read error or a fingerprint mismatch (a retarget), all of
-    which also re-baseline;
+  - (a) a boot read error or a fingerprint mismatch (a retarget), both of which also
+    re-baseline. A Malformed record is no longer in this list: it is counted, once per rule per
+    boot and disjointly from the Absent count, by the tag `yuzu.guardian_baseline_malformed_at_boot`
+    (gauge `yuzu_fleet_guardian_baseline_malformed_at_boot`, #8019, boot walk only, monitor-only).
+    The boot read error half of #8019 stays after the flip: it is counted by neither tag, and the
+    existing tests found no clean way to inject it (the boot walk reads its rule list from the same
+    store, so removing the baseline table removes the rules too), so it is untested. The persist-side
+    "write anyway" on a read error of the pre-write re-check is likewise unsignalled; its decision
+    is recorded in `docs/user-manual/guaranteed-state.md` ("Read errors stay uncounted");
   - (b) a retarget whose new capture was never written before a crash (the old record still
     reads Ok);
   - (c) a capture that was never staged while an older record under that rule id exists (for
