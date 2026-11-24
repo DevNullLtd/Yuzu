@@ -5519,6 +5519,8 @@ test('guardian heartbeat generation wiring lexical gate (#5513)',
 # the sweep over every server.cpp wiring mutation (about 8 s each of 16 s), 'light' is everything else
 # (about 7 s). The file's _PART_TESTS table assigns every test method to exactly one part and fails
 # every part when a test is in none, so a new test method must be added to the table by hand.
+# test_meson_blocks_match_the_parts (light) also fails when a block below names a part that is not a
+# table key, or a table key has no block here, so a mistyped LEXICAL_GATE_PART cannot drop a part from CI.
 test('guardian reconcile wiring lexical gate (#5513)',
   _python3_test,
   args: [files('test_guardian_reconcile_wiring_lexical.py')],

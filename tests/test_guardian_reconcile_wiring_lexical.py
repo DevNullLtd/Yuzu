@@ -2091,6 +2091,7 @@ _PART_TESTS = {
         "test_every_lettered_mutation_is_routed_to_exactly_one_source",
         "test_flow_is_clean",
         "test_flow_mutations_are_caught",
+        "test_meson_blocks_match_the_parts",
         "test_push_builder_is_clean",
         "test_push_builder_mutations_are_caught",
         "test_the_parts_partition_every_test",
@@ -2101,6 +2102,37 @@ _PART_TESTS = {
     "heavy2": frozenset({"test_wiring_mutations_are_caught_second_half"}),
 }
 _PART = os.environ.get("LEXICAL_GATE_PART", "all")
+MESON_BUILD = Path(os.environ.get("TESTS_MESON_BUILD", ROOT / "tests" / "meson.build"))
+
+
+def meson_part_problems(meson_text, parts=None):
+    """Why tests/meson.build and _PART_TESTS disagree about the CI parts of THIS file: a `_PART_TESTS`
+    key with no meson test block (that part would never run in CI), a block whose
+    `LEXICAL_GATE_PART` value is not a key (setUp fails it, but only once CI runs it), a block with
+    no `LEXICAL_GATE_PART` at all (it would run `all`, duplicating the parts), or two blocks for one
+    part. A block is a `test(` at column 0 up to the next `)` at column 0 that names this file."""
+    parts = _PART_TESTS if parts is None else parts
+    found, seen = [], {}
+    for m in re.finditer(r"^test\((.*?)^\)", meson_text, re.S | re.M):
+        block = m.group(1)
+        if "test_guardian_reconcile_wiring_lexical.py" not in block:
+            continue
+        name = re.search(r"'([^']*)'", block)
+        label = name.group(1) if name else "<unnamed>"
+        env = re.search(r"env:\s*\{[^}]*'LEXICAL_GATE_PART'\s*:\s*'([^']*)'", block)
+        if not env:
+            found.append(f"meson test {label!r} sets no LEXICAL_GATE_PART, so it would run every part")
+            continue
+        seen.setdefault(env.group(1), []).append(label)
+    for part, labels in sorted(seen.items()):
+        if part not in parts:
+            found.append(f"meson test {labels[0]!r} sets LEXICAL_GATE_PART={part!r}, which is not a "
+                         f"_PART_TESTS key ({', '.join(sorted(parts))})")
+        if len(labels) > 1:
+            found.append(f"LEXICAL_GATE_PART={part!r} is set by {len(labels)} meson tests")
+    for part in sorted(set(parts) - set(seen)):
+        found.append(f"_PART_TESTS part {part!r} has no meson test block, so CI would never run it")
+    return found
 
 
 def parts_problems(cls, parts=None):
@@ -2245,6 +2277,22 @@ class GuardianReconcileWiringLexical(unittest.TestCase):
         self.assertTrue(any("no such test method" in p for p in parts_problems(type(self), {**good, "c": {"test_renamed"}})))
         self.assertTrue(any("more than one part" in p for p in parts_problems(type(self), {**good, "c": {"test_flow_is_clean"}})))
         self.assertTrue(any("lists no tests" in p for p in parts_problems(type(self), {**good, "c": set()})))
+
+    def test_meson_blocks_match_the_parts(self):
+        text = MESON_BUILD.read_text(encoding="utf-8")
+        self.assertEqual(meson_part_problems(text), [])  # the real tree
+        # The check itself, on mutated copies of the real text: each defect is reported.
+        def caught(old, new, fragment):
+            self.assertIn(old, text, "stale pattern")
+            got = meson_part_problems(text.replace(old, new, 1))
+            self.assertTrue(any(fragment in g for g in got), (fragment, got))
+        caught("'LEXICAL_GATE_PART': 'heavy2'", "'LEXICAL_GATE_PART': 'heavy3'", "not a _PART_TESTS key")
+        caught("'LEXICAL_GATE_PART': 'heavy2'", "'LEXICAL_GATE_PART': 'heavy'", "set by 2 meson tests")
+        caught("'LEXICAL_GATE_PART': 'heavy2'", "'LEXICAL_GATE_PART': 'heavy'", "has no meson test block")
+        caught("env: {'LEXICAL_GATE_PART': 'light'},", "", "sets no LEXICAL_GATE_PART")
+        # A part whose block is gone entirely, and a table key with no block, are both reported.
+        self.assertTrue(any("no meson test block" in g
+                            for g in meson_part_problems(text, {**_PART_TESTS, "heavy3": frozenset({"x"})})))
 
     def test_baseline_writers_are_clean(self):
         self._check_clean(baseline_writer_problems(self.baseline_src))
