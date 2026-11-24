@@ -17309,12 +17309,19 @@ TEST_CASE("#5718 case 20: a rule that cannot emit a compliant verdict is never m
     REQUIRE(rig.rt->pending_initial(key).empty());
     (void)drain_all(*rig.rt); // the armed lifecycle entry; a compliant first read emits no edge
 
+    // The pending-initial waker is installed only now, after the arm and the drain above, so the
+    // count below is the skip's own wake and nothing else (a commit copies the wakers at commit
+    // time). A refused request marked nothing, so the drain worker has nothing new to serve.
+    auto wakes = std::make_shared<std::atomic<int>>(0);
+    rig.rt->set_pending_initial_waker([wakes] { wakes->fetch_add(1); });
+
     const auto res = rig.rt->attach_rule(GuardianSparkRuntime::NonWaiting{}, "r1", spec, assertion,
                                          /*emit_compliant_edge=*/false, VResync5718::Yes);
     REQUIRE(res.has_value());
     CHECK(res->kind == GuardianSparkRuntime::ArmOutcomeKind::Armed);
     CHECK(res->skipped);
     CHECK_FALSE(res->verdict_forced); // reported honestly, so the engine's marked count is true
+    CHECK(wakes->load() == 0);        // a skip that marked nothing wakes nothing
     {
         const auto st = rig.rt->force_verdict_state_for_test("r1");
         REQUIRE(st.has_value());
@@ -17330,10 +17337,17 @@ TEST_CASE("#5718 case 20: a rule that cannot emit a compliant verdict is never m
     CHECK(drain_all(*rig.rt).empty());
     CHECK(rig.rt->keys_with_forced_verdict().empty());
 
-    // Positive control: the same sequence on an emit_compliant_edge == true rule is marked.
+    // Positive control: the same sequence on an emit_compliant_edge == true rule is marked. The
+    // ConvergenceScheduler built by sweep_priority_5718 installs its own waker and clears it on
+    // destruction, so ours is gone; reinstall it for the exact-once count.
+    rig.rt->set_pending_initial_waker([wakes] { wakes->fetch_add(1); });
     const auto spec2 = file_spec("/b");
     const auto first = rig.arm_and_drain("r2", spec2, file_exists_rule("r2", true));
     REQUIRE(first.size() == 1);
+    const int wakes_before = wakes->load(); // r2's own arm commit wakes too; only the skip counts
     REQUIRE(rig.resync_marks("r2", spec2, file_exists_rule("r2", true)));
     CHECK(rig.rt->keys_with_forced_verdict() == std::vector<std::string>{spark_key(spec2)});
+    // A skip that marked a rule wakes the drain worker exactly once.
+    CHECK(wakes->load() - wakes_before == 1);
+    rig.rt->set_pending_initial_waker({});
 }

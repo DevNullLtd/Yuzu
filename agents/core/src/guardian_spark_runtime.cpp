@@ -3370,7 +3370,10 @@ GuardianSparkRuntime::attach_core(const std::string& key, std::string rule_id, S
                 }
                 AttachCoreResult skipped_out = std::move(*reuse);
                 lk.unlock();
-                if (waker)
+                // Wake the drain worker only when this skip marked a rule: a skip that marked
+                // nothing (the refusal above, or a rule that vanished from rules_) leaves it
+                // nothing to serve. This one condition covers both unmarked cases.
+                if (skipped_out.verdict_forced && waker)
                     waker();
                 return skipped_out;
             }
