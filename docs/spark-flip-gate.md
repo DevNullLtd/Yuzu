@@ -1860,7 +1860,9 @@ flip, with a red-first test each:
     the fan-out, a heartbeat tag reporting how many agents are capable of honouring the flag
     (`agents_capable`), and a counter for a baseline read error at boot (the baseline-persistence
     tags count a malformed or absent record, not a read error). Done in this change: an
-    `attempted` audit row before every operator push; (e) a per-mechanism deaf-watch test (watched directory
+    `attempted` audit row before every push that reaches the fan-out on the two operator push routes
+    (REST push and MCP `push_guardian_rules`); Baseline deploy and delete still write only their
+    outcome rows, and an `attempted` row for them is a follow-up. Precondition (e) is a per-mechanism deaf-watch test (watched directory
     deleted and recreated, stale handle) proving each shipped mechanism calls `fault()` (loss (6);
     #5719); (e) is tracked in #5719, and its tests are #5719 item 5 (not every mechanism is covered: the Windows Service mechanism is uncovered; status below); (b) is implemented by #5719 PR-A (inactive in production; observed only on rig-flipped agents, see precondition (b)).
     **(e) status, #5719 item 5 (per-mechanism deaf-watch cases, one File-mechanism fix and its fault paths, and one Registry-mechanism fix; (e) stays OPEN, and not every mechanism is covered).**
