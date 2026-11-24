@@ -4018,15 +4018,20 @@ TEST_CASE("GuaranteedStateStore: columns a later schema version adds do not stop
 //
 // A census resync makes each agent send a fresh, stamped verdict (guard.compliant or
 // drift.detected) for every healthy rule, with a higher pair in the agent's current epoch than
-// any verdict it sent before. These six cases pin what the server's census does with such an
+// any verdict it sent before. These cases pin what the server's census does with such an
 // event. They PASS on the tree that introduced them: they are characterisation pins of the
 // comparator (YUZU_CENSUS_PAIR_APPLY_ and YUZU_AGENT_ORDER_MODE_ in guaranteed_state_store.cpp),
 // written so a later change to it cannot silently break the resync, not red-first tests of new
 // server behaviour. The server is not changed by #5718.
 //
 // Each case asserts the whole row (state, order_uncertain flag and the stored pair), never only
-// that a row exists. Needs Postgres: with YUZU_TEST_POSTGRES_DSN unset these cases SKIP, so a run
-// without it proves nothing (the evidence step must show them run and none skipped).
+// that a row exists. Needs Postgres: with YUZU_TEST_POSTGRES_DSN unset each case reports SKIPPED
+// through `YUZU_REQUIRE_PG_DB_TPL` (a visible skip, not a pass), so a run without it proves
+// nothing (the evidence step must show them run and none skipped).
+//
+// Two more cases at the end pin the same-state resync, the verdict the runbook's verify step
+// reads: a resync verdict equal in state to the row it replaces still applies at a higher pair,
+// and `updated_at` advances.
 
 namespace {
 
@@ -4200,4 +4205,104 @@ TEST_CASE("GuaranteedStateStore #5718: an unpaired event over a fresh paired row
     REQUIRE(store.insert_event_classified(resync_event("e2", "r1", "drift.detected", 2, 0, 0))
                 .outcome == EventInsertOutcome::Inserted);
     CHECK(resync_row(db.dsn(), "r1") == "C F 5/2");
+}
+
+// The runbook's verify step reads `updated_at`: a healthy rule whose resync verdict says the same
+// thing as the row (compliant over compliant, drifted over drifted) must still be applied at a
+// higher pair, or the row would never show that the agent answered. YUZU_CENSUS_PAIR_APPLY_ has
+// no state-equality term, so it is. An equal or lower pair of the same state is refused.
+namespace {
+
+// The stored `updated_at` text of the census row of agent "a" and the rule.
+std::string resync_updated_at(const std::string& dsn, const std::string& rule) {
+    return query_scalar(dsn, "SELECT updated_at FROM "
+                             "guaranteed_state_store.guardian_agent_rule_status WHERE agent_id = "
+                             "'a' AND rule_id = '" + rule + "'");
+}
+
+GuaranteedStateEventRow resync_event_at(const std::string& id, const std::string& rule,
+                                        const char* type, std::int64_t ts_s, std::int64_t epoch,
+                                        std::int64_t seq, const char* iso) {
+    GuaranteedStateEventRow e = resync_event(id, rule, type, ts_s, epoch, seq);
+    e.timestamp = iso;
+    return e;
+}
+
+} // namespace
+
+TEST_CASE("GuaranteedStateStore #5718: a same-state resync verdict at a higher pair is applied "
+          "and updated_at advances; an equal or lower pair of the same state is refused",
+          "[pg][guaranteed_state_store][db][census][5718]") {
+    struct Variant {
+        const char* type;
+        const char* state_initial;
+    };
+    for (const Variant v : {Variant{"guard.compliant", "C"}, Variant{"drift.detected", "D"}}) {
+        INFO("verdict: " << v.type);
+        YUZU_REQUIRE_PG_DB_TPL(db, guardianstate_tpl);
+        PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+        GuaranteedStateStore store(pool);
+        REQUIRE(store.is_open());
+        create_rules(store, {"r1"});
+        const std::string tag = v.state_initial;
+
+        // The row already holds this verdict at pair 5/2.
+        REQUIRE(store.insert_event_classified(
+                            resync_event_at("e1", "r1", v.type, 2, 5, 2, "2026-04-19T12:00:00Z"))
+                    .outcome == EventInsertOutcome::Inserted);
+        REQUIRE(resync_row(db.dsn(), "r1") == tag + " - 5/2");
+        const std::string t0 = resync_updated_at(db.dsn(), "r1");
+        REQUIRE(t0 == "2026-04-19T12:00:00Z");
+
+        // Control: the same verdict at a LOWER pair (5/1) is a straggler. Refused: the pair and
+        // updated_at stay, and the row says its order is in doubt.
+        REQUIRE(store.insert_event_classified(
+                            resync_event_at("e2", "r1", v.type, 3, 5, 1, "2026-04-19T12:05:00Z"))
+                    .outcome == EventInsertOutcome::Inserted);
+        CHECK(resync_row(db.dsn(), "r1") == tag + " F 5/2");
+        CHECK(resync_updated_at(db.dsn(), "r1") == t0);
+
+        // Control: the same verdict at an EQUAL pair (5/2) from a different event is refused:
+        // the pair and updated_at stay.
+        REQUIRE(store.insert_event_classified(
+                            resync_event_at("e3", "r1", v.type, 4, 5, 2, "2026-04-19T12:06:00Z"))
+                    .outcome == EventInsertOutcome::Inserted);
+        CHECK(resync_row(db.dsn(), "r1").substr(0, 1) == tag);
+        CHECK(resync_row(db.dsn(), "r1").substr(4) == "5/2");
+        CHECK(resync_updated_at(db.dsn(), "r1") == t0);
+
+        // The resync verdict: the same state at a HIGHER pair (5/3) in the same epoch. Applied:
+        // the pair moves and updated_at advances to the new event's time. The state is unchanged.
+        REQUIRE(store.insert_event_classified(
+                            resync_event_at("e4", "r1", v.type, 5, 5, 3, "2026-04-19T12:10:00Z"))
+                    .outcome == EventInsertOutcome::Inserted);
+        CHECK(resync_row(db.dsn(), "r1").substr(0, 1) == tag);
+        CHECK(resync_row(db.dsn(), "r1").substr(4) == "5/3");
+        CHECK(resync_updated_at(db.dsn(), "r1") == "2026-04-19T12:10:00Z");
+    }
+}
+
+TEST_CASE("GuaranteedStateStore #5718: a same-state resync verdict of a higher epoch is applied "
+          "and updated_at advances",
+          "[pg][guaranteed_state_store][db][census][5718]") {
+    for (const char* type : {"guard.compliant", "drift.detected"}) {
+        INFO("verdict: " << type);
+        YUZU_REQUIRE_PG_DB_TPL(db, guardianstate_tpl);
+        PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+        GuaranteedStateStore store(pool);
+        REQUIRE(store.is_open());
+        create_rules(store, {"r1"});
+        const std::string tag = std::string(1, type[0] == 'g' ? 'C' : 'D');
+
+        REQUIRE(store.insert_event_classified(
+                            resync_event_at("e1", "r1", type, 1, 5, 90, "2026-04-19T12:00:00Z"))
+                    .outcome == EventInsertOutcome::Inserted);
+        REQUIRE(resync_row(db.dsn(), "r1") == tag + " - 5/90");
+        // The agent restarted (epoch 6, sequence 1) and its resync repeats the same verdict.
+        REQUIRE(store.insert_event_classified(
+                            resync_event_at("e2", "r1", type, 2, 6, 1, "2026-04-19T12:10:00Z"))
+                    .outcome == EventInsertOutcome::Inserted);
+        CHECK(resync_row(db.dsn(), "r1") == tag + " - 6/1");
+        CHECK(resync_updated_at(db.dsn(), "r1") == "2026-04-19T12:10:00Z");
+    }
 }
