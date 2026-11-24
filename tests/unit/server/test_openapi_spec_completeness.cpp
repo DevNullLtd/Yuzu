@@ -442,6 +442,13 @@ TEST_CASE("openapi_spec_json(): POST /guaranteed-state/push documents emit_verdi
     }
     CHECK(op["responses"]["400"]["description"].get<std::string>().find("emit_verdicts") !=
           std::string::npos);
+    // The 503 names BOTH refusals: a degraded store and an unavailable audit log (the latter
+    // sends nothing and carries Sec-Audit-Failed), so a client can tell them apart.
+    const std::string r503 = op["responses"]["503"]["description"].get<std::string>();
+    CHECK(r503.find("nothing dispatched") != std::string::npos);
+    CHECK(r503.find("degraded") != std::string::npos);
+    CHECK(r503.find("audit log unavailable; the change was not made") != std::string::npos);
+    CHECK(r503.find("Sec-Audit-Failed: true") != std::string::npos);
 
     // The additive `note` (present in the 202 body only when emit_verdicts was true) is
     // documented, and is OPTIONAL: listing it in `required` would make the schema lie for every

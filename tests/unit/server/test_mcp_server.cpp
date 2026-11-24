@@ -8383,7 +8383,14 @@ TEST_CASE("MCP #5718: push_guardian_rules advertises emit_verdicts in both schem
 
     const auto desc = (*tool)["description"].get<std::string>();
     CHECK(desc.find("emit_verdicts") != std::string::npos);
-    CHECK(desc.find("Known rules") != std::string::npos);        // the cost
+    // The cost, in plain words (not the old "agents x Known rules events" shorthand).
+    CHECK(desc.find("about one event per healthy rule per in-scope agent") != std::string::npos);
+    CHECK(desc.find("Known rules") == std::string::npos);
+    CHECK(desc.find("agents x") == std::string::npos);
+    // An audit-log refusal is retryable, unlike the terminal -32602.
+    CHECK(desc.find("An internal error whose message is \"audit log unavailable; the change was "
+                    "not made\" means nothing was dispatched and may be retried after "
+                    "retry_after_ms (retryable), unlike -32602 (terminal).") != std::string::npos);
     CHECK(desc.find("never retry blindly") != std::string::npos); // the retry warning
     CHECK(desc.find("get_guardian_rule_status") != std::string::npos); // the verification read
     // The fleet status counts are always 0 for compliant and drifted agents, so the
