@@ -1854,8 +1854,9 @@ flip, with a red-first test each:
     stream thread against a shared pool of 16 by default; the runbook gives batch advice
     (about 1,000 agents per push, an estimate) in place of a mechanism; (iii) one push can be
     delivered up to 3 times to a gateway-connected agent (the server's gateway forward retries
-    with the same command id and the agent does not duplicate-check Guardian commands), each
-    delivery a burst; (iv) every dispatched target uses one dispatch position, so a very large
+    with the same command id and the agent does not duplicate-check Guardian commands), and each
+    delivery can re-send up to a burst, although deliveries that overlap an in-flight pass on the
+    agent coalesce; (iv) every dispatched target uses one dispatch position, so a very large
     push can end waiting scheduled-run retries. Follow-ups, not yet done: a pacing design for
     the fan-out, a heartbeat tag reporting how many agents are capable of honouring the flag
     (`agents_capable`), and a counter for a baseline read error at boot (the baseline-persistence
