@@ -3354,14 +3354,19 @@ GuardianSparkRuntime::attach_core(const std::string& key, std::string rule_id, S
             // is the freshly built pushed generation and is discarded on this return.
             if (resync == VerdictResync::Yes && reuse->state == AttachCoreState::Armed) {
                 // The waker copy can throw; nothing has been mutated yet, so a throw leaves
-                // nothing behind (the property stated before the first mutation below).
+                // nothing behind (the property stated before the first mutation below). The copy
+                // stays first, ahead of the mark; it is invoked below only if a rule was marked.
                 waker = pending_initial_waker_;
-                // Only a generation that can emit a compliant verdict is ever marked: a
-                // generation attached with emit_compliant_edge == false reads compliant as zero
-                // decider entries, so a forced pass over it would clear the bits having emitted
-                // nothing and the request would be consumed with no verdict (#5718). Refusing
-                // here leaves no bit that could be consumed that way and reports
-                // verdict_forced=false, so the caller's marked count stays honest.
+                // Only a generation that can emit a compliant verdict is ever marked: a forced
+                // pass over a generation attached with emit_compliant_edge == false, when it reads
+                // compliant, yields no verdict-bearing entry, so it would clear the bits having
+                // emitted nothing and the request would be consumed with no verdict (#5718).
+                // Refusing here leaves no bit that could be consumed that way and reports
+                // verdict_forced=false, so the caller's marked count stays honest. The refusal
+                // also withholds a drift re-emit for such a generation, deliberately: decide_emit
+                // gates only the compliant edge, so a forced pass over a DRIFTED generation would
+                // still emit drift.detected, but the combination is unreachable in production,
+                // which always passes emit_compliant_edge == true.
                 if (const auto live = rules_.find(rule_id);
                     live != rules_.end() && live->second->emit_compliant_edge) {
                     live->second->force_verdict = true;

@@ -1697,8 +1697,11 @@ public:
     /// emit_verdicts; every other caller passes No (the default), which leaves the skip exactly
     /// as it was. A bool-backed enum so it cannot be confused with emit_compliant_edge.
     /// Yes marks only a LIVE generation whose emit_compliant_edge is true: one that cannot emit
-    /// a compliant verdict is left unmarked (verdict_forced=false), because a forced pass over it
-    /// would consume the request having emitted nothing.
+    /// a compliant verdict is left unmarked (verdict_forced=false), because a forced pass over it,
+    /// when it reads compliant, yields no verdict-bearing entry and would consume the request
+    /// having emitted nothing. Refusing to mark such a rule also withholds a drift re-emit,
+    /// deliberately: decide_emit gates only the compliant edge, so a forced pass over a DRIFTED
+    /// generation would still emit drift.detected, but production always passes true.
     enum class VerdictResync : bool { No, Yes };
 
     /// An OBSERVATION handle onto a claim the non-waiting attach_rule() overload
@@ -1910,8 +1913,10 @@ public:
         /// #5718: true iff this call was an Armed skip under VerdictResync::Yes and marked the
         /// committed generation owed a fresh verdict. False for every other outcome, including
         /// a Reobserved skip (the in-flight arm seeds pending_initial itself when it commits)
-        /// and an Armed skip over a live generation with emit_compliant_edge == false (it cannot
-        /// emit a compliant verdict, so no bit is set and the request is never consumed silently).
+        /// and an Armed skip over a live generation with emit_compliant_edge == false (when it
+        /// reads compliant a forced pass yields no verdict-bearing entry, so no bit is set and the
+        /// request is never consumed silently; a drift re-emit is withheld too, deliberately: the
+        /// combination is unreachable in production, which always passes true).
         bool verdict_forced{false};
     };
 
@@ -2184,8 +2189,10 @@ private:
     ///
     /// #5718: with `resync == Yes`, an Armed skip (reuse_existing_locked's committed skip, and
     /// no other outcome) sets RuleGeneration::force_verdict on the COMMITTED generation, never
-    /// on the freshly built pushed one, which the skip discards. The pending-initial waker is
-    /// copied before any mutation and invoked after registry_mu_ is released.
+    /// on the freshly built pushed one, which the skip discards, and only when that generation's
+    /// emit_compliant_edge is true (otherwise nothing is marked and verdict_forced is false). The
+    /// pending-initial waker is copied before any mutation and, after registry_mu_ is released,
+    /// invoked only when a rule was marked.
     AttachCoreResult attach_core(const std::string& key, std::string rule_id, SparkSpec spec,
                                  RuleAssertion assertion, bool emit_compliant_edge,
                                  VerdictResync resync, std::shared_ptr<KeyClaim>& arm_claim);
