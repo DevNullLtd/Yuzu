@@ -7915,7 +7915,7 @@ TEST_CASE("MCP Guardian: push_guardian_rules fans out via the SAME GuardianPushF
 
     auto res1 = ts.call(
         R"({"jsonrpc":"2.0","method":"tools/call","id":211,"params":{"name":"push_guardian_rules",)"
-        R"("arguments":{"scope":"tag:role=printer","full_sync":true}}})");
+        R"("arguments":{"scope":"tag:role == \"printer\"","full_sync":true}}})");
     REQUIRE(res1);
     CHECK(res1->status == 200);
     auto body1 = nlohmann::json::parse(res1->body);
@@ -7923,7 +7923,7 @@ TEST_CASE("MCP Guardian: push_guardian_rules fans out via the SAME GuardianPushF
     CHECK(data1["queued"] == true);
     CHECK(data1["rules"].get<int>() == 1); // the one seeded rule
     CHECK(data1["agents"].get<int>() == 3);
-    CHECK(data1["scope"] == "tag:role=printer");
+    CHECK(data1["scope"] == "tag:role == \"printer\"");
     CHECK(data1["full_sync"] == true);
     CHECK(ts.audit_log.back() == "guaranteed_state.push|success");
 
@@ -7933,7 +7933,7 @@ TEST_CASE("MCP Guardian: push_guardian_rules fans out via the SAME GuardianPushF
     // optimisation), so the fan-out closure fires again.
     auto res2 = ts.call(
         R"({"jsonrpc":"2.0","method":"tools/call","id":212,"params":{"name":"push_guardian_rules",)"
-        R"("arguments":{"scope":"tag:role=printer","full_sync":true}}})");
+        R"("arguments":{"scope":"tag:role == \"printer\"","full_sync":true}}})");
     REQUIRE(res2);
     CHECK(res2->status == 200);
 
@@ -8102,10 +8102,10 @@ TEST_CASE("MCP #5718: push_guardian_rules refuses a present, non-string scope an
 
     // Control: a real string scope, an empty string scope and an ABSENT scope all reach the
     // push function; absent and "" are the documented fleet-wide forms.
-    auto ok1 = push_call(++rpc, R"({"scope":"tag:role=printer"})");
+    auto ok1 = push_call(++rpc, R"({"scope":"tag:role == \"printer\""})");
     CHECK(ok1.contains("result"));
     CHECK(push_calls == 1);
-    CHECK(last_scope == "tag:role=printer");
+    CHECK(last_scope == "tag:role == \"printer\"");
     auto ok2 = push_call(++rpc, R"({"scope":""})");
     CHECK(ok2.contains("result"));
     CHECK(push_calls == 2);
@@ -8151,7 +8151,7 @@ TEST_CASE("MCP #5718: push_guardian_rules writes the attempted audit row before 
         ts.audit_details.clear();
         auto res = ts.call(
             R"({"jsonrpc":"2.0","method":"tools/call","id":218,"params":{"name":"push_guardian_rules",)"
-            R"("arguments":{"scope":"tag:role=printer","full_sync":true,"emit_verdicts":)" +
+            R"("arguments":{"scope":"tag:role == \"printer\"","full_sync":true,"emit_verdicts":)" +
             std::string(flag ? "true" : "false") + "}}}");
         REQUIRE(res);
         REQUIRE(nlohmann::json::parse(res->body).contains("result"));
@@ -8161,7 +8161,7 @@ TEST_CASE("MCP #5718: push_guardian_rules writes the attempted audit row before 
         REQUIRE(rows_at_push.size() == 1);
         CHECK(rows_at_push[0] == "guaranteed_state.push|attempted");
         CHECK(details_at_push[0] ==
-              "rules=1 full_sync=true scope=\"tag:role=printer\" " + tail);
+              "rules=1 full_sync=true scope=\"tag:role == \\\"printer\\\"\" " + tail);
 
         // In the finished log the attempted row precedes the outcome row.
         std::vector<std::string> family;
@@ -8175,7 +8175,7 @@ TEST_CASE("MCP #5718: push_guardian_rules writes the attempted audit row before 
         CHECK(family[0] == "guaranteed_state.push|attempted");
         CHECK(family[1] == "guaranteed_state.push|success");
         CHECK(family_details[1] ==
-              "rules=1 full_sync=true scope=\"tag:role=printer\" agents=5 " + tail);
+              "rules=1 full_sync=true scope=\"tag:role == \\\"printer\\\"\" agents=5 " + tail);
     }
 }
 
@@ -8198,7 +8198,7 @@ TEST_CASE("MCP #5718: push_guardian_rules refuses, with no fan-out, when the att
 
     auto res = ts.call(
         R"({"jsonrpc":"2.0","method":"tools/call","id":219,"params":{"name":"push_guardian_rules",)"
-        R"("arguments":{"scope":"tag:role=printer","full_sync":true,"emit_verdicts":true}}})");
+        R"("arguments":{"scope":"tag:role == \"printer\"","full_sync":true,"emit_verdicts":true}}})");
     REQUIRE(res);
     const auto body = nlohmann::json::parse(res->body, nullptr, false);
     REQUIRE_FALSE(body.is_discarded());
@@ -8241,7 +8241,7 @@ TEST_CASE("MCP #5718: push_guardian_rules still reports the dispatch, with audit
 
     auto res = ts.call(
         R"({"jsonrpc":"2.0","method":"tools/call","id":222,"params":{"name":"push_guardian_rules",)"
-        R"("arguments":{"scope":"tag:role=printer","full_sync":true,"emit_verdicts":true}}})");
+        R"("arguments":{"scope":"tag:role == \"printer\"","full_sync":true,"emit_verdicts":true}}})");
     REQUIRE(res);
     const auto body = nlohmann::json::parse(res->body, nullptr, false);
     REQUIRE_FALSE(body.is_discarded());
@@ -8331,7 +8331,7 @@ TEST_CASE("MCP #5718: push_guardian_rules echoes emit_verdicts in the payload an
         ts.audit_details.clear();
         auto res = ts.call(
             R"({"jsonrpc":"2.0","method":"tools/call","id":215,"params":{"name":"push_guardian_rules",)"
-            R"("arguments":{"scope":"tag:role=printer","full_sync":true,"emit_verdicts":)" +
+            R"("arguments":{"scope":"tag:role == \"printer\"","full_sync":true,"emit_verdicts":)" +
             std::string(flag ? "true" : "false") + "}}}");
         REQUIRE(res);
         auto body = nlohmann::json::parse(res->body);
@@ -8353,7 +8353,7 @@ TEST_CASE("MCP #5718: push_guardian_rules echoes emit_verdicts in the payload an
         REQUIRE(detail.size() > suffix.size());
         // At the END, after agents=<N>, so the existing prefix is unchanged for SIEM parsers.
         CHECK(detail.ends_with(" agents=3" + suffix));
-        CHECK(detail.rfind("rules=1 full_sync=true scope=\"tag:role=printer\"", 0) == 0);
+        CHECK(detail.rfind("rules=1 full_sync=true scope=\"tag:role == \\\"printer\\\"\"", 0) == 0);
     }
 }
 
@@ -8433,14 +8433,15 @@ TEST_CASE("MCP #5718: push_guardian_rules advertises emit_verdicts in both schem
 
     // Pacing is stated as the absence of a mechanism, not as a promise of one, at both levels.
     const std::string pacing =
-        "The server does not pace the burst; send about 1,000 agents per push (scope by tag) and "
-        "watch the ingest signals named in the runbook.";
+        "The server does not pace the burst; send about 1,000 agents per push (an estimate; scope "
+        "by tag) and watch the ingest signals in the Guaranteed State manual, section Cost and "
+        "pacing.";
     CHECK(in_props["emit_verdicts"]["description"].get<std::string>().find(pacing) !=
           std::string::npos);
     // `agents` counts dispatches: neither a delivery receipt nor a count of honoured requests.
-    CHECK(out["properties"]["agents"]["description"].get<std::string>().find(
-              "dispatched to, not a delivery receipt and not a count of agents that honoured the "
-              "request") != std::string::npos);
+    CHECK(out["properties"]["agents"]["description"].get<std::string>() ==
+          "Agents the push was dispatched to, not a delivery receipt and not a count of agents "
+          "that honoured the request; 0 when nothing was dispatched.");
 
     const auto desc = (*tool)["description"].get<std::string>();
     CHECK(desc.find("emit_verdicts") != std::string::npos);
@@ -8521,7 +8522,7 @@ TEST_CASE("MCP Guardian: push_guardian_rules maps the degraded-store sentinel to
 
     auto res = ts.call(
         R"({"jsonrpc":"2.0","method":"tools/call","id":214,"params":{"name":"push_guardian_rules",)"
-        R"("arguments":{"scope":"tag:role=printer"}}})");
+        R"("arguments":{"scope":"tag:role == \"printer\""}}})");
     REQUIRE(res);
     const auto body = nlohmann::json::parse(res->body, nullptr, false);
     REQUIRE_FALSE(body.is_discarded());

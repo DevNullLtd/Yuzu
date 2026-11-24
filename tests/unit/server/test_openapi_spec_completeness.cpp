@@ -429,18 +429,18 @@ TEST_CASE("openapi_spec_json(): POST /guaranteed-state/push documents emit_verdi
     CHECK(desc.find("Effective only on agents that run the Spark detection path, which no "
                     "released agent does today; other agents ignore it.") != std::string::npos);
     // Pacing is the absence of a mechanism, stated as such, never a promise of one.
-    CHECK(desc.find("The server does not pace the burst; send about 1,000 agents per push (scope "
-                    "by tag) and watch the ingest signals named in the runbook.") !=
-          std::string::npos);
+    CHECK(desc.find("The server does not pace the burst; send about 1,000 agents per push (an "
+                    "estimate; scope by tag) and watch the ingest signals in the Guaranteed State "
+                    "manual, section Cost and pacing.") != std::string::npos);
     // The read it names exists in the same document.
     CHECK(spec["paths"].contains("/guaranteed-state/rules/{rule_id}/status"));
 
     const json& data =
         op["responses"]["202"]["content"]["application/json"]["schema"]["properties"]["data"];
     // `agents` counts dispatches: neither a delivery receipt nor a count of honoured requests.
-    CHECK(data["properties"]["agents"]["description"].get<std::string>().find(
-              "dispatched to, not a delivery receipt and not a count of agents that honoured "
-              "the request") != std::string::npos);
+    CHECK(data["properties"]["agents"]["description"].get<std::string>() ==
+          "Agents the push was dispatched to, not a delivery receipt and not a count of agents "
+          "that honoured the request; 0 when nothing was dispatched.");
     CHECK(data["properties"]["agents"]["description"].get<std::string>().find("delivered to") ==
           std::string::npos);
     for (const char* field : {"full_sync", "emit_verdicts"}) {

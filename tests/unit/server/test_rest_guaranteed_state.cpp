@@ -1279,7 +1279,7 @@ TEST_CASE("REST gs.push: returns 202 + audits the operator action",
                       RestGsHarness::make_rule_body("r-001", "rule-a"))
                 ->status == 201);
     nlohmann::json push;
-    push["scope"] = "tag:env=prod";
+    push["scope"] = "tag:env == \"prod\"";
     push["full_sync"] = true;
     auto res = h.sink.Post("/api/v1/guaranteed-state/push", push.dump());
     REQUIRE(res);
@@ -1301,7 +1301,7 @@ TEST_CASE("REST gs.push: returns 202 + audits the operator action",
     CHECK(attempted_audit.target_type == "GuaranteedState");
     CHECK(attempted_audit.target_id == "");
     CHECK(attempted_audit.detail ==
-          "rules=1 full_sync=true scope=\"tag:env=prod\" emit_verdicts=false");
+          "rules=1 full_sync=true scope=\"tag:env == \\\"prod\\\"\" emit_verdicts=false");
     const auto& push_audit = h.audit_log[2];
     CHECK(push_audit.action == "guaranteed_state.push");
     // Vocabulary matches sibling handlers: "success" (not the prior novel
@@ -1313,7 +1313,7 @@ TEST_CASE("REST gs.push: returns 202 + audits the operator action",
     CHECK(push_audit.target_type == "GuaranteedState");
     CHECK(push_audit.detail.find("rules=1") != std::string::npos);
     CHECK(push_audit.detail.find("full_sync=true") != std::string::npos);
-    CHECK(push_audit.detail.find("scope=\"tag:env=prod\"") != std::string::npos);
+    CHECK(push_audit.detail.find("scope=\"tag:env == \\\"prod\\\"\"") != std::string::npos);
     // Audit detail records the dispatched agent count, not the retired
     // fan_out_deferred_pr3 marker (push now actually delivers).
     CHECK(push_audit.detail.find("agents=") != std::string::npos);
@@ -1925,7 +1925,8 @@ TEST_CASE("REST gs.push: the degraded-store sentinel is a retryable 503 whose me
           "[pg][rest][guaranteed_state][push]") {
     RestGsHarness h;
     h.guardian_push_result = -2;
-    auto res = h.sink.Post("/api/v1/guaranteed-state/push", R"({"scope":"tag:role=printer"})");
+    auto res =
+        h.sink.Post("/api/v1/guaranteed-state/push", R"({"scope":"tag:role == \"printer\""})");
     REQUIRE(res);
     CHECK(res->status == 503);
     const auto j = nlohmann::json::parse(res->body, nullptr, false);
@@ -2045,12 +2046,13 @@ TEST_CASE("REST gs.push: emit_verdicts and full_sync reach the fan-out in their 
     RestGsHarness h;
 
     SECTION("emit_verdicts true with full_sync false") {
-        auto res = h.sink.Post("/api/v1/guaranteed-state/push",
-                               R"({"scope":"tag:env=prod","full_sync":false,"emit_verdicts":true})");
+        auto res = h.sink.Post(
+            "/api/v1/guaranteed-state/push",
+            R"({"scope":"tag:env == \"prod\"","full_sync":false,"emit_verdicts":true})");
         REQUIRE(res);
         CHECK(res->status == 202);
         REQUIRE(h.guardian_push_calls == 1);
-        CHECK(h.last_push_scope == "tag:env=prod");
+        CHECK(h.last_push_scope == "tag:env == \"prod\"");
         CHECK_FALSE(h.last_push_full_sync);
         CHECK(h.last_push_emit_verdicts);
     }
@@ -2115,7 +2117,7 @@ TEST_CASE("REST gs.push: the audit detail ends with emit_verdicts and the 202 bo
         INFO("emit_verdicts " << emit);
         h.audit_log.clear();
         nlohmann::json push;
-        push["scope"] = "tag:env=prod";
+        push["scope"] = "tag:env == \"prod\"";
         push["full_sync"] = !emit; // asymmetric, so a swap of the two flags is caught
         push["emit_verdicts"] = emit;
         auto res = h.sink.Post("/api/v1/guaranteed-state/push", push.dump());
@@ -2203,7 +2205,7 @@ TEST_CASE("REST gs.push: the attempted audit row is written before the fan-out a
         h.guardian_push_calls = 0;
         auto res = h.sink.Post(
             "/api/v1/guaranteed-state/push",
-            std::string(R"({"scope":"tag:env=prod","full_sync":true,"emit_verdicts":)") +
+            std::string(R"({"scope":"tag:env == \"prod\"","full_sync":true,"emit_verdicts":)") +
                 (emit ? "true" : "false") + "}");
         REQUIRE(res);
         CHECK(res->status == 202);
@@ -2218,9 +2220,9 @@ TEST_CASE("REST gs.push: the attempted audit row is written before the fan-out a
         CHECK(h.audit_log[0].target_type == "GuaranteedState");
         CHECK(h.audit_log[0].target_id == "");
         CHECK(h.audit_log[0].detail ==
-              "rules=0 full_sync=true scope=\"tag:env=prod\" " + flag);
+              "rules=0 full_sync=true scope=\"tag:env == \\\"prod\\\"\" " + flag);
         CHECK(h.audit_log[1].detail ==
-              "rules=0 full_sync=true scope=\"tag:env=prod\" agents=4 " + flag);
+              "rules=0 full_sync=true scope=\"tag:env == \\\"prod\\\"\" agents=4 " + flag);
     }
 }
 
@@ -2231,8 +2233,9 @@ TEST_CASE("REST gs.push: an attempted row that cannot persist refuses with 503 a
         if (result == "attempted")
             h.audit_succeeds = false; // the evidence row cannot be stored
     };
-    auto res = h.sink.Post("/api/v1/guaranteed-state/push",
-                           R"({"scope":"tag:env=prod","full_sync":true,"emit_verdicts":true})");
+    auto res =
+        h.sink.Post("/api/v1/guaranteed-state/push",
+                    R"({"scope":"tag:env == \"prod\"","full_sync":true,"emit_verdicts":true})");
     REQUIRE(res);
     CHECK(res->status == 503);
     CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
@@ -2258,8 +2261,9 @@ TEST_CASE("REST gs.push: an outcome row that cannot persist after a stored attem
         if (result == "success")
             h.audit_succeeds = false; // the closing evidence row cannot be stored
     };
-    auto res = h.sink.Post("/api/v1/guaranteed-state/push",
-                           R"({"scope":"tag:env=prod","full_sync":true,"emit_verdicts":true})");
+    auto res =
+        h.sink.Post("/api/v1/guaranteed-state/push",
+                    R"({"scope":"tag:env == \"prod\"","full_sync":true,"emit_verdicts":true})");
     REQUIRE(res);
     CHECK(res->status == 202);
     CHECK(res->get_header_value("Sec-Audit-Failed").empty());
