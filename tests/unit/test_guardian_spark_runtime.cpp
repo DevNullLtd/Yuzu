@@ -17008,14 +17008,14 @@ TEST_CASE("#5718 case 15: a throwing waker copy at the skip propagates and leave
     rig.rt->set_pending_initial_waker({});
 }
 
-// ── #5718 governance round: freshness contract, stop and rebuild matrix ─────────────────────
+// ── #5718 governance round: freshness contract, stop and rebuild matrix ────────────────
 namespace {
 /// Holds the FIRST reader call of one evaluate_key pass blocked inside the reader, i.e. before the
 /// pass's commit section, until release_and_join(). Every wait is bounded (30 s) and the
 /// destructor always releases and joins, so a failing REQUIRE cannot wedge the binary. The reader
 /// returns its `file` member only AFTER on_read returns, so a change made to the reader during the
-/// hold is what the held pass reads: the cases below change the target only AFTER release_and_join()
-/// (the read has returned), which is what the freshness contract is about.
+/// hold is what the held pass reads: the cases below change the target only AFTER
+/// release_and_join() (the read has returned), which is what the freshness contract is about.
 struct HeldRead5718 {
     ResyncRig5718& rig;
     std::mutex m;
@@ -17054,6 +17054,17 @@ struct HeldRead5718 {
     HeldRead5718(const HeldRead5718&) = delete;
     HeldRead5718& operator=(const HeldRead5718&) = delete;
 };
+
+// Measures how long `fn` takes. steady_clock is used for MEASURING only (never for path salting).
+// The held-read cases use it to prove that a lifecycle call does not wait for the held pass.
+template <class Fn>
+std::chrono::steady_clock::duration elapsed_5718(Fn&& fn) {
+    const auto t0 = std::chrono::steady_clock::now();
+    std::forward<Fn>(fn)();
+    return std::chrono::steady_clock::now() - t0;
+}
+// Well below the 30 s bound on the held read, so a call that waited on the held pass fails.
+constexpr std::chrono::seconds kNoWaitBound5718{10};
 
 ReadResult<FileSnapshot> absent_file_5718() {
     return read_known(FileSnapshot{.exists = false});
@@ -17154,7 +17165,8 @@ TEST_CASE("#5718 case 17: a forced bit set before stop is never served after it,
         HeldRead5718 held{rig};
         held.start(key, EvalReason::Convergence);
         REQUIRE(rig.resync_marks("r1", spec, file_exists_rule("r1", true)));
-        rig.rt->begin_stop(); // must not wait for the held pass
+        // begin_stop must not wait for the held pass.
+        CHECK(elapsed_5718([&] { rig.rt->begin_stop(); }) < kNoWaitBound5718);
         held.release_and_join();
         // The pass reached its commit section after stop: it returns at the stopping gate, so the
         // verdict it would have forced is dropped, never emitted late.
@@ -17205,8 +17217,14 @@ TEST_CASE("#5718 case 18: a rule detached or rebuilt with the bit set leaves no 
         HeldRead5718 held{rig};
         held.start(key, EvalReason::Convergence);
         REQUIRE(rig.resync_marks("r1", spec, file_exists_rule("r1", true)));
-        rig.rt->detach_rule("r1");
-        REQUIRE(rig.rt->attach_rule("r1", spec, file_exists_rule("r1", true), true));
+        // Neither the detach nor the re-attach may wait for the held pass.
+        CHECK(elapsed_5718([&] { rig.rt->detach_rule("r1"); }) < kNoWaitBound5718);
+        bool attached = false;
+        CHECK(elapsed_5718([&] {
+                  attached = static_cast<bool>(
+                      rig.rt->attach_rule("r1", spec, file_exists_rule("r1", true), true));
+              }) < kNoWaitBound5718);
+        REQUIRE(attached);
         held.release_and_join();
         // The held pass planned the OLD generation; its commit drops it, so it emits nothing.
         CHECK(drain_all(*rig.rt).empty());

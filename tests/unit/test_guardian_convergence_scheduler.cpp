@@ -31,7 +31,8 @@ struct FakeReader : IStateReader {
     /// Test seam (#5718 sweep isolation): reads of this path throw, as a bad_alloc in a pass would.
     /// Written before any thread starts, read only from the evaluating thread.
     std::string throw_for_path;
-    ReadResult<FileSnapshot> read_file(const FileSparkParams& params, const FileReadPlan&) override {
+    ReadResult<FileSnapshot> read_file(const FileSparkParams& params,
+                                       const FileReadPlan&) override {
         file_reads.fetch_add(1);
         if (!throw_for_path.empty() && params.path == throw_for_path)
             throw std::runtime_error("read boom");
