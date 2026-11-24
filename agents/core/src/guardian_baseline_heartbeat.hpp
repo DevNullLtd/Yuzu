@@ -33,7 +33,7 @@
 /// deliberately NOT a field of GuardianJournalStats: that struct is pinned 1:1 to the server's
 /// kGuardianJournalMetrics fleet-gauge table by a sizeof static_assert
 /// (tests/unit/server/test_guardian_journal_fleet_tags.cpp), so a field there would force a
-/// journal-table gauge. All three baseline tags have their own table instead.
+/// journal-table gauge. All four baseline tags have their own table instead.
 ///
 /// The two #5605 tags and what each does NOT say:
 ///  - kGuardianBaselineUnpersistedTag is a CURRENT value (GuardianEngine::baseline_unpersisted():
@@ -43,7 +43,13 @@
 ///  - kGuardianBaselineRebaselinedAtBootTag is sparse (0 omits;
 ///    GuardianEngine::baseline_rebaselined_at_boot()): rules whose boot re-arm seed lookup found
 ///    no persisted baseline. It is live on every agent, legacy path included, and is NOT proof
-///    that a capture was lost.
+///    that a capture was lost. It counts ONLY a genuinely absent record; a malformed record is the
+///    separate tag below.
+///  - kGuardianBaselineMalformedAtBootTag (#8019) is sparse (0 omits;
+///    GuardianEngine::baseline_malformed_at_boot()): rules whose boot re-arm seed lookup found a
+///    record that was present but unusable (bad JSON, a wrong schema version or an invalid hash). Like
+///    the tag above it is live on every agent, legacy path included, and is NOT proof that a
+///    capture was lost. A boot read error is counted by neither tag.
 
 #include <cstdint>
 #include <optional>
@@ -72,6 +78,10 @@ inline constexpr char kGuardianBaselineUnpersistedTag[] = "yuzu.guardian_baselin
 inline constexpr char kGuardianBaselineRebaselinedAtBootTag[] =
     "yuzu.guardian_baseline_rebaselined_at_boot";
 
+/// #8019: the heartbeat key for the boot-scan "malformed persisted baseline" count.
+inline constexpr char kGuardianBaselineMalformedAtBootTag[] =
+    "yuzu.guardian_baseline_malformed_at_boot";
+
 /// Populate `tags` with GuardianEngine::baseline_unpersisted(). std::nullopt (dormant) emits
 /// NOTHING; a present value emits INCLUDING a genuine 0, so "checked, nothing waiting" reads
 /// differently from "dormant" (the guardian_arm_heartbeat.hpp pattern).
@@ -87,6 +97,14 @@ template <typename TagMap>
 void emit_guardian_baseline_rebaselined_heartbeat_tag(TagMap& tags, std::uint64_t count) {
     if (count != 0)
         tags[kGuardianBaselineRebaselinedAtBootTag] = std::to_string(count);
+}
+
+/// #8019: populate `tags` with GuardianEngine::baseline_malformed_at_boot(). Sparse: 0 omits the
+/// tag.
+template <typename TagMap>
+void emit_guardian_baseline_malformed_heartbeat_tag(TagMap& tags, std::uint64_t count) {
+    if (count != 0)
+        tags[kGuardianBaselineMalformedAtBootTag] = std::to_string(count);
 }
 
 } // namespace yuzu::agent

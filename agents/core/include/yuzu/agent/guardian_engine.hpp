@@ -375,12 +375,23 @@ public:
     /// is NOT proof that a capture was lost: a rule never captured, a prior failed arm, a
     /// platform whose file mechanism cannot arm (the seed read runs before placement is decided,
     /// so nothing is re-captured there) and a genuinely lost capture all read the same. A read
-    /// error, a malformed record, a fingerprint mismatch (a retarget), a disabled rule and any
-    /// apply_rules after boot are not counted. Written only under mtx_ during the one start_local
+    /// error, a malformed record (counted by baseline_malformed_at_boot() instead), a
+    /// fingerprint mismatch (a retarget), a disabled rule and any apply_rules after boot are not
+    /// counted. Written only under mtx_ during the one start_local
     /// walk (a second start_local is a no-op), so it is a per-boot constant afterwards; read
     /// lock-free.
     /// Live on every agent today (not gated on prefer_spark_).
     [[nodiscard]] std::uint64_t baseline_rebaselined_at_boot() const noexcept;
+    /// #8019: the same boot-time count for the other half of "boot seed found no usable
+    /// baseline": rules whose boot re-arm seed lookup found a record that was PRESENT but
+    /// malformed (bad JSON, a wrong schema version or an invalid hash). Such a rule is
+    /// discarded and re-armed as if no baseline were on record, exactly like an Absent one, but
+    /// is counted here and NOT in baseline_rebaselined_at_boot(): the two are disjoint. A
+    /// read error, a fingerprint mismatch (a retarget), a disabled rule and any apply_rules
+    /// after boot are not counted. Same lifetime and locking as baseline_rebaselined_at_boot()
+    /// (written only under mtx_ during the one start_local walk, read lock-free) and also live
+    /// on every agent, not gated on prefer_spark_. NOT proof that a capture was lost.
+    [[nodiscard]] std::uint64_t baseline_malformed_at_boot() const noexcept;
     /// #4045: cumulative count of staged captures the #4021 overwrite guard REFUSED to write
     /// because a same-target record already existed (first capture wins). Not a failure and not
     /// part of baseline_persist_failures(). DIAGNOSTIC accessor with no production consumer and
@@ -1533,6 +1544,10 @@ private:
     /// baseline_rebaselined_at_boot()). Incremented only at reconcile_rule_locked's shared seed
     /// block with boot_rearm_walk_ set (mtx_ held); atomic so the heartbeat reads it lock-free.
     std::atomic<std::uint64_t> boot_rebaselined_{0};
+    /// #8019: rules whose boot seed lookup found a PRESENT but malformed baseline record (see
+    /// baseline_malformed_at_boot()). Same discipline as boot_rebaselined_ above, and disjoint
+    /// from it: the seed block bumps at most one of the two per rule.
+    std::atomic<std::uint64_t> boot_malformed_{0};
     /// TEST-ONLY (#4045): see set_apply_post_drain_hook_for_test / set_seed_read_hook_for_test.
     /// mtx_-guarded; null = no-op.
     std::function<void()> apply_post_drain_hook_for_test_;

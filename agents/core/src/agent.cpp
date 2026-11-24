@@ -3390,8 +3390,8 @@ public:
                               // Group D2 (after D, its own try so it can neither drop an older
                               // tag nor be dropped by one): #4045, the Spark baseline-persist
                               // aggregate (sparse, 0 omits the tag; every channel is listed on
-                              // GuardianEngine::baseline_persist_failures()), plus the two
-                              // #5605 tags described below. Spark path ONLY: a legacy
+                              // GuardianEngine::baseline_persist_failures()), plus the
+                              // #5605 and #8019 tags described below. Spark path ONLY: a legacy
                               // FileGuard persist failure is logged, not counted, so an absent
                               // tag is NOT evidence that baselines persisted. The aggregate is
                               // not gated on prefer_spark_ (0 while Spark is inert). These
@@ -3399,7 +3399,7 @@ public:
                               // mtx_).
                               // Deleting THIS call site is not caught by any unit test, same
                               // as Group D's: the emitter and the accessor are pinned (E10,
-                              // E15, E23 and the doc-scrape test). The three emit calls here
+                              // E15, E23 and the doc-scrape test). The four emit calls here
                               // are pinned only by the source-text check
                               // tests/test_guardian_baseline_fleet_tags_lexical.py, which runs
                               // in the docs suite against the source tree and so does not run
@@ -3411,15 +3411,20 @@ public:
                               // this persister", NOT "Spark is healthy") and the boot-scan
                               // count (sparse, live on every agent: a boot re-arm found no
                               // persisted baseline, which is not proof a capture was lost).
-                              // Both accessors are lock-free. One try for all three: a throw
-                              // skips the group's REMAINING emitters for that tick (tags
-                              // already written stay), counted once. The older persist_failures
-                              // tag is emitted last, so a throw in either new emitter skips it.
+                              // #8019: the malformed-at-boot count rides beside it (sparse, live
+                              // on every agent: a boot re-arm found a persisted record that was
+                              // present but malformed). All accessors are lock-free. One try for
+                              // all four: a throw skips the group's REMAINING emitters for that
+                              // tick (tags already written stay), counted once. The older
+                              // persist_failures tag is emitted last, so a throw in any of the
+                              // three newer emitters skips it.
                               try {
                                 emit_guardian_baseline_unpersisted_heartbeat_tag(
                                     tags, guardian_->baseline_unpersisted());
                                 emit_guardian_baseline_rebaselined_heartbeat_tag(
                                     tags, guardian_->baseline_rebaselined_at_boot());
+                                emit_guardian_baseline_malformed_heartbeat_tag(
+                                    tags, guardian_->baseline_malformed_at_boot());
                                 emit_guardian_baseline_persist_heartbeat_tags(
                                     tags, guardian_->baseline_persist_failures());
                               } catch (...) {
