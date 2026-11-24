@@ -8046,8 +8046,8 @@ TEST_CASE("MCP #5718: push_guardian_rules refuses a present, non-boolean emit_ve
 }
 
 // A present, wrong-typed `scope` used to read as "" through param_str, which the fan-out treats as
-// FLEET-WIDE. With emit_verdicts that is a fleet-wide verdict burst from a typo. REST answers a clean
-// 400 for the same input; MCP now answers -32602 and never reaches the push function.
+// FLEET-WIDE. With emit_verdicts that is a fleet-wide verdict burst from a typo. REST answers a
+// clean 400 for the same input; MCP now answers -32602 and never reaches the push function.
 TEST_CASE("MCP #5718: push_guardian_rules refuses a present, non-string scope and a present, "
           "non-boolean full_sync as -32602 before the push function runs",
           "[pg][mcp][integration][guardian][5718]") {
@@ -8088,10 +8088,14 @@ TEST_CASE("MCP #5718: push_guardian_rules refuses a present, non-string scope an
     }
     for (const char* bad : {"\"true\"", "1", "0", "null", "[true]", "{}"}) {
         INFO("full_sync=" << bad);
+        ts.audit_log.clear();
         auto r = push_call(++rpc, std::string(R"({"scope":"s","full_sync":)") + bad + "}");
         REQUIRE(r.contains("error"));
         CHECK(r["error"]["code"] == yuzu::server::mcp::kInvalidParams);
         CHECK(r["error"]["message"].get<std::string>() == "full_sync must be a JSON boolean");
+        // Terminal input error, as in the scope loop: no row of the push family is written.
+        for (const auto& row : ts.audit_log)
+            CHECK(row.rfind("guaranteed_state.push|", 0) != 0);
     }
     // None of the refusals reached the fan-out, so none could have become a fleet-wide push.
     CHECK(push_calls == 0);
@@ -8212,6 +8216,52 @@ TEST_CASE("MCP #5718: push_guardian_rules refuses, with no fan-out, when the att
         if (row.rfind("guaranteed_state.push|", 0) == 0)
             family.push_back(row);
     CHECK(family == std::vector<std::string>{"guaranteed_state.push|attempted"});
+}
+
+// Current behaviour, pinned as the code does it: the attempted row is stored, the fan-out runs, and
+// only then does the outcome row fail to persist. The push has already been dispatched, so the
+// result still reports it; the loss of the closing row is surfaced as audit_persisted:false (set
+// and proceed), and the attempted row stands as the evidence that the push started.
+TEST_CASE("MCP #5718: push_guardian_rules still reports the dispatch, with audit_persisted:false, "
+          "when only the outcome audit row cannot persist",
+          "[pg][mcp][integration][guardian][5718]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_guardian_read_twins_pg_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    mcp_seed_rule(store, "r1", "rule-one");
+    McpTestServer ts;
+    ts.guaranteed_state_store_for_test = &store;
+    ts.audit_fail_action_result_ = "guaranteed_state.push|success";
+    int push_calls = 0;
+    ts.guardian_push_fn_for_test = [&](const std::string&, bool, bool) -> int {
+        ++push_calls;
+        return 3;
+    };
+    ts.start("");
+
+    auto res = ts.call(
+        R"({"jsonrpc":"2.0","method":"tools/call","id":222,"params":{"name":"push_guardian_rules",)"
+        R"("arguments":{"scope":"tag:role=printer","full_sync":true,"emit_verdicts":true}}})");
+    REQUIRE(res);
+    const auto body = nlohmann::json::parse(res->body, nullptr, false);
+    REQUIRE_FALSE(body.is_discarded());
+    REQUIRE(body.contains("result"));
+    CHECK_FALSE(body.contains("error"));
+    CHECK(push_calls == 1); // the fan-out ran exactly once
+    const auto payload = nlohmann::json::parse(
+        body["result"]["content"][0]["text"].get<std::string>(), nullptr, false);
+    REQUIRE_FALSE(payload.is_discarded());
+    CHECK(payload["queued"] == true);
+    CHECK(payload["agents"] == 3);
+    CHECK(payload["emit_verdicts"] == true);
+    CHECK(payload["audit_persisted"] == false); // only the closing row was lost
+    // The attempted row stands, followed by the (failed) outcome write.
+    std::vector<std::string> family;
+    for (const auto& row : ts.audit_log)
+        if (row.rfind("guaranteed_state.push|", 0) == 0)
+            family.push_back(row);
+    CHECK(family == std::vector<std::string>{"guaranteed_state.push|attempted",
+                                             "guaranteed_state.push|success"});
 }
 
 TEST_CASE("MCP #5718: push_guardian_rules answers an unparseable scope with attempted then the "
@@ -8381,8 +8431,23 @@ TEST_CASE("MCP #5718: push_guardian_rules advertises emit_verdicts in both schem
               "Effective only on agents that run the Spark detection path, which no released "
               "agent does today; other agents ignore it.") != std::string::npos);
 
+    // Pacing is stated as the absence of a mechanism, not as a promise of one, at both levels.
+    const std::string pacing =
+        "The server does not pace the burst; send about 1,000 agents per push (scope by tag) and "
+        "watch the ingest signals named in the runbook.";
+    CHECK(in_props["emit_verdicts"]["description"].get<std::string>().find(pacing) !=
+          std::string::npos);
+    // `agents` counts dispatches: neither a delivery receipt nor a count of honoured requests.
+    CHECK(out["properties"]["agents"]["description"].get<std::string>().find(
+              "dispatched to, not a delivery receipt and not a count of agents that honoured the "
+              "request") != std::string::npos);
+
     const auto desc = (*tool)["description"].get<std::string>();
     CHECK(desc.find("emit_verdicts") != std::string::npos);
+    CHECK(desc.find(pacing) != std::string::npos);
+    // The Spark-only caveat is in the TOOL description too, verbatim, not only on the property.
+    CHECK(desc.find("Effective only on agents that run the Spark detection path, which no "
+                    "released agent does today; other agents ignore it.") != std::string::npos);
     // The cost, in plain words (not the old "agents x Known rules events" shorthand).
     CHECK(desc.find("about one event per healthy rule per in-scope agent") != std::string::npos);
     CHECK(desc.find("Known rules") == std::string::npos);

@@ -2119,16 +2119,18 @@ static const ToolDef kTools[] = {
      "repeat sends the whole burst again, so after a timeout or an error read the result first. "
      "Verify with get_guardian_rule_status (per-rule agent states) or list_guardian_events, not "
      "the fleet status counts: get_guardian_status reports compliant_rules and drifted_rules as "
-     "0 regardless of the census. Only an agent that arms rules through the Spark detection path "
-     "answers; one that does not, or an agent that predates the field, ignores it, and the "
-     "result of a flagged push carries a note saying so: agents counts dispatches, not honoured "
-     "requests. Absent means false. A value that is not a JSON boolean is refused with -32602.",
+     "0 regardless of the census. Effective only on agents that run the Spark detection path, "
+     "which no released agent does today; other agents ignore it. An agent that predates the "
+     "field also ignores it, and the result of a flagged push carries a note saying so: agents "
+     "counts dispatches, not honoured requests. The server does not pace the burst; send about "
+     "1,000 agents per push (scope by tag) and watch the ingest signals named in the runbook. "
+     "Absent means false. A value that is not a JSON boolean is refused with -32602.",
      R"j({"type":"object","properties":{)j"
      R"j("scope":{"type":"string","maxLength":2048,"default":"","description":"Scope DSL expression selecting target agents; empty = fleet-wide"},)j"
      R"j("full_sync":{"type":"boolean","default":false,"description":"Force a full re-sync of the enabled rule set to in-scope agents. When false the push is a merge that does not retry a still-unresolved rule it omits"},)j"
-     R"j("emit_verdicts":{"type":"boolean","default":false,"description":"true asks each receiving agent for a fresh verdict from every healthy rule the push would otherwise leave untouched, so a server census row lost with the server's state is written again. Effective only on agents that run the Spark detection path, which no released agent does today; other agents ignore it. Costs about one event per healthy rule per agent; send once, never in a loop, never retry blindly. Verify with get_guardian_rule_status. A non-boolean value is refused with -32602"})j"
+     R"j("emit_verdicts":{"type":"boolean","default":false,"description":"true asks each receiving agent for a fresh verdict from every healthy rule the push would otherwise leave untouched, so a server census row lost with the server's state is written again. Effective only on agents that run the Spark detection path, which no released agent does today; other agents ignore it. Costs about one event per healthy rule per agent; send once, never in a loop, never retry blindly. The server does not pace the burst; send about 1,000 agents per push (scope by tag) and watch the ingest signals named in the runbook. Verify with get_guardian_rule_status. A non-boolean value is refused with -32602"})j"
      R"j(}})j",
-     R"j({"type":"object","properties":{"queued":{"const":true},"rules":{"type":"integer"},"agents":{"type":"integer"},"scope":{"type":"string"},"full_sync":{"type":"boolean"},"emit_verdicts":{"type":"boolean","description":"The emit_verdicts value the push used"},"note":{"type":"string","description":"Present only when emit_verdicts was true: agents counts dispatches, not honoured requests, because an agent that does not run the Spark detection path (every released agent today) ignores emit_verdicts. Verify per rule with get_guardian_rule_status"}},"required":["queued","rules","agents","scope","full_sync","emit_verdicts"]})j"},
+     R"j({"type":"object","properties":{"queued":{"const":true},"rules":{"type":"integer"},"agents":{"type":"integer","description":"Agents the push was dispatched to, not a delivery receipt and not a count of agents that honoured the request; 0 when nothing was dispatched"},"scope":{"type":"string"},"full_sync":{"type":"boolean"},"emit_verdicts":{"type":"boolean","description":"The emit_verdicts value the push used"},"note":{"type":"string","description":"Present only when emit_verdicts was true: agents counts dispatches, not honoured requests, because an agent that does not run the Spark detection path (every released agent today) ignores emit_verdicts. Verify per rule with get_guardian_rule_status"}},"required":["queued","rules","agents","scope","full_sync","emit_verdicts"]})j"},
 
     {"get_guardian_policy_generation",
      "Read the persisted Guardian policy generation, the fleet-wide counter that "
@@ -20932,8 +20934,9 @@ McpServer::HandlerFn McpServer::build_handler(
                         "application/json");
                     return;
                 }
-                // #5718: a present, non-string scope is refused rather than read as "", which the fan-out
-                // treats as FLEET-WIDE (REST answers a clean 400 for the same input). Absent is "".
+                // #5718: a present, non-string scope is refused rather than read as "", which the
+                // fan-out treats as FLEET-WIDE (REST answers a clean 400 for the same input).
+                // Absent is "".
                 const auto scope_opt = param_string_strict(args, "scope");
                 if (!scope_opt) {
                     res.set_content(
@@ -20999,7 +21002,8 @@ McpServer::HandlerFn McpServer::build_handler(
                                     sanitize_audit_string(scope) + "\" emit_verdicts=" +
                                     (emit_verdicts ? "true" : "false"))) {
                         res.set_content(
-                            a4_error(kInternalError, "audit log unavailable; the change was not made",
+                            a4_error(kInternalError,
+                                     "audit log unavailable; the change was not made",
                                      "retry once the audit log is available",
                                      /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs,
                                      /*cid_override=*/{}, /*audit_ok=*/false),

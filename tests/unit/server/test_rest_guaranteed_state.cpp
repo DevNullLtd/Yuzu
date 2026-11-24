@@ -2192,7 +2192,9 @@ TEST_CASE("REST gs.push: the attempted audit row is written before the fan-out a
     RestGsHarness h;
     // (result, fan-out calls so far) at each row write, in order.
     std::vector<std::pair<std::string, int>> order;
-    h.on_audit = [&](const std::string& result) { order.emplace_back(result, h.guardian_push_calls); };
+    h.on_audit = [&](const std::string& result) {
+        order.emplace_back(result, h.guardian_push_calls);
+    };
     h.guardian_push_result = 4;
     for (const bool emit : {true, false}) {
         INFO("emit_verdicts " << emit);
@@ -2243,8 +2245,38 @@ TEST_CASE("REST gs.push: an attempted row that cannot persist refuses with 503 a
     CHECK(h.audit_log[0].result == "attempted");
 }
 
-TEST_CASE("REST gs.push: an unparseable scope leaves attempted then the unchanged denied row, and a "
-          "wrong-typed field still writes only its denied row",
+// Current behaviour, pinned as the code does it: the route does not read the outcome row's result,
+// so a lost closing row does not change the response. The push was dispatched; the 202 reports it
+// and carries no audit_persisted signal, and the attempted row stands as the evidence that the
+// push started. (Signalling a lost outcome row on REST is a separate follow-up, not changed here.)
+TEST_CASE("REST gs.push: an outcome row that cannot persist after a stored attempted row still "
+          "answers 202 with the dispatch result",
+          "[pg][rest][guaranteed_state][push][5718]") {
+    RestGsHarness h;
+    h.guardian_push_result = 4;
+    h.on_audit = [&](const std::string& result) {
+        if (result == "success")
+            h.audit_succeeds = false; // the closing evidence row cannot be stored
+    };
+    auto res = h.sink.Post("/api/v1/guaranteed-state/push",
+                           R"({"scope":"tag:env=prod","full_sync":true,"emit_verdicts":true})");
+    REQUIRE(res);
+    CHECK(res->status == 202);
+    CHECK(res->get_header_value("Sec-Audit-Failed").empty());
+    const auto j = nlohmann::json::parse(res->body, nullptr, false);
+    REQUIRE_FALSE(j.is_discarded());
+    CHECK(j["data"]["queued"] == true);
+    CHECK(j["data"]["agents"] == 4);
+    CHECK(j["data"]["emit_verdicts"] == true);
+    CHECK_FALSE(j["data"].contains("audit_persisted"));
+    CHECK(h.guardian_push_calls == 1); // dispatched exactly once
+    REQUIRE(h.audit_log.size() == 2);
+    CHECK(h.audit_log[0].result == "attempted"); // the stored attempted row stands
+    CHECK(h.audit_log[1].result == "success");   // the write that was lost
+}
+
+TEST_CASE("REST gs.push: an unparseable scope leaves attempted then the unchanged denied row, and "
+          "a wrong-typed field still writes only its denied row",
           "[pg][rest][guaranteed_state][push][5718]") {
     RestGsHarness h;
     SECTION("the fan-out answers -1 (unparseable scope expression)") {
