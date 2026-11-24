@@ -249,7 +249,7 @@ tests/test_guardian_heartbeat_wiring_lexical.py. Sources are read as UTF-8. Pyth
 the other no-build lexical gates (#5428).
 
 Usage: python3 tests/test_guardian_reconcile_wiring_lexical.py
-       LEXICAL_GATE_PART=light|heavy python3 -I tests/test_guardian_reconcile_wiring_lexical.py   (CI halves)
+       LEXICAL_GATE_PART=light|heavy|heavy2 python3 -I tests/test_guardian_reconcile_wiring_lexical.py   (CI thirds)
        SERVER_CPP=<path> FLOW_HPP=<path> PUSH_BUILDER_CPP=<path> \\
            python3 -I tests/test_guardian_reconcile_wiring_lexical.py        (point at copies)
 """
@@ -2068,31 +2068,70 @@ std::size_t BaselineStore::drop_stray_members() {
 ]
 
 
-# The sweep over every server.cpp wiring mutation costs most of the run (about 10 s of 13), so CI runs
-# this file as two meson tests, LEXICAL_GATE_PART=light (everything else) and LEXICAL_GATE_PART=heavy
-# (that sweep), each under the 30 s budget. Unset runs everything. A new test method
-# lands in "light" by default, so nothing can silently fall out of both.
-_HEAVY_TESTS = frozenset({"test_wiring_mutations_are_caught"})
+# The sweep over every server.cpp wiring mutation costs most of the run (about 16 s of 23 on a
+# developer host: roughly 0.16 s for each of 105 mutations), so CI runs this file as THREE meson tests,
+# LEXICAL_GATE_PART=light (everything else), heavy (the first half of the sweep) and heavy2 (the second
+# half), each at most about 8 s against a 30 s budget (the repo rule is under 50%, with headroom for
+# 3-6x amplification on the shared runners, docs/testing/unit-test-conventions.md). Unset (or "all")
+# runs everything. _PART_TESTS is the ONE table that assigns every test method to exactly one part;
+# parts_problems() requires it to be exhaustive and disjoint, and setUp fails EVERY test (in every
+# part, `all` included) when it is not, so a new test method that no part lists cannot silently run in
+# none of the parts. A new test method must be added to _PART_TESTS by hand.
+_SERVER_SPLIT = (len(SERVER_MUTATIONS) + 1) // 2
+_PART_TESTS = {
+    "light": frozenset({
+        "test_a_commented_out_decide_does_not_satisfy_the_gate",
+        "test_baseline_writer_mutations_are_caught",
+        "test_baseline_writers_are_clean",
+        "test_benign_baseline_text_is_not_flagged",
+        "test_benign_declaration_text_is_not_flagged",
+        "test_benign_text_is_not_flagged",
+        "test_declaration_order_is_clean",
+        "test_declaration_order_mutations_are_caught",
+        "test_every_lettered_mutation_is_routed_to_exactly_one_source",
+        "test_flow_is_clean",
+        "test_flow_mutations_are_caught",
+        "test_push_builder_is_clean",
+        "test_push_builder_mutations_are_caught",
+        "test_the_parts_partition_every_test",
+        "test_wiring_is_clean",
+        "test_wiring_mutation_halves_cover_the_sweep",
+    }),
+    "heavy": frozenset({"test_wiring_mutations_are_caught_first_half"}),
+    "heavy2": frozenset({"test_wiring_mutations_are_caught_second_half"}),
+}
 _PART = os.environ.get("LEXICAL_GATE_PART", "all")
 
 
-def heavy_names_missing(cls, names=_HEAVY_TESTS):
-    """The names in `names` that are not test methods of `cls`. A renamed heavy test would otherwise
-    leave the `heavy` half running zero tests and exiting 0."""
-    return sorted(n for n in names if not callable(getattr(cls, n, None)))
+def parts_problems(cls, parts=None):
+    """Why `parts` (name -> set of test-method names) is not a true partition of the test methods of
+    `cls`: an empty part, a name that is not a test method (a rename would leave a part running
+    nothing and exiting 0), a test method listed in no part, or one listed in more than one."""
+    parts = _PART_TESTS if parts is None else parts
+    methods = set(unittest.TestLoader().getTestCaseNames(cls))
+    found = []
+    for part, names in sorted(parts.items()):
+        if not names:
+            found.append(f"part {part!r} lists no tests")
+        for n in sorted(set(names) - methods):
+            found.append(f"part {part!r} names no such test method {n!r}")
+    listed = [n for names in parts.values() for n in names]
+    for n in sorted(methods - set(listed)):
+        found.append(f"test method {n!r} is in no part, so no CI part would run it")
+    for n in sorted({n for n in listed if listed.count(n) > 1}):
+        found.append(f"test method {n!r} is listed in more than one part")
+    return found
 
 
 class GuardianReconcileWiringLexical(unittest.TestCase):
     def setUp(self):
-        if _PART not in ("all", "light", "heavy"):
-            self.fail(f"LEXICAL_GATE_PART must be all, light or heavy, not {_PART!r}")
-        missing = heavy_names_missing(type(self))
-        if missing:
-            self.fail(f"_HEAVY_TESTS names no such test method(s): {missing} (a rename would make the heavy "
-                      f"half run nothing)")
-        heavy = self._testMethodName in _HEAVY_TESTS
-        if (_PART == "light" and heavy) or (_PART == "heavy" and not heavy):
-            self.skipTest(f"runs in the other LEXICAL_GATE_PART (this one is {_PART})")
+        if _PART != "all" and _PART not in _PART_TESTS:
+            self.fail(f"LEXICAL_GATE_PART must be all, {', '.join(sorted(_PART_TESTS))}, not {_PART!r}")
+        bad = parts_problems(type(self))
+        if bad:
+            self.fail("_PART_TESTS is not a true partition of the test methods: " + "; ".join(bad))
+        if _PART != "all" and self._testMethodName not in _PART_TESTS[_PART]:
+            self.skipTest(f"runs in another LEXICAL_GATE_PART (this one is {_PART})")
         self.src = SERVER_CPP.read_text(encoding="utf-8")
         self.flow_src = FLOW_HPP.read_text(encoding="utf-8")
         self.push_src = PUSH_BUILDER_CPP.read_text(encoding="utf-8")
@@ -2121,8 +2160,17 @@ class GuardianReconcileWiringLexical(unittest.TestCase):
     def test_wiring_is_clean(self):
         self._check_clean(problems(self.src))
 
-    def test_wiring_mutations_are_caught(self):
-        self._check_caught(SERVER_MUTATIONS, self.src, problems)
+    def test_wiring_mutations_are_caught_first_half(self):
+        self._check_caught(SERVER_MUTATIONS[:_SERVER_SPLIT], self.src, problems)
+
+    def test_wiring_mutations_are_caught_second_half(self):
+        self._check_caught(SERVER_MUTATIONS[_SERVER_SPLIT:], self.src, problems)
+
+    def test_wiring_mutation_halves_cover_the_sweep(self):
+        # The two heavy halves are slices of ONE list cut at ONE index: together exactly the sweep, each non-empty.
+        first, second = SERVER_MUTATIONS[:_SERVER_SPLIT], SERVER_MUTATIONS[_SERVER_SPLIT:]
+        self.assertTrue(first and second)
+        self.assertEqual(first + second, SERVER_MUTATIONS)
 
     def test_every_lettered_mutation_is_routed_to_exactly_one_source(self):
         # FLOW_MUTATIONS is defined as the complement of SERVER_LETTERS, so the routing cannot be
@@ -2184,12 +2232,19 @@ class GuardianReconcileWiringLexical(unittest.TestCase):
                 self.assertNotEqual(mutated, self.src, "benign edit changed nothing (stale pattern)")
                 self.assertEqual(problems(mutated), [])
 
-    def test_the_heavy_half_names_real_tests(self):
-        self.assertTrue(_HEAVY_TESTS)  # emptying it must not pass vacuously
-        self.assertEqual(heavy_names_missing(type(self)), [])
-        # The check itself: a name that is not a test method is reported.
-        self.assertEqual(heavy_names_missing(type(self), {"test_wiring_mutations_are_caught", "test_renamed"}),
-                         ["test_renamed"])
+    def test_the_parts_partition_every_test(self):
+        self.assertEqual(parts_problems(type(self)), [])  # the live table, also asserted in setUp
+        self.assertEqual(set(_PART_TESTS), {"light", "heavy", "heavy2"})
+        # The check itself, on synthetic tables: each defect is reported.
+        ok = {"a": {"test_flow_is_clean"}, "b": {"test_flow_mutations_are_caught"}}
+        every = set(unittest.TestLoader().getTestCaseNames(type(self)))
+        rest = every - {"test_flow_is_clean", "test_flow_mutations_are_caught"}
+        good = {"a": {"test_flow_is_clean"} | rest, "b": {"test_flow_mutations_are_caught"}}
+        self.assertEqual(parts_problems(type(self), good), [])
+        self.assertTrue(any("in no part" in p for p in parts_problems(type(self), ok)))
+        self.assertTrue(any("no such test method" in p for p in parts_problems(type(self), {**good, "c": {"test_renamed"}})))
+        self.assertTrue(any("more than one part" in p for p in parts_problems(type(self), {**good, "c": {"test_flow_is_clean"}})))
+        self.assertTrue(any("lists no tests" in p for p in parts_problems(type(self), {**good, "c": set()})))
 
     def test_baseline_writers_are_clean(self):
         self._check_clean(baseline_writer_problems(self.baseline_src))

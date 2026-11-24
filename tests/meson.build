@@ -5514,9 +5514,11 @@ test('guardian heartbeat generation wiring lexical gate (#5513)',
 # (test_guardian_reconcile_flow.cpp); the wiring lives inside ServerImpl, which no unit test
 # constructs. Carries its own in-memory mutation self-test. No build required. Suite 'docs', like the
 # gateway-upstream gate above: assert-suite-cover.py has no bare 'server' entry for no-build gates.
-# Run as two halves (LEXICAL_GATE_PART) so each stays inside the 30 s budget on the slowest CI
-# host: 'heavy' is the sweep over every server.cpp wiring mutation (about 11 s of the 17 s),
-# 'light' is everything else. A new test method defaults to 'light'.
+# Run as three parts (LEXICAL_GATE_PART) so each stays under 50% of the 30 s budget on the slowest CI
+# host (docs/testing/unit-test-conventions.md budget rule): 'heavy' and 'heavy2' are the two halves of
+# the sweep over every server.cpp wiring mutation (about 8 s each of 16 s), 'light' is everything else
+# (about 7 s). The file's _PART_TESTS table assigns every test method to exactly one part and fails
+# every part when a test is in none, so a new test method must be added to the table by hand.
 test('guardian reconcile wiring lexical gate (#5513)',
   _python3_test,
   args: [files('test_guardian_reconcile_wiring_lexical.py')],
@@ -5528,6 +5530,13 @@ test('guardian reconcile wiring lexical gate, server.cpp mutations (#5513)',
   _python3_test,
   args: [files('test_guardian_reconcile_wiring_lexical.py')],
   env: {'LEXICAL_GATE_PART': 'heavy'},
+  suite: 'docs',
+  timeout: 30,
+)
+test('guardian reconcile wiring lexical gate, server.cpp mutations part 2 (#5513)',
+  _python3_test,
+  args: [files('test_guardian_reconcile_wiring_lexical.py')],
+  env: {'LEXICAL_GATE_PART': 'heavy2'},
   suite: 'docs',
   timeout: 30,
 )
