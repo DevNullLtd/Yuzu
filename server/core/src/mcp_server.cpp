@@ -2102,12 +2102,25 @@ static const ToolDef kTools[] = {
      "holds is not followed by an automatic full push. Fleet-wide; requires the distinct GuaranteedState:Push "
      "verb (not Write), denied outright to a service-scoped API token. REST's twin applies "
      "an MFA step-up check; MCP applies none. Requires a tiered bearer token (a tierless "
-     "credential is refused at /mcp/v1/ admission).",
+     "credential is refused at /mcp/v1/ admission). emit_verdicts=true is the census resync: "
+     "each agent that receives the push sends a fresh verdict (guard.compliant or "
+     "drift.detected) from every healthy rule the push would otherwise leave untouched, so a "
+     "server census row lost with the server's state is written again. It is meant to be sent "
+     "once, after the server's state was lost, never in a loop and never automatically. Cost: "
+     "about agents x Known rules events (one per healthy rule per in-scope agent), and never "
+     "retry blindly: a repeat sends the whole burst again, so after a timeout or an error read "
+     "the result first. Verify with get_guardian_rule_status (per-rule agent states) or "
+     "list_guardian_events, not the fleet status counts: get_guardian_status reports "
+     "compliant_rules and drifted_rules as 0 regardless of the census. Only an agent that "
+     "arms rules through the Spark detection path answers; one that does not, or an agent "
+     "that predates the field, ignores it. Absent means false. A value that is not a JSON "
+     "boolean is refused with -32602.",
      R"j({"type":"object","properties":{)j"
      R"j("scope":{"type":"string","maxLength":2048,"default":"","description":"Scope DSL expression selecting target agents; empty = fleet-wide"},)j"
-     R"j("full_sync":{"type":"boolean","default":false,"description":"Force a full re-sync of the enabled rule set to in-scope agents. When false the push is a merge that does not retry a still-unresolved rule it omits"})j"
+     R"j("full_sync":{"type":"boolean","default":false,"description":"Force a full re-sync of the enabled rule set to in-scope agents. When false the push is a merge that does not retry a still-unresolved rule it omits"},)j"
+     R"j("emit_verdicts":{"type":"boolean","default":false,"description":"true asks each receiving agent for a fresh verdict from every healthy rule the push would otherwise leave untouched, so a server census row lost with the server's state is written again. Costs about one event per healthy rule per agent; send once, never in a loop, never retry blindly. Verify with get_guardian_rule_status. A non-boolean value is refused with -32602"})j"
      R"j(}})j",
-     R"j({"type":"object","properties":{"queued":{"const":true},"rules":{"type":"integer"},"agents":{"type":"integer"},"scope":{"type":"string"},"full_sync":{"type":"boolean"}},"required":["queued","rules","agents","scope","full_sync"]})j"},
+     R"j({"type":"object","properties":{"queued":{"const":true},"rules":{"type":"integer"},"agents":{"type":"integer"},"scope":{"type":"string"},"full_sync":{"type":"boolean"},"emit_verdicts":{"type":"boolean","description":"The emit_verdicts value the push used"}},"required":["queued","rules","agents","scope","full_sync","emit_verdicts"]})j"},
 
     {"get_guardian_policy_generation",
      "Read the persisted Guardian policy generation, the fleet-wide counter that "
@@ -20923,6 +20936,17 @@ McpServer::HandlerFn McpServer::build_handler(
                     return;
                 }
                 const bool full_sync = *full_sync_opt;
+                // #5718: a present, non-boolean emit_verdicts is refused rather than read as false,
+                // so a typo cannot silently skip the census resync. Same shape as full_sync above.
+                const auto emit_verdicts_opt = param_bool_strict(args, "emit_verdicts", false);
+                if (!emit_verdicts_opt) {
+                    res.set_content(
+                        // retry-hint-exempt: caller-input type rejection, not a store/query fault.
+                        error_response(id, kInvalidParams, "emit_verdicts must be a JSON boolean"),
+                        "application/json");
+                    return;
+                }
+                const bool emit_verdicts = *emit_verdicts_opt;
                 const auto rule_count = guaranteed_state_store->rule_count();
                 // Same log-injection defence as REST's push handler: strip control
                 // bytes and backslash-escape quotes before embedding in the audit
@@ -20945,9 +20969,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 };
                 int pushed = 0;
                 if (guardian_push_fn_) {
-                    // #5718: the MCP twin does not yet accept emit_verdicts, so it always
-                    // passes false until its tool schema and handler gain the argument.
-                    pushed = guardian_push_fn_(scope, full_sync, /*emit_verdicts=*/false);
+                    pushed = guardian_push_fn_(scope, full_sync, emit_verdicts);
                     // -2 is the ADR-0038 degraded-store sentinel (distinct from -1's
                     // "unparseable scope") — a guaranteed-state read degrade must
                     // render an internal/retryable error, never the misleading
@@ -20984,13 +21006,15 @@ McpServer::HandlerFn McpServer::build_handler(
                     audit_fn, req, "guaranteed_state.push", "success", "GuaranteedState", "",
                     "rules=" + std::to_string(rule_count) +
                         " full_sync=" + (full_sync ? "true" : "false") + " scope=\"" +
-                        sanitize_audit_string(scope) + "\" agents=" + std::to_string(pushed));
+                        sanitize_audit_string(scope) + "\" agents=" + std::to_string(pushed) +
+                        " emit_verdicts=" + (emit_verdicts ? "true" : "false"));
                 JObj payload;
                 payload.add("queued", true)
                     .add("rules", static_cast<int64_t>(rule_count))
                     .add("agents", static_cast<int64_t>(pushed))
                     .add("scope", scope)
-                    .add("full_sync", full_sync);
+                    .add("full_sync", full_sync)
+                    .add("emit_verdicts", emit_verdicts);
                 if (!audit_ok)
                     payload.add("audit_persisted", false);
                 res.set_content(

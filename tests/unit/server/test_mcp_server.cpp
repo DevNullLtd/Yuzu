@@ -7947,6 +7947,210 @@ TEST_CASE("MCP Guardian: push_guardian_rules fans out via the SAME GuardianPushF
     CHECK_FALSE(emit_verdicts_per_call[1]);
 }
 
+// #5718: the MCP twin of REST's emit_verdicts. Twin parity is asserted here at unit level
+// because check-api-parity.py compares routes and tools, not argument values.
+TEST_CASE("MCP #5718: push_guardian_rules passes emit_verdicts and full_sync to the push "
+          "function as separate arguments, defaulting emit_verdicts to false",
+          "[pg][mcp][integration][guardian][5718]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_guardian_read_twins_pg_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    mcp_seed_rule(store, "r1", "rule-one");
+    McpTestServer ts;
+    ts.guaranteed_state_store_for_test = &store;
+    struct Seen {
+        std::string scope;
+        bool full_sync;
+        bool emit_verdicts;
+    };
+    std::vector<Seen> seen;
+    ts.guardian_push_fn_for_test = [&](const std::string& scope, bool full_sync,
+                                       bool emit_verdicts) -> int {
+        seen.push_back({scope, full_sync, emit_verdicts});
+        return 2;
+    };
+    ts.start("");
+    const auto push_call = [&ts](int rpc_id, const std::string& args_json) {
+        auto res = ts.call(R"({"jsonrpc":"2.0","method":"tools/call","id":)" +
+                           std::to_string(rpc_id) +
+                           R"(,"params":{"name":"push_guardian_rules","arguments":)" + args_json +
+                           "}}");
+        REQUIRE(res);
+        return nlohmann::json::parse(res->body);
+    };
+
+    int rpc = 0;
+    // Asymmetric pairs, both ways, so a swap of the two adjacent bool arguments is caught.
+    auto a = push_call(++rpc, R"({"scope":"s1","full_sync":false,"emit_verdicts":true})");
+    REQUIRE(a.contains("result"));
+    auto b = push_call(++rpc, R"({"scope":"s2","full_sync":true,"emit_verdicts":false})");
+    REQUIRE(b.contains("result"));
+    // Absent means false, exactly as on REST.
+    auto c = push_call(++rpc, R"({"scope":"s3","full_sync":true})");
+    REQUIRE(c.contains("result"));
+    auto d = push_call(++rpc, R"({"emit_verdicts":true})");
+    REQUIRE(d.contains("result"));
+
+    REQUIRE(seen.size() == 4);
+    CHECK(seen[0].scope == "s1");
+    CHECK_FALSE(seen[0].full_sync);
+    CHECK(seen[0].emit_verdicts);
+    CHECK(seen[1].scope == "s2");
+    CHECK(seen[1].full_sync);
+    CHECK_FALSE(seen[1].emit_verdicts);
+    CHECK(seen[2].scope == "s3");
+    CHECK(seen[2].full_sync);
+    CHECK_FALSE(seen[2].emit_verdicts);
+    CHECK(seen[3].scope.empty());
+    CHECK_FALSE(seen[3].full_sync);
+    CHECK(seen[3].emit_verdicts);
+}
+
+TEST_CASE("MCP #5718: push_guardian_rules refuses a present, non-boolean emit_verdicts as "
+          "-32602 before the push function runs",
+          "[pg][mcp][integration][guardian][5718]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_guardian_read_twins_pg_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    mcp_seed_rule(store, "r1", "rule-one");
+    McpTestServer ts;
+    ts.guaranteed_state_store_for_test = &store;
+    int push_calls = 0;
+    ts.guardian_push_fn_for_test = [&](const std::string&, bool, bool) -> int {
+        ++push_calls;
+        return 1;
+    };
+    ts.start("");
+    const auto push_call = [&ts](int rpc_id, const std::string& args_json) {
+        auto res = ts.call(R"({"jsonrpc":"2.0","method":"tools/call","id":)" +
+                           std::to_string(rpc_id) +
+                           R"(,"params":{"name":"push_guardian_rules","arguments":)" + args_json +
+                           "}}");
+        REQUIRE(res);
+        return nlohmann::json::parse(res->body);
+    };
+
+    int rpc = 0;
+    for (const char* bad : {"\"true\"", "\"false\"", "1", "0", "null", "[true]", "{}", "1.5"}) {
+        INFO("emit_verdicts=" << bad);
+        auto r = push_call(++rpc, std::string(R"({"scope":"s","emit_verdicts":)") + bad + "}");
+        REQUIRE(r.contains("error"));
+        CHECK(r["error"]["code"] == yuzu::server::mcp::kInvalidParams);
+        CHECK(r["error"]["message"].get<std::string>().find("emit_verdicts") != std::string::npos);
+    }
+    CHECK(push_calls == 0);
+    // Control: a real boolean on the same fixture does reach the push function.
+    auto ok = push_call(++rpc, R"({"scope":"s","emit_verdicts":true})");
+    CHECK(ok.contains("result"));
+    CHECK(push_calls == 1);
+}
+
+TEST_CASE("MCP #5718: push_guardian_rules echoes emit_verdicts in the payload and ends the audit "
+          "detail with it",
+          "[pg][mcp][integration][guardian][5718]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_guardian_read_twins_pg_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    mcp_seed_rule(store, "r1", "rule-one");
+    McpTestServer ts;
+    ts.guaranteed_state_store_for_test = &store;
+    ts.guardian_push_fn_for_test = [](const std::string&, bool, bool) -> int { return 3; };
+    ts.start("");
+
+    for (const bool flag : {true, false}) {
+        INFO("emit_verdicts=" << flag);
+        ts.audit_log.clear();
+        ts.audit_details.clear();
+        auto res = ts.call(
+            R"({"jsonrpc":"2.0","method":"tools/call","id":215,"params":{"name":"push_guardian_rules",)"
+            R"("arguments":{"scope":"tag:role=printer","full_sync":true,"emit_verdicts":)" +
+            std::string(flag ? "true" : "false") + "}}}");
+        REQUIRE(res);
+        auto body = nlohmann::json::parse(res->body);
+        REQUIRE(body.contains("result"));
+        auto data = nlohmann::json::parse(body["result"]["content"][0]["text"].get<std::string>());
+        REQUIRE(data.contains("emit_verdicts"));
+        CHECK(data["emit_verdicts"].get<bool>() == flag);
+        CHECK(data["full_sync"] == true);
+        CHECK(data["agents"].get<int>() == 3);
+
+        REQUIRE(ts.audit_log.size() == ts.audit_details.size());
+        REQUIRE_FALSE(ts.audit_log.empty());
+        // The mcp.<tool> row, if any, follows the push row; find the push row by name.
+        std::string detail;
+        for (std::size_t i = 0; i < ts.audit_log.size(); ++i)
+            if (ts.audit_log[i] == "guaranteed_state.push|success")
+                detail = ts.audit_details[i];
+        const std::string suffix = std::string(" emit_verdicts=") + (flag ? "true" : "false");
+        REQUIRE(detail.size() > suffix.size());
+        // At the END, after agents=<N>, so the existing prefix is unchanged for SIEM parsers.
+        CHECK(detail.ends_with(" agents=3" + suffix));
+        CHECK(detail.rfind("rules=1 full_sync=true scope=\"tag:role=printer\"", 0) == 0);
+    }
+}
+
+TEST_CASE("MCP #5718: push_guardian_rules advertises emit_verdicts in both schemas and states "
+          "the effect, the cost and the verification read",
+          "[mcp][integration][guardian][5718]") {
+    McpTestServer ts;
+    ts.start();
+    auto res = ts.call(R"({"jsonrpc":"2.0","method":"tools/list","id":7518})");
+    REQUIRE(res);
+    auto body = nlohmann::json::parse(res->body);
+    const nlohmann::json* tool = nullptr;
+    for (const auto& t : body["result"]["tools"])
+        if (t["name"] == "push_guardian_rules")
+            tool = &t;
+    REQUIRE(tool != nullptr);
+
+    const auto& in_props = (*tool)["inputSchema"]["properties"];
+    REQUIRE(in_props.contains("emit_verdicts"));
+    CHECK(in_props["emit_verdicts"]["type"] == "boolean");
+    CHECK(in_props["emit_verdicts"]["default"] == false);
+    // Optional on input: an omitted argument keeps the pre-#5718 behaviour.
+    CHECK_FALSE((*tool)["inputSchema"].contains("required"));
+
+    const auto& out = (*tool)["outputSchema"];
+    REQUIRE(out["properties"].contains("emit_verdicts"));
+    CHECK(out["properties"]["emit_verdicts"]["type"] == "boolean");
+    const auto required = out["required"].dump();
+    CHECK(required.find("\"emit_verdicts\"") != std::string::npos);
+    CHECK(required.find("\"full_sync\"") != std::string::npos);
+
+    const auto desc = (*tool)["description"].get<std::string>();
+    CHECK(desc.find("emit_verdicts") != std::string::npos);
+    CHECK(desc.find("Known rules") != std::string::npos);        // the cost
+    CHECK(desc.find("never retry blindly") != std::string::npos); // the retry warning
+    CHECK(desc.find("get_guardian_rule_status") != std::string::npos); // the verification read
+    // The fleet status counts are always 0 for compliant and drifted agents, so the
+    // description must not point the caller at them as the verification.
+    CHECK(desc.find("not the fleet status counts") != std::string::npos);
+    CHECK((*tool)["annotations"]["destructiveHint"] == true);
+}
+
+TEST_CASE("MCP #5718: push_guardian_rules with emit_verdicts is still denied to a "
+          "service-scoped token before the push function runs",
+          "[mcp][integration][guardian][security][5718]") {
+    McpTestServer ts;
+    ts.mock_token_scope_service = "printers";
+    bool push_called = false;
+    ts.guardian_push_fn_for_test = [&](const std::string&, bool, bool) -> int {
+        push_called = true;
+        return 0;
+    };
+    ts.start("");
+
+    auto res = ts.call(
+        R"({"jsonrpc":"2.0","method":"tools/call","id":216,"params":{"name":"push_guardian_rules",)"
+        R"("arguments":{"emit_verdicts":true}}})");
+    REQUIRE(res);
+    auto body = nlohmann::json::parse(res->body);
+    REQUIRE(body.contains("error"));
+    CHECK(body["error"]["code"] == yuzu::server::mcp::kPermissionDenied);
+    CHECK(ts.audit_log.back() == "mcp.push_guardian_rules|denied");
+    CHECK_FALSE(push_called);
+}
+
 TEST_CASE("MCP Guardian: push_guardian_rules maps the degraded-store sentinel to a retryable "
           "internal error naming every store the push depends on, with the fixed audit prefix",
           "[pg][mcp][integration][guardian]") {
