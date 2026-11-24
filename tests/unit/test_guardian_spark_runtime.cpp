@@ -17176,6 +17176,10 @@ TEST_CASE("#5718 case 17: a forced bit set before stop is never served after it,
     }
 }
 
+// Case 18 sections: detach_rule, detach_all and a replace while the forced pass is blocked in its
+// read all tear the old generation down before the re-attach. The fourth section covers a changed
+// re-push with NO detach, where attach_core rebuilds the rule in place: the new generation must not
+// inherit the old generation's force bits.
 TEST_CASE("#5718 case 18: a rule detached or rebuilt with the bit set leaves no stale bit that "
           "double-emits on the new generation",
           "[spark][runtime][5718]") {
@@ -17212,6 +17216,21 @@ TEST_CASE("#5718 case 18: a rule detached or rebuilt with the bit set leaves no 
         rig.rt->detach_all();
         REQUIRE(rig.rt->attach_rule("r1", spec, file_exists_rule("r1", true), true));
         expect_exactly_one_fresh();
+    }
+    SECTION("rebuilt in place by a changed push (no detach before the re-attach)") {
+        REQUIRE(rig.resync_marks("r1", spec, file_exists_rule("r1", true)));
+        REQUIRE(rig.rt->attach_rule("r1", spec, file_exists_rule("r1", false), true));
+        const auto st = rig.rt->force_verdict_state_for_test("r1");
+        REQUIRE(st.has_value());
+        CHECK_FALSE(st->forced);
+        CHECK_FALSE(st->deferred);
+        CHECK(rig.rt->keys_with_forced_verdict().empty());
+        sweep_priority_5718(*rig.rt);
+        const auto got = drain_all(*rig.rt);
+        CHECK(got.size() == 1);
+        sweep_priority_5718(*rig.rt);
+        rig.rt->evaluate_key(key, EvalReason::Convergence);
+        CHECK(drain_all(*rig.rt).empty()); // a carried-over bit would emit a second time here
     }
     SECTION("replaced while the forced pass is blocked in its read") {
         HeldRead5718 held{rig};
