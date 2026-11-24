@@ -60,6 +60,8 @@ message GuaranteedStatePush {
   // leave untouched, so a server census row lost with the server's state is rewritten.
   // Set only by the operator push twins (REST and MCP); never by the heartbeat
   // reconcile or a Baseline deploy or delete. An agent that predates the field ignores it.
+  // It is also a no-op on an agent that does not run the Spark detection path (every
+  // released agent today) and on the legacy detection path.
   bool emit_verdicts = 4;
 }
 
