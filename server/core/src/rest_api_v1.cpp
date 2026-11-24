@@ -19178,10 +19178,10 @@ void RestApiV1::register_routes(
             full_sync = it->get<bool>();
         }
         // #5718: emit_verdicts asks each agent for a fresh verdict from every healthy,
-        // unchanged rule (a census resync). It is operator-only (this route, and the MCP twin
-        // once its tool accepts it; a Baseline deploy or delete never sets it) and is refused
-        // when present and not a
-        // JSON boolean, rather than read as false, so a typo cannot silently skip the resync.
+        // unchanged rule (a census resync). It is operator-only: set through this route and the
+        // MCP tool push_guardian_rules, and never by a Baseline deploy or delete. It is refused
+        // when present and not a JSON boolean, rather than read as false, so a typo cannot
+        // silently skip the resync.
         bool emit_verdicts = false;
         if (const auto it = body.find("emit_verdicts"); it != body.end()) {
             if (!it->is_boolean()) {

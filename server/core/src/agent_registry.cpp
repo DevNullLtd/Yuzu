@@ -3013,9 +3013,10 @@ void AgentHealthStore::recompute_metrics(yuzu::MetricsRegistry& metrics,
         metrics.clear_gauge_family(m.gauge);
     for (const auto& m : kGuardianIoCeilingMetrics)
         metrics.clear_gauge_family(m.gauge);
-    // #5605: the baseline-persistence trio. Same absent-not-zero rule: row 0 is dormant until
-    // prefer_spark, and rows 1 and 2 are sparse (0 omits the tag), so a sweep nobody reported
-    // must leave all three ABSENT, never a fabricated 0 that reads as "baselines are persisting".
+    // #5605, #8019: the four baseline-persistence rows. Same absent-not-zero rule: row 0 is
+    // dormant until prefer_spark, and rows 1 to 3 are sparse (0 omits the tag), so a sweep
+    // nobody reported must leave all four ABSENT, never a fabricated 0 that reads as "baselines
+    // are persisting".
     for (const auto& m : kGuardianBaselineMetrics)
         metrics.clear_gauge_family(m.gauge);
     // #3663: the dedup-store capacity MAX is the one dedup gauge that is ABSENT-not-zero (a
@@ -3194,8 +3195,8 @@ void AgentHealthStore::recompute_metrics(yuzu::MetricsRegistry& metrics,
             keys[i] = kGuardianIoCeilingMetrics[i].tag;
         return keys;
     }();
-    // #5605: the baseline-persistence trio (see guardian_baseline_fleet_tags.hpp for the three
-    // shapes). gbp_ (not gb_) because gb_reporting/gb_tag_rejected below already belong to the
+    // #5605, #8019: the four baseline-persistence rows (see guardian_baseline_fleet_tags.hpp for
+    // the shapes). gbp_ (not gb_) because gb_reporting/gb_tag_rejected below already belong to the
     // yuzu.guardian_backend family. `gbp_reporting` counts an agent only when row 0 parsed.
     std::array<double, kNGuardianBaselineMetrics> gbp_sum{};
     std::array<bool, kNGuardianBaselineMetrics> gbp_reported{};
@@ -3780,8 +3781,9 @@ void AgentHealthStore::recompute_metrics(yuzu::MetricsRegistry& metrics,
         if (io_ceiling_reported_any)
             ++gioc_reporting;
 
-        // #5605: baseline-persistence trio. An empty view is "this agent did not report"
-        // (dormant, or a sparse tag at 0), never a rejection. Reporting keys on row 0 ONLY.
+        // #5605, #8019: the four baseline-persistence rows. An empty view is "this agent did not
+        // report" (dormant, or a sparse tag at 0), never a rejection. Reporting keys on row 0
+        // ONLY.
         for (std::size_t i = 0; i < kNGuardianBaselineMetrics; ++i) {
             const auto raw = get_view(gbp_keys[i]);
             if (raw.empty())
@@ -4006,8 +4008,8 @@ void AgentHealthStore::recompute_metrics(yuzu::MetricsRegistry& metrics,
     metrics.gauge(kGuardianIoCeilingReportingGauge).set(static_cast<double>(gioc_reporting));
     metrics.gauge(kGuardianIoCeilingTagRejectedGauge)
         .set(static_cast<double>(gioc_tag_rejected));
-    // #5605: baseline-persistence trio. The three SUM gauges are absent-when-unreported; the two
-    // meta gauges publish every sweep including 0.
+    // #5605, #8019: the four baseline-persistence rows. The four SUM gauges are
+    // absent-when-unreported; the two meta gauges publish every sweep including 0.
     for (std::size_t i = 0; i < kNGuardianBaselineMetrics; ++i)
         if (gbp_reported[i])
             metrics.gauge(kGuardianBaselineMetrics[i].gauge).set(gbp_sum[i]);

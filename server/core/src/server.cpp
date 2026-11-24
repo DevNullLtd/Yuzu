@@ -3392,8 +3392,8 @@ public:
         metrics_.describe(detail::kGuardianIoCeilingTagRejectedGauge,
                           detail::kGuardianIoCeilingTagRejectedHelp, "gauge");
         // #5605 baseline-persistence fleet rollup, from the SAME table recompute_metrics clears and
-        // publishes from. Row 0 is a re-statable current gauge (the alerted one); rows 1 and 2 are
-        // monitor-only - see guardian_baseline_fleet_tags.hpp before writing an alert.
+        // publishes from. Row 0 is a re-statable current gauge (the alerted one); rows 1 to 3
+        // are monitor-only - see guardian_baseline_fleet_tags.hpp before writing an alert.
         for (const auto& m : detail::kGuardianBaselineMetrics)
             metrics_.describe(m.gauge, m.help, "gauge");
         metrics_.describe(detail::kGuardianBaselineReportingGauge,
@@ -24535,8 +24535,10 @@ private:
             // deployed Baseline push via this exact fan-out. The parenthesised assignment
             // yields the assigned std::function, which is what gets passed here by value.
             // `emit_verdicts` (#5718) asks each agent for a fresh verdict from every healthy,
-            // unchanged rule; only the operator push twins pass it through (REST today, MCP
-            // once its tool accepts the argument), and the dashboard wrapper above passes false.
+            // unchanged rule. It is operator-only: only the two operator push twins (REST
+            // `POST /api/v1/guaranteed-state/push` and the MCP tool `push_guardian_rules`) pass
+            // it through. The dashboard wrapper above passes the literal false, and a Baseline
+            // deploy or delete never sets it.
             (guardian_push_fn_ = [this](const std::string& scope, bool full_sync,
                                         bool emit_verdicts) -> int {
                 if (!guaranteed_state_store_)
@@ -26479,8 +26481,10 @@ private:
     // guardian_routes.cpp call sites (baseline deploy and delete) do not need to distinguish
     // -1 from -2 — both already collapse to "push not wired/failed" there.
     // Parameters: (scope, full_sync, emit_verdicts). emit_verdicts (#5718) is per push and never
-    // persisted; the dashboard wrapper passes the literal false, only the operator push twins
-    // pass it through (REST today, MCP once its tool accepts the argument).
+    // persisted. It is operator-only: the dashboard wrapper passes the literal false, a Baseline
+    // deploy or delete never sets it, and only the two operator push twins (REST
+    // `POST /api/v1/guaranteed-state/push` and the MCP tool `push_guardian_rules`) pass it
+    // through.
     std::function<int(const std::string&, bool, bool)> guardian_push_fn_;
 
     // Guardian heartbeat-reconcile admission (#1209 hardening: sec-MED1 / perf-S1 / perf-S2,
