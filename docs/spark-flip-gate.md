@@ -1847,7 +1847,7 @@ flip, with a red-first test each:
     in-memory outbox with no acknowledgement from the server, the forced-verdict request clears
     when the verdict is accepted into that local outbox, and an ingest that times out on the
     server's 500 ms database-pool wait, or a census projection that fails, is never re-sent
-    (the verify step, a per-rule `updated_at` check, finds it; nothing alerts on it);
+    (the verify step, a per-rule `updated_at` check, finds it; no alert reliably fires on it, and `YuzuGuardianIngestErrors`, which needs `increase(...[15m]) > 0` held for 15 minutes, is marginal for a short burst);
     (ii) the push fan-out is unpaced: one request loop dispatches to every in-scope agent with no
     delay, the agent answers a protective `__guard__` command at once so no stagger can be asked
     of it, and each agent's events are stored one database transaction per event on its own
