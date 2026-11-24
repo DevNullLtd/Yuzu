@@ -788,3 +788,104 @@ TEST_CASE("build_agent_push: excluding the same non-conforming rule_id repeatedl
                   .value() == static_cast<double>(attempt));
     }
 }
+
+// ---- #5718: the operator-only emit_verdicts flag ------------------------------------------
+//
+// build_operator_push is build_agent_push plus ONE wire field, with the flag a required
+// parameter. Every assertion below serialises the push and parses the bytes back, so it
+// observes what the agent would receive, not a builder-side bool.
+
+namespace {
+
+::yuzu::guardian::v1::GuaranteedStatePush round_trip(
+    const ::yuzu::guardian::v1::GuaranteedStatePush& push) {
+    std::string bytes;
+    REQUIRE(push.SerializeToString(&bytes));
+    ::yuzu::guardian::v1::GuaranteedStatePush parsed;
+    REQUIRE(parsed.ParseFromString(bytes));
+    return parsed;
+}
+
+} // namespace
+
+TEST_CASE("build_operator_push: emit_verdicts and full_sync both reach the wire, in either "
+          "combination",
+          "[guardian_push_builder][5718]") {
+    const std::vector<GuaranteedStateRuleRow> rules = {row("win-on", "windows", "tag:a")};
+
+    // Asymmetric pairs, so a swap of the two adjacent bool arguments cannot pass.
+    {
+        const auto parsed = round_trip(guardian::build_operator_push(
+            rules, "windows", always_in_scope, /*full_sync=*/false, /*generation=*/9,
+            /*emit_verdicts=*/true, nullptr));
+        CHECK_FALSE(parsed.full_sync());
+        CHECK(parsed.emit_verdicts());
+        CHECK(parsed.policy_generation() == 9);
+        CHECK(rule_ids(parsed) == std::vector<std::string>{"win-on"});
+    }
+    {
+        const auto parsed = round_trip(guardian::build_operator_push(
+            rules, "windows", always_in_scope, /*full_sync=*/true, /*generation=*/9,
+            /*emit_verdicts=*/false, nullptr));
+        CHECK(parsed.full_sync());
+        CHECK_FALSE(parsed.emit_verdicts());
+    }
+    {
+        const auto parsed = round_trip(guardian::build_operator_push(
+            rules, "windows", always_in_scope, /*full_sync=*/true, /*generation=*/9,
+            /*emit_verdicts=*/true, nullptr));
+        CHECK(parsed.full_sync());
+        CHECK(parsed.emit_verdicts());
+    }
+    {
+        const auto parsed = round_trip(guardian::build_operator_push(
+            rules, "windows", always_in_scope, /*full_sync=*/false, /*generation=*/9,
+            /*emit_verdicts=*/false, nullptr));
+        CHECK_FALSE(parsed.full_sync());
+        CHECK_FALSE(parsed.emit_verdicts());
+    }
+}
+
+TEST_CASE("build_operator_push: the rule filtering is exactly build_agent_push's",
+          "[guardian_push_builder][5718]") {
+    const std::vector<GuaranteedStateRuleRow> rules = {
+        row("win-on", "windows", "tag:a"),
+        row("lin-on", "linux", "tag:a"),
+        row("win-off", "windows", "tag:a", /*enabled=*/false),
+        row("all-os", "", "tag:a"),
+    };
+    const auto base = guardian::build_agent_push(rules, "windows", always_in_scope, true, 7);
+    const auto op = guardian::build_operator_push(rules, "windows", always_in_scope, true, 7,
+                                                  /*emit_verdicts=*/true, nullptr);
+    CHECK(rule_ids(op) == rule_ids(base));
+    CHECK(rule_ids(op) == std::vector<std::string>{"win-on", "all-os"});
+}
+
+TEST_CASE("build_agent_push: never sets emit_verdicts, for either full_sync value",
+          "[guardian_push_builder][5718]") {
+    const std::vector<GuaranteedStateRuleRow> rules = {row("win-on", "windows", "tag:a")};
+    for (const bool full_sync : {true, false}) {
+        INFO("full_sync " << full_sync);
+        const auto parsed = round_trip(
+            guardian::build_agent_push(rules, "windows", always_in_scope, full_sync, 3));
+        CHECK_FALSE(parsed.emit_verdicts());
+        CHECK(parsed.full_sync() == full_sync);
+    }
+}
+
+TEST_CASE("push_dispatch_reason: two labels, all within the closed three-entry set",
+          "[guardian_push_builder][5718][observability]") {
+    const std::string resync = guardian::push_dispatch_reason(true);
+    const std::string change = guardian::push_dispatch_reason(false);
+    CHECK(resync == "census_resync");
+    CHECK(change == "policy_change");
+
+    std::unordered_set<std::string> set;
+    for (const char* r : guardian::kGuardianPushDispatchReasons)
+        set.insert(r);
+    CHECK(guardian::kGuardianPushDispatchReasons.size() == 3);
+    CHECK(set.size() == 3);  // three DISTINCT entries
+    CHECK(set.count(resync) == 1);
+    CHECK(set.count(change) == 1);
+    CHECK(set.count("reconcile") == 1);  // the heartbeat reconcile's label (guardian_reconcile_flow.hpp)
+}

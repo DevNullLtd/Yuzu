@@ -291,4 +291,34 @@ build_agent_push(const std::vector<GuaranteedStateRuleRow>& rules, std::string_v
                  bool full_sync, std::uint64_t generation,
                  ::yuzu::MetricsRegistry* metrics = nullptr);
 
+// The operator push twins' builder (#5718): build_agent_push plus the `emit_verdicts` wire
+// field (GuaranteedStatePush field 4), which asks the agent for a fresh verdict from every
+// healthy, unchanged rule this push would otherwise leave untouched.
+//
+// Why a wrapper and not a parameter on build_agent_push: build_agent_push never writes field
+// 4, so the heartbeat reconcile (guardian_reconcile_flow.hpp), which calls it, cannot set the
+// flag by construction. A Baseline deploy or delete reaches this builder through the
+// guardian_push_fn_ fan-out in server.cpp, and cannot set the flag because its wrapper passes
+// the literal false. Here every parameter is REQUIRED (no default), so a call site that forgets
+// the flag does not compile. tests/test_guardian_reconcile_wiring_lexical.py pins the one
+// production call site and that literal.
+::yuzu::guardian::v1::GuaranteedStatePush
+build_operator_push(const std::vector<GuaranteedStateRuleRow>& rules, std::string_view agent_os,
+                    const std::function<bool(const std::string& scope_expr)>& in_scope,
+                    bool full_sync, std::uint64_t generation, bool emit_verdicts,
+                    ::yuzu::MetricsRegistry* metrics);
+
+// The closed value set of the `reason` label on yuzu_server_guardian_pushes_dispatched_total.
+// A new value is added here (and so pre-seeded to 0 at boot), never as an ad-hoc literal.
+// "reconcile" is emitted by the heartbeat reconcile flow, the other two by the operator push
+// lambda in server.cpp.
+inline constexpr std::array<const char*, 3> kGuardianPushDispatchReasons{
+    "policy_change", "reconcile", "census_resync"};
+
+// The label for an operator push: a flagged push counts ONLY as "census_resync", never also
+// as "policy_change".
+constexpr const char* push_dispatch_reason(bool emit_verdicts) noexcept {
+    return emit_verdicts ? "census_resync" : "policy_change";
+}
+
 } // namespace yuzu::server::guardian

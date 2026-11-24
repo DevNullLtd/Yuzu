@@ -321,4 +321,14 @@ build_agent_push(const std::vector<GuaranteedStateRuleRow>& rules, std::string_v
     return push;
 }
 
+::yuzu::guardian::v1::GuaranteedStatePush
+build_operator_push(const std::vector<GuaranteedStateRuleRow>& rules, std::string_view agent_os,
+                    const std::function<bool(const std::string& scope_expr)>& in_scope,
+                    bool full_sync, std::uint64_t generation, bool emit_verdicts,
+                    ::yuzu::MetricsRegistry* metrics) {
+    auto push = build_agent_push(rules, agent_os, in_scope, full_sync, generation, metrics);
+    push.set_emit_verdicts(emit_verdicts);
+    return push;
+}
+
 } // namespace yuzu::server::guardian
