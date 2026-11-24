@@ -163,8 +163,11 @@ void ConvergenceScheduler::sweep_pending_initial() {
     for (std::string& key : rt_.keys_with_forced_verdict())
         if (std::ranges::find(keys, key) == keys.end())
             keys.push_back(std::move(key));
+    // Each key has its OWN firewall: one key whose pass throws (a bad_alloc in the eval or the
+    // entry build) is counted in sweep_exceptions_ and skipped for this sweep, so the keys
+    // behind it are still served rather than abandoned every ~5 s behind a poisoned head.
     for (const std::string& key : keys)
-        rt_.evaluate_key(key, EvalReason::Convergence);
+        firewalled_sweep([this, &key] { rt_.evaluate_key(key, EvalReason::Convergence); });
 }
 
 void ConvergenceScheduler::revalidate_subscriptions() { rt_.revalidate_subscriptions(); }
