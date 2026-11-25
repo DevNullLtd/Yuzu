@@ -473,6 +473,44 @@ TEST_CASE("openapi_spec_json(): POST /guaranteed-state/push documents emit_verdi
     CHECK(note_desc.find("Spark") != std::string::npos);
 }
 
+TEST_CASE("openapi_spec_json(): POST /guaranteed-state/push documents push_id in the 202 body "
+          "with the intent-not-receipt wording",
+          "[openapi][5718]") {
+    json spec = json::parse(yuzu::server::openapi_spec_json(), nullptr, /*allow_exceptions=*/false);
+    REQUIRE_FALSE(spec.is_discarded());
+    const json& op = spec["paths"]["/guaranteed-state/push"]["post"];
+    const json& data =
+        op["responses"]["202"]["content"]["application/json"]["schema"]["properties"]["data"];
+
+    REQUIRE(data["properties"].contains("push_id"));
+    CHECK(data["properties"]["push_id"]["type"] == "string");
+    // Always present (minted before the fan-out), so it is required, unlike the optional `note`.
+    const auto& required = data["required"];
+    CHECK(std::find(required.begin(), required.end(), json("push_id")) != required.end());
+
+    const std::string desc = data["properties"]["push_id"]["description"].get<std::string>();
+    // The audit keys the id correlates, so a reader of the schema alone can find the rows.
+    CHECK(desc.find("push_id=") != std::string::npos);
+    CHECK(desc.find("targets=") != std::string::npos);
+    CHECK(desc.find("targets_sha256=") != std::string::npos);
+    CHECK(desc.find("reached=") != std::string::npos);
+    // INTENT, not receipt: the digest names no agent, and neither value proves delivery.
+    CHECK(desc.find("intended target set") != std::string::npos);
+    CHECK(desc.find("no agent is named") != std::string::npos);
+    CHECK(desc.find("Neither the digest nor reached is a delivery receipt.") != std::string::npos);
+    // The recovery rule for an attempted row with no closing row.
+    CHECK(desc.find("attempted row with no closing row for the same push_id") !=
+          std::string::npos);
+    CHECK(desc.find("possibly reached") != std::string::npos);
+    CHECK(desc.find("an agent that already holds the pushed rule set is left in the same state, "
+                    "but a push with emit_verdicts sends a fresh verdict burst every time") !=
+          std::string::npos);
+
+    // The 503 also names the new id/digest refusal, with nothing dispatched.
+    const std::string r503 = op["responses"]["503"]["description"].get<std::string>();
+    CHECK(r503.find("push id or the target digest could not be produced") != std::string::npos);
+}
+
 TEST_CASE("openapi_spec_json(): the strict instruction create requests are closed schemas",
           "[openapi]") {
     // The routes refuse an unknown key (build_*_from_*_body), so a schema that omits

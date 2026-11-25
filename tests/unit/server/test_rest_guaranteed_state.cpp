@@ -230,6 +230,9 @@ struct RestGsHarness {
     // What the wired guardian_push_fn returns: an agent count, -1 for an unparseable scope or
     // -2 for a degraded store the fan-out reads.
     int guardian_push_result{0};
+    // The target list the wired fan-out reports to the route's push-intent hook (#5718), in the
+    // order the real fan-out would send in. Empty by default: an empty resolved set.
+    std::vector<std::string> push_targets;
     // MFA step-up seam, wired into every route that takes one. Unset = permissive. A test sets
     // it to stand in for a failed or stale step-up: a gate returning false has already written
     // its own response and the route stops. `step_up_actions` records every action label the
@@ -779,11 +782,19 @@ struct RestGsHarness {
                                 return !step_up || step_up(req, res, session, action);
                             },
                             /*guardian_push_fn=*/
-                            [this](const std::string& scope, bool full_sync, bool emit_verdicts) {
-                                ++guardian_push_calls;
+                            [this](const std::string& scope, bool full_sync, bool emit_verdicts,
+                                   const yuzu::server::guardian::PushIntentFn& on_intent) {
                                 last_push_scope = scope;
                                 last_push_full_sync = full_sync;
                                 last_push_emit_verdicts = emit_verdicts;
+                                // What the real fan-out does with the hook (server.cpp): once the
+                                // targets have resolved, and before the first send, hand them to
+                                // the route; a false return means nothing was sent. A -1/-2 answer
+                                // is decided before that point and never calls the hook.
+                                if (guardian_push_result >= 0 && on_intent &&
+                                    !on_intent(push_targets))
+                                    return yuzu::server::guardian::kPushAuditRefused;
+                                ++guardian_push_calls; // a fan-out that sent (or answered an error)
                                 return guardian_push_result;
                             },
                             dex_perf_fn_,
@@ -1271,6 +1282,27 @@ TEST_CASE("REST gs.rules: delete unknown id → 404 + denied audit",
     CHECK(h.audit_log[0].result == "denied");
 }
 
+namespace {
+// The value of ` key=` in an audit detail, up to the next space ("" when absent). Used for the
+// #5718 push-correlation keys, whose values (a random id, a digest, counts) have no spaces.
+std::string detail_token(const std::string& detail, const std::string& key) {
+    const std::string needle = " " + key + "=";
+    const auto at = detail.find(needle);
+    if (at == std::string::npos)
+        return {};
+    const auto from = at + needle.size();
+    return detail.substr(from, detail.find(' ', from) - from);
+}
+// The digest of the sorted ids `agent-a`, `agent-b`, `agent-c`, each followed by one newline:
+//   printf 'agent-a\nagent-b\nagent-c\n' | sha256sum
+// Pinned as a literal produced by that command, never by calling the production helper.
+constexpr const char* kThreeAgentDigest =
+    "c87a51148622a8731975c2a8aec2e4c0df5991d3653430087ea2ed99d72aa4d2";
+// The digest of the empty string (`printf '' | sha256sum`): an empty resolved set.
+constexpr const char* kEmptySetDigest =
+    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+} // namespace
+
 TEST_CASE("REST gs.push: returns 202 + audits the operator action",
           "[pg][rest][guaranteed_state][push]") {
     RestGsHarness h;
@@ -1300,8 +1332,13 @@ TEST_CASE("REST gs.push: returns 202 + audits the operator action",
     CHECK(attempted_audit.result == "attempted");
     CHECK(attempted_audit.target_type == "GuaranteedState");
     CHECK(attempted_audit.target_id == "");
+    // The attempted row records the INTENT: the push id, how many agents the push resolved to
+    // (none here: the harness resolves an empty set) and the digest of that set.
+    const std::string attempted_push_id = detail_token(attempted_audit.detail, "push_id");
+    CHECK(attempted_push_id.rfind("push-", 0) == 0);
     CHECK(attempted_audit.detail ==
-          "rules=1 full_sync=true scope=\"tag:env == \\\"prod\\\"\" emit_verdicts=false");
+          "rules=1 full_sync=true scope=\"tag:env == \\\"prod\\\"\" emit_verdicts=false push_id=" +
+              attempted_push_id + " targets=0 targets_sha256=" + kEmptySetDigest);
     const auto& push_audit = h.audit_log[2];
     CHECK(push_audit.action == "guaranteed_state.push");
     // Vocabulary matches sibling handlers: "success" (not the prior novel
@@ -1317,6 +1354,12 @@ TEST_CASE("REST gs.push: returns 202 + audits the operator action",
     // Audit detail records the dispatched agent count, not the retired
     // fan_out_deferred_pr3 marker (push now actually delivers).
     CHECK(push_audit.detail.find("agents=") != std::string::npos);
+    // The outcome row repeats the push id and adds reached=; the 202 body carries the same id.
+    CHECK(detail_token(push_audit.detail, "push_id") == attempted_push_id);
+    CHECK(detail_token(push_audit.detail, "reached") == "0");
+    const auto body = nlohmann::json::parse(res->body, nullptr, false);
+    REQUIRE_FALSE(body.is_discarded());
+    CHECK(body["data"]["push_id"] == attempted_push_id);
 }
 
 TEST_CASE("REST gs.push: sanitizes scope before embedding in audit detail",
@@ -1353,7 +1396,10 @@ TEST_CASE("REST gs.push: sanitizes scope before embedding in audit detail",
         CHECK(row.detail.find(" result=\"denied\"") == std::string::npos);
         CHECK(row.detail.find("bar\\\\") != std::string::npos);
     }
-    CHECK(h.audit_log[0].detail.ends_with(" emit_verdicts=false"));
+    // The new keys sit after the sanitised scope and emit_verdicts, so an injected fragment
+    // inside the scope cannot stand in for them.
+    CHECK(h.audit_log[0].detail.find(" emit_verdicts=false push_id=push-") != std::string::npos);
+    CHECK(h.audit_log[0].detail.find(" targets=0 targets_sha256=") != std::string::npos);
     const auto& push_audit = h.audit_log[1];
     CHECK(push_audit.action == "guaranteed_state.push");
     CHECK(push_audit.result == "success");
@@ -1381,7 +1427,8 @@ TEST_CASE("REST gs.push: sanitizes scope before embedding in audit detail",
     CHECK(d.find("agents=") != std::string::npos);
     // #5718: the new suffix sits at the very end, after the sanitised scope, so an injected
     // fragment inside the scope cannot stand in for it.
-    CHECK(d.ends_with(" emit_verdicts=false"));
+    CHECK(d.find(" emit_verdicts=false push_id=push-") != std::string::npos);
+    CHECK(d.ends_with(" reached=0"));
 }
 
 TEST_CASE("REST gs.events: filter + limit pagination", "[pg][rest][guaranteed_state][events]") {
@@ -1938,13 +1985,13 @@ TEST_CASE("REST gs.push: the degraded-store sentinel is a retryable 503 whose me
     for (const char* cause : {"Baseline", "tag", "custom-property", "management-group"})
         CHECK(message.find(cause) != std::string::npos);
     CHECK(j["error"]["retry_after_ms"] == 5000);
-    // The attempted row (#5718) is written before the fan-out is asked, so a fan-out that then
-    // reports a degraded store leaves attempted + denied; the denied row is unchanged.
-    REQUIRE(push_rows(h) == 2);
-    REQUIRE(h.audit_log.size() == 2);
-    CHECK(h.audit_log[0].result == "attempted");
-    CHECK(h.audit_log[1].result == "denied");
-    CHECK(h.audit_log[1].detail.rfind("store degraded scope=", 0) == 0);
+    // A degraded read is decided while the targets are being resolved, before anything was about
+    // to be sent, so only the denied row is written (#5718); it carries the push id.
+    REQUIRE(push_rows(h) == 1);
+    REQUIRE(h.audit_log.size() == 1);
+    CHECK(h.audit_log[0].result == "denied");
+    CHECK(h.audit_log[0].detail.rfind("store degraded scope=", 0) == 0);
+    CHECK(detail_token(h.audit_log[0].detail, "push_id").rfind("push-", 0) == 0);
 }
 
 TEST_CASE("REST gs.push: the same-site gate runs before the body is read, so a cross-site request "
@@ -2110,7 +2157,8 @@ TEST_CASE("REST gs.push: a present emit_verdicts that is not a JSON boolean is 4
     CHECK(h.audit_log[0].detail == "invalid emit_verdicts");
 }
 
-TEST_CASE("REST gs.push: the audit detail ends with emit_verdicts and the 202 body echoes both flags",
+TEST_CASE("REST gs.push: the audit detail keeps emit_verdicts before the push id and the 202 body "
+          "echoes both flags",
           "[pg][rest][guaranteed_state][push][5718]") {
     RestGsHarness h;
     for (const bool emit : {true, false}) {
@@ -2128,8 +2176,11 @@ TEST_CASE("REST gs.push: the audit detail ends with emit_verdicts and the 202 bo
         REQUIRE(push_rows(h) == 2);
         REQUIRE(h.audit_log.back().result == "success");
         const auto& d = h.audit_log.back().detail;
-        CHECK(d.ends_with(std::string{" emit_verdicts="} + (emit ? "true" : "false")));
-        // The prefix SIEM parsers already read is unchanged: agents=<N> still precedes the suffix.
+        // The prefix SIEM parsers already read is unchanged: agents=<N> still precedes the
+        // emit_verdicts key, and the #5718 correlation keys (push_id, reached) follow it.
+        CHECK(d.find(std::string{" emit_verdicts="} + (emit ? "true" : "false") +
+                     " push_id=push-") != std::string::npos);
+        CHECK(d.ends_with(" reached=0"));
         CHECK(d.find("agents=0 emit_verdicts=") != std::string::npos);
         CHECK(d.find(std::string{"full_sync="} + (!emit ? "true" : "false")) != std::string::npos);
 
@@ -2219,10 +2270,14 @@ TEST_CASE("REST gs.push: the attempted audit row is written before the fan-out a
         CHECK(h.audit_log[0].action == "guaranteed_state.push");
         CHECK(h.audit_log[0].target_type == "GuaranteedState");
         CHECK(h.audit_log[0].target_id == "");
+        const std::string id = detail_token(h.audit_log[0].detail, "push_id");
+        CHECK(id.rfind("push-", 0) == 0);
         CHECK(h.audit_log[0].detail ==
-              "rules=0 full_sync=true scope=\"tag:env == \\\"prod\\\"\" " + flag);
+              "rules=0 full_sync=true scope=\"tag:env == \\\"prod\\\"\" " + flag +
+                  " push_id=" + id + " targets=0 targets_sha256=" + kEmptySetDigest);
         CHECK(h.audit_log[1].detail ==
-              "rules=0 full_sync=true scope=\"tag:env == \\\"prod\\\"\" agents=4 " + flag);
+              "rules=0 full_sync=true scope=\"tag:env == \\\"prod\\\"\" agents=4 " + flag +
+                  " push_id=" + id + " reached=4");
     }
 }
 
@@ -2279,7 +2334,7 @@ TEST_CASE("REST gs.push: an outcome row that cannot persist after a stored attem
     CHECK(h.audit_log[1].result == "success");   // the write that was lost
 }
 
-TEST_CASE("REST gs.push: an unparseable scope leaves attempted then the unchanged denied row, and "
+TEST_CASE("REST gs.push: an unparseable scope leaves only the denied row (with the push id), and "
           "a wrong-typed field still writes only its denied row",
           "[pg][rest][guaranteed_state][push][5718]") {
     RestGsHarness h;
@@ -2289,10 +2344,13 @@ TEST_CASE("REST gs.push: an unparseable scope leaves attempted then the unchange
         REQUIRE(res);
         CHECK(res->status == 400);
         CHECK(nlohmann::json::parse(res->body)["error"]["message"] == "invalid scope expression");
-        REQUIRE(h.audit_log.size() == 2);
-        CHECK(h.audit_log[0].result == "attempted");
-        CHECK(h.audit_log[1].result == "denied");
-        CHECK(h.audit_log[1].detail == "invalid scope=\"((bad\"");
+        // Decided while resolving the targets, before anything was about to be sent: only the
+        // denied row, which carries the push id.
+        REQUIRE(h.audit_log.size() == 1);
+        CHECK(h.audit_log[0].result == "denied");
+        CHECK(h.audit_log[0].detail ==
+              "invalid scope=\"((bad\" push_id=" + detail_token(h.audit_log[0].detail, "push_id"));
+        CHECK(detail_token(h.audit_log[0].detail, "push_id").rfind("push-", 0) == 0);
         CHECK(h.guardian_push_calls == 1);
     }
     SECTION("a wrong-typed scope is refused before the attempted row") {
@@ -2303,6 +2361,110 @@ TEST_CASE("REST gs.push: an unparseable scope leaves attempted then the unchange
         CHECK(h.audit_log[0].result == "denied");
         CHECK(h.guardian_push_calls == 0);
     }
+}
+
+// #5718 (G8-CO-B): the attempted row records the INTENDED target set and the push id, so a server
+// that stops partway through the send loop still leaves a correlatable trace.
+TEST_CASE("REST gs.push: the attempted row carries the push id, the target count and the digest of "
+          "the sorted ids, and the outcome row and the 202 body carry the same id",
+          "[pg][rest][guaranteed_state][push][5718]") {
+    RestGsHarness h;
+    // Not in sorted order: the digest is over the sorted ids.
+    h.push_targets = {"agent-c", "agent-a", "agent-b"};
+    h.guardian_push_result = 2; // fewer dispatched than intended: reached is NOT the target count
+    auto res = h.sink.Post("/api/v1/guaranteed-state/push",
+                           R"({"scope":"tag:env == \"prod\"","full_sync":true})");
+    REQUIRE(res);
+    CHECK(res->status == 202);
+
+    REQUIRE(h.audit_log.size() == 2);
+    const auto& attempted = h.audit_log[0];
+    const auto& outcome = h.audit_log[1];
+    REQUIRE(attempted.result == "attempted");
+    REQUIRE(outcome.result == "success");
+    const std::string id = detail_token(attempted.detail, "push_id");
+    CHECK(id.rfind("push-", 0) == 0);
+    CHECK(id.size() == 5 + 32); // "push-" and 16 random bytes as lowercase hex
+    CHECK(id.find_first_not_of("0123456789abcdef", 5) == std::string::npos);
+    CHECK(detail_token(attempted.detail, "targets") == "3");
+    CHECK(detail_token(attempted.detail, "targets_sha256") == kThreeAgentDigest);
+    // The digest names no agent.
+    CHECK(attempted.detail.find("agent-") == std::string::npos);
+
+    // The outcome row repeats the id; reached= is the same number as agents= and the 202 body's
+    // `agents` (dispatches handed to the send path), not the intended count.
+    CHECK(detail_token(outcome.detail, "push_id") == id);
+    CHECK(detail_token(outcome.detail, "agents") == "2");
+    CHECK(detail_token(outcome.detail, "reached") == "2");
+    const auto body = nlohmann::json::parse(res->body, nullptr, false);
+    REQUIRE_FALSE(body.is_discarded());
+    CHECK(body["data"]["push_id"] == id);
+    CHECK(body["data"]["agents"] == 2);
+}
+
+TEST_CASE("REST gs.push: the digest does not depend on the order the targets resolved in, and "
+          "two pushes get different ids",
+          "[pg][rest][guaranteed_state][push][5718]") {
+    RestGsHarness h;
+    const auto push = [&](std::vector<std::string> targets) {
+        h.audit_log.clear();
+        h.push_targets = std::move(targets);
+        auto res = h.sink.Post("/api/v1/guaranteed-state/push", R"({})");
+        REQUIRE(res);
+        REQUIRE(res->status == 202);
+        REQUIRE(h.audit_log.size() == 2);
+        return std::pair{h.audit_log[0].detail, nlohmann::json::parse(res->body)["data"]["push_id"]
+                                                    .get<std::string>()};
+    };
+    const auto [d1, id1] = push({"agent-a", "agent-b", "agent-c"});
+    const auto [d2, id2] = push({"agent-c", "agent-b", "agent-a"});
+    const auto [d3, id3] = push({"agent-b", "agent-c", "agent-a"});
+    for (const auto& d : {d1, d2, d3})
+        CHECK(detail_token(d, "targets_sha256") == kThreeAgentDigest);
+    CHECK(id1 != id2);
+    CHECK(id2 != id3);
+    CHECK(id1 != id3);
+    CHECK(detail_token(d1, "push_id") == id1);
+    CHECK(detail_token(d2, "push_id") == id2);
+    CHECK(detail_token(d3, "push_id") == id3);
+
+    // A different set digests differently (the digest is not a constant).
+    const auto [d4, id4] = push({"agent-a", "agent-b"});
+    CHECK(detail_token(d4, "targets") == "2");
+    CHECK(detail_token(d4, "targets_sha256") != kThreeAgentDigest);
+}
+
+TEST_CASE("REST gs.push: an empty resolved target set still writes the attempted row, with "
+          "targets=0 and the digest of the empty string",
+          "[pg][rest][guaranteed_state][push][5718]") {
+    RestGsHarness h;
+    h.push_targets = {};
+    auto res = h.sink.Post("/api/v1/guaranteed-state/push", R"({"scope":"tag:none == \"x\""})");
+    REQUIRE(res);
+    CHECK(res->status == 202); // the existing behaviour for an empty set is unchanged
+    REQUIRE(h.audit_log.size() == 2);
+    CHECK(h.audit_log[0].result == "attempted");
+    CHECK(detail_token(h.audit_log[0].detail, "targets") == "0");
+    CHECK(detail_token(h.audit_log[0].detail, "targets_sha256") == kEmptySetDigest);
+    CHECK(detail_token(h.audit_log[1].detail, "reached") == "0");
+}
+
+TEST_CASE("REST gs.push: a refused attempted row writes no outcome row and returns no push id",
+          "[pg][rest][guaranteed_state][push][5718]") {
+    RestGsHarness h;
+    h.push_targets = {"agent-a", "agent-b", "agent-c"};
+    h.on_audit = [&](const std::string& result) {
+        if (result == "attempted")
+            h.audit_succeeds = false;
+    };
+    auto res = h.sink.Post("/api/v1/guaranteed-state/push", R"({"full_sync":true})");
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
+    CHECK(res->body.find("push_id") == std::string::npos);
+    CHECK(h.guardian_push_calls == 0); // nothing was sent
+    REQUIRE(h.audit_log.size() == 1);
+    CHECK(h.audit_log[0].result == "attempted");
 }
 
 TEST_CASE("REST gs.push: a service-scoped token is still 403 with emit_verdicts set, and the "

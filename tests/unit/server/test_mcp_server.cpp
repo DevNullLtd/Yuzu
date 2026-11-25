@@ -7888,6 +7888,29 @@ TEST_CASE("MCP Guardian: delete_guardian_rule denies a service-scoped token",
     CHECK(ts.audit_log.back() == "mcp.delete_guardian_rule|denied");
 }
 
+// #5718 (G8-CO-B): what the real fan-out (server.cpp's guardian_push_fn_) does with the push-intent
+// hook, for the fakes below. It calls the hook ONCE with the resolved targets, before the first
+// send, and a false return means nothing was sent (kPushAuditRefused). A resolution failure (-1,
+// -2) is decided before the hook and never calls it, so it leaves no attempted row.
+namespace {
+int fake_push_fan_out(const yuzu::server::guardian::PushIntentFn& on_intent,
+                      const std::vector<std::string>& targets, int result) {
+    if (result >= 0 && on_intent && !on_intent(targets))
+        return yuzu::server::guardian::kPushAuditRefused;
+    return result;
+}
+
+// The value of ` key=` in an audit detail, up to the next space ("" when absent).
+std::string detail_token(const std::string& detail, const std::string& key) {
+    const std::string needle = " " + key + "=";
+    const auto at = detail.find(needle);
+    if (at == std::string::npos)
+        return {};
+    const auto from = at + needle.size();
+    return detail.substr(from, detail.find(' ', from) - from);
+}
+} // namespace
+
 TEST_CASE("MCP Guardian: push_guardian_rules fans out via the SAME GuardianPushFn "
           "closure REST uses, and is NOT idempotent — a second identical call "
           "dispatches again rather than no-op'ing",
@@ -7905,7 +7928,7 @@ TEST_CASE("MCP Guardian: push_guardian_rules fans out via the SAME GuardianPushF
     std::vector<std::pair<std::string, bool>> calls; // (scope, full_sync) per call
     std::vector<bool> emit_verdicts_per_call;        // #5718: the third argument, per call
     ts.guardian_push_fn_for_test = [&](const std::string& scope, bool full_sync,
-                                       bool emit_verdicts) -> int {
+                                       bool emit_verdicts, const yuzu::server::guardian::PushIntentFn&) -> int {
         ++call_count;
         calls.emplace_back(scope, full_sync);
         emit_verdicts_per_call.push_back(emit_verdicts);
@@ -7965,7 +7988,7 @@ TEST_CASE("MCP #5718: push_guardian_rules passes emit_verdicts and full_sync to 
     };
     std::vector<Seen> seen;
     ts.guardian_push_fn_for_test = [&](const std::string& scope, bool full_sync,
-                                       bool emit_verdicts) -> int {
+                                       bool emit_verdicts, const yuzu::server::guardian::PushIntentFn&) -> int {
         seen.push_back({scope, full_sync, emit_verdicts});
         return 2;
     };
@@ -8016,7 +8039,7 @@ TEST_CASE("MCP #5718: push_guardian_rules refuses a present, non-boolean emit_ve
     McpTestServer ts;
     ts.guaranteed_state_store_for_test = &store;
     int push_calls = 0;
-    ts.guardian_push_fn_for_test = [&](const std::string&, bool, bool) -> int {
+    ts.guardian_push_fn_for_test = [&](const std::string&, bool, bool, const yuzu::server::guardian::PushIntentFn&) -> int {
         ++push_calls;
         return 1;
     };
@@ -8059,7 +8082,7 @@ TEST_CASE("MCP #5718: push_guardian_rules refuses a present, non-string scope an
     ts.guaranteed_state_store_for_test = &store;
     int push_calls = 0;
     std::string last_scope = "<unset>";
-    ts.guardian_push_fn_for_test = [&](const std::string& scope, bool, bool) -> int {
+    ts.guardian_push_fn_for_test = [&](const std::string& scope, bool, bool, const yuzu::server::guardian::PushIntentFn&) -> int {
         ++push_calls;
         last_scope = scope;
         return 1;
@@ -8133,13 +8156,18 @@ TEST_CASE("MCP #5718: push_guardian_rules writes the attempted audit row before 
     // The push-family audit rows and their details, as they stand when the push function runs.
     std::vector<std::string> rows_at_push;
     std::vector<std::string> details_at_push;
-    ts.guardian_push_fn_for_test = [&](const std::string&, bool, bool) -> int {
+    // The resolved target set, deliberately not in sorted order.
+    const std::vector<std::string> targets{"agent-b", "agent-c", "agent-a"};
+    ts.guardian_push_fn_for_test = [&](const std::string&, bool, bool,
+                                       const yuzu::server::guardian::PushIntentFn& on_intent) -> int {
+        const int result = fake_push_fan_out(on_intent, targets, 5);
+        // The hook has run: this is the moment the first send would happen.
         for (std::size_t i = 0; i < ts.audit_log.size(); ++i)
             if (ts.audit_log[i].rfind("guaranteed_state.push|", 0) == 0) {
                 rows_at_push.push_back(ts.audit_log[i]);
                 details_at_push.push_back(ts.audit_details[i]);
             }
-        return 5;
+        return result;
     };
     ts.start("");
 
@@ -8160,8 +8188,16 @@ TEST_CASE("MCP #5718: push_guardian_rules writes the attempted audit row before 
         // At the moment the fan-out ran, exactly the attempted row existed, not yet the outcome.
         REQUIRE(rows_at_push.size() == 1);
         CHECK(rows_at_push[0] == "guaranteed_state.push|attempted");
-        CHECK(details_at_push[0] ==
-              "rules=1 full_sync=true scope=\"tag:role == \\\"printer\\\"\" " + tail);
+        const std::string base = "rules=1 full_sync=true scope=\"tag:role == \\\"printer\\\"\" " + tail;
+        // The attempted row records the INTENT: the push id, the resolved target count and the
+        // digest of the sorted ids (`printf 'agent-a\nagent-b\nagent-c\n' | sha256sum`), never an id.
+        const std::string attempted_push_id = detail_token(details_at_push[0], "push_id");
+        CHECK(attempted_push_id.rfind("push-", 0) == 0);
+        CHECK(attempted_push_id.size() == 5 + 32);
+        CHECK(details_at_push[0] == base + " push_id=" + attempted_push_id +
+                                        " targets=3 targets_sha256="
+                                        "c87a51148622a8731975c2a8aec2e4c0df5991d3653430087ea2ed99d72aa4d2");
+        CHECK(details_at_push[0].find("agent-") == std::string::npos); // no agent is named
 
         // In the finished log the attempted row precedes the outcome row.
         std::vector<std::string> family;
@@ -8174,9 +8210,77 @@ TEST_CASE("MCP #5718: push_guardian_rules writes the attempted audit row before 
         REQUIRE(family.size() == 2);
         CHECK(family[0] == "guaranteed_state.push|attempted");
         CHECK(family[1] == "guaranteed_state.push|success");
-        CHECK(family_details[1] ==
-              "rules=1 full_sync=true scope=\"tag:role == \\\"printer\\\"\" agents=5 " + tail);
+        // The outcome row repeats the id and adds reached= (the same number as agents=).
+        CHECK(family_details[1] == "rules=1 full_sync=true scope=\"tag:role == \\\"printer\\\"\" agents=5 " +
+                                       tail + " push_id=" + attempted_push_id + " reached=5");
+        // The payload carries the same id.
+        const auto payload = nlohmann::json::parse(
+            nlohmann::json::parse(res->body)["result"]["content"][0]["text"].get<std::string>());
+        CHECK(payload["push_id"] == attempted_push_id);
     }
+}
+
+TEST_CASE("MCP #5718: push_guardian_rules mints a distinct push id per call, and the digest does "
+          "not depend on the order the fan-out resolved the targets in",
+          "[pg][mcp][integration][guardian][5718]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_guardian_read_twins_pg_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    mcp_seed_rule(store, "r1", "rule-one");
+    McpTestServer ts;
+    ts.guaranteed_state_store_for_test = &store;
+    std::vector<std::string> targets;
+    ts.guardian_push_fn_for_test = [&](const std::string&, bool, bool,
+                                       const yuzu::server::guardian::PushIntentFn& on_intent) -> int {
+        return fake_push_fan_out(on_intent, targets, static_cast<int>(targets.size()));
+    };
+    ts.start("");
+    struct Seen {
+        std::string push_id;
+        std::string digest;
+        std::string count;
+        std::string payload_id;
+    };
+    const auto push_once = [&](int rpc_id) {
+        ts.audit_log.clear();
+        ts.audit_details.clear();
+        auto res = ts.call(R"({"jsonrpc":"2.0","method":"tools/call","id":)" +
+                           std::to_string(rpc_id) +
+                           R"(,"params":{"name":"push_guardian_rules","arguments":{}}})");
+        REQUIRE(res);
+        const auto body = nlohmann::json::parse(res->body);
+        REQUIRE(body.contains("result"));
+        Seen out;
+        for (std::size_t i = 0; i < ts.audit_log.size(); ++i)
+            if (ts.audit_log[i] == "guaranteed_state.push|attempted") {
+                out.push_id = detail_token(ts.audit_details[i], "push_id");
+                out.digest = detail_token(ts.audit_details[i], "targets_sha256");
+                out.count = detail_token(ts.audit_details[i], "targets");
+            }
+        out.payload_id = nlohmann::json::parse(body["result"]["content"][0]["text"].get<std::string>())
+                             ["push_id"].get<std::string>();
+        return out;
+    };
+
+    targets = {"agent-c", "agent-a", "agent-b"};
+    const auto first = push_once(301);
+    targets = {"agent-b", "agent-c", "agent-a"}; // the same set, another order
+    const auto second = push_once(302);
+    CHECK(first.count == "3");
+    CHECK(first.digest == "c87a51148622a8731975c2a8aec2e4c0df5991d3653430087ea2ed99d72aa4d2");
+    CHECK(second.digest == first.digest);
+    CHECK(first.push_id.rfind("push-", 0) == 0);
+    CHECK(second.push_id.rfind("push-", 0) == 0);
+    CHECK(first.push_id != second.push_id); // one id per push call
+    CHECK(first.payload_id == first.push_id);
+    CHECK(second.payload_id == second.push_id);
+
+    // An empty resolved set: targets=0 and the digest of the empty string; the push still runs.
+    targets = {};
+    const auto empty = push_once(303);
+    CHECK(empty.count == "0");
+    CHECK(empty.digest == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    CHECK(empty.payload_id == empty.push_id);
 }
 
 TEST_CASE("MCP #5718: push_guardian_rules refuses, with no fan-out, when the attempted audit row "
@@ -8189,10 +8293,13 @@ TEST_CASE("MCP #5718: push_guardian_rules refuses, with no fan-out, when the att
     McpTestServer ts;
     ts.guaranteed_state_store_for_test = &store;
     ts.audit_fail_action_result_ = "guaranteed_state.push|attempted";
-    int push_calls = 0;
-    ts.guardian_push_fn_for_test = [&](const std::string&, bool, bool) -> int {
-        ++push_calls;
-        return 1;
+    int push_calls = 0; // sends: counted only after the hook let the fan-out proceed
+    ts.guardian_push_fn_for_test = [&](const std::string&, bool, bool,
+                                       const yuzu::server::guardian::PushIntentFn& on_intent) -> int {
+        const int result = fake_push_fan_out(on_intent, {"agent-a"}, 1);
+        if (result >= 0)
+            ++push_calls;
+        return result;
     };
     ts.start("");
 
@@ -8233,9 +8340,12 @@ TEST_CASE("MCP #5718: push_guardian_rules still reports the dispatch, with audit
     ts.guaranteed_state_store_for_test = &store;
     ts.audit_fail_action_result_ = "guaranteed_state.push|success";
     int push_calls = 0;
-    ts.guardian_push_fn_for_test = [&](const std::string&, bool, bool) -> int {
-        ++push_calls;
-        return 3;
+    ts.guardian_push_fn_for_test = [&](const std::string&, bool, bool,
+                                       const yuzu::server::guardian::PushIntentFn& on_intent) -> int {
+        const int result = fake_push_fan_out(on_intent, {"agent-a", "agent-b", "agent-c"}, 3);
+        if (result >= 0)
+            ++push_calls;
+        return result;
     };
     ts.start("");
 
@@ -8264,8 +8374,8 @@ TEST_CASE("MCP #5718: push_guardian_rules still reports the dispatch, with audit
                                              "guaranteed_state.push|success"});
 }
 
-TEST_CASE("MCP #5718: push_guardian_rules answers an unparseable scope with attempted then the "
-          "unchanged denied row, and refuses bad arguments before any row",
+TEST_CASE("MCP #5718: push_guardian_rules answers an unresolvable scope or a degraded store with "
+          "only the denied row (carrying the push id), and refuses bad arguments before any row",
           "[pg][mcp][integration][guardian][5718]") {
     YUZU_REQUIRE_PG_DB_TPL(db, mcp_guardian_read_twins_pg_tpl);
     yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
@@ -8274,8 +8384,9 @@ TEST_CASE("MCP #5718: push_guardian_rules answers an unparseable scope with atte
     McpTestServer ts;
     ts.guaranteed_state_store_for_test = &store;
     int push_result = -1;
-    ts.guardian_push_fn_for_test = [&](const std::string&, bool, bool) -> int {
-        return push_result;
+    ts.guardian_push_fn_for_test = [&](const std::string&, bool, bool,
+                                       const yuzu::server::guardian::PushIntentFn& on_intent) -> int {
+        return fake_push_fan_out(on_intent, {"agent-a"}, push_result);
     };
     ts.start("");
     const auto family = [&ts] {
@@ -8294,13 +8405,34 @@ TEST_CASE("MCP #5718: push_guardian_rules answers an unparseable scope with atte
     auto body = nlohmann::json::parse(res->body);
     REQUIRE(body.contains("error"));
     CHECK(body["error"]["code"] == yuzu::server::mcp::kInvalidParams);
-    CHECK(family() == std::vector<std::string>{"guaranteed_state.push|attempted",
-                                               "guaranteed_state.push|denied"});
+    // The scope is refused while the targets are being resolved, before anything was about to be
+    // sent, so only the denied row is written (it carries the push id).
+    CHECK(family() == std::vector<std::string>{"guaranteed_state.push|denied"});
     std::string denied_detail;
     for (std::size_t i = 0; i < ts.audit_log.size(); ++i)
         if (ts.audit_log[i] == "guaranteed_state.push|denied")
             denied_detail = ts.audit_details[i];
-    CHECK(denied_detail == "invalid scope=\"((bad\"");
+    const std::string denied_push_id = detail_token(denied_detail, "push_id");
+    CHECK(denied_push_id.rfind("push-", 0) == 0);
+    CHECK(denied_detail == "invalid scope=\"((bad\" push_id=" + denied_push_id);
+
+    // -2 (a degraded store the push reads) is decided at the same point and reads the same way.
+    push_result = -2;
+    ts.audit_log.clear();
+    ts.audit_details.clear();
+    auto degraded = ts.call(
+        R"({"jsonrpc":"2.0","method":"tools/call","id":2201,"params":{"name":"push_guardian_rules",)"
+        R"("arguments":{"scope":"tag:a == \"b\""}}})");
+    REQUIRE(degraded);
+    CHECK(family() == std::vector<std::string>{"guaranteed_state.push|denied"});
+    for (std::size_t i = 0; i < ts.audit_log.size(); ++i)
+        if (ts.audit_log[i] == "guaranteed_state.push|denied") {
+            const auto id = detail_token(ts.audit_details[i], "push_id");
+            CHECK(id.rfind("push-", 0) == 0);
+            CHECK(id != denied_push_id); // a new push, a new id
+            CHECK(ts.audit_details[i] ==
+                  "store degraded scope=\"tag:a == \\\"b\\\"\" push_id=" + id);
+        }
 
     // -32602 on a bad argument is decided before any row is written (documented behaviour).
     ts.audit_log.clear();
@@ -8313,8 +8445,8 @@ TEST_CASE("MCP #5718: push_guardian_rules answers an unparseable scope with atte
     CHECK(family().empty());
 }
 
-TEST_CASE("MCP #5718: push_guardian_rules echoes emit_verdicts in the payload and ends the audit "
-          "detail with it",
+TEST_CASE("MCP #5718: push_guardian_rules echoes emit_verdicts in the payload and keeps it before "
+          "the push id in the audit detail",
           "[pg][mcp][integration][guardian][5718]") {
     YUZU_REQUIRE_PG_DB_TPL(db, mcp_guardian_read_twins_pg_tpl);
     yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
@@ -8322,7 +8454,7 @@ TEST_CASE("MCP #5718: push_guardian_rules echoes emit_verdicts in the payload an
     mcp_seed_rule(store, "r1", "rule-one");
     McpTestServer ts;
     ts.guaranteed_state_store_for_test = &store;
-    ts.guardian_push_fn_for_test = [](const std::string&, bool, bool) -> int { return 3; };
+    ts.guardian_push_fn_for_test = [](const std::string&, bool, bool, const yuzu::server::guardian::PushIntentFn&) -> int { return 3; };
     ts.start("");
 
     for (const bool flag : {true, false}) {
@@ -8352,7 +8484,9 @@ TEST_CASE("MCP #5718: push_guardian_rules echoes emit_verdicts in the payload an
         const std::string suffix = std::string(" emit_verdicts=") + (flag ? "true" : "false");
         REQUIRE(detail.size() > suffix.size());
         // At the END, after agents=<N>, so the existing prefix is unchanged for SIEM parsers.
-        CHECK(detail.ends_with(" agents=3" + suffix));
+        CHECK(detail.find(" agents=3" + suffix + " push_id=push-") != std::string::npos);
+        // The new keys follow, in order: push_id=, then reached= (the same number as agents=).
+        CHECK(detail.ends_with(" reached=3"));
         CHECK(detail.rfind("rules=1 full_sync=true scope=\"tag:role == \\\"printer\\\"\"", 0) == 0);
     }
 }
@@ -8370,7 +8504,7 @@ TEST_CASE("MCP #5718: push_guardian_rules carries the Spark-only note in the pay
     mcp_seed_rule(store, "r1", "rule-one");
     McpTestServer ts;
     ts.guaranteed_state_store_for_test = &store;
-    ts.guardian_push_fn_for_test = [](const std::string&, bool, bool) -> int { return 3; };
+    ts.guardian_push_fn_for_test = [](const std::string&, bool, bool, const yuzu::server::guardian::PushIntentFn&) -> int { return 3; };
     ts.start("");
 
     for (const bool flag : {true, false}) {
@@ -8419,6 +8553,13 @@ TEST_CASE("MCP #5718: push_guardian_rules advertises emit_verdicts in both schem
     REQUIRE(out["properties"].contains("emit_verdicts"));
     CHECK(out["properties"]["emit_verdicts"]["type"] == "boolean");
     const auto required = out["required"].dump();
+    // #5718 (G8-CO-B): the push id is always present, so it is typed and required.
+    REQUIRE(out["properties"].contains("push_id"));
+    CHECK(out["properties"]["push_id"]["type"] == "string");
+    CHECK(required.find("\"push_id\"") != std::string::npos);
+    CHECK(out["properties"]["push_id"]["description"].get<std::string>().find(
+              "attempted row with no closing row for the same id means the server stopped before "
+              "the outcome was written") != std::string::npos);
     CHECK(required.find("\"emit_verdicts\"") != std::string::npos);
     CHECK(required.find("\"full_sync\"") != std::string::npos);
     // The additive `note` (flagged pushes only) is declared and OPTIONAL: a `required` entry
@@ -8510,6 +8651,17 @@ TEST_CASE("MCP #5718: push_guardian_rules advertises emit_verdicts in both schem
     CHECK(desc.find("accept idempotently") == std::string::npos);
     // The empty-result rule, the terminal-error rule and the chaining rule.
     CHECK(desc.find("agents: 0 means nothing was dispatched") != std::string::npos);
+    // The audit correlation (#5718, G8-CO-B): INTENT recorded by the attempted row, not a
+    // delivery receipt, and the recovery rule for an attempted row with no closing row.
+    CHECK(desc.find("its attempted row records the intended target set (a count and a SHA-256 "
+                    "digest, not agent names)") != std::string::npos);
+    CHECK(desc.find("closing row records reached, the same number as agents") !=
+          std::string::npos);
+    CHECK(desc.find("treat every agent in the intended set as possibly reached") !=
+          std::string::npos);
+    CHECK(desc.find("send the push again (an agent that already holds the rule set is left in "
+                    "the same state, but emit_verdicts sends a fresh burst every time)") !=
+          std::string::npos);
     CHECK(desc.find("-32602 is terminal") != std::string::npos);
     CHECK(desc.find("raise_guardian_policy_generation") != std::string::npos);
     CHECK(desc.find("then send a full_sync push with emit_verdicts") != std::string::npos);
@@ -8526,7 +8678,7 @@ TEST_CASE("MCP #5718: push_guardian_rules with emit_verdicts is still denied to 
     McpTestServer ts;
     ts.mock_token_scope_service = "printers";
     bool push_called = false;
-    ts.guardian_push_fn_for_test = [&](const std::string&, bool, bool) -> int {
+    ts.guardian_push_fn_for_test = [&](const std::string&, bool, bool, const yuzu::server::guardian::PushIntentFn&) -> int {
         push_called = true;
         return 0;
     };
@@ -8552,7 +8704,7 @@ TEST_CASE("MCP Guardian: push_guardian_rules maps the degraded-store sentinel to
     mcp_seed_rule(store, "r1", "rule-one");
     McpTestServer ts;
     ts.guaranteed_state_store_for_test = &store;
-    ts.guardian_push_fn_for_test = [](const std::string&, bool, bool) -> int { return -2; };
+    ts.guardian_push_fn_for_test = [](const std::string&, bool, bool, const yuzu::server::guardian::PushIntentFn&) -> int { return -2; };
     ts.start("");
 
     auto res = ts.call(
@@ -8579,7 +8731,7 @@ TEST_CASE("MCP Guardian: push_guardian_rules denies a service-scoped token",
     McpTestServer ts;
     ts.mock_token_scope_service = "printers";
     bool push_called = false;
-    ts.guardian_push_fn_for_test = [&](const std::string&, bool, bool) -> int {
+    ts.guardian_push_fn_for_test = [&](const std::string&, bool, bool, const yuzu::server::guardian::PushIntentFn&) -> int {
         push_called = true;
         return 0;
     };

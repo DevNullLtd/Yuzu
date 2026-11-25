@@ -17,6 +17,7 @@
 
 #include "guaranteed_state.pb.h"
 #include "guaranteed_state_store.hpp"  // GuaranteedStateRuleRow
+#include "guardian_push_intent.hpp"     // PushIntentFn, mint_push_id, push_targets_digest (#5718)
 #include "guardian_rule_bundle.hpp"     // Bundle, BundleLoadError, make_bundle
 
 namespace yuzu {

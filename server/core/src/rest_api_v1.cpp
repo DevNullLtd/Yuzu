@@ -2529,7 +2529,7 @@ const std::string& openapi_spec() {
 )json"
         R"json(
     "/guaranteed-state/push": {
-      "post": {"operationId": "postGuaranteedStatePush", "summary": "Queue a Guaranteed State rule push to agents", "tags": ["Guaranteed State"], "description": "Requires GuaranteedState:Push. Returns 202 Accepted — agent delivery is asynchronous. The server resolves the scope and delivers each in-scope agent a per-agent filtered rule set (os_target + scope_expr).", "requestBody": {"content": {"application/json": {"schema": {"type": "object", "properties": {"scope": {"type": "string", "description": "Scope DSL selector (empty = all agents)"}, "full_sync": {"type": "boolean", "default": false, "description": "true replaces the agent's rule set; false merges and does not retry a still-unresolved rule the push omits"}, "emit_verdicts": {"type": "boolean", "default": false, "description": "true asks each agent that receives this push for a fresh verdict from every healthy rule the push would otherwise leave untouched, so a server census row lost with the server's state is written again. Effective only on agents that run the Spark detection path, which no released agent does today; other agents ignore it. It costs about one event per healthy rule per agent, is never sent automatically, and is meant to be sent once rather than in a loop. The server does not pace the burst; send about 1,000 agents per push (an estimate; scope by tag) and watch the ingest signals in the Guaranteed State manual, section Cost and pacing. Read the result with GET /guaranteed-state/rules/{rule_id}/status. A value that is present and not a boolean is refused with 400."}}}}}}, "responses": {"202": {"description": "Push queued", "content": {"application/json": {"schema": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"type": "object", "properties": {"queued": {"type": "boolean", "enum": [true]}, "rules": {"type": "integer", "description": "Rule count in the store at push time."}, "agents": {"type": "integer", "description": "Agents the push was dispatched to, not a delivery receipt and not a count of agents that honoured the request; 0 when nothing was dispatched."}, "scope": {"type": "string", "description": "The scope expression echoed from the request; empty when none was sent."}, "full_sync": {"type": "boolean", "description": "The full_sync value the push used."}, "emit_verdicts": {"type": "boolean", "description": "The emit_verdicts value the push used."}, "note": {"type": "string", "description": "Present only when emit_verdicts was true: agents counts dispatches, not honoured requests, because an agent that does not run the Spark detection path (every released agent today) ignores emit_verdicts. Verify per rule with the rule-status route."}}, "required": ["queued", "rules", "agents", "scope", "full_sync", "emit_verdicts"]}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}}}}}, "400": {"description": "Invalid JSON body, an unparseable scope expression, or a scope that is present and not a string, or a full_sync or emit_verdicts that is present and not a boolean"}, "401": {"description": "MFA step-up required (stale/absent proof) — see meta.challenge_url"}, "403": {"description": "Service-scoped API token — a full_sync push is fleet-wide by nature and cannot be confined to the token's service; the single most severe instance of this confinement-gap class on this branch."}, "503": {"description": "Refused with nothing dispatched, for one of two causes, both retryable (standard error envelope, retry_after_ms 5000). Either a store the push depends on is degraded or unreachable (guaranteed-state, Baseline, tag, custom-property or management-group), and the push is refused rather than fanned out empty; or the audit log is unavailable (message: audit log unavailable; the change was not made), the attempted audit row could not be stored, and the response carries the header Sec-Audit-Failed: true"}}}
+      "post": {"operationId": "postGuaranteedStatePush", "summary": "Queue a Guaranteed State rule push to agents", "tags": ["Guaranteed State"], "description": "Requires GuaranteedState:Push. Returns 202 Accepted — agent delivery is asynchronous. The server resolves the scope and delivers each in-scope agent a per-agent filtered rule set (os_target + scope_expr).", "requestBody": {"content": {"application/json": {"schema": {"type": "object", "properties": {"scope": {"type": "string", "description": "Scope DSL selector (empty = all agents)"}, "full_sync": {"type": "boolean", "default": false, "description": "true replaces the agent's rule set; false merges and does not retry a still-unresolved rule the push omits"}, "emit_verdicts": {"type": "boolean", "default": false, "description": "true asks each agent that receives this push for a fresh verdict from every healthy rule the push would otherwise leave untouched, so a server census row lost with the server's state is written again. Effective only on agents that run the Spark detection path, which no released agent does today; other agents ignore it. It costs about one event per healthy rule per agent, is never sent automatically, and is meant to be sent once rather than in a loop. The server does not pace the burst; send about 1,000 agents per push (an estimate; scope by tag) and watch the ingest signals in the Guaranteed State manual, section Cost and pacing. Read the result with GET /guaranteed-state/rules/{rule_id}/status. A value that is present and not a boolean is refused with 400."}}}}}}, "responses": {"202": {"description": "Push queued", "content": {"application/json": {"schema": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"type": "object", "properties": {"queued": {"type": "boolean", "enum": [true]}, "rules": {"type": "integer", "description": "Rule count in the store at push time."}, "agents": {"type": "integer", "description": "Agents the push was dispatched to, not a delivery receipt and not a count of agents that honoured the request; 0 when nothing was dispatched."}, "scope": {"type": "string", "description": "The scope expression echoed from the request; empty when none was sent."}, "full_sync": {"type": "boolean", "description": "The full_sync value the push used."}, "emit_verdicts": {"type": "boolean", "description": "The emit_verdicts value the push used."}, "push_id": {"type": "string", "description": "Opaque id of this push, also written to its audit rows as push_id=. The attempted row records the intended target set (targets=, a count, and targets_sha256=, a SHA-256 digest of the sorted agent ids; no agent is named) and the closing success row records reached=, the same number as agents. An attempted row with no closing row for the same push_id means the server stopped before the outcome was written: treat every agent in the intended set as possibly reached and send the push again (an agent that already holds the pushed rule set is left in the same state, but a push with emit_verdicts sends a fresh verdict burst every time). Neither the digest nor reached is a delivery receipt."}, "note": {"type": "string", "description": "Present only when emit_verdicts was true: agents counts dispatches, not honoured requests, because an agent that does not run the Spark detection path (every released agent today) ignores emit_verdicts. Verify per rule with the rule-status route."}}, "required": ["queued", "rules", "agents", "scope", "full_sync", "emit_verdicts", "push_id"]}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}}}}}, "400": {"description": "Invalid JSON body, an unparseable scope expression, or a scope that is present and not a string, or a full_sync or emit_verdicts that is present and not a boolean"}, "401": {"description": "MFA step-up required (stale/absent proof) — see meta.challenge_url"}, "403": {"description": "Service-scoped API token — a full_sync push is fleet-wide by nature and cannot be confined to the token's service; the single most severe instance of this confinement-gap class on this branch."}, "503": {"description": "Refused with nothing dispatched, for one of three causes, all retryable (standard error envelope, retry_after_ms 5000). Either a store the push depends on is degraded or unreachable (guaranteed-state, Baseline, tag, custom-property or management-group), and the push is refused rather than fanned out empty; or the push id or the target digest could not be produced (a failed random source or digest provider); or the audit log is unavailable (message: audit log unavailable; the change was not made), the attempted audit row could not be stored, and the response carries the header Sec-Audit-Failed: true"}}}
     })json"
         // Split here (MSVC C2026 16,380-byte cap): keeps the segment above under the
         // 16,000-byte working ceiling. Byte-identical emit, as for the split above.
@@ -19266,23 +19266,61 @@ void RestApiV1::register_routes(
         // dispatch isn't wired (tests) — degrade to ack-only with agents=0. target_id is
         // left empty: the scope is a fleet-level selector, not an entity id, so it goes
         // in `detail` to preserve the SIEM join semantics.
+        // #5718 (G8-CO-B): one push id per operator push, shared by the attempted row, the
+        // outcome row and the 202 body (guardian_push_intent.hpp states what it does and does not
+        // prove). Minted after the arguments are accepted: a request refused above carries no
+        // id. A failed CSPRNG refuses the push, it never falls back to a weaker id.
+        const auto minted_push_id = guardian::mint_push_id();
+        if (!minted_push_id) {
+            res.status = 503;
+            res.set_content(detail::a4_error(res, "push id unavailable; nothing was sent",
+                                             {.retry_after_ms = 5000}),
+                            "application/json");
+            audit_fn(req, "guaranteed_state.push", "denied", "GuaranteedState", "",
+                     "push id unavailable");
+            return;
+        }
+        const std::string& push_id = *minted_push_id;
+        const std::string push_id_suffix = " push_id=" + push_id;
         int pushed = 0;
         if (guardian_push_fn) {
             // #5718: "no audit row, no mutation", the posture of the sibling policy-generation
             // raise route below. The fan-out is a fleet-wide dispatch that cannot be taken back,
             // so the `attempted` row is written first and a failure to store it refuses the push
             // (503, Sec-Audit-Failed, nothing dispatched). The outcome row below follows it; losing
-            // that one leaves this row standing, which reads as "started, outcome unknown". A
-            // fan-out that then answers -1/-2 leaves attempted + the unchanged denied row.
-            // Arguments refused above write only their denied row and never reach this point.
-            if (!detail::audit_attempted(
+            // that one leaves this row standing, which reads as "started, outcome unknown".
+            //
+            // The row is written from inside the fan-out, through `on_intent`, because the target
+            // set is resolved there: the fan-out calls it once with the list it is about to send
+            // to (after every read the push depends on, before the first send), and the row
+            // carries that list's count and digest next to the push id. An answer of -1 or -2 is
+            // decided before that point, so it leaves only the denied row below (nothing was about
+            // to be sent). Arguments refused above write only their denied row too.
+            const auto on_intent = [&](const std::vector<std::string>& targets) -> bool {
+                const auto digest = guardian::push_targets_digest(targets);
+                if (!digest) {
+                    res.status = 503;
+                    res.set_content(
+                        detail::a4_error(res, "target digest unavailable; nothing was sent",
+                                         {.retry_after_ms = 5000}),
+                        "application/json");
+                    audit_fn(req, "guaranteed_state.push", "denied", "GuaranteedState", "",
+                             "target digest unavailable" + push_id_suffix);
+                    return false;
+                }
+                return detail::audit_attempted(
                     audit_fn, req, res, "guaranteed_state.push", "GuaranteedState", "",
                     "rules=" + std::to_string(rule_count) + " full_sync=" +
                         (full_sync ? "true" : "false") + " scope=\"" +
                         sanitize_audit_string(scope) +
-                        "\" emit_verdicts=" + (emit_verdicts ? "true" : "false")))
+                        "\" emit_verdicts=" + (emit_verdicts ? "true" : "false") +
+                        push_id_suffix + " targets=" + std::to_string(targets.size()) +
+                        " targets_sha256=" + *digest);
+            };
+            pushed = guardian_push_fn(scope, full_sync, emit_verdicts, on_intent);
+            // The hook refused: it has already written the 503 and nothing was sent.
+            if (pushed == guardian::kPushAuditRefused)
                 return;
-            pushed = guardian_push_fn(scope, full_sync, emit_verdicts);
             // -2 is the ADR-0038 degraded-store sentinel (distinct from -1's
             // "unparseable scope") — a guaranteed-state read degrade must render
             // 503, never the misleading 400 "invalid scope expression".
@@ -19300,22 +19338,29 @@ void RestApiV1::register_routes(
                                      {.retry_after_ms = 5000}),
                     "application/json");
                 audit_fn(req, "guaranteed_state.push", "denied", "GuaranteedState", "",
-                         "store degraded scope=\"" + sanitize_audit_string(scope) + "\"");
+                         "store degraded scope=\"" + sanitize_audit_string(scope) + "\"" +
+                             push_id_suffix);
                 return;
             }
             if (pushed < 0) {
                 res.status = 400;
                 res.set_content(detail::a4_error(res, "invalid scope expression"), "application/json");
                 audit_fn(req, "guaranteed_state.push", "denied", "GuaranteedState", "",
-                         "invalid scope=\"" + sanitize_audit_string(scope) + "\"");
+                         "invalid scope=\"" + sanitize_audit_string(scope) + "\"" +
+                             push_id_suffix);
                 return;
             }
         }
+        // `reached` is the same number as `agents` below: the targets the fan-out handed to its
+        // send path (a direct agent's stream write succeeded, or a gateway agent's command was
+        // queued for the gateway forwarder). It is not a count of agents that received or
+        // honoured the push.
         audit_fn(req, "guaranteed_state.push", "success", "GuaranteedState", "",
                  "rules=" + std::to_string(rule_count) + " full_sync=" +
                      (full_sync ? "true" : "false") + " scope=\"" + sanitize_audit_string(scope) +
                      "\" agents=" + std::to_string(pushed) +
-                     " emit_verdicts=" + (emit_verdicts ? "true" : "false"));
+                     " emit_verdicts=" + (emit_verdicts ? "true" : "false") + push_id_suffix +
+                     " reached=" + std::to_string(pushed));
         res.status = 202;
         JObj push_result;
         push_result.add("queued", true)
@@ -19323,7 +19368,8 @@ void RestApiV1::register_routes(
             .add("agents", static_cast<int64_t>(pushed))
             .add("scope", scope)
             .add("full_sync", full_sync)
-            .add("emit_verdicts", emit_verdicts);
+            .add("emit_verdicts", emit_verdicts)
+            .add("push_id", push_id);
         // Additive and present only for a flagged push: `agents` counts dispatches, and no
         // released agent honours the flag (guardian_push_builder.hpp).
         if (emit_verdicts)

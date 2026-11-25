@@ -207,10 +207,12 @@ Invariants over the WIRING (server.cpp):
      comes BEFORE the generation read (`current_policy_generation(`): an invalid-scope push must
      not withhold in-flight reconciles, and the fan-out order stays safe.
      The callable handed to `GuardianRoutes` is pinned too: it is exactly
-     `guardian_push_fn_ ? guardian_push_fn_(scope, full_sync, false) : -1`, so an unwired push reads as
+     `guardian_push_fn_ ? guardian_push_fn_(scope, full_sync, false, {}) : -1`, so an unwired push reads as
      -1 ("not wired or failed") and never as -2 ("a store read degraded"). The third argument is the
      PLAIN literal `false` (#5718): a Baseline deploy or delete can never ask an agent for verdicts,
      so `true` or any identifier there is red. (The gate strips comments, so the literal must be code.)
+     The fourth argument is the empty push-intent hook `{}` (#5718, G8-CO-B): a Baseline deploy or
+     delete writes no attempted audit row and carries no push id.
   ab. The `emit_verdicts` flag (#5718) reaches the wire through ONE builder call. The
      `guardian_push_fn_` lambda declares `bool emit_verdicts`, calls `guardian::build_operator_push(`
      exactly once with its arguments ending `full_sync, generation, emit_verdicts, &metrics_`, never
@@ -1036,6 +1038,28 @@ def problems(src):
             out.append("guardian_push_fn_ no longer names yuzu_server_guardian_pushes_dispatched_total exactly once: "
                        "a flagged push counts only as census_resync, never also under another reason (ab)")
 
+    # (ab, #5718 G8-CO-B) the push-intent hook: the operator route's `attempted` audit row is written from
+    # inside the fan-out, from the resolved target list, ONCE and BEFORE the first send; a refused row sends
+    # nothing. Extend that call, never write the row elsewhere or after the send loop.
+    if push_body is not None:
+        hook = list(re.finditer(r"\bif ?\( ?on_intent ?&& ?! ?on_intent\( ?targets ?\) ?\) ?(?:\{ ?)?"
+                                r"return guardian::kPushAuditRefused ?; ?(?:\} ?)?", push_body))
+        if len(hook) != 1 or len(re.findall(r"\bon_intent\b", push_body)) != 2:
+            out.append("guardian_push_fn_ no longer calls the push-intent hook exactly once as "
+                       "`if (on_intent && !on_intent(targets)) return guardian::kPushAuditRefused;` (ab)")
+        else:
+            at = hook[0].start()
+            send = re.search(r"\bsend_system_reserved\(", push_body)
+            build = re.search(r"\bguardian::build_operator_push\(", push_body)
+            scopes = re.search(r"\bguardian::preflight_rule_scopes\(", push_body)
+            if not (send and build and scopes and scopes.start() < at < build.start() < send.start()):
+                out.append("the push-intent hook no longer runs after the rule-scope preflight and BEFORE the "
+                           "first build_operator_push / send_system_reserved: the attempted audit row would "
+                           "not precede the send (ab)")
+            if push_body[:at].count("{") - push_body[:at].count("}") != 1:
+                out.append("the push-intent hook is nested inside a branch or loop: it must run once, on every "
+                           "path that reaches the send loop (ab)")
+
     # (ac) the closed `reason` set is pre-seeded to 0 by one loop.
     seeds = [m.start() for m in re.finditer(
         r"\bfor ?\( ?(?:const )?(?:auto ?&?|char ?\*) ?(\w+) ?: ?guardian::kGuardianPushDispatchReasons ?\) ?\{? ?"
@@ -1087,12 +1111,12 @@ def problems(src):
     # (y) the dashboard (GuardianRoutes) push callable reports "push not wired" as -1, never -2: -2
     # means "a store read degraded", and the routes audit and toast the two differently.
     dash = re.findall(r"\[this\] ?\( ?const std::string& scope, ?bool full_sync ?\) ?-> ?int ?\{ ?"
-                      r"return guardian_push_fn_ ?\? ?guardian_push_fn_\( ?scope, ?full_sync, ?false ?\) ?: ?-1 ?; ?\}", t)
+                      r"return guardian_push_fn_ ?\? ?guardian_push_fn_\( ?scope, ?full_sync, ?false, ?\{ ?\} ?\) ?: ?-1 ?; ?\}", t)
     if len(dash) != 1:
         out.append("the GuardianRoutes push callable is no longer exactly "
-                   "`[this](scope, full_sync) -> int { return guardian_push_fn_ ? guardian_push_fn_(scope, full_sync, false) : -1; }` "
-                   "(the third argument must be the plain literal false) (y)")
-    if re.search(r"guardian_push_fn_\( ?scope, ?full_sync(?:, ?\w+)? ?\) ?: ?-2", t):
+                   "`[this](scope, full_sync) -> int { return guardian_push_fn_ ? guardian_push_fn_(scope, full_sync, false, {}) : -1; }` "
+                   "(the third argument must be the plain literal false, the fourth the empty hook {}) (y)")
+    if re.search(r"guardian_push_fn_\( ?scope, ?full_sync(?:, ?[^)]*)? ?\) ?: ?-2", t):
         out.append("a push callable returns -2 (a degraded store read) when guardian_push_fn_ is unset: "
                    "unset must be -1 (y)")
 
@@ -1584,20 +1608,20 @@ MUTATIONS += [
      _sub('metrics_.counter("yuzu_server_guardian_reconcile_exceptions_total");',
           'if (false) metrics_.counter("yuzu_server_guardian_reconcile_exceptions_total");'), "(x)"),
     ("dashboard push callable reports an unwired push as -2",
-     _wsub("guardian_push_fn_ ? guardian_push_fn_(scope, full_sync, false) : -1;",
-           "guardian_push_fn_ ? guardian_push_fn_(scope, full_sync, false) : -2;"), "(y)"),
+     _wsub("guardian_push_fn_ ? guardian_push_fn_(scope, full_sync, false, {}) : -1;",
+           "guardian_push_fn_ ? guardian_push_fn_(scope, full_sync, false, {}) : -2;"), "(y)"),
     ("dashboard push callable no longer falls back when unwired",
-     _wsub("guardian_push_fn_ ? guardian_push_fn_(scope, full_sync, false) : -1;",
-           "guardian_push_fn_(scope, full_sync, false);"), "(y)"),
+     _wsub("guardian_push_fn_ ? guardian_push_fn_(scope, full_sync, false, {}) : -1;",
+           "guardian_push_fn_(scope, full_sync, false, {});"), "(y)"),
     # #5718: no dashboard path can set the flag.
     ("dashboard push callable passes true for emit_verdicts",
-     _wsub("guardian_push_fn_ ? guardian_push_fn_(scope, full_sync, false) : -1;",
-           "guardian_push_fn_ ? guardian_push_fn_(scope, full_sync, true) : -1;"), "(y)"),
+     _wsub("guardian_push_fn_ ? guardian_push_fn_(scope, full_sync, false, {}) : -1;",
+           "guardian_push_fn_ ? guardian_push_fn_(scope, full_sync, true, {}) : -1;"), "(y)"),
     ("dashboard push callable passes an identifier for emit_verdicts",
-     _wsub("guardian_push_fn_ ? guardian_push_fn_(scope, full_sync, false) : -1;",
-           "guardian_push_fn_ ? guardian_push_fn_(scope, full_sync, full_sync) : -1;"), "(y)"),
+     _wsub("guardian_push_fn_ ? guardian_push_fn_(scope, full_sync, false, {}) : -1;",
+           "guardian_push_fn_ ? guardian_push_fn_(scope, full_sync, full_sync, {}) : -1;"), "(y)"),
     ("dashboard push callable drops the emit_verdicts argument",
-     _wsub("guardian_push_fn_ ? guardian_push_fn_(scope, full_sync, false) : -1;",
+     _wsub("guardian_push_fn_ ? guardian_push_fn_(scope, full_sync, false, {}) : -1;",
            "guardian_push_fn_ ? guardian_push_fn_(scope, full_sync) : -1;"), "(y)"),
     # (p)/(y) the fan-out
     ("push fan-out stops dropping the caches", _sub(PUSH_ANCHOR, "                const auto now_s"), "(p)"),
@@ -1645,7 +1669,17 @@ MUTATIONS += [
             "++sent; (void)guardian::build_operator_push(rules, agent_os, nullptr, full_sync, generation, emit_verdicts, &metrics_);"),
      "(ab)"),
     ("push fan-out lambda stops declaring emit_verdicts",
-     _resub(r"bool emit_verdicts\) -> int \{", "bool other_flag) -> int {"), "(ab)"),
+     _resub(r"bool emit_verdicts,\s*const guardian::PushIntentFn& on_intent\) -> int \{",
+            "bool other_flag, const guardian::PushIntentFn& on_intent) -> int {"), "(ab)"),
+    ("push-intent hook removed from the fan-out",
+     _resub(r"if \(on_intent && !on_intent\(targets\)\)\s*return guardian::kPushAuditRefused;", "(void)0;"), "(ab)"),
+    ("push-intent hook no longer refuses with kPushAuditRefused",
+     _resub(r"return guardian::kPushAuditRefused;", "(void)0;"), "(ab)"),
+    ("push-intent hook handed a different list than the one the loop sends to",
+     _resub(r"!on_intent\(targets\)", "!on_intent(std::vector<std::string>{})"), "(ab)"),
+    ("push-intent hook moved into the per-agent send loop",
+     _resub(r"if \(on_intent && !on_intent\(targets\)\)\s*return guardian::kPushAuditRefused;(.*?)for \(const auto& aid : targets\) \{",
+            r"\1for (const auto& aid : targets) { if (on_intent && !on_intent(targets)) return guardian::kPushAuditRefused;"), "(ab)"),
     ("pushes_dispatched pre-seed loop removed", _resub(_PUSH_REASON_SEED, "(void)0;"), "(ac)"),
     ("pushes_dispatched pre-seed loop under if (false)",
      _resub("(" + _PUSH_REASON_SEED + ")", r"if (false) \1"), "(ac)"),

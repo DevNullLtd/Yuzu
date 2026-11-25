@@ -1,18 +1,24 @@
 #include "guardian_push_builder.hpp"
 
+#include "guardian_push_intent.hpp" // mint_push_id / push_targets_digest (defined at the end)
+
 #include "guardian_rule_spec.hpp" // dangerous_enforce_in_spec (H1 push backstop)
 #include "mcp_jsonrpc.hpp"        // json_exceeds_depth / kMcpMaxJsonDepth (depth guard)
+#include "sha256_hex.hpp"        // the checked SHA-256 (nullopt on a provider failure)
 #include "yuzu/metrics.hpp"
 
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <exception>
 #include <mutex>
+#include <optional>
 #include <utility>
 
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
 #include <yuzu/log_token.hpp> // log_id_token / log_key_token
+#include <yuzu/server/auth.hpp> // AuthManager::random_bytes / bytes_to_hex (the push id)
 
 namespace yuzu::server::guardian {
 
@@ -329,6 +335,32 @@ build_operator_push(const std::vector<GuaranteedStateRuleRow>& rules, std::strin
     auto push = build_agent_push(rules, agent_os, in_scope, full_sync, generation, metrics);
     push.set_emit_verdicts(emit_verdicts);
     return push;
+}
+
+std::optional<std::string> mint_push_id() {
+    try {
+        // The same CSPRNG helper that mints the per-agent `__guard__-push-` command id suffix in
+        // server.cpp; random_bytes throws when the RNG fails, which is a refusal here, never a
+        // fallback to a clock or a counter.
+        return "push-" + auth::AuthManager::bytes_to_hex(auth::AuthManager::random_bytes(16));
+    } catch (const std::exception&) {
+        return std::nullopt;
+    }
+}
+
+std::optional<std::string> push_targets_digest(std::vector<std::string> ids) {
+    // std::string's operator< is char_traits<char>::compare, an unsigned bytewise comparison.
+    std::sort(ids.begin(), ids.end());
+    std::string canonical;
+    std::size_t bytes = 0;
+    for (const auto& id : ids)
+        bytes += id.size() + 1;
+    canonical.reserve(bytes);
+    for (const auto& id : ids) {
+        canonical += id;
+        canonical += '\n';
+    }
+    return sha256_hex(canonical);
 }
 
 } // namespace yuzu::server::guardian

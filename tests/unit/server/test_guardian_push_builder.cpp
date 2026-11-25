@@ -14,6 +14,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <functional>
@@ -888,4 +889,70 @@ TEST_CASE("push_dispatch_reason: two labels, all within the closed three-entry s
     CHECK(set.count(resync) == 1);
     CHECK(set.count(change) == 1);
     CHECK(set.count("reconcile") == 1);  // the heartbeat reconcile's label (guardian_reconcile_flow.hpp)
+}
+
+// ---- #5718 (G8-CO-B): the push id and the target digest of the attempted audit row ------------
+
+TEST_CASE("mint_push_id: push- plus 32 lowercase hex characters, never repeated",
+          "[guardian_push_builder][5718][push_id]") {
+    std::unordered_set<std::string> seen;
+    for (int i = 0; i < 2000; ++i) {
+        const auto id = guardian::mint_push_id();
+        REQUIRE(id.has_value());
+        CHECK(id->size() == 5 + 32);
+        CHECK(id->rfind("push-", 0) == 0);
+        CHECK(id->find_first_not_of("0123456789abcdef", 5) == std::string::npos);
+        seen.insert(*id);
+    }
+    CHECK(seen.size() == 2000); // 128 random bits: a repeat means the id is not random
+}
+
+// The expected values below were produced by `sha256sum` on the exact byte strings named in each
+// comment, never by calling the helper under test.
+TEST_CASE("push_targets_digest: SHA-256 over the sorted ids, each followed by one newline",
+          "[guardian_push_builder][5718][push_id]") {
+    SECTION("the empty set digests the empty string") {
+        // printf '' | sha256sum
+        CHECK(guardian::push_targets_digest({}) ==
+              "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    }
+    SECTION("one id") {
+        // printf 'agent-a\n' | sha256sum
+        CHECK(guardian::push_targets_digest({"agent-a"}) ==
+              "007f1e3f44e70c179c02aac79ead917659ea4d8bd41347f8bfeaebb6ba3ebcb6");
+    }
+    SECTION("three ids, in any input order") {
+        // printf 'agent-a\nagent-b\nagent-c\n' | sha256sum
+        const char* expected = "c87a51148622a8731975c2a8aec2e4c0df5991d3653430087ea2ed99d72aa4d2";
+        std::vector<std::string> ids = {"agent-a", "agent-b", "agent-c"};
+        std::sort(ids.begin(), ids.end());
+        do {
+            INFO(ids[0] << ' ' << ids[1] << ' ' << ids[2]);
+            CHECK(guardian::push_targets_digest(ids) == expected);
+        } while (std::next_permutation(ids.begin(), ids.end()));
+    }
+    SECTION("the terminator is part of the digest, so a different split of the same bytes differs") {
+        CHECK(guardian::push_targets_digest({"ab"}) != guardian::push_targets_digest({"a", "b"}));
+    }
+    SECTION("the order is bytewise ascending, with bytes above 0x7f sorting after ASCII") {
+        // printf 'z\n\xc3\xa9\n' | sha256sum  (0x7a sorts before 0xc3 as an unsigned byte)
+        CHECK(guardian::push_targets_digest({"\xc3\xa9", "z"}) ==
+              "683a25098a9c22087afadc4c0e35f65b447423b038160cea5bee842f109d6094");
+    }
+}
+
+TEST_CASE("push_targets_digest: takes the list by value and scales as N log N",
+          "[guardian_push_builder][5718][push_id]") {
+    std::vector<std::string> ids;
+    for (int i = 0; i < 100000; ++i)
+        ids.push_back("agent-" + std::to_string(99999 - i)); // descending: the sort has work to do
+    const auto before = ids;
+    const auto start = std::chrono::steady_clock::now();
+    const auto digest = guardian::push_targets_digest(ids);
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    REQUIRE(digest.has_value());
+    CHECK(digest->size() == 64);
+    CHECK(ids == before); // the caller's order (the send order) is untouched
+    // A generous bound: 100,000 ids digest in well under a second even on a loaded runner.
+    CHECK(elapsed < std::chrono::seconds(5));
 }

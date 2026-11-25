@@ -21193,7 +21193,7 @@ private:
             // deploy or delete cannot ask an agent for verdicts; the lexical gate pins the
             // literal.
             [this](const std::string& scope, bool full_sync) -> int {
-                return guardian_push_fn_ ? guardian_push_fn_(scope, full_sync, false) : -1;
+                return guardian_push_fn_ ? guardian_push_fn_(scope, full_sync, false, {}) : -1;
             },
             &metrics_, // #4252 — platform-support-matrix-stale counter
             step_up_fn); // Guard edit/delete twins: same MFA step-up as the REST PUT/DELETE
@@ -24679,7 +24679,8 @@ private:
             // it through. The dashboard wrapper above passes the literal false, and a Baseline
             // deploy or delete never sets it.
             (guardian_push_fn_ = [this](const std::string& scope, bool full_sync,
-                                        bool emit_verdicts) -> int {
+                                        bool emit_verdicts,
+                                        const guardian::PushIntentFn& on_intent) -> int {
                 if (!guaranteed_state_store_)
                     return 0;
                 // Parse an explicit scope FIRST. It is a pure check (no store read), and an
@@ -24839,6 +24840,16 @@ private:
                                           const std::string& expr) -> bool {
                     return rule_scopes && rule_scopes->contains(expr, aid);
                 };
+
+                // #5718 (G8-CO-B): hand the resolved target list to the operator route so it can
+                // write its `attempted` audit row (push id, count, digest) BEFORE the first send.
+                // This is the list the loop below iterates: the scope is not resolved a second
+                // time for the digest. Nothing has been sent and no per-agent state has been
+                // touched yet, so a refused row (false: the route has already answered 503) costs
+                // the fleet nothing beyond the cache invalidation above. A Baseline deploy or
+                // delete passes an empty hook and writes no row.
+                if (on_intent && !on_intent(targets))
+                    return guardian::kPushAuditRefused;
 
                 // Build and send a per-agent FILTERED push (M4 / #1209): each agent
                 // receives only the enabled rules that target its OS and name it in
@@ -26634,7 +26645,7 @@ private:
     // deploy or delete never sets it, and only the two operator push twins (REST
     // `POST /api/v1/guaranteed-state/push` and the MCP tool `push_guardian_rules`) pass it
     // through.
-    std::function<int(const std::string&, bool, bool)> guardian_push_fn_;
+    std::function<int(const std::string&, bool, bool, const guardian::PushIntentFn&)> guardian_push_fn_;
 
     // Guardian heartbeat-reconcile admission (#1209 hardening: sec-MED1 / perf-S1 / perf-S2,
     // then #5513). Without it, a lagging (or hostile, tight-looping) agent turns EVERY
