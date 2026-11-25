@@ -23,15 +23,17 @@ namespace agent = yuzu::agent;
 
 namespace {
 
-// Drive all four REAL emitters into one map, the way agent.cpp's heartbeat does.
+// Drive all five REAL emitters into one map, the way agent.cpp's heartbeat does.
 std::map<std::string, std::string> emit_all(std::optional<std::uint64_t> unpersisted,
                                             std::uint64_t rebaselined,
                                             std::uint64_t persist_failures,
-                                            std::uint64_t malformed = 0) {
+                                            std::uint64_t malformed = 0,
+                                            std::uint64_t unreadable = 0) {
     std::map<std::string, std::string> tags;
     agent::emit_guardian_baseline_unpersisted_heartbeat_tag(tags, unpersisted);
     agent::emit_guardian_baseline_rebaselined_heartbeat_tag(tags, rebaselined);
     agent::emit_guardian_baseline_malformed_heartbeat_tag(tags, malformed);
+    agent::emit_guardian_baseline_unreadable_heartbeat_tag(tags, unreadable); // #5718
     agent::emit_guardian_baseline_persist_heartbeat_tags(tags, persist_failures);
     return tags;
 }
@@ -46,9 +48,9 @@ TEST_CASE("guardian baseline: agent emit keys bind exactly to the server table",
         table_keys.insert(m.tag);
     REQUIRE(table_keys.size() == detail::kNGuardianBaselineMetrics);
 
-    // Distinct non-zero values (5 / 7 / 11 / 13): a value swapped between two keys leaves the key
+    // Distinct non-zero values (5 / 7 / 11 / 13 / 17): a value swapped between two keys leaves the key
     // SET unchanged, so only the exact map comparison below catches it.
-    const auto tags = emit_all(std::optional<std::uint64_t>{5}, 7, 11, 13);
+    const auto tags = emit_all(std::optional<std::uint64_t>{5}, 7, 11, 13, 17);
 
     // WRITER -> READER: nothing the agent emits may be unknown to the rollup.
     for (const auto& [key, val] : tags) {
@@ -62,6 +64,7 @@ TEST_CASE("guardian baseline: agent emit keys bind exactly to the server table",
         {"yuzu.guardian_baseline_rebaselined_at_boot", "7"},
         {"yuzu.guardian_baseline_persist_failures", "11"},
         {"yuzu.guardian_baseline_malformed_at_boot", "13"},
+        {"yuzu.guardian_baseline_unreadable_at_boot", "17"}, // #5718
     };
     CHECK(tags == expected);
 
@@ -80,12 +83,14 @@ TEST_CASE("guardian baseline: agent emit keys bind exactly to the server table",
           agent::kGuardianBaselinePersistFailuresTag);
     CHECK(std::string(detail::kGuardianBaselineMetrics[3].tag) ==
           agent::kGuardianBaselineMalformedAtBootTag); // #8019
+    CHECK(std::string(detail::kGuardianBaselineMetrics[4].tag) ==
+          agent::kGuardianBaselineUnreadableAtBootTag); // #5718
 }
 
 // T30: structural pins and the gauge-name rule.
 TEST_CASE("guardian baseline: table shape, index-0 pin and gauge-name rule",
           "[guardian][baseline][fleet]") {
-    static_assert(detail::kNGuardianBaselineMetrics == 4);
+    static_assert(detail::kNGuardianBaselineMetrics == 5);
     static_assert(detail::kGuardianBaselineUnpersistedIndex == 0);
     CHECK(std::string(detail::kGuardianBaselineMetrics[detail::kGuardianBaselineUnpersistedIndex]
                           .tag) == agent::kGuardianBaselineUnpersistedTag);
@@ -171,4 +176,31 @@ TEST_CASE("guardian baseline: the malformed-at-boot tag binds to its table row a
     CHECK(only == expected);
     CHECK(detail::parse_guardian_baseline_count(only.at("yuzu.guardian_baseline_malformed_at_boot")) ==
           2.0);
+}
+
+// #5718: the unreadable-at-boot tag is sparse like the other two boot-scan tags, through the real
+// emitter, and is a different key from the malformed one.
+TEST_CASE("guardian baseline: the unreadable-at-boot tag binds to its table row and is omitted at 0",
+          "[guardian][baseline][fleet][5718]") {
+    std::size_t row = detail::kNGuardianBaselineMetrics;
+    for (std::size_t i = 0; i < detail::kNGuardianBaselineMetrics; ++i)
+        if (std::string(detail::kGuardianBaselineMetrics[i].tag) ==
+            agent::kGuardianBaselineUnreadableAtBootTag)
+            row = i;
+    REQUIRE(row < detail::kNGuardianBaselineMetrics);
+    CHECK(std::string(detail::kGuardianBaselineMetrics[row].gauge) ==
+          "yuzu_fleet_guardian_baseline_unreadable_at_boot");
+
+    // 0 omits the tag, so a clean boot adds nothing to the heartbeat.
+    CHECK(emit_all(std::nullopt, 0, 0, 0, 0).count(agent::kGuardianBaselineUnreadableAtBootTag) ==
+          0);
+
+    // Only this tag: exactly one key (not the malformed one), and the reader's reporting
+    // denominator must not see row 0.
+    const auto only = emit_all(std::nullopt, 0, 0, 0, 3);
+    const std::map<std::string, std::string> expected{
+        {"yuzu.guardian_baseline_unreadable_at_boot", "3"}};
+    CHECK(only == expected);
+    CHECK(detail::parse_guardian_baseline_count(
+              only.at("yuzu.guardian_baseline_unreadable_at_boot")) == 3.0);
 }

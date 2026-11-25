@@ -3465,15 +3465,19 @@ since they're hardening ON TOP OF an already-correct #2818 fix, not a defect in 
   `file-hash-equals` rule with no authored hash, whose seed read found NO persisted record (an
   Absent read). It does NOT see:
 
-  - (a) a boot read error or a fingerprint mismatch (a retarget), both of which also
-    re-baseline. A Malformed record is no longer in this list: it is counted, once per rule per
-    boot and disjointly from the Absent count, by the tag `yuzu.guardian_baseline_malformed_at_boot`
-    (gauge `yuzu_fleet_guardian_baseline_malformed_at_boot`, #8019, boot walk only, monitor-only).
-    The boot read error half of #8019 stays after the flip: it is counted by neither tag, and the
-    existing tests found no clean way to inject it (the boot walk reads its rule list from the same
-    store, so removing the baseline table removes the rules too), so it is untested. The persist-side
-    "write anyway" on a read error of the pre-write re-check is likewise unsignalled; its decision
-    is recorded in `docs/user-manual/guaranteed-state.md` ("Read errors stay uncounted");
+  - (a) a fingerprint mismatch (a retarget), which also re-baselines. A Malformed record and a
+    boot read error are no longer in this list: each is counted, once per rule per boot and
+    disjointly from the Absent count and from each other, a Malformed record by the tag
+    `yuzu.guardian_baseline_malformed_at_boot` (gauge
+    `yuzu_fleet_guardian_baseline_malformed_at_boot`, #8019) and a read error from the local
+    KV store by the tag `yuzu.guardian_baseline_unreadable_at_boot` (gauge
+    `yuzu_fleet_guardian_baseline_unreadable_at_boot`, #5718). Both are boot walk only,
+    per-boot counts that are not retained, and monitor-only. The read-error case is exercised
+    by dropping the `kv_store` table through a second connection inside the re-arm fault hook
+    (after the rule row is read, before the seed read) and recreating it in the seed-read hook.
+    The persist-side "write anyway" on a read error of the pre-write re-check is still
+    unsignalled; its decision is recorded in `docs/user-manual/guaranteed-state.md`
+    ("Read errors stay uncounted");
   - (b) a retarget whose new capture was never written before a crash (the old record still
     reads Ok);
   - (c) a capture that was never staged while an older record under that rule id exists (for

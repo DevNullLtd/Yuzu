@@ -1158,9 +1158,9 @@ std::expected<void, std::string> GuardianEngine::start_local() {
     };
 
     // #5605: mark the boot re-arm walk so reconcile_rule_locked's shared seed block counts a
-    // rule whose boot seed lookup found no persisted baseline (boot_rebaselined_) or a malformed
-    // one (boot_malformed_, #8019). The flag is mtx_-guarded (start_local and apply_rules both
-    // hold it), so apply_rules can never see it set. The scope guard is function-scoped, so it
+    // rule whose boot seed lookup found no persisted baseline (boot_rebaselined_), a malformed
+    // one (boot_malformed_, #8019) or could not read it (boot_unreadable_, #5718). The flag is
+    // mtx_-guarded (start_local and apply_rules both hold it), so apply_rules can never see it set. The scope guard is function-scoped, so it
     // clears the flag when start_local returns (including on the catch arms below and an
     // un-firewalled throw; the journal_flush pattern above; declared after it, so it fires
     // first, with mtx_ still held). The flag therefore stays set through the summary logging
@@ -2131,6 +2131,10 @@ std::uint64_t GuardianEngine::baseline_rebaselined_at_boot() const noexcept {
 
 std::uint64_t GuardianEngine::baseline_malformed_at_boot() const noexcept {
     return boot_malformed_.load(std::memory_order_relaxed);
+}
+
+std::uint64_t GuardianEngine::baseline_unreadable_at_boot() const noexcept {
+    return boot_unreadable_.load(std::memory_order_relaxed);
 }
 
 std::uint64_t GuardianEngine::baseline_persist_refusals() const {
@@ -3835,10 +3839,10 @@ GuardianEngine::reconcile_rule_locked(const gpb::GuaranteedStateRule& rule, bool
         // before the backend fork, so it runs once per rule on BOTH backends (the legacy branch
         // seeds a second time inside start_guard_for_rule_locked, which is deliberately NOT
         // instrumented: counting there would double-count) and before the Unwired/SparkFailed
-        // return below. A genuinely Absent record counts in boot_rebaselined_ and a PRESENT but
-        // malformed one counts in boot_malformed_ (#8019): disjoint, at most one per rule, both
-        // only while the boot walk runs. A read error and a malformed record already log, and a
-        // read error is counted by neither (#8019 leaves that half post-flip). A fingerprint
+        // return below. A genuinely Absent record counts in boot_rebaselined_, a PRESENT but
+        // malformed one counts in boot_malformed_ (#8019) and a read error from the KV store
+        // counts in boot_unreadable_ (#5718): disjoint, at most one per rule, all only while the
+        // boot walk runs. A read error and a malformed record already log. A fingerprint
         // mismatch (a retarget) reads as Ok here and is not counted; a retarget whose new
         // capture was never persisted before a crash reads the same way, so a lost capture of
         // that kind moves no signal (documented gap).
@@ -3849,6 +3853,8 @@ GuardianEngine::reconcile_rule_locked(const gpb::GuaranteedStateRule& rule, bool
             boot_rebaselined_.fetch_add(1, std::memory_order_relaxed);
         else if (boot_rearm_walk_ && seed_outcome == BaselineReadOutcome::Malformed)
             boot_malformed_.fetch_add(1, std::memory_order_relaxed);
+        else if (boot_rearm_walk_ && seed_outcome == BaselineReadOutcome::ReadError)
+            boot_unreadable_.fetch_add(1, std::memory_order_relaxed);
         if (seed_read_hook_for_test_)
             seed_read_hook_for_test_(rule.rule_id());
     }

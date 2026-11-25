@@ -375,8 +375,8 @@ public:
     /// is NOT proof that a capture was lost: a rule never captured, a prior failed arm, a
     /// platform whose file mechanism cannot arm (the seed read runs before placement is decided,
     /// so nothing is re-captured there) and a genuinely lost capture all read the same. A read
-    /// error, a malformed record (counted by baseline_malformed_at_boot() instead), a
-    /// fingerprint mismatch (a retarget), a disabled rule and any apply_rules after boot are not
+    /// error (counted by baseline_unreadable_at_boot() instead), a malformed record (counted by
+    /// baseline_malformed_at_boot() instead), a fingerprint mismatch (a retarget), a disabled rule and any apply_rules after boot are not
     /// counted. Written only under mtx_ during the one start_local
     /// walk (a second start_local is a no-op), so it is a per-boot constant afterwards; read
     /// lock-free.
@@ -387,11 +387,23 @@ public:
     /// malformed (bad JSON, a wrong schema version or an invalid hash). Such a rule is
     /// discarded and re-armed as if no baseline were on record, exactly like an Absent one, but
     /// is counted here and NOT in baseline_rebaselined_at_boot(): the two are disjoint. A
-    /// read error, a fingerprint mismatch (a retarget), a disabled rule and any apply_rules
-    /// after boot are not counted. Same lifetime and locking as baseline_rebaselined_at_boot()
+    /// read error (counted by baseline_unreadable_at_boot()), a fingerprint mismatch (a
+    /// retarget), a disabled rule and any apply_rules after boot are not counted. Same lifetime and locking as baseline_rebaselined_at_boot()
     /// (written only under mtx_ during the one start_local walk, read lock-free) and also live
     /// on every agent, not gated on prefer_spark_. NOT proof that a capture was lost.
     [[nodiscard]] std::uint64_t baseline_malformed_at_boot() const noexcept;
+    /// #5718: the same boot-time count for the third kind of unusable boot seed: rules whose
+    /// boot re-arm seed lookup could not READ the record at all (the local KV store returned a
+    /// read error: a corrupt or locked store). The record may be perfectly good; the lookup
+    /// could not tell. Such a rule is re-armed as if no baseline were on record, exactly like an
+    /// Absent or Malformed one, but is counted here and in neither of the other two: the three
+    /// are disjoint (bad data is Malformed, an unreadable store is this one). A fingerprint
+    /// mismatch (a retarget), a disabled rule and any apply_rules after boot are not counted.
+    /// Same lifetime and locking as baseline_malformed_at_boot() (written only under mtx_
+    /// during the one start_local walk, read lock-free), live on every agent, not gated on
+    /// prefer_spark_. A per-boot count, not retained: it is not persisted, and the next boot
+    /// reports only what that boot's walk found. NOT proof that a capture was lost.
+    [[nodiscard]] std::uint64_t baseline_unreadable_at_boot() const noexcept;
     /// #4045: cumulative count of staged captures the #4021 overwrite guard REFUSED to write
     /// because a same-target record already existed (first capture wins). Not a failure and not
     /// part of baseline_persist_failures(). DIAGNOSTIC accessor with no production consumer and
@@ -1548,6 +1560,10 @@ private:
     /// baseline_malformed_at_boot()). Same discipline as boot_rebaselined_ above, and disjoint
     /// from it: the seed block bumps at most one of the two per rule.
     std::atomic<std::uint64_t> boot_malformed_{0};
+    /// #5718: rules whose boot seed lookup got a READ ERROR from the KV store (see
+    /// baseline_unreadable_at_boot()). Same discipline as boot_rebaselined_, and disjoint from
+    /// it and from boot_malformed_: the seed block bumps at most one of the three per rule.
+    std::atomic<std::uint64_t> boot_unreadable_{0};
     /// TEST-ONLY (#4045): see set_apply_post_drain_hook_for_test / set_seed_read_hook_for_test.
     /// mtx_-guarded; null = no-op.
     std::function<void()> apply_post_drain_hook_for_test_;

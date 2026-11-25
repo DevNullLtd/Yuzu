@@ -280,6 +280,8 @@ TEST_CASE("every documented Guardian heartbeat tag is one the emitter actually e
     emit_guardian_baseline_rebaselined_heartbeat_tag(emitted, 1);
     // #8019: the malformed-at-boot tag (non-zero, so the sparse emitter writes it).
     emit_guardian_baseline_malformed_heartbeat_tag(emitted, 1);
+    // #5718: the unreadable-at-boot tag (non-zero, so the sparse emitter writes it).
+    emit_guardian_baseline_unreadable_heartbeat_tag(emitted, 1);
     // Governance fix (Gate 8, doc-scrape false-negative): yuzu.guardian_generation is a
     // real, always-emitted heartbeat tag - a metrics.md doc edit mentioning it by name (the
     // arm-gauge alerting-hazard note) trips this scrape unless an emitter call covers it.

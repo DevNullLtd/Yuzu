@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """#5605 drift guard for the Guardian baseline-persistence fleet signal.
 
-The agent writes four heartbeat tags (agents/core/src/guardian_baseline_heartbeat.hpp:
-`yuzu.guardian_baseline_unpersisted`, `_rebaselined_at_boot`, `_persist_failures` and, from #8019,
-`_malformed_at_boot`). The server
+The agent writes five heartbeat tags (agents/core/src/guardian_baseline_heartbeat.hpp:
+`yuzu.guardian_baseline_unpersisted`, `_rebaselined_at_boot`, `_persist_failures`, from #8019
+`_malformed_at_boot` and, from #5718, `_unreadable_at_boot`). The server
 derives `yuzu_fleet_guardian_baseline_*` gauges from them through ONE table
 (server/core/src/guardian_baseline_fleet_tags.hpp, consumed by AgentHealthStore::recompute_metrics
 and by the describe loop in server.cpp), and ONE alert (`YuzuGuardianBaselineUnpersisted`) reads
@@ -26,7 +26,7 @@ this gate also binds the documented tag names. It enforces, by source text only 
      still clears, reads and PUBLISHES from the same table (the `.set(...)` publish expressions
      are required, not just the identifiers: a needle that survives in a comment or an unrelated
      line proves nothing).
-  4. agent.cpp's heartbeat Group D2 still calls all four emitters (`//` and `/* */` comments and
+  4. agent.cpp's heartbeat Group D2 still calls all five emitters (`//` and `/* */` comments and
      literal `#if 0` regions stripped first, so a call that is commented out or compiled out does
      not count). Deleting a call site is otherwise caught by no test: the emitters are pinned, the
      call is not. This pin is source text: it does not run in a packaged build with no tree.
@@ -72,6 +72,7 @@ EMITTERS = (
     "emit_guardian_baseline_unpersisted_heartbeat_tag",
     "emit_guardian_baseline_rebaselined_heartbeat_tag",
     "emit_guardian_baseline_malformed_heartbeat_tag",
+    "emit_guardian_baseline_unreadable_heartbeat_tag",
     "emit_guardian_baseline_persist_heartbeat_tags",
 )
 TAG_RE = r"yuzu\.guardian_baseline_[a-z0-9_]+"
@@ -284,6 +285,9 @@ def problems() -> list:
     if "emit_guardian_baseline_malformed_heartbeat_tag(tags,guardian_->baseline_malformed_at_boot())" not in flat:
         out.append("agent.cpp must feed emit_guardian_baseline_malformed_heartbeat_tag from "
                    "guardian_->baseline_malformed_at_boot() (#8019)")
+    if "emit_guardian_baseline_unreadable_heartbeat_tag(tags,guardian_->baseline_unreadable_at_boot())" not in flat:
+        out.append("agent.cpp must feed emit_guardian_baseline_unreadable_heartbeat_tag from "
+                   "guardian_->baseline_unreadable_at_boot() (#5718)")
 
     # 5. the alert
     blocks = alert_blocks()
@@ -426,6 +430,41 @@ class GuardianBaselineFleetTagsLexical(unittest.TestCase):
                                     .replace("| `yuzu.guardian_baseline_malformed_at_boot` |", "| `yuzu.guardian_baseline_malformed_at_bootx` |", 1)})
         self.assertTrue(any("no table row for yuzu_fleet_guardian_baseline_malformed_at_boot" in p for p in found), found)
         self.assertTrue(any("no table row for yuzu.guardian_baseline_malformed_at_boot" in p for p in found), found)
+
+    def test_self_check_detects_a_deleted_unreadable_emit_call(self):
+        # #5718: the fifth call site. Same reasoning as the malformed one above.
+        pattern = r"emit_guardian_baseline_unreadable_heartbeat_tag\(\s*tags,\s*guardian_->baseline_unreadable_at_boot\(\)\);"
+        self.assertTrue(re.search(pattern, read(AGENT_CPP)), "stale pattern: unreadable emit call not in agent.cpp")
+        found = self._problems_with({
+            AGENT_CPP: lambda s: re.sub(pattern, "// removed", s, count=1)})
+        self.assertTrue(any("emit_guardian_baseline_unreadable_heartbeat_tag(...) exactly once" in p for p in found), found)
+
+    def test_self_check_detects_a_block_comment_wrapped_unreadable_emit_call(self):
+        found = self._problems_with({
+            AGENT_CPP: lambda s: re.sub(r"(emit_guardian_baseline_unreadable_heartbeat_tag\(\s*tags,\s*guardian_->baseline_unreadable_at_boot\(\)\);)",
+                                        r"/* \1 */", s, count=1)})
+        self.assertTrue(any("emit_guardian_baseline_unreadable_heartbeat_tag(...) exactly once" in p for p in found), found)
+
+    def test_self_check_detects_a_miswired_unreadable_emit_feed(self):
+        found = self._problems_with({
+            AGENT_CPP: lambda s: s.replace("guardian_->baseline_unreadable_at_boot());",
+                                           "guardian_->baseline_malformed_at_boot());", 1)})
+        self.assertTrue(any("must feed emit_guardian_baseline_unreadable_heartbeat_tag" in p for p in found), found)
+
+    def test_self_check_detects_a_missing_unreadable_table_row(self):
+        def drop(s):
+            i = s.index('{"yuzu.guardian_baseline_unreadable_at_boot"')
+            j = s.index("\n};", i)
+            return s[:i] + s[j:]
+        found = self._problems_with({TAGS_HPP: drop})
+        self.assertTrue(any("no server table row reads it" in p for p in found), found)
+
+    def test_self_check_detects_a_missing_unreadable_metrics_rows(self):
+        found = self._problems_with({
+            METRICS_MD: lambda s: s.replace("| `yuzu_fleet_guardian_baseline_unreadable_at_boot` |", "| `yuzu_fleet_guardian_baseline_unreadable_at_bootx` |", 1)
+                                    .replace("| `yuzu.guardian_baseline_unreadable_at_boot` |", "| `yuzu.guardian_baseline_unreadable_at_bootx` |", 1)})
+        self.assertTrue(any("no table row for yuzu_fleet_guardian_baseline_unreadable_at_boot" in p for p in found), found)
+        self.assertTrue(any("no table row for yuzu.guardian_baseline_unreadable_at_boot" in p for p in found), found)
 
     def test_self_check_detects_a_deleted_publish_site(self):
         # The identifiers stay referenced (the read side), only the publish expression goes.

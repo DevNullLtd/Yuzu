@@ -1821,6 +1821,79 @@ TEST_CASE("REAL AgentHealthStore: guardian baseline malformed_at_boot is absent 
                                       "yuzu_fleet_guardian_baseline_malformed_at_boot"));
 }
 
+// #5718: the fifth baseline row, unreadable_at_boot: the same sparse-SUM shape as malformed_at_boot,
+// and its sum never mixes into the malformed or Absent gauges.
+TEST_CASE("REAL AgentHealthStore: guardian baseline unreadable_at_boot sums sparse per-agent counts, "
+          "stays separate from malformed_at_boot and does not count toward _reporting",
+          "[guardian][baseline][fleet][rollup][real][5718]") {
+    yuzu::server::detail::AgentHealthStore store;
+    yuzu::MetricsRegistry metrics;
+
+    auto beat = [&](const std::string& id,
+                    const std::vector<std::pair<std::string, std::string>>& kv) {
+        google::protobuf::Map<std::string, std::string> tags;
+        tags["yuzu.os"] = "windows";
+        for (const auto& [k, v] : kv)
+            tags[k] = v;
+        store.upsert(id, tags);
+    };
+
+    beat("u1", {{"yuzu.guardian_baseline_unreadable_at_boot", "3"}});
+    beat("u2", {{"yuzu.guardian_baseline_unreadable_at_boot", "4"},
+                {"yuzu.guardian_baseline_malformed_at_boot", "1"}});
+    beat("clean", {{"yuzu.guardian_baseline_unpersisted", "0"}}); // the tag is omitted at 0
+
+    store.recompute_metrics(metrics, std::chrono::seconds{300});
+    const std::string out = metrics.serialize();
+
+    CHECK(unlabelled_series(out, "yuzu_fleet_guardian_baseline_unreadable_at_boot") == 7.0);
+    CHECK(unlabelled_series(out, "yuzu_fleet_guardian_baseline_malformed_at_boot") == 1.0);
+    CHECK_FALSE(has_unlabelled_series(out, "yuzu_fleet_guardian_baseline_rebaselined_at_boot"));
+    CHECK(unlabelled_series(out, "yuzu_fleet_guardian_baseline_reporting") == 1.0); // only "clean"
+    CHECK(unlabelled_series(out, "yuzu_fleet_guardian_baseline_tag_rejected") == 0.0);
+    CHECK(out.find("yuzu_fleet_guardian_baseline_unreadable_at_boot{") == std::string::npos);
+}
+
+TEST_CASE("REAL AgentHealthStore: guardian baseline unreadable_at_boot is absent (not zero) when no "
+          "agent reports it, and a malformed value is rejected, not summed",
+          "[guardian][baseline][fleet][rollup][real][5718]") {
+    yuzu::server::detail::AgentHealthStore store;
+    yuzu::MetricsRegistry metrics;
+
+    google::protobuf::Map<std::string, std::string> quiet;
+    quiet["yuzu.os"] = "windows";
+    quiet["yuzu.guardian_baseline_unpersisted"] = "0";
+    quiet["yuzu.guardian_baseline_malformed_at_boot"] = "3";
+    store.upsert("quiet", quiet);
+
+    store.recompute_metrics(metrics, std::chrono::seconds{300});
+    auto out = metrics.serialize();
+    CHECK_FALSE(has_unlabelled_series(out, "yuzu_fleet_guardian_baseline_unreadable_at_boot"));
+    CHECK(unlabelled_series(out, "yuzu_fleet_guardian_baseline_malformed_at_boot") == 3.0);
+
+    google::protobuf::Map<std::string, std::string> rogue;
+    rogue["yuzu.os"] = "windows";
+    rogue["yuzu.guardian_baseline_unreadable_at_boot"] = "-1";
+    store.upsert("rogue", rogue);
+    store.recompute_metrics(metrics, std::chrono::seconds{300});
+    out = metrics.serialize();
+    CHECK_FALSE(has_unlabelled_series(out, "yuzu_fleet_guardian_baseline_unreadable_at_boot"));
+    CHECK(unlabelled_series(out, "yuzu_fleet_guardian_baseline_tag_rejected") == 1.0);
+
+    // A reporter that ages out takes the gauge with it (cleared at the top of the sweep).
+    google::protobuf::Map<std::string, std::string> real;
+    real["yuzu.os"] = "windows";
+    real["yuzu.guardian_baseline_unreadable_at_boot"] = "9";
+    store.upsert("real", real);
+    store.recompute_metrics(metrics, std::chrono::seconds{300});
+    REQUIRE(unlabelled_series(metrics.serialize(),
+                              "yuzu_fleet_guardian_baseline_unreadable_at_boot") == 9.0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    store.recompute_metrics(metrics, std::chrono::seconds{0});
+    CHECK_FALSE(has_unlabelled_series(metrics.serialize(),
+                                      "yuzu_fleet_guardian_baseline_unreadable_at_boot"));
+}
+
 // ── Guardian M1 health-stream rollup (#2298 gate 3, item 6d) ──────────────────────
 // Same coverage set as the journal family above, scoped to the 3-counter table.
 

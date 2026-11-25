@@ -92,3 +92,34 @@ TEST_CASE("baseline heartbeat: the four baseline emitters write four distinct ke
     };
     CHECK(tags == expected);
 }
+
+TEST_CASE("baseline heartbeat: the unreadable-at-boot tag is sparse (0 omits) and its key is exact",
+          "[guardian][baseline][heartbeat][5718]") {
+    std::map<std::string, std::string> tags;
+    emit_guardian_baseline_unreadable_heartbeat_tag(tags, 0);
+    CHECK(tags.empty());
+
+    emit_guardian_baseline_unreadable_heartbeat_tag(tags, 6);
+    REQUIRE(tags.size() == 1);
+    CHECK(tags.at("yuzu.guardian_baseline_unreadable_at_boot") == "6");
+    CHECK(std::string{kGuardianBaselineUnreadableAtBootTag} ==
+          "yuzu.guardian_baseline_unreadable_at_boot");
+}
+
+TEST_CASE("baseline heartbeat: the five baseline emitters write five distinct keys",
+          "[guardian][baseline][heartbeat][5718]") {
+    std::map<std::string, std::string> tags;
+    emit_guardian_baseline_unpersisted_heartbeat_tag(tags, std::optional<std::uint64_t>{5});
+    emit_guardian_baseline_rebaselined_heartbeat_tag(tags, 7);
+    emit_guardian_baseline_malformed_heartbeat_tag(tags, 13);
+    emit_guardian_baseline_unreadable_heartbeat_tag(tags, 17);
+    emit_guardian_baseline_persist_heartbeat_tags(tags, 11);
+    const std::map<std::string, std::string> expected{
+        {"yuzu.guardian_baseline_unpersisted", "5"},
+        {"yuzu.guardian_baseline_rebaselined_at_boot", "7"},
+        {"yuzu.guardian_baseline_malformed_at_boot", "13"},
+        {"yuzu.guardian_baseline_unreadable_at_boot", "17"},
+        {"yuzu.guardian_baseline_persist_failures", "11"},
+    };
+    CHECK(tags == expected);
+}

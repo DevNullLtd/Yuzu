@@ -2,11 +2,11 @@
 
 /// @file guardian_baseline_fleet_tags.hpp
 /// Reader side of the Spark baseline-persistence failure signal (#5605, #4045). Writer:
-/// agents/core/src/guardian_baseline_heartbeat.hpp (the four tag constants and the
+/// agents/core/src/guardian_baseline_heartbeat.hpp (the five tag constants and the
 /// `emit_guardian_baseline_*` emitters). Bound by
 /// tests/unit/server/test_guardian_baseline_fleet_tags.cpp, which drives the REAL emitters.
 ///
-/// Four rows, three deliberately different shapes (read the shape before writing an alert):
+/// Five rows, three deliberately different shapes (read the shape before writing an alert):
 ///  - row 0 `unpersisted`: SUM of CURRENT values (re-statable, not a counter). The ONLY row an
 ///    alert may use (`YuzuGuardianBaselineUnpersisted`). Dormant until prefer_spark, so ABSENT on
 ///    every released fleet today.
@@ -17,6 +17,10 @@
 ///  - row 3 `malformed_at_boot` (#8019): SUM of sparse per-boot counts, the same shape as row 1
 ///    for the other kind of unusable boot seed (a record that was present but malformed). Disjoint
 ///    from row 1. Live on both detection backends, NOT proof of a lost capture. Monitor-only.
+///  - row 4 `unreadable_at_boot` (#5718): SUM of sparse per-boot counts, the same shape as rows 1
+///    and 3 for the third kind of unusable boot seed (the local KV store returned a read error,
+///    so the record could not be judged). Disjoint from rows 1 and 3. Live on both detection
+///    backends, NOT proof of a lost capture. Monitor-only.
 ///
 /// `_reporting` counts an agent ONLY when row 0 (the unpersisted tag) parsed: the other tags
 /// are sparse or cumulative, so an any-row union would count a legacy agent that emitted only a
@@ -73,8 +77,9 @@ inline constexpr GuardianBaselineMetric kGuardianBaselineMetrics[] = {
      "wired. A sustained non-zero value is a persistence BACKLOG (a failing or slow local store, "
      "a budget-limited pass, a yielded worker pass); it detects a staged-but-unwritten backlog "
      "on a live agent and cannot show that a loss happened. Not seen: a retarget followed by a "
-     "crash, a never-staged capture, a malformed record re-baselined at boot (see "
-     "yuzu_fleet_guardian_baseline_malformed_at_boot), and a crashed agent (its series "
+     "crash, a never-staged capture, a malformed or unreadable record re-baselined at boot (see "
+     "yuzu_fleet_guardian_baseline_malformed_at_boot and "
+     "yuzu_fleet_guardian_baseline_unreadable_at_boot), and a crashed agent (its series "
      "vanishes)"},
     {"yuzu.guardian_baseline_rebaselined_at_boot",
      "yuzu_fleet_guardian_baseline_rebaselined_at_boot",
@@ -83,9 +88,10 @@ inline constexpr GuardianBaselineMetric kGuardianBaselineMetrics[] = {
      "per agent boot; sparse per agent, so ABSENT means no agent reported a non-zero count). "
      "Each such rule re-arms and, where the file mechanism can arm, re-captures the file's "
      "CURRENT content as its baseline at that boot. Only a genuinely absent record counts; a "
-     "malformed record is counted by yuzu_fleet_guardian_baseline_malformed_at_boot instead, and "
-     "a boot read error and a fingerprint mismatch (retarget) are not counted at all but also "
-     "re-baseline, so a retarget followed by a crash reads as not lost. Three more "
+     "malformed record is counted by yuzu_fleet_guardian_baseline_malformed_at_boot instead, a "
+     "boot read error by yuzu_fleet_guardian_baseline_unreadable_at_boot instead, and "
+     "a fingerprint mismatch (retarget) is not counted at all but also "
+     "re-baselines, so a retarget followed by a crash reads as not lost. Three more "
      "blind spots: a capture never staged while an older record under that rule id exists "
      "(for an earlier target, or malformed), a "
      "malformed record overwritten at boot N (reads Ok at boot N+1), and a rule disabled at "
@@ -110,10 +116,25 @@ inline constexpr GuardianBaselineMetric kGuardianBaselineMetrics[] = {
      "rule discards the record and re-arms as if none were on record, so where the file mechanism "
      "can arm it re-captures the file's CURRENT content as its baseline at that boot. Disjoint "
      "from yuzu_fleet_guardian_baseline_rebaselined_at_boot, which counts only an absent record. A "
-     "boot read error and a fingerprint mismatch (retarget) are counted by neither. A malformed "
+     "boot read error is counted by yuzu_fleet_guardian_baseline_unreadable_at_boot and a "
+     "fingerprint mismatch (retarget) by none of the three. A malformed "
      "record overwritten at boot N reads Ok at boot N+1, so the value does not latch. NOT proof "
      "that a capture was lost: it says the stored record was unusable, not why. Monitor-only; "
      "never alert on it"},
+    {"yuzu.guardian_baseline_unreadable_at_boot",
+     "yuzu_fleet_guardian_baseline_unreadable_at_boot",
+     "Fleet SUM of enabled file-hash-equals rules with no authored expected_hash whose boot re-arm "
+     "seed lookup could not READ the persisted baseline record (the agent's local KV store "
+     "returned a read error, for example a corrupt or locked store; both detection backends; "
+     "counted once per rule per agent boot; sparse per agent, so ABSENT means no agent reported "
+     "a non-zero count). The record may be intact: the lookup could not tell. Each such rule "
+     "re-arms as if none were on record, so where the file mechanism can arm it re-captures the "
+     "file's CURRENT content as its baseline at that boot. Disjoint from "
+     "yuzu_fleet_guardian_baseline_rebaselined_at_boot (an absent record) and "
+     "yuzu_fleet_guardian_baseline_malformed_at_boot (a record that was read and was unusable). "
+     "A fingerprint mismatch (retarget) is counted by none of the three. A per-boot reading, not "
+     "retained: the next boot reports only what its own walk found. NOT proof that a capture was "
+     "lost. Monitor-only; never alert on it"},
 };
 
 inline constexpr std::size_t kNGuardianBaselineMetrics = std::size(kGuardianBaselineMetrics);
@@ -133,8 +154,8 @@ inline constexpr bool str_eq(const char* a, const char* b) {
 }
 } // namespace detail_baseline_str
 
-static_assert(kNGuardianBaselineMetrics == 4,
-              "kGuardianBaselineMetrics row count changed: the agent emits four baseline tags; "
+static_assert(kNGuardianBaselineMetrics == 5,
+              "kGuardianBaselineMetrics row count changed: the agent emits five baseline tags; "
               "add or remove the matching writer, pin test and docs together.");
 static_assert(detail_baseline_str::str_eq(
                   kGuardianBaselineMetrics[kGuardianBaselineUnpersistedIndex].tag,

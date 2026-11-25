@@ -11700,14 +11700,82 @@ void check_malformed_boot_counts_8019(const std::string& payload) {
         REQUIRE(b.engine->start_local().has_value());
         CHECK(b.engine->baseline_malformed_at_boot() == 1); // exactly 1, never 2
         CHECK(b.engine->baseline_rebaselined_at_boot() == 0); // the Absent tally is untouched
+        CHECK(b.engine->baseline_unreadable_at_boot() == 0);  // #5718: bad data is not a read error
     }
+}
+
+/// #5718: arm a boot-walk-only READ ERROR for ONE rule's seed lookup. The walk lists the rule
+/// keys up front and reads each rule row just before it re-arms that rule, so dropping the
+/// kv_store table in the re-arm fault hook (after the rule row was read, before the seed read)
+/// makes exactly that seed lookup fail for real ("no such table", KvStore::get_entry returns an
+/// error), and recreating it in the seed-read hook (right after the seed read) lets the rest of
+/// the arm proceed. The hooks capture the path BY VALUE, so no later engine call can reach a
+/// dangling reference. Rules later in key order lose their row with the table, so the ReadError
+/// rule must sort last.
+void arm_seed_read_error_5718(Boot5605& b, const fs::path& db, const std::string& rule_id,
+                              std::shared_ptr<std::atomic<int>> fired) {
+    b.engine->set_rearm_fault_hook_for_test([db, rule_id, fired](const std::string& id) {
+        if (id == rule_id) {
+            drop_kv_store_table_for_test(db);
+            fired->fetch_add(1);
+        }
+    });
+    b.engine->set_seed_read_hook_for_test([db, rule_id, fired](const std::string& id) {
+        if (id == rule_id)
+            recreate_kv_store_table_for_test(db);
+    });
 }
 
 } // namespace
 
-// ReadError at boot has no clean seam here (start_local reads the rule list from the same store,
-// so a dropped table removes the rules too); it is counted by neither tally (#8019 keeps that
-// half post-flip) and is not tested.
+TEST_CASE("#5718: a boot seed READ ERROR counts in the unreadable tally only, once per rule, on "
+          "both backends",
+          "[spark][guardian][baseline][boot][5718]") {
+    Spark4045Target t;
+    const fs::path target = t.file();
+    for (const bool prefer_spark : {true, false}) {
+        CAPTURE(prefer_spark);
+        BootRig5513 rig;
+        const fs::path db = seed_rules_5605(rig, {make_file_hash_rule("r1", target.string())});
+        Boot5605 b{db, prefer_spark};
+        auto fired = std::make_shared<std::atomic<int>>(0);
+        arm_seed_read_error_5718(b, db, "r1", fired);
+        CHECK(b.engine->baseline_unreadable_at_boot() == 0);
+        if (prefer_spark)
+            b.wire(); // the production order: wire BEFORE start_local
+        REQUIRE(b.engine->start_local().has_value());
+        REQUIRE(fired->load() == 1); // the seam really ran
+        CHECK(b.engine->baseline_unreadable_at_boot() == 1); // exactly 1, never 2
+        CHECK(b.engine->baseline_malformed_at_boot() == 0);   // never double counted
+        CHECK(b.engine->baseline_rebaselined_at_boot() == 0);
+    }
+}
+
+TEST_CASE("#5718: Absent, Malformed and ReadError seed lookups in one boot land in three "
+          "disjoint tallies",
+          "[spark][guardian][baseline][boot][5718]") {
+    Spark4045Target t;
+    for (const bool prefer_spark : {true, false}) {
+        CAPTURE(prefer_spark);
+        BootRig5513 rig;
+        const fs::path db = seed_rules_5605(
+            rig, {make_file_hash_rule("r1", t.file("a.txt").string()),
+                  make_file_hash_rule("r2", t.file("b.txt").string()),
+                  make_file_hash_rule("r3", t.file("c.txt").string())});
+        Boot5605 b{db, prefer_spark};
+        b.put_record("r2", "{this is not json"); // r1 stays Absent
+        auto fired = std::make_shared<std::atomic<int>>(0);
+        arm_seed_read_error_5718(b, db, "r3", fired); // r3 sorts last: the only read error
+        if (prefer_spark)
+            b.wire();
+        REQUIRE(b.engine->start_local().has_value());
+        REQUIRE(fired->load() == 1);
+        CHECK(b.engine->baseline_rebaselined_at_boot() == 1);
+        CHECK(b.engine->baseline_malformed_at_boot() == 1);
+        CHECK(b.engine->baseline_unreadable_at_boot() == 1);
+    }
+}
+
 TEST_CASE("#5605 T17a / #8019: a malformed record (bad JSON) counts in the malformed tally, "
           "not the Absent one, on both backends",
           "[spark][guardian][baseline][boot][5605][8019]") {
@@ -11740,6 +11808,7 @@ TEST_CASE("#8019: an Absent record counts in the Absent tally only, and a matchi
             REQUIRE(b.engine->start_local().has_value());
             CHECK(b.engine->baseline_rebaselined_at_boot() == 1);
             CHECK(b.engine->baseline_malformed_at_boot() == 0);
+            CHECK(b.engine->baseline_unreadable_at_boot() == 0);
         }
         { // a matching record (r1) and a retarget, i.e. a fingerprint mismatch (r2)
             BootRig5513 rig;
@@ -11755,6 +11824,7 @@ TEST_CASE("#8019: an Absent record counts in the Absent tally only, and a matchi
             REQUIRE(b.engine->start_local().has_value());
             CHECK(b.engine->baseline_rebaselined_at_boot() == 0);
             CHECK(b.engine->baseline_malformed_at_boot() == 0);
+            CHECK(b.engine->baseline_unreadable_at_boot() == 0);
         }
     }
 }
