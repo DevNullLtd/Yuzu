@@ -375,8 +375,9 @@ public:
     /// is NOT proof that a capture was lost: a rule never captured, a prior failed arm, a
     /// platform whose file mechanism cannot arm (the seed read runs before placement is decided,
     /// so nothing is re-captured there) and a genuinely lost capture all read the same. A read
-    /// error (counted by baseline_unreadable_at_boot() instead), a malformed record (counted by
-    /// baseline_malformed_at_boot() instead), a fingerprint mismatch (a retarget), a disabled
+    /// error on the baseline key of a rule whose row was read in the same walk (counted by
+    /// baseline_unreadable_at_boot() instead; a store-wide read failure is counted by no tally), a
+    /// malformed record (counted by baseline_malformed_at_boot() instead), a fingerprint mismatch (a retarget), a disabled
     /// rule and any apply_rules after boot are not counted. Written only under mtx_ during the
     /// one start_local walk (a second start_local is a no-op), so it is a per-boot constant
     /// afterwards; read lock-free.
@@ -387,8 +388,9 @@ public:
     /// malformed (bad JSON, a wrong schema version or an invalid hash). Such a rule is
     /// discarded and re-armed as if no baseline were on record, exactly like an Absent one, but
     /// is counted here and NOT in baseline_rebaselined_at_boot(): the two are disjoint. A
-    /// read error (counted by baseline_unreadable_at_boot()), a fingerprint mismatch (a
-    /// retarget), a disabled rule and any apply_rules after boot are not counted. Same lifetime
+    /// read error (counted by baseline_unreadable_at_boot() only for a rule whose row was read
+    /// in the same walk; a store-wide read failure is counted by no tally), a fingerprint
+    /// mismatch (a retarget), a disabled rule and any apply_rules after boot are not counted. Same lifetime
     /// and locking as baseline_rebaselined_at_boot() (written only under mtx_ during the one
     /// start_local walk, read lock-free) and also live on every agent, not gated on
     /// prefer_spark_. NOT proof that a capture was lost.

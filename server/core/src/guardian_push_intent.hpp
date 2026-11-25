@@ -32,8 +32,8 @@ namespace yuzu::server::guardian {
 
 /// Called by the fan-out ONCE, after the target set and every read the push depends on have
 /// resolved and BEFORE the first send, with the resolved target list. The caller writes the
-/// `attempted` audit row from it. Returning false means the row could not be stored (the caller
-/// has already written its own 503 answer): the fan-out then sends nothing and returns
+/// `attempted` audit row from it. Returning false means the row, the push id or the target digest
+/// could not be produced or stored (the caller has already written its own 503 answer): the fan-out then sends nothing and returns
 /// `kPushAuditRefused`. An empty function means "no intent row wanted" (a Baseline deploy or
 /// delete, a test), and is skipped.
 using PushIntentFn = std::function<bool(const std::vector<std::string>& targets)>;
