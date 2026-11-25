@@ -3441,7 +3441,7 @@ public:
         metrics_.describe(detail::kGuardianIoCeilingTagRejectedGauge,
                           detail::kGuardianIoCeilingTagRejectedHelp, "gauge");
         // #5605 baseline-persistence fleet rollup, from the SAME table recompute_metrics clears and
-        // publishes from. Row 0 is a re-statable current gauge (the alerted one); rows 1 to 3
+        // publishes from. Row 0 is a re-statable current gauge (the alerted one); rows 1 to 4
         // are monitor-only - see guardian_baseline_fleet_tags.hpp before writing an alert.
         for (const auto& m : detail::kGuardianBaselineMetrics)
             metrics_.describe(m.gauge, m.help, "gauge");
@@ -24683,14 +24683,18 @@ private:
                                         const guardian::PushIntentFn& on_intent) -> int {
                 if (!guaranteed_state_store_)
                     return 0;
-                // Parse an explicit scope FIRST. It is a pure check (no store read), and an
-                // invalid scope must be refused (-1) without touching the heartbeat reconcile:
-                // the invalidations below move the bundle cache epoch and withhold every
-                // reconcile that is in flight on this replica, which a push that sends nothing
-                // has no business doing. The parsed expression is used for the target
-                // resolution further down. (A degraded store read below still returns -2 after
-                // the invalidations: a caller that bumps the generation has already done so, and
-                // the heartbeat reconcile converges the fleet once the store recovers.)
+                // Parse an explicit scope FIRST. It is a pure check (no store read), so an
+                // invalid scope is refused (-1) before the cache invalidations below and a
+                // malformed request cannot withhold any in-flight reconcile (the one -1 below,
+                // a shutdown race, is the exception). Every later refusal comes AFTER those
+                // invalidations: a degraded store read (-2) and a refused `attempted` audit
+                // row (kPushAuditRefused) alike. The invalidations move the bundle cache epoch
+                // and withhold every reconcile in flight on this replica, so during an
+                // audit-store outage each refused push withholds them again, each withheld
+                // agent being admitted again when its 25 s claim expires. Nothing is sent and
+                // no per-agent state is touched by a refused push; the heartbeat reconcile
+                // converges the fleet once the store recovers. The parsed expression is used
+                // for the target resolution further down.
                 std::optional<yuzu::scope::Expression> parsed_scope;
                 if (!scope.empty() && !(scope.starts_with("group:") && mgmt_group_store_)) {
                     auto parsed = yuzu::scope::parse(scope);
@@ -24846,7 +24850,8 @@ private:
                 // This is the list the loop below iterates: the scope is not resolved a second
                 // time for the digest. Nothing has been sent and no per-agent state has been
                 // touched yet, so a refused row (false: the route has already answered 503) costs
-                // the fleet nothing beyond the cache invalidation above. A Baseline deploy or
+                // the fleet nothing beyond the cache invalidations at the top of this closure
+                // (see the comment there for which refusals reach them). A Baseline deploy or
                 // delete passes an empty hook and writes no row.
                 if (on_intent && !on_intent(targets))
                     return guardian::kPushAuditRefused;

@@ -15,8 +15,10 @@
 //     delivery receipt.
 //   - The attempted row therefore records INTENT. An attempted row with no outcome row for the
 //     same push_id means the server stopped before the outcome row was written: every agent in the
-//     intended set may have been reached, and the push is safe to send again (it is idempotent
-//     per agent).
+//     intended set may have been reached, and the push can be sent again. An agent that already
+//     holds the pushed rule set is left in the same state by a second send, but an
+//     `emit_verdicts` push re-sends a verdict burst on every send, so the push as a whole is not
+//     idempotent.
 //
 // The callback type and the sentinel live here, in a header with no protobuf include, because
 // rest_api_v1.hpp and mcp_server.hpp both spell the GuardianPushFn type.
