@@ -3477,7 +3477,7 @@ since they're hardening ON TOP OF an already-correct #2818 fix, not a defect in 
     (after the rule row is read, before the seed read) and recreating it in the seed-read hook.
     The persist-side "write anyway" on a read error of the pre-write re-check is still
     unsignalled; its decision is recorded in `docs/user-manual/guaranteed-state.md`
-    ("Read errors stay uncounted");
+    ("The write-side re-check read error is not signalled");
   - (b) a retarget whose new capture was never written before a crash (the old record still
     reads Ok);
   - (c) a capture that was never staged while an older record under that rule id exists (for
