@@ -52,11 +52,14 @@
 ///    capture was lost. A boot read error is counted by neither of these two tags.
 ///  - kGuardianBaselineUnreadableAtBootTag (#5718) is sparse (0 omits;
 ///    GuardianEngine::baseline_unreadable_at_boot()): rules whose boot re-arm seed lookup got a
-///    READ ERROR from the local KV store (a corrupt or locked store), so the record could not be
-///    judged at all. Disjoint from the two tags above: bad data is malformed, an unreadable
-///    store is this one. Like them it is a per-boot count, not retained (the next boot reports
-///    only what that boot's walk found), live on every agent, and NOT proof that a capture was
-///    lost.
+///    READ ERROR on that rule's baseline record, so the record could not be judged at all, for a
+///    rule whose row the same boot walk had already read. Disjoint from the two tags above: bad
+///    data is malformed, a failed read is this one. Like them it is a per-boot count, not
+///    retained (the next boot reports only what that boot's walk found), live on every agent, and
+///    NOT proof that a capture was lost. Two cases are NOT counted: a store-wide fault (the walk
+///    lists the cached rules through KvStore::list(), which returns an empty list on an error, so
+///    an unreadable store presents zero rules and no seed lookup runs) and a read error on a
+///    later push re-arm (only the boot walk counts).
 
 #include <cstdint>
 #include <optional>

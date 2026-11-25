@@ -376,10 +376,10 @@ public:
     /// platform whose file mechanism cannot arm (the seed read runs before placement is decided,
     /// so nothing is re-captured there) and a genuinely lost capture all read the same. A read
     /// error (counted by baseline_unreadable_at_boot() instead), a malformed record (counted by
-    /// baseline_malformed_at_boot() instead), a fingerprint mismatch (a retarget), a disabled rule and any apply_rules after boot are not
-    /// counted. Written only under mtx_ during the one start_local
-    /// walk (a second start_local is a no-op), so it is a per-boot constant afterwards; read
-    /// lock-free.
+    /// baseline_malformed_at_boot() instead), a fingerprint mismatch (a retarget), a disabled
+    /// rule and any apply_rules after boot are not counted. Written only under mtx_ during the
+    /// one start_local walk (a second start_local is a no-op), so it is a per-boot constant
+    /// afterwards; read lock-free.
     /// Live on every agent today (not gated on prefer_spark_).
     [[nodiscard]] std::uint64_t baseline_rebaselined_at_boot() const noexcept;
     /// #8019: the same boot-time count for the other half of "boot seed found no usable
@@ -388,18 +388,22 @@ public:
     /// discarded and re-armed as if no baseline were on record, exactly like an Absent one, but
     /// is counted here and NOT in baseline_rebaselined_at_boot(): the two are disjoint. A
     /// read error (counted by baseline_unreadable_at_boot()), a fingerprint mismatch (a
-    /// retarget), a disabled rule and any apply_rules after boot are not counted. Same lifetime and locking as baseline_rebaselined_at_boot()
-    /// (written only under mtx_ during the one start_local walk, read lock-free) and also live
-    /// on every agent, not gated on prefer_spark_. NOT proof that a capture was lost.
+    /// retarget), a disabled rule and any apply_rules after boot are not counted. Same lifetime
+    /// and locking as baseline_rebaselined_at_boot() (written only under mtx_ during the one
+    /// start_local walk, read lock-free) and also live on every agent, not gated on
+    /// prefer_spark_. NOT proof that a capture was lost.
     [[nodiscard]] std::uint64_t baseline_malformed_at_boot() const noexcept;
     /// #5718: the same boot-time count for the third kind of unusable boot seed: rules whose
-    /// boot re-arm seed lookup could not READ the record at all (the local KV store returned a
-    /// read error: a corrupt or locked store). The record may be perfectly good; the lookup
-    /// could not tell. Such a rule is re-armed as if no baseline were on record, exactly like an
-    /// Absent or Malformed one, but is counted here and in neither of the other two: the three
-    /// are disjoint (bad data is Malformed, an unreadable store is this one). A fingerprint
-    /// mismatch (a retarget), a disabled rule and any apply_rules after boot are not counted.
-    /// Same lifetime and locking as baseline_malformed_at_boot() (written only under mtx_
+    /// boot re-arm seed lookup could not READ that rule's baseline record (the local KV store
+    /// returned a read error for it), for a rule whose row the same boot walk had already read.
+    /// The record may be perfectly good; the lookup could not tell. Such a rule is re-armed as
+    /// if no baseline were on record, exactly like an Absent or Malformed one, but is counted
+    /// here and in neither of the other two: the three are disjoint (bad data is Malformed, a
+    /// failed read is this one). NOT counted: a store-wide fault (the walk lists the cached
+    /// rules through KvStore::list(), which returns an empty list on an error, so an unreadable
+    /// store presents zero rules and no seed lookup runs), a read error on a later push re-arm
+    /// (boot_rearm_walk_ is false then), a fingerprint mismatch (a retarget) and a disabled
+    /// rule. Same lifetime and locking as baseline_malformed_at_boot() (written only under mtx_
     /// during the one start_local walk, read lock-free), live on every agent, not gated on
     /// prefer_spark_. A per-boot count, not retained: it is not persisted, and the next boot
     /// reports only what that boot's walk found. NOT proof that a capture was lost.

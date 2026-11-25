@@ -3415,7 +3415,9 @@ public:
                               // on every agent: a boot re-arm found a persisted record that was
                               // present but malformed). #5718: the unreadable-at-boot count
                               // rides beside both (sparse, live on every agent: a boot re-arm
-                              // could not read the persisted record at all). All accessors are
+                              // could not read that rule's persisted record; a store-wide fault
+                              // is not counted, see guardian_baseline_heartbeat.hpp). All
+                              // accessors are
                               // lock-free. One try for all five: a throw skips the group's
                               // REMAINING emitters for that tick (tags already written stay),
                               // counted once. The older persist_failures tag is emitted last,

@@ -11776,6 +11776,33 @@ TEST_CASE("#5718: Absent, Malformed and ReadError seed lookups in one boot land 
     }
 }
 
+TEST_CASE("#5718: a store-wide KV failure at boot leaves the malformed and unreadable tallies "
+          "at 0 (documented limit)",
+          "[spark][guardian][baseline][boot][5718]") {
+    // The boot walk lists the cached rules through KvStore::list(), which returns an empty list
+    // on an error, so a store that is unreadable as a whole presents the walk with ZERO rules and
+    // no seed lookup ever runs: nothing is counted as unreadable. Only a read error for a rule
+    // whose row WAS read in the same walk is counted (the test above). This pins that limit so
+    // a change to it is a deliberate one; the docs say the same.
+    Spark4045Target t;
+    const fs::path target = t.file();
+    for (const bool prefer_spark : {true, false}) {
+        CAPTURE(prefer_spark);
+        BootRig5513 rig;
+        const fs::path db = seed_rules_5605(rig, {make_file_hash_rule("r1", target.string())});
+        Boot5605 b{db, prefer_spark};
+        if (prefer_spark)
+            b.wire(); // the production order: wire BEFORE start_local
+        drop_kv_store_table_for_test(db); // the whole store fails, before any rule row is read
+        const bool started = b.engine->start_local().has_value();
+        recreate_kv_store_table_for_test(db); // let the teardown flush succeed quietly
+        REQUIRE(started);
+        CHECK(b.engine->baseline_unreadable_at_boot() == 0);
+        CHECK(b.engine->baseline_malformed_at_boot() == 0);
+        CHECK(b.engine->baseline_rebaselined_at_boot() == 0);
+    }
+}
+
 TEST_CASE("#5605 T17a / #8019: a malformed record (bad JSON) counts in the malformed tally, "
           "not the Absent one, on both backends",
           "[spark][guardian][baseline][boot][5605][8019]") {

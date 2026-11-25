@@ -1859,10 +1859,12 @@ flip, with a red-first test each:
     agent coalesce; (iv) every dispatched target uses one dispatch position, so a very large
     push can end waiting scheduled-run retries. Follow-ups, not yet done: a pacing design for
     the fan-out, a heartbeat tag reporting how many agents are capable of honouring the flag
-    (`agents_capable`), and a counter for a baseline read error at boot (the baseline-persistence
-    tags count a malformed or absent record, not a read error). Done in this change: an
-    `attempted` audit row before every push that reaches the fan-out on the two operator push routes
-    (REST push and MCP `push_guardian_rules`); Baseline deploy and delete still write only their
+    (`agents_capable`), and a signal for a store-wide KV fault at boot (the unreadable-at-boot
+    count covers only a failed read of one rule's record in a walk that listed the rules).
+    Done in this change: on the two operator push routes (REST push and MCP
+    `push_guardian_rules`), a push that passes the scope and store checks writes an `attempted`
+    audit row immediately before its first send, and a push refused for a bad scope or a
+    degraded store writes only a `denied` row; Baseline deploy and delete still write only their
     outcome rows, and an `attempted` row for them is a follow-up. Precondition (e) is a per-mechanism deaf-watch test (watched directory
     deleted and recreated, stale handle) proving each shipped mechanism calls `fault()` (loss (6);
     #5719); (e) is tracked in #5719, and its tests are #5719 item 5 (not every mechanism is covered: the Windows Service mechanism is uncovered; status below); (b) is implemented by #5719 PR-A (inactive in production; observed only on rig-flipped agents, see precondition (b)).
@@ -3469,10 +3471,14 @@ since they're hardening ON TOP OF an already-correct #2818 fix, not a defect in 
     boot read error are no longer in this list: each is counted, once per rule per boot and
     disjointly from the Absent count and from each other, a Malformed record by the tag
     `yuzu.guardian_baseline_malformed_at_boot` (gauge
-    `yuzu_fleet_guardian_baseline_malformed_at_boot`, #8019) and a read error from the local
-    KV store by the tag `yuzu.guardian_baseline_unreadable_at_boot` (gauge
+    `yuzu_fleet_guardian_baseline_malformed_at_boot`, #8019) and a read error on a rule's
+    baseline record, for a rule whose row the same walk had read, by the tag
+    `yuzu.guardian_baseline_unreadable_at_boot` (gauge
     `yuzu_fleet_guardian_baseline_unreadable_at_boot`, #5718). Both are boot walk only,
-    per-boot counts that are not retained, and monitor-only. The read-error case is exercised
+    per-boot counts that are not retained, and monitor-only. The unreadable tag does NOT count a
+    store-wide fault (the walk lists the cached rules through a call that returns an empty list
+    on an error, so it sees no rules and runs no lookup; follow-up, to be filed) or a read
+    error on a later push re-arm. The read-error case is exercised
     by dropping the `kv_store` table through a second connection inside the re-arm fault hook
     (after the rule row is read, before the seed read) and recreating it in the seed-read hook.
     The persist-side "write anyway" on a read error of the pre-write re-check is still

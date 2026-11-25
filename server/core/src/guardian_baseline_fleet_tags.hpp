@@ -18,9 +18,12 @@
 ///    for the other kind of unusable boot seed (a record that was present but malformed). Disjoint
 ///    from row 1. Live on both detection backends, NOT proof of a lost capture. Monitor-only.
 ///  - row 4 `unreadable_at_boot` (#5718): SUM of sparse per-boot counts, the same shape as rows 1
-///    and 3 for the third kind of unusable boot seed (the local KV store returned a read error,
-///    so the record could not be judged). Disjoint from rows 1 and 3. Live on both detection
-///    backends, NOT proof of a lost capture. Monitor-only.
+///    and 3 for the third kind of unusable boot seed (the local KV store returned a read error
+///    for a rule's baseline record, so the record could not be judged, in a boot walk that had
+///    already read that rule's row). Disjoint from rows 1 and 3. Live on both detection
+///    backends, NOT proof of a lost capture. Monitor-only. It does NOT count a store-wide fault
+///    (the walk lists the cached rules through a call that returns an empty list on an error, so
+///    it sees no rules and runs no lookup) or a read error on a later push re-arm.
 ///
 /// `_reporting` counts an agent ONLY when row 0 (the unpersisted tag) parsed: the other tags
 /// are sparse or cumulative, so an any-row union would count a legacy agent that emitted only a
@@ -124,17 +127,19 @@ inline constexpr GuardianBaselineMetric kGuardianBaselineMetrics[] = {
     {"yuzu.guardian_baseline_unreadable_at_boot",
      "yuzu_fleet_guardian_baseline_unreadable_at_boot",
      "Fleet SUM of enabled file-hash-equals rules with no authored expected_hash whose boot re-arm "
-     "seed lookup could not READ the persisted baseline record (the agent's local KV store "
-     "returned a read error, for example a corrupt or locked store; both detection backends; "
-     "counted once per rule per agent boot; sparse per agent, so ABSENT means no agent reported "
-     "a non-zero count). The record may be intact: the lookup could not tell. Each such rule "
+     "seed lookup could not READ that rule's persisted baseline record (the agent's local KV "
+     "store returned a read error for it, for a rule whose row the same boot walk had read; both "
+     "detection backends; counted once per rule per agent boot; sparse per agent, so ABSENT "
+     "means no agent reported a non-zero count). The record may be intact: the lookup could "
+     "not tell. Each such rule "
      "re-arms as if none were on record, so where the file mechanism can arm it re-captures the "
      "file's CURRENT content as its baseline at that boot. Disjoint from "
      "yuzu_fleet_guardian_baseline_rebaselined_at_boot (an absent record) and "
      "yuzu_fleet_guardian_baseline_malformed_at_boot (a record that was read and was unusable). "
-     "A fingerprint mismatch (retarget) is counted by none of the three. A per-boot reading, not "
-     "retained: the next boot reports only what its own walk found. NOT proof that a capture was "
-     "lost. Monitor-only; never alert on it"},
+     "A fingerprint mismatch (retarget) is counted by none of the three. NOT counted: a "
+     "store-wide fault (the boot walk then sees no rules and runs no lookup) and a read error on "
+     "a later push re-arm. A per-boot reading, not retained: the next boot reports only what its "
+     "own walk found. NOT proof that a capture was lost. Monitor-only; never alert on it"},
 };
 
 inline constexpr std::size_t kNGuardianBaselineMetrics = std::size(kGuardianBaselineMetrics);
