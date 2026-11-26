@@ -997,9 +997,9 @@ struct Root {
  * Walk `roots` breadth-first through `fs`: walk_shared() with one kind, collecting its candidates. A
  * root is depth 0; a root under another one of the list is listed once, as part of the walk above it.
  * `deadline` is computed once by the caller (the scan reuses the same instant for its archive reads);
- * it and the entry budget are checked before every directory is listed, i.e. after the previous one
- * finished, and the entry budget is also enforced entry by entry so stats.entries never exceeds
- * limits.max_entries. `policy` defaults to the Java scan's behaviour.
+ * it is checked before every directory is listed, i.e. after the previous one finished, and the entry
+ * budget entry by entry, so stats.entries never exceeds limits.max_entries. `policy` defaults to the
+ * Java scan's behaviour.
  */
 [[nodiscard]] inline WalkResult walk(std::span<const std::string> roots, const WalkLimits& limits,
                                      const FsOps& fs, std::chrono::steady_clock::time_point deadline,
