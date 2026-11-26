@@ -355,8 +355,9 @@ inline constexpr std::array kBackgroundJobs = std::to_array<BackgroundJobDecl>({
      "bounds the connection acquire, not the rows) and not a would-wipe reaper"},
     {"ota_transfer_watchdog.sweep_once", "OtaTransferWatchdog::sweeper_",
      BackgroundJobClass::ReplicaSafe,
-     "per-replica: cancels only the OTA transfers registered on THIS replica's gRPC server "
-     "(borrowed ServerContext*); the sole per-replica OTA deadline enforcer — MUST run "
+     "per-replica: cancels only the OTA transfers (AgentServiceImpl's instance) and the agent "
+     "stream command writes (AgentRegistry's instance) registered on THIS replica's gRPC server "
+     "(borrowed ServerContext*); the sole per-replica enforcer of both deadlines — MUST run "
      "per-replica, never leader-gate; no shared state"},
     {"mcp_stream_bridge.run_projector", "McpStreamBridge::projector_",
      BackgroundJobClass::ReplicaSafe,

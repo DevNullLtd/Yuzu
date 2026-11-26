@@ -12391,8 +12391,9 @@ public:
         // background threads below (policy evaluation, pre-flight runner,
         // quarantine containment reconciler, schedule tick) — all four
         // synchronously call into AgentRegistry::send_to() ->
-        // stream->Write(), which can block indefinitely on an HTTP/2
-        // flow-control window with no bound of its own (PolicyEvaluator via
+        // stream->Write(), which can block on an HTTP/2 flow-control window
+        // until the registry's write deadline (stream_write_deadline, up to 32
+        // minutes), far past this shutdown's budget (PolicyEvaluator via
         // dispatch_instruction() -> the same shared command_dispatch_fn
         // closure the other three use — governance Gate 3 architect,
         // 2026-08-30: the original #3495 fix moved this call ahead of only
@@ -15170,7 +15171,7 @@ private:
             env.on_live_bound_refused = [] {
                 spdlog::warn("software sync: a run was refused because the maximum number of send loops "
                              "are already alive; sync stays limited until one of their sends unwinds "
-                             "(a stalled agent stream) or the server restarts");
+                             "(a stalled agent stream)");
             };
             env.on_result = [this](std::string_view result) {
                 metrics_.counter("yuzu_server_software_sync_runs_total", {{"result", std::string(result)}})
@@ -15191,8 +15192,9 @@ private:
     /// `delay_max_s` > 0 spreads the agents' reports over that many seconds (the pacing rule's
     /// answer); `execution_id` ties the replies to the run's tracker row. The send loop is
     /// synchronous in the request thread, as the other uncapped fan-outs are. ponytail: a background
-    /// sender would free the request worker for a fleet-sized loop; the Runner's live-send bound
-    /// (kMaxLiveRuns) caps the workers a stalled stream can strand until then.
+    /// sender would free the request worker for a fleet-sized loop; each send is bounded by the
+    /// registry's write deadline, one per agent that does not accept it, and the Runner's live-send
+    /// bound (kMaxLiveRuns) caps the workers such loops can hold until then.
     [[nodiscard]] yuzu::server::software_sync::DispatchResult
     push_sync_now_confined(const auth::Session& sess, const std::vector<std::string>& ids,
                            const std::string& source, std::int64_t delay_max_s = 0,

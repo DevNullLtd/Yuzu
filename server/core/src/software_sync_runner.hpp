@@ -52,10 +52,10 @@
 namespace yuzu::server::software_sync {
 
 /// The most send loops that may be alive at once in this process (a run counts from the moment
-/// it is admitted until its send returns). A connected agent that has stopped reading blocks its
-/// own write, and a blocked send cannot be cancelled, so without a bound a persistent stall would
-/// strand one request worker per run. A run past this is refused with 409 and nothing is left
-/// behind.
+/// it is admitted until its send returns). A run sends to its targets one after another, and a
+/// send that an agent does not accept holds the run's request worker until the registry's write
+/// deadline cancels it (stream_write_deadline, one per such agent), so this bounds how many
+/// workers can be held that way. A run past this is refused with 409 and nothing is left behind.
 inline constexpr int kMaxLiveRuns = 3;
 
 /// The seams a run needs. The server wires them; a test fakes them.
@@ -456,9 +456,9 @@ private:
 
     /// One key's run state plus its cooldown stamp. An entry with `phase == Idle` is only a stamp.
     /// Pending: admitted and not settled yet (the audit write, the execution record, the send
-    /// loop). It cannot expire (a stalled send must not let a second run of the same key start) and
-    /// is never joined, so a join only ever reports a run whose frames were accepted. Running:
-    /// sent, and spreading until `ends_at`.
+    /// loop). It cannot expire (however long the send loop takes, a second run of the same key
+    /// must not start) and is never joined, so a join only ever reports a run whose frames were
+    /// accepted. Running: sent, and spreading until `ends_at`.
     struct KeyState {
         enum class Phase { Idle, Pending, Running } phase{Phase::Idle};
         std::uint64_t ledger_id{0};

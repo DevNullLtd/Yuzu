@@ -1691,6 +1691,22 @@ activity (own audit rows: `access_review.exported`, `.campaign_opened`,
 convention in `docs/observability-conventions.md`, so `absent()`-style
 alerts stay meaningful.
 
+## Agent command write deadline metric
+
+```
+# HELP yuzu_server_agent_stream_write_deadline_exceeded_total Direct agent Subscribe streams cancelled because a command write was still in flight at its write deadline
+# TYPE yuzu_server_agent_stream_write_deadline_exceeded_total counter
+yuzu_server_agent_stream_write_deadline_exceeded_total 0
+```
+
+A command write to a directly connected agent has a deadline: 30 seconds for each started
+64 KiB of the command, at most 32 minutes. At the deadline the server cancels that agent's
+Subscribe stream, counts it here, logs a warning that names the agent, and the agent
+reconnects on its own. A command whose write had not completed is reported as not sent; one
+increment is not by itself proof that the command was not delivered. Unlabelled, 0 from
+server start. Commands for gateway-connected agents are queued, not written, and are never
+counted. No alert ships with it.
+
 ## Agent OTA pull metrics (#913, #911, #416)
 
 ```

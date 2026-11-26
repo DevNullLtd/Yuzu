@@ -1669,12 +1669,14 @@ place, **Hardware** and **Software**, each its own page:
       device accepted does not start the cooldown. A single device is exempt from the
       spread, the join and the cooldown. At most three send loops are alive in a server
       process at once, and a fourth is `409`: the server sends to its targets one after
-      another, and a connected agent that has stopped reading holds its run (the stalled
-      send itself is not cancelled). A server clock that steps backwards cannot lock a key
-      out: a last-run time in the future is ignored. The run state, the cooldown and the
-      budget are held in memory in each server process, not across a cluster: with several
-      active servers every one paces and joins on its own, and a restart forgets them (agents
-      keep the delays they already armed).
+      another. When a connected agent has not accepted a command by the write deadline
+      (30 seconds for an ordinary command, at most 32 minutes for the largest), the server
+      cancels that agent's stream; a command whose write had not completed is counted as
+      not sent, and the agent reconnects on its own. A server clock that steps backwards
+      cannot lock a key out: a last-run time in the future is ignored. The run state, the
+      cooldown and the budget are held in memory in each server process, not across a
+      cluster: with several active servers every one paces and joins on its own, and a
+      restart forgets them (agents keep the delays they already armed).
     - **Audit and result.** The request is audited as `inventory.sync.request` (the
       whole-fleet row as `software_estate.sync.fleet_wide`) before anything is sent, and is
       refused if the audit row cannot be written. `202` means the request was sent, not that

@@ -3,8 +3,10 @@
 /// @file agent_registry.hpp
 /// Agent session tracking, scope evaluation, and fleet health aggregation.
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <functional>
@@ -35,6 +37,7 @@
 #include "dispatch_denial.hpp"
 #include "event_bus.hpp"
 #include "offline_endpoint_store.hpp" // HA WS-5: PresenceIdentity is a value member (presence_cache_)
+#include "ota_transfer_watchdog.hpp"  // AgentRegistry::write_watchdog_ bounds command writes
 #include "scope_eval_error.hpp" // #4981 PR-1: ScopeEvalError, evaluate_scope's typed failure surface
 #include "scope_engine.hpp"
 
@@ -472,6 +475,29 @@ struct PluginMeta {
     std::vector<std::string> actions;
 };
 
+// -- Command writes on a direct agent stream ----------------------------------
+
+/// The write boundary of a direct agent's Subscribe stream: the interface type (which the live
+/// `grpc::ServerReaderWriter` derives from), so a test can stand a fake in for it.
+using AgentCommandStream =
+    grpc::ServerReaderWriterInterface<pb::CommandRequest, pb::CommandResponse>;
+
+/// Deadline for one command write: kStreamWriteDeadline per started kStreamWriteDeadlineUnitBytes
+/// of the serialised command (the rate the update-download chunk bound allows), for at most
+/// kStreamWriteDeadlineMaxUnits units. That cap is the maximum, enforced here rather than assumed
+/// from a size limit elsewhere.
+// ponytail: no flag; add one when an operator reports a cancel on a healthy slow link.
+inline constexpr std::chrono::seconds kStreamWriteDeadline{30};
+inline constexpr std::size_t kStreamWriteDeadlineUnitBytes{64 * 1024};
+inline constexpr std::size_t kStreamWriteDeadlineMaxUnits{64};
+
+[[nodiscard]] constexpr std::chrono::seconds stream_write_deadline(std::size_t wire_bytes) {
+    const std::size_t units = wire_bytes / kStreamWriteDeadlineUnitBytes +
+                              (wire_bytes % kStreamWriteDeadlineUnitBytes != 0 ? 1u : 0u);
+    return kStreamWriteDeadline * static_cast<int>(std::clamp<std::size_t>(
+                                      units, 1u, kStreamWriteDeadlineMaxUnits));
+}
+
 // -- Agent session (one per connected agent) ----------------------------------
 //
 // IMMUTABILITY CONTRACT: the identity fields (agent_id..scopable_tags) are
@@ -480,7 +506,8 @@ struct PluginMeta {
 // does not edit in place. Lock-free readers (scope evaluation, the DEX perf
 // provider) depend on this — NONE of them reads `gateway_node`,
 // `gateway_wire_capabilities`, or `gateway_stream_home_id` (verified: their
-// readers are send_to/send_to_all, `has_remote_presence`,
+// readers are AgentRegistry::deliver (behind send_to/send_to_all),
+// `send_via_directory`, `has_remote_presence`,
 // `lacks_local_delivery_path`/`needs_directory_consult` (#5685 hp-1, via
 // `no_delivery_path`, which only TRY-locks `stream_mu`) and
 // agent_registry.cpp's own gateway_stream_home_id() accessor, all under
@@ -493,16 +520,31 @@ struct PluginMeta {
 // instead, which both raced stream_mu's readers and contradicted this
 // comment) and the atomics last_activity_epoch_ms and
 // presence_plugins_published and presence_plugins_retry_after_ms (written by HeartbeatIngestion). `session_id` is ALSO
-// rewritten in place after publication, by AgentRegistry::map_session under
+// rewritten in place after publication, by AgentRegistry::map_session (and by
+// set_stream, which shares its body) under
 // AgentRegistry::mu_ (an exception to the identity-field rule above): read
 // it only through session_is()/session_id_of(), never through a
 // get_session()/find_by_session() pointer after the lock is released (#5684).
+//
+// LOCKS. Each session has two, with different jobs:
+//   stream_mu  guards the post-publication connection fields named above. It is held to read or
+//              write them, never across a stream write.
+//   write_mu   serialises writes on the stream and is the ONLY lock held across one. Every write
+//              is registered with the registry's write watchdog, which cancels the stream when
+//              the write is still in flight at its deadline (stream_write_deadline).
+// A sender takes write_mu, reads the fields under stream_mu, releases stream_mu, then writes.
+// detach_stream clears the fields and then takes write_mu, so a stream's handler returns only once
+// no write can still be using that stream or its context.
+// ORDER: write_mu -> stream_mu -> gw_pending_mu_; write_mu -> the watchdog's own mutex;
+// AgentRegistry::mu_ -> stream_mu (set_stream). Never hold mu_ or stream_mu while taking
+// write_mu; never take mu_ under stream_mu or write_mu. Code that takes only mu_ and stream_mu
+// never waits on a stream write.
 // (Governance G3 cpp-safety — keep it true.)
 
 struct AgentSession {
     std::string agent_id;
     // Unique per connection — used to prevent stale cleanup races. Rewritten in place by
-    // map_session under AgentRegistry::mu_: read only via session_is()/session_id_of().
+    // map_session/set_stream under AgentRegistry::mu_: read only via session_is()/session_id_of().
     std::string session_id;
     std::string hostname;
     std::string os;
@@ -528,7 +570,7 @@ struct AgentSession {
     std::string cluster_id;
 
     // Stream pointer -- valid only while Subscribe() RPC is active.
-    grpc::ServerReaderWriter<pb::CommandRequest, pb::CommandResponse>* stream = nullptr;
+    AgentCommandStream* stream = nullptr;
     grpc::ServerContext* server_context = nullptr; // for timeout cancellation
     // PR3 H-1: the client leaf PEM presented when this Subscribe stream was
     // established, captured so a background sweep can re-evaluate revocation on
@@ -556,6 +598,8 @@ struct AgentSession {
     /// (`GatewayUpstreamServiceImpl::NotifyStreamStatus`).
     std::string gateway_stream_home_id;
     std::mutex stream_mu;
+    /// Serialises writes on `stream`; the only lock held across one (LOCKS, above).
+    std::mutex write_mu;
 
     /// #5685 follow-up: set once this session's `plugin_names` reached the durable presence row
     /// (a successful `OfflineEndpointStore::upsert` that carried them), so later heartbeats skip
@@ -577,7 +621,12 @@ struct AgentSession {
 
 class AgentRegistry {
 public:
-    explicit AgentRegistry(EventBus& bus, yuzu::MetricsRegistry& metrics);
+    /// `write_sweep_interval` is how often the write watchdog looks for a command write past its
+    /// deadline; 0 starts no sweeper thread (tests, which drive
+    /// `write_watchdog_for_test().sweep_once()` themselves).
+    explicit AgentRegistry(EventBus& bus, yuzu::MetricsRegistry& metrics,
+                           std::chrono::milliseconds write_sweep_interval =
+                               std::chrono::milliseconds{1000});
 
     /// Register (or re-register) an agent. On re-registration, first revokes any device tokens
     /// bound to this agent_id (W1.5 / #823, corrected by #3401 — see `revoke_by_device`) BEFORE
@@ -611,10 +660,26 @@ public:
     [[nodiscard]] std::expected<std::shared_ptr<AgentSession>, std::string>
     register_agent(const pb::AgentInfo& info);
 
-    void set_stream(const std::string& agent_id,
-                    grpc::ServerReaderWriter<pb::CommandRequest, pb::CommandResponse>* stream,
-                    grpc::ServerContext* context = nullptr,
-                    const std::string& peer_cert_pem = {});
+    /// Attach a direct agent's Subscribe stream. A non-empty `session_id` is mapped in the same
+    /// `mu_` hold (as `map_session` does it), so the stream and the session id are published
+    /// together. Returns the session attached to, which the handler passes to `detach_stream`;
+    /// nullptr for an unknown agent.
+    std::shared_ptr<AgentSession> set_stream(const std::string& agent_id,
+                                             AgentCommandStream* stream,
+                                             grpc::ServerContext* context = nullptr,
+                                             const std::string& peer_cert_pem = {},
+                                             const std::string& session_id = {});
+
+    /// A stream's handler calls this on every exit path before it returns. Clears the connection
+    /// fields if `stream` is still the session's stream (a finished stream is cleared by identity),
+    /// then takes the session's write_mu, so a send already using the stream has returned when this
+    /// does. Takes no registry-wide lock, so it also covers a session a re-registration has since
+    /// replaced. A null session is a no-op; safe to call more than once.
+    void detach_stream(const std::shared_ptr<AgentSession>& session,
+                       const AgentCommandStream* stream) noexcept;
+
+    /// TEST ONLY: the watchdog that bounds command writes.
+    OtaTransferWatchdog& write_watchdog_for_test() { return write_watchdog_; }
 
     void clear_stream(const std::string& agent_id);
 
@@ -1064,9 +1129,10 @@ public:
     /// a direct agent has a stream, a gateway agent has a `gateway_node`. False
     /// for an unknown id (that is a plain local miss, handled by the caller).
     /// Takes `mu_` only to copy the session pointer, then only TRY-locks
-    /// `stream_mu` (never both at once): a held `stream_mu` means a send to the
-    /// session is in flight, so it is reported as HAVING a path. A stalled
-    /// stream write therefore cannot stall a caller of this.
+    /// `stream_mu` (never both at once): a held `stream_mu` means the
+    /// connection fields are being read or published, and is reported as HAVING
+    /// a path. `stream_mu` is never held across a stream write, so a caller of
+    /// this never waits on one.
     [[nodiscard]] bool lacks_local_delivery_path(const std::string& agent_id) const;
 
     /// What `GatewayRouteFallback::prepare` asks per candidate, in ONE registry lookup: true when
@@ -1350,6 +1416,17 @@ private:
     std::unordered_map<std::string, std::string> session_to_agent_;
     EventBus& bus_;
     yuzu::MetricsRegistry& metrics_;
+
+    /// `map_session`'s body. Caller holds `mu_`.
+    void map_session_locked(const std::string& session_id, const std::string& agent_id);
+    /// The one send path of `send_to` and `send_to_all`: queue `cmd` for a gateway-routed session,
+    /// or write it on the direct stream under `deadline`. Returns whether it was queued, or what
+    /// the write returned. Caller holds `s.write_mu`.
+    bool deliver(AgentSession& s, const std::string& agent_id, const ClassifiedCommand& cmd,
+                 std::chrono::seconds deadline);
+    /// Cancels a direct stream whose command write is still in flight at its deadline. This
+    /// registry's own instance, so the bound cannot be left unwired.
+    OtaTransferWatchdog write_watchdog_;
 
     /// HA WS-5 (ADR-2002 §7a). Empty = presence unconfigured (local-only
     /// behavior, unchanged from pre-WS-5). Set once via configure_presence
