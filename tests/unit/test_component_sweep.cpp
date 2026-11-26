@@ -8,7 +8,7 @@
  *  - one listing per directory: walking each kind on its own, or starting a root the walk already
  *    entered, fails the listing counts.
  *  - one budget: counting an entry once per kind, or a counter per kind, fails the entry-budget
- * case.
+ *    case.
  *  - call-level stop: taking the sweep row's cause from a kind's stop fails the call-level case.
  *  - listing cap: asking a listing for fewer than max_dir_entries names because the entry budget is
  *    nearly spent fails the recorded caps.
@@ -16,9 +16,9 @@
  *  - deadline in a reader: reading through the unbounded filesystem fails the recorded-reads case;
  *    keeping the rows of a candidate whose reader returned late fails the dropped-row cases.
  *  - budgets of rows: dropping the cycle cap or the byte budget fails those cases; closing every
- * kind when one is full fails the cases where the others go on.
+ *    kind when one is full fails the cases where the others go on.
  *  - answer: walking on an unreadable table fails the factory assertion; not clearing the pruned
- * count of python and node puts package_tree_skipped on their status rows.
+ *    count of python and node puts package_tree_skipped on their status rows.
  */
 #include <catch2/catch_test_macros.hpp>
 
@@ -31,7 +31,6 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
-#include <map>
 #include <optional>
 #include <set>
 #include <span>
@@ -637,6 +636,23 @@ TEST_CASE("sweep answer: only the requested kinds are walked and answered",
     CHECK(a.entries == 2);
 }
 
+TEST_CASE("sweep answer: the status rows, then the comp rows kind by kind",
+          "[runtime][component_sweep][component_inventory]") {
+    MemTree tree;
+    shared_root(tree); // the walk finds the native file before the python and node files
+    const auto a = answer(tree, targets_of(all_kinds("/r"))).answer;
+
+    REQUIRE(a.lines.size() == 9);
+    CHECK(std::vector<std::string>(a.lines.begin(), a.lines.begin() + 5) ==
+          std::vector<std::string>{"status|sweep|supported|-", "status|scan|supported|-",
+                                   "status|python|supported|-", "status|node|supported|-",
+                                   "status|native|supported|-"});
+    CHECK(a.lines[5].starts_with("comp|java|"));
+    CHECK(a.lines[6].starts_with("comp|python|"));
+    CHECK(a.lines[7].starts_with("comp|node|"));
+    CHECK(a.lines[8].starts_with("comp|native|"));
+}
+
 TEST_CASE("sweep answer: a kind with no leg is planned and not walked",
           "[runtime][component_sweep][component_inventory]") {
     MemTree tree;
@@ -710,30 +726,43 @@ TEST_CASE("sweep answer: the sweep row is the shared budgets'; pruned package tr
 
 TEST_CASE("sweep answer: rows, then the typed result, then the two cycle keys",
           "[runtime][component_sweep][component_inventory]") {
+    std::vector<std::string> events; // every write of both fakes, in order
     struct Ctx {
-        std::vector<std::string> out;
-        YuzuResultStatus status{YUZU_RESULT_STATUS_UNDECLARED};
-        void write_output(std::string_view l) { out.emplace_back(l); }
-        void set_result_status(YuzuResultStatus s, YuzuResultCompleteness, std::string_view = {}) {
-            status = s;
+        std::vector<std::string>& events;
+        void write_output(std::string_view l) { events.emplace_back(l); }
+        void set_result_status(YuzuResultStatus s, YuzuResultCompleteness c,
+                               std::string_view provenance = {}) {
+            events.push_back("result " + std::to_string(s) + " " + std::to_string(c) + " " +
+                             std::string{provenance});
         }
-    } ctx;
+    } ctx{events};
     struct Kv {
-        std::map<std::string, std::string> sets;
-        void storage_set(std::string_view k, std::string_view v) { sets.emplace(k, v); }
-    } kv;
+        std::vector<std::string>& events;
+        void storage_set(std::string_view k, std::string_view v) {
+            events.push_back(std::string{k} + "=" + std::string{v});
+        }
+    } kv{events};
     SweepAnswer a;
-    a.lines = {"status|sweep|supported|-"};
-    a.status = YUZU_RESULT_STATUS_OK;
+    a.lines = {"status|sweep|constrained|linux:component_inventory:budget_time",
+               "status|scan|constrained|linux:component_inventory:budget_time"};
+    a.status = YUZU_RESULT_STATUS_CONSTRAINED;
+    a.completeness = YUZU_RESULT_COMPLETENESS_PARTIAL;
+    a.provenance = "linux:component_inventory:budget_time";
     a.entries = 7;
     a.elapsed_ms = 12;
+    std::vector<std::string> want = a.lines;
+    want.push_back("result " + std::to_string(YUZU_RESULT_STATUS_CONSTRAINED) + " " +
+                   std::to_string(YUZU_RESULT_COMPLETENESS_PARTIAL) + " " + a.provenance);
+
     bool wrote = false;
-    emit_sweep(ctx, &kv, a, wrote);
+    emit_sweep(ctx, static_cast<Kv*>(nullptr), a, wrote); // no plugin context: no keys
     CHECK(wrote);
-    CHECK(ctx.out == a.lines);
-    CHECK(ctx.status == YUZU_RESULT_STATUS_OK);
-    CHECK(kv.sets == std::map<std::string, std::string>{{"heartbeat.cycle_entries", "7"},
-                                                        {"heartbeat.cycle_ms", "12"}});
+    CHECK(events == want);
+
+    events.clear();
+    emit_sweep(ctx, &kv, a, wrote);
+    want.insert(want.end(), {"heartbeat.cycle_entries=7", "heartbeat.cycle_ms=12"});
+    CHECK(events == want);
 }
 
 // ---- the request and the limits ----

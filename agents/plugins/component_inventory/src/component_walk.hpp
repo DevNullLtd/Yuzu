@@ -150,6 +150,26 @@ struct FsOps {
     std::function<std::chrono::steady_clock::time_point()> now;
 };
 
+/// `fs` with every file read refused once `deadline` has passed: a read_at after it answers nullopt, as
+/// an I/O error does. scan_native and sweep() hand their readers this copy, because a reader issues
+/// several reads per file with no check between them. A read in flight is not interrupted. The result
+/// refers to `fs`, which must outlive it.
+[[nodiscard]] inline FsOps deadline_bounded(const FsOps& fs, std::chrono::steady_clock::time_point deadline) {
+    FsOps out = fs;
+    out.open_file = [&fs, deadline](const std::string& path) {
+        auto view = fs.open_file(path);
+        if (view)
+            view->read_at = [&fs, deadline, read = view->read_at](std::uint64_t off,
+                                                                  std::size_t len) -> std::optional<std::string> {
+                if (fs.now() >= deadline)
+                    return std::nullopt;
+                return read(off, len);
+            };
+        return view;
+    };
+    return out;
+}
+
 // ---- policy ----
 
 struct WalkLimits {
@@ -857,6 +877,11 @@ struct Root {
         while (!queue.empty()) {
             const Slot cur = queue.front();
             const auto live = [&](std::size_t k) { return open[k] && cur.at[k].root != kNone; };
+            const auto each_live = [&](const auto& fn) {
+                for (std::size_t k = 0; k < count; ++k)
+                    if (live(k))
+                        fn(k);
+            };
             const auto any_live = [&] {
                 for (std::size_t k = 0; k < count; ++k)
                     if (live(k))
@@ -876,14 +901,10 @@ struct Root {
             const std::string cur_path = path_of(cur.node);
             const ListResult listing = fs.list(cur_path, max_dir_entries);
             if (listing.error) {
-                for (std::size_t k = 0; k < count; ++k)
-                    if (live(k))
-                        record(k, Stop::dir_unreadable);
+                each_live([&](std::size_t k) { record(k, Stop::dir_unreadable); });
             } else {
                 if (listing.truncated || listing.entries.size() > max_dir_entries)
-                    for (std::size_t k = 0; k < count; ++k)
-                        if (live(k))
-                            record(k, Stop::dir_truncated);
+                    each_live([&](std::size_t k) { record(k, Stop::dir_truncated); });
                 const std::size_t n = (std::min)(listing.entries.size(), max_dir_entries);
 
                 for (std::size_t i = 0; i < n; ++i) {
@@ -897,20 +918,14 @@ struct Root {
                         return out;
                     }
                     ++out.entries;
-                    for (std::size_t k = 0; k < count; ++k)
-                        if (live(k))
-                            ++out.kinds[k].stats.entries;
+                    each_live([&](std::size_t k) { ++out.kinds[k].stats.entries; });
 
                     switch (e.type) {
                     case Type::link:
-                        for (std::size_t k = 0; k < count; ++k)
-                            if (live(k))
-                                ++out.kinds[k].stats.links_skipped;
+                        each_live([&](std::size_t k) { ++out.kinds[k].stats.links_skipped; });
                         continue;
                     case Type::network_mount:
-                        for (std::size_t k = 0; k < count; ++k)
-                            if (live(k))
-                                ++out.kinds[k].stats.mounts_skipped;
+                        each_live([&](std::size_t k) { ++out.kinds[k].stats.mounts_skipped; });
                         continue;
                     case Type::other: continue;
                     case Type::dir: {

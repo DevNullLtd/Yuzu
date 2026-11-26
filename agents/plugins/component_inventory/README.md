@@ -71,15 +71,15 @@ Both use the same walk, mount-table guard, link refusal and bounds as `scan` (40
 
 | Bound, per call | Value | Reached |
 |---|---|---|
-| Time | 45 seconds, one deadline | No listing, file open or file read starts after it; a call in flight is not interrupted. Every kind with work left answers `budget_time` unless it already had a cause, and the `sweep` row says `budget_time` |
-| Directory entries | 400,000, one counter for all kinds | Every kind with work left answers `budget_entries` unless it already had a cause, and the `sweep` row says `budget_entries` |
+| Time | 45 seconds, one deadline | No listing, file open or file read starts after it; a call in flight is not interrupted. Every kind with work left answers `budget_time` unless it already had a walk cause, and the `sweep` row says `budget_time` |
+| Directory entries | 400,000, one counter for all kinds | Every kind with work left answers `budget_entries` unless it already had a walk cause, and the `sweep` row says `budget_entries` |
 | One directory listing | 50,000 entries | `dir_truncated` for the kinds walking that directory |
 | Depth | per kind, from its own root | `depth` for that kind only |
 | Rows per application folder | 3,000 per kind, root and folder | `anchor_rows` for that kind |
 | Rows per kind | 20,000; `native` 5,000 | `section_rows` for that kind; the others go on |
 | Rows per call | 20,000 over all kinds, and 3 MiB of row text | `section_rows` for the kind whose row did not fit; a kind with no further row is unaffected |
 
-A kind whose roots were all walked before a shared budget ran out stays complete.
+A kind whose roots were all walked before a shared budget ran out stays complete. A kind keeps an earlier walk cause; a walk cause, the budget included, outranks a cause from reading a file.
 
 ```mermaid
 flowchart LR
@@ -154,7 +154,7 @@ No external binaries, no subprocesses, no network use: the plugin lists director
 No action takes parameters.
 <!-- END GENERATED -->
 
-The table above covers the actions that have an instruction definition. `sweep` has none; its one optional parameter, `kinds`, is described under "The `sweep` action".
+The generated line above covers the actions that have an instruction definition. `sweep` has none and takes one optional parameter, `kinds`, described under "The `sweep` action".
 
 ### Outputs
 

@@ -101,6 +101,17 @@ constexpr std::string_view kInternalError = "macos:component_inventory:internal_
 static_assert(kInternalError.starts_with(kOs) &&
               kInternalError.substr(kOs.size()) == ":component_inventory:internal_error");
 
+// The action the catch-all answers for; a constant, never the request-supplied text.
+constexpr std::string_view answered_action(std::string_view action) noexcept {
+    namespace ci = yuzu::component_inventory;
+    return action == ci::kNativeAction   ? ci::kNativeAction
+           : action == ci::kPythonAction ? ci::kPythonAction
+           : action == ci::kNodeAction   ? ci::kNodeAction
+           : action == ci::kSweepAction  ? ci::kSweepAction
+                                         : ci::kScanAction;
+}
+static_assert(answered_action("sweep") == "sweep" && answered_action("bogus") == "scan");
+
 // The OS legs fill SweepTargets' slots in this order (component_legs.hpp); the sweep indexes them by Kind.
 static_assert(static_cast<int>(yuzu::component_inventory::Kind::java) == 0 &&
               static_cast<int>(yuzu::component_inventory::Kind::python) == 1 &&
@@ -321,12 +332,7 @@ public:
         // No exception may cross the plugin ABI: the whole body runs inside the try.
         namespace ci = yuzu::component_inventory;
         bool wrote = false;
-        // The action the catch-all answers for; a constant, never the request-supplied text.
-        const std::string_view answered = action == ci::kNativeAction   ? ci::kNativeAction
-                                          : action == ci::kPythonAction ? ci::kPythonAction
-                                          : action == ci::kNodeAction   ? ci::kNodeAction
-                                          : action == ci::kSweepAction  ? ci::kSweepAction
-                                                                        : ci::kScanAction;
+        const std::string_view answered = answered_action(action);
         try {
             if (action != ci::kScanAction && action != ci::kNativeAction && action != ci::kPythonAction &&
                 action != ci::kNodeAction && action != ci::kSweepAction) {

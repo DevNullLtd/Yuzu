@@ -9,7 +9,8 @@
 /// @file core_dispatch_capabilities.hpp
 /// The ONE fragment of the command capability catalogue this package owns:
 /// the system-initiated dispatches, five the SERVER issues to itself rather
-/// than on a caller's behalf and one the agent calls on itself. Every other `capability_decls/*.hpp` fragment (the five
+/// than on a caller's behalf and one reserved for the agent to call on itself.
+/// Every other `capability_decls/*.hpp` fragment (the five
 /// per-group plugin.action catalogues) belongs to a different package and is
 /// composed alongside this one only at the `CommandCapabilityRegistry`
 /// construction site — never merged into this array.
@@ -115,10 +116,10 @@ inline constexpr std::array<CommandCapability, 6> kCoreDispatchCapabilities{{
         .execute_gate = ExecuteGate::None,
     },
     {
-        // One walk for all component kinds, called by the agent in process; the server never sends
-        // it, and this row is what refuses an operator who tries. Read-only: nothing on the endpoint
-        // changes but the plugin's own cost keys. The securable/operation never admit anyone
-        // (system_reserved); they name the data the rows are.
+        // One walk for all component kinds, for the agent to call in process; the server never
+        // sends it, and this row is what refuses an operator who tries. Read-only: nothing on the
+        // endpoint changes but the plugin's own cost keys. The securable/operation never admit
+        // anyone (system_reserved); they name the data the rows are.
         .plugin = "component_inventory",
         .action = "sweep",
         .dispatch_class = DispatchClass::ReadOnly,

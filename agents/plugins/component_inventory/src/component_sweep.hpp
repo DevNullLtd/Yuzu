@@ -10,18 +10,19 @@
  * own: there is no second copy of an archive, metadata or header read.
  *
  * ONE SWEEP CALL IS ONE CYCLE (SweepLimits).
- *   Time     one deadline, taken once after the roots are planned. No directory listing, file open
- * or file read STARTS after it (the readers get a deadline-bounded copy of the filesystem); a call
- * already in flight is not interrupted. Entries  one counter for all kinds, never past max_entries
- * (walk_shared's rules). Rows     each kind keeps its own caps (depth, rows per application folder,
- * rows per kind: 20,000, native 5,000), and all kinds together hold at most max_rows rows and
- * max_output_bytes bytes of row text, newlines counted. The first row that does not fit closes its
- * kind with section_rows; a kind with no further row is unaffected. INTERLEAVED. Each candidate is
- * read as it is found, so at the deadline every kind has the rows found so far (a walk that used
- * the whole budget would otherwise return none). A candidate whose reader returned after the
- * deadline contributes NO row: its rows are dropped, so a half-read archive never becomes a row
- * with an unreadable version. Every kept row was complete before the deadline, so there is no
- * final-clock rule as in scan().
+ *  - Time: one deadline, taken once after the roots are planned. No directory listing, file open or
+ *    file read STARTS after it (the readers get a deadline-bounded copy of the filesystem); a call
+ *    already in flight is not interrupted.
+ *  - Entries: one counter for all kinds, never past max_entries (walk_shared's rules).
+ *  - Rows: each kind keeps its own caps (depth, rows per application folder, rows per kind: 20,000,
+ *    native 5,000), and all kinds together hold at most max_rows rows and max_output_bytes bytes of
+ *    row text, newlines counted. The first row that does not fit closes its kind with section_rows;
+ *    a kind with no further row is unaffected.
+ *  - INTERLEAVED: each candidate is read as it is found, so at the deadline every kind has the rows
+ *    found so far (a walk that used the whole budget would otherwise return none). A candidate
+ *    whose reader returned after the deadline contributes NO row: its rows are dropped, so a
+ *    half-read archive never becomes a row with an unreadable version. Every kept row was complete
+ *    before the deadline, so there is no final-clock rule as in scan().
  *
  * Per kind the reported cause is the walk's if there is one, else the reader's.
  *
@@ -64,19 +65,13 @@ static_assert(kKinds == kMaxWalkKinds);
 /// Which kinds a request asks for, indexed by Kind.
 using KindSet = std::array<bool, kKinds>;
 
+inline constexpr std::array kKindActions{kScanAction, kPythonAction, kNodeAction,
+                                         kNativeAction}; // Kind order
+static_assert(kKindActions.size() == kKinds);
+
 /// The action that answers for one kind alone.
 [[nodiscard]] constexpr std::string_view kind_action(Kind k) noexcept {
-    switch (k) {
-    case Kind::java:
-        return kScanAction;
-    case Kind::python:
-        return kPythonAction;
-    case Kind::node:
-        return kNodeAction;
-    case Kind::native:
-        return kNativeAction;
-    }
-    return kScanAction; // unreachable for a valid enumerator
+    return kKindActions[static_cast<std::size_t>(k)];
 }
 
 /// The `kinds` parameter: absent = all four, else a comma-separated list of kind names. nullopt for
@@ -124,27 +119,6 @@ struct SweepReaders {
     NativeParse parse;
 };
 
-/// `fs` with every file read refused once `deadline` has passed: a read_at after it answers
-/// nothing. The wrapper scan_native puts around its parse, here for every kind (read_archive issues
-/// several reads per archive with no check between them). The result refers to `fs`, which must
-/// outlive it.
-[[nodiscard]] inline FsOps deadline_bounded(const FsOps& fs,
-                                            std::chrono::steady_clock::time_point deadline) {
-    FsOps out = fs;
-    out.open_file = [&fs, deadline](const std::string& path) {
-        auto view = fs.open_file(path);
-        if (view)
-            view->read_at = [&fs, deadline, read = view->read_at](
-                                std::uint64_t off, std::size_t len) -> std::optional<std::string> {
-                if (fs.now() >= deadline)
-                    return std::nullopt;
-                return read(off, len);
-            };
-        return view;
-    };
-    return out;
-}
-
 struct SweptKind {
     ScanResult res;                 // rows stay empty; stop is the walk's cause, else the readers'
     std::vector<std::string> lines; // the comp rows, formatted as found
@@ -180,8 +154,6 @@ sweep(const std::array<std::span<const std::string>, kKinds>& roots,
         walk_of(Kind::node, node_policy(), WalkLimits{}),
         walk_of(Kind::native, readers.native, native_limits())};
 
-    std::array<Stop, kKinds>
-        read_stop{}; // the readers' first cause per kind (value-initialised: complete)
     std::size_t rows = 0;
     std::size_t bytes = 0;
     scan_detail::AnchorQuota quota{kinds[static_cast<std::size_t>(Kind::java)].max_rows_per_anchor,
@@ -192,9 +164,10 @@ sweep(const std::array<std::span<const std::string>, kKinds>& roots,
             return SinkVerdict::stop_time;
         const Kind kind = static_cast<Kind>(i);
         SweptKind& k = out.kinds[i];
-        const auto record = [&read_stop, i](Stop s) {
-            if (read_stop[i] == Stop::complete)
-                read_stop[i] = s;
+        // The readers' first cause; the walk's, if it records one, replaces it below.
+        const auto record = [&k](Stop s) {
+            if (k.res.stop == Stop::complete)
+                k.res.stop = s;
         };
         // Only `scan` has rows beyond one per candidate; a full folder's archives are not opened.
         if (kind == Kind::java && quota.full(c.root, c.anchor_app)) {
@@ -203,7 +176,7 @@ sweep(const std::array<std::span<const std::string>, kKinds>& roots,
         }
         const std::size_t lines_before = k.lines.size();
         const std::size_t unreadable_before = k.res.version_unreadable;
-        const Stop stop_before = read_stop[i];
+        const Stop stop_before = k.res.stop;
         bool full = false;
         const auto add = [&](Row&& r) {
             using scan_detail::Added;
@@ -238,14 +211,14 @@ sweep(const std::array<std::span<const std::string>, kKinds>& roots,
             pkg_detail::read_node(c, bounded, record, add);
             break;
         case Kind::native:
-            native_detail::read_native(c, bounded, deadline, readers.parse, record, add);
+            native_detail::read_native(c, bounded, readers.parse, record, add);
             break;
         }
         if (bounded.now() >= deadline) {
             // The walk ends here, so the shared counters and the folder quota need no rollback.
             k.lines.resize(lines_before);
             k.res.version_unreadable = unreadable_before;
-            read_stop[i] = stop_before;
+            k.res.stop = stop_before;
             return SinkVerdict::stop_time;
         }
         return full ? SinkVerdict::kind_full : SinkVerdict::more;
@@ -256,8 +229,8 @@ sweep(const std::array<std::span<const std::string>, kKinds>& roots,
                     deadline, read_candidate);
     for (std::size_t i = 0; i < kKinds; ++i) {
         out.kinds[i].res.stats = walked.kinds[i].stats;
-        out.kinds[i].res.stop =
-            walked.kinds[i].stop != Stop::complete ? walked.kinds[i].stop : read_stop[i];
+        if (walked.kinds[i].stop != Stop::complete)
+            out.kinds[i].res.stop = walked.kinds[i].stop;
     }
     out.entries = walked.entries;
     out.shared_stop = walked.shared_stop;

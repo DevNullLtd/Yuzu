@@ -62,12 +62,12 @@ namespace native_detail {
 
 /**
  * Reads one candidate library: one row to `add(Row&&)` when `parse` says it is a library.
- * `record(Stop)` takes a file that changed while it was read or could not be opened. No read the parse
- * asks for starts after `deadline`.
+ * `record(Stop)` takes a file that changed while it was read or could not be opened. `fs` is the
+ * caller's deadline_bounded copy, so no read the parse asks for starts after the deadline.
  */
 template <class Record, class Add>
-inline void read_native(const Candidate& c, const FsOps& fs, std::chrono::steady_clock::time_point deadline,
-                        const NativeParse& parse, Record&& record, Add&& add) {
+inline void read_native(const Candidate& c, const FsOps& fs, const NativeParse& parse, Record&& record,
+                        Add&& add) {
     const std::string_view leaf = scan_detail::leaf_of(c.path);
 
     Row row;
@@ -79,14 +79,7 @@ inline void read_native(const Candidate& c, const FsOps& fs, std::chrono::steady
     if (const auto fv = fs.open_file(c.path)) {
         row.size = fv->size;
         row.mtime = fv->mtime;
-        // The deadline holds inside a parse: a read after it answers nullopt, which the shared
-        // readers report as io (unreadable). A read in flight still is not interrupted.
-        const ReadAt bounded = [&fs, &fv, deadline](std::uint64_t off, std::size_t len) -> std::optional<std::string> {
-            if (fs.now() >= deadline)
-                return std::nullopt;
-            return fv->read_at(off, len);
-        };
-        desc = parse(leaf, bounded, fv->size);
+        desc = parse(leaf, fv->read_at, fv->size);
         if (!fv->unchanged())
             record(Stop::archive_changed);
     } else {
@@ -121,6 +114,9 @@ inline void read_native(const Candidate& c, const FsOps& fs, std::chrono::steady
             out.stop = s;
     };
 
+    // The deadline holds inside a parse: a read after it answers nullopt, which the shared readers
+    // report as io (unreadable).
+    const FsOps bounded = deadline_bounded(fs, deadline);
     // One row per candidate at most, and the walk already holds its candidates to the section and
     // per-anchor caps: neither can be exceeded here, so this loop keeps no quota of its own.
     for (const auto& c : walked.candidates) {
@@ -128,7 +124,7 @@ inline void read_native(const Candidate& c, const FsOps& fs, std::chrono::steady
             record(Stop::budget_time);
             break;
         }
-        native_detail::read_native(c, fs, deadline, parse, record,
+        native_detail::read_native(c, bounded, parse, record,
                                    [&out](Row&& row) { scan_detail::keep_row(out, std::move(row)); });
     }
 

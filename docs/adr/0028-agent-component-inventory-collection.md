@@ -1696,9 +1696,10 @@ work an operator requests (enforcement on the endpoint is not delivered).
 | 20,000 rows and 3 MiB of row text | all kinds | `section_rows` for the kind whose row did not fit |
 
 A budget that ends the walk is reported on the `sweep` row whatever each kind recorded first, and on
-every kind that still had work; a kind whose roots were all walked stays complete. No listing, file
-open or file read starts after the deadline, and a candidate still being read when it passes gives no
-row.
+every kind that still had work; a kind whose roots were all walked stays complete. A kind keeps an
+earlier walk cause; a walk cause, the budget included, outranks a cause from reading a file. No
+listing, file open or file read starts after the deadline, and a candidate still being read when it
+passes gives no row.
 
 The on-demand actions (`scan`, `native`, `python` and `node`) are unchanged.
 
