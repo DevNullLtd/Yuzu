@@ -9,7 +9,8 @@
  *   volume|<mount>|<fstype>|<state>|<reason>|extents=<..>|entries=<n>   (file_search_coverage.hpp)
  *   gap|<path>|<cause>                                   (file_search_coverage.hpp)
  *   gaps_dropped|<n>, volumes_dropped|<n>                (file_search_coverage.hpp)
- *   coverage|<complete|partial>|slices=<n>|prior_gaps=<n>|consistency=<..>   (file_search_coverage.hpp)
+ *   coverage|<complete|partial>|slices=<n>|prior_gaps=<n>|consistency=<..>|load_busy=<set>
+ *     |load_unchecked=<set>   (file_search_coverage.hpp)
  *   cursor|<token>
  *   search|<status>|<reason>|<semantics id>|seq=<n>|q=<8 hex>|links_skipped=<n>
  * A match row's directory entries carry no size or time (the search never opens a directory), and a
