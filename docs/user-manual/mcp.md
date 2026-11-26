@@ -1151,7 +1151,7 @@ succeeded. You now get `-32602` instead.
   id returned by `execute_bundle`.
 - `expression` (string) -- required by `validate_scope` and
   `preview_scope_targets`. Uses the Yuzu scope DSL (e.g.,
-  `os = "Windows" AND tag:environment = "production"`).
+  `ostype == "Windows" AND tag:environment == "production"`).
 - `limit` (integer) -- optional on most list/query tools. Capped server-side
   (typically 500 or 1000).
 

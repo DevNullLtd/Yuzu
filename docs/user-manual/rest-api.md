@@ -849,7 +849,7 @@ List all management groups.
       "description": "Dynamic group for all Windows endpoints",
       "parent_id": "",
       "membership_type": "dynamic",
-      "scope_expression": "os = 'windows'",
+      "scope_expression": "ostype == 'windows'",
       "created_by": "admin",
       "created_at": 1710850000,
       "updated_at": 1710850000
@@ -963,7 +963,7 @@ Update a management group. Only the fields provided in the request body are chan
   "description": "Updated description",
   "parent_id": "f6e5d4c3b2a1",
   "membership_type": "dynamic",
-  "scope_expression": "os = 'linux' AND tag:environment = 'production'"
+  "scope_expression": "ostype == 'linux' AND tag:environment == 'production'"
 }
 ```
 
@@ -5559,7 +5559,7 @@ List all policies.
       "id": "pol-xyz789",
       "name": "baseline-security",
       "fragment_id": "frag-abc123",
-      "scope_expression": "tag:environment = 'production'",
+      "scope_expression": "tag:environment == 'production'",
       "enabled": true,
       "management_groups": ["eu-production"],
       "triggers": [{"type": "interval", "config": {"interval_seconds": 300}}],
@@ -5617,7 +5617,7 @@ Get policy detail including compliance summary.
     "id": "pol-xyz789",
     "name": "baseline-security",
     "fragment_id": "frag-abc123",
-    "scope_expression": "tag:environment = 'production'",
+    "scope_expression": "tag:environment == 'production'",
     "enabled": true,
     "remediation_available": true,
     "management_groups": ["eu-production"],
@@ -5894,7 +5894,7 @@ top-level fields (not nested under a `"policy"` key), A4-enveloped. MCP twin:
     "description": "",
     "yaml_source": "apiVersion: yuzu.io/v1alpha1\nkind: Policy\n...",
     "fragment_id": "frag-abc123",
-    "scope_expression": "tag:environment = 'production'",
+    "scope_expression": "tag:environment == 'production'",
     "enabled": true,
     "remediation_available": true,
     "inputs": { "severity": "high" },
@@ -14579,7 +14579,7 @@ Validate a scope expression without executing it.
 
 ```json
 {
-  "expression": "os = 'windows' AND tag:environment = 'production'"
+  "expression": "ostype == 'windows' AND tag:environment == 'production'"
 }
 ```
 
@@ -14660,7 +14660,7 @@ let a service token probe or own-check a result set it never minted.
 ```json
 {
   "data": {
-    "expression": "os = 'windows'",
+    "expression": "ostype == 'windows'",
     "matched_count": 42,
     "matched_agents": ["agent-001", "agent-002"],
     "warning": "scope matches 63 agents (>50). Phase 2 write operations targeting this scope will require approval."
@@ -14688,7 +14688,7 @@ Estimate how many agents match a scope expression.
 
 ```json
 {
-  "expression": "os = 'windows' AND tag:environment = 'production'"
+  "expression": "ostype == 'windows' AND tag:environment == 'production'"
 }
 ```
 
