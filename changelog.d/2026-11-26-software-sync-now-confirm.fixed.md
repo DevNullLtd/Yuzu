@@ -1,0 +1,1 @@
+- **Software page Sync now works for a group and the whole fleet again.** The dialog now sends the confirmation the route requires; before, a group or fleet run was refused with `confirmation_required` after the operator had confirmed.

@@ -899,6 +899,12 @@ TEST_CASE("software page: Sync now button and dialog script drive the fan-out ro
     REQUIRE(to != std::string::npos);
     REQUIRE(from < to);
     const std::string sync_js = s.substr(from, to - from);
+    // The route refuses a group or whole-fleet run with 400 confirmation_required unless the body
+    // carries "confirm": true (software_sync_decision.hpp, confirmation_required). Those two arms
+    // set it; the count keeps the device and scope-expression arms from sending it.
+    REQUIRE(has(s, "body.scope = '__all__'; body.confirm = true;"));
+    REQUIRE(has(s, "body.scope = e; body.confirm = true;"));
+    REQUIRE(count_of(sync_js, "body.confirm = true") == 2);
     REQUIRE_FALSE(has(sync_js, "innerHTML"));
     // The result is a toast only: no persistent note is written into the freshness line.
     REQUIRE_FALSE(has(sync_js, "sw-sync-note"));

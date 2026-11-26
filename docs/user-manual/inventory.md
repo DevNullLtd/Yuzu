@@ -1629,9 +1629,8 @@ place, **Hardware** and **Software**, each its own page:
       `ManagementGroup:Write` grant (`403` otherwise).
     - **Confirmation.** A whole group (`group:<id>`) and the whole fleet are refused with
       `400` unless the request carries `"confirm": true`; a single device and a scope
-      expression never need it. The page's dialog does not send the confirmation yet, so
-      its **Whole fleet** choice, and a `group:<id>` typed as the scope, are answered `400`
-      naming it; **This device** and a scope expression run as before. An API or MCP caller
+      expression never need it. The page's dialog sends it for **Whole fleet** and for a
+      `group:<id>` typed as the scope, once you confirm. An API or MCP caller
       sends `"confirm": true` itself.
     - **Which devices.** A run reaches agents attached to **this server process** only.
       `skipped_offline` counts the devices this server process did not reach that are not too old: it has no live session for them (a disconnected device, or one attached to another server), or the send was refused by the live stream (for example a gateway-attached agent whose gateway lacks the dispatch capability).

@@ -1382,7 +1382,8 @@ function swClose(x) {
   if (box && box.id) swShut(box);
 }
 /* Sync now: pick the devices (this device / a scope expression or group / the whole fleet), confirm
-   the count, POST /api/v1/hardware/sync. Two shared-dialog steps; the server enforces every bound. */
+   the count, POST /api/v1/hardware/sync. Two shared-dialog steps; the server enforces every bound.
+   A group or whole-fleet run carries confirm: true because the route requires it. */
 function swSyncDone(r) {
   var d = r.data && r.data.data, msg, skip = [];
   if (!r.ok || !d) {
@@ -1437,8 +1438,8 @@ function swSync() {
     if (!v) return null;
     var e = v.expr.trim(), body = { source: 'installed_software' }, what;
     if (v.kind === 'device') { body.scope = id; what = '1 device (' + host + ') will be asked to re-send its software inventory.'; }
-    else if (v.kind === 'fleet') { body.scope = '__all__'; what = 'Every device connected to this server that you can reach will be asked to re-send its software inventory.'; }
-    else if (e.indexOf('group:') === 0) { body.scope = e; what = 'Every device in ' + e + ' that is connected to this server will be asked to re-send its software inventory.'; }
+    else if (v.kind === 'fleet') { body.scope = '__all__'; body.confirm = true; what = 'Every device connected to this server that you can reach will be asked to re-send its software inventory.'; }
+    else if (e.indexOf('group:') === 0) { body.scope = e; body.confirm = true; what = 'Every device in ' + e + ' that is connected to this server will be asked to re-send its software inventory.'; }
     else {
       body.scope_expression = e;
       what = (count === null ? 'The devices matching this scope' : count + ' device' + (count === 1 ? ' matches' : 's match') + ' this scope and') +
