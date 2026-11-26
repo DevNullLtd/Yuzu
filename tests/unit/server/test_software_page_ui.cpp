@@ -900,11 +900,17 @@ TEST_CASE("software page: Sync now button and dialog script drive the fan-out ro
     REQUIRE(from < to);
     const std::string sync_js = s.substr(from, to - from);
     // The route refuses a group or whole-fleet run with 400 confirmation_required unless the body
-    // carries "confirm": true (software_sync_decision.hpp, confirmation_required). Those two arms
-    // set it; the count keeps the device and scope-expression arms from sending it.
+    // carries "confirm": true (software_sync_decision.hpp, confirmation_required). Pinned: those
+    // two arms assign it, there are only those two assignments, the body literal starts without it,
+    // and the sync script has no `confirm: true` object-literal spelling.
     REQUIRE(has(s, "body.scope = '__all__'; body.confirm = true;"));
     REQUIRE(has(s, "body.scope = e; body.confirm = true;"));
     REQUIRE(count_of(sync_js, "body.confirm = true") == 2);
+    REQUIRE(has(sync_js, "body = { source: 'installed_software' }, what;"));
+    REQUIRE_FALSE(has(sync_js, "confirm: true"));
+    // The flag is truthful only while the POST waits for the operator's OK.
+    REQUIRE(has(sync_js,
+                "return ok ? D.request('POST', '/api/v1/hardware/sync', { json: body }) : null;"));
     REQUIRE_FALSE(has(sync_js, "innerHTML"));
     // The result is a toast only: no persistent note is written into the freshness line.
     REQUIRE_FALSE(has(sync_js, "sw-sync-note"));

@@ -1408,8 +1408,8 @@ function swSync() {
     title: 'Sync now',
     body: 'Ask devices to re-send their installed-software inventory now instead of waiting for the daily sync. ' +
           'This server asks the devices connected to it. Devices not connected to this server (including one ' +
-          'attached to another server) and agents older than 0.13.1 are skipped, and one request reaches at ' +
-          'most 500 devices.',
+          'attached to another server) and agents older than 0.13.1 are skipped. There is no device limit; ' +
+          'a large run is paced.',
     fields: [
       { name: 'kind', label: 'Which devices', type: 'select', options: opts },
       { name: 'expr', label: 'Scope expression or group', type: 'text', maxlength: 1024,
