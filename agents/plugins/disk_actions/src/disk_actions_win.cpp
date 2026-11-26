@@ -58,11 +58,11 @@
  * suppresses the session-0 hard-error dialog that would otherwise block on a
  * not-ready volume. Neither bounds a driver that never returns.
  *
- * This is a PLATFORM GAP, not an omission here: agents/shared/bounded_wait.hpp
- * bounds waits on futures and processes, and there is no in-tree precedent for
- * bounding an ioctl/DeviceIoControl/IOKit call. Inventing a one-off here --
- * abandoning a detached thread mid-ioctl on a device handle -- is materially
- * riskier than the wedge it would paper over. Filed rather than improvised.
+ * This is a PLATFORM GAP, not an omission here: nothing in tree cancels an
+ * ioctl/DeviceIoControl/IOKit call. hardware.disks bounds the WAIT on its
+ * identity read (agents/shared/bounded_wait.hpp, a detached worker that owns
+ * its handle) because the daily sync calls it; this leg does not do that.
+ * Filed rather than improvised.
  */
 
 #if defined(_WIN32)
@@ -84,6 +84,7 @@
 #include <nvme.h>
 #endif
 
+#include <win_storage_identity.hpp>
 #include <win_str.hpp>
 #include <wmi_bounded.hpp>
 
@@ -127,48 +128,6 @@ private:
     DWORD prev_ = 0;
 };
 
-/// RAII owner for a device/volume HANDLE.
-///
-/// MOVABLE, not copyable, and the move operations are DECLARED rather than
-/// defaulted for a reason: declaring the copy constructor (even as deleted)
-/// suppresses the implicit move constructor, so a factory returning one of
-/// these by value fails to compile with "attempting to reference a deleted
-/// function". That is exactly what happened -- `open_physical_drive` was
-/// changed to return by value and the whole TU is `#if defined(_WIN32)`, so no
-/// macOS build compiled a line of it and only the Windows CI leg caught it.
-///
-/// A HANDLE is a VALUE, not a refcount: the moved-from object must be left
-/// holding INVALID_HANDLE_VALUE so exactly one owner ever closes it. This is
-/// the same reasoning that makes ScopedFd's same-identity early return correct
-/// while ScopedCFRef's would be a leak -- do not "harmonise" them.
-class ScopedFileHandle {
-public:
-    explicit ScopedFileHandle(HANDLE h) noexcept : h_(h) {}
-    ~ScopedFileHandle() {
-        if (valid()) ::CloseHandle(h_);
-    }
-    ScopedFileHandle(const ScopedFileHandle&) = delete;
-    ScopedFileHandle& operator=(const ScopedFileHandle&) = delete;
-    ScopedFileHandle(ScopedFileHandle&& other) noexcept : h_(other.h_) {
-        other.h_ = INVALID_HANDLE_VALUE; // sole ownership transfers
-    }
-    ScopedFileHandle& operator=(ScopedFileHandle&& other) noexcept {
-        if (this != &other) {
-            if (valid()) ::CloseHandle(h_);
-            h_ = other.h_;
-            other.h_ = INVALID_HANDLE_VALUE;
-        }
-        return *this;
-    }
-    [[nodiscard]] HANDLE get() const noexcept { return h_; }
-    [[nodiscard]] bool valid() const noexcept {
-        return h_ != nullptr && h_ != INVALID_HANDLE_VALUE;
-    }
-
-private:
-    HANDLE h_ = INVALID_HANDLE_VALUE;
-};
-
 /// RAII owner for a FindFirstVolumeW search handle (FindVolumeClose, a
 /// different API from CloseHandle).
 class ScopedVolumeFindHandle {
@@ -190,27 +149,6 @@ private:
 
 constexpr int kMaxPhysicalDrives = 64; // bounds the probe walk; see emit_smart
 
-/// Open \\.\PhysicalDriveN with ZERO access rights. See negative (1) in the
-/// file banner: this is what an unprivileged service account may do, and it is
-/// sufficient for every IOCTL this file issues.
-///
-/// `err` receives the failing GetLastError() and is meaningful only when the
-/// returned handle is invalid. It is captured HERE, immediately after
-/// CreateFileW, because this function destroys a heap-allocated std::wstring
-/// on the way out; that free can overwrite the thread's last error before the
-/// caller ever reads it. The caller's classification depends on the exact code
-/// -- ERROR_FILE_NOT_FOUND is the normal terminator on roughly 62 of 64
-/// iterations, so a clobbered value would misclassify a HEALTHY host as a
-/// degraded one.
-ScopedFileHandle open_physical_drive(int index, DWORD& err) {
-    err = 0;
-    const std::wstring path = L"\\\\.\\PhysicalDrive" + std::to_wstring(index);
-    ScopedFileHandle h{::CreateFileW(path.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                                     nullptr, OPEN_EXISTING, 0, nullptr)};
-    if (!h.valid()) err = ::GetLastError();
-    return h;
-}
-
 Bus bus_from_storage_type(STORAGE_BUS_TYPE t) {
     switch (t) {
     case BusTypeNvme:  return Bus::Nvme;
@@ -222,77 +160,6 @@ Bus bus_from_storage_type(STORAGE_BUS_TYPE t) {
     case BusTypeFileBackedVirtual: return Bus::Virtual;
     default: return Bus::Unknown;
     }
-}
-
-/// A counted, offset-based field from STORAGE_DEVICE_DESCRIPTOR. The offsets
-/// are device-supplied, so every one is bounds-checked against the returned
-/// byte count before it is dereferenced -- this is untrusted data shaped by
-/// firmware, not by us.
-std::string descriptor_field(const BYTE* buf, DWORD returned, DWORD offset) {
-    if (offset == 0 || offset >= returned) return {};
-    const char* p = reinterpret_cast<const char*>(buf) + offset;
-    const std::size_t max = static_cast<std::size_t>(returned - offset);
-    const std::size_t len = ::strnlen(p, max); // never runs past the reply
-    std::string out(p, len);
-    while (!out.empty() && (out.back() == ' ' || out.back() == '\t')) out.pop_back();
-    return out;
-}
-
-struct DriveIdentity {
-    std::string model;
-    Bus bus{Bus::Unknown};
-    Media media{Media::Unknown};
-};
-
-/// `err` receives the failing GetLastError() and is meaningful only when this
-/// returns nullopt. It is captured HERE, at the syscall, because by the time
-/// the caller formats its row the thread's last-error has already been
-/// overwritten by the intervening calls -- the row used to print a stale code.
-std::optional<DriveIdentity> query_identity(HANDLE h, DWORD& err) {
-    err = 0;
-    STORAGE_PROPERTY_QUERY q{};
-    q.PropertyId = StorageDeviceProperty;
-    q.QueryType = PropertyStandardQuery;
-    // alignas: this byte array is read back through a STORAGE_DEVICE_DESCRIPTOR*
-    // below. std::array<BYTE,N> carries only BYTE alignment, so the cast would
-    // otherwise rest on incidental placement rather than a stated precondition
-    // (adversarial review 2026-09-04; a MinGW probe found the buffers aligned in
-    // practice, which is exactly the kind of accident that stops being true on
-    // another supported compiler).
-    alignas(STORAGE_DEVICE_DESCRIPTOR) std::array<BYTE, 1024> buf{};
-    DWORD returned = 0;
-    if (!::DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY, &q, sizeof q, buf.data(),
-                           static_cast<DWORD>(buf.size()), &returned, nullptr)) {
-        err = ::GetLastError();
-        return std::nullopt;
-    }
-    if (returned < sizeof(STORAGE_DEVICE_DESCRIPTOR)) {
-        err = ERROR_INVALID_DATA; // answered, but with less than the descriptor
-        return std::nullopt;
-    }
-
-    const auto* d = reinterpret_cast<const STORAGE_DEVICE_DESCRIPTOR*>(buf.data());
-    DriveIdentity id;
-    id.bus = bus_from_storage_type(d->BusType);
-    std::string product = descriptor_field(buf.data(), returned, d->ProductIdOffset);
-    std::string vendor = descriptor_field(buf.data(), returned, d->VendorIdOffset);
-    // NVMe puts the whole name in ProductId and leaves VendorId empty; SATA
-    // often splits it. Join only when both are present, so a model never gains
-    // a stray leading space.
-    id.model = vendor.empty() ? product : (product.empty() ? vendor : vendor + " " + product);
-
-    // Seek penalty is a separate query and its absence is not a failure -- a
-    // device that will not answer is `unknown`, never guessed as either.
-    STORAGE_PROPERTY_QUERY sq{};
-    sq.PropertyId = StorageDeviceSeekPenaltyProperty;
-    sq.QueryType = PropertyStandardQuery;
-    DEVICE_SEEK_PENALTY_DESCRIPTOR sp{};
-    DWORD sr = 0;
-    if (::DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY, &sq, sizeof sq, &sp, sizeof sp, &sr,
-                          nullptr) &&
-        sr >= sizeof sp)
-        id.media = sp.IncursSeekPenalty ? Media::Hdd : Media::Ssd;
-    return id;
 }
 
 #if defined(YUZU_DISKACTIONS_HAVE_NVME)
@@ -445,7 +312,7 @@ int emit_smart(yuzu::CommandContext& ctx) {
     int trailing_absent = 0;
     for (int i = 0; i < kMaxPhysicalDrives; ++i) {
         DWORD open_err = 0;
-        auto h = open_physical_drive(i, open_err);
+        auto h = yuzu::win::open_physical_drive(i, open_err);
         if (!h.valid()) {
             if (open_err == ERROR_FILE_NOT_FOUND || open_err == ERROR_PATH_NOT_FOUND) {
                 ++trailing_absent;
@@ -464,7 +331,7 @@ int emit_smart(yuzu::CommandContext& ctx) {
 
         const std::string device = "PhysicalDrive" + std::to_string(i);
         DWORD identity_err = 0;
-        const auto id = query_identity(h.get(), identity_err);
+        const auto id = yuzu::win::query_identity(h.get(), identity_err);
         if (!id) {
             // The row alone is not enough: leaving the typed seam UNDECLARED
             // here reports a clean OK while a drive's identity is missing --
@@ -478,13 +345,17 @@ int emit_smart(yuzu::CommandContext& ctx) {
             continue;
         }
 
+        const Bus bus = bus_from_storage_type(id->bus_type);
+        const Media media = !id->seek_penalty  ? Media::Unknown
+                            : *id->seek_penalty ? Media::Hdd
+                                                : Media::Ssd;
         Health health = Health::Unknown;
         std::optional<std::uint8_t> pct_used;
         std::optional<std::uint8_t> spare;
         std::string detail = "-";
 
 #if defined(YUZU_DISKACTIONS_HAVE_NVME)
-        if (id->bus == Bus::Nvme) {
+        if (bus == Bus::Nvme) {
             if (const auto nh = query_nvme_health(h.get())) {
                 health = health_from_verdict(nvme_verdict(nh->critical_warning));
                 pct_used = nh->percentage_used;
@@ -515,7 +386,7 @@ int emit_smart(yuzu::CommandContext& ctx) {
         detail = "built without the NVMe SDK header; health is not read";
 #endif
 
-        write_smart_row(ctx, device, id->model.empty() ? "-" : id->model, id->bus, id->media,
+        write_smart_row(ctx, device, id->model.empty() ? "-" : id->model, bus, media,
                         health, pct_used, spare, detail);
         any_row = true;
     }
@@ -722,8 +593,9 @@ int emit_volumes(yuzu::CommandContext& ctx) {
         std::optional<std::uint64_t> total;
         std::wstring root = vol;
         if (!root.empty() && root.back() == L'\\') root.pop_back();
-        ScopedFileHandle vh{::CreateFileW(root.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                                          nullptr, OPEN_EXISTING, 0, nullptr)};
+        yuzu::win::ScopedFileHandle vh{::CreateFileW(root.c_str(), 0,
+                                                     FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                                                     OPEN_EXISTING, 0, nullptr)};
         if (vh.valid()) {
             // A spanned or striped volume touches several drives, so the reply
             // is variable-length; size it for a generous extent count rather

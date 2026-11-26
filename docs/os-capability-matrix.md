@@ -522,7 +522,7 @@ implementation is.
 | hardware | memory | windows | supported | 1 | WMI Win32_PhysicalMemory | - |
 | hardware | disks | linux | supported | 1 | /sys/block/*/{size,device/model} native walk | - |
 | hardware | disks | macos | supported | 2 | run_bounded_subprocess(system_profiler SPStorageDataType SPNVMeDataType SPSerialATADataType -json) + native parser (hardware_disks_macos.hpp) | - |
-| hardware | disks | windows | supported | 1 | WMI Win32_DiskDrive | - |
+| hardware | disks | windows | supported | 1 | WMI Win32_DiskDrive; bus and media from IOCTL_STORAGE_QUERY_PROPERTY on a zero-access drive handle | - |
 | hardware | drivers | linux | supported | 1 | /proc/modules | - |
 | hardware | drivers | macos | unsupported | - | - | - |
 | hardware | drivers | windows | supported | 1 | WMI Win32_PnPSignedDriver | - |

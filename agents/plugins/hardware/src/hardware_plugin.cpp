@@ -83,6 +83,12 @@
 #pragma comment(lib, "wbemuuid.lib")
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "oleaut32.lib")
+
+#include <bounded_wait.hpp>          // bounds the disks drive probe
+#include <win_storage_identity.hpp>  // zero-access PhysicalDrive open + storage property read
+#include <win_thread_error_mode.hpp> // thread-scoped error mode for that probe
+
+#include "hardware_disks_win.hpp" // pure bus/media tokens and the disks row
 #endif
 
 namespace {
@@ -164,6 +170,7 @@ std::string io_registry_cf_string(io_object_t entry, CFStringRef key) {
 // the whole enumeration, and the row count (BoundedQueryOptions defaults).
 namespace wmi = yuzu::shared::wmi;
 
+using yuzu::hardware::wmi_rows::wmi_row_has;
 using yuzu::hardware::wmi_rows::wmi_row_string;
 using yuzu::hardware::wmi_rows::wmi_row_uint32;
 using yuzu::hardware::wmi_rows::wmi_row_uint64;
@@ -646,6 +653,66 @@ int do_memory(yuzu::CommandContext& ctx) {
 
 // ── disks action ──────────────────────────────────────────────────────────
 
+#ifdef _WIN32
+namespace windisk = yuzu::hardware::windisk;
+
+// hardware_disks_win.hpp maps plain integers so every host can test it; these pin them to the SDK.
+static_assert(windisk::bus_token(BusTypeScsi) == "scsi");
+static_assert(windisk::bus_token(BusTypeAta) == "sata");
+static_assert(windisk::bus_token(BusTypeUsb) == "usb");
+static_assert(windisk::bus_token(BusTypeRAID) == "raid");
+static_assert(windisk::bus_token(BusTypeiScsi) == "iscsi");
+static_assert(windisk::bus_token(BusTypeSas) == "sas");
+static_assert(windisk::bus_token(BusTypeSata) == "sata");
+static_assert(windisk::bus_token(BusTypeSd) == "sd");
+static_assert(windisk::bus_token(BusTypeMmc) == "mmc");
+static_assert(windisk::bus_token(BusTypeVirtual) == "virtual");
+static_assert(windisk::bus_token(BusTypeFileBackedVirtual) == "virtual");
+static_assert(windisk::bus_token(BusTypeSpaces) == "spaces");
+static_assert(windisk::bus_token(BusTypeNvme) == "nvme");
+
+constexpr std::uint32_t kMaxProbedDrives = 64; // the index range disk_actions.smart probes
+
+// Bus and seek penalty for each index, read from \\.\PhysicalDrive<index>; nullopt for a drive
+// that was not read. DeviceIoControl here has no deadline and the daily sync thread calls this
+// action, so the WHOLE probe is one bounded call whose worker owns every handle it opens and
+// captures nothing by reference. The worker's closure owns the in-flight token: a refused call
+// releases it when the unrun closure is destroyed, and a wedged worker keeps it, so no second
+// thread joins it in the same storage stack. A timed-out worker is still running this plugin's
+// code (the plugin-unload residual recorded in windows_updates_plugin.cpp, #8204).
+std::vector<std::optional<windisk::DiskIdentity>> probe_disks(std::vector<std::uint32_t> indices) {
+    static std::atomic<bool> in_flight{false};
+    const std::size_t count = indices.size();
+    const char* why = "an earlier probe has not returned";
+    if (auto token = windisk::try_acquire_in_flight(in_flight)) {
+        auto probed = yuzu::shared::bounded_call_ex(
+            std::chrono::seconds{5}, [token = std::move(token), indices = std::move(indices)] {
+                const yuzu::win::ThreadErrorModeGuard errors(SEM_FAILCRITICALERRORS);
+                std::vector<std::optional<windisk::DiskIdentity>> out(indices.size());
+                for (std::size_t i = 0; i < indices.size(); ++i) {
+                    if (indices[i] >= kMaxProbedDrives)
+                        continue;
+                    DWORD err = 0;
+                    const auto h =
+                        yuzu::win::open_physical_drive(static_cast<int>(indices[i]), err);
+                    if (!h.valid())
+                        continue;
+                    if (const auto id = yuzu::win::query_identity(h.get(), err))
+                        out[i] = {static_cast<std::uint32_t>(id->bus_type), id->seek_penalty};
+                }
+                return out;
+            });
+        if (probed.value)
+            return std::move(*probed.value);
+        why = probed.status == yuzu::shared::BoundedCallStatus::Rejected
+                  ? "the probe could not be started"
+                  : "the probe timed out or failed";
+    }
+    spdlog::warn("hardware: disk bus and media unread: {}", why);
+    return std::vector<std::optional<windisk::DiskIdentity>>(count);
+}
+#endif
+
 int do_disks(yuzu::CommandContext& ctx) {
 #ifdef __linux__
     // Native /sys/block walk instead of `lsblk -dno NAME,SIZE,TYPE,MODEL,
@@ -716,34 +783,35 @@ int do_disks(yuzu::CommandContext& ctx) {
     }
 
 #elif defined(_WIN32)
-    bool found = false;
-    wmi_query(L"SELECT Index, Model, Size, MediaType, InterfaceType FROM Win32_DiskDrive",
+    struct WmiDisk {
+        std::uint32_t index;
+        std::string model;
+        std::uint64_t size_gb;
+        std::string media_type;
+    };
+    std::vector<WmiDisk> disks;
+    std::vector<std::uint32_t> probe_indices;
+    wmi_query(L"SELECT Index, Model, Size, MediaType FROM Win32_DiskDrive",
               [&](const wmi::WmiRow& row) {
-                  found = true;
-                  auto idx = wmi_row_uint32(row, "Index");
-                  auto model = wmi_row_string(row, "Model");
-                  auto size = wmi_row_uint64(row, "Size");
-                  auto media = wmi_row_string(row, "MediaType");
-                  auto iface = wmi_row_string(row, "InterfaceType");
-                  auto size_gb = size / (1024ULL * 1024 * 1024);
-                  // Simplify media type
-                  std::string type_str = "unknown";
-                  if (media.find("SSD") != std::string::npos ||
-                      media.find("Solid") != std::string::npos) {
-                      type_str = "SSD";
-                  } else if (media.find("Fixed") != std::string::npos ||
-                             media.find("Hard") != std::string::npos) {
-                      type_str = "HDD";
-                  } else if (media.find("Removable") != std::string::npos) {
-                      type_str = "Removable";
-                  }
-                  ctx.write_output(
-                      std::format("disk|{}|{}|{}|{}|{}", idx, model, size_gb, type_str, iface));
+                  const auto idx = wmi_row_uint32(row, "Index");
+                  disks.push_back({idx, wmi_row_string(row, "Model"),
+                                   wmi_row_uint64(row, "Size") / (1024ULL * 1024 * 1024),
+                                   wmi_row_string(row, "MediaType")});
+                  // A row with no Index prints 0 but is not probed (drive 0 is not it).
+                  probe_indices.push_back(wmi_row_has(row, "Index") ? idx : kMaxProbedDrives);
               });
     // Deliberate #3404 divergence from silent-gap-on-empty -- see wmi_query()'s
     // doc comment above.
-    if (!found)
+    if (disks.empty()) {
         ctx.write_output("disk|0|unknown|0|unknown|unknown");
+    } else {
+        const auto identities = probe_disks(std::move(probe_indices));
+        for (std::size_t i = 0; i < disks.size(); ++i) {
+            const auto& d = disks[i];
+            ctx.write_output(windisk::format_disk_row(d.index, d.model, d.size_gb, d.media_type,
+                                                      identities[i]));
+        }
+    }
 
 #else
     ctx.write_output("disk|0|unknown|0|unknown|unknown");
@@ -951,7 +1019,11 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "run_bounded_subprocess(system_profiler SPStorageDataType SPNVMeDataType "
          "SPSerialATADataType -json) + native parser (hardware_disks_macos.hpp)",
          nullptr},
-        /* .windows_leg = */ {YUZU_SUPPORT_SUPPORTED, 1, "WMI Win32_DiskDrive", nullptr},
+        /* .windows_leg = */
+        {YUZU_SUPPORT_SUPPORTED, 1,
+         "WMI Win32_DiskDrive; bus and media from IOCTL_STORAGE_QUERY_PROPERTY on a zero-access "
+         "drive handle",
+         nullptr},
     },
     {
         /* .action      = */ "drivers",

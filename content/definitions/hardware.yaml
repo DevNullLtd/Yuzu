@@ -349,9 +349,9 @@ metadata:
   version: 1.0.0
   description: >
     Lists physical disk drives with model name, capacity in GB, media
-    type (SSD/HDD/Removable), and interface type (SCSI, NVMe, SATA, USB).
-    Uses Win32_DiskDrive on Windows, native /sys/block on Linux, system_profiler on
-    macOS.
+    type (SSD/HDD/Removable), and interface type (NVMe, SATA, USB and so on).
+    Uses Win32_DiskDrive plus the drive's own storage properties on Windows, native
+    /sys/block on Linux, system_profiler on macOS.
   tags: [hardware, inventory, storage]
 
 spec:
@@ -386,13 +386,13 @@ spec:
         platforms: [windows, linux, darwin]
       - name: media_type
         type: string
-        description: 'Media classification. Windows matches the WMI MediaType string; macOS treats every NVMe device as SSD and looks up SATA media from SPStorageDataType; Linux reads the removable/rotational sysfs attributes. Values: SSD, HDD, Removable, or the sentinel "unknown".'
+        description: 'Media classification. Windows reports Removable when the WMI MediaType string says so, and otherwise asks the storage device whether it has a seek penalty (SSD when it answers no, HDD when it answers yes, "unknown" when it does not answer); macOS treats every NVMe device as SSD and looks up SATA media from SPStorageDataType; Linux reads the removable/rotational sysfs attributes. Values: SSD, HDD, Removable, or the sentinel "unknown".'
         example: "SSD"
         platforms: [windows, linux, darwin]
       - name: interface
         type: string
-        description: 'Bus/interface label. Windows reports the WMI storage-stack InterfaceType (often "SCSI" even for NVMe/SATA disks, not the physical bus); macOS reports "NVMe"/"SATA"; Linux infers a transport from the /sys/block symlink target. Values: SCSI (Windows); NVMe or SATA (macOS); nvme, usb, virtio, mmc, sata, scsi, or unknown (Linux).'
-        example: "SCSI"
+        description: 'Bus/interface label. Windows asks the storage device for its bus (the same tokens as disk_actions.smart for the buses that action names) and reads "unknown" when the drive cannot be opened or queried or its index is 64 or more; macOS reports "NVMe"/"SATA"; Linux infers a transport from the /sys/block symlink target. Values: nvme, sata, usb, sas, virtual, scsi, raid, iscsi, sd, mmc, spaces, or unknown (Windows); NVMe or SATA (macOS); nvme, usb, virtio, mmc, sata, scsi, or unknown (Linux).'
+        example: "nvme"
         platforms: [windows, linux, darwin]
 
   readablePayload: "List physical disk drives"
