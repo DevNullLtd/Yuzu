@@ -23,6 +23,7 @@
 // The callback type and the sentinel live here, in a header with no protobuf include, because
 // rest_api_v1.hpp and mcp_server.hpp both spell the GuardianPushFn type.
 
+#include <cstddef>
 #include <functional>
 #include <optional>
 #include <string>
@@ -42,6 +43,42 @@ using PushIntentFn = std::function<bool(const std::vector<std::string>& targets)
 /// (unparseable scope) and -2 (a degraded store the push reads), and never produced when the
 /// fan-out is called without a PushIntentFn.
 inline constexpr int kPushAuditRefused = -3;
+
+// ---------------------------------------------------------------------------
+// Two argument-level refusals of the operator push, decided before the push id is minted and before
+// the fan-out, one copy for REST and MCP (#5718, UP-103 and UP-10). Both are client-input refusals
+// (REST 400, MCP -32602) that write one `denied` row and send nothing; neither writes an `attempted`
+// row. The texts are fixed and name no request value, and the audit details carry numbers only.
+// ---------------------------------------------------------------------------
+
+/// `emit_verdicts` true with an empty or absent scope asks EVERY agent for a verdict burst (an empty
+/// scope is fleet-wide), so the caller must say so with `acknowledge_fleet_wide: true` or name a scope.
+inline constexpr const char* kPushFleetWideVerdictsRefusal =
+    "emit_verdicts with no scope asks every agent in the fleet for a verdict burst; name a scope, "
+    "or resend with acknowledge_fleet_wide: true if the whole fleet is intended";
+inline constexpr const char* kPushFleetWideVerdictsDeniedDetail =
+    "fleet-wide emit_verdicts not acknowledged";
+
+/// A `full_sync` push while the server holds no rules or no deployed Baseline converges every agent
+/// in scope to ZERO guards (a full sync with no rules is a teardown), so the caller must say so with
+/// `acknowledge_empty_rule_set: true`. The predicate is `raise_target_set_is_empty`
+/// (guardian_generation_raise.hpp), the same one the policy-generation raise uses.
+inline constexpr const char* kPushEmptyRuleSetRefusal =
+    "the server holds no rules or no deployed Baseline, so a full_sync push would converge every "
+    "agent in scope to zero guards; restore or re-deploy the rules first, or resend with "
+    "acknowledge_empty_rule_set: true if that is intended";
+
+/// Audit detail for that refusal. Every field is a number.
+[[nodiscard]] inline std::string push_empty_rule_set_denied_detail(std::size_t rules,
+                                                                   std::size_t deployed_baselines) {
+    return "empty rule set not acknowledged; rules=" + std::to_string(rules) +
+           "; deployed_baselines=" + std::to_string(deployed_baselines);
+}
+
+/// Audit detail when the two counts the guard needs cannot be read (the push is refused, never
+/// treated as an empty set and never let through unchecked).
+inline constexpr const char* kPushEmptyRuleSetCountsUnreadableDetail =
+    "store degraded: rule or deployed Baseline count unreadable";
 
 /// A fresh push id: `push-` followed by 32 lowercase hex characters from the CSPRNG. nullopt
 /// when the CSPRNG failed; the caller refuses the push (503) rather than send one with no id.

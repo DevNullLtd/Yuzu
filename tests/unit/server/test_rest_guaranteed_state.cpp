@@ -1313,6 +1313,7 @@ TEST_CASE("REST gs.push: returns 202 + audits the operator action",
     nlohmann::json push;
     push["scope"] = "tag:env == \"prod\"";
     push["full_sync"] = true;
+    push["acknowledge_empty_rule_set"] = true;
     auto res = h.sink.Post("/api/v1/guaranteed-state/push", push.dump());
     REQUIRE(res);
     CHECK(res->status == 202);
@@ -1913,7 +1914,7 @@ TEST_CASE("REST gs.push: a cookie session with a cross-site Origin is refused 40
           "[pg][rest][guaranteed_state][push][csrf]") {
     RestGsHarness h;
     h.sink.default_headers = {{"Host", "yuzu.test"}, {"Origin", "https://evil.example"}};
-    auto res = h.sink.Post("/api/v1/guaranteed-state/push", R"({"full_sync":true})");
+    auto res = h.sink.Post("/api/v1/guaranteed-state/push", R"({"full_sync":true,"acknowledge_empty_rule_set":true})");
     REQUIRE(res);
     CHECK(res->status == 403);
     CHECK(nlohmann::json::parse(res->body)["error"]["message"] == "cross-site request refused");
@@ -2054,7 +2055,7 @@ TEST_CASE("REST gs.push: a cross-site refusal whose csrf.denied row cannot persi
     RestGsHarness h;
     h.audit_succeeds = false;
     h.sink.default_headers = {{"Host", "yuzu.test"}, {"Origin", "https://evil.example"}};
-    auto res = h.sink.Post("/api/v1/guaranteed-state/push", R"({"full_sync":true})");
+    auto res = h.sink.Post("/api/v1/guaranteed-state/push", R"({"full_sync":true,"acknowledge_empty_rule_set":true})");
     REQUIRE(res);
     CHECK(res->status == 403);
     CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
@@ -2104,7 +2105,7 @@ TEST_CASE("REST gs.push: emit_verdicts and full_sync reach the fan-out in their 
         CHECK(h.last_push_emit_verdicts);
     }
     SECTION("full_sync true with emit_verdicts omitted") {
-        auto res = h.sink.Post("/api/v1/guaranteed-state/push", R"({"full_sync":true})");
+        auto res = h.sink.Post("/api/v1/guaranteed-state/push", R"({"full_sync":true,"acknowledge_empty_rule_set":true})");
         REQUIRE(res);
         CHECK(res->status == 202);
         REQUIRE(h.guardian_push_calls == 1);
@@ -2113,7 +2114,7 @@ TEST_CASE("REST gs.push: emit_verdicts and full_sync reach the fan-out in their 
     }
     SECTION("both true") {
         auto res = h.sink.Post("/api/v1/guaranteed-state/push",
-                               R"({"full_sync":true,"emit_verdicts":true})");
+                               R"({"full_sync":true,"emit_verdicts":true,"acknowledge_empty_rule_set":true,"acknowledge_fleet_wide":true})");
         REQUIRE(res);
         CHECK(res->status == 202);
         REQUIRE(h.guardian_push_calls == 1);
@@ -2167,6 +2168,7 @@ TEST_CASE("REST gs.push: the audit detail keeps emit_verdicts before the push id
         nlohmann::json push;
         push["scope"] = "tag:env == \"prod\"";
         push["full_sync"] = !emit; // asymmetric, so a swap of the two flags is caught
+        push["acknowledge_empty_rule_set"] = true;
         push["emit_verdicts"] = emit;
         auto res = h.sink.Post("/api/v1/guaranteed-state/push", push.dump());
         REQUIRE(res);
@@ -2210,7 +2212,7 @@ TEST_CASE("REST gs.push: the 202 body carries the Spark-only note exactly when e
 
     SECTION("flagged: note present, exactly the contract text, and the other fields unchanged") {
         auto res = h.sink.Post("/api/v1/guaranteed-state/push",
-                               R"({"full_sync":true,"emit_verdicts":true})");
+                               R"({"full_sync":true,"emit_verdicts":true,"acknowledge_empty_rule_set":true,"acknowledge_fleet_wide":true})");
         REQUIRE(res);
         CHECK(res->status == 202);
         const auto j = nlohmann::json::parse(res->body, nullptr, false);
@@ -2223,7 +2225,7 @@ TEST_CASE("REST gs.push: the 202 body carries the Spark-only note exactly when e
         CHECK(data["emit_verdicts"] == true);
     }
     SECTION("unflagged: the note key is absent, not empty") {
-        for (const char* body : {R"({"full_sync":true})", R"({"emit_verdicts":false})", R"({})"}) {
+        for (const char* body : {R"({"full_sync":true,"acknowledge_empty_rule_set":true})", R"({"emit_verdicts":false})", R"({})"}) {
             INFO(body);
             auto res = h.sink.Post("/api/v1/guaranteed-state/push", body);
             REQUIRE(res);
@@ -2256,7 +2258,7 @@ TEST_CASE("REST gs.push: the attempted audit row is written before the fan-out a
         h.guardian_push_calls = 0;
         auto res = h.sink.Post(
             "/api/v1/guaranteed-state/push",
-            std::string(R"({"scope":"tag:env == \"prod\"","full_sync":true,"emit_verdicts":)") +
+            std::string(R"({"scope":"tag:env == \"prod\"","full_sync":true,"acknowledge_empty_rule_set":true,"emit_verdicts":)") +
                 (emit ? "true" : "false") + "}");
         REQUIRE(res);
         CHECK(res->status == 202);
@@ -2290,7 +2292,7 @@ TEST_CASE("REST gs.push: an attempted row that cannot persist refuses with 503 a
     };
     auto res =
         h.sink.Post("/api/v1/guaranteed-state/push",
-                    R"({"scope":"tag:env == \"prod\"","full_sync":true,"emit_verdicts":true})");
+                    R"({"scope":"tag:env == \"prod\"","full_sync":true,"emit_verdicts":true,"acknowledge_empty_rule_set":true})");
     REQUIRE(res);
     CHECK(res->status == 503);
     CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
@@ -2318,7 +2320,7 @@ TEST_CASE("REST gs.push: an outcome row that cannot persist after a stored attem
     };
     auto res =
         h.sink.Post("/api/v1/guaranteed-state/push",
-                    R"({"scope":"tag:env == \"prod\"","full_sync":true,"emit_verdicts":true})");
+                    R"({"scope":"tag:env == \"prod\"","full_sync":true,"emit_verdicts":true,"acknowledge_empty_rule_set":true})");
     REQUIRE(res);
     CHECK(res->status == 202);
     CHECK(res->get_header_value("Sec-Audit-Failed").empty());
@@ -2373,7 +2375,7 @@ TEST_CASE("REST gs.push: the attempted row carries the push id, the target count
     h.push_targets = {"agent-c", "agent-a", "agent-b"};
     h.guardian_push_result = 2; // fewer dispatched than intended: reached is NOT the target count
     auto res = h.sink.Post("/api/v1/guaranteed-state/push",
-                           R"({"scope":"tag:env == \"prod\"","full_sync":true})");
+                           R"({"scope":"tag:env == \"prod\"","full_sync":true,"acknowledge_empty_rule_set":true})");
     REQUIRE(res);
     CHECK(res->status == 202);
 
@@ -2457,7 +2459,7 @@ TEST_CASE("REST gs.push: a refused attempted row writes no outcome row and retur
         if (result == "attempted")
             h.audit_succeeds = false;
     };
-    auto res = h.sink.Post("/api/v1/guaranteed-state/push", R"({"full_sync":true})");
+    auto res = h.sink.Post("/api/v1/guaranteed-state/push", R"({"full_sync":true,"acknowledge_empty_rule_set":true})");
     REQUIRE(res);
     CHECK(res->status == 503);
     CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
@@ -2479,7 +2481,7 @@ TEST_CASE("REST gs.push: a push id that cannot be minted refuses with 503, sends
     h.push_targets = {"agent-a", "agent-b"};
     const yuzu::server::guardian::ScopedPushIntentFaultForTest fault(/*fail_mint=*/true,
                                                                      /*fail_digest=*/false);
-    auto res = h.sink.Post("/api/v1/guaranteed-state/push", R"({"full_sync":true})");
+    auto res = h.sink.Post("/api/v1/guaranteed-state/push", R"({"full_sync":true,"acknowledge_empty_rule_set":true})");
     REQUIRE(res);
     CHECK(res->status == 503);
     const auto j = nlohmann::json::parse(res->body, nullptr, false);
@@ -2500,7 +2502,7 @@ TEST_CASE("REST gs.push: a target digest that cannot be produced refuses with 50
     h.push_targets = {"agent-a", "agent-b"};
     const yuzu::server::guardian::ScopedPushIntentFaultForTest fault(/*fail_mint=*/false,
                                                                      /*fail_digest=*/true);
-    auto res = h.sink.Post("/api/v1/guaranteed-state/push", R"({"full_sync":true})");
+    auto res = h.sink.Post("/api/v1/guaranteed-state/push", R"({"full_sync":true,"acknowledge_empty_rule_set":true})");
     REQUIRE(res);
     CHECK(res->status == 503);
     const auto j = nlohmann::json::parse(res->body, nullptr, false);
@@ -2516,12 +2518,216 @@ TEST_CASE("REST gs.push: a target digest that cannot be produced refuses with 50
     CHECK(h.audit_log[0].detail == "target digest unavailable push_id=" + id);
 }
 
+// #5718 (UP-103, UP-10): two pushes that reach furthest need an acknowledgement. Both are decided
+// from the request (and, for the second, two checked store counts) before the push id is minted:
+// 400, one `denied` row, no `attempted` row, no push id, no fan-out call.
+namespace {
+void exec_side_sql(const std::string& dsn, const std::string& sql) {
+    yuzu::server::pg::PgConn conn{PQconnectdb(dsn.c_str())};
+    REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+    yuzu::server::pg::PgResult res =
+        yuzu::server::pg::exec_params(conn.get(), sql.c_str(), std::vector<std::string>{});
+    INFO(PQresultErrorMessage(res.get()));
+    REQUIRE(res.status() == PGRES_COMMAND_OK);
+}
+} // namespace
+
+TEST_CASE("REST gs.push: emit_verdicts with no scope is refused unless acknowledged, with one "
+          "denied row and nothing sent",
+          "[pg][rest][guaranteed_state][push][5718]") {
+    RestGsHarness h;
+    h.push_targets = {"agent-a", "agent-b"};
+    const auto refused = [&](const std::string& body) {
+        INFO(body);
+        h.audit_log.clear();
+        h.guardian_push_calls = 0;
+        auto res = h.sink.Post("/api/v1/guaranteed-state/push", body);
+        REQUIRE(res);
+        CHECK(res->status == 400);
+        const auto j = nlohmann::json::parse(res->body, nullptr, false);
+        REQUIRE_FALSE(j.is_discarded());
+        CHECK(j["error"]["message"] == yuzu::server::guardian::kPushFleetWideVerdictsRefusal);
+        CHECK(res->body.find("push_id") == std::string::npos); // no id was minted
+        CHECK(h.guardian_push_calls == 0);                     // the fan-out never ran
+        REQUIRE(h.audit_log.size() == 1);                      // one denied row, no attempted row
+        CHECK(h.audit_log[0].result == "denied");
+        CHECK(h.audit_log[0].detail == yuzu::server::guardian::kPushFleetWideVerdictsDeniedDetail);
+    };
+    SECTION("an omitted scope") { refused(R"({"emit_verdicts":true})"); }
+    SECTION("an empty scope") { refused(R"({"scope":"","emit_verdicts":true})"); }
+    SECTION("an explicit false acknowledgement") {
+        refused(R"({"emit_verdicts":true,"acknowledge_fleet_wide":false})");
+    }
+    SECTION("a full_sync flagged push too, and the empty-rule-set acknowledgement does not count") {
+        refused(R"({"full_sync":true,"emit_verdicts":true,"acknowledge_empty_rule_set":true})");
+    }
+    SECTION("acknowledged: the push proceeds with its attempted and success rows") {
+        auto res = h.sink.Post("/api/v1/guaranteed-state/push",
+                               R"({"emit_verdicts":true,"acknowledge_fleet_wide":true})");
+        REQUIRE(res);
+        CHECK(res->status == 202);
+        CHECK(h.guardian_push_calls == 1);
+        CHECK(h.last_push_scope.empty());
+        CHECK(h.last_push_emit_verdicts);
+        REQUIRE(h.audit_log.size() == 2);
+        CHECK(h.audit_log[0].result == "attempted");
+        CHECK(h.audit_log[1].result == "success");
+        CHECK(nlohmann::json::parse(res->body)["data"].contains("push_id"));
+    }
+    SECTION("a named scope needs no acknowledgement") {
+        auto res = h.sink.Post("/api/v1/guaranteed-state/push",
+                               R"({"scope":"tag:env == \"prod\"","emit_verdicts":true})");
+        REQUIRE(res);
+        CHECK(res->status == 202);
+        CHECK(h.guardian_push_calls == 1);
+    }
+    SECTION("an unflagged push with no scope is not affected") {
+        for (const char* body : {R"({})", R"({"emit_verdicts":false})"}) {
+            INFO(body);
+            auto res = h.sink.Post("/api/v1/guaranteed-state/push", body);
+            REQUIRE(res);
+            CHECK(res->status == 202);
+        }
+        CHECK(h.guardian_push_calls == 2);
+    }
+    SECTION("a wrong-typed acknowledgement is a 400 with its own denied row") {
+        for (const char* bad : {R"("true")", "1", "null", "[true]"}) {
+            INFO(bad);
+            h.audit_log.clear();
+            h.guardian_push_calls = 0;
+            auto res = h.sink.Post(
+                "/api/v1/guaranteed-state/push",
+                std::string(R"({"emit_verdicts":true,"acknowledge_fleet_wide":)") + bad + "}");
+            REQUIRE(res);
+            CHECK(res->status == 400);
+            CHECK(nlohmann::json::parse(res->body)["error"]["message"] ==
+                  "acknowledge_fleet_wide must be a JSON boolean");
+            CHECK(h.guardian_push_calls == 0);
+            REQUIRE(h.audit_log.size() == 1);
+            CHECK(h.audit_log[0].result == "denied");
+            CHECK(h.audit_log[0].detail == "invalid acknowledge_fleet_wide");
+        }
+    }
+}
+
+TEST_CASE("REST gs.push: a full_sync push with no rules or no deployed Baseline is refused unless "
+          "acknowledged, and an unreadable count is a 503",
+          "[pg][rest][guaranteed_state][push][5718]") {
+    RestGsHarness h;
+    h.push_targets = {"agent-a", "agent-b"};
+    const auto refused = [&](const std::string& body, std::size_t rules, std::size_t deployed) {
+        INFO(body);
+        h.audit_log.clear();
+        h.guardian_push_calls = 0;
+        auto res = h.sink.Post("/api/v1/guaranteed-state/push", body);
+        REQUIRE(res);
+        CHECK(res->status == 400);
+        const auto j = nlohmann::json::parse(res->body, nullptr, false);
+        REQUIRE_FALSE(j.is_discarded());
+        CHECK(j["error"]["message"] == yuzu::server::guardian::kPushEmptyRuleSetRefusal);
+        CHECK(res->body.find("push_id") == std::string::npos);
+        CHECK(h.guardian_push_calls == 0);
+        REQUIRE(h.audit_log.size() == 1);
+        CHECK(h.audit_log[0].result == "denied");
+        CHECK(h.audit_log[0].detail ==
+              "empty rule set not acknowledged; rules=" + std::to_string(rules) +
+                  "; deployed_baselines=" + std::to_string(deployed));
+    };
+    SECTION("nothing stored") { refused(R"({"full_sync":true})", 0, 0); }
+    SECTION("a rule but no deployed Baseline") {
+        h.seed_rule("r1", "rule-one");
+        refused(R"({"full_sync":true})", 1, 0);
+        refused(R"({"full_sync":true,"acknowledge_empty_rule_set":false})", 1, 0);
+    }
+    SECTION("the fleet-wide acknowledgement does not stand in for this one") {
+        refused(R"({"full_sync":true,"emit_verdicts":true,"acknowledge_fleet_wide":true})", 0, 0);
+    }
+    SECTION("acknowledged: the push proceeds with its attempted and success rows") {
+        auto res = h.sink.Post("/api/v1/guaranteed-state/push",
+                               R"({"full_sync":true,"acknowledge_empty_rule_set":true})");
+        REQUIRE(res);
+        CHECK(res->status == 202);
+        CHECK(h.guardian_push_calls == 1);
+        CHECK(h.last_push_full_sync);
+        REQUIRE(h.audit_log.size() == 2);
+        CHECK(h.audit_log[0].result == "attempted");
+        CHECK(h.audit_log[1].result == "success");
+    }
+    SECTION("a rule and a deployed Baseline: no acknowledgement is needed") {
+        h.seed_rule("r1", "rule-one");
+        h.seed_deployed_baseline("deployed", {"r1"});
+        auto res = h.sink.Post("/api/v1/guaranteed-state/push", R"({"full_sync":true})");
+        REQUIRE(res);
+        CHECK(res->status == 202);
+        CHECK(h.guardian_push_calls == 1);
+    }
+    SECTION("a delta push is not affected and reads neither count") {
+        for (const char* body : {R"({})", R"({"full_sync":false})"}) {
+            INFO(body);
+            auto res = h.sink.Post("/api/v1/guaranteed-state/push", body);
+            REQUIRE(res);
+            CHECK(res->status == 202);
+        }
+        CHECK(h.guardian_push_calls == 2);
+    }
+    SECTION("a wrong-typed acknowledgement is a 400 with its own denied row") {
+        for (const char* bad : {R"("true")", "1", "null"}) {
+            INFO(bad);
+            h.audit_log.clear();
+            h.guardian_push_calls = 0;
+            auto res = h.sink.Post(
+                "/api/v1/guaranteed-state/push",
+                std::string(R"({"full_sync":true,"acknowledge_empty_rule_set":)") + bad + "}");
+            REQUIRE(res);
+            CHECK(res->status == 400);
+            CHECK(nlohmann::json::parse(res->body)["error"]["message"] ==
+                  "acknowledge_empty_rule_set must be a JSON boolean");
+            CHECK(h.guardian_push_calls == 0);
+            REQUIRE(h.audit_log.size() == 1);
+            CHECK(h.audit_log[0].detail == "invalid acknowledge_empty_rule_set");
+        }
+    }
+    // A degraded count is never read as 0 and never waved through, even with the acknowledgement.
+    const auto unreadable = [&] {
+        h.audit_log.clear();
+        h.guardian_push_calls = 0;
+        auto res = h.sink.Post("/api/v1/guaranteed-state/push",
+                               R"({"full_sync":true,"acknowledge_empty_rule_set":true})");
+        REQUIRE(res);
+        CHECK(res->status == 503);
+        const auto j = nlohmann::json::parse(res->body, nullptr, false);
+        REQUIRE_FALSE(j.is_discarded());
+        CHECK(j["error"]["message"] == "Guardian store degraded; nothing was sent");
+        CHECK(j["error"]["retry_after_ms"] == 5000);
+        CHECK(res->body.find("push_id") == std::string::npos);
+        CHECK(h.guardian_push_calls == 0);
+        REQUIRE(h.audit_log.size() == 1);
+        CHECK(h.audit_log[0].result == "denied");
+        CHECK(h.audit_log[0].detail ==
+              yuzu::server::guardian::kPushEmptyRuleSetCountsUnreadableDetail);
+    };
+    SECTION("the rule count cannot be read") {
+        exec_side_sql(h.gs_db_pg->dsn(), "ALTER TABLE guaranteed_state_store.guaranteed_state_rules "
+                                         "RENAME TO guaranteed_state_rules_gone");
+        unreadable();
+        exec_side_sql(h.gs_db_pg->dsn(), "ALTER TABLE guaranteed_state_store.guaranteed_state_rules_gone "
+                                         "RENAME TO guaranteed_state_rules");
+    }
+    SECTION("the deployed Baseline count cannot be read") {
+        exec_side_sql(h.bl_db_pg->dsn(),
+                      "ALTER TABLE baseline_store.baselines RENAME TO baselines_gone");
+        unreadable();
+        exec_side_sql(h.bl_db_pg->dsn(),
+                      "ALTER TABLE baseline_store.baselines_gone RENAME TO baselines");
+    }
+}
+
 TEST_CASE("REST gs.push: a service-scoped token is still 403 with emit_verdicts set, and the "
           "fan-out never runs",
           "[pg][rest][guaranteed_state][push][rbac][5718]") {
     RestGsHarness h;
     h.session_token_scope_service = "printers";
-    auto res = h.sink.Post("/api/v1/guaranteed-state/push", R"({"emit_verdicts":true})");
+    auto res = h.sink.Post("/api/v1/guaranteed-state/push", R"({"emit_verdicts":true,"acknowledge_fleet_wide":true})");
     REQUIRE(res);
     CHECK(res->status == 403);
     CHECK(nlohmann::json::parse(res->body)["error"]["permission"] == "GuaranteedState:Push");
