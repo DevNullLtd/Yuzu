@@ -1619,8 +1619,9 @@ place, **Hardware** and **Software**, each its own page:
     refused for lack of permission the dialog goes on to the confirm step without a count; any
     other preview error (an invalid expression, for example) is shown in the dialog before you
     can confirm. After you confirm, a
-    notice says how many devices were asked to sync and how many were skipped. It calls
-    `POST /api/v1/hardware/sync`.
+    notice says how many devices were asked to sync and how many were skipped; a repeat that
+    joins a run still spreading is told so, and that nothing new was sent, with that run's
+    counts. It calls `POST /api/v1/hardware/sync`.
     - **Who may.** The route needs `Execution:Execute`, checked as a **global** grant (or
       RBAC off). An operator whose `Execution:Execute` is limited to management groups is
       refused with `403` for every choice, including a single device. A browser (session-cookie) request must carry an `Origin` or `Referer` naming this site (`403` otherwise; token callers are exempt). The route also
