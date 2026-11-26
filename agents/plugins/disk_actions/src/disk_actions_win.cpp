@@ -58,11 +58,10 @@
  * suppresses the session-0 hard-error dialog that would otherwise block on a
  * not-ready volume. Neither bounds a driver that never returns.
  *
- * This is a PLATFORM GAP, not an omission here: nothing in tree cancels an
- * ioctl/DeviceIoControl/IOKit call. hardware.disks bounds the WAIT on its
- * identity read (agents/shared/bounded_wait.hpp, a detached worker that owns
- * its handle) because the daily sync calls it; this leg does not do that.
- * Filed rather than improvised.
+ * Nothing in tree cancels an ioctl/DeviceIoControl/IOKit call. hardware.disks
+ * bounds the WAIT on its identity read (agents/shared/bounded_wait.hpp, a
+ * detached worker that owns its handle) because the daily sync calls it; this
+ * leg does not yet (#3925).
  */
 
 #if defined(_WIN32)

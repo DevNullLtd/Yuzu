@@ -11,6 +11,22 @@ A statement elsewhere on this page that a rollback, a mixed fleet or an in-place
 
 Running `dev` between releases? Some entries below describe changes on `dev` that are not in a release yet. For what a `git pull` of `dev` changed, run the repository script `python3 scripts/whats-new.py` (`--versions` for the version bumps, rebuild notes and Docker image bumps); see `changelog.d/README.md`.
 
+## Behaviour change: Windows `hardware.disks` reports the drive's own bus and media type
+
+This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build, and this page is not a procedure for a rolling or mixed-version upgrade.
+
+**In short.** Affected: anyone who reads or matches the Windows rows of `hardware.disks`, directly or through the device record's `disk` section and disk summary. To do: update filters, parsers and exports that match the old `interface` or `media_type` values, and expect one changed `disk` section from each Windows device with a disk at its first sync.
+
+**What changed.**
+
+- `interface` was the WMI storage-stack label (`InterfaceType`, for example `SCSI`, `IDE` or `USB`; an NVMe drive read `SCSI`). It is now the bus the drive itself reports, as one of the lower-case tokens `nvme`, `sata`, `usb`, `sas`, `virtual`, `scsi`, `raid`, `iscsi`, `sd`, `mmc` or `spaces`, else `unknown`. A drive on a bus none of these names (for example Fibre Channel, ATAPI, 1394 or UFS) reads `unknown`. Only `nvme` has been measured on real hardware.
+- `media_type` was derived from the WMI media text, so an SSD read `HDD`. `SSD` and `HDD` now come from the drive's own seek-penalty answer, and a drive that gives none reads `unknown`. `Removable` is unchanged.
+- A drive that cannot be opened or queried, has no index or an index of 64 or more, or whose disk number no longer holds the same device when checked again reads `unknown` bus and media (a removable drive still reads `Removable`), with no status.
+- When the read as a whole cannot be used, the rows keep index, model and size and the result is `CONSTRAINED` / `PARTIAL` with `windows:disks:probe_busy`, `windows:disks:probe_rejected`, `windows:disks:probe_timeout` or `windows:disks:probe_unverified` (the Result status table in `agents/plugins/hardware/README.md` says what each means).
+- A pipe in a Windows disk model is written `\|`, a backslash `/`, and a carriage return or line feed a space.
+
+**What to do.** Change anything that matches `SCSI`, `IDE` or `USB` as an interface, or that expects every fixed disk to read `HDD`. Each Windows device with a disk sends one changed `disk` section at its first sync after the upgrade; its disk summary changes where the media type or the model text does.
+
 ## Behaviour change: the firewall `state` and `rules` reads answer through granted privilege on macOS and a root snapshot broker on packaged Linux, and a Windows rule property that cannot be read is `unknown`
 
 This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build, and this page is not a procedure for a rolling or mixed-version upgrade.

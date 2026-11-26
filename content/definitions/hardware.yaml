@@ -386,12 +386,12 @@ spec:
         platforms: [windows, linux, darwin]
       - name: media_type
         type: string
-        description: 'Media classification. Windows reports Removable when the WMI MediaType string says so, and otherwise asks the storage device whether it has a seek penalty (SSD when it answers no, HDD when it answers yes, "unknown" when it does not answer); macOS treats every NVMe device as SSD and looks up SATA media from SPStorageDataType; Linux reads the removable/rotational sysfs attributes. Values: SSD, HDD, Removable, or the sentinel "unknown".'
+        description: 'Media classification. Windows reports Removable when the WMI MediaType string says so, and otherwise asks the storage device whether it has a seek penalty (SSD when it answers no, HDD when it answers yes, "unknown" when it does not answer or no answer is kept for it, as under interface); macOS treats every NVMe device as SSD and looks up SATA media from SPStorageDataType; Linux reads the removable/rotational sysfs attributes. Values: SSD, HDD, Removable, or the sentinel "unknown".'
         example: "SSD"
         platforms: [windows, linux, darwin]
       - name: interface
         type: string
-        description: 'Bus/interface label. Windows asks the storage device for its bus (the same tokens as disk_actions.smart for the buses that action names) and reads "unknown" when the drive was not read: it cannot be opened or queried, it has no index or an index of 64 or more, or the read of all drives did not complete (the result is then constrained); macOS reports "NVMe"/"SATA"; Linux infers a transport from the /sys/block symlink target. Values: nvme, sata, usb, sas, virtual, scsi, raid, iscsi, sd, mmc, spaces, or unknown (Windows); NVMe or SATA (macOS); nvme, usb, virtio, mmc, sata, scsi, or unknown (Linux).'
+        description: 'Bus/interface label. Windows asks the storage device for its bus (the same tokens as disk_actions.smart for the buses that action names) and reads "unknown" when the drive answers with a bus that is not one of the listed tokens (for example Fibre Channel, 1394, ATAPI or UFS), or when no answer is kept for it: it cannot be opened or queried, it has no index or an index of 64 or more, a second WMI query no longer finds the same device at its disk number, or the read of all drives did not complete or could not be re-checked (the result is then constrained); macOS reports "NVMe"/"SATA"; Linux infers a transport from the /sys/block symlink target. Values: nvme, sata, usb, sas, virtual, scsi, raid, iscsi, sd, mmc, spaces, or unknown (Windows); NVMe or SATA (macOS); nvme, usb, virtio, mmc, sata, scsi, or unknown (Linux).'
         example: "nvme"
         platforms: [windows, linux, darwin]
 

@@ -33,6 +33,7 @@
 #include <planned_leg.hpp> // shared planned-leg reporter (agents/shared)
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <exception>
 #include <format>
@@ -686,6 +687,48 @@ std::optional<windisk::DiskIdentity> read_drive_identity(std::uint32_t index) {
         return std::nullopt;
     return windisk::DiskIdentity{static_cast<std::uint32_t>(id->bus_type), id->seek_penalty};
 }
+
+// The Win32_DiskDrive rows `wql` selects (a property it leaves out reads empty); nullopt when the
+// query failed.
+std::optional<std::vector<windisk::WmiDisk>> read_wmi_disks(const wchar_t* wql) {
+    std::vector<windisk::WmiDisk> disks;
+    WmiFailure failure;
+    wmi_query(
+        wql,
+        [&](const wmi::WmiRow& row) {
+            disks.push_back({wmi_row_has(row, "Index")
+                                 ? std::optional{wmi_row_uint32(row, "Index")}
+                                 : std::nullopt,
+                             wmi_row_string(row, "Model"),
+                             wmi_row_uint64(row, "Size") / (1024ULL * 1024 * 1024),
+                             wmi_row_string(row, "MediaType"),
+                             wmi_row_string(row, "PNPDeviceID")});
+        },
+        &failure);
+    if (!failure.error.empty())
+        return std::nullopt;
+    return disks;
+}
+
+// Pins this module for the life of the process, once, and answers whether it holds (the echo
+// plugin's pin). The drive probe's worker is detached and runs this module's code: a wedged one can
+// return after the teardown FreeLibrary, and a finished one still destroys its closure after
+// answering. So do_disks calls this before the first probe, and false means no probe starts.
+bool pin_plugin_module() noexcept {
+    static const bool pinned = [] {
+        HMODULE module = nullptr;
+        // With FROM_ADDRESS the "name" argument is an address inside the module, never read as text.
+        if (::GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                reinterpret_cast<LPCWSTR>(&pin_plugin_module), &module))
+            return true;
+        spdlog::error("hardware: could not pin the plugin module (GetLastError {}); disk bus and "
+                      "media are not read until the agent restarts",
+                      ::GetLastError());
+        return false;
+    }();
+    return pinned;
+}
 #endif
 
 int do_disks(yuzu::CommandContext& ctx) {
@@ -758,20 +801,16 @@ int do_disks(yuzu::CommandContext& ctx) {
     }
 
 #elif defined(_WIN32)
-    std::vector<windisk::WmiDisk> disks;
-    wmi_query(L"SELECT Index, Model, Size, MediaType FROM Win32_DiskDrive",
-              [&](const wmi::WmiRow& row) {
-                  disks.push_back({wmi_row_has(row, "Index")
-                                       ? std::optional{wmi_row_uint32(row, "Index")}
-                                       : std::nullopt,
-                                   wmi_row_string(row, "Model"),
-                                   wmi_row_uint64(row, "Size") / (1024ULL * 1024 * 1024),
-                                   wmi_row_string(row, "MediaType")});
-              });
+    // A failed first query keeps no row and falls through to the sentinel row.
+    const auto disks =
+        read_wmi_disks(L"SELECT Index, Model, Size, MediaType, PNPDeviceID FROM Win32_DiskDrive")
+            .value_or(std::vector<windisk::WmiDisk>{});
     static std::atomic<bool> probe_in_flight{false};
-    windisk::emit_disks(ctx, disks, probe_in_flight,
-                        static_cast<std::uint32_t>(yuzu::win::kMaxPhysicalDrives),
-                        std::chrono::seconds{5}, read_drive_identity);
+    windisk::emit_disks(
+        ctx, disks, probe_in_flight, pin_plugin_module(),
+        static_cast<std::uint32_t>(yuzu::win::kMaxPhysicalDrives), std::chrono::seconds{5},
+        read_drive_identity,
+        [] { return read_wmi_disks(L"SELECT Index, PNPDeviceID FROM Win32_DiskDrive"); });
 
 #else
     ctx.write_output("disk|0|unknown|0|unknown|unknown");
