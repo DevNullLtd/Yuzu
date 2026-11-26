@@ -455,7 +455,7 @@ Not implemented. Desktop interaction to enumerate visible application windows.
 
 ### 7.10 Middleware Inventory :large_orange_diamond: `T3` *(new row, v4.1)*
 
-`middleware` plugin: installed middleware from installer metadata, table-driven, with IBM MQ (`ibm_mq`) as the one product so far; no subprocess. **Linux only** — Windows and macOS are planned. Feeds the installed-software daily-sync source (§35.2). *(Evidence: `agents/plugins/middleware/README.md`.)*
+`middleware` plugin: installed middleware from installer metadata, table-driven, with IBM MQ (`ibm_mq`) as the one product so far; no subprocess. **Linux and Windows** (Windows supported: its registry key and value names were confirmed on one real IBM MQ 9.4.5.0 install); macOS is planned. Feeds the installed-software daily-sync source (§35.2). *(Evidence: `agents/plugins/middleware/README.md`.)*
 
 ### 7.11 Browser and Profile Inventory :large_orange_diamond: `T3` *(new row, v4.1)*
 
@@ -566,17 +566,22 @@ this claim describes is real in the source. Claim holds.)*
 Firewall (`socketfilterfw --getglobalstate`) as the primary signal, with the
 pf packet filter demoted to a secondary row; `rules` lists pf rules. Both
 actions also read the unprivileged per-app allow/block list
-(`socketfilterfw --listapps`) on `rules`, and the root-only pf anchor list
-(`pfctl -s Anchors`) and rule count (`pfctl -s rules`) on both actions —
+(`socketfilterfw --listapps`) on `rules`, and the pf anchor list
+(`pfctl -s Anchors`) and rule count (`pfctl -s rules`) on both actions, read
+as root or through the installer's exact sudo grants for the non-root
+account —
 each degrading to no anchor rows / `ruleset|unknown` rather than a false
 answer when the read is refused or incomplete. Windows adds a `ruleset|<n>`
 row on both actions via `INetFwRules::get_Count` — `state`'s is the true
 policy-wide total, `rules`' is the count of rows actually emitted that call
 (capped at 100), a distinct number from `state`'s. Linux probes a fixed
-backend ladder — firewalld (sd-bus) → nftables (netlink, kernel-origin-
-verified via `nl_pid == 0`) → ufw → iptables — stopping at the first that
-answers; a refused or partial read reports `unknown`, never a false-safe
-guess, and each backend emits its own `ruleset|<n>` rule count (or
+backend ladder — firewalld (sd-bus; it answers first only when its read was
+complete, a partly read firewalld is held behind the nftables and snapshot reads) → nftables
+(netlink, kernel-origin-verified via `nl_pid == 0`) → the root snapshot broker
+(a root-owned systemd socket on the packaged unit, ADR-3007; the installer
+helper's `snapshot` word through sudo on an installer-provisioned host) → ufw →
+iptables — stopping at the first that answers; a refused or partial read
+reports `unknown`, never a false-safe guess, and each backend emits its own `ruleset|<n>` rule count (or
 `ruleset|unknown` on an incomplete/refused read).
 
 ### 9.3 Disk Encryption Status :white_check_mark: `T1`
@@ -667,7 +672,7 @@ Partial — read-only posture only (Wave 8 PR8.6; refs #282, `docs/roadmap.md` I
 
 `filesystem` plugin.
 
-`file_search` plugin `search`: on-demand, resumable search of the local disks of a device by leaf-name glob under one absolute root, one slice per call with a cursor the agent authenticates and seals and a per-volume coverage verdict, reporting each match's type, size, modification time and extents (names, types, sizes, times and extents only: a matched file is opened and never read, no file content is read or hashed). `FileRetrieval` securable, `AdminOrApproval`, default-off, not single-target; the rows it stores are read in the Forensics tier (global `Forensics:Read`). Linux and macOS constrained, Windows planned. *(Evidence: `agents/plugins/file_search/README.md`.)*
+`file_search` plugin `search`: on-demand, resumable search of the local disks of a device by leaf-name glob under one absolute root, one slice per call with a cursor the agent authenticates and seals and a per-volume coverage verdict, reporting each match's type, size, modification time and extents (names, types, sizes, times and extents only: a matched file is opened and never read, no file content is read or hashed). `FileRetrieval` securable, `AdminOrApproval`, on by default (the kill switch turns it off), not single-target; the rows it stores are read in the Forensics tier (global `Forensics:Read`). Linux, macOS and Windows constrained (Windows: fixed volumes, walk and extents only). *(Evidence: `agents/plugins/file_search/README.md`.)*
 
 ### 10.3 File Content Read (by Line) :white_check_mark: `T1`
 
@@ -1011,7 +1016,7 @@ Token rotation: `POST /api/v1/tokens/{id}/rotate` and its confirm step (`ApiToke
 
 ### 18.17 Plugin Configuration, Secrets and Kill Switches :white_check_mark: `T2` *(new row, v4.1)*
 
-`/api/v1/plugin-config` (list, get, set per key, and the per-plugin `kill-switch` with optional `action`/`os`) on the `PluginConfig` and `PluginSecret` securables, with MCP twins `list_plugin_config`, `get_plugin_config`, `set_plugin_config`, `delete_plugin_config`, `set_plugin_secret`, `delete_plugin_secret`, `get_plugin_kill_switch` and `set_plugin_kill_switch`. The Forensics-tier plugins (`browser_inventory`, `execution_artifacts`, `file_search`, `privacy_permissions`, `process_introspect`, `remote_access_audit`) are seeded default-off. *(Evidence: `server/core/src/plugin_config_parsers.hpp`, `PluginConfigStore::seed_kill_switch_default_off`.)*
+`/api/v1/plugin-config` (list, get, set per key, and the per-plugin `kill-switch` with optional `action`/`os`) on the `PluginConfig` and `PluginSecret` securables, with MCP twins `list_plugin_config`, `get_plugin_config`, `set_plugin_config`, `delete_plugin_config`, `set_plugin_secret`, `delete_plugin_secret`, `get_plugin_kill_switch` and `set_plugin_kill_switch`. The Forensics-tier plugins `browser_inventory`, `execution_artifacts`, `privacy_permissions`, `process_introspect` and `remote_access_audit` are seeded default-off; `file_search` (also Forensics-tier for what it stores) is on by default. *(Evidence: `server/core/src/plugin_config_parsers.hpp`, `PluginConfigStore::seed_kill_switch_default_off`.)*
 
 ### 18.18 KEK Rotation and Secrets Rewrap :white_check_mark: `T2` *(new row, v4.1)*
 
@@ -1309,7 +1314,7 @@ Partial. `ProductRegistryStore` (`server/core/src/product_registry_store.{hpp,cp
 
 ### 27.2 Software Usage Tracking :large_orange_diamond: `T2` *(verified 2026-11-14)*
 
-**Regraded 2026-11-14: Not Started → Partial.** Shipped: the `app_usage` agent plugin (`summary`, `last_used`, `foreground`; Windows and Linux supported, macOS constrained), which reads Echo's `usage` fold read-only and is **machine-scope** (no pid, command line or user name); the ADR-0016 daily-sync source `app_usage` (`agents/core/src/sync_source_app_usage.{hpp,cpp}`) feeding the server `AppUsageStore` (§35.6); and the Forensics-gated read `GET /api/v1/forensics/agents/{id}/app-usage` plus MCP `get_agent_app_usage` (`Forensics:Read` scoped to the device, per-open `app_usage.agent.view` audit that fails closed, 503 on a degraded store); and the fleet aggregate per Apps application `GET /api/v1/dex/apps/usage` (served by the REST route, the MCP tool `get_dex_apps_usage` and the Apps tab Usage view; `Forensics:Read` and `GuaranteedState:Read`, audited `dex.apps.usage.view` once parameters validate, fails closed). **Collected by default, not opt-in** *(verified 2026-11-14)*: Echo's `usage` source ships `default_enabled = true` (`agents/plugins/echo/src/echo_schema_registry.cpp`, every source on by default since PR #6360), the daily-sync source pushes it every 24 hours, and `app_usage` is not among the six plugins `server.cpp` seeds kill-switched off (`seed_kill_switch_default_off`: `execution_artifacts`, `browser_inventory`, `privacy_permissions`, `remote_access_audit`, `process_introspect`, `file_search`). The opt-out is the Echo `usage` source switch (`usage_enabled=false` via `echo.configure`). The Forensics gate controls who can READ the data, not whether it is collected: the plugin's actions are `Forensics` Read with an `AdminOrApproval` dispatch gate, its stored responses are served only to `Forensics:Read` holders, and the server read is the audited route above. The formerly cited `--usage-sync-enable` flag does not exist. **Still missing:** the Used / Rarely / Unused / Unreported categorisation and the reclamation verdicts derived from it, which are SAM use-case-engine work (ADR-0024 "Placement under ADR-1005"). *(Evidence: `agents/plugins/app_usage/README.md`, `server/core/src/app_usage_routes.hpp`, `app_usage_store.*`.)*
+**Regraded 2026-11-14: Not Started → Partial.** Shipped: the `app_usage` agent plugin (`summary`, `last_used`, `foreground`; Windows and Linux supported, macOS constrained), which reads Echo's `usage` fold read-only and is **machine-scope** (no pid, command line or user name); the ADR-0016 daily-sync source `app_usage` (`agents/core/src/sync_source_app_usage.{hpp,cpp}`) feeding the server `AppUsageStore` (§35.6); and the Forensics-gated read `GET /api/v1/forensics/agents/{id}/app-usage` plus MCP `get_agent_app_usage` (`Forensics:Read` scoped to the device, per-open `app_usage.agent.view` audit that fails closed, 503 on a degraded store); and the fleet aggregate per Apps application `GET /api/v1/dex/apps/usage` (served by the REST route, the MCP tool `get_dex_apps_usage` and the Apps tab Usage view; `Forensics:Read` and `GuaranteedState:Read`, audited `dex.apps.usage.view` once parameters validate, fails closed). **Collected by default, not opt-in** *(verified 2026-11-14)*: Echo's `usage` source ships `default_enabled = true` (`agents/plugins/echo/src/echo_schema_registry.cpp`, every source on by default since PR #6360), the daily-sync source pushes it every 24 hours, and `app_usage` is not among the five plugins `server.cpp` seeds kill-switched off (`seed_kill_switch_default_off`: `execution_artifacts`, `browser_inventory`, `privacy_permissions`, `remote_access_audit`, `process_introspect`). The opt-out is the Echo `usage` source switch (`usage_enabled=false` via `echo.configure`). The Forensics gate controls who can READ the data, not whether it is collected: the plugin's actions are `Forensics` Read with an `AdminOrApproval` dispatch gate, its stored responses are served only to `Forensics:Read` holders, and the server read is the audited route above. The formerly cited `--usage-sync-enable` flag does not exist. **Still missing:** the Used / Rarely / Unused / Unreported categorisation and the reclamation verdicts derived from it, which are SAM use-case-engine work (ADR-0024 "Placement under ADR-1005"). *(Evidence: `agents/plugins/app_usage/README.md`, `server/core/src/app_usage_routes.hpp`, `app_usage_store.*`.)*
 
 ### 27.3 License Entitlements & Compliance :x: `T2`
 
@@ -1839,7 +1844,7 @@ ADR-0070 D5/R1: operators register third-party CRL sources through `/api/v1/cryp
 
 ### 42.12 Process Introspection :large_orange_diamond: `T2` *(new row, 2026-11-16)*
 
-`process_introspect` plugin `inspect`: one pid and one facet per request (`resource_limits`, `sigmasks`, `caps`, `seccomp`, `oom`, `sched`) as numbers, masks and fixed tokens — never file or memory contents, environment values, socket payloads or command-line arguments. Forensics securable, default-off, AdminOrApproval, single-target. Linux constrained, macOS and Windows planned. *(Evidence: `agents/plugins/process_introspect/README.md`.)*
+`process_introspect` plugin `inspect`: one pid and one facet per request (`resource_limits`, `sigmasks`, `caps`, `seccomp`, `oom`, `sched`) as numbers, masks and fixed tokens — never file or memory contents, environment values, socket payloads or command-line arguments. Forensics securable, default-off, AdminOrApproval, single-target. Linux and macOS constrained (macOS reads only the `sched` nice value through libproc, never a task port; the other five facets answer a permanent `unsupported`), Windows planned. *(Evidence: `agents/plugins/process_introspect/README.md`.)*
 
 ---
 
@@ -1873,7 +1878,7 @@ ADR-0070 D5/R1: operators register third-party CRL sources through `/api/v1/cryp
 | runtimes | Y | Y | Y | Software |
 | msi_packages | Y | - | Y | Software |
 | pkg_inventory | Y | Y | Y | Software |
-| middleware | - | Y | - | Software |
+| middleware | Y | Y | - | Software |
 | component_inventory | - | Y | Y | Software |
 | windows_updates | Y | Y | Y | Patch |
 | software_actions | Y | Y | Y | Software |
@@ -1900,7 +1905,7 @@ ADR-0070 D5/R1: operators register third-party CRL sources through `/api/v1/cryp
 | system_hardening | Y | Y | Y | Security |
 | filesystem | Y | Y | Y | File System |
 | filesystem_posture | 🟡 | 🟡 | Y | File System |
-| file_search | - | 🟡 | 🟡 | File System |
+| file_search | 🟡 | 🟡 | 🟡 | File System |
 | registry | Y | - | - | System Config |
 | wmi | Y | - | - | System Config |
 | windows_optional_features | Y | - | - | System Config |
@@ -1915,7 +1920,7 @@ ADR-0070 D5/R1: operators register third-party CRL sources through `/api/v1/cryp
 | update_source_trust | - | Y | - | Security |
 | mgmt_posture | - | 🟡 | Y | Security |
 | remote_access_audit | - | 🟡 | Y | Security |
-| process_introspect | - | 🟡 | - | Security |
+| process_introspect | - | 🟡 | 🟡 | Security |
 | shares | Y | Y | Y | Network |
 | virtualization | 🟡 | Y | Y | System Info |
 | agent_logging | Y | Y | Y | Agent Mgmt |
