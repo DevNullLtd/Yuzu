@@ -4671,3 +4671,107 @@ TEST_CASE("#5718 S7: flagged pushes in quick succession coalesce to a bounded nu
     CHECK(r.fm->total_watch() == R);
     CHECK(r.fm->total_unwatch() == 0);
 }
+
+// #5718 C1 (g8-q-F5). A flagged push races the heartbeat sweep and stop(). One thread sends
+// flagged pushes (alternating full and delta, every one with emit_verdicts set) as fast as the
+// engine accepts them, one thread runs the maintenance sweep (journal_maintenance_tick, which the
+// heartbeat drives) and polls the placement counters, and the case thread calls stop() in the
+// middle. What this pins is what must hold under ANY interleaving, never a timing or a verdict
+// count: no deadlock and no crash (the join below is bounded), a rule is never armed on both
+// backends at once, a push accepted before stop() is logged as a census resync request exactly
+// once, stop() is sticky (a push after it is refused and changes nothing), and the engine never
+// holds more Spark arms than rules nor any legacy guard. stop() does not empty the runtime's rule
+// table (it only refuses new work), so the case does not expect a zero count. The worker-thread mutex guard (YUZU_WORKER_MUTEX_GUARD, on in debug and
+// sanitizer builds) aborts the process if a joined or detached worker takes mtx_, so a TSan or
+// debug run of this case also covers that role. Catch2 assertions stay on the case thread: the
+// worker threads only count.
+TEST_CASE("#5718 C1: flagged pushes racing the maintenance sweep and stop() never arm a rule on "
+          "both backends, log each accepted push once and refuse every push after stop()",
+          "[spark][guardian][reconcile][4415prA][5718][concurrency]") {
+    constexpr int R = 3;
+    constexpr std::uint64_t kMaxPushes = 4000; // a ceiling, never the expected count
+    Rig r;
+    open_5718(r);
+    require_spark_5718(r);
+    const auto f = make_fleet_5718(r, R);
+    bring_up_5718(r, f);
+    REQUIRE(r.engine->census_resync_line_count_for_test() == 0); // the bring-up was unflagged
+
+    const std::string full = fleet_push_5718(f, /*full_sync=*/true, /*emit_verdicts=*/true);
+    const std::string delta = fleet_push_5718(f, /*full_sync=*/false, /*emit_verdicts=*/true);
+
+    std::atomic<bool> quit{false};
+    std::atomic<bool> stopped{false};         // set by the case thread right AFTER stop() returns
+    std::atomic<std::uint64_t> attempts{0};   // pushes the sender finished (any outcome)
+    std::atomic<std::uint64_t> accepted{0};   // exit_code == 0
+    std::atomic<std::uint64_t> refused_after_stop{0};
+    std::atomic<std::uint64_t> accepted_after_stop{0};
+    std::atomic<std::uint64_t> ticks{0};
+    std::atomic<std::uint64_t> double_armed{0}; // legacy guards seen while Spark owns every rule
+    std::atomic<std::uint64_t> over_armed{0};   // more Spark arms than rules
+
+    std::thread sender([&] {
+        for (std::uint64_t i = 0; i < kMaxPushes && !quit.load(std::memory_order_acquire); ++i) {
+            // Read BEFORE the push: if stop() had already returned, this push cannot be accepted.
+            const bool was_stopped = stopped.load(std::memory_order_acquire);
+            const auto dr = yuzu::agent::guardian_dispatch_push_bytes_for_test(
+                *r.engine, (i % 2 == 0) ? full : delta);
+            if (dr.exit_code == 0) {
+                accepted.fetch_add(1, std::memory_order_relaxed);
+                if (was_stopped)
+                    accepted_after_stop.fetch_add(1, std::memory_order_relaxed);
+            } else if (was_stopped) {
+                refused_after_stop.fetch_add(1, std::memory_order_relaxed);
+            }
+            attempts.fetch_add(1, std::memory_order_release);
+        }
+    });
+    std::thread sweeper([&] {
+        while (!quit.load(std::memory_order_acquire)) {
+            r.engine->journal_maintenance_tick();
+            if (r.engine->armed_guard_count() != 0) // prefer_spark: every rule is Spark-armed
+                double_armed.fetch_add(1, std::memory_order_relaxed);
+            if (r.engine->spark_armed_rule_count() > static_cast<std::size_t>(R))
+                over_armed.fetch_add(1, std::memory_order_relaxed);
+            ticks.fetch_add(1, std::memory_order_release);
+        }
+    });
+
+    // Let both threads overlap for a bounded number of events, then stop in the middle.
+    const bool overlapped = yuzu::test::spin_until(
+        [&] { return attempts.load(std::memory_order_acquire) >= 8 &&
+                     ticks.load(std::memory_order_acquire) >= 8; },
+        30s);
+    r.engine->stop();
+    stopped.store(true, std::memory_order_release);
+    // Keep the race going until the sender has been refused a few times after stop().
+    const bool refused_seen = yuzu::test::spin_until(
+        [&] { return refused_after_stop.load(std::memory_order_acquire) >= 3 ||
+                     attempts.load(std::memory_order_acquire) >= kMaxPushes; },
+        30s);
+    quit.store(true, std::memory_order_release);
+    sender.join();
+    sweeper.join();
+
+    REQUIRE(overlapped);
+    CHECK(refused_seen);
+    CHECK(double_armed.load() == 0);
+    CHECK(over_armed.load() == 0);
+    CHECK(accepted_after_stop.load() == 0); // stop() is sticky
+    CHECK(refused_after_stop.load() >= 3);
+    CHECK(accepted.load() >= 1);
+    // One census line per accepted flagged push: none lost to the race, none doubled.
+    CHECK(r.engine->census_resync_line_count_for_test() == accepted.load());
+    CHECK(r.engine->last_census_resync_line_for_test().rfind(
+              "Guardian: census resync requested (marked=", 0) == 0);
+    // The engine ends with no legacy guard and no more Spark arms than rules.
+    const auto armed_at_join = r.engine->spark_armed_rule_count();
+    CHECK(armed_at_join <= static_cast<std::size_t>(R));
+    CHECK(r.engine->armed_guard_count() == 0);
+    // A push after the join is still refused (sticky) and changes neither the arms nor the log.
+    const auto lines_at_join = r.engine->census_resync_line_count_for_test();
+    const auto late = yuzu::agent::guardian_dispatch_push_bytes_for_test(*r.engine, full);
+    CHECK(late.exit_code != 0);
+    CHECK(r.engine->spark_armed_rule_count() == armed_at_join);
+    CHECK(r.engine->census_resync_line_count_for_test() == lines_at_join);
+}
