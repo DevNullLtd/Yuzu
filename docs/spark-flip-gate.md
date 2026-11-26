@@ -1857,7 +1857,13 @@ flip, with a red-first test each:
     with the same command id and the agent does not duplicate-check Guardian commands), and each
     delivery can re-send up to a burst, although deliveries that overlap an in-flight pass on the
     agent coalesce; (iv) every dispatched target uses one dispatch position, so a very large
-    push can end waiting scheduled-run retries. Follow-ups, not yet done: a pacing design for
+    push can end waiting scheduled-run retries; (v) the priority sweep evaluates every key that
+    owes a first or a forced verdict one after another on the priority thread, with no per-sweep
+    cap, before it runs the subscription revalidation and the disarm and arm redrives, so the
+    sum of those reads delays those backstops; and the per-key firewall that sweep has (a key
+    whose pass throws is counted and skipped) does not exist in the per-type convergence sweep
+    (`ConvergenceScheduler::sweep_lane`), where a throw abandons the keys behind it until the
+    next sweep. Both are dormant while `prefer_spark` is false. Follow-ups, not yet done: a pacing design for
     the fan-out, a heartbeat tag reporting how many agents are capable of honouring the flag
     (`agents_capable`), and a signal for a store-wide KV fault at boot (the unreadable-at-boot
     count covers only a failed read of one rule's record in a walk that listed the rules).
