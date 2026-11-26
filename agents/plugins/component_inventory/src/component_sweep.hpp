@@ -1,0 +1,380 @@
+#pragma once
+
+/**
+ * component_sweep.hpp -- the `sweep` action of the component_inventory plugin: ONE walk for all
+ * four component kinds, so the time and entry bounds hold per collection cycle instead of per kind.
+ *
+ * Portable: no OS header. It goes through the FsOps seam, so the unit test
+ * (tests/unit/test_component_sweep.cpp) drives it over an in-memory tree and a fake clock. The walk
+ * is walk_shared() (component_walk.hpp) and the per-file readers are the four on-demand actions'
+ * own: there is no second copy of an archive, metadata or header read.
+ *
+ * ONE SWEEP CALL IS ONE CYCLE (SweepLimits).
+ *   Time     one deadline, taken once after the roots are planned. No directory listing, file open
+ * or file read STARTS after it (the readers get a deadline-bounded copy of the filesystem); a call
+ * already in flight is not interrupted. Entries  one counter for all kinds, never past max_entries
+ * (walk_shared's rules). Rows     each kind keeps its own caps (depth, rows per application folder,
+ * rows per kind: 20,000, native 5,000), and all kinds together hold at most max_rows rows and
+ * max_output_bytes bytes of row text, newlines counted. The first row that does not fit closes its
+ * kind with section_rows; a kind with no further row is unaffected. INTERLEAVED. Each candidate is
+ * read as it is found, so at the deadline every kind has the rows found so far (a walk that used
+ * the whole budget would otherwise return none). A candidate whose reader returned after the
+ * deadline contributes NO row: its rows are dropped, so a half-read archive never becomes a row
+ * with an unreadable version. Every kept row was complete before the deadline, so there is no
+ * final-clock rule as in scan().
+ *
+ * Per kind the reported cause is the walk's if there is one, else the reader's.
+ *
+ * THE ANSWER: the `sweep` status row (constrained only when a shared budget ended the walk or the
+ * root list could not be established), then one status row per requested kind, built as that kind's
+ * own action builds it (a kind with no leg on this OS gets the planned row), then the comp rows,
+ * kind by kind.
+ */
+
+#include "component_native_scan.hpp"
+#include "component_pkg_scan.hpp"
+#include "component_scan.hpp"
+#include "component_walk.hpp"
+
+#include <constraint_accumulator.hpp> // yuzu::shared::ConstraintAccumulator (agents/shared)
+#include <planned_leg.hpp>            // yuzu::shared::format_planned_status_row (agents/shared)
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace yuzu::component_inventory {
+
+inline constexpr std::string_view kSweepAction = "sweep";
+
+/// The component kinds. The order is the wire order, and the slot order of an OS leg's
+/// SweepTargets.
+enum class Kind { java, python, node, native };
+inline constexpr std::size_t kKinds = 4;
+static_assert(kKinds == kMaxWalkKinds);
+
+/// Which kinds a request asks for, indexed by Kind.
+using KindSet = std::array<bool, kKinds>;
+
+/// The action that answers for one kind alone.
+[[nodiscard]] constexpr std::string_view kind_action(Kind k) noexcept {
+    switch (k) {
+    case Kind::java:
+        return kScanAction;
+    case Kind::python:
+        return kPythonAction;
+    case Kind::node:
+        return kNodeAction;
+    case Kind::native:
+        return kNativeAction;
+    }
+    return kScanAction; // unreachable for a valid enumerator
+}
+
+/// The `kinds` parameter: absent = all four, else a comma-separated list of kind names. nullopt for
+/// an empty value, an unknown name or a repeated name.
+[[nodiscard]] inline std::optional<KindSet> parse_kinds(std::optional<std::string_view> value) {
+    if (!value)
+        return KindSet{true, true, true, true};
+    constexpr std::array<std::string_view, kKinds> names{"java", "python", "node",
+                                                         "native"}; // Kind order
+    KindSet out{};
+    for (std::string_view rest = *value;;) {
+        const auto comma = rest.find(',');
+        const auto it = std::ranges::find(names, rest.substr(0, comma));
+        if (it == names.end())
+            return std::nullopt;
+        bool& wanted = out[static_cast<std::size_t>(it - names.begin())];
+        if (wanted)
+            return std::nullopt;
+        wanted = true;
+        if (comma == std::string_view::npos)
+            return out;
+        rest.remove_prefix(comma + 1);
+    }
+}
+
+/// The bounds of one cycle. Each kind's depth and row caps are its action's.
+struct SweepLimits {
+    std::chrono::seconds max_wall{45};
+    std::size_t max_entries{400000};
+    std::size_t max_dir_entries{50000};
+    std::size_t max_rows{20000};
+    std::size_t max_output_bytes{3u * 1024 * 1024};
+};
+static_assert(SweepLimits{}.max_wall == WalkLimits{}.max_wall &&
+              SweepLimits{}.max_entries == WalkLimits{}.max_entries &&
+              SweepLimits{}.max_dir_entries == WalkLimits{}.max_dir_entries);
+
+/// What the sweep needs beside its roots: the two policies that differ by OS, and the native
+/// parser.
+struct SweepReaders {
+    WalkPolicy java;   // the `scan` action's policy
+    WalkPolicy native; // the `native` action's policy
+    NativeParse parse;
+};
+
+/// `fs` with every file read refused once `deadline` has passed: a read_at after it answers
+/// nothing. The wrapper scan_native puts around its parse, here for every kind (read_archive issues
+/// several reads per archive with no check between them). The result refers to `fs`, which must
+/// outlive it.
+[[nodiscard]] inline FsOps deadline_bounded(const FsOps& fs,
+                                            std::chrono::steady_clock::time_point deadline) {
+    FsOps out = fs;
+    out.open_file = [&fs, deadline](const std::string& path) {
+        auto view = fs.open_file(path);
+        if (view)
+            view->read_at = [&fs, deadline, read = view->read_at](
+                                std::uint64_t off, std::size_t len) -> std::optional<std::string> {
+                if (fs.now() >= deadline)
+                    return std::nullopt;
+                return read(off, len);
+            };
+        return view;
+    };
+    return out;
+}
+
+struct SweptKind {
+    ScanResult res;                 // rows stay empty; stop is the walk's cause, else the readers'
+    std::vector<std::string> lines; // the comp rows, formatted as found
+};
+
+struct SweepResult {
+    std::array<SweptKind, kKinds> kinds;
+    std::size_t entries{0};
+    Stop shared_stop{Stop::complete};
+    std::uint64_t elapsed_ms{0};
+};
+
+/**
+ * One walk over every kind's `roots` (a kind with none is not walked), reading each candidate as it
+ * is found. `root_order` is walk_shared's.
+ */
+[[nodiscard]] inline SweepResult
+sweep(const std::array<std::span<const std::string>, kKinds>& roots,
+      std::span<const std::string> root_order, const SweepReaders& readers, const FsOps& fs,
+      const SweepLimits& limits = {}) {
+    SweepResult out;
+    const auto started = fs.now();
+    const auto deadline = started + limits.max_wall;
+    const FsOps bounded = deadline_bounded(fs, deadline);
+
+    const auto walk_of = [&roots](Kind k, WalkPolicy policy, const WalkLimits& l) {
+        return KindWalk{roots[static_cast<std::size_t>(k)], std::move(policy), l.max_depth,
+                        l.max_rows_per_anchor, l.max_rows};
+    };
+    const std::array<KindWalk, kKinds> kinds{
+        walk_of(Kind::java, readers.java, WalkLimits{}),
+        walk_of(Kind::python, python_policy(), python_limits()),
+        walk_of(Kind::node, node_policy(), WalkLimits{}),
+        walk_of(Kind::native, readers.native, native_limits())};
+
+    std::array<Stop, kKinds>
+        read_stop{}; // the readers' first cause per kind (value-initialised: complete)
+    std::size_t rows = 0;
+    std::size_t bytes = 0;
+    scan_detail::AnchorQuota quota{kinds[static_cast<std::size_t>(Kind::java)].max_rows_per_anchor,
+                                   {}};
+
+    const auto read_candidate = [&](std::size_t i, Candidate&& c) {
+        if (bounded.now() >= deadline)
+            return SinkVerdict::stop_time;
+        const Kind kind = static_cast<Kind>(i);
+        SweptKind& k = out.kinds[i];
+        const auto record = [&read_stop, i](Stop s) {
+            if (read_stop[i] == Stop::complete)
+                read_stop[i] = s;
+        };
+        // Only `scan` has rows beyond one per candidate; a full folder's archives are not opened.
+        if (kind == Kind::java && quota.full(c.root, c.anchor_app)) {
+            record(Stop::anchor_rows);
+            return SinkVerdict::more;
+        }
+        const std::size_t lines_before = k.lines.size();
+        const std::size_t unreadable_before = k.res.version_unreadable;
+        const Stop stop_before = read_stop[i];
+        bool full = false;
+        const auto add = [&](Row&& r) {
+            using scan_detail::Added;
+            if (k.lines.size() >= kinds[i].max_rows || rows >= limits.max_rows) {
+                full = true;
+                return Added::section_full;
+            }
+            if (kind == Kind::java && !quota.take(c.root, r.anchor_app)) {
+                record(Stop::anchor_rows);
+                return Added::anchor_full;
+            }
+            std::string line = format_component_row(r);
+            if (line.size() + 1 > limits.max_output_bytes - bytes) {
+                full = true;
+                return Added::section_full;
+            }
+            bytes += line.size() + 1;
+            ++rows;
+            if (r.version_source == kSourceUnreadable)
+                ++k.res.version_unreadable;
+            k.lines.push_back(std::move(line));
+            return Added::ok;
+        };
+        switch (kind) {
+        case Kind::java:
+            scan_detail::read_java(c, bounded, add, record);
+            break;
+        case Kind::python:
+            pkg_detail::read_python(c, bounded, record, add);
+            break;
+        case Kind::node:
+            pkg_detail::read_node(c, bounded, record, add);
+            break;
+        case Kind::native:
+            native_detail::read_native(c, bounded, deadline, readers.parse, record, add);
+            break;
+        }
+        if (bounded.now() >= deadline) {
+            // The walk ends here, so the shared counters and the folder quota need no rollback.
+            k.lines.resize(lines_before);
+            k.res.version_unreadable = unreadable_before;
+            read_stop[i] = stop_before;
+            return SinkVerdict::stop_time;
+        }
+        return full ? SinkVerdict::kind_full : SinkVerdict::more;
+    };
+
+    const SharedWalkResult walked =
+        walk_shared(kinds, root_order, limits.max_entries, limits.max_dir_entries, bounded,
+                    deadline, read_candidate);
+    for (std::size_t i = 0; i < kKinds; ++i) {
+        out.kinds[i].res.stats = walked.kinds[i].stats;
+        out.kinds[i].res.stop =
+            walked.kinds[i].stop != Stop::complete ? walked.kinds[i].stop : read_stop[i];
+    }
+    out.entries = walked.entries;
+    out.shared_stop = walked.shared_stop;
+    const auto elapsed =
+        std::chrono::duration_cast<std::chrono::milliseconds>(fs.now() - started).count();
+    out.elapsed_ms = elapsed > 0 ? static_cast<std::uint64_t>(elapsed) : 0;
+    return out;
+}
+
+// ---- the `sweep` action around the sweep: answer and emit ----
+
+/// Everything one `sweep` says, built in full before the first write (as Answer is).
+struct SweepAnswer {
+    std::vector<std::string>
+        lines; // the sweep row, one status row per requested kind, then the comp rows
+    YuzuResultStatus status{YUZU_RESULT_STATUS_CONSTRAINED};
+    YuzuResultCompleteness completeness{YUZU_RESULT_COMPLETENESS_PARTIAL};
+    std::string provenance;
+    std::size_t entries{0};
+    std::uint64_t elapsed_ms{0};
+};
+
+/**
+ * Sweep what the OS leg offers, or nothing. `Targets` is the leg's SweepTargets: `kinds[i]` (the
+ * roots and skip counts of Kind i; empty = no leg for it on this OS) and `all` (what `make_fs`
+ * builds the one filesystem over). An unreadable mount table (`all.mount_table_unreadable`) walks
+ * nothing, `make_fs` is not even called, and the answer is constrained with that cause.
+ * `on_pruned(action, count)` is called for python and node as answer_pkg calls it, and the count is
+ * then cleared.
+ *
+ * Typed result: OK/FULL when the sweep row is supported and every requested kind that has a leg is
+ * complete; UNAVAILABLE/UNKNOWN with the planned token when no requested kind has a leg; else
+ * CONSTRAINED/PARTIAL with the constrained rows' tokens.
+ */
+template <class Targets, class MakeFs, class OnPruned>
+[[nodiscard]] inline SweepAnswer
+answer_sweep(std::string_view os, const KindSet& requested, const Targets& t,
+             std::span<const std::string> root_order, MakeFs&& make_fs, const SweepReaders& readers,
+             OnPruned&& on_pruned, const SweepLimits& limits = {}) {
+    SweepResult res;
+    const bool table_ok = !t.all.mount_table_unreadable;
+    if (table_ok) {
+        std::array<std::span<const std::string>, kKinds> roots;
+        for (std::size_t i = 0; i < kKinds; ++i)
+            if (requested[i] && t.kinds[i])
+                roots[i] = t.kinds[i]->roots;
+        const FsOps fs = make_fs(t.all);
+        res = sweep(roots, root_order, readers, fs, limits);
+    }
+
+    SweepAnswer a;
+    a.entries = res.entries;
+    a.elapsed_ms = res.elapsed_ms;
+    yuzu::shared::ConstraintAccumulator why;
+    std::string token;
+    if (!table_ok)
+        token = component_token(os, "mount_table_unreadable");
+    else if (res.shared_stop != Stop::complete)
+        token = component_token(os, to_token(res.shared_stop));
+    if (!token.empty())
+        why.add_failure(token);
+    a.lines.push_back(yuzu::shared::format_status_row(kSweepAction,
+                                                      token.empty()
+                                                          ? yuzu::shared::StatusLevel::supported
+                                                          : yuzu::shared::StatusLevel::constrained,
+                                                      token));
+
+    bool any_leg = false;
+    for (std::size_t i = 0; i < kKinds; ++i) {
+        if (!requested[i])
+            continue;
+        const Kind kind = static_cast<Kind>(i);
+        const std::string_view action = kind_action(kind);
+        if (!t.kinds[i]) {
+            a.lines.push_back(yuzu::shared::format_planned_status_row(action));
+            continue;
+        }
+        any_leg = true;
+        ScanResult& r = res.kinds[i].res;
+        if (table_ok && (kind == Kind::python || kind == Kind::node)) {
+            on_pruned(action, r.stats.dirs_excluded);
+            r.stats.dirs_excluded = 0;
+        }
+        Answer one =
+            assemble_answer(action, os, *t.kinds[i], std::move(r)); // no rows: the status row only
+        if (!one.verdict.complete)
+            why.add_failure(one.verdict.tokens);
+        a.lines.push_back(std::move(one.lines.front()));
+    }
+    for (auto& k : res.kinds)
+        for (auto& line : k.lines)
+            a.lines.push_back(std::move(line));
+
+    if (!any_leg) {
+        a.status = YUZU_RESULT_STATUS_UNAVAILABLE;
+        a.completeness = YUZU_RESULT_COMPLETENESS_UNKNOWN;
+        a.provenance = std::string{yuzu::shared::kPlannedToken};
+    } else if (!why.any_failure()) {
+        a.status = YUZU_RESULT_STATUS_OK;
+        a.completeness = YUZU_RESULT_COMPLETENESS_FULL;
+    } else {
+        a.provenance = why.reason();
+    }
+    return a;
+}
+
+/// Write the answer: rows, the typed result, then the two cycle cost keys (`kv` null = no plugin
+/// context). `wrote` as in emit_answer.
+template <class Ctx, class Kv>
+inline void emit_sweep(Ctx& ctx, Kv* kv, const SweepAnswer& a, bool& wrote) {
+    for (const auto& l : a.lines) {
+        ctx.write_output(l);
+        wrote = true;
+    }
+    ctx.set_result_status(a.status, a.completeness, a.provenance);
+    if (kv != nullptr) {
+        kv->storage_set("heartbeat.cycle_entries", std::to_string(a.entries));
+        kv->storage_set("heartbeat.cycle_ms", std::to_string(a.elapsed_ms));
+    }
+}
+
+} // namespace yuzu::component_inventory

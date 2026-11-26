@@ -1,0 +1,782 @@
+/**
+ * test_component_sweep.cpp -- tests for the component_inventory shared walk (walk_shared in
+ * component_walk.hpp) and the `sweep` action built on it (component_sweep.hpp). Everything is
+ * driven over an in-memory tree and a fake clock (component_fixture_tree.hpp); nothing here touches
+ * the host.
+ *
+ * MUTATION NOTES (each assertion below FAILS if the named wiring is removed):
+ *  - one listing per directory: walking each kind on its own, or starting a root the walk already
+ *    entered, fails the listing counts.
+ *  - one budget: counting an entry once per kind, or a counter per kind, fails the entry-budget
+ * case.
+ *  - call-level stop: taking the sweep row's cause from a kind's stop fails the call-level case.
+ *  - listing cap: passing max_dir_entries whatever the budget holds fails the recorded caps;
+ * recording dir_truncated for a short cut, or not tripping on one that did not run out, fails the
+ * cut cases.
+ *  - pending work: recording a shared cause on every kind fails the finished-root assertion.
+ *  - deadline in a reader: reading through the unbounded filesystem fails the recorded-reads case;
+ *    keeping the rows of a candidate whose reader returned late fails the dropped-row cases.
+ *  - budgets of rows: dropping the cycle cap or the byte budget fails those cases; closing every
+ * kind when one is full fails the cases where the others go on.
+ *  - answer: walking on an unreadable table fails the factory assertion; not clearing the pruned
+ * count of python and node puts package_tree_skipped on their status rows.
+ */
+#include <catch2/catch_test_macros.hpp>
+
+#include "component_fixture_tree.hpp"
+#include "component_legs.hpp" // SweepTargets (portable part)
+#include "component_sweep.hpp"
+#include "installed_software_v3.hpp" // kV3MaxComponents
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstdint>
+#include <map>
+#include <optional>
+#include <set>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+using namespace yuzu::component_inventory;
+using namespace yuzu::component_inventory::fixture;
+using namespace std::chrono_literals;
+
+namespace {
+
+constexpr std::size_t kJava = 0, kPython = 1, kNode = 2, kNative = 3;
+
+using Roots = std::array<std::vector<std::string>, kKinds>; // java, python, node, native
+
+constexpr const char* kPyMeta = "Metadata-Version: 2.1\nName: requests\nVersion: 2.31.0\n\nbody";
+constexpr const char* kPkgJson = R"({"name":"express","version":"4.19.2"})";
+
+std::string jar() {
+    return build_zip({stored("a.class", "x")}).bytes;
+}
+
+/// A jar holding `n` nested libraries: one outer row and n nested ones.
+std::string fat_jar(int n) {
+    std::vector<Entry> entries;
+    for (int i = 0; i < n; ++i)
+        entries.push_back(nested_lib("BOOT-INF/lib/n" + std::to_string(i) + "-1.0.jar", 10));
+    return build_zip(entries).bytes;
+}
+
+SweepReaders readers() {
+    SweepReaders r;
+    r.native.is_candidate = &is_linux_native_candidate;
+    // Reads one byte, as a real parser reads the header, and names the library from its file name.
+    r.parse = [](std::string_view leaf, const ReadAt& rd,
+                 std::uint64_t) -> std::optional<NativeDescription> {
+        (void)rd(0, 1);
+        return describe_linux(leaf, std::nullopt);
+    };
+    return r;
+}
+
+SweepResult run(MemTree& tree, const Roots& roots, const SweepLimits& limits = {},
+                const std::vector<std::string>& order = {}) {
+    const FsOps fs = tree.ops();
+    const std::array<std::span<const std::string>, kKinds> spans{roots[0], roots[1], roots[2],
+                                                                 roots[3]};
+    return sweep(spans, order, readers(), fs, limits);
+}
+
+Roots all_kinds(const std::string& root) {
+    return {{{root}, {root}, {root}, {root}}};
+}
+
+SweepTargets targets_of(const Roots& roots) {
+    SweepTargets t;
+    for (std::size_t k = 0; k < kKinds; ++k) {
+        t.kinds[k].emplace();
+        t.kinds[k]->roots = roots[k];
+    }
+    return t;
+}
+
+SweepTargets unreadable_table() {
+    SweepTargets t = targets_of({});
+    t.all.mount_table_unreadable = true;
+    for (auto& k : t.kinds)
+        k->mount_table_unreadable = true;
+    return t;
+}
+
+struct Answered {
+    SweepAnswer answer;
+    int factory_calls{0};
+};
+
+Answered answer(MemTree& tree, const SweepTargets& t,
+                const KindSet& requested = {true, true, true, true},
+                const SweepLimits& limits = {}) {
+    Answered out;
+    const std::vector<std::string> order;
+    out.answer = answer_sweep(
+        "linux", requested, t, order,
+        [&](const Targets&) {
+            ++out.factory_calls;
+            return tree.ops();
+        },
+        readers(), [](std::string_view, std::size_t) {}, limits);
+    return out;
+}
+
+std::vector<std::string> sorted_lines(const std::vector<Row>& rows) {
+    std::vector<std::string> out;
+    for (const auto& r : rows)
+        out.push_back(format_component_row(r));
+    std::ranges::sort(out);
+    return out;
+}
+
+std::vector<std::string> sorted(std::vector<std::string> v) {
+    std::ranges::sort(v);
+    return v;
+}
+
+/// The first fixture: one root, all four kinds, nothing any policy prunes. 7 directories, 10
+/// entries.
+void shared_root(MemTree& tree) {
+    tree.add_file("/r/app/lib/a-1.0.jar", jar());
+    tree.add_file("/r/app/lib/libz.so.1.2", "x");
+    tree.add_file("/r/app/venv/requests-2.31.0.dist-info/METADATA", kPyMeta);
+    tree.add_file("/r/app/node_modules/express/package.json", kPkgJson);
+}
+
+} // namespace
+
+// ---- the engine ----
+
+TEST_CASE("sweep: each directory is listed once and each entry counted once",
+          "[runtime][component_sweep][component_inventory]") {
+    MemTree tree;
+    shared_root(tree);
+    const auto r = run(tree, all_kinds("/r"));
+
+    CHECK(r.shared_stop == Stop::complete);
+    CHECK(r.entries == 10);
+    CHECK(tree.listed.size() == 7);
+    CHECK(std::set<std::string>(tree.listed.begin(), tree.listed.end()).size() == 7);
+    for (std::size_t k = 0; k < kKinds; ++k) {
+        CHECK(r.kinds[k].res.stop == Stop::complete);
+        CHECK(r.kinds[k].lines.size() == 1);
+        CHECK(r.kinds[k].res.stats.entries == 10);
+    }
+
+    // The four on-demand scans of the same root list every directory four times.
+    tree.listed.clear();
+    const FsOps fs = tree.ops();
+    const std::vector<std::string> roots{"/r"};
+    (void)scan(roots, WalkLimits{}, fs);
+    (void)scan_python(roots, python_limits(), fs);
+    (void)scan_node(roots, WalkLimits{}, fs);
+    (void)scan_native(roots, native_limits(), fs, readers().native, readers().parse);
+    CHECK(tree.listed.size() == 4 * 7);
+}
+
+TEST_CASE("walk: the one-kind wrapper gives the candidates, stats and stop of the shared fixture",
+          "[runtime][component_sweep][component_inventory]") {
+    MemTree tree;
+    shared_root(tree);
+    const FsOps fs = tree.ops();
+    const std::vector<std::string> roots{"/r"};
+    const auto r = walk(roots, WalkLimits{}, fs, tree.clock + 1h);
+
+    CHECK(r.stop == Stop::complete);
+    CHECK(r.stats.entries == 10);
+    REQUIRE(r.candidates.size() == 1);
+    CHECK(r.candidates[0].path == "/r/app/lib/a-1.0.jar");
+    CHECK(r.candidates[0].anchor_app == "app");
+    CHECK(r.candidates[0].root == 0);
+}
+
+TEST_CASE("sweep: inside every bound each kind's rows are the rows its own action gives",
+          "[runtime][component_sweep][component_inventory]") {
+    MemTree tree;
+    tree.add_file("/usr/share/java/guava-31.1.jar", fat_jar(2));
+    tree.add_file("/usr/local/lib/libfoo.so.2", "x");
+    tree.add_file("/usr/local/lib/python3.12/site-packages/six-1.16.0.dist-info/METADATA", kPyMeta);
+    tree.add_file("/usr/local/lib/python3.12/site-packages/six/inner-1.jar", jar());
+    tree.add_file("/usr/local/lib/node_modules/express/package.json", kPkgJson);
+    tree.add_file("/usr/local/lib/node_modules/express/lib/x-2.jar", jar());
+    tree.add_file("/opt/acme/app.war", fat_jar(1));
+    tree.add_file("/opt/acme/lib/libssl.so.3", "x");
+    tree.add_file("/opt/acme/node_modules/@scope/pkg/package.json", kPkgJson);
+    tree.add_file("/opt/venv/lib/python3.11/site-packages/requests-2.31.0.dist-info/METADATA",
+                  kPyMeta);
+    tree.add_link("/opt/acme/current");
+
+    const Roots roots{{{"/usr/share/java", "/usr/local/lib", "/opt"},
+                       {"/usr/local/lib/python3.12", "/opt"},
+                       {"/usr/local/lib/node_modules", "/opt"},
+                       {"/opt", "/usr/local/lib"}}};
+    const auto r = run(tree, roots, {}, {"/usr/share/java", "/usr/local/lib", "/opt"});
+    CHECK(std::set<std::string>(tree.listed.begin(), tree.listed.end()).size() ==
+          tree.listed.size());
+
+    const FsOps fs = tree.ops();
+    const std::array<ScanResult, kKinds> alone{
+        scan(roots[kJava], WalkLimits{}, fs), scan_python(roots[kPython], python_limits(), fs),
+        scan_node(roots[kNode], WalkLimits{}, fs),
+        scan_native(roots[kNative], native_limits(), fs, readers().native, readers().parse)};
+    CHECK(r.shared_stop == Stop::complete);
+    for (std::size_t k = 0; k < kKinds; ++k) {
+        INFO("kind " << k);
+        CHECK_FALSE(alone[k].rows.empty());
+        CHECK(sorted(r.kinds[k].lines) == sorted_lines(alone[k].rows));
+        CHECK(r.kinds[k].res.stop == Stop::complete);
+        CHECK(alone[k].stop == Stop::complete);
+        CHECK(r.kinds[k].res.stats.entries == alone[k].stats.entries);
+        CHECK(r.kinds[k].res.stats.links_skipped == alone[k].stats.links_skipped);
+        CHECK(r.kinds[k].res.stats.dirs_excluded == alone[k].stats.dirs_excluded);
+        CHECK(r.kinds[k].res.version_unreadable == alone[k].version_unreadable);
+    }
+}
+
+TEST_CASE("sweep: one entry budget for all kinds, never passed; a finished kind stays complete",
+          "[runtime][component_sweep][component_inventory]") {
+    MemTree tree;
+    tree.add_file("/a/p-1.0.dist-info/METADATA", kPyMeta); // /a: 1 entry, its child 1
+    for (int i = 0; i < 50; ++i)
+        tree.add_file("/z/f" + std::to_string(i), "x");
+    SweepLimits limits;
+    limits.max_entries = 10;
+    const auto r = run(tree, {{{"/z"}, {"/a"}, {"/z"}, {"/z"}}}, limits, {"/a", "/z"});
+
+    CHECK(r.entries == 10);
+    CHECK(r.shared_stop == Stop::budget_entries);
+    CHECK(r.kinds[kPython].res.stop == Stop::complete);
+    CHECK(r.kinds[kPython].lines.size() == 1);
+    for (const auto k : {kJava, kNode, kNative})
+        CHECK(r.kinds[k].res.stop == Stop::budget_entries);
+}
+
+TEST_CASE("sweep: one deadline; the rows read before it are kept",
+          "[runtime][component_sweep][component_inventory]") {
+    MemTree tree;
+    tree.list_step = 20s; // /r at 20 s, /r/a at 40 s, /r/b at 60 s: past the 45 s deadline
+    tree.add_file("/r/a/a-1.0.jar", jar());
+    tree.add_file("/r/b/b-1.0.jar", jar());
+    tree.add_file("/r/c/c-1.0.jar", jar());
+    const auto r = run(tree, {{{"/r"}, {"/r"}, {}, {"/r"}}});
+
+    CHECK(r.shared_stop == Stop::budget_time);
+    CHECK(tree.listed == std::vector<std::string>{"/r", "/r/a", "/r/b"});
+    REQUIRE(r.kinds[kJava].lines.size() == 1);
+    CHECK(r.kinds[kJava].lines[0].find("/r/a/a-1.0.jar") != std::string::npos);
+    for (const auto k : {kJava, kPython, kNative})
+        CHECK(r.kinds[k].res.stop == Stop::budget_time);
+    CHECK(r.kinds[kNode].res.stop == Stop::complete); // no root: it never had work
+    CHECK(r.elapsed_ms == 60000);
+}
+
+TEST_CASE("sweep: a deadline already passed lists nothing and every kind answers budget_time",
+          "[runtime][component_sweep][component_inventory]") {
+    MemTree tree;
+    shared_root(tree);
+    SweepLimits limits;
+    limits.max_wall = 0s;
+    const auto a =
+        answer(tree, targets_of(all_kinds("/r")), {true, true, true, true}, limits).answer;
+
+    CHECK(tree.listed.empty());
+    CHECK(a.lines == std::vector<std::string>{
+                         "status|sweep|constrained|linux:component_inventory:budget_time",
+                         "status|scan|constrained|linux:component_inventory:budget_time",
+                         "status|python|constrained|linux:component_inventory:budget_time",
+                         "status|node|constrained|linux:component_inventory:budget_time",
+                         "status|native|constrained|linux:component_inventory:budget_time"});
+    CHECK(a.status == YUZU_RESULT_STATUS_CONSTRAINED);
+    CHECK(a.completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
+    CHECK(a.provenance == "linux:component_inventory:budget_time"); // each token once
+}
+
+TEST_CASE("sweep: a deadline inside one archive stops its reads and drops its row",
+          "[runtime][component_sweep][component_inventory]") {
+    MemTree tree;
+    tree.add_file("/r/a-1.0.jar", jar());
+    tree.add_file("/r/b.jar", fat_jar(1)); // no version in the name: the archive is asked
+    tree.fail_read = [&tree](const std::string& path, std::uint64_t, std::size_t) {
+        if (path == "/r/b.jar")
+            tree.clock += 100s; // the tail read returns, and the deadline has passed
+        return false;
+    };
+    const auto a =
+        answer(tree, targets_of({{{"/r"}, {}, {}, {}}}), {true, false, false, false}).answer;
+
+    CHECK(std::ranges::count_if(tree.reads,
+                                [](const MemTree::Read& x) { return x.path == "/r/b.jar"; }) == 1);
+    REQUIRE(a.lines.size() == 3);
+    CHECK(a.lines[0] == "status|sweep|constrained|linux:component_inventory:budget_time");
+    CHECK(a.lines[1] == "status|scan|constrained|linux:component_inventory:budget_time");
+    CHECK(a.lines[2].starts_with("comp|java|a|1.0|"));
+}
+
+TEST_CASE("sweep: a candidate whose read the deadline refused gives no row; the on-demand scans "
+          "are unchanged",
+          "[runtime][component_sweep][component_inventory]") {
+    struct One {
+        std::size_t kind;
+        std::string path;
+        std::string content;
+        std::string legacy_source; // version_source of the on-demand action's row
+    };
+    const std::vector<One> cases{
+        {kJava, "/r/a-1.0.jar", jar(), "filename"},
+        {kPython, "/r/p-1.0.dist-info/METADATA", kPyMeta, "metadata"},
+        {kNode, "/r/node_modules/express/package.json", kPkgJson, "package_json"},
+        {kNative, "/r/libz.so.1", "x", "filename"},
+    };
+    for (const auto& c : cases) {
+        INFO(c.path);
+        MemTree tree;
+        tree.open_step =
+            100s; // the open starts in time and returns late: every read after it is refused
+        tree.add_file(c.path, c.content);
+        Roots roots;
+        roots[c.kind] = {"/r"};
+        const auto r = run(tree, roots);
+        CHECK(r.kinds[c.kind].lines.empty());
+        CHECK(r.kinds[c.kind].res.version_unreadable == 0);
+        CHECK(r.kinds[c.kind].res.stop == Stop::budget_time);
+        CHECK(r.shared_stop == Stop::budget_time);
+        CHECK(tree.total_opens == 1);
+        CHECK(tree.reads.empty());
+
+        const FsOps fs = tree.ops();
+        const std::vector<std::string> under{"/r"};
+        const ScanResult alone = c.kind == kJava     ? scan(under, WalkLimits{}, fs)
+                                 : c.kind == kPython ? scan_python(under, python_limits(), fs)
+                                 : c.kind == kNode   ? scan_node(under, WalkLimits{}, fs)
+                                                     : scan_native(under, native_limits(), fs,
+                                                                   readers().native, readers().parse);
+        CHECK(alone.stop == Stop::budget_time);
+        REQUIRE(alone.rows.size() == 1);
+        CHECK(alone.rows[0].version_source == c.legacy_source);
+        // Only `native` bounds its reads on demand; the others still read after the deadline.
+        CHECK(tree.reads.empty() == (c.kind == kNative));
+    }
+}
+
+TEST_CASE("sweep: the call's stop is reported whatever a kind recorded first",
+          "[runtime][component_sweep][component_inventory]") {
+    MemTree tree;
+    tree.dangling_dir("/r/bad");
+    for (const char* f : {"/r/big/1", "/r/big/2", "/r/big/3"})
+        tree.add_file(f, "x");
+    SweepLimits limits;
+    std::string cause;
+    SECTION("the entry budget") {
+        limits.max_entries = 3;
+        cause = "budget_entries";
+    }
+    SECTION("the deadline") {
+        tree.list_step = 25s;
+        cause = "budget_time";
+    }
+    const auto a =
+        answer(tree, targets_of({{{"/r"}, {}, {}, {}}}), {true, false, false, false}, limits)
+            .answer;
+    REQUIRE(a.lines.size() == 2);
+    CHECK(a.lines[0] == "status|sweep|constrained|linux:component_inventory:" + cause);
+    CHECK(a.lines[1] == "status|scan|constrained|linux:component_inventory:dir_unreadable");
+    CHECK(a.provenance ==
+          "linux:component_inventory:" + cause + ",linux:component_inventory:dir_unreadable");
+}
+
+TEST_CASE("sweep: a listing is asked for no more names than the budget can pay for, plus one",
+          "[runtime][component_sweep][component_inventory]") {
+    MemTree tree;
+    tree.add_dir("/r/big");
+    tree.add_dir("/r/next");
+    for (int i = 0; i < 100; ++i)
+        tree.add_file("/r/big/f" + std::to_string(i), "x");
+    tree.add_file("/r/next/f", "x");
+    FsOps fs = tree.ops();
+    std::vector<std::pair<std::string, std::size_t>> caps;
+    fs.list = [&caps, inner = fs.list](const std::string& dir, std::size_t cap) {
+        caps.emplace_back(dir, cap);
+        return inner(dir, cap);
+    };
+    const std::vector<std::string> roots{"/r"};
+    WalkLimits limits;
+
+    limits.max_entries = 2 + 40;
+    const auto cut = walk(roots, limits, fs, tree.clock + 1h);
+    CHECK(cut.stop == Stop::budget_entries); // never dir_truncated
+    CHECK(cut.stats.entries == 42);
+    CHECK(caps == std::vector<std::pair<std::string, std::size_t>>{{"/r", 43}, {"/r/big", 41}});
+
+    caps.clear();
+    limits.max_entries = 2 + 100; // used up exactly by /r/big
+    const auto spent = walk(roots, limits, fs, tree.clock + 1h);
+    CHECK(spent.stop == Stop::budget_entries);
+    CHECK(spent.stats.entries == 102);
+    REQUIRE(caps.size() == 3);
+    CHECK(caps[2] == std::pair<std::string, std::size_t>{"/r/next", 1});
+}
+
+TEST_CASE(
+    "sweep: a cut at the per-directory cap is dir_truncated; a smaller cut is the entry budget",
+    "[runtime][component_sweep][component_inventory]") {
+    MemTree tree;
+    for (int i = 0; i < 5; ++i)
+        tree.add_file("/r/f" + std::to_string(i), "x");
+    SweepLimits limits;
+    SECTION("cut at max_dir_entries") {
+        limits.max_dir_entries = 3;
+        const auto r = run(tree, {{{"/r"}, {}, {}, {}}}, limits);
+        CHECK(r.kinds[kJava].res.stop == Stop::dir_truncated);
+        CHECK(r.shared_stop == Stop::complete);
+    }
+    SECTION("cut below it by names the walk does not count") {
+        FsOps fs = tree.ops();
+        fs.list = [](const std::string&, std::size_t) {
+            ListResult l;
+            l.entries = {{".", DirEntry::Type::dir},
+                         {"..", DirEntry::Type::dir},
+                         {"a", DirEntry::Type::file}};
+            l.truncated = true;
+            return l;
+        };
+        const std::vector<std::string> roots{"/r"};
+        WalkLimits l;
+        l.max_entries = 10;
+        const auto r = walk(roots, l, fs, tree.clock + 1h);
+        CHECK(r.stats.entries == 1);
+        CHECK(r.stop == Stop::budget_entries);
+    }
+}
+
+TEST_CASE("sweep: depth is per kind from its own root, and so is the anchor",
+          "[runtime][component_sweep][component_inventory]") {
+    MemTree tree;
+    const std::string a7 = "/r/venv/a1/a2/a3/a4/a5/a6/a7";
+    tree.add_file(a7 + "/p-1.0.dist-info/METADATA", kPyMeta); // the dist-info is at python depth 8
+    tree.add_file(a7 + "/a8/a9/deep-1.0.jar", jar()); // a9 is at python depth 9, java depth 10
+    const auto r = run(tree, {{{"/r"}, {"/r/venv"}, {}, {}}});
+
+    CHECK(r.kinds[kPython].res.stop == Stop::depth);
+    CHECK(r.kinds[kJava].res.stop == Stop::complete);
+    REQUIRE(r.kinds[kPython].lines.size() == 1);
+    CHECK(r.kinds[kPython].lines[0].ends_with("|a1"));
+    REQUIRE(r.kinds[kJava].lines.size() == 1);
+    CHECK(r.kinds[kJava].lines[0].ends_with("|venv"));
+}
+
+TEST_CASE("sweep: a nested root the walk above did not enter is started on its own, once",
+          "[runtime][component_sweep][component_inventory]") {
+    MemTree tree;
+    const std::string venv =
+        "/r/node_modules/pkg/vendor/py"; // inside a package: node prunes vendor
+    tree.add_file(venv + "/p-1.0.dist-info/METADATA", kPyMeta);
+    const auto r = run(tree, {{{}, {venv}, {"/r"}, {}}});
+
+    CHECK(tree.listed == std::vector<std::string>{"/r", "/r/node_modules", "/r/node_modules/pkg",
+                                                  venv, venv + "/p-1.0.dist-info"});
+    CHECK(r.kinds[kPython].lines.size() == 1);
+    CHECK(r.kinds[kPython].res.stop == Stop::complete);
+    CHECK(r.kinds[kNode].res.stats.dirs_excluded == 1);
+}
+
+TEST_CASE("sweep: a tree pruned for node is still walked for java, and listed once",
+          "[runtime][component_sweep][component_inventory]") {
+    MemTree tree;
+    tree.add_file("/r/node_modules/pkg/lib/x-1.0.jar", jar());
+    const auto r = run(tree, {{{"/r"}, {}, {"/r"}, {}}});
+
+    CHECK(std::ranges::count(tree.listed, "/r/node_modules/pkg/lib") == 1);
+    CHECK(r.kinds[kJava].lines.size() == 1);
+    CHECK(r.kinds[kNode].res.stats.dirs_excluded == 1);
+    CHECK(r.kinds[kJava].res.stats.dirs_excluded == 0);
+}
+
+TEST_CASE("sweep: native closes at its 5,000 rows while the other kinds go on",
+          "[runtime][component_sweep][component_inventory]") {
+    MemTree tree;
+    for (int i = 0; i < 5001; ++i)
+        tree.add_file(
+            "/r/" + std::string(i < 2500 ? "a" : "b") + "/lib" + std::to_string(i) + ".so.1", "x");
+    tree.add_file("/r/c/d/x-1.0.jar", jar());
+    tree.add_file("/r/c/d/p-1.0.dist-info/METADATA", kPyMeta);
+    tree.add_file("/r/c/d/node_modules/express/package.json", kPkgJson);
+    const auto r = run(tree, all_kinds("/r"));
+
+    CHECK(r.kinds[kNative].res.stop == Stop::section_rows);
+    CHECK(r.kinds[kNative].lines.size() == 5000);
+    for (const auto k : {kJava, kPython, kNode}) {
+        CHECK(r.kinds[k].res.stop == Stop::complete);
+        CHECK(r.kinds[k].lines.size() == 1);
+    }
+    CHECK(r.shared_stop == Stop::complete);
+}
+
+TEST_CASE("sweep: the folder quota is per kind, root and anchor",
+          "[runtime][component_sweep][component_inventory]") {
+    SECTION("3,001 candidates of one kind in one folder") {
+        MemTree tree;
+        for (int i = 0; i < 3001; ++i)
+            tree.add_file("/r/one/lib" + std::to_string(i) + ".so.1", "x");
+        tree.add_file("/r/one/a-1.0.jar", jar());
+        tree.add_file("/s/one/libx.so.1", "x"); // the same folder name under another root
+        const auto r = run(tree, {{{"/r"}, {}, {}, {"/r", "/s"}}});
+        CHECK(r.kinds[kNative].res.stop == Stop::anchor_rows);
+        CHECK(r.kinds[kNative].lines.size() == 3001);
+        CHECK(r.kinds[kJava].res.stop == Stop::complete);
+        CHECK(r.kinds[kJava].lines.size() == 1);
+    }
+    SECTION("nested libraries count, and a full folder's archives are not opened") {
+        MemTree tree;
+        tree.add_file("/r/one/a-1.0.jar", fat_jar(3000));
+        tree.add_file("/r/one/b-1.0.jar", jar());
+        tree.add_file("/r/two/c-1.0.jar", jar());
+        const auto r = run(tree, {{{"/r"}, {}, {}, {}}});
+        CHECK(r.kinds[kJava].res.stop == Stop::anchor_rows);
+        CHECK(r.kinds[kJava].lines.size() == 3001);
+        CHECK(tree.opens["/r/one/b-1.0.jar"] == 0);
+    }
+}
+
+TEST_CASE("sweep: 20,000 rows over all kinds; the kind that offers one more answers section_rows",
+          "[runtime][component_sweep][component_inventory]") {
+    MemTree tree;
+    for (int i = 0; i < 6; ++i)
+        tree.add_file("/j/a" + std::to_string(i) + "/fat-1.0.jar", fat_jar(2999)); // 18,000 rows
+    for (int i = 0; i < 2000; ++i)
+        tree.add_file("/n/a" + std::to_string(i) + "/node_modules/p/package.json", kPkgJson);
+    tree.add_file("/p/p-1.0.dist-info/METADATA", kPyMeta); // row 20,001
+    const auto r = run(tree, {{{"/j"}, {"/p"}, {"/n"}, {}}}, {}, {"/j", "/n", "/p"});
+
+    CHECK(r.kinds[kJava].lines.size() == 18000);
+    CHECK(r.kinds[kNode].lines.size() == 2000);
+    CHECK(r.kinds[kPython].lines.empty());
+    CHECK(r.kinds[kPython].res.stop == Stop::section_rows);
+    CHECK(r.kinds[kJava].res.stop == Stop::complete);
+    CHECK(r.kinds[kNode].res.stop == Stop::complete);
+    CHECK(r.shared_stop == Stop::complete);
+}
+
+TEST_CASE("sweep: row text never passes the byte budget; a refused kind answers section_rows",
+          "[runtime][component_sweep][component_inventory]") {
+    MemTree tree;
+    for (const char* f : {"/j/a-1.0.jar", "/j/b-1.0.jar", "/j/c-1.0.jar"})
+        tree.add_file(f, jar());
+    tree.add_file("/p/p-1.0.dist-info/METADATA", kPyMeta);
+    const Roots roots{{{"/j"}, {"/p"}, {}, {}}};
+    const auto all = run(tree, roots);
+    REQUIRE(all.kinds[kJava].lines.size() == 3);
+
+    SweepLimits limits;
+    limits.max_output_bytes =
+        all.kinds[kJava].lines[0].size() + all.kinds[kJava].lines[1].size() + 2;
+    const auto r = run(tree, roots, limits);
+    std::size_t bytes = 0;
+    for (const auto& k : r.kinds)
+        for (const auto& l : k.lines)
+            bytes += l.size() + 1;
+    CHECK(bytes == limits.max_output_bytes);
+    CHECK(r.kinds[kJava].lines.size() == 2);
+    CHECK(r.kinds[kJava].res.stop == Stop::section_rows);
+    CHECK(r.kinds[kPython].lines.empty());
+    CHECK(r.kinds[kPython].res.stop == Stop::section_rows);
+    CHECK(r.shared_stop == Stop::complete);
+}
+
+TEST_CASE("sweep: a walk cause outranks a reader cause recorded earlier",
+          "[runtime][component_sweep][component_inventory]") {
+    MemTree tree;
+    tree.add_file("/r/a-1.0.jar", jar());
+    tree.changed.insert("/r/a-1.0.jar");
+    tree.dangling_dir("/r/bad"); // listed after /r's file was read
+    const auto r = run(tree, {{{"/r"}, {}, {}, {}}});
+    CHECK(r.kinds[kJava].res.stop == Stop::dir_unreadable);
+
+    tree.dirs["/r/bad"] = {}; // with no walk cause the reader's stands
+    CHECK(run(tree, {{{"/r"}, {}, {}, {}}}).kinds[kJava].res.stop == Stop::archive_changed);
+}
+
+TEST_CASE("sweep: listing errors and cuts are recorded for the kinds active there and no other",
+          "[runtime][component_sweep][component_inventory]") {
+    MemTree tree;
+    tree.add_dir("/n");
+    SweepLimits limits;
+    Stop want = Stop::complete;
+    SECTION("an unreadable directory") {
+        tree.dangling_dir("/s/bad");
+        want = Stop::dir_unreadable;
+    }
+    SECTION("a cut listing") {
+        for (int i = 0; i < 5; ++i)
+            tree.add_file("/s/big/f" + std::to_string(i), "x");
+        limits.max_dir_entries = 3;
+        want = Stop::dir_truncated;
+    }
+    const auto r = run(tree, {{{"/s"}, {}, {"/n"}, {"/s"}}}, limits);
+    CHECK(r.kinds[kJava].res.stop == want);
+    CHECK(r.kinds[kNative].res.stop == want);
+    CHECK(r.kinds[kNode].res.stop == Stop::complete);
+    CHECK(r.kinds[kPython].res.stop == Stop::complete);
+}
+
+TEST_CASE("sweep: root order, and a kind's own nested root is not started again",
+          "[runtime][component_sweep][component_inventory]") {
+    MemTree tree;
+    tree.add_dir("/a");
+    tree.add_file("/b/sub/x/y-1.0.jar", jar());
+    tree.add_dir("/c");
+    const auto r = run(tree, {{{"/a", "/b/sub", "/b"}, {}, {"/c"}, {}}}, {}, {"/b", "/a"});
+
+    // /c is not named by the order and goes first.
+    CHECK(tree.listed == std::vector<std::string>{"/c", "/b", "/b/sub", "/b/sub/x", "/a"});
+    REQUIRE(r.kinds[kJava].lines.size() == 1);
+    CHECK(r.kinds[kJava].lines[0].ends_with("|sub")); // anchored below /b, the walk it came from
+}
+
+// ---- the answer ----
+
+TEST_CASE("sweep answer: only the requested kinds are walked and answered",
+          "[runtime][component_sweep][component_inventory]") {
+    MemTree tree;
+    tree.add_file("/p/p-1.0.dist-info/METADATA", kPyMeta);
+    tree.add_dir("/other");
+    const auto a = answer(tree, targets_of({{{"/other"}, {"/p"}, {"/other"}, {"/other"}}}),
+                          {false, true, false, false})
+                       .answer;
+    CHECK(tree.listed == std::vector<std::string>{"/p", "/p/p-1.0.dist-info"});
+    REQUIRE(a.lines.size() == 3);
+    CHECK(a.lines[0] == "status|sweep|supported|-");
+    CHECK(a.lines[1] == "status|python|supported|-");
+    CHECK(a.lines[2].starts_with("comp|python|requests|2.31.0|metadata|"));
+    CHECK(a.entries == 2);
+}
+
+TEST_CASE("sweep answer: a kind with no leg is planned and not walked",
+          "[runtime][component_sweep][component_inventory]") {
+    MemTree tree;
+    shared_root(tree);
+    SweepTargets t = targets_of(all_kinds("/r"));
+    t.kinds[kPython].reset();
+
+    const auto some = answer(tree, t).answer;
+    REQUIRE(some.lines.size() == 8); // five status rows, three comp rows
+    CHECK(some.lines[2] == yuzu::shared::format_planned_status_row("python"));
+    CHECK(some.status == YUZU_RESULT_STATUS_OK);
+    CHECK(some.completeness == YUZU_RESULT_COMPLETENESS_FULL);
+    CHECK(some.provenance.empty());
+
+    tree.listed.clear();
+    const auto none = answer(tree, t, {false, true, false, false}).answer;
+    CHECK(tree.listed.empty());
+    CHECK(none.lines ==
+          std::vector<std::string>{"status|sweep|supported|-",
+                                   yuzu::shared::format_planned_status_row("python")});
+    CHECK(none.status == YUZU_RESULT_STATUS_UNAVAILABLE);
+    CHECK(none.completeness == YUZU_RESULT_COMPLETENESS_UNKNOWN);
+    CHECK(none.provenance == yuzu::shared::kPlannedToken);
+}
+
+TEST_CASE("sweep answer: an unreadable mount table walks nothing and never builds a filesystem",
+          "[runtime][component_sweep][component_inventory]") {
+    MemTree tree;
+    const auto a = answer(tree, unreadable_table(), {true, true, false, true});
+    CHECK(a.factory_calls == 0);
+    CHECK(a.answer.lines ==
+          std::vector<std::string>{
+              "status|sweep|constrained|linux:component_inventory:mount_table_unreadable",
+              "status|scan|constrained|linux:component_inventory:mount_table_unreadable",
+              "status|python|constrained|linux:component_inventory:mount_table_unreadable",
+              "status|native|constrained|linux:component_inventory:mount_table_unreadable"});
+    CHECK(a.answer.status == YUZU_RESULT_STATUS_CONSTRAINED);
+    CHECK(a.answer.completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
+}
+
+TEST_CASE("sweep answer: the sweep row is the shared budgets'; pruned package trees never reach "
+          "python or node",
+          "[runtime][component_sweep][component_inventory]") {
+    MemTree tree;
+    tree.dangling_dir("/r/bad");
+    tree.add_file("/r/node_modules/pkg/lib/x", "x");
+    tree.add_file("/r/site-packages/six/six.py", "x");
+    const auto a =
+        answer(tree, targets_of({{{}, {"/r"}, {"/r"}, {}}}), {false, true, true, false}).answer;
+    CHECK(a.lines == std::vector<std::string>{
+                         "status|sweep|supported|-",
+                         "status|python|constrained|linux:component_inventory:dir_unreadable",
+                         "status|node|constrained|linux:component_inventory:dir_unreadable"});
+    CHECK(a.status == YUZU_RESULT_STATUS_CONSTRAINED);
+    CHECK(a.provenance == "linux:component_inventory:dir_unreadable");
+
+    tree.dirs["/r/bad"] = {};
+    const auto ok =
+        answer(tree, targets_of({{{}, {"/r"}, {"/r"}, {}}}), {false, true, true, false}).answer;
+    CHECK(ok.lines == std::vector<std::string>{"status|sweep|supported|-",
+                                               "status|python|supported|-",
+                                               "status|node|supported|-"});
+
+    SweepLimits limits;
+    limits.max_entries = 1;
+    const auto cut =
+        answer(tree, targets_of({{{}, {"/r"}, {"/r"}, {}}}), {false, true, true, false}, limits)
+            .answer;
+    CHECK(cut.lines.front() == "status|sweep|constrained|linux:component_inventory:budget_entries");
+}
+
+TEST_CASE("sweep answer: rows, then the typed result, then the two cycle keys",
+          "[runtime][component_sweep][component_inventory]") {
+    struct Ctx {
+        std::vector<std::string> out;
+        YuzuResultStatus status{YUZU_RESULT_STATUS_UNDECLARED};
+        void write_output(std::string_view l) { out.emplace_back(l); }
+        void set_result_status(YuzuResultStatus s, YuzuResultCompleteness, std::string_view = {}) {
+            status = s;
+        }
+    } ctx;
+    struct Kv {
+        std::map<std::string, std::string> sets;
+        void storage_set(std::string_view k, std::string_view v) { sets.emplace(k, v); }
+    } kv;
+    SweepAnswer a;
+    a.lines = {"status|sweep|supported|-"};
+    a.status = YUZU_RESULT_STATUS_OK;
+    a.entries = 7;
+    a.elapsed_ms = 12;
+    bool wrote = false;
+    emit_sweep(ctx, &kv, a, wrote);
+    CHECK(wrote);
+    CHECK(ctx.out == a.lines);
+    CHECK(ctx.status == YUZU_RESULT_STATUS_OK);
+    CHECK(kv.sets == std::map<std::string, std::string>{{"heartbeat.cycle_entries", "7"},
+                                                        {"heartbeat.cycle_ms", "12"}});
+}
+
+// ---- the request and the limits ----
+
+TEST_CASE("sweep: parse_kinds takes a list of kind names and nothing else",
+          "[runtime][component_sweep][component_inventory]") {
+    CHECK(parse_kinds(std::nullopt) == KindSet{true, true, true, true});
+    CHECK(parse_kinds("java,native") == KindSet{true, false, false, true});
+    CHECK(parse_kinds("node,python") == KindSet{false, true, true, false});
+    for (const char* bad : {"", ",", "java,", "jav", "Java", "java, node", "scan", "java,java"}) {
+        INFO("kinds=" << bad);
+        CHECK_FALSE(parse_kinds(bad).has_value());
+    }
+    CHECK(kind_action(Kind::java) == "scan");
+    CHECK(kind_action(Kind::native) == "native");
+}
+
+TEST_CASE(
+    "sweep: the default limits are the walk's, and the row cap is the daily report's component cap",
+    "[runtime][component_sweep][component_inventory]") {
+    const SweepLimits l;
+    CHECK(l.max_wall == WalkLimits{}.max_wall);
+    CHECK(l.max_entries == WalkLimits{}.max_entries);
+    CHECK(l.max_dir_entries == WalkLimits{}.max_dir_entries);
+    CHECK(l.max_rows == yuzu::agent::kV3MaxComponents);
+    CHECK(l.max_output_bytes == 3 * 1024 * 1024);
+}

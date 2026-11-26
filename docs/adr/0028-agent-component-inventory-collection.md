@@ -1663,3 +1663,51 @@ row. The 5,000-row cap and the default-off kill switch are unchanged.
 **Known limits.** The open, listing and read calls carry no deadline of their own, so the 45 second
 budget is checked between operations and a dead fixed volume can park one call, as it can for the
 `runtimes` plugin's read of the same primitive.
+
+## Update (2026-11-26) — one shared walk for all component kinds (`sweep`)
+
+**The ruling.** The owner ruled that the 45 second and 400,000-entry limits hold per collection cycle,
+not per component kind. The on-demand actions keep their own per-call limits, and each kind keeps the
+depth the code already had (Java 32, Python 8, Node and native 32).
+
+**What shipped.** A fifth action, `sweep` (plugin version 1.3.0), with an optional `kinds` parameter
+(`java`, `python`, `node`, `native`; default all four). One call is one cycle. The breadth-first walk
+now takes several kinds at once (`walk_shared`, `component_walk.hpp`; `walk()` is its one-kind form):
+each directory is listed once, each entry counts once, and each kind keeps its roots, candidate test,
+pruned trees, depth and per-folder quota. Each candidate is read as it is found, by the same reader as
+the on-demand action of its kind. The answer is a `sweep` status row, one status row per requested
+kind and the component rows. On Windows `java` and `native` are walked and `python` and `node` answer
+`planned`. The server never dispatches `sweep` and refuses an operator who tries (a system-reserved
+capability row); nothing calls it yet, and the daily-report section is to be its caller.
+`component_inventory.sweep` is a switchable unit of the enablement catalogue although operators cannot
+dispatch it, because ADR-3006 D3 requires work the agent starts by itself to obey the same state as
+work an operator requests (enforcement on the endpoint is not delivered).
+
+**How each bound applies to a cycle.**
+
+| Bound | Per cycle | Kind of limit |
+|---|---|---|
+| 45 seconds, one deadline taken after the roots are planned | all kinds | Budget: ends the walk; `budget_time` |
+| 400,000 directory entries, one counter | all kinds | Budget, never passed: ends the walk; `budget_entries` |
+| 50,000 entries in one listing | the kinds walking that directory | `dir_truncated`; the walk goes on |
+| Depth from the kind's own root | per kind | `depth`; the other kinds go on |
+| 3,000 rows per application folder | per kind, root and folder | `anchor_rows`; the walk goes on |
+| 20,000 rows (`native` 5,000) | per kind | `section_rows`; the kind closes, the others go on |
+| 20,000 rows and 3 MiB of row text | all kinds | `section_rows` for the kind whose row did not fit |
+
+A budget that ends the walk is reported on the `sweep` row whatever each kind recorded first, and on
+every kind that still had work; a kind whose roots were all walked stays complete. No listing, file
+open or file read starts after the deadline, and a candidate still being read when it passes gives no
+row.
+
+**What changed for the on-demand actions.** One corner: a listing is now asked for no more names than
+the entry budget has left, plus one, so a directory over 50,000 entries met when the budget cannot
+cover them answers `budget_entries` where it answered `dir_truncated`. For the same reason, in the
+directory where the budget runs out, which names are examined now follows the filesystem's own listing
+order.
+
+**Hard stops and what is not measured.** The 45 seconds are a budget checked between calls, not a hard
+stop: one blocked listing or read is not interrupted. The hard per-cycle stop is the caller's bounded
+wait, which arrives with the daily-report section. No figure here is a measurement of `sweep` on a
+host: how long a cycle takes, how many entries it examines and how often each bound is reached are not
+measured.

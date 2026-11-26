@@ -2,7 +2,7 @@
  * component_legs_win.hpp -- the decisions of the Windows leg of the component_inventory plugin: what it
  * walks (the two Program Files trees), what it keeps out, how a Windows path becomes the walk's
  * string and back, how a directory listing and a read are turned into the FsOps shapes
- * (component_walk.hpp), and the declarations of the three functions component_fs_win.cpp defines.
+ * (component_walk.hpp), and the declarations of the functions component_fs_win.cpp defines.
  *
  * PURE ABOVE THE GUARD, so every OS tests it: no Windows header, no I/O. component_fs_win.cpp is the
  * thin shell that feeds these functions what the OS answers (a known-folder path, a drive type, one
@@ -26,7 +26,7 @@
  * well-formed UTF-8 to `?` (wire_field), so such a name never reaches a row as anything but `?`.
  *
  * The Windows-only declarations at the foot are the ones the plugin calls: scan_targets,
- * scan_native_targets and make_fs_ops, the same three names and shapes as the POSIX leg's
+ * scan_native_targets, sweep_targets and make_fs_ops, the same names and shapes as the POSIX leg's
  * (component_legs.hpp).
  */
 #pragma once
@@ -460,8 +460,9 @@ using DirBatchSource = std::function<std::optional<std::span<const std::byte>>()
 
 /// The whole listing from a batch source, in the shape component_fs_posix.cpp returns: entries sorted
 /// by name (so the scan-wide caps cut the same rows on the same tree, whatever order the volume
-/// answers in), `truncated` when a record existed past `cap`, and `error` with no entries when the
-/// source failed or a batch was malformed: a half-read directory is never an answer.
+/// answers in, except that a cut listing holds the first `cap` records answered), `truncated` when a
+/// record existed past `cap`, and `error` with no entries when the source failed or a batch was
+/// malformed: a half-read directory is never an answer.
 [[nodiscard]] inline ListResult list_from_batches(const DirBatchSource& next_batch, std::size_t cap) {
     ListResult out;
     for (;;) {
@@ -527,6 +528,24 @@ using ReadOnce = std::function<std::optional<std::size_t>(std::uint64_t offset, 
     return out;
 }
 
+// ---- the sweep's targets ----
+
+/// Pure. The sweep's targets on Windows: java and native walk the same trees, so one root lookup
+/// (`lookup`, the live one is scan_targets) serves both, asked only when one of them is requested;
+/// python and node have no leg here and their slots stay empty.
+[[nodiscard]] inline SweepTargets plan_windows_sweep_targets(const std::array<bool, 4>& requested,
+                                                             const std::function<Targets()>& lookup) {
+    SweepTargets out;
+    if (!requested[0] && !requested[3])
+        return out;
+    out.all = lookup();
+    if (requested[0])
+        out.kinds[0] = out.all;
+    if (requested[3])
+        out.kinds[3] = out.all;
+    return out;
+}
+
 } // namespace yuzu::component_inventory
 
 // ---- the Windows-only functions component_fs_win.cpp defines ----
@@ -559,6 +578,9 @@ namespace yuzu::component_inventory {
 /// make_fs_ops over an injected volume test in place of GetDriveTypeW: the test seam that lets a unit
 /// test show the per-open volume check refuses a drive that is not fixed, over a real temporary tree.
 [[nodiscard]] FsOps make_fs_ops(const Targets& targets, const DriveClassTest& drive_class);
+
+/// The live sweep targets: plan_windows_sweep_targets over scan_targets (SweepTargets' slot order).
+[[nodiscard]] SweepTargets sweep_targets(const std::array<bool, 4>& requested);
 
 } // namespace yuzu::component_inventory
 

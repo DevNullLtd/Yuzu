@@ -7,20 +7,20 @@
  * is how a sibling plugin once shipped a compiled-out Windows leg and stayed green). Only the
  * expectations differ per host.
  *
- * `scan` and `native` are dispatched on Windows ONLY, and there for real: the Windows leg reads the
- * Program Files trees of the host, and the roots (from the shell's known-folder lookup) cannot be
- * pointed at a temporary tree, so the case costs two real walks, each ending only at the plugin's own
+ * `scan`, `native` and `sweep` are dispatched on Windows ONLY, and there for real: the Windows leg reads
+ * the Program Files trees of the host, and the roots (from the shell's known-folder lookup) cannot be
+ * pointed at a temporary tree, so the case costs three real walks, each ending only at the plugin's own
  * limits (45 s, 400,000 directory entries). That is more than any agent shard has room for, so the case
  * is hidden from every shard ([.]) and runs as its own entry, 'component_inventory windows host walk'
- * in tests/meson.build, selected by the tag [component_inventory_host_walk]; the descriptor and
- * unknown-action cases stay in the shards on every OS. On Linux and macOS a dispatch would walk this
+ * in tests/meson.build, selected by the tag [component_inventory_host_walk]; the descriptor,
+ * unknown-action and unknown-`kinds` cases stay in the shards on every OS. On Linux and macOS a dispatch would walk this
  * host's real application roots for the same bound, which the unit suites must not do, and the plugin
  * takes its roots from nothing a request or the environment can supply. The populated answers are
- * pinned in test_component_scan.cpp and test_component_native_scan.cpp over an in-memory tree and a
- * materialised one, the Windows leg's own behaviour in test_component_fs_win.cpp, and the real
+ * pinned in test_component_scan.cpp, test_component_native_scan.cpp and test_component_sweep.cpp over
+ * an in-memory tree and a materialised one, the Windows leg's own behaviour in test_component_fs_win.cpp, and the real
  * end-to-end run is the sample capture taken against a host.
  *
- * MUTATION: adding a fifth action, changing a declared leg, or loading the wrong plugin fails the
+ * MUTATION: adding a sixth action, changing a declared leg, or loading the wrong plugin fails the
  * descriptor case; putting the planned-leg reporter back on the Windows path, or letting `native`
  * reach the unknown-action guard, fails the Windows case (an `unsupported` row); an exception out of
  * the Windows leg fails it through the internal_error token and the return code; pairing the Windows
@@ -49,6 +49,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -138,7 +139,8 @@ std::optional<LoadedPlugin> load_plugin() {
 
 } // namespace
 
-TEST_CASE("component_inventory plugin: exactly four actions, `scan`, `native`, `python` and `node`, with the declared legs",
+TEST_CASE("component_inventory plugin: exactly five actions, `scan`, `native`, `python`, `node` and `sweep`, with "
+          "the declared legs",
           "[runtime][component_inventory][descriptors]") {
     auto plugin = load_plugin();
     if (!plugin) {
@@ -146,20 +148,21 @@ TEST_CASE("component_inventory plugin: exactly four actions, `scan`, `native`, `
         return;
     }
     CHECK(std::string_view{plugin->descriptor->name} == "component_inventory");
-    CHECK(std::string_view{plugin->descriptor->version} == "1.2.0");
+    CHECK(std::string_view{plugin->descriptor->version} == "1.3.0");
 
     std::vector<std::string> actions;
     for (const char* const* a = plugin->descriptor->actions; a && *a; ++a)
         actions.emplace_back(*a);
-    REQUIRE(actions.size() == 4);
+    REQUIRE(actions.size() == 5);
     CHECK(actions[0] == "scan");
     CHECK(actions[1] == "native");
     CHECK(actions[2] == "python");
     CHECK(actions[3] == "node");
+    CHECK(actions[4] == "sweep");
 
     REQUIRE(plugin->descriptor->action_descriptors != nullptr);
-    REQUIRE(plugin->descriptor->action_descriptor_count == 4);
-    for (std::size_t i = 0; i < 4; ++i) {
+    REQUIRE(plugin->descriptor->action_descriptor_count == 5);
+    for (std::size_t i = 0; i < 5; ++i) {
         const auto& d = plugin->descriptor->action_descriptors[i];
         CHECK(std::string_view{d.action} == actions[i]);
         CHECK(d.linux_leg.support == YUZU_SUPPORT_SUPPORTED);
@@ -173,6 +176,9 @@ TEST_CASE("component_inventory plugin: exactly four actions, `scan`, `native`, `
             CHECK(d.windows_leg.rung == 1);
             REQUIRE(d.windows_leg.fallback != nullptr);
             CHECK(std::string_view{d.windows_leg.fallback}.contains("measured on one host"));
+        } else if (actions[i] == "sweep") {
+            CHECK(d.windows_leg.support == YUZU_SUPPORT_SUPPORTED);
+            CHECK(d.windows_leg.rung == 1);
         } else {
             // python and node: no Windows leg yet (#8440).
             CHECK(d.windows_leg.support == YUZU_SUPPORT_PLANNED);
@@ -200,6 +206,25 @@ TEST_CASE("component_inventory plugin: an unknown action is refused with one non
     const auto hrows = captured_rows(hostile.captured);
     REQUIRE(hrows.size() == 1);
     CHECK(hrows[0] == "unknown action: no\\|such/");
+}
+
+TEST_CASE("component_inventory plugin: `sweep` with an unknown kind is refused with one non-status line and walks "
+          "nothing",
+          "[component_inventory][actions]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    yuzu::agent::LocalDispatcher dispatcher;
+    // The pipe goes through safe_output_field, as an unknown action's does.
+    for (const auto& [value, line] : {std::pair{"bogus", "unknown kind: bogus"},
+                                      std::pair{"java|x", "unknown kind: java\\|x"}}) {
+        const YuzuParam kinds{"kinds", value};
+        const auto result = dispatcher.run(plugin->descriptor, "sweep", {&kinds, 1});
+        CHECK(result.rc == 1);
+        CHECK(captured_rows(result.captured) == std::vector<std::string>{line}); // no status row: no walk
+    }
 }
 
 #if defined(_WIN32)
@@ -230,9 +255,9 @@ namespace {
 
 } // namespace
 
-// HIDDEN ([.]): two real walks of this host's Program Files, up to 45 s each, which no agent shard has
+// HIDDEN ([.]): three real walks of this host's Program Files, up to 45 s each, which no agent shard has
 // room for. It runs as the 'component_inventory windows host walk' entry (tests/meson.build).
-TEST_CASE("component_inventory plugin: on Windows scan and native answer a real status row, never unsupported",
+TEST_CASE("component_inventory plugin: on Windows scan, native and sweep answer a real status row, never unsupported",
           "[.][component_inventory_host_walk]") {
     auto plugin = load_plugin();
     if (!plugin) {
@@ -289,6 +314,26 @@ TEST_CASE("component_inventory plugin: on Windows scan and native answer a real 
             }));
         }
     }
+
+    // One walk for both kinds with a Windows leg; python and node answer the planned row.
+    const auto result = dispatcher.run(plugin->descriptor, "sweep");
+    CHECK(result.rc == 0);
+    const auto rows = captured_rows(result.captured);
+    REQUIRE(rows.size() >= 5);
+    const auto status_of = [&rows](std::size_t i, const std::string& action) {
+        return rows[i].starts_with("status|" + action + "|supported|") ||
+               rows[i].starts_with("status|" + action + "|constrained|");
+    };
+    CHECK(status_of(0, "sweep"));
+    CHECK(status_of(1, "scan"));
+    CHECK(rows[2] == "status|python|unsupported|windows:planned");
+    CHECK(rows[3] == "status|node|unsupported|windows:planned");
+    CHECK(status_of(4, "native"));
+    for (std::size_t i = 0; i < 5; ++i)
+        CHECK(rows[i].find("internal_error") == std::string::npos);
+    for (std::size_t i = 5; i < rows.size(); ++i)
+        CHECK((rows[i].starts_with("comp|java|") || rows[i].starts_with("comp|native|")));
+    CHECK((result.result_status == YUZU_RESULT_STATUS_OK || result.result_status == YUZU_RESULT_STATUS_CONSTRAINED));
 }
 
 TEST_CASE("component_inventory plugin: on Windows python and node answer the planned row at once",
