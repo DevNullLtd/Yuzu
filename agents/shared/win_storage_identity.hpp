@@ -81,6 +81,9 @@ private:
     HANDLE h_ = INVALID_HANDLE_VALUE;
 };
 
+/// The PhysicalDrive<n> index range that disk_actions.smart and hardware.disks probe.
+inline constexpr int kMaxPhysicalDrives = 64;
+
 /// Open \\.\PhysicalDriveN with ZERO access rights (see the file banner): this
 /// is what an unprivileged service account may do, and it is sufficient for
 /// every IOCTL_STORAGE_QUERY_PROPERTY query.
@@ -106,7 +109,7 @@ inline ScopedFileHandle open_physical_drive(int index, DWORD& err) {
 /// are device-supplied, so every one is bounds-checked against the returned
 /// byte count before it is dereferenced -- this is untrusted data shaped by
 /// firmware, not by us.
-inline std::string descriptor_field(const BYTE* buf, DWORD returned, DWORD offset) {
+inline std::string storage_descriptor_field(const BYTE* buf, DWORD returned, DWORD offset) {
     if (offset == 0 || offset >= returned) return {};
     const char* p = reinterpret_cast<const char*>(buf) + offset;
     const std::size_t max = static_cast<std::size_t>(returned - offset);
@@ -126,7 +129,7 @@ struct StorageIdentity {
 /// returns nullopt. It is captured HERE, at the syscall, because by the time
 /// the caller formats its row the thread's last-error has already been
 /// overwritten by the intervening calls -- the row used to print a stale code.
-inline std::optional<StorageIdentity> query_identity(HANDLE h, DWORD& err) {
+inline std::optional<StorageIdentity> query_storage_identity(HANDLE h, DWORD& err) {
     err = 0;
     STORAGE_PROPERTY_QUERY q{};
     q.PropertyId = StorageDeviceProperty;
@@ -152,8 +155,8 @@ inline std::optional<StorageIdentity> query_identity(HANDLE h, DWORD& err) {
     const auto* d = reinterpret_cast<const STORAGE_DEVICE_DESCRIPTOR*>(buf.data());
     StorageIdentity id;
     id.bus_type = d->BusType;
-    std::string product = descriptor_field(buf.data(), returned, d->ProductIdOffset);
-    std::string vendor = descriptor_field(buf.data(), returned, d->VendorIdOffset);
+    std::string product = storage_descriptor_field(buf.data(), returned, d->ProductIdOffset);
+    std::string vendor = storage_descriptor_field(buf.data(), returned, d->VendorIdOffset);
     // NVMe puts the whole name in ProductId and leaves VendorId empty; SATA
     // often splits it. Join only when both are present, so a model never gains
     // a stray leading space.

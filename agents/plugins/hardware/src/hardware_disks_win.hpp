@@ -1,20 +1,27 @@
 /**
- * hardware_disks_win.hpp -- the pure half of the Windows `disks` leg.
+ * hardware_disks_win.hpp -- the portable half of the Windows `disks` leg.
  *
  * The bus and the media type come from the storage device (agents/shared/win_storage_identity.hpp),
  * never from the WMI storage-stack label, which reads SCSI for an NVMe drive. This header turns the
- * raw facts into row tokens; it takes integers, so every host's unit suite compiles and tests it.
- * hardware_plugin.cpp static_asserts the integers against the SDK's STORAGE_BUS_TYPE.
+ * raw facts into row tokens and runs the bounded drive probe with the device read injected; it
+ * takes integers, so every host's unit suite compiles and tests it. hardware_plugin.cpp supplies
+ * the read and static_asserts the integers against the SDK's STORAGE_BUS_TYPE.
  */
 #pragma once
 
+#include <bounded_wait.hpp>
+
 #include <atomic>
+#include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <format>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 namespace yuzu::hardware::windisk {
 
@@ -74,6 +81,49 @@ using InFlightToken = std::unique_ptr<std::atomic<bool>, ClearFlag>;
 /// it releases the flag when it is destroyed, whether or not it ever ran.
 [[nodiscard]] inline InFlightToken try_acquire_in_flight(std::atomic<bool>& flag) noexcept {
     return InFlightToken{flag.exchange(true) ? nullptr : &flag};
+}
+
+/// One probe's answer. `identities` has one entry per index asked (nullopt: that drive was not
+/// read). `gap` is empty when the probe completed; otherwise no drive was read and it is the reason
+/// token for the result status.
+struct ProbeResult {
+    std::vector<std::optional<DiskIdentity>> identities;
+    std::string_view gap;
+};
+
+/// Calls `read_drive(index)` for every index that is present and below `limit`.
+///
+/// The device read has no deadline and the daily sync thread calls this action, so the WHOLE probe
+/// is one bounded call. The worker's closure owns the token, the indices and the reader (which
+/// opens and closes its own handles) and captures nothing by reference. A refused call releases the
+/// in-flight token when the unrun closure is destroyed, and a wedged worker keeps it, so no second
+/// thread joins it in the same storage stack. A timed-out worker is still running this plugin's
+/// code (the plugin-unload residual recorded in windows_updates_plugin.cpp, #8204).
+template <class ReadDrive>
+ProbeResult probe_drives(std::atomic<bool>& in_flight,
+                         std::vector<std::optional<std::uint32_t>> indices, std::uint32_t limit,
+                         std::chrono::milliseconds timeout, ReadDrive read_drive) {
+    const std::vector<std::optional<DiskIdentity>> unread(indices.size());
+    auto token = try_acquire_in_flight(in_flight);
+    if (!token)
+        return {unread, "windows:disks:probe_busy"};
+    auto probed = yuzu::shared::bounded_call_ex(
+        timeout, [token = std::move(token), indices = std::move(indices), limit,
+                  read_drive = std::move(read_drive)]() mutable {
+            // Taken by the body so the flag clears before the result is published, not when the
+            // closure is destroyed afterwards.
+            const auto held = std::move(token);
+            std::vector<std::optional<DiskIdentity>> out(indices.size());
+            for (std::size_t i = 0; i < indices.size(); ++i)
+                if (indices[i] && *indices[i] < limit)
+                    out[i] = read_drive(*indices[i]);
+            return out;
+        });
+    if (probed.value)
+        return {std::move(*probed.value), {}};
+    return {unread, probed.status == yuzu::shared::BoundedCallStatus::Rejected
+                        ? "windows:disks:probe_rejected"
+                        : "windows:disks:probe_timeout"}; // also a read that threw
 }
 
 } // namespace yuzu::hardware::windisk

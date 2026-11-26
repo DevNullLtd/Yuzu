@@ -84,11 +84,10 @@
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "oleaut32.lib")
 
-#include <bounded_wait.hpp>          // bounds the disks drive probe
 #include <win_storage_identity.hpp>  // zero-access PhysicalDrive open + storage property read
-#include <win_thread_error_mode.hpp> // thread-scoped error mode for that probe
+#include <win_thread_error_mode.hpp> // thread-scoped error mode for that read
 
-#include "hardware_disks_win.hpp" // pure bus/media tokens and the disks row
+#include "hardware_disks_win.hpp" // the disks row, its tokens and the bounded drive probe
 #endif
 
 namespace {
@@ -671,45 +670,18 @@ static_assert(windisk::bus_token(BusTypeFileBackedVirtual) == "virtual");
 static_assert(windisk::bus_token(BusTypeSpaces) == "spaces");
 static_assert(windisk::bus_token(BusTypeNvme) == "nvme");
 
-constexpr std::uint32_t kMaxProbedDrives = 64; // the index range disk_actions.smart probes
-
-// Bus and seek penalty for each index, read from \\.\PhysicalDrive<index>; nullopt for a drive
-// that was not read. DeviceIoControl here has no deadline and the daily sync thread calls this
-// action, so the WHOLE probe is one bounded call whose worker owns every handle it opens and
-// captures nothing by reference. The worker's closure owns the in-flight token: a refused call
-// releases it when the unrun closure is destroyed, and a wedged worker keeps it, so no second
-// thread joins it in the same storage stack. A timed-out worker is still running this plugin's
-// code (the plugin-unload residual recorded in windows_updates_plugin.cpp, #8204).
-std::vector<std::optional<windisk::DiskIdentity>> probe_disks(std::vector<std::uint32_t> indices) {
-    static std::atomic<bool> in_flight{false};
-    const std::size_t count = indices.size();
-    const char* why = "an earlier probe has not returned";
-    if (auto token = windisk::try_acquire_in_flight(in_flight)) {
-        auto probed = yuzu::shared::bounded_call_ex(
-            std::chrono::seconds{5}, [token = std::move(token), indices = std::move(indices)] {
-                const yuzu::win::ThreadErrorModeGuard errors(SEM_FAILCRITICALERRORS);
-                std::vector<std::optional<windisk::DiskIdentity>> out(indices.size());
-                for (std::size_t i = 0; i < indices.size(); ++i) {
-                    if (indices[i] >= kMaxProbedDrives)
-                        continue;
-                    DWORD err = 0;
-                    const auto h =
-                        yuzu::win::open_physical_drive(static_cast<int>(indices[i]), err);
-                    if (!h.valid())
-                        continue;
-                    if (const auto id = yuzu::win::query_identity(h.get(), err))
-                        out[i] = {static_cast<std::uint32_t>(id->bus_type), id->seek_penalty};
-                }
-                return out;
-            });
-        if (probed.value)
-            return std::move(*probed.value);
-        why = probed.status == yuzu::shared::BoundedCallStatus::Rejected
-                  ? "the probe could not be started"
-                  : "the probe timed out or failed";
-    }
-    spdlog::warn("hardware: disk bus and media unread: {}", why);
-    return std::vector<std::optional<windisk::DiskIdentity>>(count);
+// Bus and seek penalty of \\.\PhysicalDrive<index>; nullopt when it cannot be opened or queried.
+// Runs on probe_drives' worker thread, so the error mode is set here, and owns the handle it opens.
+std::optional<windisk::DiskIdentity> read_drive_identity(std::uint32_t index) {
+    const yuzu::win::ThreadErrorModeGuard errors(SEM_FAILCRITICALERRORS);
+    DWORD err = 0;
+    const auto h = yuzu::win::open_physical_drive(static_cast<int>(index), err);
+    if (!h.valid())
+        return std::nullopt;
+    const auto id = yuzu::win::query_storage_identity(h.get(), err);
+    if (!id)
+        return std::nullopt;
+    return windisk::DiskIdentity{static_cast<std::uint32_t>(id->bus_type), id->seek_penalty};
 }
 #endif
 
@@ -790,7 +762,7 @@ int do_disks(yuzu::CommandContext& ctx) {
         std::string media_type;
     };
     std::vector<WmiDisk> disks;
-    std::vector<std::uint32_t> probe_indices;
+    std::vector<std::optional<std::uint32_t>> probe_indices;
     wmi_query(L"SELECT Index, Model, Size, MediaType FROM Win32_DiskDrive",
               [&](const wmi::WmiRow& row) {
                   const auto idx = wmi_row_uint32(row, "Index");
@@ -798,18 +770,30 @@ int do_disks(yuzu::CommandContext& ctx) {
                                    wmi_row_uint64(row, "Size") / (1024ULL * 1024 * 1024),
                                    wmi_row_string(row, "MediaType")});
                   // A row with no Index prints 0 but is not probed (drive 0 is not it).
-                  probe_indices.push_back(wmi_row_has(row, "Index") ? idx : kMaxProbedDrives);
+                  probe_indices.push_back(wmi_row_has(row, "Index") ? std::optional{idx}
+                                                                    : std::nullopt);
               });
     // Deliberate #3404 divergence from silent-gap-on-empty -- see wmi_query()'s
     // doc comment above.
     if (disks.empty()) {
         ctx.write_output("disk|0|unknown|0|unknown|unknown");
     } else {
-        const auto identities = probe_disks(std::move(probe_indices));
+        static std::atomic<bool> probe_in_flight{false};
+        const auto probe =
+            windisk::probe_drives(probe_in_flight, std::move(probe_indices),
+                                  static_cast<std::uint32_t>(yuzu::win::kMaxPhysicalDrives),
+                                  std::chrono::seconds{5}, read_drive_identity);
+        if (!probe.gap.empty()) {
+            // The rows are still written and rc stays 0: a failing rc skips the whole device
+            // record cycle (sync_source_device_ci.cpp).
+            spdlog::warn("hardware: disk bus and media unread ({})", probe.gap);
+            ctx.set_result_status(YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL,
+                                  probe.gap);
+        }
         for (std::size_t i = 0; i < disks.size(); ++i) {
             const auto& d = disks[i];
             ctx.write_output(windisk::format_disk_row(d.index, d.model, d.size_gb, d.media_type,
-                                                      identities[i]));
+                                                      probe.identities[i]));
         }
     }
 

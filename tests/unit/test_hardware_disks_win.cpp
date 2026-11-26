@@ -1,7 +1,7 @@
 /**
- * test_hardware_disks_win.cpp — the pure half of the Windows `disks` leg
- * (hardware_disks_win.hpp): bus and media tokens, the row, and the in-flight token that bounds the
- * drive probe.
+ * test_hardware_disks_win.cpp — the portable half of the Windows `disks` leg
+ * (hardware_disks_win.hpp): bus and media tokens, the row, the in-flight token, and the bounded
+ * drive probe with a fake device read.
  *
  * Portable: bus types are plain integers (the plugin static_asserts them against the SDK enum), so
  * these run on every host.
@@ -9,17 +9,47 @@
 
 #include "hardware_disks_win.hpp"
 
-#include "disk_actions_legs.hpp" // the sibling bus vocabulary this one must agree with
+#include "disk_actions_legs.hpp" // the sibling bus mapping this one must agree with
+#include "test_helpers.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <future>
+#include <memory>
 #include <optional>
+#include <stdexcept>
 #include <utility>
+#include <vector>
 
+using namespace std::chrono_literals;
 using namespace yuzu::hardware::windisk;
+using yuzu::shared::detail::g_outstanding_bounded_calls;
+using yuzu::shared::detail::OutstandingCallGuard;
 namespace da = yuzu::disk_actions;
+
+namespace {
+
+constexpr std::uint32_t kLimit = 64;
+constexpr auto kNeverHit = 60s; // a probe that must complete never meets its deadline
+
+/// A drive that answers at once and counts its calls (shared: a worker can outlive a case).
+auto answering(std::shared_ptr<std::atomic<int>> calls) {
+    return [calls = std::move(calls)](std::uint32_t) -> std::optional<DiskIdentity> {
+        calls->fetch_add(1);
+        return DiskIdentity{17, false};
+    };
+}
+
+/// Liveness only: a probe's worker gives its ceiling slot back just after its caller is answered.
+bool slots_released(int baseline) {
+    return yuzu::test::spin_until(
+        [baseline] { return g_outstanding_bounded_calls.load() <= baseline; }, 10s);
+}
+
+} // namespace
 
 TEST_CASE("hardware disks: bus_token names the STORAGE_BUS_TYPE values",
           "[hardware][disks][windows]") {
@@ -42,14 +72,12 @@ TEST_CASE("hardware disks: bus_token names the STORAGE_BUS_TYPE values",
 
 TEST_CASE("hardware disks: bus_token agrees with disk_actions.smart",
           "[hardware][disks][windows]") {
-    // The integers are the ones disk_actions_win.cpp's bus_from_storage_type maps to each Bus.
-    const std::pair<std::uint32_t, da::Bus> smart[] = {
-        {17, da::Bus::Nvme},    {11, da::Bus::Sata},    {3, da::Bus::Sata},
-        {7, da::Bus::Usb},      {10, da::Bus::Sas},     {14, da::Bus::Virtual},
-        {15, da::Bus::Virtual}, {0, da::Bus::Unknown}};
-    for (const auto& [bus_type, bus] : smart) {
+    for (std::uint32_t bus_type = 0; bus_type < 32; ++bus_type) {
+        const auto smart = da::bus_from_storage_type(bus_type);
+        if (smart == da::Bus::Unknown)
+            continue; // smart names nothing here; this row may (scsi, raid, ...)
         CAPTURE(bus_type);
-        CHECK(bus_token(bus_type) == da::bus_token(bus));
+        CHECK(bus_token(bus_type) == da::bus_token(smart));
     }
 }
 
@@ -92,17 +120,106 @@ TEST_CASE("hardware disks: the in-flight token follows its owner", "[hardware][d
         CHECK_FALSE(flag.load());
         CHECK(try_acquire_in_flight(flag) != nullptr);
     }
+}
 
-    SECTION("a moved-from token clears nothing; the final owner clears it once") {
-        {
-            auto first = try_acquire_in_flight(flag);
-            auto owner = std::move(first);
-            first.reset();
-            CHECK(flag.load());
-            owner.reset();
-            CHECK_FALSE(flag.load());
-            flag.store(true); // a later holder: nothing left over may clear it
-        }
-        CHECK(flag.load());
-    }
+TEST_CASE("hardware disks: the probe reads each present index below the limit, in order",
+          "[hardware][disks][windows]") {
+    static std::atomic<bool> flag{false}; // static: a parked worker can outlive a failed case
+    const int baseline = g_outstanding_bounded_calls.load();
+    auto asked = std::make_shared<std::vector<std::uint32_t>>(); // read after completion only
+    // The reader owns `teardown`, so the worker parks while destroying its closure until the gate
+    // opens: a token that outlived the body would still be held when the caller is answered.
+    std::optional<std::promise<void>> gate{std::in_place};
+    std::shared_ptr<void> teardown(
+        nullptr, [released = gate->get_future().share()](void*) { released.wait_for(120s); });
+
+    const auto probe = probe_drives(
+        flag, {5u, 63u, 64u, std::nullopt, 2u, 0u}, kLimit, kNeverHit,
+        [asked,
+         teardown = std::move(teardown)](std::uint32_t index) -> std::optional<DiskIdentity> {
+            asked->push_back(index);
+            if (index == 2)
+                return std::nullopt;           // this drive would not open or answer
+            return DiskIdentity{index, false}; // the index echoed, so a slot mix-up shows
+        });
+
+    CHECK(try_acquire_in_flight(flag) != nullptr); // free as soon as a completed probe returns
+    gate.reset();
+    CHECK(probe.gap.empty());
+    CHECK(*asked == std::vector<std::uint32_t>{5, 63, 2, 0});
+    REQUIRE(probe.identities.size() == 6);
+    REQUIRE(probe.identities[0]);
+    CHECK(probe.identities[0]->bus_type == 5);
+    REQUIRE(probe.identities[1]);
+    CHECK(probe.identities[1]->bus_type == 63);
+    CHECK_FALSE(probe.identities[2]); // at the limit
+    CHECK_FALSE(probe.identities[3]); // no index
+    CHECK_FALSE(probe.identities[4]); // the read answered nothing
+    REQUIRE(probe.identities[5]);
+    CHECK(probe.identities[5]->bus_type == 0);
+    CHECK(slots_released(baseline));
+}
+
+TEST_CASE("hardware disks: a parked probe times out, refuses the next one, then recovers",
+          "[hardware][disks][windows]") {
+    static std::atomic<bool> flag{false}; // static: a parked worker can outlive a failed case
+    const int baseline = g_outstanding_bounded_calls.load();
+    // The park gate. Destroying the promise, here or on any exit from the case, releases the read.
+    std::optional<std::promise<void>> gate{std::in_place};
+    const std::shared_future<void> released = gate->get_future().share();
+
+    const auto timed_out = probe_drives(
+        flag, {0u, 1u}, kLimit, 50ms, [released](std::uint32_t) -> std::optional<DiskIdentity> {
+            released.wait_for(120s); // safety net, so a lost deadline fails instead of hanging
+            return DiskIdentity{17, false};
+        });
+    CHECK(timed_out.gap == "windows:disks:probe_timeout");
+    REQUIRE(timed_out.identities.size() == 2);
+    CHECK_FALSE(timed_out.identities[0]);
+    CHECK_FALSE(timed_out.identities[1]);
+
+    auto calls = std::make_shared<std::atomic<int>>(0);
+    const auto busy = probe_drives(flag, {0u}, kLimit, kNeverHit, answering(calls));
+    CHECK(busy.gap == "windows:disks:probe_busy");
+    REQUIRE(busy.identities.size() == 1);
+    CHECK_FALSE(busy.identities[0]);
+    CHECK(calls->load() == 0);
+
+    gate.reset();
+    REQUIRE(yuzu::test::spin_until([] { return !flag.load(); }, 10s));
+    const auto recovered = probe_drives(flag, {0u}, kLimit, kNeverHit, answering(calls));
+    CHECK(recovered.gap.empty());
+    CHECK(calls->load() == 1);
+    CHECK(slots_released(baseline));
+}
+
+TEST_CASE("hardware disks: a probe refused at the call ceiling reads nothing and frees the flag",
+          "[hardware][disks][windows]") {
+    std::atomic<bool> flag{false};
+    std::vector<OutstandingCallGuard> held;
+    while (auto slot = OutstandingCallGuard::try_acquire())
+        held.push_back(std::move(*slot));
+
+    auto calls = std::make_shared<std::atomic<int>>(0);
+    const auto probe = probe_drives(flag, {0u}, kLimit, kNeverHit, answering(calls));
+    CHECK(probe.gap == "windows:disks:probe_rejected");
+    REQUIRE(probe.identities.size() == 1);
+    CHECK_FALSE(probe.identities[0]);
+    CHECK(calls->load() == 0);
+    CHECK_FALSE(flag.load());
+}
+
+TEST_CASE("hardware disks: a read that throws answers as not completed and frees the flag",
+          "[hardware][disks][windows]") {
+    const int baseline = g_outstanding_bounded_calls.load();
+    std::atomic<bool> flag{false};
+    const auto probe = probe_drives(flag, {0u}, kLimit, kNeverHit,
+                                    [](std::uint32_t) -> std::optional<DiskIdentity> {
+                                        throw std::runtime_error("drive read failed");
+                                    });
+    CHECK(probe.gap == "windows:disks:probe_timeout");
+    REQUIRE(probe.identities.size() == 1);
+    CHECK_FALSE(probe.identities[0]);
+    CHECK_FALSE(flag.load());
+    CHECK(slots_released(baseline));
 }

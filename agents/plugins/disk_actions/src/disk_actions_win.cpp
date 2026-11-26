@@ -147,20 +147,16 @@ private:
     HANDLE h_ = INVALID_HANDLE_VALUE;
 };
 
-constexpr int kMaxPhysicalDrives = 64; // bounds the probe walk; see emit_smart
+using yuzu::win::kMaxPhysicalDrives; // bounds the probe walk; see emit_smart
 
-Bus bus_from_storage_type(STORAGE_BUS_TYPE t) {
-    switch (t) {
-    case BusTypeNvme:  return Bus::Nvme;
-    case BusTypeSata:
-    case BusTypeAta:   return Bus::Sata;
-    case BusTypeUsb:   return Bus::Usb;
-    case BusTypeSas:   return Bus::Sas;
-    case BusTypeVirtual:
-    case BusTypeFileBackedVirtual: return Bus::Virtual;
-    default: return Bus::Unknown;
-    }
-}
+// disk_actions_legs.hpp maps plain integers so every host can test it; these pin them to the SDK.
+static_assert(bus_from_storage_type(BusTypeNvme) == Bus::Nvme);
+static_assert(bus_from_storage_type(BusTypeSata) == Bus::Sata);
+static_assert(bus_from_storage_type(BusTypeAta) == Bus::Sata);
+static_assert(bus_from_storage_type(BusTypeUsb) == Bus::Usb);
+static_assert(bus_from_storage_type(BusTypeSas) == Bus::Sas);
+static_assert(bus_from_storage_type(BusTypeVirtual) == Bus::Virtual);
+static_assert(bus_from_storage_type(BusTypeFileBackedVirtual) == Bus::Virtual);
 
 #if defined(YUZU_DISKACTIONS_HAVE_NVME)
 /// NVMe SMART / Health Information log page 0x02. Byte offsets are from the
@@ -221,7 +217,7 @@ std::optional<NvmeHealth> query_nvme_health(HANDLE h) {
     psd->ProtocolDataOffset = sizeof(STORAGE_PROTOCOL_SPECIFIC_DATA);
     psd->ProtocolDataLength = kNvmeLogPageBytes;
 
-    // alignas: same reason as query_identity's buffer -- this is read back
+    // alignas: same reason as query_storage_identity's buffer -- this is read back
     // through a STORAGE_PROTOCOL_DATA_DESCRIPTOR*.
     alignas(STORAGE_PROTOCOL_DATA_DESCRIPTOR)
         std::array<BYTE, sizeof(STORAGE_PROTOCOL_DATA_DESCRIPTOR) + kNvmeLogPageBytes> out{};
@@ -331,7 +327,7 @@ int emit_smart(yuzu::CommandContext& ctx) {
 
         const std::string device = "PhysicalDrive" + std::to_string(i);
         DWORD identity_err = 0;
-        const auto id = yuzu::win::query_identity(h.get(), identity_err);
+        const auto id = yuzu::win::query_storage_identity(h.get(), identity_err);
         if (!id) {
             // The row alone is not enough: leaving the typed seam UNDECLARED
             // here reports a clean OK while a drive's identity is missing --
@@ -345,10 +341,8 @@ int emit_smart(yuzu::CommandContext& ctx) {
             continue;
         }
 
-        const Bus bus = bus_from_storage_type(id->bus_type);
-        const Media media = !id->seek_penalty  ? Media::Unknown
-                            : *id->seek_penalty ? Media::Hdd
-                                                : Media::Ssd;
+        const Bus bus = bus_from_storage_type(static_cast<std::uint32_t>(id->bus_type));
+        const Media media = media_from_seek_penalty(id->seek_penalty);
         Health health = Health::Unknown;
         std::optional<std::uint8_t> pct_used;
         std::optional<std::uint8_t> spare;
