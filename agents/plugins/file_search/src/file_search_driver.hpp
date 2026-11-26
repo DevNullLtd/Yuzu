@@ -14,18 +14,19 @@
  *      mount_table_changed);
  *   5. the current volume is stalled (an abandoned worker is still blocked in it): emit it as stalled,
  *      count one gap and move on to the next volume without walking;
- *   6. otherwise run the unit's slice on a worker through the bounded runner (slice time + grace). The
- *      worker first checks the device's load (file_search_load.hpp; one measuring window when the first
- *      reading has no rates): a busy device returns at once, before any leg code. Then it makes the unit's
+ *   6. otherwise run the unit's slice on a worker through the bounded runner (slice time + grace, plus the
+ *      measuring window when there is a load check). The worker first checks the device's load
+ *      (file_search_load.hpp; one measuring window when the first reading has no rates): a busy device
+ *      returns at once, before any leg code. Then it makes the unit's
  *      leg (the leg factory runs INSIDE the bound, never before it), on the first slice asks the leg what the
  *      root is (a link, a missing path, a file: `invalid` with that token, no walk), reads the unit's user
  *      roots once (only for a root that was not refused), then runs walk_ordered with the match visitor, the
  *      pacer reading the load as it goes: a busy device is walked more slowly, and one that stays busy ends
  *      the walk, resume descent included. So no leg code and no profile read runs before the cursor is
  *      authenticated, the slot is taken and the worker is running;
- *   7. on the pool thread: keep the worker's load latches, answer device busy for a refused start or an early
- *      end with no progress (no stall or slice is recorded), else record the slice, build the next cursor
- *      (only after the transition validator accepts it), the rows and the verdict.
+ *   7. on the pool thread: keep the worker's load latches, answer device busy for a refused start, or for a
+ *      slice that read the device busy and made no progress (no stall or slice is recorded), else record the
+ *      slice, build the next cursor (only after the transition validator accepts it), the rows and the verdict.
  *
  * ONE VOLUME PER SLICE. A slice never mixes volumes: every state write and every row is made by the pool
  * thread, and a stalled volume cannot hold up the rest.
@@ -157,7 +158,9 @@ struct SliceResult {
     std::string cursor;            // the next cursor's token; empty when the search is over or retried
     std::string query;             // query_prefix(): names the search in a log line
     SliceCounters counters;
-    fsr::LoadReport load; // the worker's load check; untouched where no worker result exists
+    // The worker's load check, `yielded` only for a walk that did not complete; untouched where no worker
+    // result exists.
+    fsr::LoadReport load;
 };
 
 namespace driver_detail {
@@ -375,7 +378,8 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
 } // namespace driver_detail
 
 /// Runs one slice of the search `req` over `b`. Never throws and never blocks past the slice time plus
-/// grace: a worker that does not return is abandoned and recorded.
+/// grace (plus the measuring window when there is a load check): a worker that does not return is abandoned
+/// and recorded.
 [[nodiscard]] inline SliceResult run_slice(const Request& req, Boundaries& b) {
     using driver_detail::WorkInput;
     SliceResult out;
@@ -569,8 +573,11 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
                    .check_root = !outer,
                    .os = b.os,
                    .done = done};
-    RunOutcome<WorkResult> ran =
-        b.run_bounded(b.limits.slice + kSliceGrace, [work = std::move(work)]() { return driver_detail::run_unit(work); });
+    // The load check's measuring window runs before the slice's deadline starts: it is not taken out of the grace.
+    const std::chrono::milliseconds window =
+        b.make_load_reader ? b.limits.load.precheck_window : std::chrono::milliseconds{0};
+    RunOutcome<WorkResult> ran = b.run_bounded(b.limits.slice + window + kSliceGrace,
+                                               [work = std::move(work)]() { return driver_detail::run_unit(work); });
 
     // A slice that returned no result (refused a worker, timed out, threw) is a non-advancing attempt on
     // its cursor, counted per lineage: the third in a row ends the search stalled. Its volume row reads
@@ -629,6 +636,8 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
     env.gaps_dropped += res.gaps_dropped + w.gaps_dropped;
     vol.entries = res.stats.entries;
     const bool complete = res.stop == ci::Stop::complete;
+    const bool yielded = w.load.yielded && !complete; // the device stayed busy and the walk ended early
+    out.load.yielded = yielded;                       // a walk that completed did not end early
     const std::size_t gap_delta = env.gaps.size() + env.gaps_dropped + refused_counted;
 
     if (w.cancelled) { // the agent is shutting down: nothing is carried, nothing is retried
@@ -639,9 +648,9 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
                         res.stats.links_skipped);
     }
 
-    const bool yielded = w.load.yielded && !complete; // the device stayed busy and the walk ended early
-    if (yielded && !res.advanced && !res.restarted)
-        return device_busy(); // no progress: not a stall
+    // No progress while the device read busy is not a stall: our own slow-down cannot be told from a stuck cursor.
+    if (w.load.busy != 0 && !complete && !res.advanced && !res.restarted)
+        return device_busy();
 
     fsr::GovernorState gov = fsr::record_slice(b.state.carried(lineage), b.limits, res.advanced, res.restarted,
                                                inner.generation);

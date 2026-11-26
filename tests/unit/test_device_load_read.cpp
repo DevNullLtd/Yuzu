@@ -1,8 +1,9 @@
 /**
  * test_device_load_read.cpp -- agent core's device load reading (agents/core/src/device_load_read.hpp) and the
- * battery read under it. The seam and the per-signal containment are driven with injected values; the two real
- * reads assert only that nothing throws and that every value present is inside its range (never the host's load);
- * the Linux sysfs battery leg runs over a temporary directory, the one case here that touches disk.
+ * battery read under it. The seam and the per-signal containment are driven with injected values; the real reads
+ * assert only that nothing throws, that every value present is inside its range (never the host's load) and, on
+ * macOS and Linux, that the memory figure is present where its source answers; the Linux sysfs battery leg runs
+ * over a temporary directory, the one case here that writes to disk.
  */
 #include <catch2/catch_test_macros.hpp>
 
@@ -14,8 +15,10 @@
 
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <optional>
 #include <stdexcept>
+#include <string>
 
 namespace agent = yuzu::agent;
 namespace fsr = yuzu::shared::file_search;
@@ -77,6 +80,26 @@ TEST_CASE("device load: the real reading never throws and stays in range", "[dev
     }
 }
 
+// The memory figure is one acquisition with no earlier reading to derive from. It is required only once the test
+// has read the same source itself, so a host whose source does not answer skips.
+TEST_CASE("device load: the real reading carries the memory figure where its source answers", "[device_load]") {
+#if defined(_WIN32)
+    SKIP("the Windows memory figure needs two readings: proven by the real-load runs");
+#else
+#if defined(__APPLE__)
+    if (!agent::macos::read_memorystatus_level())
+        SKIP("kern.memorystatus_level does not answer on this host");
+#else
+    std::ifstream meminfo{"/proc/meminfo"};
+    const std::string text{std::istreambuf_iterator<char>{meminfo}, std::istreambuf_iterator<char>{}};
+    if (!agent::lnx::parse_mem_used_pct(text))
+        SKIP("/proc/meminfo does not give a memory figure on this host");
+#endif
+    agent::DeviceLoadBaseline baseline;
+    REQUIRE(agent::read_device_load(baseline).memory_pct.has_value());
+#endif
+}
+
 TEST_CASE("read_battery: never throws, and is never complete without an answer", "[device_load]") {
     yuzu::shared::BatteryRead r;
     CHECK_NOTHROW(r = agent::read_battery());
@@ -101,6 +124,14 @@ TEST_CASE("read_battery_sysfs: a supply that cannot be read leaves the read inco
     CHECK(r.ok);
     CHECK(r.complete);
     CHECK(r.rows.empty());
+
+    supply("mouse0", "POWER_SUPPLY_TYPE=Battery\nPOWER_SUPPLY_SCOPE=Device\nPOWER_SUPPLY_STATUS=Discharging\n"
+                     "POWER_SUPPLY_CAPACITY=15\n");
+    r = sysfs();
+    CHECK(r.complete);
+    CHECK(r.rows.size() == 1); // listed, as power_health reports it
+    CHECK(yuzu::shared::battery_power(r).source == PowerSource::no_battery);
+    fs::remove_all(dir.path / "mouse0");
 
     supply("BAT0", "POWER_SUPPLY_TYPE=Battery\nPOWER_SUPPLY_STATUS=Discharging\nPOWER_SUPPLY_CAPACITY=55\n");
     r = sysfs();

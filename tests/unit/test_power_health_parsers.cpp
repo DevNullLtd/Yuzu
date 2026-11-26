@@ -324,6 +324,46 @@ TEST_CASE("battery_power: all unknown is unreadable, and an unknown charge stays
     CHECK(uncharged.percent == -1);
 }
 
+namespace {
+
+/// One sysfs battery supply, parsed from its uevent; an empty `scope` leaves the key out.
+BatteryRow sysfs_battery(std::string_view status, int capacity, std::string_view scope = {}) {
+    std::string uevent = "POWER_SUPPLY_TYPE=Battery\nPOWER_SUPPLY_STATUS=" + std::string(status) +
+                         "\nPOWER_SUPPLY_CAPACITY=" + std::to_string(capacity) + "\n";
+    if (!scope.empty())
+        uevent += "POWER_SUPPLY_SCOPE=" + std::string(scope) + "\n";
+    return parse_linux_power_supply_uevent(uevent).value();
+}
+
+} // namespace
+
+TEST_CASE("parse_linux_power_supply_uevent: scope Device marks a peripheral and changes no wire column",
+          "[power_health][battery][linux]") {
+    const BatteryRow mouse = sysfs_battery("Discharging", 15, "Device");
+    CHECK(mouse.peripheral);
+    CHECK_FALSE(sysfs_battery("Discharging", 15, "System").peripheral);
+    CHECK_FALSE(sysfs_battery("Discharging", 15).peripheral);
+    CHECK(format_battery_row(mouse) == format_battery_row(sysfs_battery("Discharging", 15)));
+}
+
+TEST_CASE("battery_power: a peripheral's battery is never the device's", "[power_health][battery][linux]") {
+    // a mains desktop whose only battery is a mouse running low
+    CHECK(battery_power(complete_read({sysfs_battery("Discharging", 15, "Device")})).source ==
+          PowerSource::no_battery);
+    // an unplugged laptop running low, beside a well charged mouse
+    const auto beside_mouse = battery_power(complete_read(
+        {sysfs_battery("Discharging", 10, "System"), sysfs_battery("Discharging", 80, "Device")}));
+    CHECK(beside_mouse.source == PowerSource::battery);
+    CHECK(beside_mouse.percent == 10);
+    // a laptop on power, beside a mouse running low
+    CHECK(battery_power(complete_read({sysfs_battery("Charging", 15), sysfs_battery("Discharging", 10, "Device")}))
+              .source == PowerSource::external);
+    // the control: the same low laptop with no peripheral
+    const auto alone = battery_power(complete_read({sysfs_battery("Discharging", 10)}));
+    CHECK(alone.source == PowerSource::battery);
+    CHECK(alone.percent == 10);
+}
+
 // ──────────────────────────────────────────────────── Windows thermal PDH ─
 
 TEST_CASE("interpret_windows_pdh_thermal: zero instances — REAL CAPTURE the-rig, 2026-09-04 "

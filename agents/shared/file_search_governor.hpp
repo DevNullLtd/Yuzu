@@ -118,9 +118,8 @@ public:
     /// `load`, when given, is not owned and must outlive the governor.
     SliceGovernor(const GovernorLimits& limits, GovernorEnv env, LoadTracker* load = nullptr)
         : limits_(limits), env_(std::move(env)), load_(load), last_resume_(env_.now()),
-          deadline_(last_resume_ +
-                    std::clamp(limits.slice, std::chrono::milliseconds{0}, kMaxSlice)),
-          next_load_(last_resume_ + std::clamp(limits.load.interval, std::chrono::milliseconds{0}, kMaxSlice)) {}
+          deadline_(last_resume_ + bounded(limits.slice)),
+          next_load_(last_resume_ + bounded(limits.load.interval)) {}
 
     [[nodiscard]] Clock::time_point deadline() const noexcept { return deadline_; }
 
@@ -133,8 +132,6 @@ public:
     void note_listing(Clock::duration took) noexcept {
         using std::chrono::microseconds;
         using std::chrono::milliseconds;
-        // Every limit is read through this clamp: an unvalidated one can neither overflow nor go negative.
-        const auto bounded = [](milliseconds m) { return std::clamp(m, milliseconds{0}, kMaxSlice); };
         const auto span = std::clamp(took, Clock::duration::zero(),
                                      std::chrono::duration_cast<Clock::duration>(kMaxSlice));
         const std::int64_t us = std::chrono::duration_cast<microseconds>(span).count();
@@ -168,7 +165,7 @@ public:
         if (load_ != nullptr && load_->enabled() && t >= next_load_ && t < deadline_) {
             load_->sample();
             t = env_.now();
-            next_load_ = t + std::clamp(limits_.load.interval, std::chrono::milliseconds{0}, kMaxSlice);
+            next_load_ = t + bounded(limits_.load.interval);
         }
         const auto work = std::chrono::duration_cast<std::chrono::milliseconds>(t - last_resume_);
         if (work < limits_.work_quantum)
@@ -186,10 +183,9 @@ public:
         const auto room = std::chrono::duration_cast<std::chrono::milliseconds>(deadline_ - t) -
                           std::chrono::milliseconds{1};
         // The listing back-off, or the busy pause while the device is busy, whichever is longer.
-        const std::chrono::milliseconds extra =
-            load_ != nullptr && load_->busy_now()
-                ? (std::max)(backoff_, std::clamp(limits_.load.busy_pause, std::chrono::milliseconds{0}, kMaxSlice))
-                : backoff_;
+        const std::chrono::milliseconds extra = load_ != nullptr && load_->busy_now()
+                                                    ? (std::max)(backoff_, bounded(limits_.load.busy_pause))
+                                                    : backoff_;
         if (nap > room)
             nap = room;
         else if (room > nap && extra.count() > 0) // never more than half of what is left
@@ -203,6 +199,11 @@ public:
     }
 
 private:
+    // Every duration limit is read through this clamp: an unvalidated one can neither overflow nor go negative.
+    [[nodiscard]] static std::chrono::milliseconds bounded(std::chrono::milliseconds m) noexcept {
+        return std::clamp(m, std::chrono::milliseconds{0}, kMaxSlice);
+    }
+
     GovernorLimits limits_;
     GovernorEnv env_;
     LoadTracker* load_; // may be null

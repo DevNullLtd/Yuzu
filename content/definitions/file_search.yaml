@@ -36,6 +36,9 @@ metadata:
     previous answer until a slice answers without one. Every answer ends with a search row
     stating whether the slice ran, and a coverage row stating whether everything under the
     root was searched, so an empty result is never confusable with a failed or partial one.
+    The exception is an answer whose search row reads busy (another search holds the slot, or
+    the device is busy): it searched nothing new and has no coverage or cursor row, so repeat
+    the same call later; such an answer does not end the search.
     Only local filesystem types on the allow-list are searched; every other mount in the mount
     table the slice read is named by its own volume row with the reason. A search of more than
     one slice is not a snapshot. On by default on every OS (an operator can switch it off with

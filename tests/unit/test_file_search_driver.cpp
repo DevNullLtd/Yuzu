@@ -2309,6 +2309,8 @@ TEST_CASE("file_search driver: a busy device refuses the slice before any search
     CHECK(rig.user_root_reads == 0);
     CHECK(rig.fs.listed.empty());
     CHECK_FALSE(rig.slot.load());
+    // with a load check the measuring window is waited for on top of the grace, never taken out of it
+    CHECK(rig.last_timeout == rig.b.limits.slice + rig.b.limits.load.precheck_window + kSliceGrace);
 }
 
 TEST_CASE("file_search driver: refused attempts keep the cursor and its sequence and record no stall",
@@ -2429,6 +2431,56 @@ TEST_CASE("file_search driver: an early end before any progress answers like a r
     CHECK(rig.fs.listed.size() == rig.b.limits.max_stalls); // each attempt reached the root listing
     CHECK(rig.facts_calls.empty());
     CHECK(rig.state.lineage_count() == 0);
+}
+
+TEST_CASE("file_search driver: a walk that completes on the reading that makes a yield due did not end early",
+          "[file_search][file_search_driver]") {
+    Rig rig; // an empty root: the one reading falls due before its listing, and nothing is left to cut
+    rig.b.limits.load.interval = std::chrono::milliseconds{10};
+    rig.b.limits.load.yield_after = 1;
+    rig.b.now = [&rig] {
+        rig.fs.clock += std::chrono::milliseconds{20};
+        return rig.fs.clock;
+    };
+    Load load{[](int n) { return load_at(n > 0 ? 100 : 0); }};
+    load.attach(rig);
+    const SliceResult r = checked_slice(make_request(kCtl), rig.b);
+    CHECK(r.status == Status::ok);
+    CHECK(r.reason == "none");
+    CHECK(r.cursor.empty());
+    CHECK(r.load.busy == fsr::kLoadCpu);
+    CHECK_FALSE(r.load.yielded);
+}
+
+TEST_CASE("file_search driver: a slowed slice that makes no progress on its resume path records no stall",
+          "[file_search][file_search_driver]") {
+    Rig rig;
+    rig.fs.add_file("/r/a/b/c/d/e/f/g/yuzu-fs-control-1.bin", "");
+    rig.fs.add_file("/r/a/b/c/d/e/f/g/yuzu-fs-control-2.bin", "");
+    rig.b.limits.max_entries = 8; // seven directories and the first file
+    const SliceResult first = checked_slice(make_request(kCtl), rig.b);
+    REQUIRE_FALSE(first.cursor.empty());
+    const Request next = make_request(kCtl, "/r", "files", first.cursor);
+
+    // every listing takes 300 ms of a one second slice: the deadline falls on the way back down the resume path
+    rig.b.limits.max_entries = fsr::GovernorLimits{}.max_entries;
+    rig.b.limits.slice = std::chrono::milliseconds{1'000};
+    rig.b.limits.load.interval = std::chrono::milliseconds{10};
+    rig.fs.list_step = std::chrono::milliseconds{300};
+    bool busy = true;
+    Load load{[&busy](int n) { return load_at(busy && n == 1 ? 100 : 0); }}; // one busy reading, no yield
+    load.attach(rig);
+    const SliceResult slowed = checked_slice(next, rig.b);
+    check_device_busy(slowed);
+    CHECK(slowed.load.busy == fsr::kLoadCpu);
+    CHECK_FALSE(slowed.load.yielded);
+    CHECK(rig.state.lineage_count() == 0);
+
+    busy = false; // the control: the same lack of progress on a quiet device is a stall
+    const SliceResult quiet = checked_slice(next, rig.b);
+    CHECK(quiet.status == Status::failed);
+    CHECK(quiet.reason == "no_progress");
+    CHECK(rig.state.lineage_count() == 1);
 }
 
 TEST_CASE("file_search driver: a slice that was slowed but recovered ends on its own budget and says what was busy",

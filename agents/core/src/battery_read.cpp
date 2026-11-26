@@ -144,11 +144,9 @@ yuzu::shared::BatteryRead read_battery() {
         v.is_charging =
             cf_bool_to_bool(CFDictionaryGetValue(desc, CFSTR(kIOPSIsChargingKey))).value_or(false);
 
-        // kIOPSACPowerValue is itself a CFSTR("AC Power") macro, not a C
-        // string, so compare against the literal it expands to rather than
-        // trying to compare a std::string against a CFStringRef directly.
+        // kIOPSACPowerValue is the plain C string "AC Power": the state value is compared as text.
         const auto state = cf_string_to_std(CFDictionaryGetValue(desc, CFSTR(kIOPSPowerSourceStateKey)));
-        v.is_ac_power = state.has_value() && *state == "AC Power";
+        v.is_ac_power = state.has_value() && *state == kIOPSACPowerValue;
 
         v.current_capacity =
             cf_number_to_int(CFDictionaryGetValue(desc, CFSTR(kIOPSCurrentCapacityKey))).value_or(-1);

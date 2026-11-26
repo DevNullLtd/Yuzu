@@ -158,13 +158,8 @@ void log_slice(const fs_plugin::SliceResult& r) {
         spdlog::warn("file_search: search {} slice failed: {}", r.query, r.reason);
     else if (r.counters.budget_stops != 0)
         spdlog::info("file_search: search {} slice stopped at a budget: {}", r.query, r.reason);
-    if (r.load.refused || r.load.yielded || r.load.busy != 0)
-        spdlog::info("file_search: search {} device busy, {}: {} ({})", r.query,
-                     r.load.refused   ? "not started"
-                     : r.load.yielded ? "slice ended early"
-                                      : "slice slowed",
-                     fs_plugin::fsr::load_signals_token(r.load.last_busy),
-                     fs_plugin::fsr::load_reading_text(r.load.last_busy_reading));
+    if (const std::string busy = fs_plugin::fsr::load_log_text(r.load); !busy.empty())
+        spdlog::info("file_search: search {} device busy, {}", r.query, busy);
 }
 
 void after_slice(const fs_plugin::SliceResult& r) {

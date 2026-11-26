@@ -73,6 +73,7 @@ struct BatteryRow {
     int time_to_empty_min{-1};
     int cycle_count{-1};
     int health_percent{-1};
+    bool peripheral{false}; // the battery of an attached device (a mouse, say), not of this machine
 };
 
 // ── Windows: GetSystemPowerStatus + CallNtPowerInformation(SystemBatteryState) ──
@@ -261,6 +262,8 @@ parse_linux_power_supply_uevent(std::string_view uevent) {
         return std::nullopt;
 
     BatteryRow row;
+    // The kernel's scope `Device` marks a supply that powers an attached device, not the machine.
+    row.peripheral = find_value("POWER_SUPPLY_SCOPE").value_or("") == "Device";
     row.present = find_value("POWER_SUPPLY_PRESENT").value_or("1") != "0";
     if (!row.present) {
         row.state = BatteryState::ac_no_battery;
@@ -342,10 +345,11 @@ struct BatteryPower {
 };
 
 /// PURE. A read that failed or was not complete is unreadable: the source that could not be read may be the one
-/// discharging, or the one with charge left, so nothing is concluded from the rows that were read. No present
-/// source is no_battery. Any present source discharging is `battery`, with the HIGHEST known percent over all
-/// present sources (a second battery with charge left means the device is not low). Otherwise a present source
-/// that is charging, full or not charging is `external`; all unknown is unreadable.
+/// discharging, or the one with charge left, so nothing is concluded from the rows that were read. A source that
+/// is not present, or is a peripheral's, is not counted; with none left the answer is no_battery. Any counted
+/// source discharging is `battery`, with the HIGHEST known percent over all counted sources (a second battery
+/// with charge left means the device is not low). Otherwise a counted source that is charging, full or not
+/// charging is `external`; all unknown is unreadable.
 [[nodiscard]] inline BatteryPower battery_power(const BatteryRead& read) noexcept {
     if (!read.ok || !read.complete)
         return {};
@@ -354,7 +358,7 @@ struct BatteryPower {
     bool external = false;
     int percent = -1;
     for (const auto& row : read.rows) {
-        if (!row.present)
+        if (!row.present || row.peripheral)
             continue;
         present = true;
         percent = (std::max)(percent, row.percent);

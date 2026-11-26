@@ -23,7 +23,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
+#include <format>
 #include <functional>
 #include <optional>
 #include <string>
@@ -116,9 +116,7 @@ struct LoadVerdict {
     const auto number = [](const std::optional<double>& v) -> std::string {
         if (!v)
             return "-";
-        char buf[32];
-        std::snprintf(buf, sizeof buf, "%.1f", *v);
-        return buf;
+        return std::format("{:.1f}", *v);
     };
     std::string battery = "-";
     if (r.battery.source == PowerSource::no_battery)
@@ -144,6 +142,15 @@ struct LoadReport {
     LoadSignals last_busy{0};         // the verdict of the MOST RECENT reading judged busy
     DeviceLoadReading last_busy_reading{}; // and the values of that same reading
 };
+
+/// The agent log's text for a slice the load check refused, ended early or slowed: which of the three, then the
+/// signals and the values of the last reading judged busy. Empty when no reading was busy.
+[[nodiscard]] inline std::string load_log_text(const LoadReport& r) {
+    if (r.busy == 0)
+        return {};
+    const char* what = r.refused ? "not started" : r.yielded ? "slice ended early" : "slice slowed";
+    return std::format("{}: {} ({})", what, load_signals_token(r.last_busy), load_reading_text(r.last_busy_reading));
+}
 
 class LoadTracker {
 public:

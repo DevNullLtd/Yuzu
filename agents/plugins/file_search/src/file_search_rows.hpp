@@ -49,7 +49,8 @@ enum class Os { linux_os, macos, windows };
 
 /// A search ends, with its own reason, when its next cursor would reach this sequence number.
 inline constexpr std::uint64_t kMaxSlices = 5'000;
-/// How long past the slice time the pool thread waits for the worker before it abandons it.
+/// How long past the slice time (and the load check's measuring window, when there is one) the pool thread
+/// waits for the worker before it abandons it.
 inline constexpr std::chrono::milliseconds kSliceGrace{5'000};
 /// Volumes (units, then refused rows) one search plans; the rest are counted, never silently lost.
 inline constexpr std::size_t kMaxVolumes = 64;
@@ -216,8 +217,8 @@ struct MatchInfo {
 /// The slice's own outcome. `ok`: the slice ran (a cursor, if one is issued, continues the search);
 /// `invalid`: the request or cursor was refused before anything ran; `busy`: another search slice holds
 /// the agent's one slot (reason busy), or the device is busy (reason device_busy: nothing was searched, or
-/// the slice ended before any progress), and the same cursor is retried; `failed`: the slice or the search
-/// ended without a result for the reason named.
+/// the slice made no progress while it read busy), and the same cursor is retried; `failed`: the slice or
+/// the search ended without a result for the reason named.
 enum class Status { ok, invalid, busy, failed };
 
 [[nodiscard]] constexpr const char* to_token(Status s) noexcept {

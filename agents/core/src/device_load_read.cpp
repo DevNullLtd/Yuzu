@@ -34,30 +34,24 @@ yuzu::shared::DeviceLoadReading read_device_load(DeviceLoadBaseline& baseline) n
         return fn(baseline);
 
     yuzu::shared::DeviceLoadReading out;
-    using Value = std::optional<double>;
 
 #if defined(_WIN32)
     // One acquisition: processor, commit charge and disk come from the same counter read.
-    struct Counters {
-        Value cpu, disk, memory;
-    };
-    const Counters c = detail::contained<Counters>([&baseline] {
+    out = detail::contained<yuzu::shared::DeviceLoadReading>([&baseline] {
         const win::PerfBreachCounters prev = std::exchange(baseline.counters, {});
         baseline.counters = win::read_perf_breach_counters();
         const win::PerfBreachSample s = win::derive_breach_sample(prev, baseline.counters);
-        Counters r;
+        yuzu::shared::DeviceLoadReading r;
         if (s.valid)
-            r.cpu = s.cpu_pct;
+            r.cpu_pct = s.cpu_pct;
         if (s.valid && s.disk_valid)
-            r.disk = s.disk_lat_ms;
+            r.disk_ms = s.disk_lat_ms;
         if (s.commit_valid)
-            r.memory = s.commit_pct;
+            r.memory_pct = s.commit_pct;
         return r;
     });
-    out.cpu_pct = c.cpu;
-    out.disk_ms = c.disk;
-    out.memory_pct = c.memory;
 #elif defined(__APPLE__)
+    using Value = std::optional<double>;
     out.cpu_pct = detail::contained<Value>([&baseline] {
         const macos::CpuTicks prev = std::exchange(baseline.cpu, {});
         baseline.cpu = macos::read_cpu_ticks();
@@ -71,6 +65,7 @@ yuzu::shared::DeviceLoadReading read_device_load(DeviceLoadBaseline& baseline) n
     out.memory_pct = detail::contained<Value>(
         [] { return macos::read_memorystatus_level().transform(macos::memory_pressure_pct); });
 #else
+    using Value = std::optional<double>;
     out.cpu_pct = detail::contained<Value>([&baseline] {
         const lnx::CpuJiffies prev = std::exchange(baseline.cpu, {});
         if (const auto text = lnx::read_proc_file("/proc/stat"))
