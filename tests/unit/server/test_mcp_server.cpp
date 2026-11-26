@@ -8372,6 +8372,88 @@ TEST_CASE("MCP #5718: push_guardian_rules refuses, with no fan-out, when the att
     CHECK(family == std::vector<std::string>{"guaranteed_state.push|attempted"});
 }
 
+// #5718 (G8-CO-B): the two ways the push-intent record itself can fail, driven through the test
+// seam ScopedPushIntentFaultForTest (guardian_push_intent.hpp). Both refuse with a retryable
+// internal error, send nothing, and write one `denied` row and no `attempted` row.
+TEST_CASE("MCP #5718: push_guardian_rules refuses, with no fan-out and one denied row, when the "
+          "push id or the target digest cannot be produced",
+          "[pg][mcp][integration][guardian][5718]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_guardian_read_twins_pg_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    mcp_seed_rule(store, "r1", "rule-one");
+    McpTestServer ts;
+    ts.guaranteed_state_store_for_test = &store;
+    int push_calls = 0;
+    int fan_out_calls = 0;
+    ts.guardian_push_fn_for_test = [&](const std::string&, bool, bool,
+                                       const yuzu::server::guardian::PushIntentFn& on_intent) -> int {
+        ++fan_out_calls;
+        const int result = fake_push_fan_out(on_intent, {"agent-a", "agent-b"}, 2);
+        if (result >= 0)
+            ++push_calls;
+        return result;
+    };
+    ts.start("");
+
+    const auto push_family = [&] {
+        std::vector<std::string> family;
+        for (const auto& row : ts.audit_log)
+            if (row.rfind("guaranteed_state.push|", 0) == 0)
+                family.push_back(row);
+        return family;
+    };
+    const std::string call =
+        R"({"jsonrpc":"2.0","method":"tools/call","id":220,"params":{"name":"push_guardian_rules",)"
+        R"("arguments":{"scope":"tag:role == \"printer\"","full_sync":true,"emit_verdicts":true}}})";
+
+    SECTION("the push id cannot be minted: the fan-out never runs") {
+        const yuzu::server::guardian::ScopedPushIntentFaultForTest fault(/*fail_mint=*/true,
+                                                                         /*fail_digest=*/false);
+        auto res = ts.call(call);
+        REQUIRE(res);
+        const auto body = nlohmann::json::parse(res->body, nullptr, false);
+        REQUIRE_FALSE(body.is_discarded());
+        REQUIRE(body.contains("error"));
+        CHECK_FALSE(body.contains("result"));
+        CHECK(body["error"]["code"] == yuzu::server::mcp::kInternalError);
+        CHECK(body["error"]["message"] == "push id unavailable; nothing was sent");
+        REQUIRE(body["error"].contains("data"));
+        CHECK(body["error"]["data"]["retry_after_ms"] == yuzu::server::mcp::kMcpStoreFaultRetryMs);
+        CHECK(fan_out_calls == 0);
+        CHECK(push_calls == 0);
+        CHECK(push_family() == std::vector<std::string>{"guaranteed_state.push|denied"});
+    }
+    SECTION("the target digest cannot be produced: refused before the first send") {
+        const yuzu::server::guardian::ScopedPushIntentFaultForTest fault(/*fail_mint=*/false,
+                                                                         /*fail_digest=*/true);
+        auto res = ts.call(call);
+        REQUIRE(res);
+        const auto body = nlohmann::json::parse(res->body, nullptr, false);
+        REQUIRE_FALSE(body.is_discarded());
+        REQUIRE(body.contains("error"));
+        CHECK_FALSE(body.contains("result"));
+        CHECK(body["error"]["code"] == yuzu::server::mcp::kInternalError);
+        CHECK(body["error"]["message"] == "target digest unavailable; nothing was sent");
+        REQUIRE(body["error"].contains("data"));
+        CHECK(body["error"]["data"]["retry_after_ms"] == yuzu::server::mcp::kMcpStoreFaultRetryMs);
+        CHECK(fan_out_calls == 1); // the fan-out ran as far as the hook, and no further
+        CHECK(push_calls == 0);    // nothing was sent
+        CHECK(push_family() == std::vector<std::string>{"guaranteed_state.push|denied"});
+    }
+    SECTION("with the faults gone the same call succeeds (the seam restores on destruction)") {
+        {
+            const yuzu::server::guardian::ScopedPushIntentFaultForTest fault(true, true);
+        }
+        auto res = ts.call(call);
+        REQUIRE(res);
+        const auto body = nlohmann::json::parse(res->body, nullptr, false);
+        REQUIRE_FALSE(body.is_discarded());
+        CHECK_FALSE(body.contains("error"));
+        CHECK(push_calls == 1);
+    }
+}
+
 // Current behaviour, pinned as the code does it: the attempted row is stored, the fan-out runs, and
 // only then does the outcome row fail to persist. The push has already been dispatched, so the
 // result still reports it; the loss of the closing row is surfaced as audit_persisted:false (set

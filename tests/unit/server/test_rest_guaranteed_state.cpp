@@ -2467,6 +2467,55 @@ TEST_CASE("REST gs.push: a refused attempted row writes no outcome row and retur
     CHECK(h.audit_log[0].result == "attempted");
 }
 
+// #5718 (G8-CO-B): the two ways the push-intent record itself can fail. Both refuse the push with
+// a retryable 503, send nothing, and leave one `denied` row (never an `attempted` row, because
+// there is nothing to record an intent for). The failures are injected through the test seam
+// ScopedPushIntentFaultForTest (guardian_push_intent.hpp), which makes the two helpers answer
+// nullopt exactly as a failed CSPRNG or digest provider does.
+TEST_CASE("REST gs.push: a push id that cannot be minted refuses with 503, sends nothing and "
+          "writes one denied row",
+          "[pg][rest][guaranteed_state][push][5718]") {
+    RestGsHarness h;
+    h.push_targets = {"agent-a", "agent-b"};
+    const yuzu::server::guardian::ScopedPushIntentFaultForTest fault(/*fail_mint=*/true,
+                                                                     /*fail_digest=*/false);
+    auto res = h.sink.Post("/api/v1/guaranteed-state/push", R"({"full_sync":true})");
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    const auto j = nlohmann::json::parse(res->body, nullptr, false);
+    REQUIRE_FALSE(j.is_discarded());
+    CHECK(j["error"]["message"] == "push id unavailable; nothing was sent");
+    CHECK(j["error"]["retry_after_ms"] == 5000);
+    CHECK(res->body.find("push_id") == std::string::npos); // no id was ever issued
+    CHECK(h.guardian_push_calls == 0);                     // the fan-out never ran
+    REQUIRE(h.audit_log.size() == 1);
+    CHECK(h.audit_log[0].result == "denied");
+    CHECK(h.audit_log[0].detail == "push id unavailable");
+}
+
+TEST_CASE("REST gs.push: a target digest that cannot be produced refuses with 503, sends nothing "
+          "and writes one denied row carrying the push id",
+          "[pg][rest][guaranteed_state][push][5718]") {
+    RestGsHarness h;
+    h.push_targets = {"agent-a", "agent-b"};
+    const yuzu::server::guardian::ScopedPushIntentFaultForTest fault(/*fail_mint=*/false,
+                                                                     /*fail_digest=*/true);
+    auto res = h.sink.Post("/api/v1/guaranteed-state/push", R"({"full_sync":true})");
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    const auto j = nlohmann::json::parse(res->body, nullptr, false);
+    REQUIRE_FALSE(j.is_discarded());
+    CHECK(j["error"]["message"] == "target digest unavailable; nothing was sent");
+    CHECK(j["error"]["retry_after_ms"] == 5000);
+    CHECK(res->body.find("push_id") == std::string::npos); // the 202 body was never built
+    CHECK(h.guardian_push_calls == 0);                     // refused before the first send
+    REQUIRE(h.audit_log.size() == 1);                      // no attempted row, no outcome row
+    CHECK(h.audit_log[0].result == "denied");
+    const auto id = detail_token(h.audit_log[0].detail, "push_id");
+    CHECK(id.rfind("push-", 0) == 0);
+    CHECK(h.audit_log[0].detail == "target digest unavailable push_id=" + id);
+}
+
 TEST_CASE("REST gs.push: a service-scoped token is still 403 with emit_verdicts set, and the "
           "fan-out never runs",
           "[pg][rest][guaranteed_state][push][rbac][5718]") {

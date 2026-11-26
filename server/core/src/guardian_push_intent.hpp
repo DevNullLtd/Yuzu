@@ -53,4 +53,22 @@ inline constexpr int kPushAuditRefused = -3;
 /// provider failed (never a digest of zeros); the caller refuses the push (503).
 [[nodiscard]] std::optional<std::string> push_targets_digest(std::vector<std::string> ids);
 
+/// TEST SEAM (#5718). While an instance is alive, `mint_push_id` and/or `push_targets_digest`
+/// answer nullopt exactly as they do when the CSPRNG or the digest provider fails, so the two
+/// refusal paths (503 on REST, an internal error on MCP, nothing sent) can be driven on both
+/// transports. The flags are process-wide atomics, restored to their previous values on
+/// destruction; a test that holds one must not run a concurrent push it expects to succeed.
+/// Production code never constructs one.
+class ScopedPushIntentFaultForTest {
+public:
+    ScopedPushIntentFaultForTest(bool fail_mint, bool fail_digest);
+    ~ScopedPushIntentFaultForTest();
+    ScopedPushIntentFaultForTest(const ScopedPushIntentFaultForTest&) = delete;
+    ScopedPushIntentFaultForTest& operator=(const ScopedPushIntentFaultForTest&) = delete;
+
+private:
+    bool prev_mint_;
+    bool prev_digest_;
+};
+
 } // namespace yuzu::server::guardian

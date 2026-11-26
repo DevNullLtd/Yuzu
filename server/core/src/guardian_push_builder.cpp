@@ -8,6 +8,7 @@
 #include "yuzu/metrics.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <exception>
@@ -337,7 +338,25 @@ build_operator_push(const std::vector<GuaranteedStateRuleRow>& rules, std::strin
     return push;
 }
 
+namespace {
+// The fault flags behind ScopedPushIntentFaultForTest (guardian_push_intent.hpp). Relaxed loads:
+// the flags carry no data, and a test sets them before it issues the request.
+std::atomic<bool> g_fail_mint_for_test{false};
+std::atomic<bool> g_fail_digest_for_test{false};
+} // namespace
+
+ScopedPushIntentFaultForTest::ScopedPushIntentFaultForTest(bool fail_mint, bool fail_digest)
+    : prev_mint_(g_fail_mint_for_test.exchange(fail_mint)),
+      prev_digest_(g_fail_digest_for_test.exchange(fail_digest)) {}
+
+ScopedPushIntentFaultForTest::~ScopedPushIntentFaultForTest() {
+    g_fail_mint_for_test.store(prev_mint_);
+    g_fail_digest_for_test.store(prev_digest_);
+}
+
 std::optional<std::string> mint_push_id() {
+    if (g_fail_mint_for_test.load(std::memory_order_relaxed))
+        return std::nullopt;
     try {
         // The same CSPRNG helper that mints the per-agent `__guard__-push-` command id suffix in
         // server.cpp; random_bytes throws when the RNG fails, which is a refusal here, never a
@@ -349,6 +368,8 @@ std::optional<std::string> mint_push_id() {
 }
 
 std::optional<std::string> push_targets_digest(std::vector<std::string> ids) {
+    if (g_fail_digest_for_test.load(std::memory_order_relaxed))
+        return std::nullopt;
     // std::string's operator< is char_traits<char>::compare, an unsigned bytewise comparison.
     std::sort(ids.begin(), ids.end());
     std::string canonical;
