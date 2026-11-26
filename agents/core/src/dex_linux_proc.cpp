@@ -5,6 +5,8 @@
 #include <charconv>
 #include <cmath>
 #include <cstdlib>
+#include <fstream>
+#include <sstream>
 #include <utility>
 
 namespace yuzu::agent::lnx {
@@ -196,6 +198,29 @@ std::optional<double> parse_commit_pct(std::string_view proc_meminfo) {
     if (!limit || *limit == 0 || !committed)
         return std::nullopt;
     return clamp_pct(100.0 * static_cast<double>(*committed) / static_cast<double>(*limit));
+}
+
+std::optional<double> parse_mem_used_pct(std::string_view proc_meminfo) {
+    const auto total = meminfo_kb(proc_meminfo, "MemTotal");
+    const auto available = meminfo_kb(proc_meminfo, "MemAvailable");
+    if (!total || *total == 0 || !available)
+        return std::nullopt;
+    return clamp_pct(100.0 * (static_cast<double>(*total) - static_cast<double>(*available)) /
+                     static_cast<double>(*total));
+}
+
+// Read a small /proc pseudo-file whole. /proc/stat, /proc/meminfo and
+// /proc/mounts report size 0 but stream their content; they are a few KiB at most
+// and must be read in one shot (the parsers expect a complete snapshot).
+std::optional<std::string> read_proc_file(const char* path) {
+    std::ifstream f(path);
+    if (!f.is_open())
+        return std::nullopt;
+    std::ostringstream ss;
+    ss << f.rdbuf();
+    if (ss.fail() || f.bad()) // empty / errored read — treat as unreadable (review MEDIUM)
+        return std::nullopt;
+    return ss.str();
 }
 
 std::vector<MountPoint> parse_storage_mounts(std::string_view proc_mounts) {

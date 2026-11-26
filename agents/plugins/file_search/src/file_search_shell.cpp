@@ -6,14 +6,14 @@
  *
  * THREADS. Two kinds run here. The POOL thread is the one the agent called execute() on: it takes the
  * process-wide slot, reads the mount table, writes every row and every heartbeat key, and releases the slot.
- * The WORKER is a fresh thread per slice (shared::bounded_call_ex) that makes the unit's leg, reads the
- * profile roots and runs the walk. A worker touches only heap state it co-owns (its leg, its pattern, its
- * done flag) and the operating system: never the plugin context, the slot or the search state. On a timeout
- * the pool thread stops waiting and the worker runs on, abandoned, until its next syscall returns; the plugin
- * module is pinned in memory at init (file_search_plugin.cpp) so no worker can ever run unmapped code. After
- * shutdown() returns, a call still in flight when its quiesce bound passed finishes on its pool thread inside
- * the pinned module (it releases the slot, records its abandoned worker and writes its rows), and an
- * abandoned worker touches only state it owns.
+ * The WORKER is a fresh thread per slice (shared::bounded_call_ex) that reads the device load, makes the
+ * unit's leg, reads the profile roots and runs the walk. A worker touches only heap state it co-owns (its
+ * leg, its pattern, its load baseline, its done flag) and the operating system: never the plugin context, the
+ * slot or the search state. On a timeout the pool thread stops waiting and the worker runs on, abandoned,
+ * until its next syscall returns; the plugin module is pinned in memory at init (file_search_plugin.cpp) so
+ * no worker can ever run unmapped code. After shutdown() returns, a call still in flight when its quiesce
+ * bound passed finishes on its pool thread inside the pinned module (it releases the slot, records its
+ * abandoned worker and writes its rows), and an abandoned worker touches only state it owns.
  *
  * THE CURSOR KEY. 32 random bytes from the OS (os_draw_cursor_key), drawn once per process on first use and
  * held for the life of the (pinned) module: init draws it and fails if it cannot, and a re-init never draws
@@ -25,6 +25,8 @@
  * answers busy at once. A worker never touches it: it sets only its own done flag.
  */
 #include "file_search_execute.hpp"
+
+#include "device_load_read.hpp" // agents/core/src: the device load reading
 
 #include <bounded_wait.hpp>
 
@@ -107,6 +109,11 @@ SliceResult run_live_slice(const Request& req) {
     b.read_mounts = &os_read_mounts;
     b.make_leg = &os_make_leg;
     b.read_user_roots = &os_user_roots; // read by the driver on the worker, never here
+    b.make_load_reader = [] { // likewise made on the worker; the rate baseline lives as long as the slice
+        return fsr::LoadReader{[baseline = yuzu::agent::DeviceLoadBaseline{}]() mutable {
+            return yuzu::agent::read_device_load(baseline);
+        }};
+    };
     b.run_bounded = &run_on_worker;
     b.now = [] { return fsr::Clock::now(); };
     b.sleep = [](std::chrono::milliseconds d) { std::this_thread::sleep_for(d); };

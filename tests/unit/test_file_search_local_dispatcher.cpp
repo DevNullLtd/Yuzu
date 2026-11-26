@@ -19,6 +19,9 @@
  * Run it with MESON_BUILD_ROOT set (`meson test` always does); without it the plugin is not found and the
  * cases warn and return, which is a false green outside `meson test`.
  *
+ * DEVICE LOAD: every case that dispatches a parseable search holds a QuietDeviceLoad, so no result depends on
+ * the host's load; the busy case installs its own reading through the same core test seam.
+ *
  * MUTATION NOTES (each case FAILS if the named production rule is removed):
  *  - descriptors: adding a second action, changing a declared leg (the Windows leg is constrained, rung 1),
  *    or loading the wrong plugin fails the descriptor case.
@@ -40,6 +43,8 @@
  *  - shutdown: a shutdown that does not set the stop flag, an init that does not clear it, or a shell that
  *    does not hand the flag to the driver fails the shutdown case (the next search is not cancelled, or the
  *    one after a re-init still is).
+ *  - load: a shell that does not hand the driver the core load reading fails the busy case (the search runs)
+ *    and the quiet coverage checks (every signal reads unchecked).
  */
 #include <catch2/catch_test_macros.hpp>
 
@@ -221,6 +226,17 @@ Search search_all(const YuzuPluginDescriptor* d, Call call, std::size_t max_slic
     return s;
 }
 
+/// Every coverage row of a search whose worker ran under the quiet reading says nothing was busy or unchecked.
+void check_quiet_coverage(const std::vector<std::string>& rows) {
+    std::size_t seen = 0;
+    for (const auto& row : rows)
+        if (starts(row, "coverage|")) {
+            ++seen;
+            CHECK(row.ends_with("|load_busy=none|load_unchecked=none"));
+        }
+    CHECK(seen > 0);
+}
+
 /// A unit of the plan was searched: some volume row reads complete or partial (a refused mount reads
 /// not_searched and a nested firmlink row reads partial only from "/", which no fixture root is).
 bool fixture_was_searched(const Search& s) {
@@ -390,6 +406,7 @@ TEST_CASE("file_search plugin (Windows): a missing or malformed root answers one
         require_plugin_or_skip();
         return;
     }
+    const QuietDeviceLoad quiet_load;
     const auto check = [&](const Call& call, const std::string& token, const std::string& semantics_and_query) {
         const auto r = call.run(plugin->descriptor);
         INFO(token);
@@ -439,6 +456,7 @@ TEST_CASE("file_search plugin (Windows): one real search over a fixture finds th
         require_plugin_or_skip();
         return;
     }
+    const QuietDeviceLoad quiet_load;
     yuzu::agent::StandalonePluginContext pctx("file_search", {});
     REQUIRE(plugin->descriptor->init(pctx.get()) == 0);
     yuzu::test::ScopeExit shutdown_on_exit{[&] { plugin->descriptor->shutdown(pctx.get()); }};
@@ -515,6 +533,7 @@ TEST_CASE("file_search plugin (Windows): one real search over a fixture finds th
                                          [&](const std::string& r) { return starts(r, kind); });
         };
         CHECK(count_kind("extents|") == count_kind("match|"));
+        check_quiet_coverage(s.rows);
         CHECK(std::ranges::none_of(s.rows, [](const std::string& r) { return starts(r, "gap|"); }));
         CHECK(std::ranges::any_of(s.rows, [](const std::string& r) { return starts(r, "coverage|complete|"); }));
         CHECK(t[2] == "none");
@@ -548,6 +567,7 @@ TEST_CASE("file_search plugin (Windows): one real search over a fixture finds th
         CHECK(std::ranges::count_if(both.rows, [](const std::string& r) { return starts(r, "extents|"); }) == 2); // the controls only
         CHECK(std::ranges::none_of(both.rows, [](const std::string& r) { return starts(r, "gap|"); }));
         CHECK(std::ranges::any_of(both.rows, [](const std::string& r) { return starts(r, "coverage|complete|"); }));
+        check_quiet_coverage(both.rows);
         const auto both_trailer = split(captured_rows(both.last().captured).back());
         REQUIRE(both_trailer.size() == 7);
         CHECK(both_trailer[1] == "ok");
@@ -590,6 +610,7 @@ TEST_CASE("file_search plugin (Windows): the heartbeat totals count from this pr
         require_plugin_or_skip();
         return;
     }
+    const QuietDeviceLoad quiet_load;
     yuzu::test::TempDir dir_guard{"yuzu_test_fs_hb_"};
     std::error_code ec;
     fs::create_directories(dir_guard.path, ec);
@@ -609,6 +630,8 @@ TEST_CASE("file_search plugin (Windows): the heartbeat totals count from this pr
     write_file(fx.root / ("yuzu-fs-control-" + salt + "-1.bin"), "control");
     const auto r = Call{fx.root.string(), "yuzu-fs-control-" + salt + "-*.bin", "", ""}.run(plugin->descriptor);
     REQUIRE(r.rc == 0);
+    if (const Search one{{}, captured_rows(r.captured)}; fixture_was_searched(one))
+        check_quiet_coverage(one.rows);
     const auto slices = kv->get("file_search", "heartbeat.slices");
     REQUIRE(slices.has_value());
     CHECK(*slices == "1");
@@ -624,6 +647,7 @@ TEST_CASE("file_search plugin: a missing or malformed parameter answers one type
         require_plugin_or_skip();
         return;
     }
+    const QuietDeviceLoad quiet_load;
     const auto check = [&](const Call& call, const std::string& token, const std::string& semantics_and_query) {
         const auto r = call.run(plugin->descriptor);
         INFO(token);
@@ -654,6 +678,7 @@ TEST_CASE("file_search plugin: one real search over a fixture finds the controls
         require_plugin_or_skip();
         return;
     }
+    const QuietDeviceLoad quiet_load;
     yuzu::agent::StandalonePluginContext pctx("file_search", {});
     REQUIRE(plugin->descriptor->init(pctx.get()) == 0);
     yuzu::test::ScopeExit shutdown_on_exit{[&] { plugin->descriptor->shutdown(pctx.get()); }};
@@ -725,6 +750,7 @@ TEST_CASE("file_search plugin: one real search over a fixture finds the controls
         CHECK(std::ranges::any_of(s.rows, [](const std::string& r) { return starts(r, "coverage|complete|"); }));
         CHECK(t[2] == "none");
         CHECK(t[6] == "links_skipped=1"); // the planted link: counted, never followed
+        check_quiet_coverage(s.rows);
         CHECK(last.result_status == YUZU_RESULT_STATUS_OK);
         CHECK(last.result_completeness == YUZU_RESULT_COMPLETENESS_FULL);
     } else {
@@ -742,6 +768,7 @@ TEST_CASE("file_search plugin: the name rule of the OS decides whether a differe
         require_plugin_or_skip();
         return;
     }
+    const QuietDeviceLoad quiet_load;
     yuzu::agent::StandalonePluginContext pctx("file_search", {});
     REQUIRE(plugin->descriptor->init(pctx.get()) == 0);
 
@@ -763,6 +790,7 @@ TEST_CASE("file_search plugin: the name rule of the OS decides whether a differe
     if (!searched) {
         WARN("file_search name rule: the fixture's filesystem is not searched here; the spelling check is not made");
     } else {
+        check_quiet_coverage(s.rows);
 #if defined(__APPLE__)
         CHECK(found_paths(s) == std::vector<std::string>{(fx.root / on_disk).string()}); // NFC plus case folding
 #else
@@ -780,6 +808,7 @@ TEST_CASE("file_search plugin: a root that is a link is refused with its own tok
         require_plugin_or_skip();
         return;
     }
+    const QuietDeviceLoad quiet_load;
     yuzu::agent::StandalonePluginContext pctx("file_search", {});
     REQUIRE(plugin->descriptor->init(pctx.get()) == 0);
 
@@ -794,6 +823,7 @@ TEST_CASE("file_search plugin: a root that is a link is refused with its own tok
     if (!plain_searched) {
         WARN("file_search root check: the fixture's filesystem is not searched here; the link check is not reached");
     } else {
+        check_quiet_coverage(plain.rows);
         const auto r = Call{(fx.root / "lnk").string(), "yuzu-fs-control-link-*.bin", "", ""}.run(plugin->descriptor);
         const auto rows = captured_rows(r.captured);
         REQUIRE(rows.size() == 1);
@@ -836,6 +866,7 @@ TEST_CASE("file_search plugin: the heartbeat totals count from this process's st
         require_plugin_or_skip();
         return;
     }
+    const QuietDeviceLoad quiet_load;
     yuzu::test::TempDir dir_guard{"yuzu_test_fs_hb_"};
     std::error_code ec;
     fs::create_directories(dir_guard.path, ec);
@@ -857,6 +888,8 @@ TEST_CASE("file_search plugin: the heartbeat totals count from this process's st
     write_file(fx.root / ("yuzu-fs-control-" + salt + "-1.bin"), "control");
     const auto r = Call{fx.root.string(), "yuzu-fs-control-" + salt + "-*.bin", "", ""}.run(plugin->descriptor);
     REQUIRE(r.rc == 0);
+    if (const Search one{{}, captured_rows(r.captured)}; fixture_was_searched(one))
+        check_quiet_coverage(one.rows);
     // one real slice: its own count, digits, from zero (the 9 above is gone)
     const auto slices = kv->get("file_search", "heartbeat.slices");
     REQUIRE(slices.has_value());
@@ -867,6 +900,51 @@ TEST_CASE("file_search plugin: the heartbeat totals count from this process's st
 
 #endif // !_WIN32
 
+// After the pin cases, like every case that inits the plugin.
+TEST_CASE("file_search plugin: a busy device answers the device_busy trailer alone and counts no slice",
+          "[file_search][file_search_dispatcher][file_search_heartbeat]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    const QuietDeviceLoad quiet_load; // restores the real reading at the end of the case
+    yuzu::agent::detail::set_device_load_for_test(
+        [](yuzu::agent::DeviceLoadBaseline&) {
+            return yuzu::shared::DeviceLoadReading{100.0, 0.0, 0.0, {yuzu::shared::PowerSource::no_battery, -1}};
+        },
+        true);
+    yuzu::test::TempDir dir_guard{"yuzu_test_fs_busy_"};
+    std::error_code ec;
+    fs::create_directories(dir_guard.path, ec);
+    auto kv = yuzu::agent::KvStore::open(dir_guard.path / "kv_store.db");
+    REQUIRE(kv.has_value());
+    yuzu::agent::StandalonePluginContext pctx("file_search", {}, &*kv);
+    REQUIRE(plugin->descriptor->init(pctx.get()) == 0);
+    yuzu::test::ScopeExit shutdown_on_exit{[&] { plugin->descriptor->shutdown(pctx.get()); }};
+
+    Fixture fx{"yuzu_test_fs_disp_"};
+    const std::string salt = fx.root.filename().string();
+    write_file(fx.root / ("yuzu-fs-control-" + salt + "-1.bin"), "control");
+#if defined(_WIN32)
+    const bool searchable = volume_is_searchable(fx.root);
+#else
+    const bool searchable = filesystem_is_searchable(fx.root);
+#endif
+    if (!searchable) { // no volume to search means no worker, so no load check to refuse it
+        WARN("file_search busy device: the fixture's filesystem is not searched here; the refusal is not reached");
+        return;
+    }
+    const auto r = Call{fx.root.string(), "yuzu-fs-control-" + salt + "-*.bin", "", ""}.run(plugin->descriptor);
+    const auto rows = captured_rows(r.captured);
+    REQUIRE(rows.size() == 1);
+    CHECK(starts(rows[0], "search|busy|device_busy|"));
+    CHECK(r.rc == 0);
+    CHECK(r.result_status == YUZU_RESULT_STATUS_UNAVAILABLE);
+    CHECK(r.result_provenance == "file_search:device_busy");
+    CHECK_FALSE(kv->get("file_search", "heartbeat.slices").has_value());
+}
+
 // Runs after the pin and heartbeat cases on purpose: it inits the plugin twice. Wiring only: the driver's
 // handling of the flag is pinned in test_file_search_driver.cpp ("a stop request ends the slice cancelled").
 TEST_CASE("file_search plugin: shutdown ends the next search cancelled and the next init clears it",
@@ -876,6 +954,7 @@ TEST_CASE("file_search plugin: shutdown ends the next search cancelled and the n
         require_plugin_or_skip();
         return;
     }
+    const QuietDeviceLoad quiet_load;
     Fixture fx{"yuzu_test_fs_disp_"};
     const std::string salt = fx.root.filename().string();
     write_file(fx.root / ("yuzu-fs-control-" + salt + "-1.bin"), "control");
@@ -899,6 +978,8 @@ TEST_CASE("file_search plugin: shutdown ends the next search cancelled and the n
     const auto stopped_rows = captured_rows(stopped.captured);
     REQUIRE_FALSE(stopped_rows.empty());
     CHECK(starts(stopped_rows.back(), "search|failed|cancelled|"));
+    check_quiet_coverage(stopped_rows);
+    check_quiet_coverage(running.rows);
     CHECK(std::ranges::none_of(stopped_rows, [](const std::string& r) { return starts(r, "cursor|"); }));
 
     REQUIRE_FALSE(running.slices.empty());

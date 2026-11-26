@@ -71,7 +71,8 @@ static_assert(3 * (kMaxRootBytes + (fsr::kMaxPositionDepth + 1) * (fsr::kMaxName
                   kMaxMatchRowBytes,
               "a match row must fit kMaxMatchRowBytes for every path a walk can reach");
 
-/// Reserved for everything after the match rows: gap rows, volume rows, coverage, cursor, trailer.
+/// Reserved for everything after the match rows: gap rows, volume rows, coverage, cursor, trailer. The
+/// coverage row, its load columns included (under 80 bytes), and the trailer sit in the 1,024 bytes of slack.
 inline constexpr std::size_t kTailReserveBytes = 4u * 1024 * 1024;
 static_assert(fsr::kMaxGaps * (3 * kMaxGapPathBytes + 64) +
                       kMaxVolumes * (3 * kMaxVolumePathBytes + 3 * kMaxFstypeBytes + 128) +
@@ -213,7 +214,9 @@ struct MatchInfo {
 
 /// The slice's own outcome. `ok`: the slice ran (a cursor, if one is issued, continues the search);
 /// `invalid`: the request or cursor was refused before anything ran; `busy`: another search slice holds
-/// the agent's one slot; `failed`: the slice or the search ended without a result for the reason named.
+/// the agent's one slot (reason busy), or the device is busy (reason device_busy: nothing was searched, or
+/// the slice ended before any progress), and the same cursor is retried; `failed`: the slice or the search
+/// ended without a result for the reason named.
 enum class Status { ok, invalid, busy, failed };
 
 [[nodiscard]] constexpr const char* to_token(Status s) noexcept {

@@ -15,13 +15,17 @@
  *   5. the current volume is stalled (an abandoned worker is still blocked in it): emit it as stalled,
  *      count one gap and move on to the next volume without walking;
  *   6. otherwise run the unit's slice on a worker through the bounded runner (slice time + grace). The
- *      worker makes the unit's leg (the leg factory runs INSIDE the bound, never before it), on the first
- *      slice asks the leg what the root is (a link, a missing path, a file: `invalid` with that token, no
- *      walk), reads the unit's user roots once (only for a root that was not refused), then runs
- *      walk_ordered with the match visitor. So no leg code and no profile read runs before the cursor is
+ *      worker first checks the device's load (file_search_load.hpp; one measuring window when the first
+ *      reading has no rates): a busy device returns at once, before any leg code. Then it makes the unit's
+ *      leg (the leg factory runs INSIDE the bound, never before it), on the first slice asks the leg what the
+ *      root is (a link, a missing path, a file: `invalid` with that token, no walk), reads the unit's user
+ *      roots once (only for a root that was not refused), then runs walk_ordered with the match visitor, the
+ *      pacer reading the load as it goes: a busy device is walked more slowly, and one that stays busy ends
+ *      the walk, resume descent included. So no leg code and no profile read runs before the cursor is
  *      authenticated, the slot is taken and the worker is running;
- *   7. on the pool thread: record the slice, build the next cursor (only after the transition validator
- *      accepts it), the rows and the verdict.
+ *   7. on the pool thread: keep the worker's load latches, answer device busy for a refused start or an early
+ *      end with no progress (no stall or slice is recorded), else record the slice, build the next cursor
+ *      (only after the transition validator accepts it), the rows and the verdict.
  *
  * ONE VOLUME PER SLICE. A slice never mixes volumes: every state write and every row is made by the pool
  * thread, and a stalled volume cannot hold up the rest.
@@ -34,8 +38,11 @@
  *
  * ROWS. Matches and their extents rows first, then the coverage block (volume, gap, gaps_dropped,
  * volumes_dropped, coverage rows), the cursor row when one is issued, and last the one `search` trailer. An
- * invalid or busy answer is the trailer alone. An empty answer is therefore never confusable with a failed
- * or partial one: the trailer says which, and the coverage row says whether it is complete.
+ * invalid or busy answer is the trailer alone (busy: the slot is taken, or the device is busy,
+ * `search|busy|device_busy`, retried with the same cursor). An empty answer is therefore never confusable
+ * with a failed or partial one: the trailer says which, and the coverage row says whether it is complete.
+ * The coverage row also says which load signals read busy and which could not be read: what the slice's
+ * worker reported, or none and all where no worker result exists.
  *
  * THE VERDICT lives in the coverage row, cumulative across slices through the cursor's prior_gaps, and
  * reads partial for anything not searched: a refused mount (counted once, on the first slice, and again only
@@ -92,6 +99,8 @@ namespace yuzu::file_search {
     e.slices = c.sequence >= (std::numeric_limits<std::uint32_t>::max)() ? (std::numeric_limits<std::uint32_t>::max)()
                                                                           : static_cast<std::uint32_t>(c.sequence + 1);
     e.volumes_dropped = plan.volumes_dropped;
+    e.load_busy = fsr::load_signals_token(0); // no load reading until a worker reports one
+    e.load_unchecked = fsr::load_signals_token(fsr::kLoadAll);
     return e;
 }
 
@@ -106,6 +115,7 @@ struct WorkResult {
     std::vector<fsr::Gap> gaps;    // gaps the visitor found: an unevaluable name, a match cap
     std::size_t gaps_dropped{0};
     bool cancelled{false};         // the stop flag ended the walk
+    fsr::LoadReport load;          // the slice's device load check
 };
 
 /// Everything the driver needs, as references that live as long as the call.
@@ -117,6 +127,8 @@ struct Boundaries {
     /// The profile directories of a unit's volume that the built-in user-directory rule does not reach, as
     /// labels in the unit's namespace. Called on the slice's worker; unset reads none.
     std::function<std::vector<std::string>(const Unit&)> read_user_roots{};
+    /// Makes the slice's device load reader. Called on the slice's worker; unset = no load check.
+    std::function<fsr::LoadReader()> make_load_reader{};
     BoundedRunner<WorkResult> run_bounded{};
     std::function<fsr::Clock::time_point()> now{};
     std::function<void(std::chrono::milliseconds)> sleep{};
@@ -145,6 +157,7 @@ struct SliceResult {
     std::string cursor;            // the next cursor's token; empty when the search is over or retried
     std::string query;             // query_prefix(): names the search in a log line
     SliceCounters counters;
+    fsr::LoadReport load; // the worker's load check; untouched where no worker result exists
 };
 
 namespace driver_detail {
@@ -154,6 +167,8 @@ struct WorkInput {
     LegFactory make_leg; // called on the worker, inside the bound
     Unit unit;
     std::function<std::vector<std::string>(const Unit&)> read_user_roots; // likewise; may be empty
+    std::function<fsr::LoadReader()> make_load_reader;                   // likewise; may be empty
+    fsr::LoadSignals load_latched{0}; // the signals busy at the last judgement, by value
     fsr::Pattern pattern;
     fsr::Kinds kinds{fsr::Kinds::files};
     std::string search_root;
@@ -223,6 +238,12 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
     WorkResult out;
     const DoneOnExit done{in.done};
     try {
+        fsr::LoadTracker load(in.limits.load, in.make_load_reader ? in.make_load_reader() : fsr::LoadReader{},
+                              in.load_latched);
+        const bool refused = load.precheck(in.sleep);
+        out.load = load.report(); // so every later return, a refused root included, carries it
+        if (refused)
+            return out;
         const UnitLeg leg = in.make_leg(in.unit);
         if (in.check_root) {
             switch (leg.root_state(in.search_root)) {
@@ -244,7 +265,7 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
         const std::vector<std::string> user_roots =
             in.read_user_roots ? in.read_user_roots(in.unit) : std::vector<std::string>{};
 
-        fsr::SliceGovernor gov(in.limits, {in.now, in.sleep});
+        fsr::SliceGovernor gov(in.limits, {in.now, in.sleep}, &load);
         ci::FsOps ops = leg.ops;
         ops.now = in.now; // one clock for the governor's deadline and the walk's reads of it
         // A resumed slice re-lists every ancestor of its resume point before it visits an entry, and
@@ -323,14 +344,16 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
             return true;
         };
         // Full once one more match with its extents might not fit the budget: the walker's second row cap,
-        // so the slice ends BEFORE a row would overflow and never drops one.
+        // so the slice ends BEFORE a row would overflow and never drops one. Also true on a stop request and
+        // once the device has stayed busy; the walker asks it before every entry and every listing.
         const std::function<bool()> rows_full = [&] {
-            return !budget.fits(2 * kMaxMatchRowBytes, 0) || (in.stop && in.stop());
+            return !budget.fits(2 * kMaxMatchRowBytes, 0) || (in.stop && in.stop()) || gov.yield_due();
         };
 
         out.walk = ci::walk_ordered(in.walk_root, in.resume, in.walk, ops, gov.deadline(), visit,
                                     ci::kMaxOrderedRetainedBytes, rows_full);
         out.cancelled = in.stop && in.stop();
+        out.load = load.report();
     } catch (...) {
         out = WorkResult{};
         out.threw = true;
@@ -531,6 +554,8 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
     WorkInput work{.make_leg = b.make_leg,
                    .unit = unit,
                    .read_user_roots = b.read_user_roots,
+                   .make_load_reader = b.make_load_reader,
+                   .load_latched = b.state.load_latched(),
                    .pattern = req.query.pattern,
                    .kinds = req.query.kinds,
                    .search_root = req.query.root,
@@ -582,6 +607,16 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
         return no_result(Fault::internal_error);
     WorkResult& w = *ran.value;
 
+    // Every answer built from a worker's result carries what that worker checked.
+    b.state.set_load_latched(w.load.latched);
+    out.load = w.load;
+    env.load_busy = fsr::load_signals_token(w.load.busy);
+    env.load_unchecked = fsr::load_signals_token(w.load.unchecked);
+    // Device busy: the trailer alone, no cursor, nothing recorded or counted, so the same cursor is retried.
+    const auto device_busy = [&] { return bare(Status::busy, fsr::to_token(fsr::Reason::device_busy)); };
+    if (w.load.refused)
+        return device_busy();
+
     if (w.root_error)
         return bare(Status::invalid, to_token(*w.root_error));
 
@@ -604,10 +639,14 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
                         res.stats.links_skipped);
     }
 
+    const bool yielded = w.load.yielded && !complete; // the device stayed busy and the walk ended early
+    if (yielded && !res.advanced && !res.restarted)
+        return device_busy(); // no progress: not a stall
+
     fsr::GovernorState gov = fsr::record_slice(b.state.carried(lineage), b.limits, res.advanced, res.restarted,
                                                inner.generation);
     b.state.store(lineage, gov);
-    if (!complete)
+    if (!complete && !yielded)
         counters.budget_stops = 1;
 
     if (complete) {
@@ -616,6 +655,8 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
     } else {
         vol.state = fsr::VolumeState::partial;
         vol.reason = reason_for(res.stop, gov.health);
+        if (yielded && gov.health == fsr::Health::ok)
+            vol.reason = fsr::Reason::device_busy;
     }
 
     NextCursor next = std::unexpected(CursorEnd{to_token(Fault::internal_error)});

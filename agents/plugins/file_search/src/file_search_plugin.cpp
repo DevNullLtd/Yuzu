@@ -151,12 +151,20 @@ void publish_heartbeat(const fs_plugin::SliceCounters& c) {
 
 /// One WARN per slice that ended without a result (the query prefix and the reason: never a path or a
 /// pattern), one INFO per slice that stopped at a budget. A retryable slice logs here too: the search goes on
-/// from the same cursor, and the reason says which kind it was.
+/// from the same cursor, and the reason says which kind it was. One INFO more for a slice the device load
+/// check refused, ended early or slowed: the signals and the values of the last reading judged busy.
 void log_slice(const fs_plugin::SliceResult& r) {
     if (r.status == fs_plugin::Status::failed)
         spdlog::warn("file_search: search {} slice failed: {}", r.query, r.reason);
     else if (r.counters.budget_stops != 0)
         spdlog::info("file_search: search {} slice stopped at a budget: {}", r.query, r.reason);
+    if (r.load.refused || r.load.yielded || r.load.busy != 0)
+        spdlog::info("file_search: search {} device busy, {}: {} ({})", r.query,
+                     r.load.refused   ? "not started"
+                     : r.load.yielded ? "slice ended early"
+                                      : "slice slowed",
+                     fs_plugin::fsr::load_signals_token(r.load.last_busy),
+                     fs_plugin::fsr::load_reading_text(r.load.last_busy_reading));
 }
 
 void after_slice(const fs_plugin::SliceResult& r) {

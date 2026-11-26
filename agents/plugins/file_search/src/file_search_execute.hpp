@@ -13,7 +13,7 @@
  * other answer is the slice's rows, written as the driver made them (the pool thread writes all rows), a
  * typed status and 0:
  *   ok      OK, and FULL when this slice ended the search with a complete verdict, else PARTIAL
- *   busy    UNAVAILABLE, provenance file_search:busy
+ *   busy    UNAVAILABLE, provenance file_search:busy or file_search:device_busy
  *   invalid UNAVAILABLE, provenance file_search:<reason>  (returns 1)
  *   failed  UNAVAILABLE, provenance file_search:<reason>
  * The status is a coarse summary for the host; the trailer and the coverage row are the answer.
