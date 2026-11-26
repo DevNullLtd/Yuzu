@@ -1,7 +1,8 @@
 /**
  * test_hardware_disks_win.cpp — the portable half of the Windows `disks` leg
- * (hardware_disks_win.hpp): bus and media tokens, the row, the in-flight token, and the bounded
- * drive probe with a fake device read.
+ * (hardware_disks_win.hpp): bus and media tokens, the row, the in-flight token, the bounded drive
+ * probe with a fake device read, and the written answer (rows and typed status), read back from the
+ * agent's own command context through LocalDispatcher.
  *
  * Portable: bus types are plain integers (the plugin static_asserts them against the SDK enum), so
  * these run on every host.
@@ -10,17 +11,24 @@
 #include "hardware_disks_win.hpp"
 
 #include "disk_actions_legs.hpp" // the sibling bus mapping this one must agree with
+#include "local_dispatcher.hpp"  // yuzu::agent::LocalDispatcher (a real CommandContext)
 #include "test_helpers.hpp"
+
+#include <yuzu/plugin.h>
 
 #include <catch2/catch_test_macros.hpp>
 
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <future>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -47,6 +55,45 @@ auto answering(std::shared_ptr<std::atomic<int>> calls) {
 bool slots_released(int baseline) {
     return yuzu::test::spin_until(
         [baseline] { return g_outstanding_bounded_calls.load() <= baseline; }, 10s);
+}
+
+/// What one dispatched call wrote, as the host captured it.
+struct Emitted {
+    int rc = -1;
+    std::vector<std::string> rows;
+    YuzuResultStatus status = YUZU_RESULT_STATUS_UNDECLARED;
+    YuzuResultCompleteness completeness = YUZU_RESULT_COMPLETENESS_UNKNOWN;
+    std::string provenance;
+};
+
+/// The call under test: a descriptor's execute hook is a C function pointer and takes no capture.
+const std::function<void(yuzu::CommandContext&)>* g_call = nullptr;
+
+int execute_call(YuzuCommandContext* raw, const char*, const YuzuParam*, std::size_t) {
+    yuzu::CommandContext ctx{raw};
+    (*g_call)(ctx);
+    return 0;
+}
+
+/// emit_disks on a real command context.
+template <class ReadDrive>
+Emitted dispatch_emit(const std::vector<WmiDisk>& disks, std::atomic<bool>& in_flight,
+                      ReadDrive read_drive) {
+    const std::function<void(yuzu::CommandContext&)> call = [&](yuzu::CommandContext& ctx) {
+        emit_disks(ctx, disks, in_flight, kLimit, kNeverHit, read_drive);
+    };
+    g_call = &call;
+    yuzu::test::ScopeExit reset{[] { g_call = nullptr; }};
+    YuzuPluginDescriptor descriptor{};
+    descriptor.execute = &execute_call;
+    yuzu::agent::LocalDispatcher dispatcher;
+    const auto result = dispatcher.run(&descriptor, "disks");
+    Emitted out{result.rc, {}, result.result_status, result.result_completeness,
+                result.result_provenance};
+    std::istringstream lines(result.captured);
+    for (std::string line; std::getline(lines, line);)
+        out.rows.push_back(line);
+    return out;
 }
 
 } // namespace
@@ -222,4 +269,76 @@ TEST_CASE("hardware disks: a read that throws answers as not completed and frees
     CHECK_FALSE(probe.identities[0]);
     CHECK_FALSE(flag.load());
     CHECK(slots_released(baseline));
+}
+
+TEST_CASE("hardware disks: a busy probe writes every row and declares the answer constrained",
+          "[hardware][disks][windows]") {
+    std::atomic<bool> flag{true}; // an earlier probe has not returned, so no worker starts
+    auto calls = std::make_shared<std::atomic<int>>(0);
+    const auto out = dispatch_emit({{0u, "Fixed Disk", 953, "Fixed hard disk media"},
+                                    {1u, "Stick", 7, "Removable Media"}},
+                                   flag, answering(calls));
+    CHECK(out.rc == 0);
+    CHECK(out.rows == std::vector<std::string>{"disk|0|Fixed Disk|953|unknown|unknown",
+                                               "disk|1|Stick|7|Removable|unknown"});
+    CHECK(out.status == YUZU_RESULT_STATUS_CONSTRAINED);
+    CHECK(out.completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
+    CHECK(out.provenance == "windows:disks:probe_busy");
+    CHECK(calls->load() == 0);
+    CHECK(flag.load()); // still the earlier probe's
+}
+
+TEST_CASE("hardware disks: a read that throws writes the row and declares the probe not completed",
+          "[hardware][disks][windows]") {
+    static std::atomic<bool> flag{false}; // static: a parked worker can outlive a failed case
+    const int baseline = g_outstanding_bounded_calls.load();
+    const auto out = dispatch_emit({{0u, "Fixed Disk", 953, "Fixed hard disk media"}}, flag,
+                                   [](std::uint32_t) -> std::optional<DiskIdentity> {
+                                       throw std::runtime_error("drive read failed");
+                                   });
+    CHECK(out.rc == 0);
+    CHECK(out.rows == std::vector<std::string>{"disk|0|Fixed Disk|953|unknown|unknown"});
+    CHECK(out.status == YUZU_RESULT_STATUS_CONSTRAINED);
+    CHECK(out.completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
+    CHECK(out.provenance == "windows:disks:probe_timeout");
+    CHECK(slots_released(baseline));
+}
+
+TEST_CASE("hardware disks: a completed probe writes one row per disk and declares no status",
+          "[hardware][disks][windows]") {
+    static std::atomic<bool> flag{false}; // static: a parked worker can outlive a failed case
+    const int baseline = g_outstanding_bounded_calls.load();
+    auto asked = std::make_shared<std::vector<std::uint32_t>>(); // read after completion only
+    const auto out =
+        dispatch_emit({{2u, "Answers", 953, "Fixed hard disk media"},
+                       {3u, "Silent", 931, "Fixed hard disk media"},
+                       {std::nullopt, "No Index", 7, "Fixed hard disk media"}},
+                      flag, [asked](std::uint32_t index) -> std::optional<DiskIdentity> {
+                          asked->push_back(index);
+                          if (index == 3)
+                              return std::nullopt; // this drive would not open or answer
+                          return DiskIdentity{17, false};
+                      });
+    CHECK(out.rc == 0);
+    CHECK(out.rows == std::vector<std::string>{"disk|2|Answers|953|SSD|nvme",
+                                               "disk|3|Silent|931|unknown|unknown",
+                                               "disk|0|No Index|7|unknown|unknown"});
+    CHECK(out.status == YUZU_RESULT_STATUS_UNDECLARED);
+    CHECK(out.completeness == YUZU_RESULT_COMPLETENESS_UNKNOWN);
+    CHECK(out.provenance.empty());
+    CHECK(*asked == std::vector<std::uint32_t>{2, 3}); // never drive 0 for the row with no index
+    CHECK(slots_released(baseline));
+}
+
+TEST_CASE("hardware disks: no WMI rows writes the sentinel row only",
+          "[hardware][disks][windows]") {
+    std::atomic<bool> flag{false};
+    auto calls = std::make_shared<std::atomic<int>>(0);
+    const auto out = dispatch_emit({}, flag, answering(calls));
+    CHECK(out.rc == 0);
+    CHECK(out.rows == std::vector<std::string>{"disk|0|unknown|0|unknown|unknown"});
+    CHECK(out.status == YUZU_RESULT_STATUS_UNDECLARED);
+    CHECK(out.completeness == YUZU_RESULT_COMPLETENESS_UNKNOWN);
+    CHECK(out.provenance.empty());
+    CHECK(calls->load() == 0);
 }

@@ -3,7 +3,8 @@
  * its three per-OS leg TUs.
  *
  * Holds (a) the per-OS entry-point declarations, (b) the pure row formatters,
- * and (c) the degradation reporters. Modelled on
+ * (c) the degradation reporters, and (d) the pure Windows input mappers (a
+ * STORAGE_BUS_TYPE value to Bus, a seek-penalty answer to Media). Modelled on
  * filesystem_posture_legs.hpp, which is the most recent plugin to establish
  * this shape.
  *

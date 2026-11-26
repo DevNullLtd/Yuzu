@@ -849,7 +849,7 @@
           "values": null
         },
         {
-          "description": "Bus/interface label. Windows asks the storage device for its bus (the same tokens as disk_actions.smart for the buses that action names) and reads \"unknown\" when the drive cannot be opened or queried or its index is 64 or more; macOS reports \"NVMe\"/\"SATA\"; Linux infers a transport from the /sys/block symlink target. Values: nvme, sata, usb, sas, virtual, scsi, raid, iscsi, sd, mmc, spaces, or unknown (Windows); NVMe or SATA (macOS); nvme, usb, virtio, mmc, sata, scsi, or unknown (Linux).",
+          "description": "Bus/interface label. Windows asks the storage device for its bus (the same tokens as disk_actions.smart for the buses that action names) and reads \"unknown\" when the drive was not read: it cannot be opened or queried, it has no index or an index of 64 or more, or the read of all drives did not complete (the result is then constrained); macOS reports \"NVMe\"/\"SATA\"; Linux infers a transport from the /sys/block symlink target. Values: nvme, sata, usb, sas, virtual, scsi, raid, iscsi, sd, mmc, spaces, or unknown (Windows); NVMe or SATA (macOS); nvme, usb, virtio, mmc, sata, scsi, or unknown (Linux).",
           "example": "nvme",
           "name": "interface",
           "platforms": [

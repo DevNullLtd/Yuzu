@@ -87,7 +87,7 @@
 #include <win_storage_identity.hpp>  // zero-access PhysicalDrive open + storage property read
 #include <win_thread_error_mode.hpp> // thread-scoped error mode for that read
 
-#include "hardware_disks_win.hpp" // the disks row, its tokens and the bounded drive probe
+#include "hardware_disks_win.hpp" // the disks rows, the bounded drive probe and the written answer
 #endif
 
 namespace {
@@ -669,6 +669,9 @@ static_assert(windisk::bus_token(BusTypeVirtual) == "virtual");
 static_assert(windisk::bus_token(BusTypeFileBackedVirtual) == "virtual");
 static_assert(windisk::bus_token(BusTypeSpaces) == "spaces");
 static_assert(windisk::bus_token(BusTypeNvme) == "nvme");
+static_assert(yuzu::win::kMaxPhysicalDrives == 64,
+              "agents/plugins/hardware/README.md and content/definitions/hardware.yaml state this "
+              "limit; change them with it");
 
 // Bus and seek penalty of \\.\PhysicalDrive<index>; nullopt when it cannot be opened or queried.
 // Runs on probe_drives' worker thread, so the error mode is set here, and owns the handle it opens.
@@ -755,47 +758,20 @@ int do_disks(yuzu::CommandContext& ctx) {
     }
 
 #elif defined(_WIN32)
-    struct WmiDisk {
-        std::uint32_t index;
-        std::string model;
-        std::uint64_t size_gb;
-        std::string media_type;
-    };
-    std::vector<WmiDisk> disks;
-    std::vector<std::optional<std::uint32_t>> probe_indices;
+    std::vector<windisk::WmiDisk> disks;
     wmi_query(L"SELECT Index, Model, Size, MediaType FROM Win32_DiskDrive",
               [&](const wmi::WmiRow& row) {
-                  const auto idx = wmi_row_uint32(row, "Index");
-                  disks.push_back({idx, wmi_row_string(row, "Model"),
+                  disks.push_back({wmi_row_has(row, "Index")
+                                       ? std::optional{wmi_row_uint32(row, "Index")}
+                                       : std::nullopt,
+                                   wmi_row_string(row, "Model"),
                                    wmi_row_uint64(row, "Size") / (1024ULL * 1024 * 1024),
                                    wmi_row_string(row, "MediaType")});
-                  // A row with no Index prints 0 but is not probed (drive 0 is not it).
-                  probe_indices.push_back(wmi_row_has(row, "Index") ? std::optional{idx}
-                                                                    : std::nullopt);
               });
-    // Deliberate #3404 divergence from silent-gap-on-empty -- see wmi_query()'s
-    // doc comment above.
-    if (disks.empty()) {
-        ctx.write_output("disk|0|unknown|0|unknown|unknown");
-    } else {
-        static std::atomic<bool> probe_in_flight{false};
-        const auto probe =
-            windisk::probe_drives(probe_in_flight, std::move(probe_indices),
-                                  static_cast<std::uint32_t>(yuzu::win::kMaxPhysicalDrives),
-                                  std::chrono::seconds{5}, read_drive_identity);
-        if (!probe.gap.empty()) {
-            // The rows are still written and rc stays 0: a failing rc skips the whole device
-            // record cycle (sync_source_device_ci.cpp).
-            spdlog::warn("hardware: disk bus and media unread ({})", probe.gap);
-            ctx.set_result_status(YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL,
-                                  probe.gap);
-        }
-        for (std::size_t i = 0; i < disks.size(); ++i) {
-            const auto& d = disks[i];
-            ctx.write_output(windisk::format_disk_row(d.index, d.model, d.size_gb, d.media_type,
-                                                      probe.identities[i]));
-        }
-    }
+    static std::atomic<bool> probe_in_flight{false};
+    windisk::emit_disks(ctx, disks, probe_in_flight,
+                        static_cast<std::uint32_t>(yuzu::win::kMaxPhysicalDrives),
+                        std::chrono::seconds{5}, read_drive_identity);
 
 #else
     ctx.write_output("disk|0|unknown|0|unknown|unknown");

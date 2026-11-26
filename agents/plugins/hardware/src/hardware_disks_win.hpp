@@ -3,13 +3,18 @@
  *
  * The bus and the media type come from the storage device (agents/shared/win_storage_identity.hpp),
  * never from the WMI storage-stack label, which reads SCSI for an NVMe drive. This header turns the
- * raw facts into row tokens and runs the bounded drive probe with the device read injected; it
- * takes integers, so every host's unit suite compiles and tests it. hardware_plugin.cpp supplies
- * the read and static_asserts the integers against the SDK's STORAGE_BUS_TYPE.
+ * raw facts into row tokens, runs the bounded drive probe with the device read injected, and writes
+ * the answer (rows and typed status) to the command context; it takes integers, so every host's
+ * unit suite compiles and tests it. hardware_plugin.cpp supplies the WMI rows and the read and
+ * static_asserts the integers against the SDK's STORAGE_BUS_TYPE.
  */
 #pragma once
 
 #include <bounded_wait.hpp>
+
+#include <yuzu/plugin.hpp>
+
+#include <spdlog/spdlog.h>
 
 #include <atomic>
 #include <chrono>
@@ -62,7 +67,7 @@ constexpr std::string_view media_token(std::optional<bool> seek_penalty,
     return *seek_penalty ? "HDD" : "SSD";
 }
 
-/// `disk|idx|model|size_gb|media|interface`. nullopt = the drive was not read.
+/// `disk|idx|model|size_gb|media|interface`. nullopt = no answer is kept for the drive.
 inline std::string format_disk_row(std::uint32_t index, std::string_view model,
                                    std::uint64_t size_gb, std::string_view wmi_media_type,
                                    const std::optional<DiskIdentity>& id) {
@@ -83,9 +88,10 @@ using InFlightToken = std::unique_ptr<std::atomic<bool>, ClearFlag>;
     return InFlightToken{flag.exchange(true) ? nullptr : &flag};
 }
 
-/// One probe's answer. `identities` has one entry per index asked (nullopt: that drive was not
-/// read). `gap` is empty when the probe completed; otherwise no drive was read and it is the reason
-/// token for the result status.
+/// One probe's answer. `identities` has one entry per index asked; nullopt means no answer is kept
+/// for that drive. `gap` is empty when the probe completed. When it is set no answer is kept at all
+/// (a timed-out worker may have read some drives; those answers are discarded), and it is the
+/// reason token for the result status.
 struct ProbeResult {
     std::vector<std::optional<DiskIdentity>> identities;
     std::string_view gap;
@@ -124,6 +130,45 @@ ProbeResult probe_drives(std::atomic<bool>& in_flight,
     return {unread, probed.status == yuzu::shared::BoundedCallStatus::Rejected
                         ? "windows:disks:probe_rejected"
                         : "windows:disks:probe_timeout"}; // also a read that threw
+}
+
+/// One Win32_DiskDrive row. A row with no Index prints 0 and is not read (drive 0 is not it).
+struct WmiDisk {
+    std::optional<std::uint32_t> index;
+    std::string model;
+    std::uint64_t size_gb{0};
+    std::string media_type;
+};
+
+/// The whole answer of one `disks` call: the sentinel row when WMI gave none, otherwise the bounded
+/// drive probe, the typed status when it did not complete, and one row per disk.
+template <class ReadDrive>
+void emit_disks(yuzu::CommandContext& ctx, const std::vector<WmiDisk>& disks,
+                std::atomic<bool>& in_flight, std::uint32_t limit,
+                std::chrono::milliseconds timeout, ReadDrive read_drive) {
+    // Deliberate #3404 divergence from silent-gap-on-empty -- see wmi_query() in
+    // hardware_plugin.cpp.
+    if (disks.empty()) {
+        ctx.write_output("disk|0|unknown|0|unknown|unknown");
+        return;
+    }
+    std::vector<std::optional<std::uint32_t>> indices;
+    for (const auto& d : disks)
+        indices.push_back(d.index);
+    const auto probe =
+        probe_drives(in_flight, std::move(indices), limit, timeout, std::move(read_drive));
+    if (!probe.gap.empty()) {
+        // The rows are still written and rc stays 0: a failing rc skips the whole device record
+        // cycle (sync_source_device_ci.cpp).
+        spdlog::warn("hardware: disk bus and media unread ({})", probe.gap);
+        ctx.set_result_status(YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL,
+                              probe.gap);
+    }
+    for (std::size_t i = 0; i < disks.size(); ++i) {
+        const auto& d = disks[i];
+        ctx.write_output(format_disk_row(d.index.value_or(0), d.model, d.size_gb, d.media_type,
+                                         probe.identities[i]));
+    }
 }
 
 } // namespace yuzu::hardware::windisk
