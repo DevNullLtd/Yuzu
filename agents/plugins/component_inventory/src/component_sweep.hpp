@@ -108,6 +108,8 @@ struct SweepLimits {
     std::size_t max_entries{400000};
     std::size_t max_dir_entries{50000};
     std::size_t max_rows{20000};
+    // With the status rows, 3 MiB fits the software sync's 3.5 MiB capture cap; a caller on
+    // LocalDispatcher's 2 MiB default sees `truncated` on a dense host.
     std::size_t max_output_bytes{3u * 1024 * 1024};
 };
 static_assert(SweepLimits{}.max_wall == WalkLimits{}.max_wall &&

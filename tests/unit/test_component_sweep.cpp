@@ -10,9 +10,8 @@
  *  - one budget: counting an entry once per kind, or a counter per kind, fails the entry-budget
  * case.
  *  - call-level stop: taking the sweep row's cause from a kind's stop fails the call-level case.
- *  - listing cap: passing max_dir_entries whatever the budget holds fails the recorded caps;
- * recording dir_truncated for a short cut, or not tripping on one that did not run out, fails the
- * cut cases.
+ *  - listing cap: asking a listing for fewer than max_dir_entries names because the entry budget is
+ *    nearly spent fails the recorded caps.
  *  - pending work: recording a shared cause on every kind fails the finished-root assertion.
  *  - deadline in a reader: reading through the unbounded filesystem fails the recorded-reads case;
  *    keeping the rows of a candidate whose reader returned late fails the dropped-row cases.
@@ -390,7 +389,7 @@ TEST_CASE("sweep: the call's stop is reported whatever a kind recorded first",
           "linux:component_inventory:" + cause + ",linux:component_inventory:dir_unreadable");
 }
 
-TEST_CASE("sweep: a listing is asked for no more names than the budget can pay for, plus one",
+TEST_CASE("sweep: every listing is asked at the per-directory cap, whatever the entry budget holds",
           "[runtime][component_sweep][component_inventory]") {
     MemTree tree;
     tree.add_dir("/r/big");
@@ -407,51 +406,33 @@ TEST_CASE("sweep: a listing is asked for no more names than the budget can pay f
     const std::vector<std::string> roots{"/r"};
     WalkLimits limits;
 
+    const std::size_t full = limits.max_dir_entries;
+    using Caps = std::vector<std::pair<std::string, std::size_t>>;
+
     limits.max_entries = 2 + 40;
     const auto cut = walk(roots, limits, fs, tree.clock + 1h);
-    CHECK(cut.stop == Stop::budget_entries); // never dir_truncated
+    CHECK(cut.stop == Stop::budget_entries);
     CHECK(cut.stats.entries == 42);
-    CHECK(caps == std::vector<std::pair<std::string, std::size_t>>{{"/r", 43}, {"/r/big", 41}});
+    CHECK(caps == Caps{{"/r", full}, {"/r/big", full}});
 
     caps.clear();
     limits.max_entries = 2 + 100; // used up exactly by /r/big
     const auto spent = walk(roots, limits, fs, tree.clock + 1h);
     CHECK(spent.stop == Stop::budget_entries);
     CHECK(spent.stats.entries == 102);
-    REQUIRE(caps.size() == 3);
-    CHECK(caps[2] == std::pair<std::string, std::size_t>{"/r/next", 1});
+    CHECK(caps == Caps{{"/r", full}, {"/r/big", full}, {"/r/next", full}});
 }
 
-TEST_CASE(
-    "sweep: a cut at the per-directory cap is dir_truncated; a smaller cut is the entry budget",
-    "[runtime][component_sweep][component_inventory]") {
+TEST_CASE("sweep: a cut at the per-directory cap is dir_truncated",
+          "[runtime][component_sweep][component_inventory]") {
     MemTree tree;
     for (int i = 0; i < 5; ++i)
         tree.add_file("/r/f" + std::to_string(i), "x");
     SweepLimits limits;
-    SECTION("cut at max_dir_entries") {
-        limits.max_dir_entries = 3;
-        const auto r = run(tree, {{{"/r"}, {}, {}, {}}}, limits);
-        CHECK(r.kinds[kJava].res.stop == Stop::dir_truncated);
-        CHECK(r.shared_stop == Stop::complete);
-    }
-    SECTION("cut below it by names the walk does not count") {
-        FsOps fs = tree.ops();
-        fs.list = [](const std::string&, std::size_t) {
-            ListResult l;
-            l.entries = {{".", DirEntry::Type::dir},
-                         {"..", DirEntry::Type::dir},
-                         {"a", DirEntry::Type::file}};
-            l.truncated = true;
-            return l;
-        };
-        const std::vector<std::string> roots{"/r"};
-        WalkLimits l;
-        l.max_entries = 10;
-        const auto r = walk(roots, l, fs, tree.clock + 1h);
-        CHECK(r.stats.entries == 1);
-        CHECK(r.stop == Stop::budget_entries);
-    }
+    limits.max_dir_entries = 3;
+    const auto r = run(tree, {{{"/r"}, {}, {}, {}}}, limits);
+    CHECK(r.kinds[kJava].res.stop == Stop::dir_truncated);
+    CHECK(r.shared_stop == Stop::complete);
 }
 
 TEST_CASE("sweep: depth is per kind from its own root, and so is the anchor",

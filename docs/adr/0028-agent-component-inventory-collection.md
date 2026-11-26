@@ -1700,11 +1700,7 @@ every kind that still had work; a kind whose roots were all walked stays complet
 open or file read starts after the deadline, and a candidate still being read when it passes gives no
 row.
 
-**What changed for the on-demand actions.** One corner: a listing is now asked for no more names than
-the entry budget has left, plus one, so a directory over 50,000 entries met when the budget cannot
-cover them answers `budget_entries` where it answered `dir_truncated`. For the same reason, in the
-directory where the budget runs out, which names are examined now follows the filesystem's own listing
-order.
+The on-demand actions (`scan`, `native`, `python` and `node`) are unchanged.
 
 **Hard stops and what is not measured.** The 45 seconds are a budget checked between calls, not a hard
 stop: one blocked listing or read is not interrupted. The hard per-cycle stop is the caller's bounded

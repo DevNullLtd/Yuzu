@@ -460,9 +460,8 @@ using DirBatchSource = std::function<std::optional<std::span<const std::byte>>()
 
 /// The whole listing from a batch source, in the shape component_fs_posix.cpp returns: entries sorted
 /// by name (so the scan-wide caps cut the same rows on the same tree, whatever order the volume
-/// answers in, except that a cut listing holds the first `cap` records answered), `truncated` when a
-/// record existed past `cap`, and `error` with no entries when the source failed or a batch was
-/// malformed: a half-read directory is never an answer.
+/// answers in), `truncated` when a record existed past `cap`, and `error` with no entries when the
+/// source failed or a batch was malformed: a half-read directory is never an answer.
 [[nodiscard]] inline ListResult list_from_batches(const DirBatchSource& next_batch, std::size_t cap) {
     ListResult out;
     for (;;) {

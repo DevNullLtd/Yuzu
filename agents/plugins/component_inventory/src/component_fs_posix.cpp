@@ -224,8 +224,8 @@ public:
         }
         // Sorting makes the order the walk consumes a listing independent of readdir order, so the
         // scan-wide caps (entry budget, row quotas) cut the same rows on the same tree. It runs after the
-        // cut, so a truncated listing (cut at the cap the caller passed: max_dir_entries, or less where
-        // the walk's entry budget ends) still holds whichever entries readdir returned first.
+        // per-directory cut, so a listing truncated at max_dir_entries still holds whichever entries
+        // readdir returned first.
         std::ranges::sort(out.entries, {}, &DirEntry::name);
         return out;
     }

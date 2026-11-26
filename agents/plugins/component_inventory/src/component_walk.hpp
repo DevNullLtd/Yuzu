@@ -18,11 +18,6 @@
  *     dir_truncated   a listing was cut at max_dir_entries
  *     anchor_rows     an anchor produced more than max_rows_per_anchor candidates
  *   The FIRST cause recorded is the one reported.
- * A listing is asked for no more names than the entry budget can still pay for, plus one. A listing cut
- * below max_dir_entries is therefore the entry budget (budget_entries), never dir_truncated: a directory
- * over max_dir_entries met when the budget cannot cover that many answers budget_entries. A leg cuts a
- * listing before it sorts it, so which names of the directory the budget ends in are examined follows
- * the filesystem's own listing order.
  * There are no per-kind depth filters: max_depth is a backstop against pathological nesting, and
  * reaching it is an incomplete walk, never a silent cut (ADR-0028 Decision 4,
  * docs/adr/0028-agent-component-inventory-collection.md).
@@ -731,8 +726,7 @@ struct Root {
  *
  * SHARED BUDGETS. A passed deadline, a stop_time answer or a spent entry budget ends the walk: the
  * cause goes to shared_stop and to every kind that still has work (a current or queued directory it is
- * active in, or a root not yet started); a kind whose every root was finished stays complete. See the
- * banner for the listing cap and for what a cut listing reads as.
+ * active in, or a root not yet started); a kind whose every root was finished stays complete.
  */
 [[nodiscard]] inline SharedWalkResult walk_shared(std::span<const KindWalk> kinds,
                                                   std::span<const std::string> root_order,
@@ -880,16 +874,13 @@ struct Root {
                 continue;
 
             const std::string cur_path = path_of(cur.node);
-            // Never more names than the budget can still pay for, plus the one that shows it is spent.
-            const std::size_t left = max_entries - out.entries;
-            const std::size_t cap = left < max_dir_entries ? left + 1 : max_dir_entries;
-            const ListResult listing = fs.list(cur_path, cap);
+            const ListResult listing = fs.list(cur_path, max_dir_entries);
             if (listing.error) {
                 for (std::size_t k = 0; k < count; ++k)
                     if (live(k))
                         record(k, Stop::dir_unreadable);
             } else {
-                if ((listing.truncated && cap == max_dir_entries) || listing.entries.size() > max_dir_entries)
+                if (listing.truncated || listing.entries.size() > max_dir_entries)
                     for (std::size_t k = 0; k < count; ++k)
                         if (live(k))
                             record(k, Stop::dir_truncated);
@@ -992,12 +983,6 @@ struct Root {
                         case SinkVerdict::stop_time: trip(Stop::budget_time); return out;
                         }
                     }
-                }
-                // Cut below the per-directory cap and yet not run out (a leg returned names the walk does
-                // not count): the cut is the entry budget.
-                if (listing.truncated && cap < max_dir_entries && any_live()) {
-                    trip(Stop::budget_entries);
-                    return out;
                 }
             }
             for (std::size_t k = 0; k < count; ++k)
