@@ -2042,7 +2042,7 @@
           },
           "row_count": 1,
           "rows": [
-            "disk|0|KINGSTON OM8TAP41024K1-A00|953|HDD|SCSI"
+            "disk|0|YMTC PC41Q-1TB-B|953|SSD|nvme"
           ],
           "truncated": false
         },
@@ -2175,10 +2175,10 @@
       "stamp": {
         "date": "2026-11-03",
         "host_class": "bare-metal",
-        "leg_hash": "f7b5dcc7d853",
+        "leg_hash": "fb22eb119f13",
         "os": "windows",
         "os_version": "Windows 10.0.26200 x86_64",
-        "privilege": "NT SERVICE virtual service account (not an administrator); serial numbers, UUID and machine-id hash replaced with synthetic values; the drivers_inventory block was captured 2026-11-04 as an interactive user (elevated) with the computer-device GUID and peripheral BLE addresses redacted"
+        "privilege": "NT SERVICE virtual service account (not an administrator); serial numbers, UUID and machine-id hash replaced with synthetic values; the drivers_inventory block was captured 2026-11-04 as an interactive user (elevated) with the computer-device GUID and peripheral BLE addresses redacted; the disks block was captured 2026-11-27 under the same virtual service account, on a host with a different drive"
       }
     }
   },
