@@ -15,7 +15,9 @@ Running `dev` between releases? Some entries below describe changes on `dev` tha
 
 This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build, and this page is not a procedure for a rolling or mixed-version upgrade.
 
-A directly connected agent that does not accept a command within the write deadline (30 seconds for an ordinary command, at most 32 minutes for the largest) is disconnected and reconnects.
+A directly connected agent that does not accept a command within the write deadline (30 seconds for an ordinary command, at most 32 minutes for the largest) is disconnected; it reconnects once it sees the closed stream and the commands it is already running have finished.
+
+**In short.** Affected: directly connected agents that do not accept a command in time, such as on a very slow link; gateway-connected agents are not affected. To do: nothing in advance. If `yuzu_server_agent_stream_write_deadline_exceeded_total` rises, check the named agent's link and process. The deadline cannot be configured. Send again anything reported as not sent.
 
 ## Behaviour change: the firewall `state` and `rules` reads answer through granted privilege on macOS and a root snapshot broker on packaged Linux, and a Windows rule property that cannot be read is `unknown`
 

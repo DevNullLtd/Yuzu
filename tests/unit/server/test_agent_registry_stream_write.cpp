@@ -4,11 +4,13 @@
 // and its session id are published together, and a finished stream is cleared by identity.
 //
 // The stream is a fake behind AgentCommandStream whose writes can be parked until released (the
-// BlockingWire handshake, test_mcp_stream_bridge.cpp). Every case attaches a null context, so
-// nothing here calls into the RPC library, and every registry is built with no sweeper thread, so a
-// deadline passes only when a case steps the watchdog's clock and sweeps it itself. A call that
-// must not wait runs under a bounded wait: a regression fails the case instead of hanging it.
-// These are lock properties, so they need real threads and cannot be pure functions.
+// BlockingWire handshake, test_mcp_stream_bridge.cpp). A case attaches a null context unless it
+// needs a published one: a default-constructed context, which belongs to no call (as in the
+// sweep_revoked cases of test_agent_service_impl.cpp), or a stand-in pointer that is never
+// dereferenced. Every registry is built with no sweeper thread, so a deadline passes only when a
+// case steps the watchdog's clock and sweeps it itself. A call that must not wait runs under a
+// bounded wait: a regression fails the case instead of hanging it. These are lock properties, so
+// they need real threads and cannot be pure functions.
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
@@ -29,6 +31,7 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -50,6 +53,7 @@ constexpr auto kBounded = 10s;
 /// up; it can only make a wrong build fail.
 constexpr auto kStillWaiting = 100ms;
 const std::string kCancelCounter = "yuzu_server_agent_stream_write_deadline_exceeded_total";
+constexpr std::string_view kReapWarning = "Session timeout: cancelling Subscribe stream";
 
 using Events = std::vector<std::string>;
 
@@ -135,6 +139,10 @@ struct Fixture {
         REQUIRE(session.has_value());
         return *session;
     }
+    /// One command through either entry point; true when it was sent to the one agent, agent-1.
+    bool send(bool broadcast, const ClassifiedCommand& cmd) {
+        return broadcast ? registry.send_to_all(cmd) == 1 : registry.send_to("agent-1", cmd);
+    }
     double cancels() { return metrics.counter(kCancelCounter).value(); }
     /// From now on a sweep sees every registered deadline as passed.
     void pass_deadlines() {
@@ -151,6 +159,21 @@ ClassifiedCommand command(const std::string& command_id, std::size_t payload_byt
     c.set_dispatch_tag("v1|ro|none|0123456789abcdef0123456789abcdef");
     c.set_payload(std::string(payload_bytes, 'x'));
     return ClassifiedCommandTestAccess::make(std::move(c));
+}
+
+/// True once `session` publishes no stream. The registry signals nothing when that changes, so the
+/// field is read under its lock until it does, for at most kBounded.
+bool await_unpublished(AgentSession& session) {
+    const auto until = std::chrono::steady_clock::now() + kBounded;
+    while (std::chrono::steady_clock::now() < until) {
+        {
+            std::lock_guard lock(session.stream_mu);
+            if (session.stream == nullptr)
+                return true;
+        }
+        std::this_thread::yield();
+    }
+    return false;
 }
 
 /// One definition's text: from `signature` up to the next `scope` qualifier.
@@ -185,6 +208,8 @@ TEST_CASE("stream_write_deadline: 30 s per started 64 KiB up to 32 minutes",
 
 TEST_CASE("the session state lock is not held across a stream write",
           "[server][agent_registry][stream_write]") {
+    const bool broadcast = GENERATE(false, true);
+    CAPTURE(broadcast);
     FakeStream stream;
     stream.park();
     Fixture f;
@@ -193,7 +218,7 @@ TEST_CASE("the session state lock is not held across a stream write",
     const auto cmd = command("c1");
     std::future<bool> sender;
     ReleaseOnExit release{stream};
-    sender = std::async(std::launch::async, [&] { return f.registry.send_to("agent-1", cmd); });
+    sender = std::async(std::launch::async, [&] { return f.send(broadcast, cmd); });
     REQUIRE(stream.await_write(1));
     {
         std::unique_lock state(session->stream_mu, std::try_to_lock);
@@ -240,8 +265,49 @@ TEST_CASE("state readers do not wait on a parked stream write",
     CHECK(session->peer_cert_pem.empty());
 }
 
+TEST_CASE("the stale-session reap leaves a session with a write in flight to the write deadline",
+          "[server][agent_registry][stream_write]") {
+    FakeStream stream;
+    stream.park();
+    grpc::ServerContext context;
+    Fixture f;
+    f.add("agent-1");
+    const auto session = f.registry.set_stream("agent-1", &stream, &context);
+    REQUIRE(session != nullptr);
+    const auto cmd = command("c1");
+    yuzu::test::LogCapture capture; // before the sender, so it outlives the sending thread
+    std::future<bool> sender;
+    ReleaseOnExit release{stream};
+    sender = std::async(std::launch::async, [&] { return f.registry.send_to("agent-1", cmd); });
+    REQUIRE(stream.await_write(1));
+    session->last_activity_epoch_ms.store(0);
+    f.registry.reap_stale_sessions(90s);
+    stream.release(true);
+    CHECK(sender.get());
+    CHECK(f.cancels() == 0.0);
+    capture.stop();
+    CHECK(capture.text().find(kReapWarning) == std::string::npos);
+}
+
+TEST_CASE("the stale-session reap still cancels a stale session with no write in flight",
+          "[server][agent_registry][stream_write]") {
+    FakeStream stream;
+    grpc::ServerContext context;
+    Fixture f;
+    f.add("agent-1");
+    const auto session = f.registry.set_stream("agent-1", &stream, &context);
+    REQUIRE(session != nullptr);
+    session->last_activity_epoch_ms.store(0);
+    yuzu::test::LogCapture capture;
+    f.registry.reap_stale_sessions(90s);
+    capture.stop();
+    CHECK(yuzu::test::source_scan::count_occurrences(capture.text(), kReapWarning) == 1);
+}
+
 TEST_CASE("a second attach and the registry do not wait on a parked stream write",
           "[server][agent_registry][stream_write]") {
+    const bool broadcast = GENERATE(false, true);
+    CAPTURE(broadcast);
     FakeStream first;
     FakeStream second;
     first.park();
@@ -252,7 +318,7 @@ TEST_CASE("a second attach and the registry do not wait on a parked stream write
     std::future<bool> sender;
     std::future<std::size_t> attach;
     ReleaseOnExit release{first};
-    sender = std::async(std::launch::async, [&] { return f.registry.send_to("agent-1", cmd); });
+    sender = std::async(std::launch::async, [&] { return f.send(broadcast, cmd); });
     REQUIRE(first.await_write(1));
     attach = std::async(std::launch::async, [&] {
         f.registry.set_stream("agent-1", &second);
@@ -296,6 +362,7 @@ TEST_CASE("a write cancelled at its deadline is counted once and the send report
     CHECK(logs.find(warning, at + 1) == std::string::npos);
     const std::string line = logs.substr(at, logs.find('\n', at) - at);
     CHECK(line.find(ok ? "command written: true" : "command written: false") != std::string::npos);
+    CHECK(line.find("command c1") != std::string::npos);
 }
 
 TEST_CASE("a send registers the write deadline for the size of its command",
@@ -383,6 +450,8 @@ TEST_CASE("send_to_all goes on to the other agents after a cancelled write",
 }
 
 TEST_CASE("two sends to one session are serialised", "[server][agent_registry][stream_write]") {
+    const bool broadcast = GENERATE(false, true);
+    CAPTURE(broadcast);
     FakeStream stream;
     stream.park();
     Fixture f;
@@ -393,11 +462,9 @@ TEST_CASE("two sends to one session are serialised", "[server][agent_registry][s
     std::future<bool> first;
     std::future<bool> second;
     ReleaseOnExit release{stream};
-    first =
-        std::async(std::launch::async, [&] { return f.registry.send_to("agent-1", first_cmd); });
+    first = std::async(std::launch::async, [&] { return f.send(broadcast, first_cmd); });
     REQUIRE(stream.await_write(1));
-    second =
-        std::async(std::launch::async, [&] { return f.registry.send_to("agent-1", second_cmd); });
+    second = std::async(std::launch::async, [&] { return f.send(broadcast, second_cmd); });
     CHECK_FALSE(stream.await_write(2, kStillWaiting));
     stream.release_one();
     REQUIRE(stream.await_write(2));
@@ -409,6 +476,8 @@ TEST_CASE("two sends to one session are serialised", "[server][agent_registry][s
 
 TEST_CASE("detach_stream on a replaced session returns only after the in-flight write",
           "[server][agent_registry][stream_write]") {
+    const bool broadcast = GENERATE(false, true);
+    CAPTURE(broadcast);
     FakeStream stream;
     stream.park();
     Fixture f;
@@ -418,7 +487,7 @@ TEST_CASE("detach_stream on a replaced session returns only after the in-flight 
     std::future<bool> sender;
     std::future<void> detach;
     ReleaseOnExit release{stream};
-    sender = std::async(std::launch::async, [&] { return f.registry.send_to("agent-1", cmd); });
+    sender = std::async(std::launch::async, [&] { return f.send(broadcast, cmd); });
     REQUIRE(stream.await_write(1));
     f.add("agent-1"); // a re-registration replaces the session while the write is parked
     detach = std::async(std::launch::async, [&] {
@@ -474,6 +543,96 @@ TEST_CASE("detach_stream clears the connection fields only for the session's cur
     f.registry.detach_stream(session, &b); // a repeat
     std::lock_guard lock(session->stream_mu);
     CHECK(session->gateway_wire_capabilities.contains("later"));
+}
+
+TEST_CASE("a detaching stream keeps its context and certificate published until no write is "
+          "using it",
+          "[server][agent_registry][stream_write]") {
+    FakeStream stream;
+    stream.park();
+    grpc::ServerContext context;
+    Fixture f;
+    f.add("agent-1");
+    const auto session = f.registry.set_stream("agent-1", &stream, &context, "PEM", "sid-1");
+    REQUIRE(session != nullptr);
+    const auto cmd = command("c1");
+    std::future<bool> sender;
+    std::future<void> detach;
+    ReleaseOnExit release{stream};
+    sender = std::async(std::launch::async, [&] { return f.registry.send_to("agent-1", cmd); });
+    REQUIRE(stream.await_write(1));
+    detach = std::async(std::launch::async, [&] { f.registry.detach_stream(session, &stream); });
+    REQUIRE(await_unpublished(*session));
+    {
+        std::lock_guard lock(session->stream_mu);
+        CHECK(session->server_context == &context);
+        CHECK(session->peer_cert_pem == "PEM");
+    }
+    CHECK(detach.wait_for(kStillWaiting) == std::future_status::timeout);
+    CHECK(f.registry.sweep_revoked([](const std::string&) { return true; }) ==
+          std::vector<std::string>{"agent-1"});
+    stream.release(false);
+    REQUIRE(detach.wait_for(kBounded) == std::future_status::ready);
+    CHECK_FALSE(sender.get());
+    std::lock_guard lock(session->stream_mu);
+    CHECK(session->server_context == nullptr);
+    CHECK(session->peer_cert_pem.empty());
+}
+
+TEST_CASE("a stream attached while another is detaching keeps its own context and certificate",
+          "[server][agent_registry][stream_write]") {
+    FakeStream first;
+    FakeStream second;
+    first.park();
+    alignas(std::max_align_t) char stand_in = 0; // only compared, never dereferenced
+    auto* const second_context = reinterpret_cast<grpc::ServerContext*>(&stand_in);
+    Fixture f;
+    f.add("agent-1");
+    const auto session = f.registry.set_stream("agent-1", &first, nullptr, "PEM", "sid-1");
+    REQUIRE(session != nullptr);
+    const auto cmd = command("c1");
+    std::future<bool> sender;
+    std::future<void> detach;
+    ReleaseOnExit release{first};
+    sender = std::async(std::launch::async, [&] { return f.registry.send_to("agent-1", cmd); });
+    REQUIRE(first.await_write(1));
+    detach = std::async(std::launch::async, [&] { f.registry.detach_stream(session, &first); });
+    REQUIRE(await_unpublished(*session));
+    REQUIRE(f.registry.set_stream("agent-1", &second, second_context, "PEM-B") == session);
+    first.release();
+    REQUIRE(detach.wait_for(kBounded) == std::future_status::ready);
+    CHECK(sender.get());
+    std::lock_guard lock(session->stream_mu);
+    CHECK(session->stream == &second);
+    CHECK(session->server_context == second_context);
+    CHECK(session->peer_cert_pem == "PEM-B");
+}
+
+TEST_CASE("a replaced stream's detach still waits for the write in flight",
+          "[server][agent_registry][stream_write]") {
+    FakeStream a;
+    FakeStream b;
+    a.park();
+    Fixture f;
+    f.add("agent-1");
+    const auto session = f.registry.set_stream("agent-1", &a);
+    REQUIRE(session != nullptr);
+    const auto cmd = command("c1");
+    std::future<bool> sender;
+    std::future<void> detach;
+    ReleaseOnExit release{a};
+    sender = std::async(std::launch::async, [&] { return f.registry.send_to("agent-1", cmd); });
+    REQUIRE(a.await_write(1));
+    REQUIRE(f.registry.set_stream("agent-1", &b) == session);
+    detach = std::async(std::launch::async, [&] { f.registry.detach_stream(session, &a); });
+    CHECK(detach.wait_for(kStillWaiting) == std::future_status::timeout);
+    a.release();
+    REQUIRE(detach.wait_for(kBounded) == std::future_status::ready);
+    CHECK(sender.get());
+    std::lock_guard lock(session->stream_mu);
+    CHECK(session->stream == &b);
+    CHECK(session->server_context == nullptr);
+    CHECK(session->peer_cert_pem.empty());
 }
 
 TEST_CASE("the exit steps of a replaced stream act on that stream and session id only",
@@ -561,6 +720,14 @@ TEST_CASE("the registry publishes a stream and its session id together and regis
     CHECK(attach.find(kHold) < map);
     CHECK(map < publish);
     CHECK(attach.find("map_session(") == std::string_view::npos);
+    // No brace closes the scope that holds mu_ before the stream is published.
+    int depth = 0;
+    bool hold_closed = false;
+    for (const char c : attach.substr(attach.find(kHold), publish - attach.find(kHold))) {
+        depth += c == '{' ? 1 : c == '}' ? -1 : 0;
+        hold_closed = hold_closed || depth < 0;
+    }
+    CHECK_FALSE(hold_closed);
 
     const auto deliver = definition(source, "AgentRegistry::deliver(", "AgentRegistry::");
     const auto registered = deliver.find("write_watchdog_.register_transfer(");
@@ -569,4 +736,21 @@ TEST_CASE("the registry publishes a stream and its session id together and regis
     REQUIRE(write != std::string_view::npos);
     CHECK(registered < cancel);
     CHECK(cancel < write);
+    // The context the cancel borrows is read before the registration, and the registration is gone
+    // before its result is read.
+    const auto borrowed = deliver.find("context = s.server_context");
+    CHECK(borrowed < registered);
+    const auto reset = deliver.find("guard.reset()");
+    const auto verdict = deliver.find("if (cancelled)");
+    REQUIRE(verdict != std::string_view::npos);
+    CHECK(write < reset);
+    CHECK(reset < verdict);
+
+    // The server builds the registry with the default sweep interval, so the default is not 0.
+    const std::string_view header =
+        yuzu::test::source_scan::comment_free_source("agent_registry.hpp");
+    const auto interval = header.find("write_sweep_interval =");
+    REQUIRE(interval != std::string_view::npos);
+    CHECK(header.substr(interval, header.find(';', interval) - interval)
+              .find("std::chrono::milliseconds{1000}") != std::string_view::npos);
 }

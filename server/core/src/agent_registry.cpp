@@ -349,16 +349,33 @@ void AgentRegistry::detach_stream(const std::shared_ptr<AgentSession>& session,
                                   const AgentCommandStream* stream) noexcept {
     if (!session)
         return;
+    // Unpublish the stream first, so no later send can take it. Its context and certificate stay
+    // published until no write is using the stream. A null `stream` matches nothing.
+    bool mine = false;
+    grpc::ServerContext* own_context = nullptr;
     {
         std::lock_guard slock(session->stream_mu);
-        if (session->stream == stream)
-            clear_connection_fields(*session);
+        if (stream != nullptr && session->stream == stream) {
+            mine = true;
+            own_context = session->server_context;
+            session->stream = nullptr;
+            session->gateway_wire_capabilities.clear();
+        }
     }
     // A sender holds write_mu from before it reads the fields above until its write has returned,
-    // so taking it once here, whether or not they were still this stream's, waits out a write that
-    // is using the stream. A lock failure terminates (noexcept) rather than let the caller's frame
+    // so taking it here, whether or not they were still this stream's, waits out a write that is
+    // using the stream. A lock failure terminates (noexcept) rather than let the caller's frame
     // end under such a write.
     std::lock_guard wlock(session->write_mu);
+    if (!mine)
+        return;
+    std::lock_guard slock(session->stream_mu);
+    // By identity: a stream attached during the wait has published its own context and
+    // certificate, and those are left alone.
+    if (session->stream == nullptr && session->server_context == own_context) {
+        session->server_context = nullptr;
+        session->peer_cert_pem.clear();
+    }
 }
 
 void AgentRegistry::clear_stream(const std::string& agent_id) {
@@ -412,6 +429,11 @@ void AgentRegistry::reap_stale_sessions(std::chrono::seconds timeout) {
     }
 
     for (auto& [id, session] : stale) {
+        // A command write in flight is bounded by its own deadline (deliver): leave the session
+        // to it. try_lock, so this thread never waits on a stream write.
+        std::unique_lock wlock(session->write_mu, std::try_to_lock);
+        if (!wlock.owns_lock())
+            continue;
         // Acquire stream_mu and re-check context is still valid before cancelling.
         std::lock_guard slock(session->stream_mu);
         if (session->server_context) {
@@ -946,9 +968,10 @@ bool AgentRegistry::deliver(AgentSession& s, const std::string& agent_id,
     // cancel is never read as proof that the command was not delivered.
     if (cancelled) {
         metrics_.counter("yuzu_server_agent_stream_write_deadline_exceeded_total").increment();
-        spdlog::warn("Cancelled the Subscribe stream of agent {}: a command write was still in "
-                     "flight at its {} s deadline (command written: {})",
-                     ::yuzu::log_id_token(agent_id), deadline.count(), ok);
+        spdlog::warn("Cancelled the Subscribe stream of agent {}: the write of command {} was "
+                     "still in flight at its {} s deadline (command written: {})",
+                     ::yuzu::log_id_token(agent_id), ::yuzu::log_id_token(cmd.wire().command_id()),
+                     deadline.count(), ok);
     }
     return ok;
 }

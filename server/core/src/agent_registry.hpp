@@ -533,12 +533,16 @@ inline constexpr std::size_t kStreamWriteDeadlineMaxUnits{64};
 //              is registered with the registry's write watchdog, which cancels the stream when
 //              the write is still in flight at its deadline (stream_write_deadline).
 // A sender takes write_mu, reads the fields under stream_mu, releases stream_mu, then writes.
-// detach_stream clears the fields and then takes write_mu, so a stream's handler returns only once
-// no write can still be using that stream or its context.
+// detach_stream unpublishes the stream, waits for write_mu, then clears the stream's context and
+// certificate if they are still its own: a stream's handler returns only once no write can still
+// be using that stream or its context, and the context and certificate stay published while a
+// write is still using the stream.
+// reap_stale_sessions try-locks write_mu and never waits on it: a session with a command write in
+// flight is left to that write's deadline.
 // ORDER: write_mu -> stream_mu -> gw_pending_mu_; write_mu -> the watchdog's own mutex;
-// AgentRegistry::mu_ -> stream_mu (set_stream). Never hold mu_ or stream_mu while taking
-// write_mu; never take mu_ under stream_mu or write_mu. Code that takes only mu_ and stream_mu
-// never waits on a stream write.
+// AgentRegistry::mu_ -> stream_mu (set_stream). Never hold mu_ or stream_mu while waiting for
+// write_mu; never take mu_ under stream_mu or write_mu. Code that takes only mu_ and stream_mu, or
+// only try-locks write_mu, never waits on a stream write.
 // (Governance G3 cpp-safety — keep it true.)
 
 struct AgentSession {
@@ -670,11 +674,13 @@ public:
                                              const std::string& peer_cert_pem = {},
                                              const std::string& session_id = {});
 
-    /// A stream's handler calls this on every exit path before it returns. Clears the connection
-    /// fields if `stream` is still the session's stream (a finished stream is cleared by identity),
-    /// then takes the session's write_mu, so a send already using the stream has returned when this
-    /// does. Takes no registry-wide lock, so it also covers a session a re-registration has since
-    /// replaced. A null session is a no-op; safe to call more than once.
+    /// A stream's handler calls this on every exit path before it returns. It unpublishes `stream`
+    /// if that is still the session's stream (a finished stream is cleared by identity), waits for
+    /// write_mu, then clears the stream's context and certificate if they are still its own, so a
+    /// send already using the stream has returned when this does and the context and certificate
+    /// stay published while that write is still using the stream. Takes no registry-wide lock, so
+    /// it also covers a session a re-registration has since replaced. A null session is a no-op;
+    /// safe to call more than once.
     void detach_stream(const std::shared_ptr<AgentSession>& session,
                        const AgentCommandStream* stream) noexcept;
 
@@ -702,7 +708,8 @@ public:
     /// Update last_activity timestamp for an agent (called on heartbeat + subscribe reads).
     void touch_activity(const std::string& agent_id);
 
-    /// Cancel Subscribe streams for agents that haven't heartbeated within the timeout.
+    /// Cancel Subscribe streams for agents that haven't heartbeated within the timeout. A session
+    /// with a command write in flight is skipped; the write deadline bounds that write.
     void reap_stale_sessions(std::chrono::seconds timeout);
 
     void remove_agent(const std::string& agent_id);
@@ -1187,7 +1194,8 @@ public:
     /// so a true zero; published by the health sweep as yuzu_fleet_retired_tar_plugin_agents.
     std::size_t retired_tar_only_count() const;
 
-    // Map a session_id to an agent_id (called when Subscribe completes handshake).
+    // Map a session_id to an agent_id (gateway registration; a direct Subscribe maps through
+    // set_stream).
     void map_session(const std::string& session_id, const std::string& agent_id);
 
     // Look up agent session by session_id (for heartbeat validation).
