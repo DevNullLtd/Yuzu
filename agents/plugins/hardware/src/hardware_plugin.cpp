@@ -230,8 +230,9 @@ template <typename Fn> bool wmi_query(const wchar_t* wql, Fn&& fn, WmiFailure* f
         // actions surface result.error directly in their output; this
         // helper is a fire-and-forget accumulator instead (its callers embed
         // an "unknown" row, not an error token), so a log line is the place
-        // this is observed -- EXCEPT do_processors / do_memory, which pass a
-        // WmiFailure out-parameter and declare a typed result status from it.
+        // this is observed -- EXCEPT do_processors / do_memory / do_disks,
+        // which pass a WmiFailure out-parameter and declare a typed result
+        // status from it.
         spdlog::warn("hardware: WMI query failed: {}", *result.error);
         return false;
     }
@@ -240,12 +241,12 @@ template <typename Fn> bool wmi_query(const wchar_t* wql, Fn&& fn, WmiFailure* f
     return result.truncated;
 }
 
-// A sentinel row (`cpu|0|unknown|...`, `dimm|unknown|0|...`) is written both when the WMI query FAILED
-// and when it genuinely returned nothing. Without a typed status the failed case is
-// indistinguishable downstream and the device record would read it as an `ok` section. So when the
-// query itself failed, declare it (unavailable / permission_denied / constrained, with the cause),
-// through the same host-tested mapping the estate actions use. A genuinely empty result stays
-// undeclared, exactly as before.
+// A sentinel row (`cpu|0|unknown|...`, `dimm|unknown|0|...`, `disk|0|unknown|...`) is written both
+// when the WMI query FAILED and when it genuinely returned nothing. Without a typed status the
+// failed case is indistinguishable downstream and the device record would read it as an `ok`
+// section. So when the query itself failed, declare it (unavailable / permission_denied /
+// constrained, with the cause), through the same host-tested mapping the estate actions use. A
+// genuinely empty result stays undeclared, exactly as before.
 void report_wmi_failure(yuzu::CommandContext& ctx, std::string_view wmi_class, const WmiFailure& failure) {
     if (failure.error.empty())
         return;
@@ -689,10 +690,10 @@ std::optional<windisk::DiskIdentity> read_drive_identity(std::uint32_t index) {
 }
 
 // The Win32_DiskDrive rows `wql` selects (a property it leaves out reads empty); nullopt when the
-// query failed.
-std::optional<std::vector<windisk::WmiDisk>> read_wmi_disks(const wchar_t* wql) {
+// query failed, with the cause in `failure`.
+std::optional<std::vector<windisk::WmiDisk>> read_wmi_disks(const wchar_t* wql,
+                                                            WmiFailure& failure) {
     std::vector<windisk::WmiDisk> disks;
-    WmiFailure failure;
     wmi_query(
         wql,
         [&](const wmi::WmiRow& row) {
@@ -801,16 +802,22 @@ int do_disks(yuzu::CommandContext& ctx) {
     }
 
 #elif defined(_WIN32)
-    // A failed first query keeps no row and falls through to the sentinel row.
+    // A failed first query keeps no row and falls through to the sentinel row, with its status.
+    WmiFailure first_failure;
     const auto disks =
-        read_wmi_disks(L"SELECT Index, Model, Size, MediaType, PNPDeviceID FROM Win32_DiskDrive")
+        read_wmi_disks(L"SELECT Index, Model, Size, MediaType, PNPDeviceID FROM Win32_DiskDrive",
+                       first_failure)
             .value_or(std::vector<windisk::WmiDisk>{});
     static std::atomic<bool> probe_in_flight{false};
     windisk::emit_disks(
         ctx, disks, probe_in_flight, pin_plugin_module(),
         static_cast<std::uint32_t>(yuzu::win::kMaxPhysicalDrives), std::chrono::seconds{5},
         read_drive_identity,
-        [] { return read_wmi_disks(L"SELECT Index, PNPDeviceID FROM Win32_DiskDrive"); });
+        [] {
+            WmiFailure unused; // emit_disks reports a failed re-read as probe_unverified
+            return read_wmi_disks(L"SELECT Index, PNPDeviceID FROM Win32_DiskDrive", unused);
+        },
+        [&] { report_wmi_failure(ctx, "disks", first_failure); });
 
 #else
     ctx.write_output("disk|0|unknown|0|unknown|unknown");

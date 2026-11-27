@@ -2,8 +2,9 @@
  * test_hardware_disks_win.cpp — the portable half of the Windows `disks` leg
  * (hardware_disks_win.hpp): bus and media tokens, the row and its escaped model, the in-flight
  * token, the bounded drive probe with a fake device read, the re-check of its answers with a fake
- * second WMI read, and the written answer (rows and typed status), read back from the agent's own
- * command context through LocalDispatcher.
+ * second WMI read, the failure report of the first read on the sentinel path, and the written
+ * answer (rows and typed status), read back from the agent's own command context through
+ * LocalDispatcher.
  *
  * Portable: bus types are plain integers (the plugin static_asserts them against the SDK enum), so
  * these run on every host.
@@ -85,12 +86,17 @@ int execute_call(YuzuCommandContext* raw, const char*, const YuzuParam*, std::si
     return 0;
 }
 
-/// emit_disks on a real command context.
+/// emit_disks on a real command context. `failure_reports` counts the calls to the first query's
+/// failure report.
 template <class ReadDrive, class Reread>
 Emitted dispatch_emit(const std::vector<WmiDisk>& disks, std::atomic<bool>& in_flight,
-                      ReadDrive read_drive, Reread reread, bool can_start = true) {
+                      ReadDrive read_drive, Reread reread, bool can_start = true,
+                      int* failure_reports = nullptr) {
     const std::function<void(yuzu::CommandContext&)> call = [&](yuzu::CommandContext& ctx) {
-        emit_disks(ctx, disks, in_flight, can_start, kLimit, kNeverHit, read_drive, reread);
+        emit_disks(ctx, disks, in_flight, can_start, kLimit, kNeverHit, read_drive, reread, [&] {
+            if (failure_reports)
+                ++*failure_reports;
+        });
     };
     g_call = &call;
     yuzu::test::ScopeExit reset{[] { g_call = nullptr; }};
@@ -455,4 +461,17 @@ TEST_CASE("hardware disks: no WMI rows writes the sentinel row only",
     CHECK(out.provenance.empty());
     CHECK(calls->load() == 0);
     CHECK(reads == 0);
+}
+
+TEST_CASE("hardware disks: only the sentinel path asks for the first query's failure report",
+          "[hardware][disks][windows]") {
+    std::atomic<bool> flag{true}; // no worker starts on the row path
+    auto calls = std::make_shared<std::atomic<int>>(0);
+    int reads = 0;
+    int reports = 0;
+    dispatch_emit({}, flag, answering(calls), rereading(std::nullopt, reads), true, &reports);
+    CHECK(reports == 1);
+    dispatch_emit({{0u, "Fixed Disk", 953, "Fixed hard disk media", "id-0"}}, flag,
+                  answering(calls), rereading(std::nullopt, reads), true, &reports);
+    CHECK(reports == 1);
 }

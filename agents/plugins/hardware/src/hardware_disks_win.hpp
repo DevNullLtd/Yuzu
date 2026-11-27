@@ -5,8 +5,9 @@
  * never from the WMI storage-stack label, which reads SCSI for an NVMe drive. This header turns the
  * raw facts into row tokens, runs the bounded drive probe with the device read injected, and writes
  * the answer (rows and typed status) to the command context; it takes integers, so every host's
- * unit suite compiles and tests it. hardware_plugin.cpp supplies the WMI rows (twice), the read
- * and the module pin, and static_asserts the integers against the SDK's STORAGE_BUS_TYPE.
+ * unit suite compiles and tests it. hardware_plugin.cpp supplies the WMI rows (twice), the first
+ * query's failure report, the read and the module pin, and static_asserts the integers against the
+ * SDK's STORAGE_BUS_TYPE.
  */
 #pragma once
 
@@ -151,19 +152,22 @@ struct WmiDisk {
 
 /// The whole answer of one `disks` call: the sentinel row when WMI gave none, otherwise the bounded
 /// drive probe, the re-check of its answers, the typed status when either did not complete, and one
-/// row per disk.
+/// row per disk. With the sentinel row, `report_query_failure()` declares the typed status of a
+/// first query that failed; for one that succeeded with no row it declares nothing.
 ///
 /// The probe opens a drive by number, and a number can pass to another drive after the WMI row was
 /// read. So when the probe kept any answer, `reread()` reads index and PNPDeviceID again (nullopt:
 /// that read failed), and an answer is kept only while its number still holds the same, non-empty id.
-template <class ReadDrive, class Reread>
+template <class ReadDrive, class Reread, class ReportFailure>
 void emit_disks(yuzu::CommandContext& ctx, const std::vector<WmiDisk>& disks,
                 std::atomic<bool>& in_flight, bool can_start, std::uint32_t limit,
-                std::chrono::milliseconds timeout, ReadDrive read_drive, Reread reread) {
+                std::chrono::milliseconds timeout, ReadDrive read_drive, Reread reread,
+                ReportFailure report_query_failure) {
     // Deliberate #3404 divergence from silent-gap-on-empty -- see wmi_query() in
     // hardware_plugin.cpp.
     if (disks.empty()) {
         ctx.write_output("disk|0|unknown|0|unknown|unknown");
+        report_query_failure();
         return;
     }
     std::vector<std::optional<std::uint32_t>> indices;
