@@ -815,6 +815,7 @@ yuzu_server_core_lib = static_library(
     'src/management_group_store.cpp',
     'src/api_token_store.cpp',
     'src/engine_principal_store.cpp',
+    'src/access_review_grant_owner.cpp',
     'src/access_review_model.cpp',
     'src/access_review_store.cpp',
     'src/session_store.cpp',

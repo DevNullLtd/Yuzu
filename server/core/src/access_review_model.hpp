@@ -144,6 +144,21 @@ struct AccessReviewRow {
     /// or when the name is unavailable. Written into the frozen snapshot as `scope_group_name`; a
     /// snapshot written before that key existed has none, and a reader treats it as `""`.
     std::string scope_group_name;
+    /// False when this row's group role rows named a group with no group row (the foreign key
+    /// forbids it, so this means the key was bypassed). The row is KEPT (clause 3). Not on the
+    /// wire: the owner logs it, and the renderers show "name unavailable" for any empty name.
+    bool scope_group_found{true};
+
+/// One grant as `AccessReviewGrantOwner` reads it: a role held by a principal at fleet scope
+/// (`scope_group_id` empty) or on one management group. Pure data; the owner includes this
+/// header, not the reverse.
+struct ScopedGrant {
+    std::string principal_type;
+    std::string principal_id;
+    std::string role_name;
+    std::string scope_group_id;      ///< "" = fleet-wide
+    std::string scope_group_name;    ///< "" for fleet, or when the group row has a blank name
+    bool scope_group_found{true};    ///< false: a group role row with no group row
 };
 
 /// The wire word for a scope id: `""` (fleet-wide) is `"fleet"`, any other id is

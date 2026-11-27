@@ -1,0 +1,109 @@
+#include "access_review_grant_owner.hpp"
+
+#include "pg/pg_exec.hpp"
+#include "pg/pg_pool.hpp"
+#include "pg/pg_raii.hpp"
+
+#include <libpq-fe.h>
+#include <spdlog/spdlog.h>
+#include <yuzu/metrics.hpp>
+
+#include <chrono>
+#include <string>
+#include <utility>
+
+namespace yuzu::server {
+
+namespace {
+
+// A request-path read: a short bounded acquire, so a saturated pool degrades to a typed failure
+// instead of holding a web worker (the bound the RBAC grant read uses).
+constexpr std::chrono::milliseconds kAcquireTimeout{2000};
+
+constexpr const char* kReasonPoolTimeout = "pool_timeout";
+constexpr const char* kReasonQueryError = "query_error";
+
+// ONE statement: both grant tables on one snapshot. Columns: type, id, role, scope id, scope
+// name, whether the group row was found. Fleet rows carry '' and found = true. The group table
+// is LEFT JOINed so a role row with no group row still appears (clause 3). The ORDER BY puts
+// the fleet scope first within a principal. The two table names are hard-coded here because
+// this owner is the one place allowed to name both schemas; test B8 pins them against the two
+// stores' own reads.
+constexpr const char* kReadSql =
+    "SELECT pr.principal_type, pr.principal_id, pr.role_name, ''::text AS gid, ''::text AS gname,"
+    " true AS gfound"
+    " FROM rbac_store.principal_roles pr "
+    "UNION ALL "
+    "SELECT r.principal_type, r.principal_id, r.role_name, r.group_id, COALESCE(g.name, ''),"
+    " (g.id IS NOT NULL)"
+    " FROM management_group_store.management_group_roles r"
+    " LEFT JOIN management_group_store.management_groups g ON g.id = r.group_id "
+    "ORDER BY 1, 2, 4, 3";
+
+std::string text_at(PGresult* res, int row, int col) {
+    const char* s = PQgetvalue(res, row, col);
+    return s == nullptr ? std::string{} : std::string(s);
+}
+
+} // namespace
+
+AccessReviewGrantOwner::AccessReviewGrantOwner(pg::PgPool& pool, yuzu::MetricsRegistry* metrics)
+    : pool_(pool), metrics_(metrics) {
+    // Pre-seed both reasons at zero so the series exist before the first fault: an alert on a
+    // rate needs a series to compute it from, and "never failed" must read as 0, not absent.
+    if (metrics_) {
+        for (const char* reason : {kReasonPoolTimeout, kReasonQueryError})
+            (void)metrics_->counter("yuzu_access_review_grant_read_degrade_total",
+                                    {{"reason", reason}});
+    }
+}
+
+std::unexpected<std::string> AccessReviewGrantOwner::fault(const char* reason,
+                                                           std::string message) const {
+    if (metrics_)
+        metrics_->counter("yuzu_access_review_grant_read_degrade_total", {{"reason", reason}})
+            .increment();
+    // The counter is the continuous signal; the log is a sampled breadcrumb. The text names no
+    // principal, role or group.
+    if (log_throttle_.should_warn(reason))
+        spdlog::warn("AccessReviewGrantOwner: read degraded: {}", reason);
+    else
+        spdlog::debug("AccessReviewGrantOwner: read degraded: {}", reason);
+    return std::unexpected(std::move(message));
+}
+
+std::expected<std::vector<ScopedGrant>, std::string>
+AccessReviewGrantOwner::read_all_checked() const {
+    auto lease = pool_.try_acquire_for(kAcquireTimeout);
+    if (!lease)
+        return fault(kReasonPoolTimeout, "pool acquire timed out");
+
+    pg::PgResult r = pg::exec_params(lease.get(), kReadSql, std::vector<std::string>{});
+    if (r.status() != PGRES_TUPLES_OK)
+        return fault(kReasonQueryError, "query failed");
+
+    std::vector<ScopedGrant> out;
+    const int n = PQntuples(r.get());
+    out.reserve(static_cast<std::size_t>(n));
+    for (int i = 0; i < n; ++i) {
+        ScopedGrant g;
+        g.principal_type = text_at(r.get(), i, 0);
+        g.principal_id = text_at(r.get(), i, 1);
+        g.role_name = text_at(r.get(), i, 2);
+        g.scope_group_id = text_at(r.get(), i, 3);
+        g.scope_group_name = text_at(r.get(), i, 4);
+        const char* found = PQgetvalue(r.get(), i, 5);
+        g.scope_group_found = found != nullptr && found[0] == 't';
+        if (!g.scope_group_found) {
+            // The foreign key forbids this; it means it was bypassed. Kept (clause 3), logged once.
+            if (log_throttle_.should_warn("group_not_found:" + g.scope_group_id))
+                spdlog::warn("AccessReviewGrantOwner: a group role row names group '{}' that has no "
+                             "group row; kept in the population with an empty name",
+                             g.scope_group_id);
+        }
+        out.push_back(std::move(g));
+    }
+    return out;
+}
+
+} // namespace yuzu::server
