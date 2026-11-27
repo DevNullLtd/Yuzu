@@ -225,16 +225,18 @@ ENTRY_KEYS = ("id", "paths", "purls", "statement", "expired_at", "approved_by",
 LIST_KEYS = ("paths", "purls")
 GRYPE_ENTRY_KEYS = ("id", "package_name", "package_version", "package_type", "statement", "expired_at",
                     "approved_by", "approved_on", "approval_ref")
-# grype 0.121.3 matches an ignore rule's package version and type by equality,
-# but its package NAME as an anchored regular expression: checked 2026-11-20
-# against a real match, `er+lang`, `erl[a]ng`, `erlang|zzz`, `e\wlang` and
-# `^erlang$` all suppressed package `erlang`, `erlang++` (an invalid pattern)
-# suppressed nothing, while `e.lang`, `rlang` and `erlan` did not match (`.` is
-# read literally). So a name may hold only characters grype reads literally:
-# no `+`, brackets, `|`, `\`, `^`, `$`, `*`, `?`, parentheses or braces. A
-# package whose name needs one (libstdc++) cannot be accepted here; its finding
-# fails the gate until it is fixed. No field may hold whitespace either, so an
-# entry cannot be read as wider than one package version.
+# grype 0.121.3 (grype/match/ignore.go) compares an ignore rule's package
+# version and type by equality. It compares the package NAME by equality too,
+# unless the name holds a character it reads as regular-expression syntax (a
+# plain `.` is not one), when it matches the name as an anchored regular
+# expression: checked 2026-11-20 against a real match, `er+lang`, `erl[a]ng`,
+# `erlang|zzz`, `e\wlang` and `^erlang$` all suppressed package `erlang`,
+# `erlang++` (an invalid pattern) suppressed nothing, while `e.lang`, `rlang`
+# and `erlan` did not match. So a name may hold only characters grype reads
+# literally: no `+`, brackets, `|`, `\`, `^`, `$`, `*`, `?`, parentheses or
+# braces. A package whose name needs one (libstdc++) cannot be accepted here;
+# its finding fails the gate until it is fixed. No field may hold whitespace
+# either, so an entry cannot be read as wider than one package version.
 GRYPE_PACKAGE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,213}$")
 GRYPE_PACKAGE_VERSION = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+:~-]{0,127}$")
 GRYPE_PACKAGE_TYPE = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
@@ -1394,16 +1396,20 @@ def cmd_grype_components(path, names):
         name, ver, purl = comp.get("name"), comp.get("version"), comp.get("purl")
         if isinstance(name, str) and isinstance(ver, str) and ver and isinstance(purl, str) \
                 and purl == f"pkg:generic/{name}@{ver}":
-            found.setdefault(name, ver)
+            found.setdefault(name, []).append(ver)
     missing, wrong = [], []
     for spec in names:
         n, _, want = spec.partition("=")
-        if n not in found:
+        vers = sorted(set(found.get(n, ())))
+        if not vers:
             missing.append(n)
-        elif want and found[n] != want:
-            wrong.append(f"{n} {found[n]} (expected {want})")
+        elif want and vers != [want]:
+            # Every catalogued copy must be the pinned one: a second, older
+            # runtime in the image is matched by the gate scan but would
+            # otherwise pass this coverage check on the first one found.
+            wrong.append(f"{n} {', '.join(vers)} (expected {want})")
         else:
-            print(f"component_{n}={found[n]}")
+            print(f"component_{n}={vers[0] if len(vers) == 1 else ','.join(vers)}")
     if wrong:
         print(f"grype catalogued {', '.join(wrong)}: a version grype misread, or an image whose runtime is not "
               f"the one the gate's table pins", file=sys.stderr)
