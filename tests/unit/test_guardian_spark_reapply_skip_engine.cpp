@@ -4677,19 +4677,20 @@ TEST_CASE("#5718 S7: flagged pushes in quick succession coalesce to a bounded nu
 // engine accepts them, one thread runs the maintenance sweep (journal_maintenance_tick, which the
 // heartbeat drives) and polls the placement counters, and the case thread calls stop() in the
 // middle. What this pins is what must hold under ANY interleaving, never a timing or a verdict
-// count: no deadlock and no crash (the join below is bounded), a rule is never armed on both
-// backends at once, a push accepted before stop() is logged as a census resync request exactly
-// once, stop() is sticky (a push after it is refused and changes nothing), and the engine never
-// holds more Spark arms than rules nor any legacy guard. stop() does not empty the runtime's rule
-// table (it only refuses new work), so the case does not expect a zero count. The worker-thread mutex guard (YUZU_WORKER_MUTEX_GUARD, on in debug and
-// sanitizer builds) aborts the process if a joined or detached worker takes mtx_, so a TSan or
-// debug run of this case also covers that role. Catch2 assertions stay on the case thread: the
-// worker threads only count.
+// count: no deadlock and no crash (the two waits below are bounded; a worker that deadlocked
+// would instead show as a ctest timeout), a rule is never armed on both backends at once, a push
+// accepted before stop() is logged as a census resync request exactly once, stop() is sticky (a
+// push after it is refused and changes nothing), and the engine never holds more Spark arms than
+// rules nor any legacy guard. stop() does not empty the runtime's rule table (it only refuses
+// new work), so the case does not expect a zero count. The worker-thread mutex guard
+// (YUZU_WORKER_MUTEX_GUARD, on in debug and sanitizer builds) aborts the process if a joined or
+// detached worker takes mtx_, so a TSan or debug run of this case also covers that role.
+// Catch2 assertions stay on the case thread: the worker threads only count. A scope guard joins
+// both workers on any exit from the case, so an exception cannot destroy a joinable thread.
 TEST_CASE("#5718 C1: flagged pushes racing the maintenance sweep and stop() never arm a rule on "
           "both backends, log each accepted push once and refuse every push after stop()",
           "[spark][guardian][reconcile][4415prA][5718][concurrency]") {
     constexpr int R = 3;
-    constexpr std::uint64_t kMaxPushes = 4000; // a ceiling, never the expected count
     Rig r;
     open_5718(r);
     require_spark_5718(r);
@@ -4710,8 +4711,22 @@ TEST_CASE("#5718 C1: flagged pushes racing the maintenance sweep and stop() neve
     std::atomic<std::uint64_t> double_armed{0}; // legacy guards seen while Spark owns every rule
     std::atomic<std::uint64_t> over_armed{0};   // more Spark arms than rules
 
-    std::thread sender([&] {
-        for (std::uint64_t i = 0; i < kMaxPushes && !quit.load(std::memory_order_acquire); ++i) {
+    // Declared before the workers start and joining them on every exit path: an exception between
+    // here and the explicit joins below (a failed allocation in spin_until, or in the second
+    // thread's construction while the first is running) must not destroy a joinable std::thread.
+    std::thread sender;
+    std::thread sweeper;
+    const yuzu::test::ScopeExit join_workers([&] {
+        quit.store(true, std::memory_order_release);
+        if (sender.joinable())
+            sender.join();
+        if (sweeper.joinable())
+            sweeper.join();
+    });
+
+    sender = std::thread([&] {
+        // Unbounded: quit is always set (explicitly below, or by the scope guard on unwind).
+        for (std::uint64_t i = 0; !quit.load(std::memory_order_acquire); ++i) {
             // Read BEFORE the push: if stop() had already returned, this push cannot be accepted.
             const bool was_stopped = stopped.load(std::memory_order_acquire);
             const auto dr = yuzu::agent::guardian_dispatch_push_bytes_for_test(
@@ -4726,7 +4741,7 @@ TEST_CASE("#5718 C1: flagged pushes racing the maintenance sweep and stop() neve
             attempts.fetch_add(1, std::memory_order_release);
         }
     });
-    std::thread sweeper([&] {
+    sweeper = std::thread([&] {
         while (!quit.load(std::memory_order_acquire)) {
             r.engine->journal_maintenance_tick();
             if (r.engine->armed_guard_count() != 0) // prefer_spark: every rule is Spark-armed
@@ -4734,6 +4749,7 @@ TEST_CASE("#5718 C1: flagged pushes racing the maintenance sweep and stop() neve
             if (r.engine->spark_armed_rule_count() > static_cast<std::size_t>(R))
                 over_armed.fetch_add(1, std::memory_order_relaxed);
             ticks.fetch_add(1, std::memory_order_release);
+            std::this_thread::yield(); // a tight lock-and-unlock loop must not starve the sender
         }
     });
 
@@ -4746,9 +4762,7 @@ TEST_CASE("#5718 C1: flagged pushes racing the maintenance sweep and stop() neve
     stopped.store(true, std::memory_order_release);
     // Keep the race going until the sender has been refused a few times after stop().
     const bool refused_seen = yuzu::test::spin_until(
-        [&] { return refused_after_stop.load(std::memory_order_acquire) >= 3 ||
-                     attempts.load(std::memory_order_acquire) >= kMaxPushes; },
-        30s);
+        [&] { return refused_after_stop.load(std::memory_order_acquire) >= 3; }, 30s);
     quit.store(true, std::memory_order_release);
     sender.join();
     sweeper.join();
