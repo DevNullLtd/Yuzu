@@ -19263,8 +19263,9 @@ void RestApiV1::register_routes(
                                                      "with acknowledge_fleet_wide: true if the "
                                                      "whole fleet is intended"}),
                     "application/json");
-                audit_fn(req, "guaranteed_state.push", "denied", "GuaranteedState", "",
-                         guardian::kPushFleetWideVerdictsDeniedDetail);
+                (void)detail::emit_behavioral_audit(audit_fn, req, res, "guaranteed_state.push", "denied",
+                                                    "GuaranteedState", "",
+                                                    guardian::kPushFleetWideVerdictsDeniedDetail);
                 return;
             }
             ack_fleet_wide_used = true;
@@ -19287,8 +19288,9 @@ void RestApiV1::register_routes(
                 res.set_content(
                     detail::a4_error(res, "Baseline store unavailable; nothing was sent"),
                     "application/json");
-                audit_fn(req, "guaranteed_state.push", "denied", "GuaranteedState", "",
-                         guardian::kPushEmptyRuleSetCountsUnreadableDetail);
+                (void)detail::emit_behavioral_audit(audit_fn, req, res, "guaranteed_state.push", "denied",
+                                                    "GuaranteedState", "",
+                                                    guardian::kPushEmptyRuleSetCountsUnreadableDetail);
                 return;
             }
             if (!baseline_store->is_open()) {
@@ -19300,8 +19302,9 @@ void RestApiV1::register_routes(
                     detail::a4_error(res, "Guardian store degraded; nothing was sent",
                                      {.retry_after_ms = mcp::kMcpStoreFaultRetryMs}),
                     "application/json");
-                audit_fn(req, "guaranteed_state.push", "denied", "GuaranteedState", "",
-                         guardian::kPushEmptyRuleSetCountsUnreadableDetail);
+                (void)detail::emit_behavioral_audit(audit_fn, req, res, "guaranteed_state.push", "denied",
+                                                    "GuaranteedState", "",
+                                                    guardian::kPushEmptyRuleSetCountsUnreadableDetail);
                 return;
             }
             const auto effective = guardian::read_push_effective_set(
@@ -19321,8 +19324,9 @@ void RestApiV1::register_routes(
                     detail::a4_error(res, "Guardian store degraded; nothing was sent",
                                      {.retry_after_ms = mcp::kMcpStoreFaultRetryMs}),
                     "application/json");
-                audit_fn(req, "guaranteed_state.push", "denied", "GuaranteedState", "",
-                         guardian::kPushEmptyRuleSetCountsUnreadableDetail);
+                (void)detail::emit_behavioral_audit(audit_fn, req, res, "guaranteed_state.push", "denied",
+                                                    "GuaranteedState", "",
+                                                    guardian::kPushEmptyRuleSetCountsUnreadableDetail);
                 return;
             }
             if (guardian::push_effective_set_is_empty(*effective)) {
@@ -19335,9 +19339,11 @@ void RestApiV1::register_routes(
                                             "acknowledge_empty_rule_set: true if a push to an "
                                             "empty rule set is intended"}),
                         "application/json");
-                    audit_fn(req, "guaranteed_state.push", "denied", "GuaranteedState", "",
-                             guardian::push_empty_rule_set_denied_detail(
-                                 effective->rules, effective->effective_rules));
+                    (void)detail::emit_behavioral_audit(audit_fn, req, res, "guaranteed_state.push", "denied",
+                                                        "GuaranteedState", "",
+                                                        guardian::push_empty_rule_set_denied_detail(
+                                                            effective->rules,
+                                                            effective->effective_rules));
                     return;
                 }
                 ack_empty_rule_set_used = true;

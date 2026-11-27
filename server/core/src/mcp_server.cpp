@@ -2119,7 +2119,7 @@ static const ToolDef kTools[] = {
      "send the push again (an agent that already holds the rule set is left in the same state, "
      "but emit_verdicts sends a fresh burst every time). -32602 is a refusal: fix "
      "the argument (or re-deploy the rules) before calling again. An internal error that carries "
-     "retry_after_ms (an unavailable audit log or Guardian store: nothing was sent) may be "
+     "retry_after_ms (an unavailable audit log, Guardian store, push id or target digest: nothing was sent) may be "
      "retried after that delay; one without it (the Baseline store is not wired) is a "
      "configuration fault, so do not retry. emit_verdicts=true is the "
      "census resync: each "

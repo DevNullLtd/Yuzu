@@ -2506,6 +2506,47 @@ TEST_CASE("REST gs.push: a refused attempted row writes no outcome row and retur
     CHECK(h.audit_log[0].result == "attempted");
 }
 
+// #5718 (kimi/codex adversarial review K2): a lost `denied` row for an unacknowledged fleet-wide or
+// empty-rule-set refusal does not change the refusal, but the response says so with
+// Sec-Audit-Failed, the REST counterpart of the MCP twin's audit_persisted:false.
+TEST_CASE("REST gs.push: a refusal whose denied row cannot be stored still refuses and flags it",
+          "[pg][rest][guaranteed_state][push][5718]") {
+    RestGsHarness h;
+    h.push_targets = {"agent-a"};
+    const auto refused = [&](const char* body, const std::string& message) {
+        h.audit_log.clear();
+        h.guardian_push_calls = 0;
+        auto res = h.sink.Post("/api/v1/guaranteed-state/push", body);
+        REQUIRE(res);
+        CHECK(res->status == 400);
+        const auto j = nlohmann::json::parse(res->body, nullptr, false);
+        REQUIRE_FALSE(j.is_discarded());
+        CHECK(j["error"]["message"] == message);
+        CHECK(h.guardian_push_calls == 0);
+        return res;
+    };
+    SECTION("the fleet-wide verdicts refusal") {
+        h.audit_succeeds = true;
+        CHECK(refused(R"({"emit_verdicts":true})", yuzu::server::guardian::kPushFleetWideVerdictsRefusal)
+                  ->get_header_value("Sec-Audit-Failed")
+                  .empty());
+        h.audit_succeeds = false;
+        const auto res =
+            refused(R"({"emit_verdicts":true})", yuzu::server::guardian::kPushFleetWideVerdictsRefusal);
+        CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
+    }
+    SECTION("the empty rule set refusal") {
+        h.audit_succeeds = true;
+        CHECK(refused(R"({"full_sync":true})", yuzu::server::guardian::kPushEmptyRuleSetRefusal)
+                  ->get_header_value("Sec-Audit-Failed")
+                  .empty());
+        h.audit_succeeds = false;
+        const auto res =
+            refused(R"({"full_sync":true})", yuzu::server::guardian::kPushEmptyRuleSetRefusal);
+        CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
+    }
+}
+
 // #5718 (G8-CO-B): the two ways the push-intent record itself can fail. Both refuse the push with
 // a retryable 503, send nothing, and leave one `denied` row (never an `attempted` row, because
 // there is nothing to record an intent for). The failures are injected through the test seam

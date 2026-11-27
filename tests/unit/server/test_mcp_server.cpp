@@ -9511,8 +9511,9 @@ TEST_CASE("MCP #5718: push_guardian_rules advertises emit_verdicts in both schem
     CHECK(desc.find("agents x") == std::string::npos);
     // An internal error that carries retry_after_ms is retryable, unlike a -32602 refusal (fix the
     // argument first) and unlike the unwired Baseline store, which carries none.
-    CHECK(desc.find("An internal error that carries retry_after_ms (an unavailable audit log or "
-                    "Guardian store: nothing was sent) may be retried after that delay; one "
+    CHECK(desc.find("An internal error that carries retry_after_ms (an unavailable audit log, "
+                    "Guardian store, push id or target digest: nothing was sent) may be retried "
+                    "after that delay; one "
                     "without it (the Baseline store is not wired) is a configuration fault, so "
                     "do not retry.") != std::string::npos);
     // The blanket retry warning is qualified, so it does not contradict the retryable errors.
