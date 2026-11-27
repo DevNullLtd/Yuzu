@@ -157,6 +157,29 @@ std::expected<Bundle, BundleLoadError> load_reconcile_bundle(const RuleRowsSourc
     return make_bundle(std::move(filtered), std::move(*deployed_result));
 }
 
+std::expected<PushEffectiveSet, BundleLoadError>
+read_push_effective_set(const RuleRowsSource& list_rules, const DeployedIdsSource& deployed_ids) {
+    if (!list_rules || !deployed_ids)
+        return std::unexpected(
+            BundleLoadError{BundleLoadError::Source::other, "push sources not configured"});
+    auto rules_result = list_rules();
+    if (!rules_result)
+        return std::unexpected(
+            BundleLoadError{BundleLoadError::Source::rules, std::move(rules_result.error())});
+    auto deployed_result = deployed_ids();
+    if (!deployed_result)
+        return std::unexpected(
+            BundleLoadError{BundleLoadError::Source::deployed, std::move(deployed_result.error())});
+    const auto filtered = filter_deployed_members(*rules_result, *deployed_result);
+    PushEffectiveSet set;
+    set.rules = rules_result->size();
+    // build_agent_push skips a row that is not enabled, so only enabled members count.
+    set.effective_rules = static_cast<std::size_t>(
+        std::count_if(filtered.begin(), filtered.end(),
+                      [](const GuaranteedStateRuleRow& row) { return row.enabled; }));
+    return set;
+}
+
 bool os_target_matches(std::string_view target, std::string_view agent_os) {
     if (target.empty())
         return true;  // rule applies to every OS

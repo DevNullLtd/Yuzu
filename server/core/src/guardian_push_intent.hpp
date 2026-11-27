@@ -59,26 +59,45 @@ inline constexpr const char* kPushFleetWideVerdictsRefusal =
 inline constexpr const char* kPushFleetWideVerdictsDeniedDetail =
     "fleet-wide emit_verdicts not acknowledged";
 
-/// A `full_sync` push while the server holds no rules or no deployed Baseline converges every agent
-/// in scope to ZERO guards (a full sync with no rules is a teardown), so the caller must say so with
-/// `acknowledge_empty_rule_set: true`. The predicate is `raise_target_set_is_empty`
-/// (guardian_generation_raise.hpp), the same one the policy-generation raise uses.
+/// The scope the fan-out treats as the whole fleet: an empty or absent one (`server.cpp` resolves
+/// every registered agent for it). The one test both guards and the fan-out use. A scope that names
+/// everything by an expression (a tautology) is NOT empty and is not caught: the guard stops the
+/// accident of omitting the scope, not a caller who writes a fleet-wide expression.
+[[nodiscard]] inline bool push_scope_is_fleet_wide(const std::string& scope) {
+    return scope.empty();
+}
+
+/// A `full_sync` push converges every agent in scope to exactly the rules it sends, so when no
+/// ENABLED rule is a member of a deployed Baseline it converges them to ZERO guards (a full sync
+/// with nothing to send is a teardown). The caller must say so with
+/// `acknowledge_empty_rule_set: true`. The decision is
+/// `push_effective_set_is_empty(read_push_effective_set(...))` (guardian_push_builder.hpp), built
+/// on the same `filter_deployed_members` the fan-out uses. It reads the rule rows and the deployed
+/// member ids; it does not look at the per-agent OS-target and scope filters. The policy-generation
+/// raise route still uses the row-count predicate `raise_target_set_is_empty`
+/// (guardian_generation_raise.hpp), which is narrower.
 inline constexpr const char* kPushEmptyRuleSetRefusal =
-    "the server holds no rules or no deployed Baseline, so a full_sync push would converge every "
-    "agent in scope to zero guards; restore or re-deploy the rules first, or resend with "
+    "no enabled rule is a member of a deployed Baseline, so a full_sync push would converge every "
+    "agent in scope to zero guards; restore or re-deploy the rules, or resend with "
     "acknowledge_empty_rule_set: true if that is intended";
 
 /// Audit detail for that refusal. Every field is a number.
 [[nodiscard]] inline std::string push_empty_rule_set_denied_detail(std::size_t rules,
-                                                                   std::size_t deployed_baselines) {
+                                                                   std::size_t effective_rules) {
     return "empty rule set not acknowledged; rules=" + std::to_string(rules) +
-           "; deployed_baselines=" + std::to_string(deployed_baselines);
+           "; effective_rules=" + std::to_string(effective_rules);
 }
 
-/// Audit detail when the two counts the guard needs cannot be read (the push is refused, never
-/// treated as an empty set and never let through unchecked).
+/// Audit detail when the rule rows or the deployed member ids the guard needs cannot be read (the
+/// push is refused, never treated as an empty set and never let through unchecked).
 inline constexpr const char* kPushEmptyRuleSetCountsUnreadableDetail =
-    "store degraded: rule or deployed Baseline count unreadable";
+    "store degraded: rule or deployed Baseline read unreadable";
+
+/// Tokens the `attempted` row carries when an acknowledgement was DECISIVE, that is, when the push
+/// would have been refused without it. Each is a fixed token with no caller text, placed after
+/// ` emit_verdicts=<bool>` and before the push id keys, fleet-wide first.
+inline constexpr const char* kPushAckFleetWideToken = " ack_fleet_wide=true";
+inline constexpr const char* kPushAckEmptyRuleSetToken = " ack_empty_rule_set=true";
 
 /// A fresh push id: `push-` followed by 32 lowercase hex characters from the CSPRNG. nullopt
 /// when the CSPRNG failed; the caller refuses the push (503) rather than send one with no id.

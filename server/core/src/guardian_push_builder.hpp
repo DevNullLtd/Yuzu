@@ -140,6 +140,33 @@ using DeployedIdsSource = std::function<std::expected<std::unordered_set<std::st
 [[nodiscard]] std::expected<Bundle, BundleLoadError>
 load_reconcile_bundle(const RuleRowsSource& list_rules, const DeployedIdsSource& deployed_ids);
 
+// What an operator full_sync push would hand to the fleet, read once for the route-level guard
+// that refuses a push converging every agent to zero guards (#5718, UP-10). `rules` is every
+// rule row the store holds. `effective_rules` is the number of those that are ENABLED and are
+// members of a deployed Baseline: the set `build_agent_push` starts from, before the per-agent
+// OS-target and scope filters and before its per-row validity guards (a rule_id charset or depth
+// guard can still drop a row inside the builder). It is zero when nothing is deployed, when a
+// deployed Baseline's snapshot is empty or malformed, when no rule is a member of one, and when
+// every member is disabled.
+struct PushEffectiveSet {
+    std::size_t rules = 0;
+    std::size_t effective_rules = 0;
+};
+
+// The route-level guard's read: the same two catastrophic reads the fan-out and the heartbeat
+// reconcile take (the rule rows, then the deployed member ids), filtered by the same
+// `filter_deployed_members`, so the guard and the fan-out cannot disagree about which rules reach
+// an agent. A failed rule read is `Source::rules` (the deployed read is then NOT attempted), a
+// failed deployed read is `Source::deployed`, and unset sources are `Source::other`; the caller
+// refuses the push on any of them and never reads an unreadable set as empty.
+[[nodiscard]] std::expected<PushEffectiveSet, BundleLoadError>
+read_push_effective_set(const RuleRowsSource& list_rules, const DeployedIdsSource& deployed_ids);
+
+// True when a full_sync push would converge every agent in scope to zero guards.
+[[nodiscard]] inline bool push_effective_set_is_empty(const PushEffectiveSet& set) {
+    return set.effective_rules == 0;
+}
+
 // Per-rule, LRU-bounded, time-based log-rate sampler for the depth-guard
 // exclusion path (#4497/#4499 - replaces the single shared count+episode
 // sampler #4478 originally shipped). One process-wide instance is still

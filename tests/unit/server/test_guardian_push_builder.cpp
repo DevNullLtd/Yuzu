@@ -956,3 +956,120 @@ TEST_CASE("push_targets_digest: takes the list by value and scales as N log N",
     // A generous bound: 100,000 ids digest in well under a second even on a loaded runner.
     CHECK(elapsed < std::chrono::seconds(5));
 }
+
+// #5718 (UP-10): the route-level guard reads the same set the fan-out sends, through the same
+// filter_deployed_members, so it cannot disagree with the fan-out about which rules reach an agent.
+namespace {
+guardian::RuleRowsSource rules_source(std::vector<GuaranteedStateRuleRow> rows) {
+    return [rows = std::move(rows)] {
+        return std::expected<std::vector<GuaranteedStateRuleRow>, std::string>{rows};
+    };
+}
+guardian::DeployedIdsSource deployed_source(std::unordered_set<std::string> ids) {
+    return [ids = std::move(ids)] {
+        return std::expected<std::unordered_set<std::string>, std::string>{ids};
+    };
+}
+} // namespace
+
+TEST_CASE("read_push_effective_set: only ENABLED rules that are members of a deployed Baseline "
+          "count, and every state that sends nothing is empty",
+          "[guardian_push_builder][5718][effective_set]") {
+    const auto read = [](std::vector<GuaranteedStateRuleRow> rows,
+                         std::unordered_set<std::string> deployed) {
+        return guardian::read_push_effective_set(rules_source(std::move(rows)),
+                                                 deployed_source(std::move(deployed)));
+    };
+    SECTION("nothing stored") {
+        const auto set = read({}, {});
+        REQUIRE(set.has_value());
+        CHECK(set->rules == 0);
+        CHECK(set->effective_rules == 0);
+        CHECK(guardian::push_effective_set_is_empty(*set));
+    }
+    SECTION("rules but no deployed member ids (nothing deployed, or an empty or malformed snapshot)") {
+        const auto set = read({row("r1", "windows", "")}, {});
+        REQUIRE(set.has_value());
+        CHECK(set->rules == 1);
+        CHECK(set->effective_rules == 0);
+        CHECK(guardian::push_effective_set_is_empty(*set));
+    }
+    SECTION("a rule that is not a member of any deployed Baseline") {
+        const auto set = read({row("r1", "windows", "")}, {"some-other-rule"});
+        REQUIRE(set.has_value());
+        CHECK(set->effective_rules == 0);
+        CHECK(guardian::push_effective_set_is_empty(*set));
+    }
+    SECTION("a member that is disabled does not count") {
+        const auto set = read({row("r1", "windows", "", /*enabled=*/false)}, {"r1"});
+        REQUIRE(set.has_value());
+        CHECK(set->rules == 1);
+        CHECK(set->effective_rules == 0);
+        CHECK(guardian::push_effective_set_is_empty(*set));
+    }
+    SECTION("one enabled member among disabled ones is enough") {
+        const auto set = read({row("r1", "windows", "", false), row("r2", "linux", ""),
+                               row("r3", "windows", "")},
+                              {"r1", "r2"});
+        REQUIRE(set.has_value());
+        CHECK(set->rules == 3);
+        CHECK(set->effective_rules == 1);
+        CHECK_FALSE(guardian::push_effective_set_is_empty(*set));
+    }
+    SECTION("the per-agent OS target is not applied: a rule for one OS counts") {
+        const auto set = read({row("r1", "macos", "")}, {"r1"});
+        REQUIRE(set.has_value());
+        CHECK(set->effective_rules == 1);
+    }
+}
+
+TEST_CASE("read_push_effective_set: a failed read is an error naming its source, never an empty "
+          "set, and the deployed read is not attempted after a failed rule read",
+          "[guardian_push_builder][5718][effective_set]") {
+    int deployed_calls = 0;
+    SECTION("the rule rows cannot be read") {
+        const auto set = guardian::read_push_effective_set(
+            [] {
+                return std::expected<std::vector<GuaranteedStateRuleRow>, std::string>{
+                    std::unexpected(std::string("rules down"))};
+            },
+            [&] {
+                ++deployed_calls;
+                return std::expected<std::unordered_set<std::string>, std::string>{
+                    std::unordered_set<std::string>{}};
+            });
+        REQUIRE_FALSE(set.has_value());
+        CHECK(set.error().source == guardian::BundleLoadError::Source::rules);
+        CHECK(set.error().detail == "rules down");
+        CHECK(deployed_calls == 0);
+    }
+    SECTION("the deployed member ids cannot be read") {
+        const auto set = guardian::read_push_effective_set(
+            rules_source({row("r1", "windows", "")}), [] {
+                return std::expected<std::unordered_set<std::string>, std::string>{
+                    std::unexpected(std::string("baselines down"))};
+            });
+        REQUIRE_FALSE(set.has_value());
+        CHECK(set.error().source == guardian::BundleLoadError::Source::deployed);
+        CHECK(set.error().detail == "baselines down");
+    }
+    SECTION("an unset source is an error, not an empty set") {
+        const auto set = guardian::read_push_effective_set(guardian::RuleRowsSource{},
+                                                           deployed_source({}));
+        REQUIRE_FALSE(set.has_value());
+        CHECK(set.error().source == guardian::BundleLoadError::Source::other);
+    }
+}
+
+TEST_CASE("push_scope_is_fleet_wide: only an empty scope is fleet-wide; an expression that happens "
+          "to match every agent is a named scope and is NOT caught (documented limit)",
+          "[guardian_push_builder][5718][fleet_wide]") {
+    CHECK(guardian::push_scope_is_fleet_wide(""));
+    CHECK_FALSE(guardian::push_scope_is_fleet_wide("tag:role == \"printer\""));
+    // A tautology matches every agent but is a scope the caller wrote; Guard A stops the accident of
+    // omitting the scope, not a caller who writes an all-matching expression.
+    CHECK_FALSE(guardian::push_scope_is_fleet_wide("ostype != \"no-such-os\""));
+    // Whitespace is not empty here: the scope parser refuses it (see test_scope_engine.cpp), so it
+    // never reaches the fan-out as fleet-wide.
+    CHECK_FALSE(guardian::push_scope_is_fleet_wide("   "));
+}

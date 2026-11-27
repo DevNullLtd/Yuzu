@@ -24837,7 +24837,7 @@ private:
                 // toggle to the affected rule's scope_expr (was the whole fleet); an
                 // empty scope still means fleet-wide.
                 std::vector<std::string> targets;
-                if (scope.empty()) {
+                if (guardian::push_scope_is_fleet_wide(scope)) {
                     targets = registry_.all_ids();
                 } else if (scope.starts_with("group:") && mgmt_group_store_) {
                     // A degraded membership read aborts the push (-2): an empty

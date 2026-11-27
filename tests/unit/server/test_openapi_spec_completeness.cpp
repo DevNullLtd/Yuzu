@@ -435,6 +435,26 @@ TEST_CASE("openapi_spec_json(): POST /guaranteed-state/push documents emit_verdi
     // The read it names exists in the same document.
     CHECK(spec["paths"].contains("/guaranteed-state/rules/{rule_id}/status"));
 
+    // #5718 (UP-103, UP-10): the two acknowledgements are named, optional booleans that default to
+    // false, the property that triggers the empty-set refusal says so, and the 400 text names both
+    // refusals. A rename, a type change or a dropped sentence must fail here.
+    for (const char* ack : {"acknowledge_fleet_wide", "acknowledge_empty_rule_set"}) {
+        INFO(ack);
+        REQUIRE(req_props.contains(ack));
+        CHECK(req_props[ack]["type"] == "boolean");
+        CHECK(req_props[ack]["default"] == false);
+        CHECK(req_props[ack]["description"].get<std::string>().find("refused with 400") !=
+              std::string::npos);
+    }
+    const json& req_schema = op["requestBody"]["content"]["application/json"]["schema"];
+    CHECK_FALSE(req_schema.contains("required")); // both are optional
+    CHECK(req_props["full_sync"]["description"].get<std::string>().find(
+              "acknowledge_empty_rule_set") != std::string::npos);
+    const std::string r400 = op["responses"]["400"]["description"].get<std::string>();
+    CHECK(r400.find("acknowledge_fleet_wide") != std::string::npos);
+    CHECK(r400.find("acknowledge_empty_rule_set") != std::string::npos);
+    CHECK(r400.find("member of a deployed Baseline") != std::string::npos);
+
     const json& data =
         op["responses"]["202"]["content"]["application/json"]["schema"]["properties"]["data"];
     // `agents` counts dispatches: neither a delivery receipt nor a count of honoured requests.

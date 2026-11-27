@@ -272,10 +272,16 @@ def delete_rule(op, rule_id):
         return False
 
 
-def push_full_sync(op):
+def push_full_sync(op, ack_empty=False):
+    # A full_sync that would send no enabled rule of a deployed Baseline converges every agent to
+    # zero guards, and the server refuses it with 400 unless acknowledge_empty_rule_set is true. The
+    # teardown paths below delete the Baseline and every rule first, so their push is exactly that.
+    body = {"full_sync": True}
+    if ack_empty:
+        body["acknowledge_empty_rule_set"] = True
     req = urllib.request.Request(
         BASE + "/api/v1/guaranteed-state/push",
-        data=json.dumps({"full_sync": True}).encode(),
+        data=json.dumps(body).encode(),
         headers={"Content-Type": "application/json"},
     )
     op.open(req, timeout=15)
@@ -446,7 +452,7 @@ def cmd_teardown(op):
     for rule in all_rules("C:\\YuzuResGate"):
         if not delete_rule(op, rule["rule_id"]):
             failed += 1
-    push_full_sync(op)
+    push_full_sync(op, ack_empty=True)
     print(f"[resgate-load] deleted {3*N - failed}/{3*N} guards, pushed full_sync "
           f"(scratch dir + registry keys NOT auto-removed - clean up by hand if desired)")
     return 1 if failed else 0
@@ -485,7 +491,7 @@ def cmd_teardown_errored(op, denied_dir, denied_hive_key):
     for rule in all_rules_errored(denied_dir, denied_hive_key):
         if not delete_rule(op, rule["rule_id"]):
             failed += 1
-    push_full_sync(op)
+    push_full_sync(op, ack_empty=True)
     print(f"[resgate-load] deleted-errored {2*N - failed}/{2*N} guards, pushed full_sync "
           f"(deny-ACL dir/key NOT auto-removed - clean up by hand)")
     return 1 if failed else 0

@@ -2529,7 +2529,7 @@ const std::string& openapi_spec() {
 )json"
         R"json(
     "/guaranteed-state/push": {
-      "post": {"operationId": "postGuaranteedStatePush", "summary": "Queue a Guaranteed State rule push to agents", "tags": ["Guaranteed State"], "description": "Requires GuaranteedState:Push. Returns 202 Accepted — agent delivery is asynchronous. The server resolves the scope and delivers each in-scope agent a per-agent filtered rule set (os_target + scope_expr).", "requestBody": {"content": {"application/json": {"schema": {"type": "object", "properties": {"scope": {"type": "string", "description": "Scope DSL selector (empty = all agents)"}, "full_sync": {"type": "boolean", "default": false, "description": "true replaces the agent's rule set; false merges and does not retry a still-unresolved rule the push omits"}, "emit_verdicts": {"type": "boolean", "default": false, "description": "true asks each agent that receives this push for a fresh verdict from every healthy rule the push would otherwise leave untouched, so a server census row lost with the server's state is written again. Effective only on agents that run the Spark detection path, which no released agent does today; other agents ignore it. It costs about one event per healthy rule per agent, is never sent automatically, and is meant to be sent once rather than in a loop. The server does not pace the burst; send about 1,000 agents per push (an estimate; scope by tag) and watch the ingest signals in the Guaranteed State manual, section Cost and pacing. Read the result with GET /guaranteed-state/rules/{rule_id}/status. A value that is present and not a boolean is refused with 400. Refused with 400 when scope is empty or absent unless acknowledge_fleet_wide is true."}, "acknowledge_fleet_wide": {"type": "boolean", "default": false, "description": "Required to be true to send emit_verdicts true with an empty or absent scope, which asks every agent in the fleet for a verdict burst. Ignored otherwise. A value that is present and not a boolean is refused with 400."}, "acknowledge_empty_rule_set": {"type": "boolean", "default": false, "description": "Required to be true to send a full_sync push while the server holds no rules or no deployed Baseline, which converges every agent in scope to zero guards. Ignored otherwise. A value that is present and not a boolean is refused with 400."}}}}}}, "responses": {"202": {"description": "Push queued", "content": {"application/json": {"schema": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"type": "object", "properties": {"queued": {"type": "boolean", "enum": [true]}, "rules": {"type": "integer", "description": "Rule count in the store at push time."}, "agents": {"type": "integer", "description": "Agents the push was dispatched to, not a delivery receipt and not a count of agents that honoured the request; 0 when nothing was dispatched."}, "scope": {"type": "string", "description": "The scope expression echoed from the request; empty when none was sent."}, "full_sync": {"type": "boolean", "description": "The full_sync value the push used."}, "emit_verdicts": {"type": "boolean", "description": "The emit_verdicts value the push used."}, "push_id": {"type": "string", "description": "Opaque id of this push, also written to its audit rows as push_id=. The attempted row records the intended target set (targets=, a count, and targets_sha256=, a SHA-256 digest of the sorted agent ids; no agent is named) and the closing success row records reached=, the same number as agents. An attempted row with no closing row for the same push_id means the server stopped before the outcome was written: treat every agent in the intended set as possibly reached and send the push again (an agent that already holds the pushed rule set is left in the same state, but a push with emit_verdicts sends a fresh verdict burst every time). Neither the digest nor reached is a delivery receipt."}, "note": {"type": "string", "description": "Present only when emit_verdicts was true: agents counts dispatches, not honoured requests, because an agent that does not run the Spark detection path (every released agent today) ignores emit_verdicts. Verify per rule with the rule-status route."}}, "required": ["queued", "rules", "agents", "scope", "full_sync", "emit_verdicts", "push_id"]}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}}}}}, "400": {"description": "Invalid JSON body, an unparseable scope expression, or a scope that is present and not a string, or a full_sync, emit_verdicts, acknowledge_fleet_wide or acknowledge_empty_rule_set that is present and not a boolean; or emit_verdicts true with an empty scope and no acknowledge_fleet_wide; or full_sync true while the server holds no rules or no deployed Baseline and no acknowledge_empty_rule_set. Each refusal writes one denied audit row and sends nothing"}, "401": {"description": "MFA step-up required (stale/absent proof) — see meta.challenge_url"}, "403": {"description": "Service-scoped API token — a full_sync push is fleet-wide by nature and cannot be confined to the token's service; the single most severe instance of this confinement-gap class on this branch."}, "503": {"description": "Refused with nothing dispatched, for one of four causes, all retryable (standard error envelope, retry_after_ms 5000). Either a store the push depends on is degraded or unreachable (guaranteed-state, Baseline, tag, custom-property or management-group), and the push is refused rather than fanned out empty; or, for a full_sync push, the rule or deployed Baseline count the empty-rule-set check reads is unreadable; or the push id or the target digest could not be produced (a failed random source or digest provider); or the audit log is unavailable (message: audit log unavailable; the change was not made), the attempted audit row could not be stored, and the response carries the header Sec-Audit-Failed: true"}}}
+      "post": {"operationId": "postGuaranteedStatePush", "summary": "Queue a Guaranteed State rule push to agents", "tags": ["Guaranteed State"], "description": "Requires GuaranteedState:Push. Returns 202 Accepted — agent delivery is asynchronous. The server resolves the scope and delivers each in-scope agent a per-agent filtered rule set (os_target + scope_expr).", "requestBody": {"content": {"application/json": {"schema": {"type": "object", "properties": {"scope": {"type": "string", "description": "Scope DSL selector (empty = all agents)"}, "full_sync": {"type": "boolean", "default": false, "description": "true replaces the agent's rule set; false merges and does not retry a still-unresolved rule the push omits. Refused with 400 unless acknowledge_empty_rule_set is true when no enabled rule is a member of a deployed Baseline, because the push would then converge every agent in scope to zero guards"}, "emit_verdicts": {"type": "boolean", "default": false, "description": "true asks each agent that receives this push for a fresh verdict from every healthy rule the push would otherwise leave untouched, so a server census row lost with the server's state is written again. Effective only on agents that run the Spark detection path, which no released agent does today; other agents ignore it. It costs about one event per healthy rule per agent, is never sent automatically, and is meant to be sent once rather than in a loop. The server does not pace the burst; send about 1,000 agents per push (an estimate; scope by tag) and watch the ingest signals in the Guaranteed State manual, section Cost and pacing. Read the result with GET /guaranteed-state/rules/{rule_id}/status. A value that is present and not a boolean is refused with 400. Refused with 400 when scope is empty or absent unless acknowledge_fleet_wide is true."}, "acknowledge_fleet_wide": {"type": "boolean", "default": false, "description": "Required to be true to send emit_verdicts true with an empty or absent scope, which asks every agent in the fleet for a verdict burst. Ignored otherwise. A value that is present and not a boolean is refused with 400."}, "acknowledge_empty_rule_set": {"type": "boolean", "default": false, "description": "Required to be true to send a full_sync push when no enabled rule is a member of a deployed Baseline (no rules, no deployed Baseline, an empty or malformed snapshot, no member rule, or only disabled members), which converges every agent in scope to zero guards. Ignored otherwise. A value that is present and not a boolean is refused with 400."}}}}}}, "responses": {"202": {"description": "Push queued", "content": {"application/json": {"schema": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"type": "object", "properties": {"queued": {"type": "boolean", "enum": [true]}, "rules": {"type": "integer", "description": "Rule count in the store at push time."}, "agents": {"type": "integer", "description": "Agents the push was dispatched to, not a delivery receipt and not a count of agents that honoured the request; 0 when nothing was dispatched."}, "scope": {"type": "string", "description": "The scope expression echoed from the request; empty when none was sent."}, "full_sync": {"type": "boolean", "description": "The full_sync value the push used."}, "emit_verdicts": {"type": "boolean", "description": "The emit_verdicts value the push used."}, "push_id": {"type": "string", "description": "Opaque id of this push, also written to its audit rows as push_id=. The attempted row records the intended target set (targets=, a count, and targets_sha256=, a SHA-256 digest of the sorted agent ids; no agent is named) and the closing success row records reached=, the same number as agents. An attempted row with no closing row for the same push_id means the server stopped before the outcome was written: treat every agent in the intended set as possibly reached and send the push again (an agent that already holds the pushed rule set is left in the same state, but a push with emit_verdicts sends a fresh verdict burst every time). Neither the digest nor reached is a delivery receipt."}, "note": {"type": "string", "description": "Present only when emit_verdicts was true: agents counts dispatches, not honoured requests, because an agent that does not run the Spark detection path (every released agent today) ignores emit_verdicts. Verify per rule with the rule-status route."}}, "required": ["queued", "rules", "agents", "scope", "full_sync", "emit_verdicts", "push_id"]}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}}}}}, "400": {"description": "Invalid JSON body, an unparseable scope expression, or a scope that is present and not a string, or a full_sync, emit_verdicts, acknowledge_fleet_wide or acknowledge_empty_rule_set that is present and not a boolean; or emit_verdicts true with an empty scope and no acknowledge_fleet_wide; or full_sync true when no enabled rule is a member of a deployed Baseline and no acknowledge_empty_rule_set. Each refusal writes one denied audit row and sends nothing"}, "401": {"description": "MFA step-up required (stale/absent proof) — see meta.challenge_url"}, "403": {"description": "Service-scoped API token — a full_sync push is fleet-wide by nature and cannot be confined to the token's service; the single most severe instance of this confinement-gap class on this branch."}, "503": {"description": "Refused with nothing dispatched, for one of four causes, all retryable (standard error envelope, retry_after_ms 5000). Either a store the push depends on is degraded or unreachable (guaranteed-state, Baseline, tag, custom-property or management-group), and the push is refused rather than fanned out empty; or, for a full_sync push, the rule rows or deployed Baseline members the empty-rule-set check reads are unreadable, or the Baseline store is not wired; or the push id or the target digest could not be produced (a failed random source or digest provider); or the audit log is unavailable (message: audit log unavailable; the change was not made), the attempted audit row could not be stored, and the response carries the header Sec-Audit-Failed: true"}}}
     })json"
         // Split here (MSVC C2026 16,380-byte cap): keeps the segment above under the
         // 16,000-byte working ceiling. Byte-identical emit, as for the split above.
@@ -19249,56 +19249,89 @@ void RestApiV1::register_routes(
             }
             acknowledge_empty_rule_set = it->get<bool>();
         }
-        // UP-103: an empty scope is fleet-wide (the fan-out tests `scope.empty()` and nothing
-        // else), so a census resync with no scope needs the caller to say the fleet is meant.
-        // Decided before the push id is minted: one denied row, nothing sent.
-        if (emit_verdicts && scope.empty() && !acknowledge_fleet_wide) {
-            refuse_field(guardian::kPushFleetWideVerdictsRefusal,
+        // UP-103: an empty scope is fleet-wide (guardian::push_scope_is_fleet_wide, the test the
+        // fan-out itself uses), so a census resync with no scope needs the caller to say the
+        // fleet is meant. Decided before the push id is minted: one denied row, nothing sent.
+        // When the acknowledgement is what admits the push, the attempted row records it.
+        bool ack_fleet_wide_used = false;
+        if (emit_verdicts && guardian::push_scope_is_fleet_wide(scope)) {
+            if (!acknowledge_fleet_wide) {
+                res.status = 400;
+                res.set_content(
+                    detail::a4_error(res, guardian::kPushFleetWideVerdictsRefusal,
+                                     {.remediation = "name a scope (for example a tag), or resend "
+                                                     "with acknowledge_fleet_wide: true if the "
+                                                     "whole fleet is intended"}),
+                    "application/json");
+                audit_fn(req, "guaranteed_state.push", "denied", "GuaranteedState", "",
                          guardian::kPushFleetWideVerdictsDeniedDetail);
-            return;
+                return;
+            }
+            ack_fleet_wide_used = true;
         }
-        // UP-10: a full_sync push while the server holds no rules or no deployed Baseline converges
-        // every agent in scope to zero guards. The two counts are the checked reads the
-        // policy-generation raise takes; a degraded read refuses the push (never read as 0, and
-        // never waved through). A delta push reads neither count.
+        // UP-10: a full_sync push converges every agent in scope to exactly the rules it sends, so
+        // when no ENABLED rule is a member of a deployed Baseline it converges them to zero guards.
+        // The set is read through guardian::read_push_effective_set, which uses the same
+        // filter_deployed_members as the fan-out; a degraded read refuses the push (never read as
+        // empty, and never waved through, with or without the acknowledgement). A delta push reads
+        // neither the rules nor the deployed set here.
+        bool ack_empty_rule_set_used = false;
+        std::size_t rule_count = 0;
         if (full_sync) {
             if (!baseline_store || !baseline_store->is_open()) {
+                spdlog::warn("guaranteed_state.push: Baseline store not wired or not open");
                 res.status = 503;
                 res.set_content(
-                    detail::a4_error(res, "service unavailable",
+                    detail::a4_error(res, "Baseline store unavailable; nothing was sent",
                                      {.retry_after_ms = mcp::kMcpStoreFaultRetryMs}),
                     "application/json");
                 audit_fn(req, "guaranteed_state.push", "denied", "GuaranteedState", "",
                          guardian::kPushEmptyRuleSetCountsUnreadableDetail);
                 return;
             }
-            const auto rule_total = guaranteed_state_store->rule_count_checked();
-            const auto deployed_total = baseline_store->deployed_baseline_count_checked();
-            if (!rule_total || !deployed_total) {
-                spdlog::warn("guaranteed_state.push: count read failed: {}",
-                             ::yuzu::log_key_token(!rule_total ? rule_total.error()
-                                                               : deployed_total.error()));
+            const auto effective = guardian::read_push_effective_set(
+                [&] { return guaranteed_state_store->list_rules(); },
+                [&] { return baseline_store->deployed_member_rule_ids(); });
+            if (!effective) {
+                using Source = guardian::BundleLoadError::Source;
+                const auto failed = effective.error().source;
+                spdlog::warn("guaranteed_state.push: {} read failed: {}",
+                             failed == Source::rules
+                                 ? "rule"
+                                 : (failed == Source::deployed ? "deployed Baseline member"
+                                                               : "push source"),
+                             ::yuzu::log_key_token(effective.error().detail));
                 res.status = 503;
                 res.set_content(
-                    detail::a4_error(res,
-                                     "Guardian store degraded; nothing was sent",
+                    detail::a4_error(res, "Guardian store degraded; nothing was sent",
                                      {.retry_after_ms = mcp::kMcpStoreFaultRetryMs}),
                     "application/json");
                 audit_fn(req, "guaranteed_state.push", "denied", "GuaranteedState", "",
                          guardian::kPushEmptyRuleSetCountsUnreadableDetail);
                 return;
             }
-            if (guardian::raise_target_set_is_empty(*rule_total, *deployed_total) &&
-                !acknowledge_empty_rule_set) {
-                res.status = 400;
-                res.set_content(detail::a4_error(res, guardian::kPushEmptyRuleSetRefusal),
-                                "application/json");
-                audit_fn(req, "guaranteed_state.push", "denied", "GuaranteedState", "",
-                         guardian::push_empty_rule_set_denied_detail(*rule_total, *deployed_total));
-                return;
+            if (guardian::push_effective_set_is_empty(*effective)) {
+                if (!acknowledge_empty_rule_set) {
+                    res.status = 400;
+                    res.set_content(
+                        detail::a4_error(
+                            res, guardian::kPushEmptyRuleSetRefusal,
+                            {.remediation = "restore or re-deploy the rules, or resend with "
+                                            "acknowledge_empty_rule_set: true if a push to an "
+                                            "empty rule set is intended"}),
+                        "application/json");
+                    audit_fn(req, "guaranteed_state.push", "denied", "GuaranteedState", "",
+                             guardian::push_empty_rule_set_denied_detail(
+                                 effective->rules, effective->effective_rules));
+                    return;
+                }
+                ack_empty_rule_set_used = true;
             }
+            // The rule total of the checked read the guard just took, not a second unchecked read.
+            rule_count = effective->rules;
+        } else {
+            rule_count = guaranteed_state_store->rule_count();
         }
-        const auto rule_count = guaranteed_state_store->rule_count();
         // Sanitize scope before embedding in the audit detail: operators
         // with GuaranteedState:Push can otherwise post a scope containing
         // raw quotes, CR/LF, NULs, or pipes, which appear verbatim in the
@@ -19351,6 +19384,12 @@ void RestApiV1::register_routes(
         }
         const std::string& push_id = *minted_push_id;
         const std::string push_id_suffix = " push_id=" + push_id;
+        // When an acknowledgement is what admitted the push, the attempted row says so (a fixed
+        // token, no caller text), so a deliberate fleet-wide census resync or a push to an empty
+        // rule set is distinguishable from an ordinary one in the audit trail.
+        const std::string ack_tokens =
+            std::string(ack_fleet_wide_used ? guardian::kPushAckFleetWideToken : "") +
+            (ack_empty_rule_set_used ? guardian::kPushAckEmptyRuleSetToken : "");
         int pushed = 0;
         if (guardian_push_fn) {
             // #5718: "no audit row, no mutation", the posture of the sibling policy-generation
@@ -19382,7 +19421,7 @@ void RestApiV1::register_routes(
                     "rules=" + std::to_string(rule_count) + " full_sync=" +
                         (full_sync ? "true" : "false") + " scope=\"" +
                         sanitize_audit_string(scope) +
-                        "\" emit_verdicts=" + (emit_verdicts ? "true" : "false") +
+                        "\" emit_verdicts=" + (emit_verdicts ? "true" : "false") + ack_tokens +
                         push_id_suffix + " targets=" + std::to_string(targets.size()) +
                         " targets_sha256=" + *digest);
             };
