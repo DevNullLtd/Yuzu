@@ -12416,8 +12416,8 @@ public:
         // `deadline`, so every join below is now bounded by `deadline` plus
         // whatever fast-fail unwind/store-call tail follows cancellation
         // (same shape as the fn-null-wait's bound, further down) instead of
-        // by one write deadline (up to 32 minutes) for each agent that does
-        // not accept its send
+        // by the registry's write deadlines (up to 32 minutes for each write
+        // such a thread is in or is waiting behind)
         // (governance #3495: chaos-injector
         // HIGH + codex external tie-break, 2026-08-24; found on the
         // three-thread shape while reviewing #3425's addition of the third
@@ -15198,9 +15198,9 @@ private:
     /// `delay_max_s` > 0 spreads the agents' reports over that many seconds (the pacing rule's
     /// answer); `execution_id` ties the replies to the run's tracker row. The send loop is
     /// synchronous in the request thread, as the other uncapped fan-outs are. ponytail: a background
-    /// sender would free the request worker for a fleet-sized loop; each send is bounded by the
-    /// registry's write deadline, one per agent that does not accept it, and the Runner's live-send
-    /// bound (kMaxLiveRuns) caps the workers such loops can hold until then.
+    /// sender would free the request worker for a fleet-sized loop; each write is bounded by the
+    /// registry's write deadline (a send first waits for an earlier write to the same agent), and
+    /// the Runner's live-send bound (kMaxLiveRuns) caps the workers such loops can hold until then.
     [[nodiscard]] yuzu::server::software_sync::DispatchResult
     push_sync_now_confined(const auth::Session& sess, const std::vector<std::string>& ids,
                            const std::string& source, std::int64_t delay_max_s = 0,

@@ -1669,8 +1669,9 @@ place, **Hardware** and **Software**, each its own page:
       device accepted does not start the cooldown. A single device is exempt from the
       spread, the join and the cooldown. At most three send loops are alive in a server
       process at once, and a fourth is `409`: the server sends to its targets one after
-      another, so each agent that does not accept the command delays the run by up to its
-      deadline. When a directly connected agent has not accepted a command by the write
+      another, so each agent that does not accept the command delays the run until a write
+      deadline passes: its own, or that of an earlier command still being written to that
+      agent. When a directly connected agent has not accepted a command by the write
       deadline (30 seconds for an ordinary command, at most 32 minutes for the largest), the
       server cancels that agent's stream; a command whose write had not completed is counted
       in `skipped_offline`, and the agent reconnects once it sees the closed stream and the

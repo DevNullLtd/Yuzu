@@ -349,8 +349,8 @@ void AgentRegistry::detach_stream(const std::shared_ptr<AgentSession>& session,
                                   const AgentCommandStream* stream) noexcept {
     if (!session)
         return;
-    // Unpublish the stream first, so no later send can take it. Its context and certificate stay
-    // published until no write is using the stream. A null `stream` matches nothing.
+    // Unpublish the stream first, so no later send can take it. This call leaves its context and
+    // certificate published until no write is using the stream. A null `stream` matches nothing.
     bool mine = false;
     grpc::ServerContext* own_context = nullptr;
     {
