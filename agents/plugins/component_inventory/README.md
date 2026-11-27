@@ -263,7 +263,7 @@ For `native`, `archive_changed` means a library changed or vanished between bein
 ## Sample output
 
 <!-- BEGIN GENERATED: plugin-doc-gen samples -->
-**Windows** — captured: windows Windows 10.0.26200 x86_64 · bare-metal · 2026-11-24 · interactive user (elevated) (application, vendor and library names in paths, names and anchor columns redacted) · leg-hash 5af5fa87538c
+**Windows** — captured: windows Windows 10.0.26200 x86_64 · bare-metal · 2026-11-27 · elevated administrator (scheduled task) (application, vendor and library names in paths, names and anchor columns redacted) · leg-hash cb6b4ff630c5
 
 ```
 == action=scan
@@ -295,11 +295,27 @@ comp|native|libredacted8|1.2.7391.0|pe|C:/Program Files/App8/libredacted8.dll|25
 comp|native|libredacted9|1.0.79.0|pe|C:/Program Files/App8/libredacted9.dll|225648|1793313018|App8
 comp|native|libredacted10||unreadable|C:/Program Files/App8/libredacted10.dll|5364040|1793313042|App8
 comp|native|libredacted11||unreadable|C:/Program Files/App8/libredacted11.dll|13846880|1788398156|App8
-… 12 of 5001 rows shown
+… 12 of 4993 rows shown
+[result_status] CONSTRAINED / PARTIAL / windows:component_inventory:dir_unreadable
+
+== action=sweep
+status|sweep|supported|-
+status|scan|constrained|windows:component_inventory:dir_unreadable
+status|python|unsupported|windows:planned
+status|node|unsupported|windows:planned
+status|native|constrained|windows:component_inventory:dir_unreadable
+comp|java|jarredacted1|21.0.13|manifest|C:/Program Files/App1/lib/jarredacted1.jar|110123|1792603614|App1
+comp|java|jarredacted1|21.0.12.1|manifest|C:/Program Files/App2/dir1/lib/jarredacted1.jar|110116|1786486512|App2
+comp|java|jarredacted2||unreadable|C:/Program Files/App3/dir2/java/lib/jarredacted2.ear|19101|1768953600|App3
+comp|java|jarredacted3||unreadable|C:/Program Files/App3/dir2/java/lib/jarredacted3.jar|1161454|1768953600|App3
+comp|java|jarredacted4||unreadable|C:/Program Files/App3/dir2/java/lib/jarredacted4.jar|8492458|1768953600|App3
+comp|java|jarredacted5||unreadable|C:/Program Files/App3/dir2/java/lib/jarredacted5.jar|707261|1768953600|App3
+comp|java|jarredacted6|9.4.5.0 - p945-L260121.DE|manifest|C:/Program Files/App3/dir2/java/lib/jarredacted6.jar|8489689|1768953600|App3
+… 12 of 5527 rows shown
 [result_status] CONSTRAINED / PARTIAL / windows:component_inventory:dir_unreadable
 ```
 
-**macOS** — captured: macos macOS 26.6.2 arm64 · bare-metal · 2026-11-22 · euid 501 (application and library names in the native rows and application, scope and package names in the node rows outside npm redacted) · leg-hash 5af5fa87538c
+**macOS** — captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-11-27 · euid 501 (application and library names in the native rows and application, scope and package names in the node rows outside npm redacted) · leg-hash cb6b4ff630c5
 
 ```
 == action=scan
@@ -313,15 +329,15 @@ status|native|constrained|macos:component_inventory:budget_entries
 comp|native|libredacted1|1.0.0|macho|/Applications/App1.app/Contents/Frameworks/libredacted1.dylib|1667840|1794983369|App1.app
 comp|native|libredacted2|7.1.1|macho|/Applications/App1.app/Contents/Frameworks/libredacted2.dylib|3298656|1794983369|App1.app
 comp|native|libredacted1|1.0.0|macho|/Applications/App2.app/Contents/Frameworks/libredacted1.dylib|1667840|1792608728|App2.app
-comp|native|libredacted1|1.0.0|macho|/Applications/App3.app/Contents/Frameworks/libredacted1.dylib|1667840|1795062596|App3.app
-comp|native|libredacted3||unreadable|/Applications/App4.app/Contents/Frameworks/libredacted3.dylib|8679504|1793040832|App4.app
-comp|native|libredacted4||unreadable|/Applications/App4.app/Contents/Frameworks/libredacted4.dylib|717216|1793040832|App4.app
-comp|native|libredacted5||unreadable|/Applications/App4.app/Contents/Frameworks/libredacted5.dylib|22244352|1793040832|App4.app
-comp|native|libredacted6||unreadable|/Applications/App4.app/Contents/Frameworks/libredacted6.dylib|49004576|1793040832|App4.app
-comp|native|libredacted7||unreadable|/Applications/App4.app/Contents/Frameworks/libredacted7.dylib|383520|1793705004|App4.app
-comp|native|libredacted8||unreadable|/Applications/App4.app/Contents/Frameworks/libredacted8.dylib|79632352|1793705004|App4.app
-comp|native|libredacted9||unreadable|/Applications/App4.app/Contents/Frameworks/libredacted9.dylib|865040|1793705004|App4.app
-… 12 of 196 rows shown
+comp|native|libredacted1|1.0.0|macho|/Applications/App3.app/Contents/Frameworks/libredacted1.dylib|1667840|1795579615|App3.app
+comp|native|libredacted3||unreadable|/Applications/App4.app/Contents/Frameworks/libredacted3.dylib|4239440|1794928658|App4.app
+comp|native|libredacted4||unreadable|/Applications/App4.app/Contents/Frameworks/libredacted4.dylib|356768|1794928658|App4.app
+comp|native|libredacted5||unreadable|/Applications/App4.app/Contents/Frameworks/libredacted5.dylib|10562560|1794928658|App4.app
+comp|native|libredacted6||unreadable|/Applications/App4.app/Contents/Frameworks/libredacted6.dylib|22954016|1794928658|App4.app
+comp|native|libredacted7||unreadable|/Applications/App4.app/Contents/Frameworks/libredacted7.dylib|186912|1794928658|App4.app
+comp|native|libredacted8||unreadable|/Applications/App4.app/Contents/Frameworks/libredacted8.dylib|39055504|1794928658|App4.app
+comp|native|libredacted9||unreadable|/Applications/App4.app/Contents/Frameworks/libredacted9.dylib|439152|1794928658|App4.app
+… 12 of 199 rows shown
 [result_status] CONSTRAINED / PARTIAL / macos:component_inventory:budget_entries
 
 == action=python
@@ -344,52 +360,54 @@ comp|node|bin-links|6.0.2|package_json|/opt/homebrew/lib/node_modules/npm/node_m
 comp|node|binary-extensions|3.1.0|package_json|/opt/homebrew/lib/node_modules/npm/node_modules/binary-extensions/package.json|827|1787233796|npm
 … 12 of 166 rows shown
 [result_status] CONSTRAINED / PARTIAL / macos:component_inventory:budget_entries
+
+== action=sweep
+status|sweep|constrained|macos:component_inventory:budget_entries
+status|scan|constrained|macos:component_inventory:budget_entries
+status|python|supported|macos:component_inventory:link_skipped
+status|node|constrained|macos:component_inventory:budget_entries
+status|native|constrained|macos:component_inventory:budget_entries
+comp|java|test||unreadable|/opt/homebrew/Library/Homebrew/test/support/fixtures/test.jar|397|1787153877|Library
+comp|java|concurrent_ruby||unreadable|/opt/homebrew/Library/Homebrew/vendor/bundle/ruby/4.0.0/gems/concurrent-ruby-1.3.8/lib/concurrent-ruby/concurrent/concurrent_ruby.jar|136802|1787153877|Library
+comp|python|PyYAML|6.0.3|metadata|/opt/homebrew/lib/python3.14/site-packages/pyyaml-6.0.3.dist-info/METADATA|2351|1787235380|site-packages
+comp|node|npm|11.19.0|package_json|/opt/homebrew/lib/node_modules/npm/package.json|6597|1787233796|npm
+comp|node|@scope1/pkg1|2.1.323|package_json|/opt/homebrew/lib/node_modules/@scope1/pkg1/package.json|1476|1794573006|@scope1
+comp|node|@scope2/pkg2|0.38.0|package_json|/opt/homebrew/lib/node_modules/@scope2/pkg2/package.json|4363|1787235407|@scope2
+comp|node|@scope3/pkg3|0.153.4|package_json|/opt/homebrew/lib/node_modules/@scope3/pkg3/package.json|1082|1788883177|@scope3
+… 12 of 326 rows shown
+[result_status] CONSTRAINED / PARTIAL / macos:component_inventory:budget_entries
 ```
 
-**Linux** — captured: linux Ubuntu 26.04.1 LTS x86_64 · vm · 2026-11-22 · euid 0 · leg-hash 5af5fa87538c
+**Linux** — captured: linux Ubuntu 26.04.1 LTS x86_64 · vm · 2026-11-27 · euid 65534 · leg-hash cb6b4ff630c5
 
 ```
 == action=scan
-status|scan|supported|linux:component_inventory:link_skipped,linux:component_inventory:version_unreadable
+status|scan|constrained|linux:component_inventory:dir_unreadable
 comp|java|libintl|0.23.2|filename|/usr/share/java/libintl-0.23.2.jar|2594|1763054400|libintl-0.23.2.jar
-comp|java|gradle-wrapper|2.10|manifest|/opt/vcpkg/buildtrees/grpc/src/v1.76.0-c85157dbaa.clean/examples/android/helloworld/gradle/wrapper/gradle-wrapper.jar|53636|1760754624|vcpkg
 comp|java|gradle-wrapper||unreadable|/opt/vcpkg/buildtrees/grpc/src/v1.81.1-f067b41624.clean/examples/android/helloworld/gradle/wrapper/gradle-wrapper.jar|43764|1780610306|vcpkg
-comp|java|gradle-wrapper|2.10|manifest|/opt/vcpkg/buildtrees/grpc/src/v1.76.0-c85157dbaa.clean/src/android/test/interop/gradle/wrapper/gradle-wrapper.jar|53636|1760754624|vcpkg
 comp|java|gradle-wrapper||unreadable|/opt/vcpkg/buildtrees/grpc/src/v1.81.1-f067b41624.clean/src/android/test/interop/gradle/wrapper/gradle-wrapper.jar|43764|1780610306|vcpkg
-[result_status] OK / FULL
+[result_status] CONSTRAINED / PARTIAL / linux:component_inventory:dir_unreadable
 
 == action=native
-status|native|supported|linux:component_inventory:link_skipped,linux:component_inventory:version_unreadable
-comp|native|erl_gl||unreadable|/opt/erlang/OTP-28.5.0.7/lib/wx-2.5.4.1/priv/erl_gl.so|836168|1790067434|erlang
-comp|native|wxe_driver||unreadable|/opt/erlang/OTP-28.5.0.7/lib/wx-2.5.4.1/priv/wxe_driver.so|5924744|1790067434|erlang
-comp|native|_elementpath.cpython-314-x86_64-linux-gnu||unreadable|/opt/gcovr-venv/lib/python3.14/site-packages/lxml/_elementpath.cpython-314-x86_64-linux-gnu.so|209128|1791929246|gcovr-venv
-comp|native|builder.cpython-314-x86_64-linux-gnu||unreadable|/opt/gcovr-venv/lib/python3.14/site-packages/lxml/builder.cpython-314-x86_64-linux-gnu.so|120912|1791929246|gcovr-venv
-comp|native|etree.cpython-314-x86_64-linux-gnu||unreadable|/opt/gcovr-venv/lib/python3.14/site-packages/lxml/etree.cpython-314-x86_64-linux-gnu.so|5256080|1791929246|gcovr-venv
-comp|native|objectify.cpython-314-x86_64-linux-gnu||unreadable|/opt/gcovr-venv/lib/python3.14/site-packages/lxml/objectify.cpython-314-x86_64-linux-gnu.so|2916792|1791929246|gcovr-venv
-comp|native|sax.cpython-314-x86_64-linux-gnu||unreadable|/opt/gcovr-venv/lib/python3.14/site-packages/lxml/sax.cpython-314-x86_64-linux-gnu.so|182128|1791929246|gcovr-venv
-comp|native|_speedups.cpython-314-x86_64-linux-gnu||unreadable|/opt/gcovr-venv/lib/python3.14/site-packages/markupsafe/_speedups.cpython-314-x86_64-linux-gnu.so|44168|1791929246|gcovr-venv
-comp|native|_yaml.cpython-314-x86_64-linux-gnu||unreadable|/opt/gcovr-venv/lib/python3.14/site-packages/yaml/_yaml.cpython-314-x86_64-linux-gnu.so|2620168|1791929245|gcovr-venv
-comp|native|asn1rt_nif||unreadable|/opt/erlang/OTP-28.5.0.7/lib/asn1-5.4.3.1/priv/lib/asn1rt_nif.so|66376|1790067434|erlang
-comp|native|crypto||unreadable|/opt/erlang/OTP-28.5.0.7/lib/crypto-5.8.3.3/priv/lib/crypto.so|448152|1790067435|erlang
-… 12 of 19 rows shown
-[result_status] OK / FULL
+status|native|constrained|linux:component_inventory:dir_unreadable
+comp|native|asn1rt_nif||unreadable|/usr/local/lib/erlang/lib/asn1-5.4.3/priv/lib/asn1rt_nif.so|63944|1795710337|erlang
+comp|native|crypto||unreadable|/usr/local/lib/erlang/lib/crypto-5.8.3/priv/lib/crypto.so|468496|1795710337|erlang
+comp|native|crypto_callback||unreadable|/usr/local/lib/erlang/lib/crypto-5.8.3/priv/lib/crypto_callback.so|23136|1795710337|erlang
+comp|native|otp_test_engine||unreadable|/usr/local/lib/erlang/lib/crypto-5.8.3/priv/lib/otp_test_engine.so|46376|1795710337|erlang
+comp|native|megaco_flex_scanner_drv||unreadable|/usr/local/lib/erlang/lib/megaco-4.8.3/priv/lib/megaco_flex_scanner_drv.so|315464|1795710338|erlang
+comp|native|megaco_flex_scanner_drv_mt||unreadable|/usr/local/lib/erlang/lib/megaco-4.8.3/priv/lib/megaco_flex_scanner_drv_mt.so|296272|1795710338|erlang
+comp|native|dyntrace||unreadable|/usr/local/lib/erlang/lib/runtime_tools-2.3.1/priv/lib/dyntrace.so|20784|1795710336|erlang
+comp|native|trace_file_drv||unreadable|/usr/local/lib/erlang/lib/runtime_tools-2.3.1/priv/lib/trace_file_drv.so|36336|1795710336|erlang
+comp|native|trace_ip_drv||unreadable|/usr/local/lib/erlang/lib/runtime_tools-2.3.1/priv/lib/trace_ip_drv.so|40016|1795710336|erlang
+[result_status] CONSTRAINED / PARTIAL / linux:component_inventory:dir_unreadable
 
 == action=python
-status|python|constrained|linux:component_inventory:depth
-comp|python|meson|1.12.1|metadata|/usr/local/lib/python3.14/dist-packages/meson-1.12.1.dist-info/METADATA|1732|1791900866|dist-packages
-comp|python|colorlog|6.10.1|metadata|/opt/gcovr-venv/lib/python3.14/site-packages/colorlog-6.10.1.dist-info/METADATA|11202|1791929246|gcovr-venv
-comp|python|gcovr|8.6|metadata|/opt/gcovr-venv/lib/python3.14/site-packages/gcovr-8.6.dist-info/METADATA|12158|1791929246|gcovr-venv
-comp|python|Jinja2|3.1.6|metadata|/opt/gcovr-venv/lib/python3.14/site-packages/jinja2-3.1.6.dist-info/METADATA|2871|1791929246|gcovr-venv
-comp|python|lxml|6.1.0|metadata|/opt/gcovr-venv/lib/python3.14/site-packages/lxml-6.1.0.dist-info/METADATA|3953|1791929246|gcovr-venv
-comp|python|MarkupSafe|3.0.3|metadata|/opt/gcovr-venv/lib/python3.14/site-packages/markupsafe-3.0.3.dist-info/METADATA|2690|1791929246|gcovr-venv
-comp|python|meson|1.12.0|metadata|/opt/gcovr-venv/lib/python3.14/site-packages/meson-1.12.0.dist-info/METADATA|1732|1791929245|gcovr-venv
-comp|python|pip|25.1.1|metadata|/opt/gcovr-venv/lib/python3.14/site-packages/pip-25.1.1.dist-info/METADATA|3649|1791929243|gcovr-venv
-comp|python|Pygments|2.20.0|metadata|/opt/gcovr-venv/lib/python3.14/site-packages/pygments-2.20.0.dist-info/METADATA|2476|1791929245|gcovr-venv
-comp|python|PyYAML|6.0.3|metadata|/opt/gcovr-venv/lib/python3.14/site-packages/pyyaml-6.0.3.dist-info/METADATA|2351|1791929245|gcovr-venv
-[result_status] CONSTRAINED / PARTIAL / linux:component_inventory:depth
+status|python|constrained|linux:component_inventory:dir_unreadable
+comp|python|meson|1.12.1|metadata|/usr/local/lib/python3.14/dist-packages/meson-1.12.1.dist-info/METADATA|1732|1795710226|dist-packages
+[result_status] CONSTRAINED / PARTIAL / linux:component_inventory:dir_unreadable
 
 == action=node
-status|node|supported|linux:component_inventory:link_skipped
+status|node|constrained|linux:component_inventory:dir_unreadable
 comp|node|corepack|0.34.6|package_json|/usr/local/lib/node_modules/corepack/package.json|2897|1769666419|corepack
 comp|node|npm|10.8.2|package_json|/usr/local/lib/node_modules/npm/package.json|6609|1774310434|npm
 comp|node|abbrev|2.0.0|package_json|/usr/local/lib/node_modules/npm/node_modules/abbrev/package.json|1002|1774310434|npm
@@ -402,14 +420,30 @@ comp|node|archy|1.0.0|package_json|/usr/local/lib/node_modules/npm/node_modules/
 comp|node|balanced-match|1.0.2|package_json|/usr/local/lib/node_modules/npm/node_modules/balanced-match/package.json|1069|1774310434|npm
 comp|node|bin-links|4.0.4|package_json|/usr/local/lib/node_modules/npm/node_modules/bin-links/package.json|1379|1774310434|npm
 … 12 of 204 rows shown
-[result_status] OK / FULL
+[result_status] CONSTRAINED / PARTIAL / linux:component_inventory:dir_unreadable
+
+== action=sweep
+status|sweep|supported|-
+status|scan|constrained|linux:component_inventory:dir_unreadable
+status|python|constrained|linux:component_inventory:dir_unreadable
+status|node|constrained|linux:component_inventory:dir_unreadable
+status|native|constrained|linux:component_inventory:dir_unreadable
+comp|java|libintl|0.23.2|filename|/usr/share/java/libintl-0.23.2.jar|2594|1763054400|libintl-0.23.2.jar
+comp|java|gradle-wrapper||unreadable|/opt/vcpkg/buildtrees/grpc/src/v1.81.1-f067b41624.clean/examples/android/helloworld/gradle/wrapper/gradle-wrapper.jar|43764|1780610306|vcpkg
+comp|java|gradle-wrapper||unreadable|/opt/vcpkg/buildtrees/grpc/src/v1.81.1-f067b41624.clean/src/android/test/interop/gradle/wrapper/gradle-wrapper.jar|43764|1780610306|vcpkg
+comp|python|meson|1.12.1|metadata|/usr/local/lib/python3.14/dist-packages/meson-1.12.1.dist-info/METADATA|1732|1795710226|dist-packages
+comp|node|corepack|0.34.6|package_json|/usr/local/lib/node_modules/corepack/package.json|2897|1769666419|corepack
+comp|node|npm|10.8.2|package_json|/usr/local/lib/node_modules/npm/package.json|6609|1774310434|npm
+comp|node|abbrev|2.0.0|package_json|/usr/local/lib/node_modules/npm/node_modules/abbrev/package.json|1002|1774310434|npm
+… 12 of 221 rows shown
+[result_status] CONSTRAINED / PARTIAL / linux:component_inventory:dir_unreadable
 ```
 <!-- END GENERATED -->
 
 ## Caveats and known gaps
 
 1. **Machine roots only.** The roots are fixed (`scan`: six on Linux, four on macOS and two on Windows; `native`: two on Linux, three on macOS and two on Windows; `python` and `node`: see the table above, and no Windows roots): a file in a per-user location, a home directory or a custom prefix is not looked for. `native` also leaves out what the package manager owns: on Linux `/usr/lib` and the other system trees are not roots, so a distribution package's libraries are never listed (use `crossplatform.software.inventory`), and on macOS the Homebrew Cellar trees are counted and named by `package_tree_skipped`, not entered; a library copied under `/opt` or `/usr/local/lib` by hand is read. macOS frameworks ship an extension-less binary (`Foo.framework/Versions/A/Foo`) that the `.dylib` rule does not see, so frameworks are not listed.
-2. **The Windows leg of `scan` and `native` is declared supported on the measured scope only, and `python` and `node` have no Windows leg yet (they answer `windows:planned`, tracked in #8440).** The scope measured is one host, Windows 11 build 26200, in an elevated administrator session (`docs/samples/windows.txt`, 5,539 lines, application and library names redacted); nothing was measured as a standard user or as the intended service account. On that host `scan` answered `constrained` with `windows:component_inventory:dir_unreadable`, because one system directory whose access list excludes Administrators (`Windows Defender Advanced Threat Protection/Classification/Configuration` under Program Files) was refused with `STATUS_ACCESS_DENIED`, and `native` returned exactly 5,000 rows, the row limit (the status row carries only the first cause the walk recorded, so the sample shows no row-limit token). Both are the documented behaviour, not defects: either action may answer `constrained` on a host with a refused directory or at the row cap, and the rows read are still reported. How that refusal is classified is tracked in #8739. Known limits: `WindowsApps` under each root is not entered by either action, so the Store packages are not listed (use the package inventory for them); a file the OS stores behind a reparse point is counted as a link and not read; only fixed local drives are walked; a directory or file name that a Win32 path cannot spell (a segment ending in `.` or a space) reads as unreadable or changed, never as absent; and the open, listing and read calls carry no deadline of their own, so the 45 second budget is checked between directories and files and a dead fixed volume can park one call, as it can for the `runtimes` plugin's read of the same primitive. The Windows leg shares `agents/shared/win_no_reparse_open.hpp` with the `runtimes` plugin; it duplicates part of the filesystem layer the on-demand file search plans for Windows, by owner ruling, and is written as a thin binding so that layer can adopt or replace it. That capture predates the `IMAGE_FILE_DLL` filter. Run again on the same host on 2026-11-26 with the filter, `native` answered 4,992 rows, 4,159 of them with a `pe` version, and still `constrained` with `dir_unreadable`; of 10,138 `.dll` files under the two trees 14 were not marked as DLLs (.NET programs and test hosts among them), and none of those was listed.
+2. **The Windows leg of `scan` and `native` is declared supported on the measured scope only, and `python` and `node` have no Windows leg yet (they answer `windows:planned`, tracked in #8440).** The scope measured is one host, Windows 11 build 26200, in an elevated administrator session (`docs/samples/windows.txt`, 11,061 lines, application and library names redacted); nothing was measured as a standard user or as the intended service account. On that host `scan` answered `constrained` with `windows:component_inventory:dir_unreadable`, because one system directory whose access list excludes Administrators (`Windows Defender Advanced Threat Protection/Classification/Configuration` under Program Files) was refused with `STATUS_ACCESS_DENIED`; an earlier capture, taken before the `IMAGE_FILE_DLL` filter, returned exactly 5,000 `native` rows, the row limit (the status row carries only the first cause the walk recorded, so it showed no row-limit token). Both are the documented behaviour, not defects: either action may answer `constrained` on a host with a refused directory or at the row cap, and the rows read are still reported. How that refusal is classified is tracked in #8739. Known limits: `WindowsApps` under each root is not entered by either action, so the Store packages are not listed (use the package inventory for them); a file the OS stores behind a reparse point is counted as a link and not read; only fixed local drives are walked; a directory or file name that a Win32 path cannot spell (a segment ending in `.` or a space) reads as unreadable or changed, never as absent; and the open, listing and read calls carry no deadline of their own, so the 45 second budget is checked between directories and files and a dead fixed volume can park one call, as it can for the `runtimes` plugin's read of the same primitive. The Windows leg shares `agents/shared/win_no_reparse_open.hpp` with the `runtimes` plugin; it duplicates part of the filesystem layer the on-demand file search plans for Windows, by owner ruling, and is written as a thin binding so that layer can adopt or replace it. The committed sample, taken with the filter on 2026-11-27, has 4,992 `native` rows. In an earlier run on the same host on 2026-11-26 with the filter, `native` answered 4,992 rows, 4,159 of them with a `pe` version, and still `constrained` with `dir_unreadable`; of 10,138 `.dll` files under the two trees 14 were not marked as DLLs (.NET programs and test hosts among them), and none of those was listed.
 3. **Completeness is bounded, not guaranteed.** A scan that reaches a bound answers `constrained` and returns what it reached; one blocked read inside a directory listing or file read is not interrupted by the 45 second budget. `sweep` has one budget for four kinds, so a large host can answer partial for several kinds at once (`budget_entries` or `budget_time` on the `sweep` row); it walks the roots of all kinds in one order, so the rows of a kind can come in another order than from its own action, and which rows survive a row cap can differ. The 400,000-entry budget is shared by every root, so the roots are walked cheapest first (on macOS `/Applications`, whose app bundles hold many entries, is last): a host whose first roots exhaust it answers `constrained` with `budget_entries` and the later roots are not walked. `native` has the same budget, so on a macOS host whose `/Applications` holds very large bundles it can answer `constrained` with `budget_entries` before `/usr/local` and `/opt/homebrew` are reached (seen on a development Mac, and it returned the libraries reached first). On Windows `native` can reach the 5,000-row cap (`section_rows`) or the 3,000-row cap for one first-level folder under a root (`anchor_rows`; a Visual Studio or .NET tree can hold thousands of `.dll` files): the rows returned are the ones the name-sorted walk reached first, so the list is partial, and on the one host measured one run returned 5,000 rows; how often either cap is reached across hosts is not measured. The network-mount guard is a snapshot of a deny-list: a mount that appears after the table was read, a stacked filesystem over a dead mount or a network filesystem type not on the list is not seen. Files that match by name but are not libraries count toward the row caps, so a capped run can return fewer rows than the cap.
 4. **Names are parsed, not proven; nested libraries are listed, not read.** Only `BOOT-INF/lib/`, `WEB-INF/lib/` and `lib/` entries ending `.jar` are listed, from the central directory; their version comes from the entry name alone, so a nested library with an unversioned name reads `unreadable`, and a qualifier word the parser does not know reads as a classifier (nested `guava-31.1-jre.jar` reads `31.1`). An outer archive with no `pom.properties` or manifest takes the file name's word too. A pre-release or build qualifier (`alpha`, `beta`, `rc`, `m`, `ea`, `preview`, `snapshot`, digits and dots) stays in the version. An OSGi-style name (`name_1.2.3...`) keeps everything after the `_` as its version, a classifier word included (`bundle_1.2.3-sources.jar` reads `1.2.3-sources`). Separately, a sole `pom.properties` is trusted: an archive that has no pom of its own but bundles exactly one dependency's reads that dependency's version, marked `pom`, when its file name has no version (`app.jar`, `ROOT.war`); a name that carries a version keeps it (`myapp-2.0.jar` is not affected) unless the archive's value sits in the name; with two or more poms the name rule applies. For `native` the name and version are header and file-name facts, not proof of what the code is: a SONAME or install name is only as honest as whoever built the library; a file named like a library but of another format (a script, a linker script, a thin object) gives no row, while a position-independent executable named `.so` is listed; and in a universal Mach-O file only the first readable dynamic-library slice is used, the other slices are not compared. `native` depends on the shared binary header readers and cannot ship before the change that adds them.
 5. **Not collected yet; `native` ships off; no customer opt-out.** The daily report does not carry these rows, for any action. `python` and `node` ship enabled and are operator-dispatched only. The server seeds `component_inventory.native` switched off at boot and refuses it until an operator enables it (`PUT /api/v1/plugin-config/component_inventory/kill-switch` with `action`); `scan` is unaffected and a restart never overwrites an operator's own setting. `native` publishes no cost counters, so the fleet-wide cost evidence wanted before it is ever on by default is not collected by this plugin. The permanent customer opt-out of ADR-0028 Decisions 2 and 8 is still open (#7737). Nothing calls `sweep` yet; the enablement catalogue lists it as a unit, and enforcement of that state on the endpoint is not delivered (ADR-3006).
