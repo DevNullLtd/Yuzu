@@ -860,13 +860,10 @@ struct Root {
             continue;
         first.started = true;
         Slot top;
-        for (std::size_t k = 0; k < count; ++k) {
+        for (std::size_t k = 0; k < count; ++k)
             top.at[k].root = first.index[k];
-            if (first.index[k] != kNone)
-                --work[k];
-        }
         nodes.assign(1, {kNone, first.path});
-        enqueue(top);
+        queue.push_back(top); // work[k] already counts this root
 
         while (!queue.empty()) {
             const Slot cur = queue.front();
@@ -1015,7 +1012,7 @@ struct Root {
                                      const WalkPolicy& policy = {}) {
     WalkResult out;
     const KindWalk one{roots, policy, limits.max_depth, limits.max_rows_per_anchor, limits.max_rows};
-    // No root order: one kind's roots then start in list order, without a search of it per root.
+    // No root order: top-level roots then start in list order, without a search of it per root.
     const SharedWalkResult r = walk_shared({&one, 1}, {}, limits.max_entries, limits.max_dir_entries, fs,
                                            deadline, [&out](std::size_t, Candidate&& c) {
                                                out.candidates.push_back(std::move(c));
