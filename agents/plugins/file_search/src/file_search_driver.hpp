@@ -15,8 +15,8 @@
  *   5. the current volume is stalled (an abandoned worker is still blocked in it): emit it as stalled,
  *      count one gap and move on to the next volume without walking;
  *   6. otherwise run the unit's slice on a worker through the bounded runner (slice time + grace, plus the
- *      measuring window when there is a load check; there is none while an earlier worker is still blocked in
- *      a load read). The worker first checks the device's load
+ *      measuring window when there is a load check; there is none while a worker given up on in its load
+ *      check or a load read has not returned). The worker first checks the device's load
  *      (file_search_load.hpp; one measuring window when the first reading has no rates): a busy device
  *      returns at once, before any leg code. Then it makes the unit's
  *      leg (the leg factory runs INSIDE the bound, never before it), on the first slice asks the leg what the
@@ -40,13 +40,14 @@
  *
  * A SLICE GIVEN UP ON. When the bound passes, the pool thread tells the worker through a shared flag: one that
  * comes back makes no leg after its load check, and a walk under way ends at its next entry or listing. A
- * second flag is up while the worker is inside a load read: a worker blocked there charges no volume
- * (file_search_state.hpp), any other is recorded against the unit's volume.
+ * second flag is up for the whole load check before the search, its measuring window included, and during each
+ * load read of the walk: a worker given up on then charges no volume (file_search_state.hpp), any other is
+ * recorded against the unit's volume.
  *
  * ROWS. Matches and their extents rows first, then the coverage block (volume, gap, gaps_dropped,
  * volumes_dropped, coverage rows), the cursor row when one is issued, and last the one `search` trailer. An
- * invalid or busy answer is the trailer alone (busy: the slot is taken or two blocked workers are recorded,
- * or the device is busy, `search|busy|device_busy`, retried with the same cursor). An empty answer is
+ * invalid or busy answer is the trailer alone (busy: the slot is taken or two workers blocked in volumes are
+ * recorded, or the device is busy, `search|busy|device_busy`, retried with the same cursor). An empty answer is
  * therefore never confusable with a failed or partial one: the trailer says which, and the coverage row says
  * whether it is complete. The coverage row also says which load signals read busy and which could not be
  * read: what the slice's worker reported, or none and all where no worker result exists.
@@ -77,6 +78,7 @@
 #include <expected>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -167,7 +169,7 @@ struct SliceResult {
     // The worker's load check, `yielded` only for a walk that did not complete; untouched where no worker
     // result exists.
     fsr::LoadReport load;
-    bool load_blocked{false}; // the slice timed out with its worker inside a load read
+    bool load_blocked{false}; // the slice timed out with its worker in its load check or a load read
 };
 
 namespace driver_detail {
@@ -192,14 +194,23 @@ struct WorkInput {
     bool check_root{false};
     Os os{Os::linux_os};
     DoneFlag done;
-    DoneFlag in_load_call; // up while the worker is inside a call of the load reader
-    DoneFlag given_up;     // raised by the pool thread when the bound passed: nobody reads this result
+    // Up for the whole load check before the search, its measuring window included, and during each later read.
+    std::shared_ptr<std::atomic<bool>> in_load_call;
+    // Raised by the pool thread when the bound passed: nobody reads this result.
+    std::shared_ptr<std::atomic<bool>> given_up;
 };
 
 /// Lowers a flag when the scope ends, by exception too.
 struct LowerOnExit {
     std::atomic<bool>& flag;
     ~LowerOnExit() { flag.store(false, std::memory_order_release); }
+};
+
+/// Raises a flag for the scope and puts it back as it was found, by exception too.
+struct RaiseInScope {
+    std::atomic<bool>& flag;
+    const bool was{flag.exchange(true, std::memory_order_acq_rel)};
+    ~RaiseInScope() { flag.store(was, std::memory_order_release); }
 };
 
 struct DoneOnExit {
@@ -257,14 +268,17 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
     const DoneOnExit done{in.done};
     try {
         fsr::LoadReader reader = in.make_load_reader ? in.make_load_reader() : fsr::LoadReader{};
-        if (reader) // every reading, the check's and the walk's, is taken with the flag up
+        if (reader) // every reading is taken with the flag up, the walk's too
             reader = [take = std::move(reader), in_call = in.in_load_call] {
-                in_call->store(true, std::memory_order_release);
-                const LowerOnExit lower{*in_call};
+                const RaiseInScope reading{*in_call};
                 return take();
             };
         fsr::LoadTracker load(in.limits.load, std::move(reader), in.load_latched);
-        const bool refused = load.precheck(in.sleep);
+        bool refused = false;
+        if (load.enabled()) { // no volume is touched before the leg: the whole check, its window too, is the load's
+            const RaiseInScope checking{*in.in_load_call};
+            refused = load.precheck(in.sleep);
+        }
         out.load = load.report(); // so every later return, a refused root included, carries it
         if (refused || in.given_up->load(std::memory_order_acquire))
             return out;
@@ -573,11 +587,11 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
         return conclude(env, {}, Status::ok, fsr::to_token(fsr::Reason::stalled), next->value_or(std::string{}), 0);
     }
 
-    // 6. the unit's slice on a worker, bounded. While an earlier worker is still blocked in a load read this one
-    // gets no load reader: its own read would block too.
+    // 6. the unit's slice on a worker, bounded. While a worker given up on in its load check or a load read has
+    // not returned, this one gets no load reader: a read of its own could block too.
     const DoneFlag done = make_done_flag();
-    const DoneFlag in_load_call = make_done_flag();
-    const DoneFlag given_up = make_done_flag();
+    const auto in_load_call = std::make_shared<std::atomic<bool>>(false);
+    const auto given_up = std::make_shared<std::atomic<bool>>(false);
     const auto make_load_reader = b.state.load_blocked() ? std::function<fsr::LoadReader()>{} : b.make_load_reader;
     WorkInput work{.make_leg = b.make_leg,
                    .unit = unit,
@@ -608,8 +622,8 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
     // A slice that returned no result (refused a worker, timed out, threw) is a non-advancing attempt on
     // its cursor, counted per lineage: the third in a row ends the search stalled. Its volume row reads
     // partial/stalled in all three cases: that is the one token for "no result", and the attempt did not
-    // advance. Only a timed-out slice leaves a worker blocked, and only one blocked outside a load read is added
-    // to the abandoned list (below), which is what makes later slices skip the volume.
+    // advance. Only a timed-out slice leaves a worker behind, and only one given up on outside its load check and
+    // load reads is added to the abandoned list (below), which is what makes later slices skip the volume.
     const auto no_result = [&](Fault fault) {
         const fsr::GovernorState gov =
             fsr::record_failed_slice(b.state.carried(lineage), b.limits, inner.generation);

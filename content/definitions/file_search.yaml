@@ -39,8 +39,8 @@ metadata:
     (an internal_error may be the search row alone), so an empty result is never confusable
     with a failed or partial one. An answer whose search row reads invalid or busy is the
     search row alone: it searched nothing new and has no coverage or cursor row. A busy answer
-    (another search holds the slot, two blocked workers are still recorded, or the device is
-    busy) does not end the search: repeat the same call later.
+    (another search holds the slot, two workers blocked in volumes are still recorded, or the
+    device is busy) does not end the search: repeat the same call later.
     Only local filesystem types on the allow-list are searched; every other mount in the mount
     table the slice read is named by its own volume row with the reason. A search of more than
     one slice is not a snapshot. On by default on every OS (an operator can switch it off with
@@ -129,7 +129,7 @@ spec:
         platforms: [windows, linux, darwin]
       - name: field_1
         type: string
-        description: 'match: the path, with each byte outside well-formed printable UTF-8 and each % | \ written as %XX. extents: the file identity, device:file id in 16 hex digits each, equal to field 3 of the match row of the same file. volume: the mount point, escaped like a path. gap: the path of the directory or entry that was not searched. gaps_dropped and volumes_dropped: how many were left out of the answer. coverage: complete or partial. cursor: the token to pass back as the cursor parameter. search: ok, invalid, busy (another search holds the slot, two blocked workers are still recorded, or the device is busy) or failed.'
+        description: 'match: the path, with each byte outside well-formed printable UTF-8 and each % | \ written as %XX. extents: the file identity, device:file id in 16 hex digits each, equal to field 3 of the match row of the same file. volume: the mount point, escaped like a path. gap: the path of the directory or entry that was not searched. gaps_dropped and volumes_dropped: how many were left out of the answer. coverage: complete or partial. cursor: the token to pass back as the cursor parameter. search: ok, invalid, busy (another search holds the slot, two workers blocked in volumes are still recorded, or the device is busy) or failed.'
         example: /srv/data/report-2026.pdf
         platforms: [windows, linux, darwin]
       - name: field_2

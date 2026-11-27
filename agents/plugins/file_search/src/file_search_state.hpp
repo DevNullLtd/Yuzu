@@ -1,6 +1,6 @@
 /**
  * file_search_state.hpp -- the in-memory state of the on-demand file search: which volumes an abandoned
- * worker is still blocked in, whether one is blocked in a device load read, how many times one cursor has
+ * worker is still blocked in, whether one was given up on in its device load check, how many times one cursor has
  * stalled, and which device load signals were busy at the last judgement. Pure: STL only; nothing durable lives
  * here, nothing is serialised and no clock is read.
  *
@@ -9,16 +9,17 @@
  * zero again (bounded by the slice maximum). That is the whole recovery story, and no write-ahead marker,
  * boot id or stored record exists to make it better.
  *
- * STALLED VOLUME. A slice that times out leaves its worker thread blocked in one volume. The pool thread
- * records {volume key, the worker's own done flag}; a volume reads stalled while any recorded worker for it
- * has not set its flag. When the worker returns it sets only that flag, the next slice drops the entry and
- * the volume is searched again. At most kMaxAbandoned workers are recorded: with that many still blocked
- * every search answers busy until one returns.
+ * STALLED VOLUME. A slice that times out with its worker outside its load check leaves that thread blocked in
+ * one volume. The pool thread records {volume key, the worker's own done flag}; a volume reads stalled while
+ * any recorded worker for it has not set its flag. When the worker returns it sets only that flag, the next
+ * slice drops the entry and the volume is searched again. At most kMaxAbandoned workers are recorded: with
+ * that many still blocked every search answers busy until one returns.
  *
- * BLOCKED LOAD READ. A slice that times out while its worker is inside a device load read says nothing about the
- * volume. The pool thread records that worker's done flag alone, in one entry that is not one of the
- * kMaxAbandoned; while it is recorded every slice runs with no load check, so no second worker blocks in the
- * same read, and the next slice after the worker returns drops it.
+ * BLOCKED LOAD READ. A slice that times out while its worker is in the load check before the search (the
+ * measuring window included) or inside a later load read says nothing about the volume. The pool thread records
+ * that worker's done flag alone, in one entry that is not one of the kMaxAbandoned; while it is recorded every
+ * slice runs with no load check, so no second worker blocks in the same read, and the next slice after the
+ * worker returns drops it.
  *
  * BLOCKED VOLUME QUERIES. The Windows shell asks the system about a volume inside a bounded call, and a call
  * that times out leaves its thread blocked. BlockedQueries records it (the same {key, done flag} record,
@@ -36,7 +37,8 @@
  *
  * LOAD LATCHES. The signals a slice's load check last judged busy (file_search_load.hpp), so the next slice,
  * of any search, keeps their clear limits. In memory only and with no age: a restart forgets them, and a slice
- * with no load check drops them. A slice whose worker returned no result leaves them unchanged.
+ * whose worker ran with no load check drops them. A slice that starts no worker, or whose worker returned no
+ * result, leaves them unchanged.
  *
  * THREADS. Nothing here is synchronised: a SearchState is touched only by the pool thread that holds the
  * process-wide slot (file_search_driver.hpp), never by a worker (the load latches go to the worker and back by
@@ -107,7 +109,7 @@ struct Lineage {
 
 class SearchState {
 public:
-    /// Forgets every abandoned worker that has returned, the one blocked in a load read included.
+    /// Forgets every abandoned worker that has returned, the one recorded for its load check included.
     void drop_finished() {
         std::erase_if(abandoned_, [](const Abandoned& a) { return a.done->load(std::memory_order_acquire); });
         if (blocked_load_ && blocked_load_->load(std::memory_order_acquire))
@@ -157,7 +159,8 @@ public:
 
     [[nodiscard]] std::size_t lineage_count() const noexcept { return lineages_.size(); }
 
-    /// Records the one worker left blocked in a device load read. No slice reads the load while it is recorded.
+    /// Records the one worker given up on in its load check or a load read. No slice reads the load while it
+    /// is recorded.
     void add_blocked_load(DoneFlag done) noexcept { blocked_load_ = std::move(done); }
     [[nodiscard]] bool load_blocked() const noexcept { return blocked_load_ != nullptr; }
 
@@ -166,7 +169,7 @@ public:
 
 private:
     fsr::LoadSignals load_latched_{0};
-    DoneFlag blocked_load_; // the done flag of a worker blocked in a load read; empty = none
+    DoneFlag blocked_load_; // the done flag of the worker add_blocked_load recorded; empty = none
     std::vector<Abandoned> abandoned_;
     std::vector<std::pair<Lineage, fsr::GovernorState>> lineages_; // oldest first
 };
