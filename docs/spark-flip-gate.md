@@ -1863,7 +1863,7 @@ flip, with a red-first test each:
     sum of those reads delays those backstops; and the per-key firewall that sweep has (a key
     whose pass throws is counted and skipped) does not exist in the per-type convergence sweep
     (`ConvergenceScheduler::sweep_lane`), where a throw abandons the keys behind it until the
-    next sweep. Both are dormant while `prefer_spark` is false. Follow-ups, not yet done: a pacing design for
+    next sweep. Both are dormant while `prefer_spark` is false. Owner status of (i) to (v): the owner (Dave) accepted the seven findings the run ledger records against them (sec-4, sec-5, sre-1, UP-1, csf-1, UP-4, UP-104) on 2026-11-26 as documented limits of the Spark flag path, and chose this register, not an issue, as their tracker. Revisit trigger: each of (i) to (v) must be settled (fixed, or accepted again on fresh evidence) before `prefer_spark` is first switched on for any agent, that is, at the flip decision recorded in the Sign-off row; owner until then: Dave. No alert and no sweep-duration or sweep-backlog signal exists for (v): the nearest signal, `yuzu_fleet_guardian_sweep_exceptions`, counts throws (the priority sweep counts each throwing key), not time spent or keys waiting, so a long priority sweep delaying the revalidation and redrive backstops is visible nowhere. Follow-ups, not yet done: a pacing design for
     the fan-out, a heartbeat tag reporting how many agents are capable of honouring the flag
     (`agents_capable`), and a signal for a store-wide KV fault at boot (the unreadable-at-boot
     count covers only a failed read of one rule's record in a walk that listed the rules).
