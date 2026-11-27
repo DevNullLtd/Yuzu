@@ -339,7 +339,8 @@ std::string to_csv(const std::vector<AccessReviewRow>& rows, const std::string& 
     for (const auto& r : rows) {
         ss << csv_field(r.principal_type) << ',' << csv_field(r.principal_id) << ','
            << scope_kind(r.scope_group_id) << ',' << csv_field(r.scope_group_id) << ','
-           << csv_field(r.scope_group_name) << ',' << csv_field(r.display_name) << ',' << csv_field(r.owner_or_email) << ','
+           << csv_field(r.scope_group_name) << ',' << csv_field(r.display_name) << ','
+           << csv_field(r.owner_or_email) << ','
            << csv_field(csv_join_roles(r.roles)) << ',' << r.effective_permission_count << ','
            << r.last_activity_ms << ',' << csv_field(r.last_activity_kind) << ','
            << csv_field(r.classification) << ',' << csv_field(r.lifecycle_state) << ','

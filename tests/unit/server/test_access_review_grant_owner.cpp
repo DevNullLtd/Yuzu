@@ -189,26 +189,56 @@ TEST_CASE("AccessReviewGrantOwner: a query error and a pool timeout are unexpect
         REQUIRE_FALSE(r.has_value());
         CHECK(r.error() == "pool acquire timed out");
         CHECK(metrics.counter("yuzu_access_review_grant_read_degrade_total",
-                              {{"reason", "pool_timeout"}})
+                              {{"reason", "pool_acquire_timeout"}})
                   .value() == 1);
     }
 }
 
 namespace {
 
+// Owns the reader thread's teardown. If anything unwinds (a Catch2 REQUIRE throws) while the
+// reader is still blocked behind the writer's lock, the destructor first ends the writer's
+// transaction (a ROLLBACK that never throws, so the reader's lock wait ends) and then joins:
+// destroying a joinable std::thread would call std::terminate and take the whole shard down
+// instead of failing one case.
+struct ReaderGuard {
+    PGconn* writer;
+    std::thread& reader;
+    ~ReaderGuard() {
+        if (reader.joinable()) {
+            PQclear(PQexec(writer, "ROLLBACK"));
+            reader.join();
+        }
+    }
+};
+
+// One statement on `conn` with no Catch2 macro (usable while the reader thread is running).
+bool exec_quiet(PGconn* conn, const std::string& sql, std::string& failure) {
+    auto res = yuzu::server::pg::exec_params(conn, sql.c_str(), std::vector<std::string>{});
+    const bool ok = res.status() == PGRES_COMMAND_OK || res.status() == PGRES_TUPLES_OK;
+    if (!ok)
+        failure = sql + " -> " + PQresultErrorMessage(res.get());
+    return ok;
+}
+
 // B9: one direction of the interleaving. `locked_table` is the table the writer locks;
 // `move` is the writer's transaction body (it moves alice's grant to the other table).
+//
+// What the lock wait proves: the reader is queued on the locked relation, so it is mid-statement
+// when the writer commits. For a single-statement reader that is enough to show the snapshot is
+// taken after the commit (the statement waits for its locks before it reads), so alice appears
+// once. A two-statement reader that reads the UNLOCKED table first and the locked one second
+// loses her in one of the two directions (measured: the group-locked direction with a fleet-first
+// reader); the mirror direction is meaningful against a group-first reader.
 void run_interleaving(PgPool& pool, AccessReviewGrantOwner& owner, const std::string& locked_table,
                       const std::string& locked_schema, const std::vector<std::string>& move) {
     auto writer = pool.acquire();
     REQUIRE(writer);
-    auto w = [&](const std::string& sql, std::vector<std::string> params = {}) {
-        auto res = yuzu::server::pg::exec_params(writer.get(), sql.c_str(), params);
-        INFO(sql << " -> " << PQresultErrorMessage(res.get()));
-        REQUIRE((res.status() == PGRES_COMMAND_OK || res.status() == PGRES_TUPLES_OK));
-    };
-    w("BEGIN");
-    w("LOCK TABLE " + locked_schema + "." + locked_table + " IN ACCESS EXCLUSIVE MODE");
+    std::string failure;
+    REQUIRE(exec_quiet(writer.get(), "BEGIN", failure));
+    REQUIRE(exec_quiet(writer.get(),
+                       "LOCK TABLE " + locked_schema + "." + locked_table + " IN ACCESS EXCLUSIVE MODE",
+                       failure));
 
     std::optional<std::vector<ScopedGrant>> got;
     std::string err;
@@ -221,40 +251,53 @@ void run_interleaving(PgPool& pool, AccessReviewGrantOwner& owner, const std::st
             err = r.error();
         done = true;
     });
+    ReaderGuard guard{writer.get(), reader};
 
-    // Prove the overlap: a backend other than the writer is waiting (not granted) on the locked
-    // relation. Bounded; REQUIRE that it was seen so a pass cannot come from the reader simply
-    // finishing before the writer.
+    // No Catch2 macro between here and the join: a failure is recorded in `failure` and asserted
+    // after the guard has ended the transaction and joined the reader.
+    // Prove the overlap: a backend of THIS database other than the writer is waiting (not granted)
+    // on the locked relation. The database filter matters: clones of one template share relation
+    // oids, so a reader queued in another shard's database must not satisfy the proof.
     bool queued = false;
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    while (std::chrono::steady_clock::now() < deadline) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    while (failure.empty() && std::chrono::steady_clock::now() < deadline) {
         auto lease = pool.acquire();
-        REQUIRE(lease);
+        if (!lease) {
+            failure = "no pool lease for the pg_locks poll";
+            break;
+        }
         auto res = yuzu::server::pg::exec_params(
             lease.get(),
             "SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid = l.relation "
             "JOIN pg_namespace n ON n.oid = c.relnamespace "
-            "WHERE n.nspname = $1 AND c.relname = $2 AND NOT l.granted",
+            "WHERE n.nspname = $1 AND c.relname = $2 AND NOT l.granted "
+            "AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())",
             std::vector<std::string>{locked_schema, locked_table});
-        REQUIRE(res.status() == PGRES_TUPLES_OK);
+        if (res.status() != PGRES_TUPLES_OK) {
+            failure = std::string("pg_locks poll failed: ") + PQresultErrorMessage(res.get());
+            break;
+        }
         if (std::string(PQgetvalue(res.get(), 0, 0)) != "0") {
             queued = true;
             break;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
-    if (!queued) {
-        w("ROLLBACK");
-        reader.join();
+    if (queued) {
+        for (const auto& stmt : move)
+            if (!exec_quiet(writer.get(), stmt, failure))
+                break;
+        if (failure.empty())
+            (void)exec_quiet(writer.get(), "COMMIT", failure);
     }
-    REQUIRE(queued);
-
-    for (const auto& stmt : move)
-        w(stmt);
-    w("COMMIT");
+    // End the transaction (a no-op after COMMIT) and join before any assertion.
+    PQclear(PQexec(writer.get(), "ROLLBACK"));
     reader.join();
+
+    INFO("failure: " << failure << " / reader error: " << err);
+    REQUIRE(failure.empty());
+    REQUIRE(queued);
     REQUIRE(done.load());
-    INFO(err);
     REQUIRE(got.has_value());
     // Exactly one row for alice, never zero (the move hid her) and never two (the move doubled her).
     CHECK(count_for(*got, "alice") == 1);
@@ -316,7 +359,29 @@ TEST_CASE("AccessReviewGrantOwner: the degrade counter is pre-seeded at zero for
     yuzu::MetricsRegistry metrics;
     AccessReviewGrantOwner owner{pool, &metrics};
     const std::string text = metrics.serialize();
-    for (const char* reason : {"pool_timeout", "query_error"})
+    for (const char* reason : {"pool_acquire_timeout", "query_error"})
         CHECK(text.find(std::string("yuzu_access_review_grant_read_degrade_total{reason=\"") + reason +
                         "\"} 0") != std::string::npos);
+}
+
+// UP-2: a group role row with an EMPTY group id would read as fleet-wide (the empty scope) and
+// collide with the fleet row on the frozen key. The foreign key forbids it; with the key bypassed
+// the read refuses (counted as query_error), never listing it as fleet-wide and never dropping it.
+TEST_CASE("AccessReviewGrantOwner: a group role row with an empty group id fails the read (#6969)",
+          "[access_review][grant_owner][pg][6969]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, grant_owner_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    REQUIRE(pool.valid());
+    yuzu::MetricsRegistry metrics;
+    AccessReviewGrantOwner owner{pool, &metrics};
+    // The clone is private, so the constraint can be dropped and a raw row planted.
+    exec_ok(pool, "ALTER TABLE management_group_store.management_group_roles "
+                  "DROP CONSTRAINT management_group_roles_group_id_fkey");
+    exec_ok(pool, "INSERT INTO management_group_store.management_group_roles "
+                  "(group_id, principal_type, principal_id, role_name) VALUES ('', 'user', 'u', 'Operator')");
+    auto r = owner.read_all_checked();
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error() == "invalid grant row");
+    CHECK(metrics.counter("yuzu_access_review_grant_read_degrade_total", {{"reason", "query_error"}})
+              .value() == 1);
 }

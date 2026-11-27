@@ -1146,7 +1146,7 @@ TEST_CASE("build_access_review: a management group with a blank name still lists
     auto g = h.groups->get_group(gid);
     REQUIRE(g.has_value());
     g->name = "";
-    (void)h.groups->update_group(*g); // accepted or refused, the row must list either way
+    REQUIRE(h.groups->update_group(*g).has_value()); // the store accepts a blank name today (follow-up F2)
 
     auto result = build_access_review(h.auth_db.get(), h.rbac.get(), h.engines.get(), nullptr,
                                       nullptr, h.grants.get());
@@ -1154,6 +1154,7 @@ TEST_CASE("build_access_review: a management group with a blank name still lists
     const auto* row = find_scoped(*result, "user", "gina", "grp-blank");
     REQUIRE(row != nullptr);
     CHECK(row->scope_group_found);
+    CHECK(row->scope_group_name.empty()); // the blank name reached the row (not the old name)
 }
 
 // B7: the legacy `ITServiceOwner` group role row, which `assign_role` refuses today, is still

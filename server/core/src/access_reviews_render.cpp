@@ -385,7 +385,7 @@ std::string render_grants(const std::variant<GrantsView, access::Unavailable>& s
                std::to_string(kGrantRenderCap) + " of " + std::to_string(g->rows.size()) +
                " grant rows. Download CSV for the complete population.</div></div>";
     if (g->rows.empty()) {
-        out += "<div class=\"empty\"><b>No grants</b>The grant table was read and holds none.</div>";
+        out += "<div class=\"empty\"><b>No grants</b>The grant tables were read and hold none.</div>";
     } else {
         out += "<div class=\"tw\"><table class=\"dense\"><thead><tr><th>Principal</th><th>Scope</th>"
                "<th>Roles</th><th class=\"r\">Perms</th><th>Last activity</th>"

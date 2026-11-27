@@ -4042,8 +4042,11 @@ static const ToolDef kTools[] = {
      "gated on a GLOBAL AccessReview:Read (a dedicated securable seeded to Administrator + "
      "the Reviewer role, NOT AuditLog:Read), not a management-group-confined read — a scoped "
      "slice would be useless as fleet-wide CC6.2 evidence; a group-scoped grant is listed "
-     "with its group, not filtered by it. If the grant read fails the tool answers an "
-     "internal error with a retry hint, never a partial list. rbac_enforcement "
+     "with its group, not filtered by it. For fleet-wide grants only use "
+     "list_rbac_role_assignments. An empty rows array means the grant tables hold no grants; "
+     "a failed read is an internal error with a retry hint, never a partial list. The "
+     "grant list is one database snapshot; permission counts and display metadata are read "
+     "separately. To review the grants, call open_access_review next. rbac_enforcement "
      "(enabled|disabled|degraded) stamps whether RBAC actually governs this grant population "
      "right now — degraded means the read could not confirm state, so gates deny "
      "defensively, NOT that an admin turned RBAC off. Self-audited as "
@@ -4056,7 +4059,9 @@ static const ToolDef kTools[] = {
      "Open a review campaign — freeze the CURRENT cross-principal grant population "
      "(export_access_review expanded to one grant per (principal, scope, role), management-"
      "group role grants included) into a new, "
-     "durable campaign for reviewer attestation. A grant created after this call returns is "
+     "durable campaign for reviewer attestation; then call get_access_review and "
+     "record_attestation (which requires scope and, for a management group, "
+     "scope_group_id, copied from the campaign row). A grant created after this call returns is "
      "out of scope for THIS campaign (review it in the next one); a grant revoked afterward "
      "stays reviewable (frozen, not re-derived from live state). The fleet's current RBAC "
      "enforcement state (enabled|disabled|degraded) is stamped onto the campaign at this same "
@@ -4795,10 +4800,11 @@ static const ToolDef kTools[] = {
      R"j({"type":"object","properties":{"cancelled":{"const":true},"audit_persisted":{"type":"boolean","description":"Present (false) only when the audit write for this action itself failed"}},"required":["cancelled"]})j"},
 
     // Fleet-wide RBAC role assignment listing — MCP twin of GET
-    // /api/v1/rbac/roles/assignments, reusing the SAME
-    // RbacStore::list_all_principal_roles_checked() bulk read
-    // build_access_review() (access_review_model.cpp) already uses for the
-    // SOC 2 CC6.2 grant-table export. Gated on the SAME dedicated
+    // /api/v1/rbac/roles/assignments, reading the FLEET-WIDE table only
+    // (RbacStore::list_all_principal_roles_checked()): roles held through a
+    // management group are NOT listed here. The SOC 2 CC6.2 export
+    // (export_access_review, through AccessReviewGrantOwner) is the complete
+    // population. Gated on the SAME dedicated
     // AccessReview:Read securable that store method was built for (not
     // Security:Write like assign_rbac_role/unassign_rbac_role above, which
     // mint/revoke standing authority — a stronger decision than reading the
@@ -4806,10 +4812,12 @@ static const ToolDef kTools[] = {
     // governance note above (KEK rotation tools) — minimizes rebase conflict
     // with any concurrent PR inserting tools earlier in this array.
     {"list_rbac_role_assignments",
-     "List every current RBAC role assignment fleet-wide: every "
-     "(principal_type, principal_id, role_name) grant row on record, across "
-     "all three principal types (user/group/engine), in one bulk read — the "
-     "grant table itself, not a per-roster-member derivation. Read-only. "
+     "List the FLEET-WIDE RBAC role assignments: every "
+     "(principal_type, principal_id, role_name) grant row on the RBAC principal-role "
+     "table, across all three principal types (user/group/engine), in one bulk read — "
+     "the grant table itself, not a per-roster-member derivation. It does NOT list "
+     "roles held through a management group: for the complete grant population "
+     "(fleet-wide and per management group) call export_access_review. Read-only. "
      "Mirrors GET /api/v1/rbac/roles/assignments. Self-audited as "
      "rbac.assignments.list. Requires AccessReview:Read.",
      R"({"type":"object","properties":{}})",

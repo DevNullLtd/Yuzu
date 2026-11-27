@@ -597,8 +597,13 @@ def owner_problems(server, rest, mcp, settings, model):
         out.append("build_access_review no longer reads the grants through the owner")
     if "std::make_unique<AccessReviewGrantOwner>(*pg_pool_" not in server:
         out.append("server.cpp no longer constructs the AccessReviewGrantOwner from *pg_pool_")
-    if "access_review_grant_owner_.get());" not in server:
-        out.append("server.cpp no longer passes the owner to .grants_fn")
+    gf = re.search(r"\.grants_fn = (.*?)(?=\}\);|$)", server)
+    if not gf or "build_access_review(" not in gf.group(1) or "access_review_grant_owner_.get())" not in gf.group(1):
+        out.append("server.cpp .grants_fn no longer passes the owner to build_access_review")
+    if "std::make_unique<AccessReviewGrantOwner>(*pg_pool_, &metrics_)" not in server:
+        out.append("server.cpp no longer wires &metrics_ into the owner (the degrade counter would go dark)")
+    if not re.search(r"access_review_grant_owner_\.reset\(\);.{0,200}access_review_store_\.reset\(\);", server):
+        out.append("server.cpp stop() no longer resets the owner before access_review_store_/the pool")
     for module in ("settings_routes_", "rest_api_v1_", "mcp_server_"):
         if f"{module}->set_access_review_grant_owner(access_review_grant_owner_.get());" not in server:
             out.append(f"server.cpp no longer calls {module}->set_access_review_grant_owner(...)")
@@ -629,6 +634,10 @@ class GrantOwnerWiring(unittest.TestCase):
     def test_each_pin_is_live(self):
         server, rest, mcp, settings, model = self.src
         mutations = [
+            ("grants_fn stops passing the owner", (server.replace(
+                "api_token_store_.get(), directory_sync_.get(),\n                                                    access_review_grant_owner_.get());",
+                "api_token_store_.get(), directory_sync_.get(), nullptr);"), rest, mcp, settings, model)),
+            ("metrics dropped from the owner", (server.replace("(*pg_pool_, &metrics_)", "(*pg_pool_)"), rest, mcp, settings, model)),
             ("model reads the grant table itself", (server, rest, mcp, settings,
                                                     model + "\nauto g = rbac->list_all_principal_roles_checked();\n")),
             ("owner no longer constructed", (server.replace("std::make_unique<AccessReviewGrantOwner>(*pg_pool_",

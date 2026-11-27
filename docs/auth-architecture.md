@@ -4468,7 +4468,7 @@ an advisory `administrator` verdict (`may`, `may_not`, `unconfirmed`); the MCP t
 
 ## Periodic access reviews (SOC 2 CC6.2)
 
-Fleet-wide grant export, listing role grants held fleet-wide and on a management group, plus a durable
+Grant export, listing role grants held fleet-wide and on a management group, plus a durable
 attestation-campaign lifecycle (`open` freezes the complete grant population as `pending` rows, a reviewer records `attested` or `flagged_revoke` per grant, `close` ends the
 campaign) across all three RBAC principal types (user, group, engine). Routes: `/api/v1/access-reviews*` and
 the MCP twins `export_access_review`, `open_access_review`, `record_attestation`, `get_access_review`,
@@ -4507,7 +4507,7 @@ topology floor" above); `AccessReview:Attest` is admin-only through the legacy r
    (management-group scope, with the group's name), through `AccessReviewGrantOwner::read_all_checked()`: one
    statement, one snapshot. A grant belonging to a principal outside every roster (a deleted user, a stale IdP
    row, an orphan SSO principal) is surfaced as `source="orphan"` and never silently omitted. A null owner, a
-   pool-acquire timeout or a failed query is an error, never a fleet-only or partial list. The one-snapshot
+   pool-acquire timeout, a failed query or a management-group role row with an empty group id is an error, never a fleet-only or partial list. The one-snapshot
    guarantee covers the grant spine only: the role-permission memo and the roster reads are separate
    statements, so a roster read a moment older changes a row's display metadata, never whether a grant appears.
 4. **Deliberate no-prune.** A closed campaign is the compliance evidence and persists indefinitely. No retention
@@ -4669,8 +4669,8 @@ grants `pending`.
 
 **The decision history.** The current-state row in `access_review_attestation` is keyed by the five-part grant
 identity `(campaign_id, principal_type, principal_id, role_name, scope_group_id)` (schema v4 added
-`scope_group_id TEXT NOT NULL DEFAULT ''` to both tables; `''` is fleet-wide, and every
-grant frozen by this build is fleet-wide) and
+`scope_group_id TEXT NOT NULL DEFAULT ''` to both tables; `''` is fleet-wide, and a
+management-group grant carries its group id) and
 holds the latest decision plus `decision_seq` (0 while pending). The table
 `access_review_attestation_history` holds one row per recorded decision, keyed by the same five parts and
 `seq`, with the decision it replaced (`previous_decision`; empty means "not recorded", for a decision
@@ -4767,8 +4767,8 @@ full text of a superseded decision at all: only this database read does.
 
 **Scope.** An attestation request must name the scope of the grant: `scope` is `fleet` or `management_group`, and
 `scope_group_id` is `""` (or absent) for `fleet` and a nonempty string of at most 256 bytes without a NUL byte
-(the management-group id limit) for `management_group`. A missing, mistyped or contradictory scope is a `400` / invalid-params before the gate. Every
-grant frozen by this build is fleet-wide.
+(the management-group id limit) for `management_group`. A missing, mistyped or contradictory scope is a `400` / invalid-params before the gate. A campaign
+freezes fleet-wide and management-group grants, so send `scope` and `scope_group_id` exactly as the attestation row shows them.
 
 **Bounds.** `principal_type`, `principal_id` and `role_name` are 1 to 1024 bytes without a NUL byte (the
 longest ids the identity stores produce are about 520 bytes: `oidc:<iss>#<sub>` with each part capped at 255,

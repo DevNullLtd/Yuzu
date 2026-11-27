@@ -575,7 +575,10 @@ AccessReviewStore::open_campaign(std::string title, std::string created_by,
             conn, insert_campaign.c_str(),
             std::vector<std::string>{campaign_id, title, created_by, rbac_enforcement});
         if (r1.status() != PGRES_TUPLES_OK || PQntuples(r1.get()) == 0) {
-            error_msg = std::string("campaign insert failed: ") + PQerrorMessage(conn);
+            // The database text stays in the server log (bounded and neutralised); the response
+            // and the audit detail carry a fixed text.
+            error_msg = logged_write_fault("open_campaign (campaign insert)", campaign_id, conn,
+                                           r1.get());
             return false;
         }
         if (frozen_population.empty())
@@ -592,7 +595,11 @@ AccessReviewStore::open_campaign(std::string title, std::string created_by,
                                      pg::to_text_array(pids), pg::to_text_array(rnames),
                                      pg::to_text_array(snapshots), pg::to_text_array(scopes)});
         if (r2.status() != PGRES_COMMAND_OK && r2.status() != PGRES_TUPLES_OK) {
-            error_msg = std::string("attestation freeze insert failed: ") + PQerrorMessage(conn);
+            // The database text can carry constraint names and the offending row's values, and
+            // this string reaches the REST and MCP response and the audit detail: log it here,
+            // answer a fixed text.
+            (void)logged_write_fault("open_campaign (freeze insert)", campaign_id, conn, r2.get());
+            error_msg = "attestation freeze insert failed";
             return false;
         }
         return true;

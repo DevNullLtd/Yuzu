@@ -367,7 +367,7 @@ curl -s -b cookies.txt \
 
 ### Add a Role Assignment
 
-Only `Operator` and `Viewer` roles can be delegated via this endpoint. Assigning other roles (e.g., `ITServiceOwner`) returns `403 Forbidden`. The caller must be a global Administrator or hold `ITServiceOwner` on the target group. A service-scoped API token is refused outright, and the `ITServiceOwner` arm is also refused for any MCP-tier session and for an engine-classed session (those two need the global `ManagementGroup:Write` permission); the same refusals apply to listing and removing role assignments.
+Only `Operator` and `Viewer` roles can be delegated via this endpoint. Assigning other roles (e.g., `ITServiceOwner`) returns `403 Forbidden`. The caller must hold global `ManagementGroup:Write` or `ITServiceOwner` on the target group. A service-scoped API token is refused outright, and the `ITServiceOwner` arm is also refused for any MCP-tier session and for an engine-classed session (those two need the global `ManagementGroup:Write` permission); the same refusals apply to listing and removing role assignments.
 
 ```bash
 curl -s -b cookies.txt -X POST \
@@ -415,16 +415,19 @@ Returns `200 OK`:
 }
 ```
 
-The caller must be a global Administrator or hold `ITServiceOwner` on the target group. A caller admitted only as `ITServiceOwner` of the group can remove only `Operator` and `Viewer` assignments (`403` otherwise); removing an `ITServiceOwner` assignment needs the global `ManagementGroup:Write` permission.
+The caller must hold global `ManagementGroup:Write` or `ITServiceOwner` on the target group. A caller admitted only as `ITServiceOwner` of the group can remove only `Operator` and `Viewer` assignments (`403` otherwise); removing an `ITServiceOwner` assignment needs the global `ManagementGroup:Write` permission.
 
 ### Group role assignments in the access review
 
 A role assigned on a management group is listed by the periodic access review (SOC 2 CC6.2), alongside the fleet-wide role grants. The access-review export (`GET /api/v1/access-reviews/export`, MCP `export_access_review`), a campaign opened with `POST /api/v1/access-reviews`, the Access page's **Current grants** table and the Settings grants table all read the fleet-wide and the group role grants together. A principal whose only grant is a role on a management group appears.
 
 - **One row per principal per scope.** A principal that holds a role fleet-wide and a role on a group has two rows. Each row has `scope` (`fleet` or `management_group`), `scope_group_id` and `scope_group_name`, and its own `roles` and `effective_permission_count`: the count is the distinct allow permissions of that row's roles.
-- **Descendants.** The permissions of a group row apply to that group's devices and to the devices of its descendant groups. The export is assignment evidence at the moment it is pulled, not a historical record of which devices a grant reached: it does not freeze the group hierarchy or the membership.
+- **Descendants.** The permissions of a group row apply to that group's devices and to the devices of its descendant groups, and only while RBAC enforcement is on: with it off, device visibility falls back to every enrolled agent and group roles do not narrow it. The export is assignment evidence at the moment it is pulled, not a historical record of which devices a grant reached: it does not freeze the group hierarchy or the membership.
 - **A group that holds a role is one row.** If an IdP group or an RBAC group holds a role (on a management group or fleet-wide), the export lists that group as one row. Its members are not listed, so a person's access through such a group is not on that person's own row.
-- **A group id is not an incarnation.** A management group's id can be reused after the group is deleted and created again. A campaign freezes each group grant with the id and the group's name at the time it opened, and nothing reads the live group afterwards; identify a frozen group grant by its id, its frozen name and the campaign's open time. A row whose group name is blank, or whose group row cannot be found, is shown as "Group: name unavailable (<id>)".
+- **A group id is not an incarnation.** A management group's id can be reused after the group is deleted and created again. A campaign freezes each group grant with the id and the group's name at the time it opened, and nothing reads the live group afterwards; identify a frozen group grant by its id, its frozen name and the campaign's open time. A row whose group name is blank, or whose group row cannot be found (the database ties a group role row to its group, so that case means the tie was bypassed), is shown as "Group: name unavailable (<id>)". For a blank name, look the id up with `GET /api/v1/management-groups/{id}`; for a missing group row the id is the only identifier, and that lookup returns `404`. Deleting a group deletes its role rows, so a deleted group's grants stop being listed. A group's name is operator-chosen text, so a group named like that rendering reads the same; the id is in the cell's tooltip and in the CSV.
+- **The root group reaches every device.** The root "All Devices" group (id `000000000000`) holds every enrolled device, and a group role applies to a group's descendants, so a role on the root group reaches every device even though its `scope` is `management_group`, not `fleet`.
+- **Who holds role X.** Filter the export by `roles`, and keep the `management_group` rows as well as the `fleet` rows. A group that holds the role is one row, without its members.
+- **The review revokes nothing.** A flag records evidence only, at either scope. Remove a group role with `DELETE /api/v1/management-groups/{id}/roles` (see above): a holder of global `ManagementGroup:Write` can, and so can an `ITServiceOwner` of that group (`Operator` and `Viewer` only). The seeded `Reviewer` role holds neither.
 - **Fleet-wide listings stay fleet-wide.** `GET /api/v1/rbac/roles/assignments` and MCP `list_rbac_role_assignments` list fleet-wide grants only; use the access-review export for the complete population.
 
 See [REST API](rest-api.md) "Access Reviews" for the fields and the CSV columns.

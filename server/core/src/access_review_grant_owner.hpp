@@ -26,11 +26,13 @@
 /// tuples, is an `unexpected` error, never a partial or empty list. An EMPTY database is a
 /// value (no grants on record), not a fault. Every fault is counted
 /// `yuzu_access_review_grant_read_degrade_total{reason}` when a metrics registry is wired and
-/// writes one sampled warn line that names no principal, role or group.
+/// writes one sampled warn line that names no principal, role or group. A group role row with an
+/// EMPTY group id is also a read failure (reason `query_error`): it would read as fleet-wide.
 ///
 /// A role row whose group row is missing is KEPT (clause 3: the grant table drives
-/// completeness) with `scope_group_found == false` and an empty name, and logs one sampled
-/// warn naming the group id: it means the foreign key was bypassed. It is not a fault.
+/// completeness) with `scope_group_found == false` and an empty name, and logs a warn (at most
+/// once a minute per group, the id passed through the log sanitiser): it means the foreign key
+/// was bypassed. It is not a fault.
 ///
 /// Read-only, no state written, idempotent per call.
 

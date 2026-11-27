@@ -1071,6 +1071,13 @@ public:
         for (auto decision : {"attested", "flagged_revoke"}) {
             metrics_.counter("yuzu_access_review_attestations_total", {{"decision", decision}});
         }
+        // Failed reads of the grant population (the AccessReviewGrantOwner read behind the export,
+        // the campaign open and both grants tables). Pre-seeded at zero by the owner's constructor.
+        metrics_.describe("yuzu_access_review_grant_read_degrade_total",
+                          "Failed reads of the access-review grant population (fleet-wide and "
+                          "management-group role grants), by reason (pool_acquire_timeout|"
+                          "query_error)",
+                          "counter");
         // Attestations refused by the reviewer-differs-from-the-subject rule, on BOTH surfaces
         // (counted inside the shared gate in access_review_attest_gate.hpp, so the MCP twin is
         // counted here, unlike the four counters above). `surface` and `reason` are closed sets,
@@ -12854,8 +12861,9 @@ public:
             gateway_service_->set_gateway_route_store(nullptr);
         gateway_route_store_.reset();
         // AccessReviewStore borrows pg_pool_ — drop before the pool. No background
-        // thread borrows it (only rest_api_v1_/mcp_server_ hold a raw pointer, and
-        // every HTTP/MCP handler thread is already quiesced by the drain above);
+        // thread borrows it (the REST, MCP and Settings route modules and the Access
+        // page's grants_fn hold a raw pointer to the grant owner, and every HTTP/MCP
+        // handler thread is already quiesced by the drain above);
         // keep the ADR-0012 teardown discipline so a future consumer can't UAF.
         access_review_grant_owner_.reset(); // #6969: borrows pg_pool_, drop before the pool
         access_review_store_.reset();

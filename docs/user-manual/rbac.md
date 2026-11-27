@@ -1153,7 +1153,7 @@ Assign this role alongside any other roles. Because deny overrides allow, the us
 | `DELETE` | `/api/v1/rbac/roles/{name}/assignments/{principal_id}` | Unassign a fleet-wide role from a human user (A2) | Implemented |
 | `GET` | `/api/v1/rbac/enforcement` | Read the enforcement state (cached view, unconfirmed bit) and the caller's advisory administrator verdict; any signed-in session (#6033) | Implemented |
 | `PUT` | `/api/v1/rbac/enforcement` | Enable or disable RBAC enforcement fleet-wide (A1) | Implemented |
-| `GET` | `/api/v1/rbac/roles/assignments` | Fleet-wide "who currently holds which role" — the complete grant table, gated `AccessReview:Read` (see the securable table below) | Implemented |
+| `GET` | `/api/v1/rbac/roles/assignments` | Fleet-wide "who currently holds which role": fleet-wide grants only, not the management-group role grants the access-review export also lists; gated `AccessReview:Read` (see the securable table below) | Implemented |
 
 ## Planned Features
 

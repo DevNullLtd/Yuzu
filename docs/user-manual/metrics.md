@@ -1608,7 +1608,8 @@ Periodic access reviews (SOC 2 CC6.2, `docs/auth-architecture.md` "Periodic
 access reviews") shipped with zero metrics; the hardening round added four
 bounded-label series wired at the REST handlers (`rest_api_v1.cpp`) only —
 the MCP twins are not double-counted. A fifth series,
-`yuzu_access_review_attestation_refused_total`, covers both surfaces (see below).
+`yuzu_access_review_attestation_refused_total`, covers both surfaces, and a sixth,
+`yuzu_access_review_grant_read_degrade_total`, counts failed grant-population reads (see below).
 
 ```
 # HELP yuzu_access_review_export_total Access review evidence exports (GET /api/v1/access-reviews/export), by format
@@ -1683,16 +1684,28 @@ whether or not the refusal's audit row could be saved. It is operational, not
 (`access_review.attested` / `access_review.flagged` with `result=denied`, or
 `result=failure` for `check_unavailable`) is the evidence.
 
+```
+# HELP yuzu_access_review_grant_read_degrade_total Failed reads of the access-review grant population (fleet-wide and management-group role grants), by reason (pool_acquire_timeout|query_error)
+# TYPE yuzu_access_review_grant_read_degrade_total counter
+yuzu_access_review_grant_read_degrade_total{reason="pool_acquire_timeout"} 0
+yuzu_access_review_grant_read_degrade_total{reason="query_error"} 0
+```
+
 `yuzu_access_review_grant_read_degrade_total{reason}` counts failed reads of the grant population behind the
 access-review export, a campaign open and the Settings and Access page grants tables (#6969). `reason` is
-`pool_timeout` (no database connection was free within 2 seconds) or `query_error` (the statement that reads the
-fleet-wide and the management-group role grants together did not return its rows). The read is counted by the grant
+`pool_acquire_timeout` (no database connection was free within 2 seconds) or `query_error` (the statement that reads the
+fleet-wide and the management-group role grants together did not return its rows, or returned a management-group
+role row with an empty group id). The read is counted by the grant
 reader itself, so a failure is counted once whichever surface made the call, and each failure is a `503` (REST), an
 internal error with a retry hint (MCP) or the page's "unavailable" state, never a partial or fleet-wide-only list.
-Both series are present at `0` from server start, so a flat `0` means no failed read. It is operational, not
-`event="security"`, and has no alert rule.
+Both reasons are present at `0` from server start, so a flat `0` means no failed read. A null (unwired) grant
+reader is not a read: it fails the call but does not move the counter, and it arises in test builds only (boot
+refuses otherwise). The series is operational, not `event="security"`, and has no alert rule: the grant read is
+not part of `yuzu_server_rbac_read_degrade_total`, so that alert does not see it, and `query_error` has no other
+signal, but the export and the campaign open are operator-driven and answer `503` to the caller, so a failure is
+visible where it happens.
 
-None of the four carries `event="security"` — a review export or an
+None of the four older series carries `event="security"` — a review export or an
 attestation decision is expected, privileged, self-audited operator
 activity (own audit rows: `access_review.exported`, `.campaign_opened`,
 `.attested`/`.flagged`), not an anomaly signal. Bounded-label series

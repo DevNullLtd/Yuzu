@@ -587,8 +587,10 @@ is ONE statement on one lease (`try_acquire_for`, 2 seconds), so a grant moved b
 a concurrent writer is listed exactly once, never twice and never zero times, and a role row and its group
 name cannot disagree. The guarantee covers the grant spine only: the role-permission memo and the roster
 reads `build_access_review` makes are separate statements. A degraded read (a null owner, a pool-acquire
-timeout or a failed statement) is an `unexpected` error, never a partial or fleet-only list; each failure
-counts `yuzu_access_review_grant_read_degrade_total{reason}` (`pool_timeout` or `query_error`). A group
+timeout, a failed statement or a group role row with an empty group id) is an `unexpected` error, never a
+partial or fleet-only list; each failure of the pool or the statement counts
+`yuzu_access_review_grant_read_degrade_total{reason}` (`pool_acquire_timeout` or `query_error`), and a null
+owner is not a read, so it does not move the counter. A group
 role row with no group row is kept with an empty name. Nothing about the rule changes: the owner borrows
 the pool, issues schema-qualified SQL, and no per-store class gained a cross-schema method. It is correct
 only because `RbacStore` and `ManagementGroupStore` share ONE pool/database (ADR-0006); a split fails the

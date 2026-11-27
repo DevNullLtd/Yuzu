@@ -4807,7 +4807,13 @@ TEST_CASE("PR-B: an unknown principal_type on a group role row is exported, and 
 
     auto open = h.sink.Post("/api/v1/access-reviews", nlohmann::json{{"title", "t"}}.dump());
     REQUIRE(open);
-    CHECK(open->status >= 400);
+    CHECK(open->status == 503); // an unclassified store fault: a retryable server error
+    // The database's own error text (constraint name, the offending row's values) is logged
+    // server-side only; the response and the audit detail carry a fixed text.
+    CHECK(open->body.find("attestation freeze insert failed") != std::string::npos);
+    CHECK(open->body.find("violates") == std::string::npos);
+    CHECK(open->body.find("Failing row") == std::string::npos);
+    CHECK(open->body.find("robot") == std::string::npos);
     auto list = h.access_review_store->list_campaigns();
     REQUIRE(list.has_value());
     CHECK(list->empty());
@@ -4849,4 +4855,39 @@ TEST_CASE("PR-B: flagging a group row changes neither grant table nor the fleet 
         else
             CHECK(a["decision"] == "flagged_revoke");
     }
+}
+
+// #6969: the served OpenAPI row schema names exactly the keys the REST export emits, and the MCP
+// export row carries the same keys (the three scope fields are required in both).
+TEST_CASE("PR-B: the export row keys equal the OpenAPI AccessReviewExportRow schema and the MCP row "
+          "(#6969)",
+          "[pg][access_review][rest][6969]") {
+    AccessReviewHarness h;
+    REQUIRE(h.rbac->create_role({.name = "R1", .description = "d"}).has_value());
+    REQUIRE(h.auth_db->upsert_user("gina", "hash", "salt", auth::Role::user).has_value());
+    const auto gid = pb_group(h, "grp-schema", "Schema");
+    REQUIRE(h.groups->assign_role({gid, "user", "gina", "R1"}).has_value());
+
+    const auto rest = rest_rows_of(h, "gina");
+    const auto mcp = mcp_rows_of(h, "gina");
+    REQUIRE(rest.size() == 1);
+    REQUIRE(mcp.size() == 1);
+    std::set<std::string> rest_keys, mcp_keys;
+    for (auto it = rest[0].begin(); it != rest[0].end(); ++it)
+        rest_keys.insert(it.key());
+    for (auto it = mcp[0].begin(); it != mcp[0].end(); ++it)
+        mcp_keys.insert(it.key());
+    CHECK(rest_keys == mcp_keys);
+
+    const auto spec = nlohmann::json::parse(yuzu::server::openapi_spec_json());
+    const auto& row = spec["components"]["schemas"]["AccessReviewExportRow"];
+    std::set<std::string> props, required;
+    for (auto it = row["properties"].begin(); it != row["properties"].end(); ++it)
+        props.insert(it.key());
+    for (const auto& r : row["required"])
+        required.insert(r.get<std::string>());
+    CHECK(props == rest_keys);
+    CHECK(required == rest_keys);
+    for (const char* k : {"scope", "scope_group_id", "scope_group_name"})
+        CHECK(rest_keys.count(k) == 1);
 }

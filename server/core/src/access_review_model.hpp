@@ -47,13 +47,13 @@
 /// read failure it hits (across the grant read, a NULL grant owner, role-permission table,
 /// users, groups, engine principals, and API tokens) and NEVER a partial
 /// result. Every bulk read this function drives uses a
-/// `std::expected`-returning accessor; five of those accessors
-/// (`AccessReviewGrantOwner::read_all_checked`,
-/// `list_all_role_permissions_checked`, `get_role_permissions_checked`,
-/// `list_groups_checked`, `EnginePrincipalStore::list_all_checked`) were
-/// added/exist specifically because the pre-existing bare-vector form
-/// swallows a query error to an indistinguishable-from-empty result — see
-/// the doc comments on those methods. Roster reads (users/groups/engines)
+/// `std::expected`-returning accessor: `AccessReviewGrantOwner::read_all_checked`
+/// and four store accessors (`list_all_role_permissions_checked`,
+/// `get_role_permissions_checked`, `list_groups_checked`,
+/// `EnginePrincipalStore::list_all_checked`), the four added/existing
+/// specifically because the pre-existing bare-vector form swallows a query
+/// error to an indistinguishable-from-empty result — see the doc comments on
+/// those methods. Roster reads (users/groups/engines)
 /// are enrichment-only in the row-population sense (UP-1 above) but are
 /// STILL required reads here — a dropped roster read would silently blank
 /// every row's display metadata rather than fail loudly, which R1 rules
@@ -120,8 +120,9 @@ class DirectorySync;
 class AccessReviewGrantOwner;
 
 /// One row of the cross-principal access-review export. One row per
-/// principal HOLDING AT LEAST ONE GRANT (UP-1, file header) — a principal
-/// with zero grants produces no row.
+/// (principal, scope) pair HOLDING AT LEAST ONE GRANT (UP-1, file header) — a
+/// principal with zero grants produces no row, and a principal holding grants at
+/// fleet scope and on a management group has one row for each.
 struct AccessReviewRow {
     std::string principal_type; ///< "user" | "group" | "engine" — as recorded on the grant row;
                                 ///< see UP-1 for the unrecognised-type defensive fallback

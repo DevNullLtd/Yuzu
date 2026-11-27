@@ -3529,7 +3529,7 @@ reach this class of surface without full Administrator authority).
 No pagination: `list_all_principal_roles_checked()` is a single bulk read
 with no limit/offset, and the response carries no `pagination` block at all
 (matching `GET /api/v1/access-reviews`, the route this one mirrors) — a
-`data` array of the complete grant table plus `meta` only.
+`data` array of the complete fleet-wide grant table plus `meta` only.
 
 Self-audited as `rbac.assignments.list`.
 
@@ -4818,7 +4818,7 @@ row fails to persist, the response carries a `Sec-Audit-Failed: true` header
 
 ### Access Reviews
 
-Periodic access reviews (SOC 2 **CC6.2**) — a fleet-wide export of every
+Periodic access reviews (SOC 2 **CC6.2**) — an export of every
 current direct role grant, held fleet-wide or on a management group, plus a durable attestation-campaign
 workflow so a reviewer (manager/security) can sign off on each grant or
 flag it for revocation. Covers all three RBAC principal types: **user**,
@@ -4884,7 +4884,9 @@ group-inherited access; that access appears on the group's own row).
 and on a management group has two rows, each with its own `roles` and
 `effective_permission_count`. `effective_permission_count` is the number of
 distinct allow permissions of **that row's** roles. A group row's permissions
-apply to that group's devices and to the devices of its descendant groups. The
+apply to that group's devices and to the devices of its descendant groups, and
+only while RBAC enforcement is on: with it off, device visibility falls back to
+every enrolled agent and group roles do not narrow it. The
 export is assignment evidence at the moment it is pulled, not a historical
 record of which devices a grant reached: it does not freeze the group
 hierarchy or membership. An IdP or RBAC group that holds a grant appears as
@@ -5117,11 +5119,12 @@ reaches this check (see "Refusals that come before this gate" above).
 
 Each attestation row also carries the scope of its grant, always as three
 fields: `scope` (`"fleet"` or `"management_group"`), `scope_group_id` and
-`scope_group_name`. A fleet-wide grant reads `"fleet"`, `""`, `""`. In this
-build every frozen grant is fleet-wide, because the campaign population is
-unchanged; the fields are present so a client can echo them back to
-`POST .../attestations` (below), where they are required. The scope is part of the
-identity of a grant: the same principal and role at two scopes would be two rows.
+`scope_group_name`. A fleet-wide grant reads `"fleet"`, `""`, `""`. A campaign
+freezes group-scoped grants as well as fleet-wide ones, so a row can carry a
+management group. Echo `scope` and `scope_group_id` exactly as the row shows them
+to `POST .../attestations` (below), where they are required. The scope is part of the
+identity of a grant: the same principal and role at two scopes are two rows, and a
+decision on one does not cover the other.
 
 `decision_seq` is the number of decisions recorded for the grant: `0` exactly
 while it is `pending`, then `1`, `2` and so on. `history[]` lists the grant's
@@ -5231,6 +5234,15 @@ grant.** No RBAC/EnginePrincipal mutation happens on this path; acting on
 the flag (unassigning the role, revoking the engine principal, etc.) is a
 separate, explicit operator action performed after reading this evidence.
 flag ≠ revoke.
+
+The access review itself revokes nothing at either scope. A fleet-wide role is removed with
+`DELETE /api/v1/rbac/roles/{name}/assignments/{principal_id}`. A role granted on a
+management group is removed with `DELETE /api/v1/management-groups/{id}/roles` (body
+`principal_type`, `principal_id`, `role_name`), which needs the global
+`ManagementGroup:Write` permission or `ITServiceOwner` on that group (an `ITServiceOwner`
+of the group can remove only `Operator` and `Viewer` assignments; removing an
+`ITServiceOwner` assignment needs the global permission). The seeded `Reviewer` role holds
+neither.
 
 **Responses:** `200` with `{recorded: true, decision_seq, previous_decision}`:
 `decision_seq` is this decision's position in the grant's history (`1` for the
@@ -5453,7 +5465,7 @@ Audited as `access_review.closed`.
 
 | Action | Description |
 |---|---|
-| `access_review.exported` | Cross-principal grant export pulled via `GET /api/v1/access-reviews/export`. `target_type=AccessReview`, `detail=format=<json\|csv\|view> rows=<N> rbac_enforcement=<value> group_scoped_rows=<m>` (`<m>` is the number of export rows at management-group scope; `view` is the dashboard's Current grants panel, `GET /fragments/access/reviews/grants`). `result=success`. |
+| `access_review.exported` | Cross-principal grant export pulled via `GET /api/v1/access-reviews/export`, the MCP `export_access_review` tool or the dashboard's Current grants panel (`GET /fragments/access/reviews/grants`). `target_type=AccessReview`, `detail=format=<json\|csv\|view> rows=<N> rbac_enforcement=<value> group_scoped_rows=<m>`, where `<m>` is the number of export rows at management-group scope; the MCP tool's `detail` has no `format=` token (`rows=<N> rbac_enforcement=<value> group_scoped_rows=<m>`). `result=success`. |
 | `access_review.list` | Campaign list pulled via `GET /api/v1/access-reviews` or the dashboard fragment `GET /fragments/access/reviews/campaigns`. `target_type=AccessReview`. `result=success`. |
 | `access_review.campaign_opened` | Review campaign opened via `POST /api/v1/access-reviews`. `target_id=<campaign_id>`, `detail=grants=<N> rbac_enforcement=<value> group_scoped_grants=<m>` on success (`<m>` is the number of frozen grants at management-group scope). `result` ∈ {`success`, `failure`}. |
 | `access_review.attested` | Reviewer recorded `decision=attested` via `POST /api/v1/access-reviews/{id}/attestations` (or MCP `record_attestation`). `target_id=<campaign_id>` alone; the grant is in `detail` (see the attestations route for the `detail` shapes). `result` ∈ {`success`, `failure`, `denied`}: `denied` when the reviewer is the subject of the grant (`sod_self_subject`, `sod_engine_owner`, `sod_group_member`), `failure` when the lookup behind that check was unavailable (`sod_check_unavailable store=engine\|rbac`) or the store failed. |

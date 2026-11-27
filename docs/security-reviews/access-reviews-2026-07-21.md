@@ -435,7 +435,9 @@ reference.
   real completeness gap the original roster-walk design had: a grant
   belonging to a principal outside every roster was previously invisible
   to the export — a false negative in exactly the evidence this feature
-  exists to produce. ✅
+  exists to produce. ✅ *(The grant read is now
+  `AccessReviewGrantOwner::read_all_checked()` over both grant tables; see
+  the update of 2026-11-27 (#6969) below.)*
 - **CSV formula-injection neutralization (hardening round, CWE-1236).**
   `to_csv` prefixes any field whose first byte is `=`/`+`/`-`/`@`/tab/CR
   with a literal `'` before the RFC-4180 quoting pass. Several exported
@@ -724,8 +726,7 @@ copy of the file can account for the difference.
 ## Addendum (2026-11-26, #6969): a grant is keyed by its scope
 
 This addendum records what the #6969 attestation-scope change alters in the statements above. It adds the
-scope to the identity of a grant; it does not change which grants are listed (the campaign population is
-unchanged, see below).
+scope to the identity of a grant; the change in which grants are listed is the update of 2026-11-27 below.
 
 - **Identity.** A grant is `(campaign_id, principal_type, principal_id, role_name, scope_group_id)`.
   `scope_group_id` is `""` for a fleet-wide grant and the management group's id otherwise. A fleet-wide and a
@@ -758,7 +759,7 @@ unchanged, see below).
 
 ## Update (#6969, 2026-11-27): the population includes management-group role grants
 
-This update supersedes three statements above and leaves their text in place. It changes which grants are
+This update supersedes the statements above that give the population as the fleet-wide grant table alone (the #2225 reason 1, the direct-grants bullet, the completeness bullet that names `list_all_principal_roles_checked()`, and the "What did not change" bullet of the 2026-11-26 addendum) and leaves their text in place. It changes which grants are
 listed; the gate, flag != revoke, append-only history with no prune, and reviewer != subject are unchanged.
 
 - **"#2225 global gate", reason 1.** Reason 1 said a role grant has no management-group dimension. A role
@@ -792,3 +793,18 @@ listed; the gate, flag != revoke, append-only history with no prune, and reviewe
 - **Audit.** `access_review.exported` gains `group_scoped_rows=<m>` (export rows at management-group scope) and
   `access_review.campaign_opened` gains `group_scoped_grants=<m>` (frozen grants at management-group scope),
   always present and appended after the earlier tokens. The units differ (rows against grants), hence two names.
+
+**Disclosed limits (#6969).**
+
+- **A role with no permission entry.** `management_group_roles.role_name` has no foreign key, so a group role
+  row can name a role that was deleted. The model's permission memo has no entry for it, so a row whose only
+  roles are such roles freezes `effective_permission_count` 0.
+- **A group name is operator-chosen text.** A group named like the orphan rendering ("name unavailable (X)")
+  reads the same as an orphan in the Scope column. The group id is in the cell's tooltip and in the CSV
+  `scope_group_id` column.
+- **One malformed grant row blocks opening a campaign.** A grant row whose principal type is outside `user`,
+  `group` and `engine` cannot be frozen (the attestation tables check the type), so opening a campaign
+  fails until the row is corrected. The export lists the row, so it can be found there.
+- **A grant whose ids are empty or too long cannot be attested.** A role or principal id that is empty or longer
+  than 1024 bytes is frozen, but `record_attestation` refuses it, so such a grant stays pending. This holds for
+  a fleet-wide grant as well.

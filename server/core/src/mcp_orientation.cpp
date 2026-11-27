@@ -469,7 +469,8 @@ constexpr std::array<ToolFamily, 43> kFamilies{{
                             "roles to a human user, and switch RBAC enforcement on/off "
                             "(Administrator-gated, not a plain permission check)",
      kRbacAdministration},
-    {"RBAC role assignments", "fleet-wide listing of every current RBAC role assignment -- "
+    {"RBAC role assignments", "fleet-wide listing of the RBAC role assignments held fleet-wide (not roles held "
+                              "through a management group; the access review export lists those) -- "
                               "who currently holds which role, across every principal type",
      kRbacAssignmentsList},
     {"Account lockout", "clear a local account's failed-login lockout and its MFA failure lock (SOC 2 CC6.3)",
