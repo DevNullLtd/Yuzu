@@ -12,8 +12,8 @@
  *   "native" -- shared libraries (ELF .so, Mach-O .dylib, PE .dll), capped at 5,000 rows. Roots:
  *               scan_native_targets(); package-owned trees are excluded and counted. The server
  *               refuses it until an operator switches it on (an action-level kill-switch row seeded
- *               off at boot). Publishes no heartbeat keys: scan already uses 6 of the 8 a plugin may
- *               publish.
+ *               off at boot). Publishes no heartbeat keys: scan and sweep use all 8 keys a plugin
+ *               may publish.
  *   "python" -- Python distributions: the METADATA of a `.dist-info`, the PKG-INFO of an `.egg-info`,
  *               first 16 KiB only. Roots: scan_python_targets(). Package source trees are pruned by
  *               design (component_pkg_scan.hpp); the count is logged, never a status token. Not on
@@ -385,7 +385,7 @@ public:
             }
 #endif
             if (action == ci::kNativeAction) {
-                // No heartbeat keys: scan already uses 6 of the 8 a plugin may publish.
+                // No heartbeat keys: scan and sweep use all 8 keys a plugin may publish.
                 const ci::Targets nt = ci::scan_native_targets();
                 const ci::Answer a = ci::answer_native(kOs, nt, make_fs, ci::native_limits(), native_policy(nt),
                                                        kNativeParse);

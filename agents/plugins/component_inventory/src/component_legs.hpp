@@ -214,7 +214,7 @@ sweep_targets(const std::array<std::optional<std::vector<std::string>>, 4>& cand
 /// that table's mounts, as in scan_python_targets; an unreadable table lists nothing.
 [[nodiscard]] SweepTargets sweep_targets(const std::array<bool, 4>& requested);
 
-/// The order the sweep walks the top-level roots of all kinds in, cheapest first as each list above is:
+/// The order the sweep walks the top-level roots of all kinds in, cheapest first:
 /// Linux /usr/lib/jvm, /usr/share/java, /usr/share/maven, /usr/lib/node_modules, /usr/local/lib,
 /// /usr/local/share, /opt; macOS /Library/Java, /Library/Frameworks/Python.framework/Versions,
 /// /usr/local, /opt/homebrew, /Applications.

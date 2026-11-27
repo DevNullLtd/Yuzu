@@ -744,17 +744,22 @@ SweepTargets sweep_targets(const std::array<std::optional<std::vector<std::strin
     const auto mounts = read_mounts();
     SweepTargets out;
     out.all.mount_table_unreadable = !mounts;
-    const auto add_once = [](std::vector<std::string>& to, const std::vector<std::string>& from) {
+    // The union keeps first-seen order. The sets keep each append one lookup: a python parent
+    // can name tens of thousands of roots.
+    std::unordered_set<std::string> seen_roots;
+    std::unordered_set<std::string> seen_mounts;
+    const auto add_once = [](std::vector<std::string>& to, std::unordered_set<std::string>& seen,
+                             const std::vector<std::string>& from) {
         for (const auto& s : from)
-            if (std::ranges::find(to, s) == to.end())
+            if (seen.insert(s).second)
                 to.push_back(s);
     };
     for (std::size_t k = 0; k < candidates.size(); ++k) {
         if (!candidates[k])
             continue;
         Targets t = scan_targets(*candidates[k], [&mounts] { return mounts; }, on_access);
-        add_once(out.all.roots, t.roots);
-        add_once(out.all.network_mounts, t.network_mounts);
+        add_once(out.all.roots, seen_roots, t.roots);
+        add_once(out.all.network_mounts, seen_mounts, t.network_mounts);
         out.kinds[k] = std::move(t);
     }
     return out;

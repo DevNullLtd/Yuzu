@@ -1693,13 +1693,14 @@ work an operator requests (enforcement on the endpoint is not delivered).
 | Depth from the kind's own root | per kind | `depth`; the other kinds go on |
 | 3,000 rows per application folder | per kind, root and folder | `anchor_rows`; the walk goes on |
 | 20,000 rows (`native` 5,000) | per kind | `section_rows`; the kind closes, the others go on |
-| 20,000 rows and 3 MiB of row text | all kinds | `section_rows` for the kind whose row did not fit |
+| 20,000 rows and 3 MiB of row text, a sixteenth of each kept for every walked kind | all kinds | `section_rows` for the kind whose row did not fit |
 
 A budget that ends the walk is reported on the `sweep` row whatever each kind recorded first, and on
 every kind that still had work; a kind whose roots were all walked stays complete. A kind keeps an
 earlier walk cause; a walk cause, the budget included, outranks a cause from reading a file. No
 listing, file open or file read starts after the deadline, and a candidate still being read when it
-passes gives no row.
+passes gives no row. Chunked reports (Decision 3) are not built: the row and byte caps bound one
+cycle, and a host past them answers `section_rows`, until the daily-report section amends Decision 3.
 
 The on-demand actions (`scan`, `native`, `python` and `node`) are unchanged.
 

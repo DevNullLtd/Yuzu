@@ -316,8 +316,10 @@ TEST_CASE("component_inventory plugin: on Windows scan, native and sweep answer 
     }
 
     // One walk for both kinds with a Windows leg; python and node answer the planned row.
-    const auto result = dispatcher.run(plugin->descriptor, "sweep");
+    // A sweep may write 3 MiB of row text, past the dispatcher's 2 MiB default capture.
+    const auto result = dispatcher.run(plugin->descriptor, "sweep", {}, 4u * 1024 * 1024);
     CHECK(result.rc == 0);
+    CHECK_FALSE(result.truncated);
     const auto rows = captured_rows(result.captured);
     REQUIRE(rows.size() >= 5);
     const auto status_of = [&rows](std::size_t i, const std::string& action) {
@@ -333,6 +335,17 @@ TEST_CASE("component_inventory plugin: on Windows scan, native and sweep answer 
         CHECK(rows[i].find("internal_error") == std::string::npos);
     for (std::size_t i = 5; i < rows.size(); ++i)
         CHECK((rows[i].starts_with("comp|java|") || rows[i].starts_with("comp|native|")));
+    // The live wiring: the sweep reads `native` under that kind's policy with the PE reader, so it
+    // writes PE rows under the same conditions as the `native` action above.
+    const auto native_has = [&rows](std::string_view token) {
+        return rows[4].find(token) != std::string::npos;
+    };
+    if (!native_has("budget_time") && !native_has("network_fs_skipped") &&
+        !native_has("mount_table_unreadable")) {
+        CHECK(std::ranges::any_of(rows, [](const std::string& r) {
+            return r.starts_with("comp|native|") && r.find("|pe|") != std::string::npos;
+        }));
+    }
     CHECK((result.result_status == YUZU_RESULT_STATUS_OK || result.result_status == YUZU_RESULT_STATUS_CONSTRAINED));
 }
 

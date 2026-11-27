@@ -27,11 +27,11 @@
  * listing, so the cost of a queued directory is one name plus about 100 bytes (node, and a queue slot
  * holding each kind's state) however deep it sits. The entry budget bounds the nodes: at most
  * max_entries x (one name + about 100 bytes), about 140 MB at the hostile worst (400,000 names of 255
- * bytes), a few MB on a real tree. (A queued full path costs up to max_depth x 256 bytes, about 8 KiB, and the same bounds
- * would allow gigabytes.) The figure covers the queue and its nodes only: the candidates walk()
- * returns, and the scan's rows, are bounded by count (max_rows), not bytes, at up to max_rows full
- * paths of about max_depth x 256 bytes each (the sweep bounds its row text in bytes,
- * component_sweep.hpp).
+ * bytes), a few MB on a real tree. (A queued full path costs up to max_depth x 256 bytes, about
+ * 8 KiB, and the same bounds would allow gigabytes.) The figure covers the queue and its nodes only:
+ * the candidates walk() returns, and the scan's rows, are bounded by count (max_rows), not bytes, at
+ * up to max_rows full paths of about max_depth x 256 bytes each. The sweep bounds its row text in
+ * bytes (component_sweep.hpp).
  *
  * Paths are joined with '/' on every leg; the Windows leg converts at its own seam
  * (component_legs_win.hpp). By default no directory is excluded by name (an
@@ -169,6 +169,7 @@ struct FsOps {
     };
     return out;
 }
+FsOps deadline_bounded(const FsOps&&, std::chrono::steady_clock::time_point) = delete;
 
 // ---- policy ----
 
@@ -1021,7 +1022,8 @@ struct Root {
                                      const WalkPolicy& policy = {}) {
     WalkResult out;
     const KindWalk one{roots, policy, limits.max_depth, limits.max_rows_per_anchor, limits.max_rows};
-    const SharedWalkResult r = walk_shared({&one, 1}, roots, limits.max_entries, limits.max_dir_entries, fs,
+    // No root order: one kind's roots then start in list order, without a search of it per root.
+    const SharedWalkResult r = walk_shared({&one, 1}, {}, limits.max_entries, limits.max_dir_entries, fs,
                                            deadline, [&out](std::size_t, Candidate&& c) {
                                                out.candidates.push_back(std::move(c));
                                                return SinkVerdict::more;

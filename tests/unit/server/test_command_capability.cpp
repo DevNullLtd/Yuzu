@@ -24,6 +24,8 @@
 #include <string>
 
 using namespace yuzu::server;
+using yuzu::server::detail::classify_and_authorize_dispatch;
+using yuzu::server::detail::DispatchDenialReason;
 
 // ── CommandCapabilityRegistry::classify ──────────────────────────────────
 

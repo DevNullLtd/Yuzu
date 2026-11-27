@@ -16,8 +16,9 @@
  *  - Entries: one counter for all kinds, never past max_entries (walk_shared's rules).
  *  - Rows: each kind keeps its own caps (depth, rows per application folder, rows per kind: 20,000,
  *    native 5,000), and all kinds together hold at most max_rows rows and max_output_bytes bytes of
- *    row text, newlines counted. The first row that does not fit closes its kind with section_rows;
- *    a kind with no further row is unaffected.
+ *    row text, newlines counted. A sixteenth of each of those two budgets is kept for every walked
+ *    kind, and rows take what is left as they are found. The first row that does not fit closes its
+ *    kind with section_rows; a kind with no further row is unaffected.
  *  - INTERLEAVED: each candidate is read as it is found, so at the deadline every kind has the rows
  *    found so far (a walk that used the whole budget would otherwise return none). A candidate
  *    whose reader returned after the deadline contributes NO row: its rows are dropped, so a
@@ -111,6 +112,31 @@ static_assert(SweepLimits{}.max_wall == WalkLimits{}.max_wall &&
               SweepLimits{}.max_entries == WalkLimits{}.max_entries &&
               SweepLimits{}.max_dir_entries == WalkLimits{}.max_dir_entries);
 
+/// One row budget of a cycle (rows, or bytes of row text): `floor`, a sixteenth of it, is kept for
+/// each of the `walked` kinds, and rows take the `pool` the floors leave as they are found.
+// ponytail: a kind that finds little keeps its floor unused, so with four kinds walked one dense
+// kind gets at most 13/16 of each budget; hand floors back when the walk reports a finished kind if
+// dense hosts need it.
+struct SharedBudget {
+    std::size_t floor{0};
+    std::size_t pool{0};
+    std::array<std::size_t, kKinds> used{};
+
+    SharedBudget(std::size_t cap, std::size_t walked)
+        : floor(cap / 16), pool(cap - walked * floor) {}
+
+    /// Whether `n` more for `kind` still leaves every other walked kind its floor.
+    [[nodiscard]] bool fits(std::size_t kind, std::size_t n) const {
+        std::size_t over = 0;
+        for (std::size_t k = 0; k < used.size(); ++k) {
+            const std::size_t u = used[k] + (k == kind ? n : 0);
+            if (u > floor)
+                over += u - floor;
+        }
+        return over <= pool;
+    }
+};
+
 /// What the sweep needs beside its roots: the two policies that differ by OS, and the native
 /// parser.
 struct SweepReaders {
@@ -154,8 +180,10 @@ sweep(const std::array<std::span<const std::string>, kKinds>& roots,
         walk_of(Kind::node, node_policy(), WalkLimits{}),
         walk_of(Kind::native, readers.native, native_limits())};
 
-    std::size_t rows = 0;
-    std::size_t bytes = 0;
+    const auto with_roots = static_cast<std::size_t>(
+        std::ranges::count_if(roots, [](const auto& r) { return !r.empty(); }));
+    SharedBudget rows{limits.max_rows, with_roots};
+    SharedBudget bytes{limits.max_output_bytes, with_roots};
     scan_detail::AnchorQuota quota{kinds[static_cast<std::size_t>(Kind::java)].max_rows_per_anchor,
                                    {}};
 
@@ -180,7 +208,7 @@ sweep(const std::array<std::span<const std::string>, kKinds>& roots,
         bool full = false;
         const auto add = [&](Row&& r) {
             using scan_detail::Added;
-            if (k.lines.size() >= kinds[i].max_rows || rows >= limits.max_rows) {
+            if (k.lines.size() >= kinds[i].max_rows || !rows.fits(i, 1)) {
                 full = true;
                 return Added::section_full;
             }
@@ -189,12 +217,12 @@ sweep(const std::array<std::span<const std::string>, kKinds>& roots,
                 return Added::anchor_full;
             }
             std::string line = format_component_row(r);
-            if (line.size() + 1 > limits.max_output_bytes - bytes) {
+            if (!bytes.fits(i, line.size() + 1)) {
                 full = true;
                 return Added::section_full;
             }
-            bytes += line.size() + 1;
-            ++rows;
+            bytes.used[i] += line.size() + 1;
+            ++rows.used[i];
             if (r.version_source == kSourceUnreadable)
                 ++k.res.version_unreadable;
             k.lines.push_back(std::move(line));
@@ -309,8 +337,14 @@ answer_sweep(std::string_view os, const KindSet& requested, const Targets& t,
             continue;
         }
         any_leg = true;
+        if (!table_ok) {
+            // Nothing was walked: the shared flag decides, whatever the kind's own Targets says.
+            a.lines.push_back(yuzu::shared::format_status_row(
+                action, yuzu::shared::StatusLevel::constrained, token));
+            continue;
+        }
         ScanResult& r = res.kinds[i].res;
-        if (table_ok && (kind == Kind::python || kind == Kind::node)) {
+        if (kind == Kind::python || kind == Kind::node) {
             on_pruned(action, r.stats.dirs_excluded);
             r.stats.dirs_excluded = 0;
         }
