@@ -19,7 +19,7 @@ A directly connected agent that does not accept a command within the write deadl
 
 **In short.** Affected: directly connected agents that do not accept a command in time, such as on a very slow link; gateway-connected agents are not affected. To do: nothing in advance. If `yuzu_server_agent_stream_write_deadline_exceeded_total` rises, check the named agent's link and process. The deadline cannot be configured. Send again anything reported as not sent.
 
-The Guardian reconcile budget no longer counts the time a push spends in the send to its agent (see Sizing the Guardian reconcile budget in Server Administration). At most one Guardian reconcile push per agent is in flight at a time; a further heartbeat from that agent is counted `rate_limited` until the push finishes.
+The Guardian reconcile budget no longer counts the time a push spends in the send to its agent (see Sizing the Guardian reconcile budget in Server Administration). At most one Guardian reconcile push per agent is in flight at a time; a further heartbeat from that agent is counted `rate_limited` until the push finishes (for a gateway-connected agent, until it is handed to the gateway forwarder).
 
 ## Behaviour change: the firewall `state` and `rules` reads answer through granted privilege on macOS and a root snapshot broker on packaged Linux, and a Windows rule property that cannot be read is `unknown`
 

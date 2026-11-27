@@ -26688,12 +26688,13 @@ private:
     // policy bump makes a large share of the fleet eligible at once. Three bounds, all
     // decided inside `guardian_reconcile_gate_.decide()` under one mutex (the order is the
     // safety invariant, see guardian_reconcile_gate.hpp): a per-agent claim (at most one
-    // re-push per agent per 25 s: the claim is kept while it is younger than 25 s even if
-    // the agent converges meanwhile, and erased on convergence once it is older; a
-    // genuinely-once-lagging agent still converges on its first heartbeat), an in-flight cap
-    // and a per-replica leaky-bucket budget debited by the measured wall
-    // time of each admitted push (`guardian_reconcile_budget_`, the three
-    // --guardian-reconcile-* flags). In memory and per replica: it protects per-replica
+    // re-push per agent per 25 s, and at most one in flight: the claim is kept while it is
+    // younger than 25 s or its push is in flight even if the agent converges meanwhile, and
+    // erased on convergence after that; a genuinely-once-lagging agent still converges on its
+    // first heartbeat), an in-flight cap and a per-replica leaky-bucket budget debited by the
+    // charged time of each admitted push (its wall time less the wait on another thread's
+    // rule-set load and the time inside the send to its agent) (`guardian_reconcile_budget_`,
+    // the three --guardian-reconcile-* flags). In memory and per replica: it protects per-replica
     // resources, so store load is the budget times the replica count.
     // DECLARATION ORDER IS LOAD-BEARING: the gate holds a reference to the budget, so the
     // budget is declared first (destroyed last). The four members below (budget, gate, generation

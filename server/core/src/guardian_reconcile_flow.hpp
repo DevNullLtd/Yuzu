@@ -218,8 +218,9 @@ public:
         // heartbeat into a registry scan. Steady-clock based so it self-heals a
         // re-registered/wiped agent after the interval. A SHED never writes the
         // claim, so the agent earns no holdoff for a push that never happened.
-        // An agent whose earlier push has not finished is RateLimited as well (one
-        // push in flight per agent).
+        // An agent whose earlier push has not finished is RateLimited as well (one push in
+        // flight per agent). For a gateway-routed agent the push ends when send_push_ has
+        // queued it and handed it to the forwarder; the forward is not in flight here.
         GuardianReconcileGate::ShedCause shed_cause =
             GuardianReconcileGate::ShedCause::None;
         switch (guardian_reconcile_gate_.decide(agent_id, agent_gen, current,
