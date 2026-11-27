@@ -111,7 +111,7 @@ separate push (governance Gate 4, 2026-08-18: an earlier version of this script 
 this line - assumed a bare `full_sync` was enough; it is not, since `guardian_push_fn_`
 only delivers rules that are members of a *deployed* Baseline, and this profile had the
 same gap `arm-errored` was found and fixed for. A push before the deploy is also refused
-on a fresh rig, because no enabled rule is a member of a deployed Baseline yet).
+on a fresh rig, because no enabled rule with a structured spec is a member of a deployed Baseline yet).
 
 **Errored profile (F11) - deny-ACL setup FIRST, as Administrator, before `arm-errored`:**
 

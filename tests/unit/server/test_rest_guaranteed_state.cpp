@@ -129,6 +129,13 @@ yuzu::test::PgTestTemplate baselinestore_tpl{"baselinestore", [](const std::stri
         throw std::runtime_error("baselinestore template: store failed to migrate");
 }};
 
+// A structured spec an agent can arm (a spark and an assertion, each typed): the default for a
+// seeded rule, so a full_sync push counts it. Pass spec_json explicitly for a header-only state.
+constexpr const char* kArmableSpecJson =
+    R"({"spark":{"type":"registry-change","params":{"hive":"HKLM"}},)"
+    R"("assertion":{"type":"registry-value-equals","params":{"value_name":"Start","expected":"4"}},)"
+    R"("remediation":{"type":"alert-only"}})";
+
 struct RestGsHarness {
     // Each TempDbFile sits ABOVE its store unique_ptr: members destruct in
     // reverse order, so the store closes its SQLite handle before the backing
@@ -921,7 +928,7 @@ struct RestGsHarness {
 
     // Seed a Guard rule (name resolves in the route's list_rules() lookup).
     void seed_rule(const std::string& rule_id, const std::string& name, bool enabled = true,
-                   const std::string& spec_json = {}) {
+                   const std::string& spec_json = kArmableSpecJson) {
         GuaranteedStateRuleRow r;
         r.rule_id = rule_id;
         r.name = name;
@@ -2803,6 +2810,29 @@ TEST_CASE("REST gs.push: a full_sync push that would send no enabled deployed ru
         h.seed_deployed_baseline("deployed", {"deep"});
         refused(R"({"full_sync":true})", 1, 0);
         acknowledged_proceeds(1);
+    }
+    // A member with no structured spec is sent header-only and the agent arms nothing, so the
+    // guard does not count it: the push needs the acknowledgement like an empty set.
+    SECTION("the only enabled member has an empty spec_json (header-only)") {
+        h.seed_rule("meta", "metadata-only", /*enabled=*/true, "");
+        h.seed_deployed_baseline("deployed", {"meta"});
+        refused(R"({"full_sync":true})", 1, 0);
+        acknowledged_proceeds(1);
+    }
+    SECTION("the only enabled member has a non-object spec_json (header-only)") {
+        h.seed_rule("arr", "array-spec", /*enabled=*/true, "[1,2,3]");
+        h.seed_deployed_baseline("deployed", {"arr"});
+        refused(R"({"full_sync":true})", 1, 0);
+        acknowledged_proceeds(1);
+    }
+    SECTION("a header-only member beside an armable one: no acknowledgement is needed") {
+        h.seed_rule("meta", "metadata-only", /*enabled=*/true, "");
+        h.seed_rule("r2", "rule-two");
+        h.seed_deployed_baseline("deployed", {"meta", "r2"});
+        auto res = h.sink.Post("/api/v1/guaranteed-state/push", R"({"full_sync":true})");
+        REQUIRE(res);
+        CHECK(res->status == 202);
+        CHECK(h.guardian_push_calls == 1);
     }
     SECTION("a valid enabled member beside a dropped one is enough: no acknowledgement is needed") {
         h.seed_rule("legacy bad id", "legacy-one");

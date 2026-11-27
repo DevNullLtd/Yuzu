@@ -1091,15 +1091,58 @@ TEST_CASE("read_push_effective_set: an enabled member the builder drops for its 
         CHECK(set->rules == 3);
         CHECK(set->effective_rules == 1);
     }
-    SECTION("an empty or non-object spec_json is sent as a header-only rule, so it counts") {
+    SECTION("an empty or non-object spec_json is sent header-only but arms nothing, so it does not "
+            "count") {
         GuaranteedStateRuleRow empty_spec = row("empty-spec", "windows", "");
         empty_spec.spec_json.clear();
         GuaranteedStateRuleRow array_spec = row("array-spec", "windows", "");
         array_spec.spec_json = "[1,2,3]";
-        const auto set = read({empty_spec, array_spec}, {"empty-spec", "array-spec"});
+        GuaranteedStateRuleRow broken_spec = row("broken-spec", "windows", "");
+        broken_spec.spec_json = "{not json";
+        const auto set = read({empty_spec, array_spec, broken_spec},
+                              {"empty-spec", "array-spec", "broken-spec"});
         REQUIRE(set.has_value());
-        CHECK(set->effective_rules == 2);
+        CHECK(set->rules == 3);
+        CHECK(set->effective_rules == 0);
+        CHECK(guardian::push_effective_set_is_empty(*set));
     }
+    SECTION("a header-only member beside an armable one: only the armable one counts") {
+        GuaranteedStateRuleRow empty_spec = row("empty-spec", "windows", "");
+        empty_spec.spec_json.clear();
+        const auto set = read({empty_spec, row("ok", "windows", "")}, {"empty-spec", "ok"});
+        REQUIRE(set.has_value());
+        CHECK(set->effective_rules == 1);
+        CHECK_FALSE(guardian::push_effective_set_is_empty(*set));
+    }
+}
+
+TEST_CASE("push_row_has_armable_spec: a structured spark and assertion, each with a typed block",
+          "[guardian_push_builder][5718][effective_set]") {
+    const auto with_spec = [](std::string spec) {
+        GuaranteedStateRuleRow r = row("r", "windows", "");
+        r.spec_json = std::move(spec);
+        return r;
+    };
+    CHECK(guardian::push_row_has_armable_spec(row("ok", "windows", "")));
+    CHECK_FALSE(guardian::push_row_has_armable_spec(with_spec("")));
+    CHECK_FALSE(guardian::push_row_has_armable_spec(with_spec("[1,2,3]")));
+    CHECK_FALSE(guardian::push_row_has_armable_spec(with_spec("{not json")));
+    CHECK_FALSE(guardian::push_row_has_armable_spec(with_spec("{}")));
+    // One block missing, an empty type, a non-string type and a non-object block each fail.
+    CHECK_FALSE(guardian::push_row_has_armable_spec(
+        with_spec(R"({"spark":{"type":"registry-change"}})")));
+    CHECK_FALSE(guardian::push_row_has_armable_spec(
+        with_spec(R"({"assertion":{"type":"registry-value-equals"}})")));
+    CHECK_FALSE(guardian::push_row_has_armable_spec(
+        with_spec(R"({"spark":{"type":""},"assertion":{"type":"registry-value-equals"}})")));
+    CHECK_FALSE(guardian::push_row_has_armable_spec(
+        with_spec(R"({"spark":{"type":7},"assertion":{"type":"registry-value-equals"}})")));
+    CHECK_FALSE(guardian::push_row_has_armable_spec(
+        with_spec(R"({"spark":"registry-change","assertion":{"type":"registry-value-equals"}})")));
+    CHECK(guardian::push_row_has_armable_spec(with_spec(
+        R"({"spark":{"type":"registry-change"},"assertion":{"type":"registry-value-equals"}})")));
+    // Deliverability is independent: an armable spec on a disabled row is still not deliverable.
+    CHECK_FALSE(guardian::push_row_is_deliverable(row("off", "windows", "", /*enabled=*/false)));
 }
 
 TEST_CASE("push_row_is_deliverable: the row-global decision, with no OS or scope test",
@@ -1114,8 +1157,10 @@ TEST_CASE("push_row_is_deliverable: the row-global decision, with no OS or scope
 
 // The guard and the builder agree on the row-global exclusions: with no OS filter (an empty agent
 // OS passes every target) and no scope oracle (a null in_scope passes every scope), the number of
-// rules build_agent_push emits for the filtered members equals effective_rules. The per-agent OS and
-// scope filters are the part they do not share, and are exercised separately above.
+// rules build_agent_push emits that carry a spark and an assertion type equals effective_rules. A
+// header-only member is emitted (the builder's output is unchanged) but carries no type, so it is
+// the one place the two counts differ by design: the guard does not count a rule that arms nothing.
+// The per-agent OS and scope filters are the part they do not share, and are exercised separately.
 TEST_CASE("read_push_effective_set: effective_rules equals the rule count build_agent_push emits "
           "when no per-agent filter applies",
           "[guardian_push_builder][5718][effective_set]") {
@@ -1147,7 +1192,15 @@ TEST_CASE("read_push_effective_set: effective_rules equals the rule count build_
         const auto filtered = guardian::filter_deployed_members(st.rows, st.deployed);
         const auto push = guardian::build_agent_push(filtered, /*agent_os=*/"", /*in_scope=*/nullptr,
                                                      /*full_sync=*/true, /*generation=*/0, nullptr);
-        CHECK(static_cast<std::size_t>(push.rules_size()) == set->effective_rules);
+        std::size_t armable = 0;
+        for (const auto& r : push.rules())
+            if (!r.spark().type().empty() && !r.assertion().type().empty())
+                ++armable;
+        CHECK(armable == set->effective_rules);
+        if (std::string_view(st.name) == "header-only member") {
+            CHECK(push.rules_size() == 1); // still sent
+            CHECK(set->effective_rules == 0); // but not counted
+        }
     }
 }
 

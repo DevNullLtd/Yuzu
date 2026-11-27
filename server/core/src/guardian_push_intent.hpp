@@ -73,15 +73,17 @@ inline constexpr const char* kPushFleetWideVerdictsDeniedDetail =
 /// `acknowledge_empty_rule_set: true`. The decision is
 /// `push_effective_set_is_empty(read_push_effective_set(...))` (guardian_push_builder.hpp), built
 /// on the same `filter_deployed_members` the fan-out uses and counts with the builder's own row-global
-/// decision (`push_row_is_deliverable`: enabled, a valid rule_id, a spec_json within the depth cap).
+/// decision (`push_row_is_deliverable`: enabled, a valid rule_id, a spec_json within the depth cap)
+/// and keeps only rows with a structured spec an agent can arm (`push_row_has_armable_spec`): a
+/// header-only member is sent but enforces nothing.
 /// It reads the rule rows and the deployed member ids; it does not look at the per-agent OS-target
 /// and scope filters, and it is a separate read from the fan-out's. The policy-generation
 /// raise route still uses the row-count predicate `raise_target_set_is_empty`
 /// (guardian_generation_raise.hpp), which is narrower.
 inline constexpr const char* kPushEmptyRuleSetRefusal =
-    "no enabled rule is a member of a deployed Baseline, so a full_sync push would converge every "
-    "agent in scope to zero guards; restore or re-deploy the rules, or resend with "
-    "acknowledge_empty_rule_set: true if that is intended";
+    "no enabled rule with a structured spec is a member of a deployed Baseline, so a full_sync "
+    "push would converge every agent in scope to zero guards; restore or re-deploy the rules, or "
+    "resend with acknowledge_empty_rule_set: true if that is intended";
 
 /// Audit detail for that refusal. Every field is a number.
 [[nodiscard]] inline std::string push_empty_rule_set_denied_detail(std::size_t rules,

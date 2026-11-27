@@ -150,15 +150,27 @@ load_reconcile_bundle(const RuleRowsSource& list_rules, const DeployedIdsSource&
 // counts with it, so the two share this one definition.
 [[nodiscard]] bool push_row_is_deliverable(const GuaranteedStateRuleRow& row);
 
+// True when the row carries a structured spec an agent can arm: `spec_json` parses to a JSON object
+// whose `spark` and `assertion` members are objects with a non-empty string `type` (the same pair
+// `derive_rule_spec` requires of an authored rule). A row without one, an empty or non-object
+// `spec_json` or a metadata-only rule, is still SENT as a header-only rule (the builder's output is
+// unchanged), but the agent withdraws it from both backends and arms nothing. The route-level guard
+// counts only rows that pass both this and `push_row_is_deliverable`, so a full_sync whose only
+// enabled members are header-only is refused like an empty one. Pure and cheap: it parses a string
+// the depth check has already bounded, and tests no OS, scope or type recognition (an unrecognised
+// type is the agent's call).
+[[nodiscard]] bool push_row_has_armable_spec(const GuaranteedStateRuleRow& row);
+
 // What an operator full_sync push would hand to the fleet, read once for the route-level guard
 // that refuses a push converging every agent to zero guards (#5718, UP-10). `rules` is every
 // rule row the store holds. `effective_rules` is the number of those that are members of a
 // deployed Baseline and pass `push_row_is_deliverable` (enabled, a valid rule_id, a spec_json
-// within the depth cap): the rows `build_agent_push` would send to an agent before its per-agent
-// OS-target and scope filters, which this count does not apply. It is zero when nothing is
-// deployed, when a deployed Baseline's snapshot is empty or malformed, when no rule is a member of
-// one, when every member is disabled, and when every enabled member is one the builder drops for
-// its rule_id or its nesting depth.
+// within the depth cap) AND `push_row_has_armable_spec` (a structured spark and assertion): the
+// rows `build_agent_push` would send to an agent that can arm, before its per-agent OS-target and
+// scope filters, which this count does not apply. It is zero when nothing is deployed, when a
+// deployed Baseline's snapshot is empty or malformed, when no rule is a member of one, when every
+// member is disabled, when every enabled member is one the builder drops for its rule_id or its
+// nesting depth, and when every enabled member is header-only (no structured spec).
 struct PushEffectiveSet {
     std::size_t rules = 0;
     std::size_t effective_rules = 0;
@@ -166,8 +178,10 @@ struct PushEffectiveSet {
 
 // The route-level guard's read: the same two catastrophic reads the fan-out and the heartbeat
 // reconcile take (the rule rows, then the deployed member ids), filtered by the same
-// `filter_deployed_members` and counted with the same `push_row_is_deliverable`. What is shared is
-// the member filter and the builder's row-global exclusions. What is NOT shared is the per-agent
+// `filter_deployed_members` and counted with `push_row_is_deliverable` plus
+// `push_row_has_armable_spec`. What is shared is the member filter and the builder's row-global
+// exclusions; the armable-spec test is the guard's own, because the builder still sends a header-only
+// rule. What is NOT shared is the per-agent
 // OS-target and scope filters (a rule can pass here and still reach no agent in scope) and the
 // reads themselves: this is a separate read from the fan-out's, so a store change between the two
 // can still make them differ. A failed rule read is `Source::rules` (the deployed read is then NOT

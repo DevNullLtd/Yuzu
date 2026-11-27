@@ -7023,9 +7023,16 @@ static yuzu::test::PgTestTemplate mcp_guardian_read_twins_pg_tpl{
             throw std::runtime_error("guardianstate template: store failed to migrate");
     }};
 
+// A structured spec an agent can arm (a spark and an assertion, each typed): the default for a
+// seeded rule, so a full_sync push counts it. Pass spec_json explicitly for a header-only state.
+static constexpr const char* kMcpArmableSpecJson =
+    R"({"spark":{"type":"registry-change","params":{"hive":"HKLM"}},)"
+    R"("assertion":{"type":"registry-value-equals","params":{"value_name":"Start","expected":"4"}},)"
+    R"("remediation":{"type":"alert-only"}})";
+
 static void mcp_seed_rule(GuaranteedStateStore& store, const std::string& rule_id,
                           const std::string& name, bool enabled = true,
-                          const std::string& spec_json = {}) {
+                          const std::string& spec_json = kMcpArmableSpecJson) {
     GuaranteedStateRuleRow r;
     r.rule_id = rule_id;
     r.name = name;
@@ -8741,6 +8748,29 @@ TEST_CASE("MCP #5718: push_guardian_rules refuses a full_sync push that would se
         mcp_seed_deployed_baseline(baseline_store, "deployed", {"deep"});
         refused(R"({"full_sync":true})", 1, 0);
         acknowledged_proceeds(1);
+    }
+    // A member with no structured spec is sent header-only and the agent arms nothing, so the
+    // guard does not count it: the push needs the acknowledgement like an empty set.
+    SECTION("the only enabled member has an empty spec_json (header-only)") {
+        mcp_seed_rule(store, "meta", "metadata-only", /*enabled=*/true, "");
+        mcp_seed_deployed_baseline(baseline_store, "deployed", {"meta"});
+        refused(R"({"full_sync":true})", 1, 0);
+        acknowledged_proceeds(1);
+    }
+    SECTION("the only enabled member has a non-object spec_json (header-only)") {
+        mcp_seed_rule(store, "arr", "array-spec", /*enabled=*/true, "[1,2,3]");
+        mcp_seed_deployed_baseline(baseline_store, "deployed", {"arr"});
+        refused(R"({"full_sync":true})", 1, 0);
+        acknowledged_proceeds(1);
+    }
+    SECTION("a header-only member beside an armable one: no acknowledgement is needed") {
+        mcp_seed_rule(store, "meta", "metadata-only", /*enabled=*/true, "");
+        mcp_seed_rule(store, "r2", "rule-two");
+        mcp_seed_deployed_baseline(baseline_store, "deployed", {"meta", "r2"});
+        auto res = ts.call(mcp_push_body(++rpc, R"({"full_sync":true})"));
+        REQUIRE(res);
+        CHECK_FALSE(nlohmann::json::parse(res->body).contains("error"));
+        CHECK(fan_out_calls == 1);
     }
     SECTION("a valid enabled member beside a dropped one is enough: no acknowledgement is needed") {
         mcp_seed_rule(store, "legacy bad id", "legacy-one");

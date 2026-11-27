@@ -174,11 +174,13 @@ read_push_effective_set(const RuleRowsSource& list_rules, const DeployedIdsSourc
     PushEffectiveSet set;
     set.rules = rules_result->size();
     // Count with the builder's own row-global decision (enabled, a valid rule_id, a spec_json
-    // within the depth cap), so a member the builder would drop is not counted. The per-agent
-    // OS-target and scope filters are deliberately not applied here.
+    // within the depth cap), so a member the builder would drop is not counted, and then only
+    // those that carry a structured spec an agent can arm: a header-only member is sent but
+    // enforces nothing. The per-agent OS-target and scope filters are deliberately not applied.
     set.effective_rules = static_cast<std::size_t>(std::count_if(
-        filtered.begin(), filtered.end(),
-        [](const GuaranteedStateRuleRow& row) { return push_row_is_deliverable(row); }));
+        filtered.begin(), filtered.end(), [](const GuaranteedStateRuleRow& row) {
+            return push_row_is_deliverable(row) && push_row_has_armable_spec(row);
+        }));
     return set;
 }
 
@@ -190,6 +192,23 @@ bool push_row_is_deliverable(const GuaranteedStateRuleRow& row) {
     return row.spec_json.empty() ||
            !yuzu::server::mcp::json_exceeds_depth(row.spec_json,
                                                   yuzu::server::mcp::kMcpMaxJsonDepth);
+}
+
+bool push_row_has_armable_spec(const GuaranteedStateRuleRow& row) {
+    if (row.spec_json.empty())
+        return false;
+    // No exceptions: a malformed spec_json is a header-only row (the builder does the same).
+    const auto spec = nlohmann::json::parse(row.spec_json, nullptr, /*allow_exceptions=*/false);
+    if (!spec.is_object())
+        return false;
+    const auto has_typed_block = [&spec](const char* key) {
+        const auto it = spec.find(key);
+        if (it == spec.end() || !it->is_object())
+            return false;
+        const auto type = it->find("type");
+        return type != it->end() && type->is_string() && !type->get_ref<const std::string&>().empty();
+    };
+    return has_typed_block("spark") && has_typed_block("assertion");
 }
 
 bool os_target_matches(std::string_view target, std::string_view agent_os) {
