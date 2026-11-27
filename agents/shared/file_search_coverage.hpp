@@ -52,7 +52,7 @@ enum class Reason {
     mount_table_changed,
     // a macOS data volume, searched only through the firmlinks of the system volume
     firmlinks_only,
-    // the device was busy: nothing was started, or the slice ended early
+    // the device was busy: nothing was started, the slice ended early, or a busy slice made no progress
     device_busy
 };
 
