@@ -917,6 +917,7 @@ TEST_CASE("software page: Sync now button and dialog script drive the fan-out ro
     // A 202 with joined true sent nothing: the toast says so.
     REQUIRE(has(sync_js, "d.joined"));
     REQUIRE(has(sync_js, "nothing new was sent. That run asked "));
+    REQUIRE(has(sync_js, "d.agents_reached && !d.joined ? 'success' : 'warning'"));
     REQUIRE_FALSE(has(sync_js, "innerHTML"));
     // The result is a toast only: no persistent note is written into the freshness line.
     REQUIRE_FALSE(has(sync_js, "sw-sync-note"));

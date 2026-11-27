@@ -302,6 +302,23 @@ AgentRegistry::register_agent(const pb::AgentInfo& info) {
     return session;
 }
 
+namespace {
+
+/// Clears the connection fields of a stream that is gone. Caller holds `s.stream_mu`.
+void clear_connection_fields(AgentSession& s) {
+    s.stream = nullptr;
+    s.server_context = nullptr;
+    s.peer_cert_pem.clear(); // PR3 H-1: stream gone → nothing to sweep
+    // PLAN item 5: a stream that's gone has nothing live to route a
+    // dispatch-tagged command through, gateway or not — clear the
+    // advertised-capability set alongside the other connection-lifetime
+    // fields so a later reconnect starts from a clean slate rather than
+    // inheriting a prior connection's advertisement.
+    s.gateway_wire_capabilities.clear();
+}
+
+} // namespace
+
 std::shared_ptr<AgentSession>
 AgentRegistry::set_stream(const std::string& agent_id, AgentCommandStream* stream,
                           grpc::ServerContext* context, const std::string& peer_cert_pem,
@@ -334,12 +351,8 @@ void AgentRegistry::detach_stream(const std::shared_ptr<AgentSession>& session,
         return;
     {
         std::lock_guard slock(session->stream_mu);
-        if (session->stream == stream) {
-            session->stream = nullptr;
-            session->server_context = nullptr;
-            session->peer_cert_pem.clear();
-            session->gateway_wire_capabilities.clear();
-        }
+        if (session->stream == stream)
+            clear_connection_fields(*session);
     }
     // A sender holds write_mu from before it reads the fields above until its write has returned,
     // so taking it once here, whether or not they were still this stream's, waits out a write that
@@ -546,18 +559,8 @@ void AgentRegistry::clear_stream_if_session(const std::string& agent_id,
             return;
         session = it->second;
     }
-    {
-        std::lock_guard slock(session->stream_mu);
-        session->stream = nullptr;
-        session->server_context = nullptr;
-        session->peer_cert_pem.clear(); // PR3 H-1: stream gone → nothing to sweep
-        // PLAN item 5: a stream that's gone has nothing live to route a
-        // dispatch-tagged command through, gateway or not — clear the
-        // advertised-capability set alongside the other connection-lifetime
-        // fields so a later reconnect starts from a clean slate rather than
-        // inheriting a prior connection's advertisement.
-        session->gateway_wire_capabilities.clear();
-    }
+    std::lock_guard slock(session->stream_mu);
+    clear_connection_fields(*session);
 }
 
 bool AgentRegistry::set_gateway_route(const std::string& agent_id, const std::string& session_id,
@@ -925,18 +928,23 @@ bool AgentRegistry::deliver(AgentSession& s, const std::string& agent_id,
     // `context` is borrowed from the stream's handler, which cannot return while this thread holds
     // write_mu (detach_stream), and `guard` is destroyed before the caller releases it. A null
     // context cancels nothing: Subscribe refuses a call without one, so only a test attaches none.
+    std::atomic<bool> cancelled{false}; // declared before `guard`: the callback writes it
     auto guard = write_watchdog_.register_transfer(
-        [context] {
+        [context, &cancelled] {
+            cancelled = true;
             if (context)
                 context->TryCancel();
         },
         std::chrono::steady_clock::now() + deadline);
     const bool ok = stream->Write(cmd.wire(), grpc::WriteOptions());
+    // The watchdog runs a callback and erases a registration under one mutex, so after this the
+    // cancel has either happened and set `cancelled`, or never will.
+    guard.reset();
     // PRECEDENCE: the return value is `ok`, the write's own result, whatever the watchdog did.
-    // `guard.cancelled()` says the watchdog cancelled the stream at the deadline; it drives the
-    // counter and the warning. A write that returned true is never reported as not sent, and a
-    // counted cancel is never read as proof that the command was not delivered.
-    if (guard.cancelled()) {
+    // `cancelled` says the watchdog cancelled the stream at the deadline; it drives the counter
+    // and the warning. A write that returned true is never reported as not sent, and a counted
+    // cancel is never read as proof that the command was not delivered.
+    if (cancelled) {
         metrics_.counter("yuzu_server_agent_stream_write_deadline_exceeded_total").increment();
         spdlog::warn("Cancelled the Subscribe stream of agent {}: a command write was still in "
                      "flight at its {} s deadline (command written: {})",

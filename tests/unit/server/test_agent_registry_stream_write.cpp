@@ -11,7 +11,9 @@
 // These are lock properties, so they need real threads and cannot be pure functions.
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
+#include "../test_log_capture.hpp"
 #include "agent_registry.hpp"
 #include "event_bus.hpp"
 #include "source_scan.hpp"
@@ -71,11 +73,12 @@ public:
         std::lock_guard lk(mu_);
         parking_ = true;
     }
-    /// Lets the oldest parked write return; later ones still wait.
-    void release_one() {
+    /// Lets the oldest parked write return `result`; later ones still wait.
+    void release_one(bool result = true) {
         {
             std::lock_guard lk(mu_);
             ++released_;
+            result_ = result;
         }
         cv_.notify_all();
     }
@@ -140,12 +143,13 @@ struct Fixture {
     }
 };
 
-ClassifiedCommand command(const std::string& command_id) {
+ClassifiedCommand command(const std::string& command_id, std::size_t payload_bytes = 0) {
     agent_pb::CommandRequest c;
     c.set_command_id(command_id);
     c.set_plugin("os_info");
     c.set_action("version");
     c.set_dispatch_tag("v1|ro|none|0123456789abcdef0123456789abcdef");
+    c.set_payload(std::string(payload_bytes, 'x'));
     return ClassifiedCommandTestAccess::make(std::move(c));
 }
 
@@ -247,8 +251,11 @@ TEST_CASE("a second attach and the registry do not wait on a parked stream write
     CHECK(sender.get());
 }
 
-TEST_CASE("a write in flight at its deadline is cancelled and reported as not sent",
+TEST_CASE("a write cancelled at its deadline is counted once and the send reports the write's "
+          "own result",
           "[server][agent_registry][stream_write]") {
+    const bool ok = GENERATE(false, true);
+    CAPTURE(ok);
     FakeStream stream;
     stream.park();
     Fixture f;
@@ -256,35 +263,56 @@ TEST_CASE("a write in flight at its deadline is cancelled and reported as not se
     f.registry.set_stream("agent-1", &stream);
     f.pass_deadlines();
     const auto cmd = command("c1");
+    yuzu::test::LogCapture capture; // before the sender, so it outlives the sending thread
     std::future<bool> sender;
     ReleaseOnExit release{stream};
     sender = std::async(std::launch::async, [&] { return f.registry.send_to("agent-1", cmd); });
     REQUIRE(stream.await_write(1));
     CHECK(f.registry.write_watchdog_for_test().sweep_once() == 1u);
+    stream.release(ok);
+    CHECK(sender.get() == ok);
+    CHECK(f.cancels() == 1.0);
+    CHECK(f.registry.write_watchdog_for_test().in_flight_count() == 0u);
+
+    capture.stop();
+    const std::string logs = capture.text();
+    const std::string warning = "Cancelled the Subscribe stream of agent agent-1";
+    const auto at = logs.find(warning);
+    REQUIRE(at != std::string::npos);
+    CHECK(logs.find(warning, at + 1) == std::string::npos);
+    const std::string line = logs.substr(at, logs.find('\n', at) - at);
+    CHECK(line.find(ok ? "command written: true" : "command written: false") != std::string::npos);
+}
+
+TEST_CASE("a send registers the write deadline for the size of its command",
+          "[server][agent_registry][stream_write]") {
+    const bool broadcast = GENERATE(false, true);
+    const bool large = GENERATE(false, true);
+    CAPTURE(broadcast, large);
+    const std::chrono::seconds deadline = large ? 60s : 30s;
+    FakeStream stream;
+    stream.park();
+    Fixture f;
+    f.add("agent-1");
+    f.registry.set_stream("agent-1", &stream);
+    auto& watchdog = f.registry.write_watchdog_for_test();
+    const auto cmd = command("c1", large ? 64 * 1024 + 1 : 0);
+    std::future<bool> sender;
+    ReleaseOnExit release{stream};
+    const auto before = std::chrono::steady_clock::now();
+    sender = std::async(std::launch::async, [&] {
+        return broadcast ? f.registry.send_to_all(cmd) == 1 : f.registry.send_to("agent-1", cmd);
+    });
+    REQUIRE(stream.await_write(1));
+    const auto after = std::chrono::steady_clock::now();
+    // The registration was made between those two instants, so both sweeps hold on any host speed.
+    watchdog.set_clock_for_test([t = before + deadline - 1s] { return t; });
+    CHECK(watchdog.sweep_once() == 0u);
+    watchdog.set_clock_for_test([t = after + deadline] { return t; });
+    CHECK(watchdog.sweep_once() == 1u);
     stream.release(false);
     CHECK_FALSE(sender.get());
     CHECK(f.cancels() == 1.0);
-    CHECK(f.registry.write_watchdog_for_test().in_flight_count() == 0u);
-}
-
-TEST_CASE("a write that succeeds as it is cancelled is reported as sent and still counted",
-          "[server][agent_registry][stream_write]") {
-    FakeStream stream;
-    stream.park();
-    Fixture f;
-    f.add("agent-1");
-    f.registry.set_stream("agent-1", &stream);
-    f.pass_deadlines();
-    const auto cmd = command("c1");
-    std::future<bool> sender;
-    ReleaseOnExit release{stream};
-    sender = std::async(std::launch::async, [&] { return f.registry.send_to("agent-1", cmd); });
-    REQUIRE(stream.await_write(1));
-    CHECK(f.registry.write_watchdog_for_test().sweep_once() == 1u);
-    stream.release(true);
-    CHECK(sender.get());
-    CHECK(f.cancels() == 1.0);
-    CHECK(f.registry.write_watchdog_for_test().in_flight_count() == 0u);
 }
 
 TEST_CASE("a write that fails before its deadline is not counted as a cancel",
@@ -303,7 +331,10 @@ TEST_CASE("a write that completes in time leaves nothing registered or counted",
     FakeStream stream;
     Fixture f;
     // Described and seeded by the constructor, before anything else touches the series.
-    CHECK(f.metrics.serialize().find(kCancelCounter + " 0") != std::string::npos);
+    const std::string series = f.metrics.serialize();
+    CHECK(series.find("# HELP " + kCancelCounter + " ") != std::string::npos);
+    CHECK(series.find("# TYPE " + kCancelCounter + " counter") != std::string::npos);
+    CHECK(series.find(kCancelCounter + " 0") != std::string::npos);
     f.add("agent-1");
     f.registry.set_stream("agent-1", &stream);
     CHECK(f.registry.send_to("agent-1", command("c1")));
@@ -314,25 +345,26 @@ TEST_CASE("a write that completes in time leaves nothing registered or counted",
 
 TEST_CASE("send_to_all goes on to the other agents after a cancelled write",
           "[server][agent_registry][stream_write]") {
-    FakeStream parked;
-    FakeStream ordinary;
-    parked.park();
+    FakeStream stream; // on both agents, so whichever is visited first is the one that parks
+    stream.park();
     Fixture f;
-    f.add("agent-parked");
-    f.add("agent-ordinary");
-    f.registry.set_stream("agent-parked", &parked);
-    f.registry.set_stream("agent-ordinary", &ordinary);
+    f.add("agent-1");
+    f.add("agent-2");
+    f.registry.set_stream("agent-1", &stream);
+    f.registry.set_stream("agent-2", &stream);
     f.pass_deadlines();
     const auto cmd = command("c1");
     std::future<int> sender;
-    ReleaseOnExit release{parked};
+    ReleaseOnExit release{stream};
     sender = std::async(std::launch::async, [&] { return f.registry.send_to_all(cmd); });
-    REQUIRE(parked.await_write(1));
-    CHECK(f.registry.write_watchdog_for_test().sweep_once() == 1u); // only the parked write
-    parked.release(false);
+    REQUIRE(stream.await_write(1));
+    CHECK(f.registry.write_watchdog_for_test().sweep_once() == 1u);
+    stream.release_one(false);
+    REQUIRE(stream.await_write(2)); // the loop went on
+    stream.release();
     CHECK(sender.get() == 1);
     CHECK(f.cancels() == 1.0);
-    CHECK(ordinary.events() == Events{"write c1", "returned c1"});
+    CHECK(stream.events() == Events{"write c1", "returned c1", "write c1", "returned c1"});
 }
 
 TEST_CASE("two sends to one session are serialised", "[server][agent_registry][stream_write]") {
@@ -495,8 +527,44 @@ TEST_CASE("Subscribe publishes the stream with its session id and detaches it on
     REQUIRE(read_loop != std::string_view::npos);
     const auto attach_call = body.substr(attach, body.find(';', attach) - attach);
     CHECK(attach_call.find("session_id") != std::string_view::npos);
-    // The scope guard: a detach_stream stands between the attach and the read loop.
+    // The scope guard: a detach_stream stands between the attach and the read loop, and so does the
+    // instance that runs it.
     CHECK(body.find("detach_stream(", attach) < read_loop);
+    CHECK(body.find("detach_on_exit{registry_, attached, stream}", attach) < read_loop);
     CHECK(body.find("registry_.map_session(") == std::string_view::npos);
     CHECK(body.find("clear_stream_if_session(") == std::string_view::npos);
+}
+
+// Neither shows in a final state, and a real cancel needs a live RPC, so both are pinned on the
+// source.
+TEST_CASE("the registry publishes a stream and its session id together and registers a write's "
+          "cancel before the write",
+          "[server][agent_registry][stream_write]") {
+    const std::string_view source =
+        yuzu::test::source_scan::comment_free_source("agent_registry.cpp");
+    const auto definition = [source](std::string_view name) {
+        const auto begin = source.find(name);
+        REQUIRE(begin != std::string_view::npos);
+        const auto end = source.find("AgentRegistry::", begin + name.size());
+        REQUIRE(end != std::string_view::npos);
+        return source.substr(begin, end - begin);
+    };
+
+    const auto attach = definition("AgentRegistry::set_stream(");
+    constexpr std::string_view kHold = "std::lock_guard lock(mu_)";
+    CHECK(yuzu::test::source_scan::count_occurrences(attach, kHold) == 1);
+    const auto map = attach.find("map_session_locked(session_id, agent_id)");
+    const auto publish = attach.find("session->stream = stream");
+    REQUIRE(publish != std::string_view::npos);
+    CHECK(attach.find(kHold) < map);
+    CHECK(map < publish);
+    CHECK(attach.find("map_session(") == std::string_view::npos);
+
+    const auto deliver = definition("AgentRegistry::deliver(");
+    const auto registered = deliver.find("write_watchdog_.register_transfer(");
+    const auto cancel = deliver.find("context->TryCancel()");
+    const auto write = deliver.find("stream->Write(");
+    REQUIRE(write != std::string_view::npos);
+    CHECK(registered < cancel);
+    CHECK(cancel < write);
 }
