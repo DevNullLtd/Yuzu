@@ -19185,8 +19185,9 @@ void RestApiV1::register_routes(
         if (body.is_discarded() || (!body.is_null() && !body.is_object())) {
             res.status = 400;
             res.set_content(detail::a4_error(res, "invalid JSON"), "application/json");
-            audit_fn(req, "guaranteed_state.push", "denied", "GuaranteedState", "",
-                     "invalid JSON body");
+            (void)detail::emit_behavioral_audit(audit_fn, req, res, "guaranteed_state.push",
+                                                "denied", "GuaranteedState", "",
+                                                "invalid JSON body");
             return;
         }
         if (body.is_null())
@@ -19198,7 +19199,8 @@ void RestApiV1::register_routes(
         const auto refuse_field = [&](const char* message, const char* audit_detail) {
             res.status = 400;
             res.set_content(detail::a4_error(res, message), "application/json");
-            audit_fn(req, "guaranteed_state.push", "denied", "GuaranteedState", "", audit_detail);
+            (void)detail::emit_behavioral_audit(audit_fn, req, res, "guaranteed_state.push",
+                                                "denied", "GuaranteedState", "", audit_detail);
         };
         std::string scope;
         if (const auto it = body.find("scope"); it != body.end()) {
@@ -19271,11 +19273,12 @@ void RestApiV1::register_routes(
             ack_fleet_wide_used = true;
         }
         // UP-10: a full_sync push converges every agent in scope to exactly the rules it sends, so
-        // when no ENABLED rule is a member of a deployed Baseline it converges them to zero guards.
-        // The set is read through guardian::read_push_effective_set, which uses the same
-        // filter_deployed_members as the fan-out; a degraded read refuses the push (never read as
-        // empty, and never waved through, with or without the acknowledgement). A delta push reads
-        // neither the rules nor the deployed set here.
+        // when no ENABLED rule with a structured spec is a member of a deployed Baseline it
+        // converges them to zero guards. The set is read through
+        // guardian::read_push_effective_set, which uses the same filter_deployed_members as the
+        // fan-out; a degraded read refuses the push (never read as empty, and never waved through,
+        // with or without the acknowledgement). A delta push reads neither the rules nor the
+        // deployed set here.
         bool ack_empty_rule_set_used = false;
         std::size_t rule_count = 0;
         if (full_sync) {
@@ -19335,9 +19338,11 @@ void RestApiV1::register_routes(
                     res.set_content(
                         detail::a4_error(
                             res, guardian::kPushEmptyRuleSetRefusal,
-                            {.remediation = "restore or re-deploy the rules, or resend with "
-                                            "acknowledge_empty_rule_set: true if a push to an "
-                                            "empty rule set is intended"}),
+                            {.remediation =
+                                 "restore or re-deploy the rules, give them a structured spec (a "
+                                 "spark and an assertion, each with a type; the spark type must be "
+                                 "one the agent knows), or resend with acknowledge_empty_rule_set: "
+                                 "true if a push to an empty rule set is intended"}),
                         "application/json");
                     (void)detail::emit_behavioral_audit(audit_fn, req, res, "guaranteed_state.push", "denied",
                                                         "GuaranteedState", "",
@@ -19399,8 +19404,9 @@ void RestApiV1::register_routes(
             res.set_content(detail::a4_error(res, "push id unavailable; nothing was sent",
                                              {.retry_after_ms = 5000}),
                             "application/json");
-            audit_fn(req, "guaranteed_state.push", "denied", "GuaranteedState", "",
-                     "push id unavailable");
+            (void)detail::emit_behavioral_audit(audit_fn, req, res, "guaranteed_state.push",
+                                                "denied", "GuaranteedState", "",
+                                                "push id unavailable");
             return;
         }
         const std::string& push_id = *minted_push_id;
@@ -19433,8 +19439,9 @@ void RestApiV1::register_routes(
                         detail::a4_error(res, "target digest unavailable; nothing was sent",
                                          {.retry_after_ms = 5000}),
                         "application/json");
-                    audit_fn(req, "guaranteed_state.push", "denied", "GuaranteedState", "",
-                             "target digest unavailable" + push_id_suffix);
+                    (void)detail::emit_behavioral_audit(
+                        audit_fn, req, res, "guaranteed_state.push", "denied", "GuaranteedState",
+                        "", "target digest unavailable" + push_id_suffix);
                     return false;
                 }
                 return detail::audit_attempted(
@@ -19466,17 +19473,18 @@ void RestApiV1::register_routes(
                                      "or management-group)",
                                      {.retry_after_ms = 5000}),
                     "application/json");
-                audit_fn(req, "guaranteed_state.push", "denied", "GuaranteedState", "",
-                         "store degraded scope=\"" + sanitize_audit_string(scope) + "\"" +
-                             push_id_suffix);
+                (void)detail::emit_behavioral_audit(
+                    audit_fn, req, res, "guaranteed_state.push", "denied", "GuaranteedState", "",
+                    "store degraded scope=\"" + sanitize_audit_string(scope) + "\"" +
+                        push_id_suffix);
                 return;
             }
             if (pushed < 0) {
                 res.status = 400;
                 res.set_content(detail::a4_error(res, "invalid scope expression"), "application/json");
-                audit_fn(req, "guaranteed_state.push", "denied", "GuaranteedState", "",
-                         "invalid scope=\"" + sanitize_audit_string(scope) + "\"" +
-                             push_id_suffix);
+                (void)detail::emit_behavioral_audit(
+                    audit_fn, req, res, "guaranteed_state.push", "denied", "GuaranteedState", "",
+                    "invalid scope=\"" + sanitize_audit_string(scope) + "\"" + push_id_suffix);
                 return;
             }
         }

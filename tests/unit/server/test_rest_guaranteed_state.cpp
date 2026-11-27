@@ -2516,6 +2516,17 @@ TEST_CASE("REST gs.push: a refused attempted row writes no outcome row and retur
 // #5718 (kimi/codex adversarial review K2): a lost `denied` row for an unacknowledged fleet-wide or
 // empty-rule-set refusal does not change the refusal, but the response says so with
 // Sec-Audit-Failed, the REST counterpart of the MCP twin's audit_persisted:false.
+namespace {
+void exec_side_sql(const std::string& dsn, const std::string& sql) {
+    yuzu::server::pg::PgConn conn{PQconnectdb(dsn.c_str())};
+    REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+    yuzu::server::pg::PgResult res =
+        yuzu::server::pg::exec_params(conn.get(), sql.c_str(), std::vector<std::string>{});
+    INFO(PQresultErrorMessage(res.get()));
+    REQUIRE(res.status() == PGRES_COMMAND_OK);
+}
+} // namespace
+
 TEST_CASE("REST gs.push: a refusal whose denied row cannot be stored still refuses and flags it",
           "[pg][rest][guaranteed_state][push][5718]") {
     RestGsHarness h;
@@ -2551,6 +2562,89 @@ TEST_CASE("REST gs.push: a refusal whose denied row cannot be stored still refus
         const auto res =
             refused(R"({"full_sync":true})", yuzu::server::guardian::kPushEmptyRuleSetRefusal);
         CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
+    }
+    // Every other denied row on this route flags a lost row the same way, with the status and body
+    // of the refusal unchanged: with the audit row stored the header is absent, with it lost the
+    // header is "true" and nothing else differs.
+    // `calls` is the fan-out's call count: 0 for a refusal decided before it, 1 for the -1/-2
+    // answers it gives itself (the harness counts a fan-out that answered an error).
+    const auto flagged = [&](RestGsHarness& hh, const std::string& body, int status,
+                             const std::string& message, int calls = 0) {
+        INFO(body);
+        std::string first_body;
+        for (const bool stored : {true, false}) {
+            hh.audit_succeeds = stored;
+            hh.audit_log.clear();
+            hh.guardian_push_calls = 0;
+            auto res = hh.sink.Post("/api/v1/guaranteed-state/push", body);
+            REQUIRE(res);
+            CHECK(res->status == status);
+            const auto j = nlohmann::json::parse(res->body, nullptr, false);
+            REQUIRE_FALSE(j.is_discarded());
+            CHECK(j["error"]["message"] == message);
+            CHECK(hh.guardian_push_calls == calls);
+            CHECK(res->get_header_value("Sec-Audit-Failed") == (stored ? "" : "true"));
+            // The correlation id differs per response; compare the rest of the body.
+            auto stripped = j;
+            stripped["error"].erase("correlation_id");
+            stripped.erase("meta");
+            if (stored)
+                first_body = stripped.dump();
+            else
+                CHECK(stripped.dump() == first_body);
+            REQUIRE(hh.audit_log.size() == 1);
+            CHECK(hh.audit_log[0].result == "denied");
+        }
+    };
+    SECTION("an invalid JSON body") { flagged(h, "{not json", 400, "invalid JSON"); }
+    SECTION("a wrong-typed field") {
+        flagged(h, R"({"scope":7})", 400, "scope must be a JSON string");
+    }
+    SECTION("an unparseable scope expression") {
+        h.guardian_push_result = -1;
+        flagged(h, R"({"scope":"((("})", 400, "invalid scope expression", /*calls=*/1);
+    }
+    SECTION("a degraded store behind the fan-out") {
+        h.guardian_push_result = -2;
+        flagged(h, R"({})", 503,
+                "guaranteed-state store degraded: a store the push depends on is degraded "
+                "(guaranteed-state, Baseline, tag, custom-property or management-group)",
+                /*calls=*/1);
+    }
+    SECTION("a push id that cannot be minted") {
+        const yuzu::server::guardian::ScopedPushIntentFaultForTest fault(/*fail_mint=*/true,
+                                                                         /*fail_digest=*/false);
+        flagged(h, R"({})", 503, "push id unavailable; nothing was sent");
+    }
+    SECTION("a target digest that cannot be produced") {
+        const yuzu::server::guardian::ScopedPushIntentFaultForTest fault(/*fail_mint=*/false,
+                                                                         /*fail_digest=*/true);
+        flagged(h, R"({})", 503, "target digest unavailable; nothing was sent");
+    }
+    SECTION("the Baseline store is not wired") {
+        RestGsHarness h2(/*live_deps=*/true, /*wire_scoped_perm=*/true, /*wire_app_perf=*/true,
+                         /*with_exec_visible=*/true, /*resp_pool=*/nullptr,
+                         /*wire_list_read_fn=*/true, /*guardian_api_override=*/nullptr,
+                         /*wire_dex_api=*/true, /*csrf_trusted_origins=*/{},
+                         /*wire_baseline_store_arg=*/false);
+        h2.push_targets = {"agent-a"};
+        flagged(h2, R"({"full_sync":true})", 503, "Baseline store unavailable; nothing was sent");
+    }
+    SECTION("the Baseline store is closed") {
+        RestGsHarness h2(/*live_deps=*/true, /*wire_scoped_perm=*/true, /*wire_app_perf=*/true,
+                         /*with_exec_visible=*/true, /*resp_pool=*/nullptr,
+                         /*wire_list_read_fn=*/true, /*guardian_api_override=*/nullptr,
+                         /*wire_dex_api=*/true, /*csrf_trusted_origins=*/{},
+                         /*wire_baseline_store_arg=*/true, /*closed_baseline_store_arg=*/true);
+        h2.push_targets = {"agent-a"};
+        flagged(h2, R"({"full_sync":true})", 503, "Guardian store degraded; nothing was sent");
+    }
+    SECTION("the rule rows cannot be read") {
+        exec_side_sql(h.gs_db_pg->dsn(), "ALTER TABLE guaranteed_state_store.guaranteed_state_rules "
+                                         "RENAME TO guaranteed_state_rules_gone");
+        flagged(h, R"({"full_sync":true})", 503, "Guardian store degraded; nothing was sent");
+        exec_side_sql(h.gs_db_pg->dsn(), "ALTER TABLE guaranteed_state_store.guaranteed_state_rules_gone "
+                                         "RENAME TO guaranteed_state_rules");
     }
 }
 
@@ -2606,17 +2700,6 @@ TEST_CASE("REST gs.push: a target digest that cannot be produced refuses with 50
 // #5718 (UP-103, UP-10): two pushes that reach furthest need an acknowledgement. Both are decided
 // from the request (and, for the second, two checked store counts) before the push id is minted:
 // 400, one `denied` row, no `attempted` row, no push id, no fan-out call.
-namespace {
-void exec_side_sql(const std::string& dsn, const std::string& sql) {
-    yuzu::server::pg::PgConn conn{PQconnectdb(dsn.c_str())};
-    REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
-    yuzu::server::pg::PgResult res =
-        yuzu::server::pg::exec_params(conn.get(), sql.c_str(), std::vector<std::string>{});
-    INFO(PQresultErrorMessage(res.get()));
-    REQUIRE(res.status() == PGRES_COMMAND_OK);
-}
-} // namespace
-
 TEST_CASE("REST gs.push: emit_verdicts with no scope is refused unless acknowledged, with one "
           "denied row and nothing sent",
           "[pg][rest][guaranteed_state][push][5718]") {
@@ -2741,6 +2824,9 @@ TEST_CASE("REST gs.push: a full_sync push that would send no enabled deployed ru
         CHECK(j["error"]["message"] == yuzu::server::guardian::kPushEmptyRuleSetRefusal);
         REQUIRE(j["error"]["remediation"].is_string());
         CHECK_FALSE(j["error"]["remediation"].get<std::string>().empty());
+        // The cure for a member that carries no structured spec is named, not only a re-deploy.
+        CHECK(j["error"]["remediation"].get<std::string>().find("structured spec") !=
+              std::string::npos);
         CHECK(res->body.find("push_id") == std::string::npos);
         CHECK(h.guardian_push_calls == 0);
         REQUIRE(h.audit_log.size() == 1);
@@ -2824,6 +2910,24 @@ TEST_CASE("REST gs.push: a full_sync push that would send no enabled deployed ru
         h.seed_deployed_baseline("deployed", {"arr"});
         refused(R"({"full_sync":true})", 1, 0);
         acknowledged_proceeds(1);
+    }
+    // A spark type the agent does not know arms nothing either (a typo, or a different case).
+    SECTION("the only enabled member has an unrecognised spark type") {
+        h.seed_rule("bogus", "bogus-spark", /*enabled=*/true,
+                    R"({"spark":{"type":"bogus"},"assertion":{"type":"registry-value-equals"}})");
+        h.seed_deployed_baseline("deployed", {"bogus"});
+        refused(R"({"full_sync":true})", 1, 0);
+        acknowledged_proceeds(1);
+    }
+    SECTION("an unrecognised spark type beside an armable member: no acknowledgement is needed") {
+        h.seed_rule("bogus", "bogus-spark", /*enabled=*/true,
+                    R"({"spark":{"type":"bogus"},"assertion":{"type":"registry-value-equals"}})");
+        h.seed_rule("r2", "rule-two");
+        h.seed_deployed_baseline("deployed", {"bogus", "r2"});
+        auto res = h.sink.Post("/api/v1/guaranteed-state/push", R"({"full_sync":true})");
+        REQUIRE(res);
+        CHECK(res->status == 202);
+        CHECK(h.guardian_push_calls == 1);
     }
     SECTION("a header-only member beside an armable one: no acknowledgement is needed") {
         h.seed_rule("meta", "metadata-only", /*enabled=*/true, "");

@@ -8678,6 +8678,8 @@ TEST_CASE("MCP #5718: push_guardian_rules refuses a full_sync push that would se
         REQUIRE(body["error"].contains("data"));
         REQUIRE(body["error"]["data"]["remediation"].is_string());
         CHECK_FALSE(body["error"]["data"]["remediation"].get<std::string>().empty());
+        CHECK(body["error"]["data"]["remediation"].get<std::string>().find("structured spec") !=
+              std::string::npos);
         CHECK(fan_out_calls == 0);
         CHECK(push_rows() == std::vector<std::string>{"guaranteed_state.push|denied"});
         REQUIRE(ts.audit_details.size() == 1);
@@ -8762,6 +8764,24 @@ TEST_CASE("MCP #5718: push_guardian_rules refuses a full_sync push that would se
         mcp_seed_deployed_baseline(baseline_store, "deployed", {"arr"});
         refused(R"({"full_sync":true})", 1, 0);
         acknowledged_proceeds(1);
+    }
+    // A spark type the agent does not know arms nothing either (a typo, or a different case).
+    SECTION("the only enabled member has an unrecognised spark type") {
+        mcp_seed_rule(store, "bogus", "bogus-spark", /*enabled=*/true,
+                      R"({"spark":{"type":"bogus"},"assertion":{"type":"registry-value-equals"}})");
+        mcp_seed_deployed_baseline(baseline_store, "deployed", {"bogus"});
+        refused(R"({"full_sync":true})", 1, 0);
+        acknowledged_proceeds(1);
+    }
+    SECTION("an unrecognised spark type beside an armable member: no acknowledgement is needed") {
+        mcp_seed_rule(store, "bogus", "bogus-spark", /*enabled=*/true,
+                      R"({"spark":{"type":"bogus"},"assertion":{"type":"registry-value-equals"}})");
+        mcp_seed_rule(store, "r2", "rule-two");
+        mcp_seed_deployed_baseline(baseline_store, "deployed", {"bogus", "r2"});
+        auto res = ts.call(mcp_push_body(++rpc, R"({"full_sync":true})"));
+        REQUIRE(res);
+        CHECK_FALSE(nlohmann::json::parse(res->body).contains("error"));
+        CHECK(fan_out_calls == 1);
     }
     SECTION("a header-only member beside an armable one: no acknowledgement is needed") {
         mcp_seed_rule(store, "meta", "metadata-only", /*enabled=*/true, "");
@@ -9115,6 +9135,71 @@ TEST_CASE("MCP #5718: each Guard B refusal whose denied row cannot persist still
         ts.start("");
         expect_unstored(yuzu::server::mcp::kInvalidParams,
                         yuzu::server::guardian::kPushEmptyRuleSetRefusal);
+    }
+}
+
+// The denied rows written after the guards (push id, target digest, the fan-out's degraded-store
+// and invalid-scope answers) report an unstored row the same way: the push is refused either way.
+TEST_CASE("MCP #5718: a push id, digest, degraded-store or invalid-scope refusal whose denied row "
+          "cannot persist still refuses, and the error says the row was not written",
+          "[pg][mcp][integration][guardian][5718]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_guardian_read_twins_pg_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    McpTestServer ts;
+    ts.guaranteed_state_store_for_test = &store;
+    ts.audit_fail_action_result_ = "guaranteed_state.push|denied";
+    int fan_out_result = 1;
+    ts.guardian_push_fn_for_test = [&](const std::string&, bool, bool,
+                                       const yuzu::server::guardian::PushIntentFn& on_intent) -> int {
+        if (fan_out_result < 0)
+            return fan_out_result;
+        return fake_push_fan_out(on_intent, {"agent-a"}, 1);
+    };
+    ts.start("");
+    int rpc = 1000;
+    const auto expect_unstored = [&](int code, const std::string& message) {
+        auto res = ts.call(mcp_push_body(++rpc, R"({})"));
+        REQUIRE(res);
+        const auto body = nlohmann::json::parse(res->body, nullptr, false);
+        REQUIRE_FALSE(body.is_discarded());
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] == code);
+        CHECK(body["error"]["message"] == message);
+        REQUIRE(body["error"].contains("data"));
+        CHECK(body["error"]["data"]["audit_persisted"] == false);
+    };
+    SECTION("a push id that cannot be minted") {
+        const yuzu::server::guardian::ScopedPushIntentFaultForTest fault(/*fail_mint=*/true,
+                                                                         /*fail_digest=*/false);
+        expect_unstored(yuzu::server::mcp::kInternalError, "push id unavailable; nothing was sent");
+    }
+    SECTION("a target digest that cannot be produced") {
+        const yuzu::server::guardian::ScopedPushIntentFaultForTest fault(/*fail_mint=*/false,
+                                                                         /*fail_digest=*/true);
+        expect_unstored(yuzu::server::mcp::kInternalError,
+                        "target digest unavailable; nothing was sent");
+    }
+    SECTION("a degraded store behind the fan-out") {
+        fan_out_result = -2;
+        expect_unstored(yuzu::server::mcp::kInternalError,
+                        "guaranteed-state store degraded: a store the push depends on is degraded "
+                        "(guaranteed-state, Baseline, tag, custom-property or management-group)");
+    }
+    SECTION("an unparseable scope expression") {
+        fan_out_result = -1;
+        expect_unstored(yuzu::server::mcp::kInvalidParams, "invalid scope expression");
+    }
+    SECTION("control: with the denied row stored, audit_persisted is absent") {
+        ts.audit_fail_action_result_.clear();
+        fan_out_result = -1;
+        auto res = ts.call(mcp_push_body(++rpc, R"({})"));
+        REQUIRE(res);
+        const auto body = nlohmann::json::parse(res->body, nullptr, false);
+        REQUIRE_FALSE(body.is_discarded());
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["message"] == "invalid scope expression");
+        CHECK_FALSE(body["error"]["data"].contains("audit_persisted"));
     }
 }
 
@@ -9484,6 +9569,12 @@ TEST_CASE("MCP #5718: push_guardian_rules advertises emit_verdicts in both schem
     CHECK(tool_description.find("acknowledge_fleet_wide") != std::string::npos);
     CHECK(tool_description.find("acknowledge_empty_rule_set") != std::string::npos);
     CHECK(tool_description.find("retry blindly, a timeout included") != std::string::npos);
+    // The empty-rule-set condition counts members with a structured spec only: the description and
+    // the acknowledgement's schema text say so, so a revert to "no enabled rule is a member" fails.
+    CHECK(tool_description.find("no enabled rule with a spec is a deployed Baseline member") !=
+          std::string::npos);
+    CHECK(in_props["acknowledge_empty_rule_set"]["description"].get<std::string>().find(
+              "structured spec") != std::string::npos);
 
     const auto& out = (*tool)["outputSchema"];
     REQUIRE(out["properties"].contains("emit_verdicts"));

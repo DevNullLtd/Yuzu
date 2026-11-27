@@ -197,18 +197,33 @@ bool push_row_is_deliverable(const GuaranteedStateRuleRow& row) {
 bool push_row_has_armable_spec(const GuaranteedStateRuleRow& row) {
     if (row.spec_json.empty())
         return false;
+    // Safe on its own: bound the parse with the same depth check `push_row_is_deliverable` makes
+    // (a nesting past the cap is a row the builder drops, so it is never armable here either).
+    if (yuzu::server::mcp::json_exceeds_depth(row.spec_json, yuzu::server::mcp::kMcpMaxJsonDepth))
+        return false;
     // No exceptions: a malformed spec_json is a header-only row (the builder does the same).
     const auto spec = nlohmann::json::parse(row.spec_json, nullptr, /*allow_exceptions=*/false);
     if (!spec.is_object())
         return false;
-    const auto has_typed_block = [&spec](const char* key) {
+    // The spark type must be one the agent recognises (kKnownGuardSparkTypes, exact match: a typo
+    // or a different case arms nothing); the assertion type only has to be a non-empty string, as
+    // the server holds no assertion-type registry and the agent's recognition is its own call.
+    const auto typed_block = [&spec](const char* key) -> const std::string* {
         const auto it = spec.find(key);
         if (it == spec.end() || !it->is_object())
-            return false;
+            return nullptr;
         const auto type = it->find("type");
-        return type != it->end() && type->is_string() && !type->get_ref<const std::string&>().empty();
+        if (type == it->end() || !type->is_string())
+            return nullptr;
+        const auto& str = type->get_ref<const std::string&>();
+        return str.empty() ? nullptr : &str;
     };
-    return has_typed_block("spark") && has_typed_block("assertion");
+    const std::string* spark_type = typed_block("spark");
+    if (spark_type == nullptr ||
+        std::find(kKnownGuardSparkTypes.begin(), kKnownGuardSparkTypes.end(), *spark_type) ==
+            kKnownGuardSparkTypes.end())
+        return false;
+    return typed_block("assertion") != nullptr;
 }
 
 bool os_target_matches(std::string_view target, std::string_view agent_os) {

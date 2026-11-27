@@ -1106,6 +1106,29 @@ TEST_CASE("read_push_effective_set: an enabled member the builder drops for its 
         CHECK(set->effective_rules == 0);
         CHECK(guardian::push_effective_set_is_empty(*set));
     }
+    SECTION("a member whose spark type the agent does not know arms nothing, so it does not "
+            "count") {
+        GuaranteedStateRuleRow bogus = row("bogus", "windows", "");
+        bogus.spec_json =
+            R"({"spark":{"type":"bogus"},"assertion":{"type":"registry-value-equals"}})";
+        GuaranteedStateRuleRow cased = row("cased", "windows", "");
+        cased.spec_json =
+            R"({"spark":{"type":"Registry-Change"},"assertion":{"type":"registry-value-equals"}})";
+        const auto set = read({bogus, cased}, {"bogus", "cased"});
+        REQUIRE(set.has_value());
+        CHECK(set->rules == 2);
+        CHECK(set->effective_rules == 0);
+        CHECK(guardian::push_effective_set_is_empty(*set));
+    }
+    SECTION("a member with an unknown spark type beside an armable one: only the armable one "
+            "counts") {
+        GuaranteedStateRuleRow bogus = row("bogus", "windows", "");
+        bogus.spec_json =
+            R"({"spark":{"type":"bogus"},"assertion":{"type":"registry-value-equals"}})";
+        const auto set = read({bogus, row("ok", "windows", "")}, {"bogus", "ok"});
+        REQUIRE(set.has_value());
+        CHECK(set->effective_rules == 1);
+    }
     SECTION("a header-only member beside an armable one: only the armable one counts") {
         GuaranteedStateRuleRow empty_spec = row("empty-spec", "windows", "");
         empty_spec.spec_json.clear();
@@ -1141,6 +1164,33 @@ TEST_CASE("push_row_has_armable_spec: a structured spark and assertion, each wit
         with_spec(R"({"spark":"registry-change","assertion":{"type":"registry-value-equals"}})")));
     CHECK(guardian::push_row_has_armable_spec(with_spec(
         R"({"spark":{"type":"registry-change"},"assertion":{"type":"registry-value-equals"}})")));
+    // The spark type must be one the agent recognises (kKnownGuardSparkTypes, exact match). A typo,
+    // a different case and a type with a stray space arm nothing; the server holds no registry of
+    // assertion types, so an unfamiliar assertion type is the agent's call and still passes.
+    const auto spark_typed = [&](const char* spark_type) {
+        return with_spec(std::string(R"({"spark":{"type":")") + spark_type +
+                         R"("},"assertion":{"type":"registry-value-equals"}})");
+    };
+    CHECK_FALSE(guardian::push_row_has_armable_spec(spark_typed("bogus")));
+    CHECK_FALSE(guardian::push_row_has_armable_spec(spark_typed("Registry-Change")));
+    CHECK_FALSE(guardian::push_row_has_armable_spec(spark_typed("registry-change ")));
+    CHECK_FALSE(guardian::push_row_has_armable_spec(spark_typed("file-changed")));
+    for (const auto known : guardian::kKnownGuardSparkTypes) {
+        INFO(known);
+        CHECK(guardian::push_row_has_armable_spec(spark_typed(std::string(known).c_str())));
+    }
+    CHECK(guardian::push_row_has_armable_spec(with_spec(
+        R"({"spark":{"type":"registry-change"},"assertion":{"type":"not-a-known-assertion"}})")));
+    // A nesting past the depth cap is refused by this function itself, not only by its caller.
+    {
+        std::string deep = R"({"spark":{"type":"registry-change"},"assertion":{"type":"x"},"d":)";
+        for (int i = 0; i < 600; ++i)
+            deep += "[";
+        for (int i = 0; i < 600; ++i)
+            deep += "]";
+        deep += "}";
+        CHECK_FALSE(guardian::push_row_has_armable_spec(with_spec(deep)));
+    }
     // Deliverability is independent: an armable spec on a disabled row is still not deliverable.
     CHECK_FALSE(guardian::push_row_is_deliverable(row("off", "windows", "", /*enabled=*/false)));
 }
@@ -1161,11 +1211,20 @@ TEST_CASE("push_row_is_deliverable: the row-global decision, with no OS or scope
 // header-only member is emitted (the builder's output is unchanged) but carries no type, so it is
 // the one place the two counts differ by design: the guard does not count a rule that arms nothing.
 // The per-agent OS and scope filters are the part they do not share, and are exercised separately.
+// The unrecognised-spark-type row is deliberately NOT in this table: the builder still emits such a
+// rule WITH a type (it does not validate the type), so the emitted-typed count and effective_rules
+// would compare different things; the predicate test and the route sections pin that case.
 TEST_CASE("read_push_effective_set: effective_rules equals the rule count build_agent_push emits "
           "when no per-agent filter applies",
           "[guardian_push_builder][5718][effective_set]") {
     GuaranteedStateRuleRow empty_spec = row("empty-spec", "linux", "tag:a");
     empty_spec.spec_json.clear();
+    GuaranteedStateRuleRow array_spec = row("array-spec", "linux", "tag:a");
+    array_spec.spec_json = "[1,2,3]";
+    GuaranteedStateRuleRow broken_spec = row("broken-spec", "linux", "tag:a");
+    broken_spec.spec_json = "{not json";
+    GuaranteedStateRuleRow no_assertion = row("no-assertion", "linux", "tag:a");
+    no_assertion.spec_json = R"({"spark":{"type":"registry-change"}})";
     const struct {
         const char* name;
         std::vector<GuaranteedStateRuleRow> rows;
@@ -1180,6 +1239,9 @@ TEST_CASE("read_push_effective_set: effective_rules equals the rule count build_
          {row("ok", "linux", "tag:a"), bad_id_row(), deep_row("deep"), row("off", "", "", false)},
          {"ok", "legacy bad\nid", "deep", "off"}},
         {"header-only member", {empty_spec}, {"empty-spec"}},
+        {"array spec_json", {array_spec}, {"array-spec"}},
+        {"malformed spec_json", {broken_spec}, {"broken-spec"}},
+        {"spec without an assertion", {no_assertion}, {"no-assertion"}},
         {"os and scope set on every row",
          {row("a", "windows", "tag:a"), row("b", "macos", "tag:b"), row("c", "linux", "tag:c")},
          {"a", "b", "c"}},

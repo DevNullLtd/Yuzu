@@ -21221,11 +21221,11 @@ McpServer::HandlerFn McpServer::build_handler(
                     ack_fleet_wide_used = true;
                 }
                 // UP-10: a full_sync push converges every agent in scope to exactly the rules it
-                // sends, so when no ENABLED rule is a member of a deployed Baseline it converges
-                // them to zero guards. The set is read through guardian::read_push_effective_set,
-                // which uses the same filter_deployed_members as the fan-out; a degraded read
-                // refuses the push, with or without the acknowledgement. A delta push reads neither
-                // the rules nor the deployed set here.
+                // sends, so when no ENABLED rule with a structured spec is a member of a deployed
+                // Baseline it converges them to zero guards. The set is read through
+                // guardian::read_push_effective_set, which uses the same filter_deployed_members
+                // as the fan-out; a degraded read refuses the push, with or without the
+                // acknowledgement. A delta push reads neither the rules nor the deployed set here.
                 bool ack_empty_rule_set_used = false;
                 std::size_t rule_count = 0;
                 if (full_sync) {
@@ -21289,7 +21289,10 @@ McpServer::HandlerFn McpServer::build_handler(
                             res.set_content(
                                 a4_error(kInvalidParams,
                                          yuzu::server::guardian::kPushEmptyRuleSetRefusal,
-                                         /*remediation=*/"restore or re-deploy the rules, or "
+                                         /*remediation=*/"restore or re-deploy the rules, give "
+                                                         "them a structured spec (a spark and an "
+                                                         "assertion, each with a type; the spark "
+                                                         "type must be one the agent knows), or "
                                                          "re-call with acknowledge_empty_rule_set "
                                                          "set to true if a push to an empty rule "
                                                          "set is intended",
@@ -21330,12 +21333,13 @@ McpServer::HandlerFn McpServer::build_handler(
                 // the push, it never falls back to a weaker id.
                 const auto minted_push_id = yuzu::server::guardian::mint_push_id();
                 if (!minted_push_id) {
-                    (void)yuzu::server::detail::try_persist_audit(
+                    const bool push_id_audit_ok = yuzu::server::detail::try_persist_audit(
                         audit_fn, req, "guaranteed_state.push", "denied", "GuaranteedState", "",
                         "push id unavailable");
                     res.set_content(
                         a4_error(kInternalError, "push id unavailable; nothing was sent",
-                                 "retry the push", /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs),
+                                 "retry the push", /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs,
+                                 /*cid_override=*/{}, push_id_audit_ok),
                         "application/json");
                     return;
                 }
@@ -21365,14 +21369,15 @@ McpServer::HandlerFn McpServer::build_handler(
                     const auto on_intent = [&](const std::vector<std::string>& targets) -> bool {
                         const auto digest = yuzu::server::guardian::push_targets_digest(targets);
                         if (!digest) {
-                            (void)yuzu::server::detail::try_persist_audit(
+                            const bool digest_audit_ok = yuzu::server::detail::try_persist_audit(
                                 audit_fn, req, "guaranteed_state.push", "denied", "GuaranteedState",
                                 "", "target digest unavailable" + push_id_suffix);
                             res.set_content(
                                 a4_error(kInternalError,
                                          "target digest unavailable; nothing was sent",
                                          "retry the push",
-                                         /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs),
+                                         /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs,
+                                         /*cid_override=*/{}, digest_audit_ok),
                                 "application/json");
                             return false;
                         }
@@ -21406,7 +21411,7 @@ McpServer::HandlerFn McpServer::build_handler(
                     // render an internal/retryable error, never the misleading
                     // "invalid scope expression".
                     if (pushed == -2) {
-                        (void)yuzu::server::detail::try_persist_audit(
+                        const bool degraded_audit_ok = yuzu::server::detail::try_persist_audit(
                             audit_fn, req, "guaranteed_state.push", "denied", "GuaranteedState",
                             "", "store degraded scope=\"" + sanitize_audit_string(scope) + "\"" +
                                     push_id_suffix);
@@ -21418,20 +21423,22 @@ McpServer::HandlerFn McpServer::build_handler(
                                      "guaranteed-state store degraded: a store the push depends "
                                      "on is degraded (guaranteed-state, Baseline, tag, "
                                      "custom-property or management-group)",
-                                     {}, /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs),
+                                     {}, /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs,
+                                     /*cid_override=*/{}, degraded_audit_ok),
                             "application/json");
                         return;
                     }
                     if (pushed < 0) {
-                        (void)yuzu::server::detail::try_persist_audit(
+                        const bool scope_audit_ok = yuzu::server::detail::try_persist_audit(
                             audit_fn, req, "guaranteed_state.push", "denied", "GuaranteedState",
                             "", "invalid scope=\"" + sanitize_audit_string(scope) + "\"" +
                                     push_id_suffix);
                         // retry-hint-exempt: an unparseable scope expression is a
                         // client-input error, not a store fault.
-                        res.set_content(
-                            error_response(id, kInvalidParams, "invalid scope expression"),
-                            "application/json");
+                        res.set_content(a4_error(kInvalidParams, "invalid scope expression",
+                                                 /*remediation=*/{}, /*retry_after_ms=*/-1,
+                                                 /*cid_override=*/{}, scope_audit_ok),
+                                        "application/json");
                         return;
                     }
                 }
