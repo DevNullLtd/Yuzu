@@ -1,0 +1,1 @@
+- **A Guardian heartbeat reconcile is not admitted for an agent whose earlier push is still in flight.** At most one reconcile push per agent is in flight on a replica; a further heartbeat from that agent is counted `rate_limited` until the push finishes.

@@ -31,8 +31,9 @@ Invariants over the FLOW:
      `GuardianReconcileGate::Decision` values (Converged, RateLimited, Shed, Admit).
   b. The Shed case increments `yuzu_server_guardian_reconciles_total{result="shed"}` and writes
      NO audit row (no `audit_(`, `AuditEvent` or `->log(` in that case).
-  c. Right after the Admit case, `begin_admitted()` is taken into a NAMED local (a discarded
-     temporary would debit immediately instead of at every exit).
+  c. Right after the Admit case, `begin_admitted(agent_id)` is taken into a NAMED local (a
+     discarded temporary would debit immediately instead of at every exit), and it is given the
+     agent id, so the gate can tell that the agent has a push in flight.
   d. The rule bundle comes from `guardian_rule_bundle_cache_.get(` and its `.rules` feed
      `build_agent_push(`.
   e. Scope membership uses the injected `eval_scope_(` and the flow never calls
@@ -427,9 +428,10 @@ def flow_problems(src):
             out.append("the Shed case writes an audit row (it must be counter plus throttled log only) (b)")
 
     admitted = re.search(r"\bcase " + re.escape(D + "Admit") + r" ?: ?break; ?\} ?(?:const )?auto \w+ = "
-                         r"guardian_reconcile_gate_\.begin_admitted\(\) ?;", b)
+                         r"guardian_reconcile_gate_\.begin_admitted\( ?agent_id ?\) ?;", b)
     if not admitted:
-        out.append("begin_admitted() is no longer taken into a named local right after the Admit case (c)")
+        out.append("begin_admitted(agent_id) is no longer taken into a named local right after the Admit "
+                   "case (c)")
 
     bundle_get = re.search(r"guardian_rule_bundle_cache_\.get\(", b)
     if not bundle_get:
@@ -1234,7 +1236,7 @@ def _wafter(marker, old, new):
 
 
 DECIDE_SWITCH = "switch (guardian_reconcile_gate_.decide(agent_id, agent_gen, current, &shed_cause))"
-BEGIN = "auto admitted = guardian_reconcile_gate_.begin_admitted();"
+BEGIN = "auto admitted = guardian_reconcile_gate_.begin_admitted(agent_id);"
 SHED_OPEN = "case GuardianReconcileGate::Decision::Shed: {"
 EVAL = "const auto eval = eval_scope_("
 ABORT = 'abort_degraded("scope store degraded", scope_degraded_detail);'
@@ -1292,7 +1294,8 @@ MUTATIONS = [
     ("shed metric label changed", _sub('{{"result", "shed"}})', '{{"result", "rate_limited"}})'), "(b)"),
     ("Shed branch writes an audit row", _sub(SHED_OPEN, SHED_OPEN + " audit_(AuditEvent{});"), "(b)"),
     ("drop begin_admitted", _sub(BEGIN, "(void)0;"), "(c)"),
-    ("begin_admitted discarded temporary", _sub(BEGIN, "(void)guardian_reconcile_gate_.begin_admitted();"), "(c)"),
+    ("begin_admitted discarded temporary", _sub(BEGIN, "(void)guardian_reconcile_gate_.begin_admitted(agent_id);"), "(c)"),
+    ("begin_admitted not given the agent id", _sub(BEGIN, "auto admitted = guardian_reconcile_gate_.begin_admitted();"), "(c)"),
     ("bypass the rule bundle cache", _sub("guardian_rule_bundle_cache_.get(", "load_rules_directly("), "(d)"),
     ("build_agent_push fed the wrong rules", _sub("bundle.rules, *sess,", "rules_result_rules, *sess,"), "(d)"),
     ("call evaluate_scope_local again", _sub(EVAL, "const auto eval = registry_.evaluate_scope_local("), "(e)"),

@@ -1911,6 +1911,28 @@ TEST_CASE("GuardianReconcileFlow: a dependency that throws after admission still
     }
 }
 
+TEST_CASE("GuardianReconcileFlow: a heartbeat for an agent whose push is still in flight sends "
+          "nothing, and the next one after it is admitted",
+          "[guardian][reconcile_flow]") {
+    Rig rig;
+    bool first = true;
+    rig.send_hook = [&] {
+        if (!std::exchange(first, false))
+            return;
+        rig.clock.advance(30s);  // the claim is now older than the interval
+        rig.run();               // a heartbeat from the same agent
+    };
+    rig.run();
+    CHECK(rig.sent.size() == 1);
+    CHECK(rig.count("rate_limited") == 1.0);
+    CHECK(rig.count("sent") == 1.0);
+    CHECK(rig.gate.in_flight() == 0);
+
+    rig.send_hook = {};
+    rig.run();
+    CHECK(rig.sent.size() == 2);
+}
+
 // ---------------------------------------------------------------------------------------
 // Construction.
 // ---------------------------------------------------------------------------------------

@@ -177,10 +177,10 @@ public:
     // rate-limits an agent to one re-push per 25 s. The claim is written on Admit and
     // kept while an agent that has meanwhile converged is still younger than the
     // interval (so an agent alternating generation 0 / current cannot buy a push on
-    // every second heartbeat); a claim older than the interval is erased on
-    // convergence, and the maintenance sweep bounds the rest. Nothing releases a claim
-    // early: an agent whose push ends without sending (no session, or a failed send)
-    // is admitted at most once per interval, however often it heartbeats. The cached
+    // every second heartbeat); a claim older than the interval, with no push in flight,
+    // is erased on convergence, and the maintenance sweep bounds the rest. Nothing
+    // releases a claim early: an agent whose push ends without sending (no session, or a
+    // failed send) is admitted at most once per interval, however often it heartbeats. The cached
     // generation (about 2 s old while the entry is fresh; a caller that arrives while another
     // thread is refreshing an expired entry is served the old value, which is older still,
     // because the cache refreshes on demand and never on a timer) only drives that decision;
@@ -218,6 +218,8 @@ public:
         // heartbeat into a registry scan. Steady-clock based so it self-heals a
         // re-registered/wiped agent after the interval. A SHED never writes the
         // claim, so the agent earns no holdoff for a push that never happened.
+        // An agent whose earlier push has not finished is RateLimited as well (one
+        // push in flight per agent).
         GuardianReconcileGate::ShedCause shed_cause =
             GuardianReconcileGate::ShedCause::None;
         switch (guardian_reconcile_gate_.decide(agent_id, agent_gen, current,
@@ -286,7 +288,7 @@ public:
         // Admitted: from here EVERY exit debits the wall time, less the excluded
         // spans, into the budget (RAII) and records the whole wall time in the
         // duration histogram.
-        auto admitted = guardian_reconcile_gate_.begin_admitted();
+        auto admitted = guardian_reconcile_gate_.begin_admitted(agent_id);
         struct DurationObserver {
             yuzu::Histogram* hist;
             std::chrono::steady_clock::time_point start;
