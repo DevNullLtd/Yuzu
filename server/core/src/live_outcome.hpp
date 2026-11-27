@@ -7,7 +7,8 @@
 /// `yuzu_server_live_requests_total{surface, kind, outcome}` takes every label value from this
 /// header, never from caller input, so its cardinality is bounded by construction:
 ///   - `surface` is `to_token(LiveSurface)`: rest | mcp;
-///   - `kind` is `kind_label()`: uptime | processes | unknown (anything else collapses to unknown);
+///   - `kind` is `kind_label()`: one of the 22 live kind names or `unknown` (anything else collapses
+///     to unknown, so a caller-supplied string is never a label value);
 ///   - `outcome` is `to_token(LiveOutcome)`.
 ///
 /// Header-only, no includes beyond the standard library, enrolled in the `device` seam-closure
@@ -43,18 +44,25 @@ enum class LiveSurface {
 inline constexpr char kLiveRequestsMetric[] = "yuzu_server_live_requests_total";
 inline constexpr char kLiveInFlightMetric[] = "yuzu_server_live_in_flight";
 
-/// Every value `kind_label` can return, so the boot-time pre-seeding walks the closed set.
-inline constexpr std::array<std::string_view, 3> kAllKindLabels = {"uptime", "processes", "unknown"};
+/// Every value `kind_label` can return: the 22 live kind names (the rows of the kind table in
+/// live_model.cpp, served or not) and `unknown`, so the boot-time pre-seeding walks the closed set.
+/// The vocabulary is the whole table now so that serving another kind never changes the label set
+/// or the series count; tests/unit/server/test_live_outcome.cpp cross-checks it against the table
+/// in both directions. `unknown` is last.
+inline constexpr std::array<std::string_view, 23> kAllKindLabels = {
+    "uptime",     "processes", "process_tree",  "services",   "users",           "netconfig",
+    "arp",        "dns_cache", "listening",     "connections", "capture_sources", "disk",
+    "hw_disks",   "hw_memory", "hw_processors", "hw_drivers", "battery",         "thermal",
+    "smart",      "volumes",   "adapters",      "wifi",       "unknown"};
 /// Every `LiveSurface`, for the same walk.
 inline constexpr std::array<LiveSurface, 2> kAllLiveSurfaces = {LiveSurface::kRest, LiveSurface::kMcp};
 
-/// The metric label `kind`: the two kinds the surfaces serve, else `unknown` (a caller-supplied
-/// kind is never used as a label value).
+/// The metric label `kind`: the matching entry of `kAllKindLabels` (the label is that entry, never
+/// the argument), else `unknown`. A caller-supplied kind is therefore never used as a label value.
 [[nodiscard]] constexpr std::string_view kind_label(std::string_view kind) noexcept {
-    if (kind == "uptime")
-        return "uptime";
-    if (kind == "processes")
-        return "processes";
+    for (std::size_t i = 0; i + 1 < kAllKindLabels.size(); ++i)
+        if (kind == kAllKindLabels[i])
+            return kAllKindLabels[i];
     return "unknown";
 }
 

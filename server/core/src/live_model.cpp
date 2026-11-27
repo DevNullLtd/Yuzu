@@ -123,6 +123,14 @@ std::optional<LiveKind> resolve_rest_kind(const std::string& kind) {
     return std::nullopt;
 }
 
+std::vector<std::string> dashboard_kind_tokens() {
+    std::vector<std::string> tokens;
+    tokens.reserve(kind_table().size());
+    for (const auto& e : kind_table())
+        tokens.emplace_back(e.token);
+    return tokens;
+}
+
 std::vector<std::string> split_lines(const std::string& output) {
     std::vector<std::string> lines;
     std::size_t pos = 0;

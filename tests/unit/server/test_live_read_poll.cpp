@@ -1526,6 +1526,23 @@ TEST_CASE("live_read_incomplete_retry_ms: processes is priced at its run budget,
     CHECK(mcp::live_read_incomplete_retry_ms("processes") == mcp::live_read_timeout_retry_ms("processes"));
 }
 
+TEST_CASE("live_kind_class: processes is the one slow kind served, every other kind is quick and all three hints follow the class",
+          "[live][retry][2146]") {
+    namespace mcp = yuzu::server::mcp;
+    CHECK(mcp::live_kind_class("processes") == mcp::LiveKindClass::kSlow);
+    for (const char* k : {"uptime", "disk", "hw_disks", "hw_memory", "hw_processors", "hw_drivers",
+                          "battery", "thermal", "smart", "volumes", ""}) {
+        CAPTURE(k);
+        CHECK(mcp::live_kind_class(k) == mcp::LiveKindClass::kQuick);
+        CHECK(mcp::live_read_timeout_retry_ms(k) == mcp::kMcpLiveReadDeviceTimeoutRetryMs);
+        CHECK(mcp::live_read_incomplete_retry_ms(k) == mcp::kLiveReadIncompleteRetryMs);
+        CHECK(mcp::live_read_store_degraded_retry_ms(k) == mcp::kMcpStoreFaultShortRetryMs);
+    }
+    CHECK(mcp::live_read_timeout_retry_ms("processes") == mcp::kLiveReadProcessesTimeoutRetryMs);
+    CHECK(mcp::live_read_incomplete_retry_ms("processes") == mcp::kLiveReadProcessesTimeoutRetryMs);
+    CHECK(mcp::live_read_store_degraded_retry_ms("processes") == mcp::kLiveReadProcessesTimeoutRetryMs);
+}
+
 // S3: the helper the REST and MCP error text goes through. Invalid bytes cannot reach those sites
 // through the response store (it scrubs at ingest), so this pins the helper itself: repair first,
 // THEN cut, so the bound holds after U+FFFD (3 bytes) replaces a 1-byte fault.

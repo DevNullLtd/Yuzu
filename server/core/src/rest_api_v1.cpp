@@ -19958,8 +19958,8 @@ void RestApiV1::register_routes(
     if (metrics_registry) {
         metrics_registry->describe(
             live::kLiveRequestsMetric,
-            "Per-device live-read requests by surface (rest or mcp), kind (uptime, processes or "
-            "unknown) and outcome (a closed token set: ok, gate_refused, over_budget_principal, "
+            "Per-device live-read requests by surface (rest or mcp), kind (one of the 22 live kind "
+            "names, or unknown) and outcome (a closed token set: ok, gate_refused, over_budget_principal, "
             "over_budget_surface, over_budget_global, shutting_down, incomplete, quarantined, "
             "timeout and so on)",
             "counter");
@@ -20016,8 +20016,10 @@ void RestApiV1::register_routes(
             const auto lk = live::resolve_rest_kind(kind);
             // Count every live read by surface, kind and outcome at handler exit (RAII, so every
             // return path is covered without littering each branch). Every label value comes from
-            // live_outcome.hpp's closed vocabulary: `kind` is caller-chosen text and a kind this
-            // route does not serve is recorded as `unknown`, never as itself. The default is
+            // live_outcome.hpp's closed vocabulary: `kind` is caller-chosen text, `kind_label` maps
+            // it to one of the 22 kind names or `unknown` and never returns the text itself (a
+            // kind of the 22 that this route does not serve yet is counted under its own name with
+            // outcome `bad_kind`). The default is
             // `internal` so a path that forgot to set the outcome (an exception) is still counted.
             live::LiveOutcome outcome = live::LiveOutcome::kInternal;
             struct OutcomeRecorder {
@@ -20036,7 +20038,7 @@ void RestApiV1::register_routes(
                     } catch (...) { // NOLINT(bugprone-empty-catch) observability must not fail a request
                     }
                 }
-            } recorder{metrics_registry, live::kind_label(lk ? kind : std::string_view{}), outcome};
+            } recorder{metrics_registry, live::kind_label(kind), outcome};
             // Before the scoped gate and any audit row: the id reaches target_id on both. After the
             // outcome recorder, so the refusal is counted under its 400.
             if (detail::refuse_unsafe_device_id_a4(res, agent_id)) {

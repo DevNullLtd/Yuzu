@@ -12085,7 +12085,12 @@ TEST_CASE("MCP get_device_live: a kind outside the REST pair (a dashboard-only k
     }
     CHECK(probe.calls == 0);
     CHECK(ts.audit_log.empty());
-    CHECK(mcp_live_count(metrics, "unknown", "bad_kind") == 7.0);
+    // A text that is one of the 22 kind names but not served yet is counted under its own name
+    // (never under the raw text); any other text is `unknown`.
+    CHECK(mcp_live_count(metrics, "services", "bad_kind") == 1.0);
+    CHECK(mcp_live_count(metrics, "hw_memory", "bad_kind") == 1.0);
+    CHECK(mcp_live_count(metrics, "process_tree", "bad_kind") == 1.0);
+    CHECK(mcp_live_count(metrics, "unknown", "bad_kind") == 4.0);
 }
 
 TEST_CASE("MCP get_device_live: the served schemas pin the kind enum to the REST pair and bound the input",
@@ -12170,7 +12175,7 @@ TEST_CASE("MCP get_device_live: a readonly token is refused by the Execute tier 
     // H2: counted under the kind the call asked for, as the REST route labels it at entry.
     CHECK(mcp_live_count(metrics, "processes", "tier_refused") == 1.0);
     CHECK(mcp_live_count(metrics, "unknown", "tier_refused") == 0.0);
-    // A kind this tool does not serve is never a label value: it collapses to `unknown`.
+    // A text that is none of the 22 kind names is never a label value: it collapses to `unknown`.
     auto bogus = ts.call(live_req(live_args("WS-1", "not-a-kind-and-not-a-label")));
     CHECK(live_error(bogus)["code"] == yuzu::server::mcp::kTierDenied);
     CHECK(mcp_live_count(metrics, "unknown", "tier_refused") == 1.0);

@@ -144,6 +144,10 @@ std::optional<LiveKind> resolve_dashboard_kind(const std::string& kind);
 /// The REST v1 subset: only rows flagged `rest_v1` (uptime, processes).
 std::optional<LiveKind> resolve_rest_kind(const std::string& kind);
 
+/// Every token of the table, in table order (the dashboard's historical order). The closed metric
+/// label vocabulary in live_outcome.hpp is cross-checked against this list by a test.
+std::vector<std::string> dashboard_kind_tokens();
+
 // ── Line / field helpers ─────────────────────────────────────────────────────────
 
 /// Split newline-joined write_output() lines: tolerate a trailing '\r' and drop empty

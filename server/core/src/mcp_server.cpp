@@ -22289,8 +22289,8 @@ McpServer::HandlerFn McpServer::build_handler(
 
                 // The metric label `kind` is read ahead of every refusal, as the REST route labels
                 // it at entry: a refused call is still counted under the kind it asked for. The
-                // value is never trusted (`kind_label` collapses anything but the two served kinds
-                // to `unknown`) and it is validated again, strictly, below.
+                // value is never trusted (`kind_label` maps it to one of the 22 kind names or `unknown`
+                // and never returns the text itself) and it is validated again, strictly, below.
                 if (args.is_object()) {
                     if (const auto early = args.find("kind"); early != args.end() && early->is_string())
                         kind = early->get<std::string>();

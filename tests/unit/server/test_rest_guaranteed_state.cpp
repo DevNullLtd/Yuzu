@@ -4360,7 +4360,7 @@ TEST_CASE("REST dex/devices/{id}/live: an unsafe device id is counted bad_device
     auto res2 = h.sink.Post("/api/v1/dex/devices/dev\nA/live?kind=bogus", "");
     REQUIRE(res2);
     CHECK(res2->status == 400);
-    CHECK(rest_live_count(h, "unknown", "bad_device_id") == 1.0); // an unserved kind is `unknown`
+    CHECK(rest_live_count(h, "unknown", "bad_device_id") == 1.0); // a text that is none of the 22 kind names is `unknown`
     // The over-long arm (257 bytes) is counted the same way, and the scoped gate was never asked.
     auto res3 = h.sink.Post("/api/v1/dex/devices/" + std::string(257, 'a') + "/live?kind=processes", "");
     REQUIRE(res3);
@@ -4371,10 +4371,10 @@ TEST_CASE("REST dex/devices/{id}/live: an unsafe device id is counted bad_device
 }
 
 // QE-1: a dashboard-only kind (a REAL row of the live kind table that the REST view does not
-// admit) must be refused exactly like an unknown token: 400, no dispatch, metric label
-// `unknown`. This is what fails if the route's resolver is ever swapped from resolve_rest_kind
+// admit) must be refused exactly like an unknown token: 400, no dispatch, counted `bad_kind`
+// under its own kind label. This is what fails if the route's resolver is ever swapped from resolve_rest_kind
 // to resolve_dashboard_kind. The route is POST only (it dispatches a command).
-TEST_CASE("REST dex/devices/{id}/live: dashboard-only kind → 400, no dispatch, label unknown",
+TEST_CASE("REST dex/devices/{id}/live: dashboard-only kind → 400, no dispatch, counted under its own kind label",
           "[pg][rest][dex][device][live]") {
     YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
@@ -4386,10 +4386,17 @@ TEST_CASE("REST dex/devices/{id}/live: dashboard-only kind → 400, no dispatch,
         REQUIRE(res);
         CHECK(res->status == 400);
         CHECK(h.last_live_plugin.empty()); // never dispatched
-        // Not counted under its own name: the label set is {uptime, processes, unknown}.
-        CHECK(rest_live_count(h, kind, "bad_kind") == 0.0);
+        // Counted under its own name (one of the 22 kind labels), never under the raw text.
+        CHECK(rest_live_count(h, kind, "bad_kind") == 1.0);
     }
-    CHECK(rest_live_count(h, "unknown", "bad_kind") == static_cast<double>(dashboard_only.size()));
+    CHECK(rest_live_count(h, "unknown", "bad_kind") == 0.0);
+    // A text that is none of the 22 names is `unknown`.
+    {
+        auto res = h.sink.Post("/api/v1/dex/devices/WS-1/live?kind=bogus", "");
+        REQUIRE(res);
+        CHECK(res->status == 400);
+        CHECK(rest_live_count(h, "unknown", "bad_kind") == 1.0);
+    }
     // Nothing was audited for a refused kind (no audit row without a dispatchable kind).
     for (const auto& a : h.audit_log)
         CHECK(a.action.rfind("device.live.", 0) != 0);
@@ -4587,7 +4594,7 @@ TEST_CASE("REST dex/devices/{id}/live: emits the {surface, kind, outcome} counte
     CHECK(h.live_budget.active() == 0);
 }
 
-// SRE-1: the counter's closed label set (2 surfaces x 3 kinds x every outcome) is pre-seeded at 0
+// SRE-1: the counter's closed label set (2 surfaces x 23 kind labels x every outcome) is pre-seeded at 0
 // when the routes register, and the gauge exists at 0, so an `increase()` or `absent()` rule sees
 // the series before the first read. Nothing has been requested here.
 TEST_CASE("REST dex/devices/{id}/live: every {surface, kind, outcome} series and the in-flight gauge "
@@ -4602,7 +4609,7 @@ TEST_CASE("REST dex/devices/{id}/live: every {surface, kind, outcome} series and
     constexpr std::size_t kExpected = yuzu::server::live::kAllLiveSurfaces.size() *
                                       yuzu::server::live::kAllKindLabels.size() *
                                       yuzu::server::live::kAllLiveOutcomes.size();
-    static_assert(kExpected == 2 * 3 * 32, "the closed set the docs state");
+    static_assert(kExpected == 2 * 23 * 32, "the closed set the docs state");
     CHECK(series == kExpected);
     // Every outcome token, both surfaces, every kind label, each at exactly 0.
     for (const auto surface : yuzu::server::live::kAllLiveSurfaces)
