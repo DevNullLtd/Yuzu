@@ -12,6 +12,9 @@
  *
  * `set_result_status` ASSIGNS (the last call wins), so a leg calls emit_report exactly once, with
  * the finished summary -- never per item.
+ *
+ * Also holds `report_wmi_failure`, the typed result the Windows processors, memory and disks reads
+ * declare when their WMI query fails.
  */
 #pragma once
 

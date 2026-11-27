@@ -226,9 +226,9 @@ template <typename Fn> bool wmi_query(const wchar_t* wql, Fn&& fn, WmiFailure* f
         // actions surface result.error directly in their output; this
         // helper is a fire-and-forget accumulator instead (its callers embed
         // an "unknown" row, not an error token), so a log line is the place
-        // this is observed -- EXCEPT do_processors / do_memory / do_disks,
-        // which pass a WmiFailure out-parameter and declare a typed result
-        // status from it.
+        // this is observed -- EXCEPT do_processors / do_memory (a WmiFailure
+        // out-parameter) and read_wmi_disks (returns it; emit_disks declares
+        // the first query's status).
         spdlog::warn("hardware: WMI query failed: {}", *result.error);
         return false;
     }
