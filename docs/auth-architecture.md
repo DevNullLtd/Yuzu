@@ -4468,8 +4468,8 @@ an advisory `administrator` verdict (`may`, `may_not`, `unconfirmed`); the MCP t
 
 ## Periodic access reviews (SOC 2 CC6.2)
 
-Fleet-wide grant export plus a durable attestation-campaign lifecycle (`open` freezes the complete grant
-population as `pending` rows, a reviewer records `attested` or `flagged_revoke` per grant, `close` ends the
+Fleet-wide grant export, listing role grants held fleet-wide and on a management group, plus a durable
+attestation-campaign lifecycle (`open` freezes the complete grant population as `pending` rows, a reviewer records `attested` or `flagged_revoke` per grant, `close` ends the
 campaign) across all three RBAC principal types (user, group, engine). Routes: `/api/v1/access-reviews*` and
 the MCP twins `export_access_review`, `open_access_review`, `record_attestation`, `get_access_review`,
 `list_access_reviews`, `close_access_review`. The routed-concern row in
@@ -4494,17 +4494,22 @@ topology floor" above); `AccessReview:Attest` is admin-only through the legacy r
 
 **The five clauses.**
 
-1. **Global gate, not `authorize_list_read` (#2225).** A grant has no per-agent or management-group boundary
-   to admit-then-filter against, and a confinement-filtered slice would be worthless as CC6.2 evidence: an
-   auditor needs the complete grant population every time. The dedicated-securable gate is the stronger
+1. **Global gate, not `authorize_list_read` (#2225).** The export has no boundary to FILTER by: a
+   group-scoped grant has a management-group DIMENSION and is listed with it (`scope`, `scope_group_id`,
+   `scope_group_name`), never filtered by it, and a confinement-filtered slice would be worthless as CC6.2
+   evidence: an auditor needs the complete grant population every time. The dedicated-securable gate is the stronger
    least-privilege posture, because a read-only reviewer can be appointed without `Administrator`.
 2. **Flag is not revoke.** `decision: "flagged_revoke"` records evidence only. It is never wired to an RBAC
    or `EnginePrincipalStore` mutation; acting on a flag stays a separate, explicit, separately gated operator
    action.
-3. **Grant-table-driven completeness (UP-1), never a roster walk.** `build_access_review` reads
-   `RbacStore::list_all_principal_roles_checked()`, so a grant belonging to a principal outside every roster
-   (a deleted user, a stale IdP row, an orphan SSO principal) is surfaced as `source="orphan"` and never
-   silently omitted.
+3. **Grant-table-driven completeness (UP-1), never a roster walk.** `build_access_review` reads BOTH grant
+   tables, `rbac_store.principal_roles` (fleet-wide) and `management_group_store.management_group_roles`
+   (management-group scope, with the group's name), through `AccessReviewGrantOwner::read_all_checked()`: one
+   statement, one snapshot. A grant belonging to a principal outside every roster (a deleted user, a stale IdP
+   row, an orphan SSO principal) is surfaced as `source="orphan"` and never silently omitted. A null owner, a
+   pool-acquire timeout or a failed query is an error, never a fleet-only or partial list. The one-snapshot
+   guarantee covers the grant spine only: the role-permission memo and the roster reads are separate
+   statements, so a roster read a moment older changes a row's display metadata, never whether a grant appears.
 4. **Deliberate no-prune.** A closed campaign is the compliance evidence and persists indefinitely. No retention
    pass is adopted; the disposition is recorded in `docs/clock-guarded-retention.md`, and any retention policy is
    a separate, explicit, separately reviewed decision. The per-grant decision history
@@ -4525,6 +4530,19 @@ topology floor" above); `AccessReview:Attest` is admin-only through the legacy r
    overwritten, per grant, where a grant is the five-part key `(campaign_id, principal_type, principal_id,
    role_name, scope_group_id)`; REST and MCP share one refusal helper, `server/core/src/access_review_attest_gate.hpp`.
    Extend that header; do not write a second per-surface copy.
+
+**Scope of the population (#6969).** The export has one row per `(principal_type, principal_id, scope)`, ordered
+by principal and then scope with the fleet-wide row first. A role granted on a management group is a grant at
+that group's scope, so a principal whose only grant is a group role appears. `effective_permission_count` is per
+row: the distinct allow permissions of THAT row's roles. A group row's permissions apply to that group's devices
+and to its descendant groups' devices; the export is assignment evidence, not a historical device-reach record
+(it freezes neither the hierarchy nor the membership). An IdP or RBAC group that holds a grant appears as ONE
+row; its members are not listed, so access reached through membership of such a group is not on the member's
+own row. A group's id is not a permanent group incarnation: an id can be reused after the group is deleted and
+created again, so a frozen group grant is identified by its id AND the name frozen in `grant_snapshot` at open
+AND the campaign's open time; nothing dereferences the live group after open. A group role row with no group
+row (the foreign key forbids it) is kept with an empty name. `GET /api/v1/rbac/roles/assignments` and the MCP
+`list_rbac_role_assignments` read `rbac_store.principal_roles` only and stay fleet-wide.
 
 **Separation of duties.** `evaluate_attestation_sod` runs as the last call before the store, after the
 permission, session, engine-session and (REST) browser-write checks, on both surfaces. By `principal_type`:
@@ -6662,4 +6680,4 @@ Authentication, RBAC, headers, tokens, self-target principal-destruction guard (
 
 The canonical full statement of these catastrophic-if-violated invariants. The always-loaded routed-concern table carries only a compressed trigger for them.
 
-Periodic Access Reviews (SOC 2 CC6.2): fleet-wide grant export + attestation-campaign lifecycle across all three RBAC principal types. CATASTROPHIC-IF-VIOLATED: (1) **#2225 global gate is deliberate, do NOT "fix" it onto `authorize_list_read`**: a grant has no per-agent boundary to admit-then-filter against, and a confined slice is worthless as CC6.2 evidence (an auditor needs the complete population). The gate is the **dedicated** `AccessReview:Read`/`AccessReview:Attest` securable (seeded ONLY to Administrator + Reviewer), **never** `AuditLog:*`: an earlier round used it and over-disclosed the grant population to `Operator`/`PlatformEngineer`; do NOT revert (#2225 round 2: routed doc, "Periodic access reviews (SOC 2 CC6.2)" > "#2225 round 2"). (2) **flag != revoke.** `record_attestation`'s `decision:"flagged_revoke"` records evidence ONLY; never wire it to an RBAC/`EnginePrincipalStore` mutation; acting on a flag stays a separate, explicit, separately-gated operator action. (3) **Grant-table-driven completeness (UP-1), never a roster walk.** `build_access_review` reads `RbacStore::list_all_principal_roles_checked()` so a grant outside every roster (deleted user, stale IdP row, orphan SSO principal) is surfaced as `source="orphan"`, never silently omitted. (4) **Deliberate no-prune; never copy the `/auto` Preflight 14-day cadence.** A closed campaign IS the evidence and persists indefinitely; `access_review_attestation_history` is append-only against the application path by a DDL guard (not owner-proof); its only growth bound is the per-grant limit of 100 decisions; any retention policy is a separate, explicit, separately-reviewed decision. (5) **Reviewer != subject (#4752).** The user rule is decided in C++ from the arguments before any lease (the UPDATE predicate and history CHECK are backstops); the engine-owner and group-member rules are a gate pre-read through the owning stores' degrade-aware reads, failing CLOSED, with a documented window (no nested lease, ADR-0012). Every decision is APPENDED with its prior value, never overwritten; REST and MCP share ONE refusal helper.
+Periodic Access Reviews (SOC 2 CC6.2): fleet-wide grant export + attestation-campaign lifecycle across all three RBAC principal types. CATASTROPHIC-IF-VIOLATED: (1) **#2225 global gate is deliberate, do NOT "fix" it onto `authorize_list_read`**: the export has no boundary to FILTER by (a group-scoped grant has a group DIMENSION and is listed with it, not filtered by it), and a confined slice is worthless as CC6.2 evidence (an auditor needs the complete population). The gate is the **dedicated** `AccessReview:Read`/`AccessReview:Attest` securable (seeded ONLY to Administrator + Reviewer), **never** `AuditLog:*`: an earlier round used it and over-disclosed the grant population to `Operator`/`PlatformEngineer`; do NOT revert (#2225 round 2: routed doc, "Periodic access reviews (SOC 2 CC6.2)" > "#2225 round 2"). (2) **flag != revoke.** `record_attestation`'s `decision:"flagged_revoke"` records evidence ONLY; never wire it to an RBAC/`EnginePrincipalStore` mutation; acting on a flag stays a separate, explicit, separately-gated operator action. (3) **Grant-table-driven completeness (UP-1), never a roster walk.** `build_access_review` reads BOTH grant tables (`rbac_store.principal_roles` and `management_group_store.management_group_roles`) through `AccessReviewGrantOwner::read_all_checked()` (one statement, one snapshot; a failed read is an error, never a fleet-only list) so a grant outside every roster (deleted user, stale IdP row, orphan SSO principal) is surfaced as `source="orphan"`, never silently omitted. One row per principal per scope; an IdP or RBAC group that holds a grant is one row, its members are not listed; a group id is not an incarnation (identify a frozen group grant by id, frozen name and campaign open time). (4) **Deliberate no-prune; never copy the `/auto` Preflight 14-day cadence.** A closed campaign IS the evidence and persists indefinitely; `access_review_attestation_history` is append-only against the application path by a DDL guard (not owner-proof); its only growth bound is the per-grant limit of 100 decisions; any retention policy is a separate, explicit, separately-reviewed decision. (5) **Reviewer != subject (#4752).** The user rule is decided in C++ from the arguments before any lease (the UPDATE predicate and history CHECK are backstops); the engine-owner and group-member rules are a gate pre-read through the owning stores' degrade-aware reads, failing CLOSED, with a documented window (no nested lease, ADR-0012). Every decision is APPENDED with its prior value, never overwritten; REST and MCP share ONE refusal helper.

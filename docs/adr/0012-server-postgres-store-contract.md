@@ -576,3 +576,21 @@ COMMIT. The lock order is `CredentialChangeOwner`'s, with the same acyclicity ar
 takes only the first and the audit INSERT. As with the other owners it is correct only because
 `AuthDB`, `SessionStore` and `AuditStore` share ONE pool/database (ADR-0006); a split fails every
 statement closed, never a silent partial write.
+
+## Update (2026-11-27) -- a ninth query owner: AccessReviewGrantOwner
+
+A ninth query owner: `AccessReviewGrantOwner` (`access_review_grant_owner.{hpp,cpp}`, #6969), the read
+behind the Periodic Access Reviews grant spine: every role grant at fleet scope
+(`rbac_store.principal_roles`) and at management-group scope
+(`management_group_store.management_group_roles`, LEFT JOINed to `management_groups` for the name). It
+is ONE statement on one lease (`try_acquire_for`, 2 seconds), so a grant moved between the two tables by
+a concurrent writer is listed exactly once, never twice and never zero times, and a role row and its group
+name cannot disagree. The guarantee covers the grant spine only: the role-permission memo and the roster
+reads `build_access_review` makes are separate statements. A degraded read (a null owner, a pool-acquire
+timeout or a failed statement) is an `unexpected` error, never a partial or fleet-only list; each failure
+counts `yuzu_access_review_grant_read_degrade_total{reason}` (`pool_timeout` or `query_error`). A group
+role row with no group row is kept with an empty name. Nothing about the rule changes: the owner borrows
+the pool, issues schema-qualified SQL, and no per-store class gained a cross-schema method. It is correct
+only because `RbacStore` and `ManagementGroupStore` share ONE pool/database (ADR-0006); a split fails the
+statement closed with an undefined-table error, never a half population. It applies no authorization: the
+caller's `AccessReview:Read` gate is the surface's duty.

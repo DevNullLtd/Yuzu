@@ -171,7 +171,9 @@ oversight, for three reasons:
    engine principal), not facts scoped to a device or management group. The
    ADR-0017 gate exists specifically to stop a confined operator from seeing
    agents outside their groups; a role grant has no analogous "which
-   management group is this grant in" dimension.
+   management group is this grant in" dimension. *(Amended by the addendum
+   of 2026-11-27 (#6969): a management-group role grant does have a group
+   dimension; it is listed with it and is not filtered by it.)*
 2. **A confinement-filtered slice would be worthless as evidence.** Even a
    contrived per-operator filter (e.g. "only show grants for principals who
    touch my devices") would produce a partial certification — and a partial
@@ -468,7 +470,8 @@ reference.
   flattened onto the user's row; it is visible on the group's own row. A
   future "resolved effective access" column is a candidate follow-up but
   would need a new reverse group-membership bulk accessor `RbacStore` does
-  not currently expose.
+  not currently expose. *(Since the addendum of 2026-11-27 (#6969) "direct
+  grants" means direct at fleet scope and at management-group scope.)*
 - **`source="scim"` is forward-compat, not yet populated** by any SCIM
   write path — reserved so the field does not need a schema/API change once
   SCIM-provisioned-user provenance is threaded through.
@@ -750,4 +753,42 @@ unchanged, see below).
   role are not yet in a campaign. Clause (3) of the routed concern (grant-table-driven completeness) is
   therefore met for the fleet-wide table only, and #6969 stays open until the group-role grants join the
   population. The gate, flag != revoke, append-only history with no prune, and reviewer != subject are
-  unchanged and apply per scoped grant.
+  unchanged and apply per scoped grant. *(The population statement in this
+  bullet is superseded by the addendum of 2026-11-27 (#6969) below.)*
+
+## Update (#6969, 2026-11-27): the population includes management-group role grants
+
+This update supersedes three statements above and leaves their text in place. It changes which grants are
+listed; the gate, flag != revoke, append-only history with no prune, and reviewer != subject are unchanged.
+
+- **"#2225 global gate", reason 1.** Reason 1 said a role grant has no management-group dimension. A role
+  assigned on a management group (`management_group_store.management_group_roles`) does. The export is the
+  complete population by design, so such a grant is listed WITH its group (`scope`, `scope_group_id`,
+  `scope_group_name`) and is not filtered BY it. The gate stays global and dedicated (`AccessReview:Read`,
+  `AccessReview:Attest`), never `authorize_list_read` and never `AuditLog:*`: a confined slice is still
+  worthless as evidence, which is reason 2.
+- **User rows show direct grants only.** A user row now lists the user's direct grants at fleet scope and, as
+  its own row, at management-group scope (one row per `(principal_type, principal_id, scope)`). Access a
+  person holds through membership of an IdP or RBAC group is still not flattened onto the person's row: a
+  group that holds a grant is one row, its members are not listed.
+- **"What did not change" in the 2026-11-26 addendum.** The population no longer comes from
+  `RbacStore::list_all_principal_roles_checked()` alone. It comes from `AccessReviewGrantOwner::read_all_checked()`,
+  which reads `rbac_store.principal_roles` and `management_group_store.management_group_roles` (joined to
+  `management_groups` for the name) in one statement on one snapshot, so a grant moved between the two scopes
+  by a concurrent writer is listed exactly once. The guarantee covers the grant spine only: the role-permission
+  memo and the roster reads are separate statements, so they can be a moment older and change display metadata,
+  never whether a grant appears. Clause (3) of the routed concern (grant-table-driven completeness) is now met
+  for both tables.
+- **Failure.** A missing grant owner, a pool-acquire timeout (2 seconds) or a failed query is an error:
+  the export and open answer `503` (REST) or an internal error with a retry hint (MCP), and the two pages show
+  their unavailable state. It is counted by `yuzu_access_review_grant_read_degrade_total{reason}`. It is never a
+  fleet-only or partial list.
+- **Row semantics.** `effective_permission_count` is per row (the distinct allow permissions of that row's
+  roles). A group row's permissions apply to that group's devices and its descendant groups' devices; the
+  export is assignment evidence, not a historical device-reach record, because it freezes neither the hierarchy
+  nor the membership. A group's id is not a permanent group incarnation (an id can be reused after delete and
+  create), so a frozen group grant is identified by its id AND the name frozen in `grant_snapshot` at open AND
+  the campaign's open time; nothing dereferences the live group after open.
+- **Audit.** `access_review.exported` gains `group_scoped_rows=<m>` (export rows at management-group scope) and
+  `access_review.campaign_opened` gains `group_scoped_grants=<m>` (frozen grants at management-group scope),
+  always present and appended after the earlier tokens. The units differ (rows against grants), hence two names.

@@ -417,6 +417,18 @@ Returns `200 OK`:
 
 The caller must be a global Administrator or hold `ITServiceOwner` on the target group. A caller admitted only as `ITServiceOwner` of the group can remove only `Operator` and `Viewer` assignments (`403` otherwise); removing an `ITServiceOwner` assignment needs the global `ManagementGroup:Write` permission.
 
+### Group role assignments in the access review
+
+A role assigned on a management group is listed by the periodic access review (SOC 2 CC6.2), alongside the fleet-wide role grants. The access-review export (`GET /api/v1/access-reviews/export`, MCP `export_access_review`), a campaign opened with `POST /api/v1/access-reviews`, the Access page's **Current grants** table and the Settings grants table all read the fleet-wide and the group role grants together. A principal whose only grant is a role on a management group appears.
+
+- **One row per principal per scope.** A principal that holds a role fleet-wide and a role on a group has two rows. Each row has `scope` (`fleet` or `management_group`), `scope_group_id` and `scope_group_name`, and its own `roles` and `effective_permission_count`: the count is the distinct allow permissions of that row's roles.
+- **Descendants.** The permissions of a group row apply to that group's devices and to the devices of its descendant groups. The export is assignment evidence at the moment it is pulled, not a historical record of which devices a grant reached: it does not freeze the group hierarchy or the membership.
+- **A group that holds a role is one row.** If an IdP group or an RBAC group holds a role (on a management group or fleet-wide), the export lists that group as one row. Its members are not listed, so a person's access through such a group is not on that person's own row.
+- **A group id is not an incarnation.** A management group's id can be reused after the group is deleted and created again. A campaign freezes each group grant with the id and the group's name at the time it opened, and nothing reads the live group afterwards; identify a frozen group grant by its id, its frozen name and the campaign's open time. A row whose group name is blank, or whose group row cannot be found, is shown as "Group: name unavailable (<id>)".
+- **Fleet-wide listings stay fleet-wide.** `GET /api/v1/rbac/roles/assignments` and MCP `list_rbac_role_assignments` list fleet-wide grants only; use the access-review export for the complete population.
+
+See [REST API](rest-api.md) "Access Reviews" for the fields and the CSV columns.
+
 ## Service Groups
 
 When an agent's `service` tag is set (e.g., via the asset tagging API), Yuzu auto-creates a management group named `Service: {value}` if none exists. The group starts with the agents that carry that service tag at the moment it is created. Membership is a snapshot: a group that already exists is left unchanged, so tagging or untagging an agent later does not add it to or remove it from the group. To add an agent to the group, use `POST /api/v1/management-groups/{id}/members`.

@@ -1683,6 +1683,15 @@ whether or not the refusal's audit row could be saved. It is operational, not
 (`access_review.attested` / `access_review.flagged` with `result=denied`, or
 `result=failure` for `check_unavailable`) is the evidence.
 
+`yuzu_access_review_grant_read_degrade_total{reason}` counts failed reads of the grant population behind the
+access-review export, a campaign open and the Settings and Access page grants tables (#6969). `reason` is
+`pool_timeout` (no database connection was free within 2 seconds) or `query_error` (the statement that reads the
+fleet-wide and the management-group role grants together did not return its rows). The read is counted by the grant
+reader itself, so a failure is counted once whichever surface made the call, and each failure is a `503` (REST), an
+internal error with a retry hint (MCP) or the page's "unavailable" state, never a partial or fleet-wide-only list.
+Both series are present at `0` from server start, so a flat `0` means no failed read. It is operational, not
+`event="security"`, and has no alert rule.
+
 None of the four carries `event="security"` — a review export or an
 attestation decision is expected, privileged, self-audited operator
 activity (own audit rows: `access_review.exported`, `.campaign_opened`,
