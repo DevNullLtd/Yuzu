@@ -957,8 +957,10 @@ TEST_CASE("push_targets_digest: takes the list by value and scales as N log N",
     CHECK(elapsed < std::chrono::seconds(5));
 }
 
-// #5718 (UP-10): the route-level guard reads the same set the fan-out sends, through the same
-// filter_deployed_members, so it cannot disagree with the fan-out about which rules reach an agent.
+// #5718 (UP-10): the route-level guard reads the set the fan-out sends through the same
+// filter_deployed_members and counts it with the builder's own row-global decision
+// (push_row_is_deliverable). The per-agent OS-target and scope filters, and the separate reads,
+// are not shared.
 namespace {
 guardian::RuleRowsSource rules_source(std::vector<GuaranteedStateRuleRow> rows) {
     return [rows = std::move(rows)] {
@@ -1020,6 +1022,132 @@ TEST_CASE("read_push_effective_set: only ENABLED rules that are members of a dep
         const auto set = read({row("r1", "macos", "")}, {"r1"});
         REQUIRE(set.has_value());
         CHECK(set->effective_rules == 1);
+    }
+}
+
+namespace {
+// A stored row whose spec_json nests past the push depth cap; the builder drops it from every push.
+GuaranteedStateRuleRow deep_row(std::string id) {
+    GuaranteedStateRuleRow r = row(std::move(id), "windows", "");
+    r.spec_json = R"({"spark":{"type":"registry-change","params":{}},)"
+                  R"("assertion":{"type":"registry-value-equals","params":{"hive":"HKLM","nested":)" +
+                  std::string(40, '[') + std::string(40, ']') +
+                  R"(}},"remediation":{"type":"alert-only"}})";
+    return r;
+}
+// A legacy row whose rule_id fails the charset check (a newline); the builder drops it too.
+GuaranteedStateRuleRow bad_id_row(std::string id = "legacy bad\nid") {
+    return row(std::move(id), "windows", "");
+}
+} // namespace
+
+// #5718 (unhappy-path round 5, F1): the guard counts with the builder's own row-global decision, so a
+// member the builder then drops (a rule_id that fails the charset check, a spec_json nested past the
+// depth cap) is not counted. Without this a push whose only enabled members are such rows passes the
+// guard unacknowledged and converges every agent to zero guards.
+TEST_CASE("read_push_effective_set: an enabled member the builder drops for its rule_id or its "
+          "nesting depth is not counted",
+          "[guardian_push_builder][5718][effective_set]") {
+    const auto read = [](std::vector<GuaranteedStateRuleRow> rows,
+                         std::unordered_set<std::string> deployed) {
+        return guardian::read_push_effective_set(rules_source(std::move(rows)),
+                                                 deployed_source(std::move(deployed)));
+    };
+    SECTION("a sole enabled member with an invalid rule_id") {
+        const auto set = read({bad_id_row()}, {"legacy bad\nid"});
+        REQUIRE(set.has_value());
+        CHECK(set->rules == 1);
+        CHECK(set->effective_rules == 0);
+        CHECK(guardian::push_effective_set_is_empty(*set));
+    }
+    SECTION("a sole enabled member whose rule_id is past the 256-byte bound") {
+        const std::string long_id(300, 'a');
+        const auto set = read({bad_id_row(long_id)}, {long_id});
+        REQUIRE(set.has_value());
+        CHECK(set->effective_rules == 0);
+    }
+    SECTION("a sole enabled member with a deep spec_json") {
+        const auto set = read({deep_row("deep")}, {"deep"});
+        REQUIRE(set.has_value());
+        CHECK(set->rules == 1);
+        CHECK(set->effective_rules == 0);
+        CHECK(guardian::push_effective_set_is_empty(*set));
+    }
+    SECTION("a valid member beside an invalid one: only the valid one counts") {
+        const auto set = read({bad_id_row(), row("ok", "windows", "")}, {"legacy bad\nid", "ok"});
+        REQUIRE(set.has_value());
+        CHECK(set->rules == 2);
+        CHECK(set->effective_rules == 1);
+        CHECK_FALSE(guardian::push_effective_set_is_empty(*set));
+    }
+    SECTION("a valid member beside a deep one: only the valid one counts") {
+        const auto set = read({deep_row("deep"), row("ok", "windows", "")}, {"deep", "ok"});
+        REQUIRE(set.has_value());
+        CHECK(set->effective_rules == 1);
+    }
+    SECTION("an invalid or deep row that is not a deployed member is not counted either way") {
+        const auto set = read({bad_id_row(), deep_row("deep"), row("ok", "windows", "")}, {"ok"});
+        REQUIRE(set.has_value());
+        CHECK(set->rules == 3);
+        CHECK(set->effective_rules == 1);
+    }
+    SECTION("an empty or non-object spec_json is sent as a header-only rule, so it counts") {
+        GuaranteedStateRuleRow empty_spec = row("empty-spec", "windows", "");
+        empty_spec.spec_json.clear();
+        GuaranteedStateRuleRow array_spec = row("array-spec", "windows", "");
+        array_spec.spec_json = "[1,2,3]";
+        const auto set = read({empty_spec, array_spec}, {"empty-spec", "array-spec"});
+        REQUIRE(set.has_value());
+        CHECK(set->effective_rules == 2);
+    }
+}
+
+TEST_CASE("push_row_is_deliverable: the row-global decision, with no OS or scope test",
+          "[guardian_push_builder][5718][effective_set]") {
+    CHECK(guardian::push_row_is_deliverable(row("ok", "windows", "")));
+    CHECK_FALSE(guardian::push_row_is_deliverable(row("off", "windows", "", /*enabled=*/false)));
+    CHECK_FALSE(guardian::push_row_is_deliverable(bad_id_row()));
+    CHECK_FALSE(guardian::push_row_is_deliverable(deep_row("deep")));
+    // An OS target or a scope the caller may not match is a per-agent filter, not a row-global one.
+    CHECK(guardian::push_row_is_deliverable(row("os", "macos", "tag:never == \"x\"")));
+}
+
+// The guard and the builder agree on the row-global exclusions: with no OS filter (an empty agent
+// OS passes every target) and no scope oracle (a null in_scope passes every scope), the number of
+// rules build_agent_push emits for the filtered members equals effective_rules. The per-agent OS and
+// scope filters are the part they do not share, and are exercised separately above.
+TEST_CASE("read_push_effective_set: effective_rules equals the rule count build_agent_push emits "
+          "when no per-agent filter applies",
+          "[guardian_push_builder][5718][effective_set]") {
+    GuaranteedStateRuleRow empty_spec = row("empty-spec", "linux", "tag:a");
+    empty_spec.spec_json.clear();
+    const struct {
+        const char* name;
+        std::vector<GuaranteedStateRuleRow> rows;
+        std::unordered_set<std::string> deployed;
+    } states[] = {
+        {"nothing stored", {}, {}},
+        {"not deployed", {row("r1", "windows", "")}, {}},
+        {"all disabled", {row("r1", "windows", "", false)}, {"r1"}},
+        {"sole invalid rule_id", {bad_id_row()}, {"legacy bad\nid"}},
+        {"sole deep spec", {deep_row("deep")}, {"deep"}},
+        {"valid among invalid and deep",
+         {row("ok", "linux", "tag:a"), bad_id_row(), deep_row("deep"), row("off", "", "", false)},
+         {"ok", "legacy bad\nid", "deep", "off"}},
+        {"header-only member", {empty_spec}, {"empty-spec"}},
+        {"os and scope set on every row",
+         {row("a", "windows", "tag:a"), row("b", "macos", "tag:b"), row("c", "linux", "tag:c")},
+         {"a", "b", "c"}},
+    };
+    for (const auto& st : states) {
+        INFO(st.name);
+        const auto set = guardian::read_push_effective_set(rules_source(st.rows),
+                                                           deployed_source(st.deployed));
+        REQUIRE(set.has_value());
+        const auto filtered = guardian::filter_deployed_members(st.rows, st.deployed);
+        const auto push = guardian::build_agent_push(filtered, /*agent_os=*/"", /*in_scope=*/nullptr,
+                                                     /*full_sync=*/true, /*generation=*/0, nullptr);
+        CHECK(static_cast<std::size_t>(push.rules_size()) == set->effective_rules);
     }
 }
 

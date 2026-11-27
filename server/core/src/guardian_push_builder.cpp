@@ -173,11 +173,23 @@ read_push_effective_set(const RuleRowsSource& list_rules, const DeployedIdsSourc
     const auto filtered = filter_deployed_members(*rules_result, *deployed_result);
     PushEffectiveSet set;
     set.rules = rules_result->size();
-    // build_agent_push skips a row that is not enabled, so only enabled members count.
-    set.effective_rules = static_cast<std::size_t>(
-        std::count_if(filtered.begin(), filtered.end(),
-                      [](const GuaranteedStateRuleRow& row) { return row.enabled; }));
+    // Count with the builder's own row-global decision (enabled, a valid rule_id, a spec_json
+    // within the depth cap), so a member the builder would drop is not counted. The per-agent
+    // OS-target and scope filters are deliberately not applied here.
+    set.effective_rules = static_cast<std::size_t>(std::count_if(
+        filtered.begin(), filtered.end(),
+        [](const GuaranteedStateRuleRow& row) { return push_row_is_deliverable(row); }));
     return set;
+}
+
+bool push_row_is_deliverable(const GuaranteedStateRuleRow& row) {
+    if (!row.enabled)
+        return false;
+    if (!is_valid_rule_id(row.rule_id))
+        return false;
+    return row.spec_json.empty() ||
+           !yuzu::server::mcp::json_exceeds_depth(row.spec_json,
+                                                  yuzu::server::mcp::kMcpMaxJsonDepth);
 }
 
 bool os_target_matches(std::string_view target, std::string_view agent_os) {
@@ -243,71 +255,73 @@ build_agent_push(const std::vector<GuaranteedStateRuleRow>& rules, std::string_v
         if (!row.scope_expr.empty() && in_scope && !in_scope(row.scope_expr))
             continue;
 
-        // Charset/length guard on rule_id itself (#4665 Phase-3 governance:
-        // architect + security-guardian + sre + compliance-officer + enterprise-
-        // readiness + unhappy-path all independently found this gap). Validation
-        // at REST/MCP create time (is_valid_rule_id, ded560d30/f83e95528) is
-        // create-only and NOT retroactive — a rule_id accepted before #4665
-        // shipped, when creation enforced no charset/length bound at all, can
-        // still sit in the store. GuardianEngine::apply_rules() on the AGENT
-        // now pre-validates every rule_id in an incoming push and rejects the
-        // push IN ITS ENTIRETY if any one fails — so without this filter, one
-        // such legacy row silently wedges ALL Guardian policy delivery to
-        // every agent in its scope, indefinitely, with the agent's own
-        // rejection reply dropped fire-and-forget by the server's Subscribe
-        // loop (agent_service_impl.cpp) and the heartbeat reconcile path
-        // logging the push as "success" regardless (it observes only that the
-        // push was SENT, never what the agent did with it). Same exclusion
-        // shape as the depth guard just below: skip the row entirely (no
-        // header, no spark/assertion/remediation content) rather than sending
-        // a push the agent is guaranteed to reject outright.
-        if (!is_valid_rule_id(row.rule_id)) {
-            if (metrics)
-                metrics
-                    ->counter("yuzu_guardian_push_rule_excluded_total",
-                             {{"reason", "invalid_rule_id"}})
-                    .increment();
-            if (g_exclusion_sampler.should_log(row.rule_id))
-                spdlog::error(
-                    "Guardian push: rule {} ('{}') has a rule_id that fails the "
-                    "[A-Za-z0-9._-]+/256-byte charset check (#4665) — excluding it "
-                    "from this push; delete and recreate it via MCP delete_guardian_rule "
-                    "then a conforming create_guardian_rule to restore delivery",
-                    log_id_token(row.rule_id), log_key_token(row.name));
-            continue;
-        }
-
-        // Depth guard on the raw stored text, before anything below interprets it
-        // (including dangerous_enforce_in_spec's own parse just below, and the
-        // nlohmann::json::parse further down): spec_json is stored,
-        // caller-influenced text that this read path re-parses and re-dumps on
-        // EVERY push/reconcile call, for EVERY rule, on ordinary fleet traffic -
-        // the heartbeat reconcile call site has no operator action in the loop at
-        // all. fill_block()'s params dump() is unboundedly recursive and SIGSEGVs
-        // the whole process well under 1 MiB of nesting; because the poisoned row
-        // persists in the store, an unguarded crash here is a crash-loop on
-        // restart, not a one-time failure. Mirrors json_exceeds_depth's own
-        // "never construct the deep tree" rationale (mcp_jsonrpc.hpp): this rule
-        // is excluded from this agent's push in its entirety (nothing is added
-        // for it, including the header) rather than partially marshalled, so a
-        // single poisoned spec_json cannot block or corrupt the rest of the
-        // batch. This is a structural "too deep to safely parse" rejection only -
-        // it makes no judgment about the (unparsed) content, and it does not
-        // change what dangerous_enforce_in_spec itself considers dangerous.
-        if (!row.spec_json.empty() &&
-            yuzu::server::mcp::json_exceeds_depth(row.spec_json,
-                                                  yuzu::server::mcp::kMcpMaxJsonDepth)) {
-            if (metrics)
-                metrics
-                    ->counter("yuzu_guardian_push_rule_excluded_total",
-                             {{"reason", "depth_exceeded"}})
-                    .increment();
-            if (g_exclusion_sampler.should_log(row.rule_id))
-                spdlog::error(
-                    "Guardian push: rule {} ('{}') has spec_json nested past the depth "
-                    "guard (max {}); excluding it from this push, cannot be safely parsed",
-                    log_id_token(row.rule_id), log_key_token(row.name),
-                    yuzu::server::mcp::kMcpMaxJsonDepth);
+        // The row-global exclusions (a rule_id that fails the charset check, a spec_json nested past the
+        // depth cap) are decided by push_row_is_deliverable, the same function the operator-push guard
+        // counts with (read_push_effective_set), so the guard cannot count a row this loop then drops
+        // for either reason. The row is enabled here, so a false answer means one of the two; the
+        // branches below only choose which counter and log line to emit.
+        if (!push_row_is_deliverable(row)) {
+            // Charset/length guard on rule_id itself (#4665 Phase-3 governance:
+            // architect + security-guardian + sre + compliance-officer + enterprise-
+            // readiness + unhappy-path all independently found this gap). Validation
+            // at REST/MCP create time (is_valid_rule_id, ded560d30/f83e95528) is
+            // create-only and NOT retroactive — a rule_id accepted before #4665
+            // shipped, when creation enforced no charset/length bound at all, can
+            // still sit in the store. GuardianEngine::apply_rules() on the AGENT
+            // now pre-validates every rule_id in an incoming push and rejects the
+            // push IN ITS ENTIRETY if any one fails — so without this filter, one
+            // such legacy row silently wedges ALL Guardian policy delivery to
+            // every agent in its scope, indefinitely, with the agent's own
+            // rejection reply dropped fire-and-forget by the server's Subscribe
+            // loop (agent_service_impl.cpp) and the heartbeat reconcile path
+            // logging the push as "success" regardless (it observes only that the
+            // push was SENT, never what the agent did with it). Same exclusion
+            // shape as the depth guard just below: skip the row entirely (no
+            // header, no spark/assertion/remediation content) rather than sending
+            // a push the agent is guaranteed to reject outright.
+            if (!is_valid_rule_id(row.rule_id)) {
+                if (metrics)
+                    metrics
+                        ->counter("yuzu_guardian_push_rule_excluded_total",
+                                 {{"reason", "invalid_rule_id"}})
+                        .increment();
+                if (g_exclusion_sampler.should_log(row.rule_id))
+                    spdlog::error(
+                        "Guardian push: rule {} ('{}') has a rule_id that fails the "
+                        "[A-Za-z0-9._-]+/256-byte charset check (#4665) — excluding it "
+                        "from this push; delete and recreate it via MCP delete_guardian_rule "
+                        "then a conforming create_guardian_rule to restore delivery",
+                        log_id_token(row.rule_id), log_key_token(row.name));
+            } else {
+                // Depth guard on the raw stored text, before anything below interprets it
+                // (including dangerous_enforce_in_spec's own parse just below, and the
+                // nlohmann::json::parse further down): spec_json is stored,
+                // caller-influenced text that this read path re-parses and re-dumps on
+                // EVERY push/reconcile call, for EVERY rule, on ordinary fleet traffic -
+                // the heartbeat reconcile call site has no operator action in the loop at
+                // all. fill_block()'s params dump() is unboundedly recursive and SIGSEGVs
+                // the whole process well under 1 MiB of nesting; because the poisoned row
+                // persists in the store, an unguarded crash here is a crash-loop on
+                // restart, not a one-time failure. Mirrors json_exceeds_depth's own
+                // "never construct the deep tree" rationale (mcp_jsonrpc.hpp): this rule
+                // is excluded from this agent's push in its entirety (nothing is added
+                // for it, including the header) rather than partially marshalled, so a
+                // single poisoned spec_json cannot block or corrupt the rest of the
+                // batch. This is a structural "too deep to safely parse" rejection only -
+                // it makes no judgment about the (unparsed) content, and it does not
+                // change what dangerous_enforce_in_spec itself considers dangerous.
+                if (metrics)
+                    metrics
+                        ->counter("yuzu_guardian_push_rule_excluded_total",
+                                 {{"reason", "depth_exceeded"}})
+                        .increment();
+                if (g_exclusion_sampler.should_log(row.rule_id))
+                    spdlog::error(
+                        "Guardian push: rule {} ('{}') has spec_json nested past the depth "
+                        "guard (max {}); excluding it from this push, cannot be safely parsed",
+                        log_id_token(row.rule_id), log_key_token(row.name),
+                        yuzu::server::mcp::kMcpMaxJsonDepth);
+            }
             continue;
         }
 

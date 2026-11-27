@@ -2096,8 +2096,8 @@ static const ToolDef kTools[] = {
      "refused, with -32602 here and 400 there); unlike REST it applies no MFA step-up. NOT "
      "idempotent: each call re-derives and re-dispatches against the current rule set and policy "
      "generation, and full_sync forces a full re-sync (the agent rebuilds its rule set from the "
-     "push instead of merging into it). A push is "
-     "an action, not a state to converge on: a repeat re-delivers the whole rule set and, with "
+     "push instead of merging into it). A repeat "
+     "re-delivers the whole rule set and, with "
      "emit_verdicts, sends a fresh verdict burst; repeats that overlap an in-flight pass, and "
      "verdicts still waiting in the agent's send queue for the same rule and verdict kind, "
      "coalesce, so on an agent that honours the flag N calls can produce fewer than N bursts "
@@ -2118,18 +2118,18 @@ static const ToolDef kTools[] = {
      "the outcome was written: treat every agent in the intended set as possibly reached and "
      "send the push again (an agent that already holds the rule set is left in the same state, "
      "but emit_verdicts sends a fresh burst every time). -32602 is a refusal: fix "
-     "the argument (or re-deploy the rules) before calling again. An internal error whose message "
-     "is \"audit log "
-     "unavailable; the change was not made\" means nothing was dispatched and may be retried "
-     "after retry_after_ms. emit_verdicts=true is the "
+     "the argument (or re-deploy the rules) before calling again. An internal error that carries "
+     "retry_after_ms (an unavailable audit log or Guardian store: nothing was sent) may be "
+     "retried after that delay; one without it (the Baseline store is not wired) is a "
+     "configuration fault, so do not retry. emit_verdicts=true is the "
      "census resync: each "
      "agent that receives the push sends a fresh verdict (guard.compliant or drift.detected) "
      "from every healthy rule the push would otherwise leave untouched, so a server census row "
      "lost with the server's state is written again. It is meant to be sent once, after the "
      "server's state was lost, never in a loop and never automatically. Cost: about one event "
-     "per healthy rule per in-scope agent. Never retry blindly, a timeout "
-     "included: a repeat sends a fresh burst, so read the result first. "
-     "Verify with get_guardian_rule_status (per-rule agent states) or list_guardian_events, not "
+     "per healthy rule per in-scope agent. Apart from those errors, never retry blindly, a "
+     "timeout included: a repeat sends a fresh burst, so read the result first. "
+     "Verify with get_guardian_rule_status or list_guardian_events, not "
      "the fleet status counts: get_guardian_status reports compliant_rules and drifted_rules as "
      "0 regardless of the census. Effective only on agents that run the Spark detection path, "
      "which no released agent does today; other agents ignore it. An agent that predates the "
@@ -2137,7 +2137,7 @@ static const ToolDef kTools[] = {
      "counts dispatches, not honoured requests. The server does not pace the burst; send about "
      "1,000 agents per push (an estimate; scope by tag) and watch the ingest signals in the "
      "Guaranteed State manual, section Cost and pacing. "
-     "A value that is not a JSON boolean is refused with -32602. Also refused with -32602, nothing "
+     "Also refused with -32602, nothing "
      "sent: emit_verdicts with no scope unless acknowledge_fleet_wide is true, and full_sync "
      "when no enabled rule is a member of a deployed Baseline unless acknowledge_empty_rule_set "
      "is true.",
@@ -21234,10 +21234,24 @@ McpServer::HandlerFn McpServer::build_handler(
                         const bool unwired_audit_ok = yuzu::server::detail::try_persist_audit(
                             audit_fn, req, "guaranteed_state.push", "denied", "GuaranteedState", "",
                             yuzu::server::guardian::kPushEmptyRuleSetCountsUnreadableDetail);
+                        // retry-hint-exempt: an unwired Baseline store is a boot-time configuration
+                        // fault; repeating the call cannot cure it, so no retry is advertised.
                         res.set_content(
                             a4_error(kInternalError, "Baseline store unavailable; nothing was sent",
-                                     "retry shortly", /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs,
+                                     /*remediation=*/{}, /*retry_after_ms=*/-1,
                                      /*cid_override=*/{}, unwired_audit_ok),
+                            "application/json");
+                        return;
+                    }
+                    if (!baseline_store_->is_open()) {
+                        spdlog::warn("guaranteed_state.push: Baseline store not open");
+                        const bool closed_audit_ok = yuzu::server::detail::try_persist_audit(
+                            audit_fn, req, "guaranteed_state.push", "denied", "GuaranteedState", "",
+                            yuzu::server::guardian::kPushEmptyRuleSetCountsUnreadableDetail);
+                        res.set_content(
+                            a4_error(kInternalError, "Guardian store degraded; nothing was sent",
+                                     "retry shortly", /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs,
+                                     /*cid_override=*/{}, closed_audit_ok),
                             "application/json");
                         return;
                     }

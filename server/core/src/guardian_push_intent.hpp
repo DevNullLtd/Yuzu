@@ -72,8 +72,10 @@ inline constexpr const char* kPushFleetWideVerdictsDeniedDetail =
 /// with nothing to send is a teardown). The caller must say so with
 /// `acknowledge_empty_rule_set: true`. The decision is
 /// `push_effective_set_is_empty(read_push_effective_set(...))` (guardian_push_builder.hpp), built
-/// on the same `filter_deployed_members` the fan-out uses. It reads the rule rows and the deployed
-/// member ids; it does not look at the per-agent OS-target and scope filters. The policy-generation
+/// on the same `filter_deployed_members` the fan-out uses and counts with the builder's own row-global
+/// decision (`push_row_is_deliverable`: enabled, a valid rule_id, a spec_json within the depth cap).
+/// It reads the rule rows and the deployed member ids; it does not look at the per-agent OS-target
+/// and scope filters, and it is a separate read from the fan-out's. The policy-generation
 /// raise route still uses the row-count predicate `raise_target_set_is_empty`
 /// (guardian_generation_raise.hpp), which is narrower.
 inline constexpr const char* kPushEmptyRuleSetRefusal =

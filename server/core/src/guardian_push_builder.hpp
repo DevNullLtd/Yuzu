@@ -140,14 +140,25 @@ using DeployedIdsSource = std::function<std::expected<std::unordered_set<std::st
 [[nodiscard]] std::expected<Bundle, BundleLoadError>
 load_reconcile_bundle(const RuleRowsSource& list_rules, const DeployedIdsSource& deployed_ids);
 
+// The ROW-GLOBAL decision of `build_agent_push`: would this row be handed to ANY agent, before the
+// per-agent OS-target and scope filters. True when the row is ENABLED, its `rule_id` passes
+// `is_valid_rule_id` (the #4665 charset and 256-byte bound) and its `spec_json` is not nested past
+// `mcp::kMcpMaxJsonDepth`. Nothing else is tested: a member with an empty or non-object `spec_json`
+// is still sent, as a header-only rule, so it is deliverable. Pure: no logging, no metrics, no OS or
+// scope test. `build_agent_push` takes its enabled / rule_id / depth decision from this function
+// (keeping its own logging and counters for the excluded rows) and `read_push_effective_set`
+// counts with it, so the two share this one definition.
+[[nodiscard]] bool push_row_is_deliverable(const GuaranteedStateRuleRow& row);
+
 // What an operator full_sync push would hand to the fleet, read once for the route-level guard
 // that refuses a push converging every agent to zero guards (#5718, UP-10). `rules` is every
-// rule row the store holds. `effective_rules` is the number of those that are ENABLED and are
-// members of a deployed Baseline: the set `build_agent_push` starts from, before the per-agent
-// OS-target and scope filters and before its per-row validity guards (a rule_id charset or depth
-// guard can still drop a row inside the builder). It is zero when nothing is deployed, when a
-// deployed Baseline's snapshot is empty or malformed, when no rule is a member of one, and when
-// every member is disabled.
+// rule row the store holds. `effective_rules` is the number of those that are members of a
+// deployed Baseline and pass `push_row_is_deliverable` (enabled, a valid rule_id, a spec_json
+// within the depth cap): the rows `build_agent_push` would send to an agent before its per-agent
+// OS-target and scope filters, which this count does not apply. It is zero when nothing is
+// deployed, when a deployed Baseline's snapshot is empty or malformed, when no rule is a member of
+// one, when every member is disabled, and when every enabled member is one the builder drops for
+// its rule_id or its nesting depth.
 struct PushEffectiveSet {
     std::size_t rules = 0;
     std::size_t effective_rules = 0;
@@ -155,10 +166,13 @@ struct PushEffectiveSet {
 
 // The route-level guard's read: the same two catastrophic reads the fan-out and the heartbeat
 // reconcile take (the rule rows, then the deployed member ids), filtered by the same
-// `filter_deployed_members`, so the guard and the fan-out cannot disagree about which rules reach
-// an agent. A failed rule read is `Source::rules` (the deployed read is then NOT attempted), a
-// failed deployed read is `Source::deployed`, and unset sources are `Source::other`; the caller
-// refuses the push on any of them and never reads an unreadable set as empty.
+// `filter_deployed_members` and counted with the same `push_row_is_deliverable`. What is shared is
+// the member filter and the builder's row-global exclusions. What is NOT shared is the per-agent
+// OS-target and scope filters (a rule can pass here and still reach no agent in scope) and the
+// reads themselves: this is a separate read from the fan-out's, so a store change between the two
+// can still make them differ. A failed rule read is `Source::rules` (the deployed read is then NOT
+// attempted), a failed deployed read is `Source::deployed`, and unset sources are `Source::other`;
+// the caller refuses the push on any of them and never reads an unreadable set as empty.
 [[nodiscard]] std::expected<PushEffectiveSet, BundleLoadError>
 read_push_effective_set(const RuleRowsSource& list_rules, const DeployedIdsSource& deployed_ids);
 

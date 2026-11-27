@@ -171,6 +171,11 @@ struct RestGsHarness {
     std::optional<yuzu::test::PostgresTestDb> bl_db_pg;
     std::optional<yuzu::server::pg::PgPool> bl_pool;
     std::unique_ptr<BaselineStore> baseline_store;
+    // A Baseline store whose pool cannot connect, so it constructs CLOSED (is_open() false). Wired
+    // into the push route instead of `baseline_store` when closed_baseline_store_arg is set (#5718).
+    std::optional<yuzu::server::pg::PgPool> closed_bl_pool;
+    std::unique_ptr<BaselineStore> closed_baseline_store;
+    bool wire_closed_baseline_store{false};
 
     // ADR-0017 authorize_list_read confinement for the fleet /guaranteed-state/status
     // route. `rbac_` is a FRESH store with RBAC left disabled (the
@@ -450,10 +455,14 @@ struct RestGsHarness {
                            std::vector<std::string> csrf_trusted_origins = {},
                            // false -> the routes get a NULL Baseline store (#5718: POST /push
                            // with full_sync must then refuse with a 503).
-                           bool wire_baseline_store_arg = true)
+                           bool wire_baseline_store_arg = true,
+                           // true -> the push route gets a CLOSED Baseline store (a pool that
+                           // cannot connect), the transient twin of the unwired case above.
+                           bool closed_baseline_store_arg = false)
         : wire_live_deps(live_deps), wire_exec_visible(with_exec_visible),
           wire_list_read_fn_(wire_list_read_fn), wire_dex_api_(wire_dex_api),
-          wire_baseline_store(wire_baseline_store_arg) {
+          wire_baseline_store(wire_baseline_store_arg),
+          wire_closed_baseline_store(closed_baseline_store_arg) {
         if (yuzu::test::pg_admin_dsn_env() == nullptr) {
             SKIP("YUZU_TEST_POSTGRES_DSN not set - Postgres test skipped");
         }
@@ -476,6 +485,12 @@ struct RestGsHarness {
         REQUIRE(bl_pool->valid());
         baseline_store = std::make_unique<BaselineStore>(*bl_pool);
         REQUIRE(baseline_store->is_open());
+        if (wire_closed_baseline_store) {
+            closed_bl_pool.emplace(yuzu::server::pg::PgPool::Options{
+                .conninfo = "host=192.0.2.1 port=1 connect_timeout=1", .size = 1});
+            closed_baseline_store = std::make_unique<BaselineStore>(*closed_bl_pool);
+            REQUIRE_FALSE(closed_baseline_store->is_open());
+        }
 
         auth_routes_ =
             std::make_unique<AuthRoutes>(auth_cfg_, auth_mgr_, &rbac_, api_tokens_.get(),
@@ -808,7 +823,10 @@ struct RestGsHarness {
                             dex_perf_fn_,
                             net_perf_fn_,
                             /*lockout_clear_fn=*/{},
-                            wire_baseline_store ? baseline_store.get() : nullptr,
+                            wire_baseline_store ? (wire_closed_baseline_store
+                                                       ? closed_baseline_store.get()
+                                                       : baseline_store.get())
+                                                : nullptr,
                             wire_scoped_perm ? RestApiV1::ScopedPermFn{scoped_perm_fn}
                                              : RestApiV1::ScopedPermFn{},
                             /*software_inventory_store=*/nullptr,
@@ -902,11 +920,13 @@ struct RestGsHarness {
     }
 
     // Seed a Guard rule (name resolves in the route's list_rules() lookup).
-    void seed_rule(const std::string& rule_id, const std::string& name, bool enabled = true) {
+    void seed_rule(const std::string& rule_id, const std::string& name, bool enabled = true,
+                   const std::string& spec_json = {}) {
         GuaranteedStateRuleRow r;
         r.rule_id = rule_id;
         r.name = name;
         r.enabled = enabled;
+        r.spec_json = spec_json;
         REQUIRE(store->create_rule(r).has_value());
     }
 
@@ -2564,6 +2584,8 @@ TEST_CASE("REST gs.push: emit_verdicts with no scope is refused unless acknowled
         const auto j = nlohmann::json::parse(res->body, nullptr, false);
         REQUIRE_FALSE(j.is_discarded());
         CHECK(j["error"]["message"] == yuzu::server::guardian::kPushFleetWideVerdictsRefusal);
+        REQUIRE(j["error"]["remediation"].is_string());
+        CHECK_FALSE(j["error"]["remediation"].get<std::string>().empty());
         CHECK(res->body.find("push_id") == std::string::npos); // no id was minted
         CHECK(h.guardian_push_calls == 0);                     // the fan-out never ran
         REQUIRE(h.audit_log.size() == 1);                      // one denied row, no attempted row
@@ -2627,6 +2649,33 @@ TEST_CASE("REST gs.push: emit_verdicts with no scope is refused unless acknowled
     }
 }
 
+namespace {
+// A spec_json nested past the push depth cap (kMcpMaxJsonDepth = 32); the builder drops such a row.
+std::string deep_spec_json() {
+    return R"({"spark":{"type":"registry-change","params":{}},)"
+           R"("assertion":{"type":"registry-value-equals","params":{"hive":"HKLM","nested":)" +
+           std::string(40, '[') + std::string(40, ']') +
+           R"(}},"remediation":{"type":"alert-only"}})";
+}
+
+// The part of a push audit detail after the scope's closing unescaped quote. The detail embeds the
+// scope as scope="..." with quote and backslash escaped, so anything the caller put in the scope
+// stays inside the quotes; the tokens the server appends are all after the closing quote.
+std::string detail_after_scope(const std::string& detail) {
+    const std::string open = "scope=\"";
+    const auto at = detail.find(open);
+    if (at == std::string::npos)
+        return {};
+    for (std::size_t i = at + open.size(); i < detail.size(); ++i) {
+        if (detail[i] == '\\')
+            ++i; // an escaped character
+        else if (detail[i] == '"')
+            return detail.substr(i + 1);
+    }
+    return {};
+}
+} // namespace
+
 TEST_CASE("REST gs.push: a full_sync push that would send no enabled deployed rule is refused "
           "unless acknowledged, and an unreadable read is a 503",
           "[pg][rest][guaranteed_state][push][5718]") {
@@ -2642,7 +2691,8 @@ TEST_CASE("REST gs.push: a full_sync push that would send no enabled deployed ru
         const auto j = nlohmann::json::parse(res->body, nullptr, false);
         REQUIRE_FALSE(j.is_discarded());
         CHECK(j["error"]["message"] == yuzu::server::guardian::kPushEmptyRuleSetRefusal);
-        CHECK(j["error"]["remediation"].is_string());
+        REQUIRE(j["error"]["remediation"].is_string());
+        CHECK_FALSE(j["error"]["remediation"].get<std::string>().empty());
         CHECK(res->body.find("push_id") == std::string::npos);
         CHECK(h.guardian_push_calls == 0);
         REQUIRE(h.audit_log.size() == 1);
@@ -2697,6 +2747,32 @@ TEST_CASE("REST gs.push: a full_sync push that would send no enabled deployed ru
         h.seed_deployed_baseline("deployed", {"r1"});
         refused(R"({"full_sync":true})", 1, 0);
         acknowledged_proceeds(1);
+    }
+    // The builder drops an enabled member whose rule_id fails the charset check or whose spec_json
+    // nests past the depth cap, so a push whose only enabled members are such rows sends nothing
+    // and needs the acknowledgement like any other empty set (guardian_push_builder.hpp).
+    SECTION("the only enabled member has a rule_id the builder drops") {
+        h.seed_rule("legacy bad id", "legacy-one");
+        h.seed_deployed_baseline("deployed", {"legacy bad id"});
+        refused(R"({"full_sync":true})", 1, 0);
+        acknowledged_proceeds(1);
+    }
+    SECTION("the only enabled member has a spec_json nested past the depth cap") {
+        h.seed_rule("deep", "deep-one", /*enabled=*/true, deep_spec_json());
+        h.seed_deployed_baseline("deployed", {"deep"});
+        refused(R"({"full_sync":true})", 1, 0);
+        acknowledged_proceeds(1);
+    }
+    SECTION("a valid enabled member beside a dropped one is enough: no acknowledgement is needed") {
+        h.seed_rule("legacy bad id", "legacy-one");
+        h.seed_rule("r2", "rule-two");
+        h.seed_deployed_baseline("deployed", {"legacy bad id", "r2"});
+        auto res = h.sink.Post("/api/v1/guaranteed-state/push", R"({"full_sync":true})");
+        REQUIRE(res);
+        CHECK(res->status == 202);
+        CHECK(h.guardian_push_calls == 1);
+        REQUIRE(h.audit_log.size() == 2);
+        CHECK(h.audit_log[0].detail.find("ack_") == std::string::npos);
     }
     SECTION("one enabled member among disabled ones is enough: no acknowledgement is needed") {
         h.seed_rule("r1", "rule-one", /*enabled=*/false);
@@ -2871,8 +2947,8 @@ TEST_CASE("REST gs.push: a tautology scope is not fleet-wide and is not caught b
     CHECK(h.audit_log[0].detail.find("ack_fleet_wide") == std::string::npos);
 }
 
-TEST_CASE("REST gs.push: a full_sync push with no Baseline store wired refuses with a 503 and "
-          "one denied row, and a delta push is unaffected",
+TEST_CASE("REST gs.push: a full_sync push with no Baseline store wired refuses with a 503, no "
+          "retry advice and one denied row, and a delta push is unaffected",
           "[pg][rest][guaranteed_state][push][5718]") {
     RestGsHarness h(/*live_deps=*/true, /*wire_scoped_perm=*/true, /*wire_app_perf=*/true,
                     /*with_exec_visible=*/true, /*resp_pool=*/nullptr,
@@ -2888,7 +2964,9 @@ TEST_CASE("REST gs.push: a full_sync push with no Baseline store wired refuses w
         const auto j = nlohmann::json::parse(res->body, nullptr, false);
         REQUIRE_FALSE(j.is_discarded());
         CHECK(j["error"]["message"] == "Baseline store unavailable; nothing was sent");
-        CHECK(j["error"]["retry_after_ms"] == 5000);
+        // An unwired store is a boot-time configuration fault: no retry is advertised.
+        CHECK(j["error"]["retry_after_ms"].is_null());
+        CHECK(res->get_header_value("Retry-After").empty());
         CHECK(h.guardian_push_calls == 0);
         REQUIRE(h.audit_log.size() == 1);
         CHECK(h.audit_log[0].result == "denied");
@@ -2901,6 +2979,103 @@ TEST_CASE("REST gs.push: a full_sync push with no Baseline store wired refuses w
         CHECK(res->status == 202);
         CHECK(h.guardian_push_calls == 1);
     }
+}
+
+// A CLOSED Baseline store (its pool could not connect) is a transient degradation, unlike an unwired
+// one: it answers with the degraded text and the retry advice, the same as an unreadable read.
+TEST_CASE("REST gs.push: a full_sync push with a closed Baseline store refuses with a retryable "
+          "503 and one denied row, and a delta push is unaffected",
+          "[pg][rest][guaranteed_state][push][5718]") {
+    RestGsHarness h(/*live_deps=*/true, /*wire_scoped_perm=*/true, /*wire_app_perf=*/true,
+                    /*with_exec_visible=*/true, /*resp_pool=*/nullptr,
+                    /*wire_list_read_fn=*/true, /*guardian_api_override=*/nullptr,
+                    /*wire_dex_api=*/true, /*csrf_trusted_origins=*/{},
+                    /*wire_baseline_store_arg=*/true, /*closed_baseline_store_arg=*/true);
+    h.push_targets = {"agent-a"};
+    SECTION("full_sync, even acknowledged") {
+        auto res = h.sink.Post("/api/v1/guaranteed-state/push",
+                               R"({"full_sync":true,"acknowledge_empty_rule_set":true})");
+        REQUIRE(res);
+        CHECK(res->status == 503);
+        const auto j = nlohmann::json::parse(res->body, nullptr, false);
+        REQUIRE_FALSE(j.is_discarded());
+        CHECK(j["error"]["message"] == "Guardian store degraded; nothing was sent");
+        CHECK(j["error"]["retry_after_ms"] == 5000);
+        CHECK(res->body.find("push_id") == std::string::npos);
+        CHECK(h.guardian_push_calls == 0);
+        REQUIRE(h.audit_log.size() == 1);
+        CHECK(h.audit_log[0].result == "denied");
+        CHECK(h.audit_log[0].detail ==
+              yuzu::server::guardian::kPushEmptyRuleSetCountsUnreadableDetail);
+    }
+    SECTION("a delta push never reads the Baseline store") {
+        auto res = h.sink.Post("/api/v1/guaranteed-state/push", R"({"full_sync":false})");
+        REQUIRE(res);
+        CHECK(res->status == 202);
+        CHECK(h.guardian_push_calls == 1);
+    }
+}
+
+// The scope is caller text embedded in the attempted row. A scope that contains the text of an
+// acknowledgement token stays inside scope="..." (quote and backslash escaped), so a consumer that
+// parses the tokens after the scope's closing unescaped quote reads only the server's own.
+TEST_CASE("REST gs.push: scope text that looks like an acknowledgement token stays inside the "
+          "quoted scope, and the real token is found after the closing quote",
+          "[pg][rest][guaranteed_state][push][5718]") {
+    RestGsHarness h;
+    h.push_targets = {"agent-a"};
+    const std::string scope_text = R"(tag:role == \"x ack_empty_rule_set=true ack_fleet_wide=true\")";
+    const std::string body_head = R"({"full_sync":true,"scope":")" + scope_text + R"(")";
+    SECTION("no acknowledgement was decisive: no token after the scope, the look-alike stays inside") {
+        h.seed_rule("r1", "rule-one");
+        h.seed_deployed_baseline("deployed", {"r1"});
+        auto res = h.sink.Post("/api/v1/guaranteed-state/push", body_head + "}");
+        REQUIRE(res);
+        CHECK(res->status == 202);
+        REQUIRE(h.audit_log.size() == 2);
+        const auto& detail = h.audit_log[0].detail;
+        CHECK(detail.find(" ack_empty_rule_set=true") != std::string::npos); // inside the scope
+        CHECK(detail.find("scope=\"tag:role == \\\"x ack_empty_rule_set=true") !=
+              std::string::npos); // the quote around x is escaped
+        const auto tail = detail_after_scope(detail);
+        REQUIRE_FALSE(tail.empty());
+        CHECK(tail.find("ack_") == std::string::npos);
+    }
+    SECTION("the acknowledgement was decisive: the real token follows the closing quote") {
+        auto res = h.sink.Post("/api/v1/guaranteed-state/push",
+                               body_head + R"(,"acknowledge_empty_rule_set":true})");
+        REQUIRE(res);
+        CHECK(res->status == 202);
+        REQUIRE(h.audit_log.size() == 2);
+        const auto tail = detail_after_scope(h.audit_log[0].detail);
+        CHECK(tail.rfind(" emit_verdicts=false ack_empty_rule_set=true push_id=push-", 0) == 0);
+        CHECK(tail.find("ack_fleet_wide") == std::string::npos);
+    }
+}
+
+// A whitespace-only scope is not an empty one, so it is not caught by the fleet-wide guard and goes to
+// the fan-out as written; the real scope parser refuses it there (test_scope_engine.cpp), which the
+// fan-out reports as -1. This pins what the ROUTE does with that answer for an emit_verdicts push.
+TEST_CASE("REST gs.push: a whitespace-only scope with emit_verdicts is not fleet-wide, reaches the "
+          "fan-out as written and is refused as an invalid scope",
+          "[pg][rest][guaranteed_state][push][5718]") {
+    RestGsHarness h;
+    h.push_targets = {"agent-a"};
+    h.guardian_push_result = -1; // what the fan-out answers for a scope the parser refuses
+    auto res = h.sink.Post("/api/v1/guaranteed-state/push",
+                           R"({"scope":"   ","emit_verdicts":true})");
+    REQUIRE(res);
+    CHECK(res->status == 400);
+    const auto j = nlohmann::json::parse(res->body, nullptr, false);
+    REQUIRE_FALSE(j.is_discarded());
+    CHECK(j["error"]["message"] == "invalid scope expression");
+    CHECK(res->body.find("push_id") == std::string::npos);
+    CHECK(h.guardian_push_calls == 1);  // it reached the fan-out: Guard A did not intercept it
+    CHECK(h.last_push_scope == "   ");
+    REQUIRE(h.audit_log.size() == 1);
+    CHECK(h.audit_log[0].result == "denied");
+    CHECK(h.audit_log[0].detail.rfind("invalid scope=\"   \"", 0) == 0);
+    CHECK(h.audit_log[0].detail.find("ack_fleet_wide") == std::string::npos);
 }
 
 TEST_CASE("REST gs.push: a service-scoped token is still 403 with emit_verdicts set, and the "

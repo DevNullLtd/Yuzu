@@ -2114,30 +2114,42 @@ std::size_t BaselineStore::drop_stray_members() {
 # The #5718 push-intent test seam. `ScopedPushIntentFaultForTest` makes mint_push_id and
 # push_targets_digest answer nullopt for the whole process, so a production file that constructed one
 # would turn every operator push into a refusal. It is declared in guardian_push_intent.hpp, defined
-# in guardian_push_builder.cpp and constructed only from tests/; no other file under server/core/src
-# may name it (comments aside).
+# in guardian_push_builder.cpp and constructed only from tests/. Every file under server/core/src (any
+# depth; .hpp .cpp .h .cc) is scanned; code that names it is flagged (comments are removed by lex()).
+# In the two home files only the declaration (the class body, in the header) and the two
+# `ScopedPushIntentFaultForTest::` definitions (constructor and destructor, in the .cpp) are allowed:
+# any other use there, including a production call inside guardian_push_builder.cpp, is flagged too.
 PUSH_SEAM_NAME = "ScopedPushIntentFaultForTest"
-PUSH_SEAM_HOMES = frozenset({"guardian_push_intent.hpp", "guardian_push_builder.cpp"})
+PUSH_SEAM_HEADER = "guardian_push_intent.hpp"
+PUSH_SEAM_DEFINITION = "guardian_push_builder.cpp"
 SERVER_SRC_DIR = ROOT / "server" / "core" / "src"
+_SEAM_RE = r"\b" + PUSH_SEAM_NAME + r"\b"
+_SEAM_CLASS_BODY = re.compile(r"class " + PUSH_SEAM_NAME + r" \{.*?\};")
+_SEAM_DEFINITIONS = re.compile(PUSH_SEAM_NAME + r"\s*::\s*~?\s*" + PUSH_SEAM_NAME + r"\s*\(")
 
 
 def push_seam_problems(sources):
-    """`sources` maps a file name under server/core/src to its text. Names every file, other than the
-    two that declare and define the seam, whose code mentions it (comments are removed by lex(); a
-    string literal is kept, so naming the seam in one is flagged too)."""
+    """`sources` maps a path relative to server/core/src (posix separators) to its text. Names every
+    file whose code mentions the seam, except for the allowed declaration in guardian_push_intent.hpp
+    and the two definitions in guardian_push_builder.cpp (a string literal is kept by lex(), so naming
+    the seam in one is flagged too)."""
     found = []
     for name, text in sorted(sources.items()):
-        if name in PUSH_SEAM_HOMES:
-            continue
-        if re.search(r"\b" + PUSH_SEAM_NAME + r"\b", lex(text)):
-            found.append(f"{name} names {PUSH_SEAM_NAME}: the push-intent fault seam is test-only and "
-                         "must be constructed only from tests/")
+        code = lex(text)
+        if name == PUSH_SEAM_HEADER:
+            code = _SEAM_CLASS_BODY.sub(" ", code)
+        elif name == PUSH_SEAM_DEFINITION:
+            code = _SEAM_DEFINITIONS.sub(" ", code)
+        if re.search(_SEAM_RE, code):
+            found.append(f"{name} names {PUSH_SEAM_NAME} outside its declaration and definitions: the "
+                         "push-intent fault seam is test-only and must be constructed only from tests/")
     return found
 
 
 def _read_server_sources():
-    return {p.name: p.read_text(encoding="utf-8", errors="replace")
-            for p in sorted(SERVER_SRC_DIR.glob("*.[ch]pp"))}
+    return {p.relative_to(SERVER_SRC_DIR).as_posix(): p.read_text(encoding="utf-8", errors="replace")
+            for ext in ("*.hpp", "*.cpp", "*.h", "*.cc")
+            for p in sorted(SERVER_SRC_DIR.rglob(ext))}
 
 
 # The sweep over every server.cpp wiring mutation costs most of the run (about 16 s of 23 on a
@@ -2328,16 +2340,27 @@ class GuardianReconcileWiringLexical(unittest.TestCase):
 
     def test_push_intent_fault_seam_is_not_named_in_production_code(self):
         sources = _read_server_sources()
-        self.assertIn("guardian_push_intent.hpp", sources, "the seam's home file moved")
-        self.assertIn(PUSH_SEAM_NAME, sources["guardian_push_intent.hpp"], "the seam is gone: update the gate")
+        self.assertIn(PUSH_SEAM_HEADER, sources, "the seam's home file moved")
+        self.assertIn(PUSH_SEAM_DEFINITION, sources, "the seam's definition file moved")
+        self.assertIn(PUSH_SEAM_NAME, sources[PUSH_SEAM_HEADER], "the seam is gone: update the gate")
+        self.assertIn(PUSH_SEAM_NAME + "::", sources[PUSH_SEAM_DEFINITION], "the seam definitions moved")
+        # The scan reaches nested directories: it finds a file below the top level.
+        self.assertTrue(any("/" in n for n in sources), "the scan did not recurse")
         self._check_clean(push_seam_problems(sources))
 
     def test_push_intent_fault_seam_tripwire_catches_a_production_use(self):
-        base = {"guardian_push_intent.hpp": "class ScopedPushIntentFaultForTest {};\n",
-                "guardian_push_builder.cpp": "ScopedPushIntentFaultForTest::ScopedPushIntentFaultForTest() {}\n",
+        base = {PUSH_SEAM_HEADER: "class ScopedPushIntentFaultForTest {\npublic:\n"
+                                  "  ScopedPushIntentFaultForTest(bool a, bool b);\n"
+                                  "  ~ScopedPushIntentFaultForTest();\n"
+                                  "  ScopedPushIntentFaultForTest(const ScopedPushIntentFaultForTest&) = delete;\n"
+                                  "private:\n  bool prev_;\n};\n",
+                PUSH_SEAM_DEFINITION: "// comment names ScopedPushIntentFaultForTest\n"
+                                      "ScopedPushIntentFaultForTest::ScopedPushIntentFaultForTest(bool a, bool b) {}\n"
+                                      "ScopedPushIntentFaultForTest::~ScopedPushIntentFaultForTest() {}\n"
+                                      "int build() { return 0; }\n",
                 "rest_api_v1.cpp": "// a comment may name ScopedPushIntentFaultForTest\nint x;\n",
                 "mcp_server.cpp": "/* block comment: ScopedPushIntentFaultForTest */\nint y;\n"}
-        self.assertEqual(push_seam_problems(base), [])  # the two home files and comments are fine
+        self.assertEqual(push_seam_problems(base), [])  # the declaration, the two definitions and comments are fine
         for name, mutate in (
             ("a production file constructs it",
              lambda b: {**b, "server.cpp": "void f() { yuzu::server::guardian::ScopedPushIntentFaultForTest g(true, true); }\n"}),
@@ -2347,6 +2370,16 @@ class GuardianReconcileWiringLexical(unittest.TestCase):
              lambda b: {**b, "mcp_server.cpp": b["mcp_server.cpp"] + "/* c */ ScopedPushIntentFaultForTest g(false, true);\n"}),
             ("a string literal naming it is flagged too",
              lambda b: {**b, "agent_registry.cpp": 'const char* s = "ScopedPushIntentFaultForTest";\n'}),
+            ("a nested path is scanned",
+             lambda b: {**b, "capability_decls/x.hpp": "inline void h() { ScopedPushIntentFaultForTest g(true, true); }\n"}),
+            ("a .cc file is scanned",
+             lambda b: {**b, "extra.cc": "void f() { ScopedPushIntentFaultForTest g(true, true); }\n"}),
+            ("a production use inside the definition file is flagged",
+             lambda b: {**b, PUSH_SEAM_DEFINITION: b[PUSH_SEAM_DEFINITION] +
+                        "void push() { ScopedPushIntentFaultForTest g(true, true); }\n"}),
+            ("a use after the class in the declaring header is flagged",
+             lambda b: {**b, PUSH_SEAM_HEADER: b[PUSH_SEAM_HEADER] +
+                        "inline void h() { ScopedPushIntentFaultForTest g(true, true); }\n"}),
         ):
             with self.subTest(mutation=name):
                 got = push_seam_problems(mutate(base))
