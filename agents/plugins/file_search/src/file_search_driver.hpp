@@ -194,6 +194,9 @@ struct WorkInput {
     bool check_root{false};
     Os os{Os::linux_os};
     DoneFlag done;
+    // Both flags below are read and written in the default, sequentially consistent order on purpose: the worker
+    // lowers in_load_call then reads given_up, the pool thread raises given_up then reads in_load_call, and a
+    // weaker order lets both read the old value (a blocked load recorded for a worker that goes on to its leg).
     // Up for the whole load check before the search, its measuring window included, and during each later read.
     std::shared_ptr<std::atomic<bool>> in_load_call;
     // Raised by the pool thread when the bound passed: nobody reads this result.
@@ -207,10 +210,11 @@ struct LowerOnExit {
 };
 
 /// Raises a flag for the scope and puts it back as it was found, by exception too.
+/// Sequentially consistent on purpose: see the two flags of WorkInput.
 struct RaiseInScope {
     std::atomic<bool>& flag;
-    const bool was{flag.exchange(true, std::memory_order_acq_rel)};
-    ~RaiseInScope() { flag.store(was, std::memory_order_release); }
+    const bool was{flag.exchange(true)};
+    ~RaiseInScope() { flag.store(was); }
 };
 
 struct DoneOnExit {
@@ -280,7 +284,7 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
             refused = load.precheck(in.sleep);
         }
         out.load = load.report(); // so every later return, a refused root included, carries it
-        if (refused || in.given_up->load(std::memory_order_acquire))
+        if (refused || in.given_up->load())
             return out;
         const UnitLeg leg = in.make_leg(in.unit);
         if (in.check_root) {
@@ -387,7 +391,7 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
         // and every listing.
         const std::function<bool()> rows_full = [&] {
             return !budget.fits(2 * kMaxMatchRowBytes, 0) || (in.stop && in.stop()) || gov.yield_due() ||
-                   in.given_up->load(std::memory_order_acquire);
+                   in.given_up->load();
         };
 
         out.walk = ci::walk_ordered(in.walk_root, in.resume, in.walk, ops, gov.deadline(), visit,
@@ -456,7 +460,7 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
         return bare(Status::busy, to_token(Fault::busy));
     const driver_detail::LowerOnExit slot_guard{b.slot};
 
-    // 3. workers that have returned are forgotten; two still blocked mean no room for a third
+    // 3. workers that have returned are forgotten; two still blocked in volumes mean no room for a third
     b.state.drop_finished();
     if (b.state.abandoned_full())
         return bare(Status::busy, to_token(Fault::busy));
@@ -647,8 +651,8 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
     }
     if (ran.status == RunStatus::timed_out) {
         counters.timed_out = 1;
-        given_up->store(true, std::memory_order_release);
-        out.load_blocked = in_load_call->load(std::memory_order_acquire);
+        given_up->store(true);
+        out.load_blocked = in_load_call->load();
         if (out.load_blocked)
             b.state.add_blocked_load(done); // not the volume's fault: no volume is recorded
         else

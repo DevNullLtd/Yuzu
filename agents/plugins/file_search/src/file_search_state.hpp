@@ -1,19 +1,19 @@
 /**
  * file_search_state.hpp -- the in-memory state of the on-demand file search: which volumes an abandoned
- * worker is still blocked in, whether one was given up on in its device load check, how many times one cursor has
- * stalled, and which device load signals were busy at the last judgement. Pure: STL only; nothing durable lives
- * here, nothing is serialised and no clock is read.
+ * worker is still blocked in, whether one was given up on in its device load check or a load read, how many
+ * times one cursor has stalled, and which device load signals were busy at the last judgement. Pure: STL only;
+ * nothing durable lives here, nothing is serialised and no clock is read.
  *
  * THE AGENT KEEPS NO STATE ACROSS A RESTART. An agent restart forgets both tables: a volume that is still
  * dead costs the next slice one more timeout and one more abandoned worker, and a stall count starts at
  * zero again (bounded by the slice maximum). That is the whole recovery story, and no write-ahead marker,
  * boot id or stored record exists to make it better.
  *
- * STALLED VOLUME. A slice that times out with its worker outside its load check leaves that thread blocked in
- * one volume. The pool thread records {volume key, the worker's own done flag}; a volume reads stalled while
- * any recorded worker for it has not set its flag. When the worker returns it sets only that flag, the next
- * slice drops the entry and the volume is searched again. At most kMaxAbandoned workers are recorded: with
- * that many still blocked every search answers busy until one returns.
+ * STALLED VOLUME. A slice that times out with its worker outside its load check and its load reads leaves that
+ * thread blocked in one volume. The pool thread records {volume key, the worker's own done flag}; a volume
+ * reads stalled while any recorded worker for it has not set its flag. When the worker returns it sets only
+ * that flag, the next slice drops the entry and the volume is searched again. At most kMaxAbandoned workers are
+ * recorded: with that many still blocked every search answers busy until one returns.
  *
  * BLOCKED LOAD READ. A slice that times out while its worker is in the load check before the search (the
  * measuring window included) or inside a later load read says nothing about the volume. The pool thread records
@@ -109,7 +109,8 @@ struct Lineage {
 
 class SearchState {
 public:
-    /// Forgets every abandoned worker that has returned, the one recorded for its load check included.
+    /// Forgets every abandoned worker that has returned, the one recorded for its load check or a load read
+    /// included.
     void drop_finished() {
         std::erase_if(abandoned_, [](const Abandoned& a) { return a.done->load(std::memory_order_acquire); });
         if (blocked_load_ && blocked_load_->load(std::memory_order_acquire))
