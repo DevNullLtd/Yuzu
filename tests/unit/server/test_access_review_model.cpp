@@ -51,6 +51,7 @@
 #include "access_review_model.hpp"
 
 #include "engine_principal_store.hpp"
+#include "management_group_store.hpp"
 #include "rbac_store.hpp"
 
 #include "pg/pg_pool.hpp"
@@ -75,6 +76,8 @@ using yuzu::server::build_access_review;
 using yuzu::server::EnginePrincipalStore;
 using yuzu::server::freeze_population;
 using yuzu::server::kSnapshotOwnerKey;
+using yuzu::server::ManagementGroup;
+using yuzu::server::ManagementGroupStore;
 using yuzu::server::Permission;
 using yuzu::server::PrincipalRole;
 using yuzu::server::RbacGroup;
@@ -114,6 +117,13 @@ void setup_access_review_model_rbac_tpl(const std::string& dsn) {
     if (!store.is_open())
         throw std::runtime_error(
             "access_review model template: rbac store failed to migrate/seed");
+    // The management-group role table lives in the SAME database as the RBAC grant table (the
+    // production shape: every store shares one pool). The engine database stays separate, so
+    // the R1 drop fixture below still works.
+    ManagementGroupStore groups{pool};
+    if (!groups.is_open())
+        throw std::runtime_error(
+            "access_review model template: management group store failed to migrate");
 }
 
 yuzu::test::PgTestTemplate access_review_model_rbac_tpl{"accrevrbac",
@@ -131,6 +141,7 @@ struct ModelHarness {
     std::optional<yuzu::test::PostgresTestDb> rbac_db;
     std::optional<PgPool> rbac_pool;
     std::unique_ptr<RbacStore> rbac;
+    std::unique_ptr<ManagementGroupStore> groups; ///< same database as `rbac` (see the template)
 
     std::optional<yuzu::test::PostgresTestDb> engine_db;
     std::optional<PgPool> engine_pool;
@@ -150,6 +161,8 @@ struct ModelHarness {
         REQUIRE(rbac_pool->valid());
         rbac = std::make_unique<RbacStore>(*rbac_pool);
         REQUIRE(rbac->is_open());
+        groups = std::make_unique<ManagementGroupStore>(*rbac_pool);
+        REQUIRE(groups->is_open());
 
         engine_db.emplace(access_review_model_eps_tpl);
         REQUIRE(engine_db->available());
@@ -933,4 +946,28 @@ TEST_CASE("scope_kind and the scope id bound are one definition for every surfac
     CHECK_FALSE(attest_grant_fields_within_bounds("user", "alice", "Admin",
                                                   std::string_view("g\0", 2)));
     CHECK_FALSE(attest_grant_fields_within_bounds(std::string_view("al\0ice", 6), "x", "Admin", ""));
+}
+
+// ── #6969 B1: a management-group role grant is not in the export (characterisation) ──────────
+
+// CHARACTERISATION of the defect the next commits fix: `build_access_review` reads
+// `rbac_store.principal_roles` only, so a principal whose ONLY grant is a role on a management
+// group is absent from the export. Pinned first so the fix commit visibly flips it.
+TEST_CASE("build_access_review: a user holding a role only through a management group is absent "
+          "(#6969 characterisation, flipped by the fix)",
+          "[access_review][model][pg][6969]") {
+    ModelHarness h;
+    REQUIRE(h.rbac->create_role({.name = "GroupOnlyRole", .description = "d"}).has_value());
+    h.add_user("gina");
+
+    ManagementGroup g;
+    g.name = "Branch Offices";
+    g.created_by = "test";
+    auto gid = h.groups->create_group(g);
+    REQUIRE(gid.has_value());
+    REQUIRE(h.groups->assign_role({*gid, "user", "gina", "GroupOnlyRole"}).has_value());
+
+    auto result = build_access_review(h.auth_db.get(), h.rbac.get(), h.engines.get(), nullptr, nullptr);
+    REQUIRE(result.has_value());
+    CHECK(h.find(*result, "user", "gina") == nullptr); // the defect
 }
