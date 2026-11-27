@@ -65,9 +65,10 @@ that header.
   (the `command_capability.hpp` ExecuteGate precedent): all FencedLeaderOnly and
   DisabledUntilFixed passes (incl. the concurrency reconciler), plus the load-bearing
   ReplicaSafe ones (the event-outbox poll, the one-shot typed-source purge
-  `inventory_store.purge_typed_sources` (2a-1b), the five retention prunes (incl.
-  `offline_endpoint_store.run_retention_prune`, #5678, and
-  `software_inventory_store.run_retention_prune_changes`, SAM-14), the app_perf rollup upsert,
+  `inventory_store.purge_typed_sources` (2a-1b), the six retention prunes (incl.
+  `offline_endpoint_store.run_retention_prune`, #5678,
+  `software_inventory_store.run_retention_prune_changes`, SAM-14, and
+  `device_inventory_store.run_retention_prune_removals`, #8842), the app_perf rollup upsert,
   and the must-run-per-replica / shared-PG-writing passes the sweep added: cert reloader, catalogue rollup, software-title normalisation (`software_normalization_job.run_tick`), provisional-MFA cleanup, OTA watchdog, MCP
   projector, MCP bridge sweep + session gc, the Guardian reconcile claim sweep
   `guardian_reconcile_gate.sweep` (#5513), store-worker delivery pools, the HA WS-8
@@ -91,7 +92,9 @@ SINGLE-WRITER-safe, reading Postgres `now()` in-SQL (the shared clock). A fourth
 `preflight_runner_thread_` (keyed on the PG-authored `last_seen_at`). A fifth,
 `software_inventory_store.run_retention_prune_changes` (SAM-14), adopts it on the same thread
 (keyed on the replica-stamped `observed_at`; the register row records why that clock split is
-accepted). The
+accepted). A sixth,
+`device_inventory_store.run_retention_prune_removals` (#8842), adopts it on the same thread (keyed on the
+database-stamped `removed_at`, 90 days, Decline; it also advances the removals feed's `complete_since`). The
 `concurrency_claims` reconciler gained the same advisory lock, but **not** the shared
 clock — its clock authority stays replica-local and its part-3 sanitiser is
 floors-only, so it is **DisabledUntilFixed**, not ReplicaSafe, until the
