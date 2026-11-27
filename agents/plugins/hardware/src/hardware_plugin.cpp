@@ -23,7 +23,7 @@
 
 #include <yuzu/plugin.hpp>
 
-#include "hardware_estate_emit.hpp"     // result_code_for (typed status for a failed WMI query)
+#include "hardware_estate_emit.hpp"    // report_wmi_failure (typed status for a failed WMI query)
 #include "hardware_estate_legs.hpp"    // chassis/baseboard/swap/machine_id Kind
 #include "hardware_estate_parsers.hpp"  // pure field hygiene shared by every OS leg
 #include "hardware_estate_win.hpp"      // run_windows (Windows builds only)
@@ -36,6 +36,7 @@
 #include <atomic>
 #include <cstdint>
 #include <exception>
+#include <expected>
 #include <format>
 #include <map>
 #include <optional>
@@ -170,6 +171,8 @@ std::string io_registry_cf_string(io_object_t entry, CFStringRef key) {
 // the whole enumeration, and the row count (BoundedQueryOptions defaults).
 namespace wmi = yuzu::shared::wmi;
 
+using yuzu::hardware::estate::report_wmi_failure;
+using yuzu::hardware::estate::WmiFailure;
 using yuzu::hardware::wmi_rows::wmi_row_has;
 using yuzu::hardware::wmi_rows::wmi_row_string;
 using yuzu::hardware::wmi_rows::wmi_row_uint32;
@@ -207,13 +210,6 @@ using yuzu::hardware::wmi_rows::wmi_row_uint64;
 // do_disks/do_system) still discards it exactly as before; only do_drivers
 // below reads it, because it is the one action whose result set can
 // realistically exceed the row cap on a host with many installed drivers.
-// What a FAILED query left behind, so a caller can tell it from a genuinely empty result and classify
-// it with the stage-aware WMI classifier (which needs the real rows_before_error, not 0).
-struct WmiFailure {
-    std::string error;                 // empty = the query did not fail
-    std::size_t rows_before_error = 0; // rows the helper had yielded when it failed
-};
-
 template <typename Fn> bool wmi_query(const wchar_t* wql, Fn&& fn, WmiFailure* failure_out = nullptr) {
     auto result = wmi::run_bounded_wmi_query(L"ROOT\\CIMV2", wql);
     if (result.error) {
@@ -239,22 +235,6 @@ template <typename Fn> bool wmi_query(const wchar_t* wql, Fn&& fn, WmiFailure* f
     for (const auto& row : result.rows)
         fn(row);
     return result.truncated;
-}
-
-// A sentinel row (`cpu|0|unknown|...`, `dimm|unknown|0|...`, `disk|0|unknown|...`) is written both
-// when the WMI query FAILED and when it genuinely returned nothing. Without a typed status the
-// failed case is indistinguishable downstream and the device record would read it as an `ok`
-// section. So when the query itself failed, declare it (unavailable / permission_denied /
-// constrained, with the cause), through the same host-tested mapping the estate actions use. A
-// genuinely empty result stays undeclared, exactly as before.
-void report_wmi_failure(yuzu::CommandContext& ctx, std::string_view wmi_class, const WmiFailure& failure) {
-    if (failure.error.empty())
-        return;
-    const auto rep = yuzu::hardware::estate::wmi_failure_report(wmi_class, failure.error,
-                                                                failure.rows_before_error);
-    const auto rc = yuzu::hardware::estate::result_code_for(rep.outcome);
-    ctx.set_result_status(rc.status, rc.completeness,
-                          rc.carries_token ? std::string_view{rep.token} : std::string_view{});
 }
 #endif
 
@@ -689,11 +669,11 @@ std::optional<windisk::DiskIdentity> read_drive_identity(std::uint32_t index) {
     return windisk::DiskIdentity{static_cast<std::uint32_t>(id->bus_type), id->seek_penalty};
 }
 
-// The Win32_DiskDrive rows `wql` selects (a property it leaves out reads empty); nullopt when the
-// query failed, with the cause in `failure`.
-std::optional<std::vector<windisk::WmiDisk>> read_wmi_disks(const wchar_t* wql,
-                                                            WmiFailure& failure) {
+// The Win32_DiskDrive rows `wql` selects (a property it leaves out reads empty), or what the failed
+// query left behind.
+std::expected<std::vector<windisk::WmiDisk>, WmiFailure> read_wmi_disks(const wchar_t* wql) {
     std::vector<windisk::WmiDisk> disks;
+    WmiFailure failure;
     wmi_query(
         wql,
         [&](const wmi::WmiRow& row) {
@@ -707,7 +687,7 @@ std::optional<std::vector<windisk::WmiDisk>> read_wmi_disks(const wchar_t* wql,
         },
         &failure);
     if (!failure.error.empty())
-        return std::nullopt;
+        return std::unexpected(std::move(failure));
     return disks;
 }
 
@@ -803,21 +783,15 @@ int do_disks(yuzu::CommandContext& ctx) {
 
 #elif defined(_WIN32)
     // A failed first query keeps no row and falls through to the sentinel row, with its status.
-    WmiFailure first_failure;
-    const auto disks =
-        read_wmi_disks(L"SELECT Index, Model, Size, MediaType, PNPDeviceID FROM Win32_DiskDrive",
-                       first_failure)
-            .value_or(std::vector<windisk::WmiDisk>{});
+    const auto first =
+        read_wmi_disks(L"SELECT Index, Model, Size, MediaType, PNPDeviceID FROM Win32_DiskDrive");
     static std::atomic<bool> probe_in_flight{false};
     windisk::emit_disks(
-        ctx, disks, probe_in_flight, pin_plugin_module(),
+        ctx, first.value_or(std::vector<windisk::WmiDisk>{}), probe_in_flight, pin_plugin_module(),
         static_cast<std::uint32_t>(yuzu::win::kMaxPhysicalDrives), std::chrono::seconds{5},
         read_drive_identity,
-        [] {
-            WmiFailure unused; // emit_disks reports a failed re-read as probe_unverified
-            return read_wmi_disks(L"SELECT Index, PNPDeviceID FROM Win32_DiskDrive", unused);
-        },
-        [&] { report_wmi_failure(ctx, "disks", first_failure); });
+        [] { return read_wmi_disks(L"SELECT Index, PNPDeviceID FROM Win32_DiskDrive"); },
+        first ? WmiFailure{} : first.error());
 
 #else
     ctx.write_output("disk|0|unknown|0|unknown|unknown");

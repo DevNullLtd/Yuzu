@@ -5,11 +5,13 @@
  * never from the WMI storage-stack label, which reads SCSI for an NVMe drive. This header turns the
  * raw facts into row tokens, runs the bounded drive probe with the device read injected, and writes
  * the answer (rows and typed status) to the command context; it takes integers, so every host's
- * unit suite compiles and tests it. hardware_plugin.cpp supplies the WMI rows (twice), the first
- * query's failure report, the read and the module pin, and static_asserts the integers against the
- * SDK's STORAGE_BUS_TYPE.
+ * unit suite compiles and tests it. hardware_plugin.cpp supplies the WMI rows (twice), what a
+ * failed first query left behind, the read and the module pin, and static_asserts the integers
+ * against the SDK's STORAGE_BUS_TYPE.
  */
 #pragma once
+
+#include "hardware_estate_emit.hpp" // WmiFailure, report_wmi_failure
 
 #include <bounded_wait.hpp>
 
@@ -152,22 +154,23 @@ struct WmiDisk {
 
 /// The whole answer of one `disks` call: the sentinel row when WMI gave none, otherwise the bounded
 /// drive probe, the re-check of its answers, the typed status when either did not complete, and one
-/// row per disk. With the sentinel row, `report_query_failure()` declares the typed status of a
-/// first query that failed; for one that succeeded with no row it declares nothing.
+/// row per disk. With the sentinel row, a first query that failed (`query_failure`) has its typed
+/// status declared; for one that succeeded with no row, `query_failure` is empty and nothing is.
 ///
 /// The probe opens a drive by number, and a number can pass to another drive after the WMI row was
-/// read. So when the probe kept any answer, `reread()` reads index and PNPDeviceID again (nullopt:
-/// that read failed), and an answer is kept only while its number still holds the same, non-empty id.
-template <class ReadDrive, class Reread, class ReportFailure>
+/// read. So when the probe kept any answer, `reread()` reads index and PNPDeviceID again, and an
+/// answer is kept only while its number still holds the same, non-empty id. No value from
+/// `reread()` means that read failed.
+template <class ReadDrive, class Reread>
 void emit_disks(yuzu::CommandContext& ctx, const std::vector<WmiDisk>& disks,
                 std::atomic<bool>& in_flight, bool can_start, std::uint32_t limit,
                 std::chrono::milliseconds timeout, ReadDrive read_drive, Reread reread,
-                ReportFailure report_query_failure) {
+                const estate::WmiFailure& query_failure) {
     // Deliberate #3404 divergence from silent-gap-on-empty -- see wmi_query() in
     // hardware_plugin.cpp.
     if (disks.empty()) {
         ctx.write_output("disk|0|unknown|0|unknown|unknown");
-        report_query_failure();
+        estate::report_wmi_failure(ctx, "disks", query_failure);
         return;
     }
     std::vector<std::optional<std::uint32_t>> indices;
@@ -176,7 +179,7 @@ void emit_disks(yuzu::CommandContext& ctx, const std::vector<WmiDisk>& disks,
     auto probe = probe_drives(in_flight, can_start, std::move(indices), limit, timeout,
                               std::move(read_drive));
     if (std::ranges::any_of(probe.identities, [](const auto& id) { return id.has_value(); })) {
-        if (const std::optional<std::vector<WmiDisk>> now = reread()) {
+        if (const auto now = reread()) {
             for (std::size_t i = 0; i < disks.size(); ++i) {
                 const auto& d = disks[i];
                 const auto same = [&d](const WmiDisk& n) {

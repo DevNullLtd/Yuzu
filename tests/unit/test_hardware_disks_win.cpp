@@ -2,7 +2,7 @@
  * test_hardware_disks_win.cpp — the portable half of the Windows `disks` leg
  * (hardware_disks_win.hpp): bus and media tokens, the row and its escaped model, the in-flight
  * token, the bounded drive probe with a fake device read, the re-check of its answers with a fake
- * second WMI read, the failure report of the first read on the sentinel path, and the written
+ * second WMI read, the status a failed first read declares on the sentinel row, and the written
  * answer (rows and typed status), read back from the agent's own command context through
  * LocalDispatcher.
  *
@@ -86,17 +86,14 @@ int execute_call(YuzuCommandContext* raw, const char*, const YuzuParam*, std::si
     return 0;
 }
 
-/// emit_disks on a real command context. `failure_reports` counts the calls to the first query's
-/// failure report.
+/// emit_disks on a real command context. `query_failure` is what a failed first read left behind.
 template <class ReadDrive, class Reread>
 Emitted dispatch_emit(const std::vector<WmiDisk>& disks, std::atomic<bool>& in_flight,
                       ReadDrive read_drive, Reread reread, bool can_start = true,
-                      int* failure_reports = nullptr) {
+                      const yuzu::hardware::estate::WmiFailure& query_failure = {}) {
     const std::function<void(yuzu::CommandContext&)> call = [&](yuzu::CommandContext& ctx) {
-        emit_disks(ctx, disks, in_flight, can_start, kLimit, kNeverHit, read_drive, reread, [&] {
-            if (failure_reports)
-                ++*failure_reports;
-        });
+        emit_disks(ctx, disks, in_flight, can_start, kLimit, kNeverHit, read_drive, reread,
+                   query_failure);
     };
     g_call = &call;
     yuzu::test::ScopeExit reset{[] { g_call = nullptr; }};
@@ -463,15 +460,16 @@ TEST_CASE("hardware disks: no WMI rows writes the sentinel row only",
     CHECK(reads == 0);
 }
 
-TEST_CASE("hardware disks: only the sentinel path asks for the first query's failure report",
+TEST_CASE("hardware disks: a failed first query declares its cause on the sentinel row",
           "[hardware][disks][windows]") {
-    std::atomic<bool> flag{true}; // no worker starts on the row path
+    std::atomic<bool> flag{false};
     auto calls = std::make_shared<std::atomic<int>>(0);
     int reads = 0;
-    int reports = 0;
-    dispatch_emit({}, flag, answering(calls), rereading(std::nullopt, reads), true, &reports);
-    CHECK(reports == 1);
-    dispatch_emit({{0u, "Fixed Disk", 953, "Fixed hard disk media", "id-0"}}, flag,
-                  answering(calls), rereading(std::nullopt, reads), true, &reports);
-    CHECK(reports == 1);
+    const auto out = dispatch_emit({}, flag, answering(calls), rereading(std::nullopt, reads),
+                                   /*can_start=*/true, {"wmi_query_failed_0x80041003", 0});
+    CHECK(out.rc == 0);
+    CHECK(out.rows == std::vector<std::string>{"disk|0|unknown|0|unknown|unknown"});
+    CHECK(out.status == YUZU_RESULT_STATUS_PERMISSION_DENIED);
+    CHECK(out.completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
+    CHECK(out.provenance == "wmi:disks:wmi_query_failed_0x80041003");
 }

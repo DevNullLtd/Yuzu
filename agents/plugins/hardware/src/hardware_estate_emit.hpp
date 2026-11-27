@@ -21,7 +21,9 @@
 
 #include <spdlog/spdlog.h>
 
+#include <cstddef>
 #include <exception>
+#include <string>
 
 #include <string_view>
 
@@ -86,6 +88,29 @@ inline int emit_report(yuzu::CommandContext& ctx, std::string_view action, const
     ctx.set_result_status(rc.status, rc.completeness,
                           rc.carries_token ? std::string_view{r.token} : std::string_view{});
     return 0;
+}
+
+/// What a FAILED WMI query left behind, so a caller can tell it from a genuinely empty result and
+/// classify it with the stage-aware WMI classifier (which needs the real rows_before_error, not 0).
+struct WmiFailure {
+    std::string error;                 ///< empty = the query did not fail
+    std::size_t rows_before_error = 0; ///< rows the helper had yielded when it failed
+};
+
+/// A sentinel row (`cpu|0|unknown|...`, `dimm|unknown|0|...`, `disk|0|unknown|...`) is written both
+/// when the WMI query FAILED and when it genuinely returned nothing. Without a typed status the
+/// failed case is indistinguishable downstream and the device record would read it as an `ok`
+/// section. So when the query itself failed, declare it (unavailable / permission_denied /
+/// constrained, with the cause), through the same host-tested mapping the estate actions use. A
+/// genuinely empty result stays undeclared, exactly as before.
+inline void report_wmi_failure(yuzu::CommandContext& ctx, std::string_view wmi_class,
+                               const WmiFailure& failure) {
+    if (failure.error.empty())
+        return;
+    const auto rep = wmi_failure_report(wmi_class, failure.error, failure.rows_before_error);
+    const auto rc = result_code_for(rep.outcome);
+    ctx.set_result_status(rc.status, rc.completeness,
+                          rc.carries_token ? std::string_view{rep.token} : std::string_view{});
 }
 
 } // namespace yuzu::hardware::estate
