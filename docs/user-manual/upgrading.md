@@ -15,9 +15,9 @@ Running `dev` between releases? Some entries below describe changes on `dev` tha
 
 This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build, and this page is not a procedure for a rolling or mixed-version upgrade.
 
-A directly connected agent that does not accept a command within the write deadline (30 seconds for an ordinary command, at most 32 minutes for the largest) is disconnected; it reconnects once it sees the closed stream and the commands it is already running have finished.
+A directly connected agent that does not accept a command within the write deadline (30 seconds for an ordinary command, at most 32 minutes for the largest) is disconnected; it reconnects once it sees the closed stream and the commands it has already accepted have finished.
 
-**In short.** Affected: directly connected agents that do not accept a command in time, such as on a very slow link; gateway-connected agents are not affected. To do: nothing in advance. If `yuzu_server_agent_stream_write_deadline_exceeded_total` rises, check the named agent's link and process. The deadline cannot be configured. Send again anything reported as not sent.
+**In short.** Affected: directly connected agents that do not accept a command in time, such as on a very slow link; gateway-connected agents are not affected. To do: nothing in advance. If `yuzu_server_agent_stream_write_deadline_exceeded_total` rises, check the link and process of the agent named in the server's warning. The deadline cannot be configured. Send again anything reported as not sent.
 
 The Guardian reconcile budget no longer counts the time a push spends in the send to its agent (see Sizing the Guardian reconcile budget in Server Administration). At most one Guardian reconcile push per agent is in flight at a time; a further heartbeat from that agent is counted `rate_limited` until the push finishes (for a gateway-connected agent, until it is handed to the gateway forwarder).
 

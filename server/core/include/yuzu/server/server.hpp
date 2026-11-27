@@ -120,7 +120,8 @@ struct Config {
     std::filesystem::path mgmt_tls_server_key;
     std::filesystem::path mgmt_tls_ca_cert;
 
-    // Session management
+    // Session management. A session with a command write in flight is left alone until that
+    // write ends; the write deadline bounds it (AgentRegistry::reap_stale_sessions).
     LiveSeconds session_timeout{
         std::chrono::seconds{90}}; // Agents disconnected after this many seconds without heartbeat
     std::size_t max_agents{10'000};

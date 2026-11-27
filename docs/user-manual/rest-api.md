@@ -6550,7 +6550,8 @@ Core server configuration: gRPC/web addresses and ports, session timeout, max ag
 OTA/gRPC tuning knobs. Nothing secret.
 
 `session_timeout_seconds` is the **agent heartbeat timeout**: the number of seconds without a
-heartbeat after which this server drops a directly connected agent. It is not the dashboard sign-in
+heartbeat after which this server drops a directly connected agent. A session is left alone while
+a command write to it is in flight; the write deadline bounds that write. It is not the dashboard sign-in
 expiry. The sign-in limits are `session_inactivity_seconds` (the `--session-inactivity-secs` idle
 timeout; `0` means off) and `session_absolute_lifetime_seconds` (the fixed sign-in lifetime, 8 hours).
 The heartbeat timeout can be changed at runtime with `PUT /api/config/heartbeat_timeout`; the two

@@ -1669,13 +1669,13 @@ place, **Hardware** and **Software**, each its own page:
       device accepted does not start the cooldown. A single device is exempt from the
       spread, the join and the cooldown. At most three send loops are alive in a server
       process at once, and a fourth is `409`: the server sends to its targets one after
-      another, so each agent that does not accept the command delays the run until the
-      server cancels that agent's stream.
+      another, so each directly connected agent that does not accept the command delays the
+      run until the server cancels that agent's stream.
       When a directly connected agent has not accepted a command by the write
       deadline (30 seconds for an ordinary command, at most 32 minutes for the largest), the
       server cancels that agent's stream; a command whose write had not completed is counted
       in `skipped_offline`, and the agent reconnects once it sees the closed stream and the
-      commands it is already running have finished. A server clock that steps backwards
+      commands it has already accepted have finished. A server clock that steps backwards
       cannot lock a key out: a last-run time in the future is ignored. The run state, the
       cooldown and the budget are held in memory in each server process, not across a
       cluster: with several active servers every one paces and joins on its own, and a

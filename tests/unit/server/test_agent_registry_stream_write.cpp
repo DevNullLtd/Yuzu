@@ -283,10 +283,11 @@ TEST_CASE("the stale-session reap leaves a session with a write in flight to the
     REQUIRE(stream.await_write(1));
     session->last_activity_epoch_ms.store(0);
     // On a worker under a bounded wait: a reap that waited for the write fails here, not hangs.
-    reap = std::async(std::launch::async, [&] { f.registry.reap_stale_sessions(90s); });
+    reap = std::async(std::launch::async, [&] { f.registry.reap_stale_sessions(0s); });
     const bool reaped = reap.wait_for(kBounded) == std::future_status::ready;
     stream.release(true); // either way, so a reap that did wait can finish and be joined
     REQUIRE(reaped);
+    reap.get(); // rethrows whatever the reap threw
     CHECK(sender.get());
     CHECK(f.cancels() == 0.0);
     capture.stop();
@@ -303,7 +304,7 @@ TEST_CASE("the stale-session reap still cancels a stale session with no write in
     REQUIRE(session != nullptr);
     session->last_activity_epoch_ms.store(0);
     yuzu::test::LogCapture capture;
-    f.registry.reap_stale_sessions(90s);
+    f.registry.reap_stale_sessions(0s);
     capture.stop();
     CHECK(yuzu::test::source_scan::count_occurrences(capture.text(), kReapWarning) == 1);
 }
@@ -543,8 +544,8 @@ TEST_CASE("detach_stream clears the connection fields only for the session's cur
         session->gateway_wire_capabilities.insert("later");
     }
 
-    f.registry.detach_stream(nullptr, &b); // no session
-    f.registry.detach_stream(session, &b); // a repeat
+    f.registry.detach_stream(nullptr, &b);      // no session
+    f.registry.detach_stream(session, &b);      // a repeat
     f.registry.detach_stream(session, nullptr); // a null stream matches nothing
     std::lock_guard lock(session->stream_mu);
     CHECK(session->gateway_wire_capabilities.contains("later"));
@@ -710,7 +711,7 @@ TEST_CASE("Subscribe publishes the stream with its session id and detaches it on
 }
 
 // Neither shows in a final state, and a real cancel needs a live RPC, so both are pinned on the
-// source.
+// source. So is the order of the reap's try-lock and its cancel.
 TEST_CASE("the registry publishes a stream and its session id together and registers a write's "
           "cancel before the write",
           "[server][agent_registry][stream_write]") {

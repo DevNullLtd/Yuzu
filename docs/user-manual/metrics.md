@@ -1702,7 +1702,7 @@ yuzu_server_agent_stream_write_deadline_exceeded_total 0
 A command write to a directly connected agent has a deadline: 30 seconds for each started
 64 KiB of the command, at most 32 minutes. At the deadline the server cancels that agent's
 Subscribe stream, counts it here, logs a warning that names the agent, and the agent
-reconnects once it sees the closed stream and the commands it is already running have
+reconnects once it sees the closed stream and the commands it has already accepted have
 finished. A command whose write had not completed is reported as not sent; one increment is
 not by itself proof that the command was not delivered. Unlabelled, 0 from server start.
 Commands for gateway-connected agents are queued, not written, and are never counted. No
