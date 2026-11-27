@@ -50,6 +50,8 @@
 
 #include "access_review_model.hpp"
 
+#include "access_review_grant_owner.hpp"
+
 #include "engine_principal_store.hpp"
 #include "management_group_store.hpp"
 #include "rbac_store.hpp"
@@ -69,7 +71,9 @@
 #include <vector>
 
 #include "test_auth_db_pg_helper.hpp"
+#include "test_mgmt_group_pg_helper.hpp"
 
+using yuzu::server::AccessReviewGrantOwner;
 using yuzu::server::AccessReviewRow;
 using yuzu::server::AuthDB;
 using yuzu::server::build_access_review;
@@ -117,9 +121,10 @@ void setup_access_review_model_rbac_tpl(const std::string& dsn) {
     if (!store.is_open())
         throw std::runtime_error(
             "access_review model template: rbac store failed to migrate/seed");
-    // The management-group role table lives in the SAME database as the RBAC grant table (the
-    // production shape: every store shares one pool). The engine database stays separate, so
-    // the R1 drop fixture below still works.
+    // The management-group role table lives in the SAME database as the RBAC grant table: the
+    // grant owner (#6969) reads both schemas in one statement, which is valid only on one
+    // database (the production shape: every store shares one pool). The engine database stays
+    // separate, so the R1 drop fixture below still works.
     ManagementGroupStore groups{pool};
     if (!groups.is_open())
         throw std::runtime_error(
@@ -142,6 +147,7 @@ struct ModelHarness {
     std::optional<PgPool> rbac_pool;
     std::unique_ptr<RbacStore> rbac;
     std::unique_ptr<ManagementGroupStore> groups; ///< same database as `rbac` (see the template)
+    std::unique_ptr<AccessReviewGrantOwner> grants; ///< reads both grant tables on `rbac_pool`
 
     std::optional<yuzu::test::PostgresTestDb> engine_db;
     std::optional<PgPool> engine_pool;
@@ -163,6 +169,7 @@ struct ModelHarness {
         REQUIRE(rbac->is_open());
         groups = std::make_unique<ManagementGroupStore>(*rbac_pool);
         REQUIRE(groups->is_open());
+        grants = std::make_unique<AccessReviewGrantOwner>(*rbac_pool);
 
         engine_db.emplace(access_review_model_eps_tpl);
         REQUIRE(engine_db->available());
@@ -217,7 +224,8 @@ TEST_CASE("build_access_review: union of GRANTED user/group/active-engine/revoke
     // answers "who currently has access", not "who exists".
     h.add_user("carol-no-grants");
 
-    auto result = build_access_review(h.auth_db.get(), h.rbac.get(), h.engines.get(), nullptr, nullptr);
+    auto result = build_access_review(h.auth_db.get(), h.rbac.get(), h.engines.get(), nullptr, nullptr,
+                                     h.grants.get());
     REQUIRE(result.has_value());
     const auto& rows = *result;
 
@@ -273,7 +281,8 @@ TEST_CASE("build_access_review: R2 — a group's permission count comes from the
     REQUIRE(h.rbac->set_permission({"UserRole", "Security", "Write", "allow"}).has_value());
     REQUIRE(h.rbac->assign_role({"user", "g1", "UserRole"}).has_value());
 
-    auto result = build_access_review(h.auth_db.get(), h.rbac.get(), h.engines.get(), nullptr, nullptr);
+    auto result = build_access_review(h.auth_db.get(), h.rbac.get(), h.engines.get(), nullptr, nullptr,
+                                     h.grants.get());
     REQUIRE(result.has_value());
 
     const auto* group_row = h.find(*result, "group", "g1");
@@ -301,7 +310,8 @@ TEST_CASE("build_access_review: an engine principal's effective_permission_count
                .has_value());
     REQUIRE(h.rbac->assign_role({"engine", "engine:perm", "EngineRole"}).has_value());
 
-    auto result = build_access_review(h.auth_db.get(), h.rbac.get(), h.engines.get(), nullptr, nullptr);
+    auto result = build_access_review(h.auth_db.get(), h.rbac.get(), h.engines.get(), nullptr, nullptr,
+                                     h.grants.get());
     REQUIRE(result.has_value());
     const auto* row = h.find(*result, "engine", "engine:perm");
     REQUIRE(row != nullptr);
@@ -335,7 +345,8 @@ TEST_CASE("build_access_review: a user row carries DIRECT grants only — group 
     REQUIRE(h.rbac->set_permission({"DirectRole", "Security", "Write", "allow"}).has_value());
     REQUIRE(h.rbac->assign_role({"user", "dana", "DirectRole"}).has_value());
 
-    auto result = build_access_review(h.auth_db.get(), h.rbac.get(), h.engines.get(), nullptr, nullptr);
+    auto result = build_access_review(h.auth_db.get(), h.rbac.get(), h.engines.get(), nullptr, nullptr,
+                                     h.grants.get());
     REQUIRE(result.has_value());
 
     // UP-1: bob holds ZERO direct grants — group membership is not a
@@ -381,7 +392,8 @@ TEST_CASE("build_access_review: UP-1 — a grant whose principal matches no rost
         const std::string orphan_id = "oidc:https://idp.example.com#deleted-abc";
         REQUIRE(h.rbac->assign_role({"user", orphan_id, "OrphanRole"}).has_value());
 
-        auto result = build_access_review(h.auth_db.get(), h.rbac.get(), h.engines.get(), nullptr, nullptr);
+        auto result = build_access_review(h.auth_db.get(), h.rbac.get(), h.engines.get(), nullptr, nullptr,
+                                     h.grants.get());
         REQUIRE(result.has_value());
 
         const auto* row = h.find(*result, "user", orphan_id);
@@ -411,7 +423,8 @@ TEST_CASE("build_access_review: UP-1 — a grant whose principal matches no rost
         // separate store and survives, reproducing the disabled-but-granted case.
         REQUIRE(h.auth_db->remove_user("evicted-eve").has_value());
 
-        auto result = build_access_review(h.auth_db.get(), h.rbac.get(), h.engines.get(), nullptr, nullptr);
+        auto result = build_access_review(h.auth_db.get(), h.rbac.get(), h.engines.get(), nullptr, nullptr,
+                                     h.grants.get());
         REQUIRE(result.has_value());
 
         const auto* row = h.find(*result, "user", "evicted-eve");
@@ -430,7 +443,8 @@ TEST_CASE("build_access_review: UP-1 — a grant whose principal matches no rost
     SECTION("orphan group — a grant against a group name no longer in the groups roster") {
         REQUIRE(h.rbac->assign_role({"group", "deleted-group", "OrphanRole"}).has_value());
 
-        auto result = build_access_review(h.auth_db.get(), h.rbac.get(), h.engines.get(), nullptr, nullptr);
+        auto result = build_access_review(h.auth_db.get(), h.rbac.get(), h.engines.get(), nullptr, nullptr,
+                                     h.grants.get());
         REQUIRE(result.has_value());
 
         const auto* row = h.find(*result, "group", "deleted-group");
@@ -444,7 +458,8 @@ TEST_CASE("build_access_review: UP-1 — a grant whose principal matches no rost
             "roster") {
         REQUIRE(h.rbac->assign_role({"engine", "engine:deleted", "OrphanRole"}).has_value());
 
-        auto result = build_access_review(h.auth_db.get(), h.rbac.get(), h.engines.get(), nullptr, nullptr);
+        auto result = build_access_review(h.auth_db.get(), h.rbac.get(), h.engines.get(), nullptr, nullptr,
+                                     h.grants.get());
         REQUIRE(result.has_value());
 
         const auto* row = h.find(*result, "engine", "engine:deleted");
@@ -460,7 +475,8 @@ TEST_CASE("build_access_review: UP-1 — a grant whose principal matches no rost
         const std::string orphan_id = "oidc:https://idp.example.com#deleted-xyz";
         REQUIRE(h.rbac->assign_role({"user", orphan_id, "OrphanRole"}).has_value());
 
-        auto result = build_access_review(h.auth_db.get(), h.rbac.get(), h.engines.get(), nullptr, nullptr);
+        auto result = build_access_review(h.auth_db.get(), h.rbac.get(), h.engines.get(), nullptr, nullptr,
+                                     h.grants.get());
         REQUIRE(result.has_value());
 
         // The rostered grant enriches normally — NOT flagged as an orphan.
@@ -498,7 +514,8 @@ TEST_CASE("build_access_review: disabled-user edges — zero grants still yields
         h.add_user("disabled-no-grants");
         REQUIRE(h.auth_db->remove_user("disabled-no-grants").has_value());
 
-        auto result = build_access_review(h.auth_db.get(), h.rbac.get(), h.engines.get(), nullptr, nullptr);
+        auto result = build_access_review(h.auth_db.get(), h.rbac.get(), h.engines.get(), nullptr, nullptr,
+                                     h.grants.get());
         REQUIRE(result.has_value());
 
         CHECK(h.find(*result, "user", "disabled-no-grants") == nullptr);
@@ -514,7 +531,8 @@ TEST_CASE("build_access_review: disabled-user edges — zero grants still yields
         h.add_user("active-with-grant");
         REQUIRE(h.rbac->assign_role({"user", "active-with-grant", "DisabledEdgeRole"}).has_value());
 
-        auto result = build_access_review(h.auth_db.get(), h.rbac.get(), h.engines.get(), nullptr, nullptr);
+        auto result = build_access_review(h.auth_db.get(), h.rbac.get(), h.engines.get(), nullptr, nullptr,
+                                     h.grants.get());
         REQUIRE(result.has_value());
 
         const auto* disabled_row = h.find(*result, "user", "disabled-with-grant");
@@ -575,7 +593,9 @@ TEST_CASE("build_access_review: R1 — a genuine read failure MID-enumeration re
     // trivial "the call never even started" guard case.
     engine_db.reset(); // DROP DATABASE ... WITH (FORCE)
 
-    auto result = build_access_review(auth_db.get(), &rbac, engines.get(), nullptr, nullptr);
+    AccessReviewGrantOwner grant_owner{rbac_pool};
+    auto result = build_access_review(auth_db.get(), &rbac, engines.get(), nullptr, nullptr,
+                                      &grant_owner);
     REQUIRE_FALSE(result.has_value());
     // std::expected holding `unexpected` structurally CANNOT also carry a
     // vector — there is no "partial vector" representation to leak here;
@@ -623,9 +643,10 @@ TEST_CASE("to_csv: header + RFC 4180 escaping for comma/quote/newline", "[access
 
     // The unconditional leading metadata line precedes the header row.
     CHECK(csv.starts_with("# rbac_enforcement=enabled\r\n"
-                         "principal_type,principal_id,display_name,owner_or_email,roles,"
-                         "effective_permission_count,last_activity_ms,last_activity_kind,"
-                         "classification,lifecycle_state,source\r\n"));
+                         "principal_type,principal_id,scope,scope_group_id,scope_group_name,"
+                         "display_name,owner_or_email,roles,effective_permission_count,"
+                         "last_activity_ms,last_activity_kind,classification,lifecycle_state,"
+                         "source\r\n"));
     // display_name has a comma, embedded double-quotes, AND a newline — must
     // be wrapped in quotes with interior quotes doubled, embedded newline
     // preserved verbatim inside the quoted field.
@@ -643,9 +664,10 @@ TEST_CASE("to_csv: empty input yields metadata line + header only", "[access_rev
     // A3: the metadata line is unconditional — present even with zero rows,
     // so "no grants" is never ambiguous with "the stamp was omitted".
     CHECK(csv == "# rbac_enforcement=disabled\r\n"
-                "principal_type,principal_id,display_name,owner_or_email,roles,"
-                "effective_permission_count,last_activity_ms,last_activity_kind,"
-                "classification,lifecycle_state,source\r\n");
+                "principal_type,principal_id,scope,scope_group_id,scope_group_name,"
+                "display_name,owner_or_email,roles,effective_permission_count,"
+                "last_activity_ms,last_activity_kind,classification,lifecycle_state,"
+                "source\r\n");
 }
 
 // ── to_csv: rbac_enforcement metadata line (A3, RBAC delivery plan) ────────
@@ -667,18 +689,20 @@ TEST_CASE("to_csv: rbac_enforcement metadata line carries each of the three enfo
         // interleaved with a data row.
         auto csv = to_csv({r}, value);
         CHECK(csv.find("# rbac_enforcement=" + value +
-                       "\r\nprincipal_type,principal_id,display_name,owner_or_email,roles,"
-                       "effective_permission_count,last_activity_ms,last_activity_kind,"
-                       "classification,lifecycle_state,source\r\n") == 0);
+                       "\r\nprincipal_type,principal_id,scope,scope_group_id,scope_group_name,"
+                       "display_name,owner_or_email,roles,effective_permission_count,"
+                       "last_activity_ms,last_activity_kind,classification,lifecycle_state,"
+                       "source\r\n") == 0);
 
         // Empty population: the metadata line is UNCONDITIONAL — a
         // zero-grant population is never ambiguous with "the stamp was
         // omitted".
         auto csv_empty = to_csv({}, value);
         CHECK(csv_empty == "# rbac_enforcement=" + value +
-                          "\r\nprincipal_type,principal_id,display_name,owner_or_email,roles,"
-                          "effective_permission_count,last_activity_ms,last_activity_kind,"
-                          "classification,lifecycle_state,source\r\n");
+                          "\r\nprincipal_type,principal_id,scope,scope_group_id,scope_group_name,"
+                          "display_name,owner_or_email,roles,effective_permission_count,"
+                          "last_activity_ms,last_activity_kind,classification,lifecycle_state,"
+                          "source\r\n");
     }
 }
 
@@ -732,7 +756,7 @@ TEST_CASE("to_csv: CWE-1236 — a leading formula-trigger byte is neutralized wi
         r.display_name = "\t=cmd";
         r.source = "local";
         auto csv = to_csv({r}, "enabled");
-        CHECK(csv.find("id2,'\t=cmd,,") != std::string::npos);
+        CHECK(csv.find("id2,fleet,,,'\t=cmd,,") != std::string::npos);
     }
 
     SECTION("a leading CR is neutralized AND triggers RFC-4180 quoting (CR is also a quote "
@@ -743,7 +767,7 @@ TEST_CASE("to_csv: CWE-1236 — a leading formula-trigger byte is neutralized wi
         r.display_name = "\r=cmd";
         r.source = "local";
         auto csv = to_csv({r}, "enabled");
-        CHECK(csv.find("id3,\"'\r=cmd\",") != std::string::npos);
+        CHECK(csv.find("id3,fleet,,,\"'\r=cmd\",") != std::string::npos);
     }
 
     SECTION("a field NOT starting with a trigger byte is left byte-for-byte untouched") {
@@ -753,7 +777,7 @@ TEST_CASE("to_csv: CWE-1236 — a leading formula-trigger byte is neutralized wi
         r.display_name = "Normal Name";
         r.source = "local";
         auto csv = to_csv({r}, "enabled");
-        CHECK(csv.find(",normal-id,Normal Name,") != std::string::npos);
+        CHECK(csv.find(",normal-id,fleet,,,Normal Name,") != std::string::npos);
     }
 }
 
@@ -948,26 +972,259 @@ TEST_CASE("scope_kind and the scope id bound are one definition for every surfac
     CHECK_FALSE(attest_grant_fields_within_bounds(std::string_view("al\0ice", 6), "x", "Admin", ""));
 }
 
-// ── #6969 B1: a management-group role grant is not in the export (characterisation) ──────────
+// ── #6969: management-group role grants are in the population ──────────────────────────────
 
-// CHARACTERISATION of the defect the next commits fix: `build_access_review` reads
-// `rbac_store.principal_roles` only, so a principal whose ONLY grant is a role on a management
-// group is absent from the export. Pinned first so the fix commit visibly flips it.
-TEST_CASE("build_access_review: a user holding a role only through a management group is absent "
-          "(#6969 characterisation, flipped by the fix)",
-          "[access_review][model][pg][6969]") {
-    ModelHarness h;
-    REQUIRE(h.rbac->create_role({.name = "GroupOnlyRole", .description = "d"}).has_value());
-    h.add_user("gina");
+namespace {
 
+/// Create a management group with a caller-chosen id and name (an explicit id lets a test make
+/// the name order differ from the id order).
+std::string make_group(ModelHarness& h, const std::string& id, const std::string& name) {
     ManagementGroup g;
-    g.name = "Branch Offices";
+    g.id = id;
+    g.name = name;
     g.created_by = "test";
     auto gid = h.groups->create_group(g);
     REQUIRE(gid.has_value());
-    REQUIRE(h.groups->assign_role({*gid, "user", "gina", "GroupOnlyRole"}).has_value());
+    return *gid;
+}
 
-    auto result = build_access_review(h.auth_db.get(), h.rbac.get(), h.engines.get(), nullptr, nullptr);
+const AccessReviewRow* find_scoped(const std::vector<AccessReviewRow>& rows, const std::string& type,
+                                   const std::string& id, const std::string& scope_group_id) {
+    for (const auto& r : rows)
+        if (r.principal_type == type && r.principal_id == id && r.scope_group_id == scope_group_id)
+            return &r;
+    return nullptr;
+}
+
+} // namespace
+
+// B1: the defect this change fixes, now flipped. Before it, a principal whose ONLY grant was a
+// role on a management group was absent from the export (the export read the fleet table only).
+TEST_CASE("build_access_review: a user holding a role only through a management group is "
+          "listed with that scope (#6969 B1, was absent before the fix)",
+          "[access_review][model][pg][6969]") {
+    ModelHarness h;
+    REQUIRE(h.rbac->create_role({.name = "GroupOnlyRole", .description = "d"}).has_value());
+    REQUIRE(h.rbac->set_permission({"GroupOnlyRole", "Tag", "Read", "allow"}).has_value());
+    h.add_user("gina");
+    const auto gid = make_group(h, "grp-branch", "Branch Offices");
+    REQUIRE(h.groups->assign_role({gid, "user", "gina", "GroupOnlyRole"}).has_value());
+
+    auto result = build_access_review(h.auth_db.get(), h.rbac.get(), h.engines.get(), nullptr,
+                                      nullptr, h.grants.get());
     REQUIRE(result.has_value());
-    CHECK(h.find(*result, "user", "gina") == nullptr); // the defect
+    REQUIRE(result->size() == 1);
+    const auto* row = find_scoped(*result, "user", "gina", "grp-branch");
+    REQUIRE(row != nullptr);
+    CHECK(row->scope_group_name == "Branch Offices");
+    CHECK(row->scope_group_found);
+    CHECK(row->roles == std::vector<std::string>{"GroupOnlyRole"});
+    CHECK(row->effective_permission_count == 1);
+    CHECK(row->lifecycle_state == "active"); // enriched like any user row
+    CHECK(h.find(*result, "user", "gina") == row);
+}
+
+// B2: one row per principal per scope, each with its own roles and count; names chosen so the
+// name order (Alpha, Zulu) differs from the id order (grp-a, grp-b); fleet sorts first.
+TEST_CASE("build_access_review: the same principal at fleet scope and on two groups is three "
+          "rows with their own roles and counts (#6969 B2)",
+          "[access_review][model][pg][6969]") {
+    ModelHarness h;
+    REQUIRE(h.rbac->create_role({.name = "R1", .description = "d"}).has_value());
+    REQUIRE(h.rbac->create_role({.name = "R2", .description = "d"}).has_value());
+    REQUIRE(h.rbac->set_permission({"R1", "Tag", "Read", "allow"}).has_value());
+    REQUIRE(h.rbac->set_permission({"R2", "Inventory", "Read", "allow"}).has_value());
+    h.add_user("alice");
+    REQUIRE(h.rbac->assign_role({"user", "alice", "R1"}).has_value());
+    const auto ga = make_group(h, "grp-a", "Zulu");
+    const auto gb = make_group(h, "grp-b", "Alpha");
+    REQUIRE(h.groups->assign_role({ga, "user", "alice", "R1"}).has_value());
+    REQUIRE(h.groups->assign_role({ga, "user", "alice", "R2"}).has_value());
+    REQUIRE(h.groups->assign_role({gb, "user", "alice", "R1"}).has_value());
+
+    auto result = build_access_review(h.auth_db.get(), h.rbac.get(), h.engines.get(), nullptr,
+                                      nullptr, h.grants.get());
+    REQUIRE(result.has_value());
+    REQUIRE(result->size() == 3);
+    const auto& rows = *result;
+    CHECK(rows[0].scope_group_id.empty());
+    CHECK(rows[0].scope_group_name.empty());
+    CHECK(rows[0].roles == std::vector<std::string>{"R1"});
+    CHECK(rows[0].effective_permission_count == 1);
+    CHECK(rows[1].scope_group_id == "grp-a");
+    CHECK(rows[1].scope_group_name == "Zulu");
+    CHECK(rows[1].roles.size() == 2);
+    CHECK(rows[1].effective_permission_count == 2);
+    CHECK(rows[2].scope_group_id == "grp-b");
+    CHECK(rows[2].scope_group_name == "Alpha");
+    CHECK(rows[2].roles == std::vector<std::string>{"R1"});
+    CHECK(rows[2].effective_permission_count == 1);
+    CHECK(yuzu::server::count_group_scoped_rows(rows) == 2);
+}
+
+// B3: a group-typed principal (an RBAC group) holding a role on a management group is enriched
+// like the existing group rows, and listed as ONE row (its members are not expanded).
+TEST_CASE("build_access_review: an RBAC group holding a role on a management group is one "
+          "enriched row (#6969 B3)",
+          "[access_review][model][pg][6969]") {
+    ModelHarness h;
+    REQUIRE(h.rbac->create_role({.name = "R1", .description = "d"}).has_value());
+    REQUIRE(h.rbac->create_group({.name = "eng", .description = "d", .source = "scim"}).has_value());
+    const auto gid = make_group(h, "grp-eng", "Engineering Sites");
+    REQUIRE(h.groups->assign_role({gid, "group", "eng", "R1"}).has_value());
+
+    auto result = build_access_review(h.auth_db.get(), h.rbac.get(), h.engines.get(), nullptr,
+                                      nullptr, h.grants.get());
+    REQUIRE(result.has_value());
+    REQUIRE(result->size() == 1);
+    const auto* row = find_scoped(*result, "group", "eng", "grp-eng");
+    REQUIRE(row != nullptr);
+    CHECK(row->display_name == "eng");
+    CHECK(row->source == "scim");
+    CHECK(row->lifecycle_state.empty());
+}
+
+// B5: a group role held by a principal with no roster row is an orphan row with its scope filled.
+TEST_CASE("build_access_review: a group role of a principal that no longer exists is an orphan "
+          "row with the scope filled (#6969 B5)",
+          "[access_review][model][pg][6969]") {
+    ModelHarness h;
+    REQUIRE(h.rbac->create_role({.name = "R1", .description = "d"}).has_value());
+    const auto gid = make_group(h, "grp-o", "Orphans");
+    REQUIRE(h.groups->assign_role({gid, "user", "deleted-user", "R1"}).has_value());
+
+    auto result = build_access_review(h.auth_db.get(), h.rbac.get(), h.engines.get(), nullptr,
+                                      nullptr, h.grants.get());
+    REQUIRE(result.has_value());
+    const auto* row = find_scoped(*result, "user", "deleted-user", "grp-o");
+    REQUIRE(row != nullptr);
+    CHECK(row->source == "orphan");
+    CHECK(row->lifecycle_state == "unknown");
+    CHECK(row->scope_group_name == "Orphans");
+}
+
+// B6 (defensive: cannot occur while the foreign key holds): a role row whose group row is
+// missing is KEPT with an empty name; `source` still describes the PRINCIPAL, not the join miss.
+TEST_CASE("build_access_review: a group role row with no group row is kept with an empty name "
+          "(#6969 B6, defensive)",
+          "[access_review][model][pg][6969]") {
+    ModelHarness h;
+    REQUIRE(h.rbac->create_role({.name = "R1", .description = "d"}).has_value());
+    h.add_user("gina");
+    {
+        // The per-test clone owns this database, so dropping the foreign key is safe.
+        auto lease = h.rbac_pool->acquire();
+        REQUIRE(lease);
+        auto res = yuzu::server::pg::exec_params(
+            lease.get(),
+            "ALTER TABLE management_group_store.management_group_roles "
+            "DROP CONSTRAINT management_group_roles_group_id_fkey",
+            std::vector<std::string>{});
+        REQUIRE(res.status() == PGRES_COMMAND_OK);
+    }
+    yuzu::test::plant_group_role_row(h.rbac_db->dsn(), {"ghost-gid", "user", "gina", "R1"});
+
+    auto result = build_access_review(h.auth_db.get(), h.rbac.get(), h.engines.get(), nullptr,
+                                      nullptr, h.grants.get());
+    REQUIRE(result.has_value());
+    const auto* row = find_scoped(*result, "user", "gina", "ghost-gid");
+    REQUIRE(row != nullptr);
+    CHECK(row->scope_group_name.empty());
+    CHECK_FALSE(row->scope_group_found);
+    CHECK(row->source == "local"); // the principal's provenance, never "orphan" for a join miss
+}
+
+// B6b: a group renamed to the empty string through the store still lists, with an empty name.
+TEST_CASE("build_access_review: a management group with a blank name still lists its role rows "
+          "(#6969 B6b)",
+          "[access_review][model][pg][6969]") {
+    ModelHarness h;
+    REQUIRE(h.rbac->create_role({.name = "R1", .description = "d"}).has_value());
+    h.add_user("gina");
+    const auto gid = make_group(h, "grp-blank", "Will Be Blank");
+    REQUIRE(h.groups->assign_role({gid, "user", "gina", "R1"}).has_value());
+    auto g = h.groups->get_group(gid);
+    REQUIRE(g.has_value());
+    g->name = "";
+    (void)h.groups->update_group(*g); // accepted or refused, the row must list either way
+
+    auto result = build_access_review(h.auth_db.get(), h.rbac.get(), h.engines.get(), nullptr,
+                                      nullptr, h.grants.get());
+    REQUIRE(result.has_value());
+    const auto* row = find_scoped(*result, "user", "gina", "grp-blank");
+    REQUIRE(row != nullptr);
+    CHECK(row->scope_group_found);
+}
+
+// B7: the legacy `ITServiceOwner` group role row, which `assign_role` refuses today, is still
+// listed when it is on record (it counts like any role; the export describes what is stored).
+TEST_CASE("build_access_review: a legacy ITServiceOwner group role row is listed (#6969 B7)",
+          "[access_review][model][pg][6969]") {
+    ModelHarness h;
+    h.add_user("gina");
+    const auto gid = make_group(h, "grp-legacy", "Legacy");
+    yuzu::test::plant_group_role_row(h.rbac_db->dsn(), {gid, "user", "gina", "ITServiceOwner"});
+
+    auto result = build_access_review(h.auth_db.get(), h.rbac.get(), h.engines.get(), nullptr,
+                                      nullptr, h.grants.get());
+    REQUIRE(result.has_value());
+    const auto* row = find_scoped(*result, "user", "gina", "grp-legacy");
+    REQUIRE(row != nullptr);
+    CHECK(row->roles == std::vector<std::string>{"ITServiceOwner"});
+}
+
+// B4: R1 for the grant read. No owner, or an owner whose database is gone, is `unexpected`.
+TEST_CASE("build_access_review: no grant owner, or a failing grant read, is unexpected and never a "
+          "fleet-only or partial list (#6969 B4)",
+          "[access_review][model][pg][6969]") {
+    ModelHarness h;
+    REQUIRE(h.rbac->create_role({.name = "R1", .description = "d"}).has_value());
+    h.add_user("alice");
+    REQUIRE(h.rbac->assign_role({"user", "alice", "R1"}).has_value());
+
+    auto null_owner = build_access_review(h.auth_db.get(), h.rbac.get(), h.engines.get(), nullptr,
+                                          nullptr, nullptr);
+    REQUIRE_FALSE(null_owner.has_value());
+    CHECK(null_owner.error() == "grant owner unavailable");
+
+    // An owner on a database that is dropped out from under it: the grant read fails while every
+    // store the model reads afterwards is still readable.
+    std::optional<yuzu::test::PostgresTestDb> doomed;
+    doomed.emplace(access_review_model_rbac_tpl);
+    REQUIRE(doomed->available());
+    PgPool doomed_pool{{.conninfo = doomed->dsn(), .size = 2}};
+    REQUIRE(doomed_pool.valid());
+    AccessReviewGrantOwner doomed_owner{doomed_pool};
+    doomed.reset(); // DROP DATABASE ... WITH (FORCE)
+
+    auto dropped = build_access_review(h.auth_db.get(), h.rbac.get(), h.engines.get(), nullptr,
+                                       nullptr, &doomed_owner);
+    REQUIRE_FALSE(dropped.has_value());
+    CHECK(dropped.error().find("failed to read grants") != std::string::npos);
+}
+
+// B11 (CSV): the full header, a fleet row and a scoped row whose group name needs escaping.
+TEST_CASE("to_csv: the scope columns follow principal_id and escape a group name (#6969 B11)",
+          "[access_review][model][6969]") {
+    AccessReviewRow fleet;
+    fleet.principal_type = "user";
+    fleet.principal_id = "alice";
+    fleet.display_name = "alice";
+    fleet.roles = {"Viewer"};
+    fleet.last_activity_kind = "n/a";
+    fleet.lifecycle_state = "active";
+    fleet.source = "local";
+    AccessReviewRow scoped = fleet;
+    scoped.scope_group_id = "grp-1";
+    scoped.scope_group_name = "North, \"HQ\"";
+
+    const auto csv = to_csv({fleet, scoped}, "enabled");
+    CHECK(csv.starts_with("# rbac_enforcement=enabled\r\nprincipal_type,principal_id,scope,"
+                          "scope_group_id,scope_group_name,display_name,owner_or_email,roles,"
+                          "effective_permission_count,last_activity_ms,last_activity_kind,"
+                          "classification,lifecycle_state,source\r\n"));
+    CHECK(csv.find("user,alice,fleet,,,alice,,Viewer,0,0,n/a,,active,local\r\n") !=
+          std::string::npos);
+    CHECK(csv.find("user,alice,management_group,grp-1,\"North, \"\"HQ\"\"\",alice,,Viewer,0,0,n/a,,"
+                   "active,local\r\n") != std::string::npos);
 }

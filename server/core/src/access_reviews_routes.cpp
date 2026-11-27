@@ -124,7 +124,8 @@ void register_access_reviews_routes(HttpRouteSink& sink, ReviewsDeps deps) {
                  (void)detail::emit_behavioral_audit(
                      deps.audit_fn, req, res, "access_review.exported", "success", "AccessReview", "",
                      "format=view rows=" + std::to_string(grants->rows.size()) +
-                         " rbac_enforcement=" + grants->rbac_enforcement);
+                         " rbac_enforcement=" + grants->rbac_enforcement + " group_scoped_rows=" +
+                         std::to_string(count_group_scoped_rows(grants->rows)));
                  respond_fragment(res, render_grants(*grants));
              });
 }

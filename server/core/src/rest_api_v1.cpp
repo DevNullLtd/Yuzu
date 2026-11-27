@@ -1330,7 +1330,7 @@ const std::string& openapi_spec() {
       "RbacRole": {"type": "object", "properties": {"name": {"type": "string"}, "description": {"type": "string"}, "is_system": {"type": "boolean"}, "created_at": {"type": "integer", "format": "int64"}}, "required": ["name", "description", "is_system", "created_at"]},
       "RbacPermission": {"type": "object", "properties": {"securable_type": {"type": "string"}, "operation": {"type": "string"}, "effect": {"type": "string", "enum": ["allow", "deny"]}}, "required": ["securable_type", "operation", "effect"]},
       "RbacRoleAssignment": {"type": "object", "properties": {"principal_type": {"type": "string", "description": "user, group or engine, as recorded on the grant row."}, "principal_id": {"type": "string"}, "role_name": {"type": "string"}}, "required": ["principal_type", "principal_id", "role_name"]},
-      "AccessReviewExportRow": {"type": "object", "properties": {"principal_type": {"type": "string", "description": "user, group or engine."}, "principal_id": {"type": "string"}, "display_name": {"type": "string", "description": "Equals principal_id for an orphaned grant."}, "owner_or_email": {"type": "string", "description": "Empty when not resolvable."}, "roles": {"type": "array", "items": {"type": "string"}, "description": "Direct role grants only."}, "effective_permission_count": {"type": "integer"}, "last_activity_ms": {"type": "integer", "format": "int64", "description": "Epoch ms; 0 when unknown or not applicable."}, "last_activity_kind": {"type": "string", "enum": ["last_used", "n/a"]}, "classification": {"type": "string", "description": "Engine principals: internal or external; otherwise empty."}, "lifecycle_state": {"type": "string", "description": "active, disabled, revoked, unknown, or empty for a group."}, "source": {"type": "string", "description": "local, scim, idp, engine or orphan."}}, "required": ["principal_type", "principal_id", "display_name", "owner_or_email", "roles", "effective_permission_count", "last_activity_ms", "last_activity_kind", "classification", "lifecycle_state", "source"]},
+      "AccessReviewExportRow": {"type": "object", "properties": {"principal_type": {"type": "string", "description": "user, group or engine."}, "principal_id": {"type": "string"}, "scope": {"type": "string", "enum": ["fleet", "management_group"], "description": "fleet for a role granted fleet-wide, management_group for a role granted on a management group. One row per principal per scope."}, "scope_group_id": {"type": "string", "description": "The management group's id; empty for a fleet-wide row."}, "scope_group_name": {"type": "string", "description": "The group's name; empty for a fleet-wide row, or when the name is unavailable."}, "display_name": {"type": "string", "description": "Equals principal_id for an orphaned grant."}, "owner_or_email": {"type": "string", "description": "Empty when not resolvable."}, "roles": {"type": "array", "items": {"type": "string"}, "description": "Direct role grants only."}, "effective_permission_count": {"type": "integer"}, "last_activity_ms": {"type": "integer", "format": "int64", "description": "Epoch ms; 0 when unknown or not applicable."}, "last_activity_kind": {"type": "string", "enum": ["last_used", "n/a"]}, "classification": {"type": "string", "description": "Engine principals: internal or external; otherwise empty."}, "lifecycle_state": {"type": "string", "description": "active, disabled, revoked, unknown, or empty for a group."}, "source": {"type": "string", "description": "local, scim, idp, engine or orphan."}}, "required": ["principal_type", "principal_id", "scope", "scope_group_id", "scope_group_name", "display_name", "owner_or_email", "roles", "effective_permission_count", "last_activity_ms", "last_activity_kind", "classification", "lifecycle_state", "source"]},
       "AccessReviewCampaign": {"type": "object", "properties": {"campaign_id": {"type": "string"}, "title": {"type": "string"}, "status": {"type": "string", "enum": ["open", "closed"]}, "created_by": {"type": "string"}, "created_at_ms": {"type": "integer", "format": "int64", "description": "Database clock (epoch ms) at the start of the transaction that opened the campaign."}, "closed_by": {"type": "string", "description": "Empty while open."}, "closed_at_ms": {"type": "integer", "format": "int64", "description": "0 while open. Database clock (epoch ms) at the start of the transaction that closed the campaign. A decision that overlapped the close can carry a later decided_at_ms; order decisions by seq, not by these stamps."}, "rbac_enforcement": {"type": "string", "enum": ["enabled", "disabled", "degraded", ""], "description": "RBAC state frozen at open; empty for a campaign opened before this field existed."}}, "required": ["campaign_id", "title", "status", "created_by", "created_at_ms", "closed_by", "closed_at_ms", "rbac_enforcement"]},
       "AccessReviewGrantSnapshot": {"type": "object", "properties": {"display_name": {"type": "string"}, "owner_or_email": {"type": "string"}, "scope_group_name": {"type": "string", "description": "The management group's name when the campaign opened; empty for a fleet-wide grant, or when the name was unavailable. Absent from a snapshot frozen before this key existed, which reads as empty. The scope itself is the attestation's scope field, never this key."}, "effective_permission_count": {"type": "integer"}, "last_activity_ms": {"type": "integer", "format": "int64"}, "last_activity_kind": {"type": "string", "enum": ["last_used", "n/a"]}, "classification": {"type": "string"}, "lifecycle_state": {"type": "string"}, "source": {"type": "string"}}},
 )json"
@@ -4169,6 +4169,9 @@ void RestApiV1::register_routes(
     // values here — same as every other dependency in this function — so the
     // route lambdas below capture plain values, not `this`.
     EnginePrincipalStore* eps = engine_principal_store_;
+    // #6969 - the grant owner both access-review population builders read through (null =
+    // unwired: the export and the campaign open answer 503, never a fleet-only list).
+    const AccessReviewGrantOwner* access_review_grants = access_review_grant_owner_;
     UserExistsFn user_exists_fn = user_exists_fn_;
     // #4990 - the Forensics plugin set feeding every ResponseStore read's tier filter (null =
     // unwired, e.g. a test harness); snapshotted like the members above.
@@ -11335,21 +11338,23 @@ void RestApiV1::register_routes(
     // export, ?format=json|csv (default json).
     //
     // #2225 chokepoint note: this is a FLEET-WIDE read of per-*principal*
-    // authorization evidence (every user/group/engine-principal's direct role
-    // grants), gated on the dedicated `AccessReview:Read` securable — seeded
-    // to Administrator + the Reviewer role only — NOT the ADR-0017
-    // `authorize_list_read` admit-then-filter chokepoint every new
-    // per-*agent* list read must use. A management-group-confinement filter
-    // would make this export USELESS as CC6.2 evidence: a reviewer certifying
-    // the fleet must see the ENTIRE grant population, not one operator's
-    // confined slice of it. It remains a global/unconfined evidence read by
-    // design — the dedicated narrow securable now correctly scopes it so
-    // AuditLog:Read holders like Operator/PlatformEngineer can no longer pull
-    // the grant graph.
+    // authorization evidence (every direct role grant, held fleet-wide or on a
+    // management group, one row per principal per scope), gated on the dedicated
+    // `AccessReview:Read` securable — seeded to Administrator + the Reviewer role
+    // only — NOT the ADR-0017 `authorize_list_read` admit-then-filter chokepoint
+    // every new per-*agent* list read must use. The export has no boundary to
+    // FILTER by: a group-scoped grant has a group DIMENSION and is listed with
+    // it, never narrowed by it, and a management-group-confinement filter would
+    // make this export USELESS as CC6.2 evidence: a reviewer certifying the
+    // fleet must see the ENTIRE grant population, not one operator's confined
+    // slice of it. It remains a global/unconfined evidence read by design — the
+    // dedicated narrow securable now correctly scopes it so AuditLog:Read
+    // holders like Operator/PlatformEngineer can no longer pull the grant graph.
     sink.Get(
         "/api/v1/access-reviews/export",
         [perm_fn, auth_fn, audit_fn, auth_db, rbac_store, eps, token_store, directory_sync,
-         metrics_registry](const httplib::Request& req, httplib::Response& res) {
+         access_review_grants, metrics_registry](const httplib::Request& req,
+                                                 httplib::Response& res) {
             if (!perm_fn(req, res, "AccessReview", "Read"))
                 return;
             auto session = auth_fn(req, res);
@@ -11373,7 +11378,8 @@ void RestApiV1::register_routes(
             // regardless of outcome — a slow/failing build_access_review is exactly
             // the signal an on-call needs, not just the happy path.
             const auto build_start = std::chrono::steady_clock::now();
-            auto rows_res = build_access_review(auth_db, rbac_store, eps, token_store, directory_sync);
+            auto rows_res = build_access_review(auth_db, rbac_store, eps, token_store, directory_sync,
+                                          access_review_grants);
             if (metrics_registry) {
                 const std::chrono::duration<double> elapsed =
                     std::chrono::steady_clock::now() - build_start;
@@ -11412,7 +11418,9 @@ void RestApiV1::register_routes(
                 audit_emitted =
                     audit_fn(req, "access_review.exported", "success", "AccessReview", "",
                             "format=" + format + " rows=" + std::to_string(rows.size()) +
-                                " rbac_enforcement=" + rbac_enforcement);
+                                " rbac_enforcement=" + rbac_enforcement +
+                                " group_scoped_rows=" +
+                                std::to_string(count_group_scoped_rows(rows)));
             } catch (const std::exception& ex) {
                 spdlog::warn("access_review.exported audit emission threw: {}", ex.what());
             }
@@ -11442,6 +11450,9 @@ void RestApiV1::register_routes(
                 arr.add(JObj()
                             .add("principal_type", r.principal_type)
                             .add("principal_id", r.principal_id)
+                            .add("scope", std::string(scope_kind(r.scope_group_id)))
+                            .add("scope_group_id", r.scope_group_id)
+                            .add("scope_group_name", r.scope_group_name)
                             .add("display_name", r.display_name)
                             .add("owner_or_email", r.owner_or_email)
                             .raw("roles", roles.str())
@@ -11567,7 +11578,7 @@ void RestApiV1::register_routes(
     sink.Post(
         "/api/v1/access-reviews",
         [perm_fn, auth_fn, audit_fn, access_review_store, auth_db, rbac_store, eps, token_store,
-         directory_sync, metrics_registry,
+         directory_sync, access_review_grants, metrics_registry,
          ar_refuse_browser_write](const httplib::Request& req, httplib::Response& res) {
             if (!perm_fn(req, res, "AccessReview", "Attest"))
                 return;
@@ -11612,7 +11623,8 @@ void RestApiV1::register_routes(
                 return;
             }
 
-            auto rows_res = build_access_review(auth_db, rbac_store, eps, token_store, directory_sync);
+            auto rows_res = build_access_review(auth_db, rbac_store, eps, token_store, directory_sync,
+                                          access_review_grants);
             if (!rows_res) {
                 res.status = 503;
                 res.set_content(detail::a4_error(res, rows_res.error(),
@@ -11659,7 +11671,9 @@ void RestApiV1::register_routes(
                 open_audit_emitted =
                     audit_fn(req, "access_review.campaign_opened", "success", "AccessReview",
                             *open_res, "grants=" + std::to_string(frozen.size()) +
-                                           " rbac_enforcement=" + rbac_enforcement);
+                                           " rbac_enforcement=" + rbac_enforcement +
+                                           " group_scoped_grants=" +
+                                           std::to_string(count_group_scoped_grants(frozen)));
             } catch (const std::exception& ex) {
                 spdlog::warn("access_review.campaign_opened audit emission threw: {}", ex.what());
             }

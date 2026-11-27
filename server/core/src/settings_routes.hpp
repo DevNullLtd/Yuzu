@@ -57,6 +57,7 @@ inline constexpr std::uint64_t kStampThrewLogEvery = 100;
 struct Config;
 class RbacStore;
 class AccessReviewStore;
+class AccessReviewGrantOwner; // #6969, borrowed (access-review grant population)
 class DirectorySync;
 class ScimStore;
 
@@ -237,6 +238,14 @@ public:
     /// ctor param to keep the stacked-PR wiring in server.cpp low-risk.
     void set_engine_principal_store(EnginePrincipalStore* store) {
         engine_principal_store_ = store;
+    }
+
+    /// #6969 - the cross-store grant owner the Access Reviews grants fragment reads the grant
+    /// population through (fleet-wide AND management-group role grants, one statement).
+    /// Borrowed; must outlive this object. Unset (nullptr) = the fragment renders its
+    /// "data unavailable" row, never a fleet-grants-only table.
+    void set_access_review_grant_owner(const AccessReviewGrantOwner* owner) {
+        access_review_grant_owner_ = owner;
     }
 
     /// Inject the RBAC store (nullable — same deferred-wiring pattern as
@@ -524,6 +533,7 @@ private:
     // Nullable — see set_engine_principal_store(). Non-owning; lifetime is
     // server.cpp's, which outlives this object.
     EnginePrincipalStore* engine_principal_store_{nullptr};
+    const AccessReviewGrantOwner* access_review_grant_owner_{nullptr}; // #6969, borrowed
     // Nullable — see set_rbac_store() / set_access_review_store() /
     // set_access_review_directory_sync(). Non-owning; lifetime is
     // server.cpp's, which outlives this object.

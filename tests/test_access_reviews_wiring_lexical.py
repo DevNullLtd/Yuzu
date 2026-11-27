@@ -579,5 +579,79 @@ class BootRefusalDocs(unittest.TestCase):
         self.assertTrue(boot_refusal_problems(server, store, doc.replace(BOOT_REFUSAL, "x")))
 
 
+MODEL_CPP = SRC_DIR / "access_review_model.cpp"
+
+
+def owner_problems(server, rest, mcp, settings, model):
+    """The grant population comes from ONE query owner (#6969): `build_access_review` must not read
+    the RBAC grant table itself, every one of its six callers must pass the owner, and `server.cpp`
+    must construct it from the shared pool and hand it to the three route modules. A caller that
+    forgets the owner would fail closed at runtime (the null-owner test), so this pin is about the
+    wiring being COMPLETE, not about safety. Comments are stripped first."""
+    server, rest, mcp = (normalise(strip_block_comments(x)) for x in (server, rest, mcp))
+    settings, model = normalise(strip_block_comments(settings)), normalise(strip_block_comments(model))
+    out = []
+    if "list_all_principal_roles_checked" in model:
+        out.append("access_review_model.cpp reads the RBAC grant table itself again (use the owner)")
+    if "grants->read_all_checked()" not in model:
+        out.append("build_access_review no longer reads the grants through the owner")
+    if "std::make_unique<AccessReviewGrantOwner>(*pg_pool_" not in server:
+        out.append("server.cpp no longer constructs the AccessReviewGrantOwner from *pg_pool_")
+    if "access_review_grant_owner_.get());" not in server:
+        out.append("server.cpp no longer passes the owner to .grants_fn")
+    for module in ("settings_routes_", "rest_api_v1_", "mcp_server_"):
+        if f"{module}->set_access_review_grant_owner(access_review_grant_owner_.get());" not in server:
+            out.append(f"server.cpp no longer calls {module}->set_access_review_grant_owner(...)")
+    for name, text, arg, want in (("rest_api_v1.cpp", rest, "access_review_grants", 2),
+                                  ("mcp_server.cpp", mcp, "access_review_grant_owner_", 2),
+                                  ("settings_routes.cpp", settings, "access_review_grant_owner_", 1)):
+        calls = re.findall(r"build_access_review\(([^;]*?)\);", text)
+        if len(calls) != want:
+            out.append(f"{name}: expected {want} build_access_review( calls, found {len(calls)}")
+        for c in calls:
+            if not c.rstrip().endswith(arg):
+                out.append(f"{name}: a build_access_review( call does not pass {arg} last")
+    return out
+
+
+class GrantOwnerWiring(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.src = tuple(p.read_text(encoding="utf-8")
+                        for p in (SERVER_CPP, REST_CPP, MCP_CPP, SETTINGS_CPP, MODEL_CPP))
+
+    def test_source_is_clean(self):
+        p = owner_problems(*self.src)
+        for m in p:
+            print(f"\n::error::{TAG}: {m}{HINT}", file=sys.stderr)
+        self.assertEqual(p, [])
+
+    def test_each_pin_is_live(self):
+        server, rest, mcp, settings, model = self.src
+        mutations = [
+            ("model reads the grant table itself", (server, rest, mcp, settings,
+                                                    model + "\nauto g = rbac->list_all_principal_roles_checked();\n")),
+            ("owner no longer constructed", (server.replace("std::make_unique<AccessReviewGrantOwner>(*pg_pool_",
+                                                           "std::make_unique<AccessReviewGrantOwnerX>(*pg_pool_"),
+                                            rest, mcp, settings, model)),
+            ("rest setter call dropped", (server.replace("rest_api_v1_->set_access_review_grant_owner(",
+                                                         "rest_api_v1_->set_access_review_owner_("),
+                                          rest, mcp, settings, model)),
+            ("mcp setter call dropped", (server.replace("mcp_server_->set_access_review_grant_owner(",
+                                                        "mcp_server_->set_access_review_owner_("),
+                                         rest, mcp, settings, model)),
+            ("settings setter call dropped", (server.replace("settings_routes_->set_access_review_grant_owner(",
+                                                             "settings_routes_->set_access_review_owner_("),
+                                              rest, mcp, settings, model)),
+            ("a REST caller forgets the owner", (server, rest.replace("directory_sync,\n                                          access_review_grants);",
+                                                                      "directory_sync);", 1), mcp, settings, model)),
+            ("the model stops using the owner", (server, rest, mcp, settings,
+                                                 model.replace("grants->read_all_checked()", "grants_x()"))),
+        ]
+        for label, args in mutations:
+            with self.subTest(mutation=label):
+                self.assertTrue(owner_problems(*args), f"{label}: NOT detected by the gate")
+
+
 if __name__ == "__main__":
     sys.exit(0 if unittest.main(exit=False).result.wasSuccessful() else 1)

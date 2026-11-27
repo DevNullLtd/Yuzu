@@ -10,12 +10,13 @@
 /// separate concern — `access_review_store.hpp`.
 ///
 /// UP-1 (governance hardening round, HIGH — completeness): the export's
-/// SPINE is the grant table, not any roster. `build_access_review` reads
-/// EVERY `(principal_type, principal_id, role_name)` row on record via
-/// `RbacStore::list_all_principal_roles_checked()` — one bulk read — and
-/// groups it by principal. A principal holding a live grant ALWAYS produces
-/// a row, even when its `principal_id` matches nothing in the
-/// users/groups/engine-principal rosters (a since-deleted user, a stale IdP-
+/// SPINE is the grant tables, not any roster. `build_access_review` reads
+/// EVERY role grant on record — fleet-wide (`rbac_store.principal_roles`) AND at
+/// management-group scope (`management_group_store.management_group_roles`, #6969) — through
+/// ONE query owner, `AccessReviewGrantOwner::read_all_checked()`, in ONE statement on one
+/// snapshot, and groups it by (principal, scope). A principal holding a live grant ALWAYS
+/// produces a row per scope it holds a grant at, even when its `principal_id` matches nothing
+/// in the users/groups/engine-principal rosters (a since-deleted user, a stale IdP-
 /// provisioned row, or an OIDC/SSO principal minted outside any roster,
 /// e.g. `oidc:<iss>#<sub>`) — such a row is enriched as an "orphan"
 /// (`display_name = principal_id`, `source = "orphan"`,
@@ -23,24 +24,31 @@
 /// design walked the three ROSTERS and asked RBAC per member — a grant
 /// belonging to a principal outside every roster was a silent false
 /// negative in exactly the evidence CC6.2 exists to produce; walking the
-/// grant table directly makes that omission structurally impossible. The
+/// grant tables directly makes that omission structurally impossible. The
 /// rosters (`AuthDB::list_users_including_inactive`, `RbacStore::list_groups_checked`,
 /// `EnginePrincipalStore::list_all_checked`) are still read, but only to
 /// ENRICH a grant-table row with display metadata — a principal with ZERO
 /// grants produces no row (nothing to review), which is the intended scope
 /// narrowing: this export answers "who currently has access", not "who
-/// exists".
+/// exists". An IdP or RBAC group that holds a grant appears as ONE row; its members are not
+/// listed (out of scope).
+///
+/// One snapshot, and its limit (#6969): the two grant tables are read in one statement, so a
+/// grant moved between fleet and group scope by a concurrent writer is listed exactly once.
+/// That guarantee covers the GRANT SPINE only: the role-permission memo and the roster reads are
+/// separate statements, so a roster read that is a moment older changes a row's display
+/// metadata, never whether a grant appears.
 ///
 /// R1 (error propagation, codex BLOCK): a compliance export that silently
 /// drops rows on a transient read failure is worse than one that fails
 /// loudly — a partial grant set that reads as "the complete list" is a false
 /// negative in exactly the evidence this feature exists to produce.
 /// `build_access_review` therefore returns `std::unexpected` on the FIRST
-/// read failure it hits (across the grant table, role-permission table,
+/// read failure it hits (across the grant read, a NULL grant owner, role-permission table,
 /// users, groups, engine principals, and API tokens) and NEVER a partial
 /// result. Every bulk read this function drives uses a
 /// `std::expected`-returning accessor; five of those accessors
-/// (`RbacStore::list_all_principal_roles_checked`,
+/// (`AccessReviewGrantOwner::read_all_checked`,
 /// `list_all_role_permissions_checked`, `get_role_permissions_checked`,
 /// `list_groups_checked`, `EnginePrincipalStore::list_all_checked`) were
 /// added/exist specifically because the pre-existing bare-vector form
@@ -109,6 +117,7 @@ class RbacStore;
 class EnginePrincipalStore;
 class ApiTokenStore;
 class DirectorySync;
+class AccessReviewGrantOwner;
 
 /// One row of the cross-principal access-review export. One row per
 /// principal HOLDING AT LEAST ONE GRANT (UP-1, file header) — a principal
@@ -136,18 +145,21 @@ struct AccessReviewRow {
                         ///< normalisation of the principal's provenance ("orphan" = grant with no
                         ///< matching roster row, UP-1); see the .cpp for the exact mapping
     /// The scope the row's grants are held at (#6969): `""` is fleet-wide, any other value is a
-    /// management group's id. Always empty today: `build_access_review` lists fleet-wide grants
-    /// only, so the population is unchanged. Part of the identity a campaign freezes and an
+    /// management group's id. One row per (principal_type, principal_id, scope): a principal
+    /// holding the same role at fleet scope and on a group has two rows, each with its own
+    /// `roles` and `effective_permission_count`. Part of the identity a campaign freezes and an
     /// attestation names (`GrantRef::scope_group_id`).
     std::string scope_group_id;
     /// The group's name when the row was built (freeze-time evidence), `""` for a fleet-wide row
-    /// or when the name is unavailable. Written into the frozen snapshot as `scope_group_name`; a
-    /// snapshot written before that key existed has none, and a reader treats it as `""`.
+    /// or when the name is unavailable (a blank name, or the group row was not found). Written
+    /// into the frozen snapshot as `scope_group_name`; a snapshot written before that key existed
+    /// has none, and a reader treats it as `""`.
     std::string scope_group_name;
     /// False when this row's group role rows named a group with no group row (the foreign key
     /// forbids it, so this means the key was bypassed). The row is KEPT (clause 3). Not on the
     /// wire: the owner logs it, and the renderers show "name unavailable" for any empty name.
     bool scope_group_found{true};
+};
 
 /// One grant as `AccessReviewGrantOwner` reads it: a role held by a principal at fleet scope
 /// (`scope_group_id` empty) or on one management group. Pure data; the owner includes this
@@ -168,20 +180,26 @@ struct ScopedGrant {
                                   : std::string_view{"management_group"};
 }
 
-/// Build the full cross-principal access-review export. `users`, `rbac`, and
-/// `engines` are REQUIRED — a null pointer, or a store that reports itself
-/// closed, fails the whole call with `std::unexpected` (this export cannot
-/// honestly represent "some principal types unavailable" as a partial
-/// result). `tokens` and `dirsync` are OPTIONAL enrichment (see file header);
-/// pass `nullptr` to skip that enrichment without failing the export.
+/// Build the full cross-principal access-review export. `users`, `rbac`, `engines` and `grants`
+/// are REQUIRED — a null pointer, or a store that reports itself closed, fails the whole call
+/// with `std::unexpected` (this export cannot honestly represent "some principal types
+/// unavailable", or "fleet grants only", as a partial result). `tokens` and `dirsync` are
+/// OPTIONAL enrichment (see file header); pass `nullptr` to skip that enrichment without failing
+/// the export. `grants` has NO default: a caller that forgets the owner must fail loudly, never
+/// quietly list fleet grants only (the #6969 defect).
+///
+/// One row per (principal_type, principal_id, scope), ordered by (type, id) then scope with the
+/// fleet-wide row first. `rbac` is still needed for the role-permission memo, the groups
+/// roster and the enforcement label; the grants no longer come from it.
 ///
 /// R1: returns `std::unexpected(msg)` on the FIRST read failure encountered
-/// (the bulk grant-table read, the bulk role-permission read, or the
+/// (the grant read, the bulk role-permission read, or the
 /// user/group/engine-principal/token roster reads) — never a partial
 /// `vector<AccessReviewRow>`.
 [[nodiscard]] std::expected<std::vector<AccessReviewRow>, std::string>
 build_access_review(AuthDB* users, RbacStore* rbac, EnginePrincipalStore* engines,
-                    ApiTokenStore* tokens, DirectorySync* dirsync);
+                    ApiTokenStore* tokens, DirectorySync* dirsync,
+                    const AccessReviewGrantOwner* grants);
 
 /// Expand export rows into the grants a campaign freezes at open: one `GrantRef` per (row, role)
 /// pair, in row order then role order, each carrying the row's non-role fields as an opaque JSON
@@ -191,6 +209,16 @@ build_access_review(AuthDB* users, RbacStore* rbac, EnginePrincipalStore* engine
 /// depend on (the engine owner is written under `kSnapshotOwnerKey`), so never hand-build a
 /// `GrantRef` in a handler.
 [[nodiscard]] std::vector<GrantRef> freeze_population(const std::vector<AccessReviewRow>& rows);
+
+/// The number of export rows held at management-group scope (a nonempty `scope_group_id`). The
+/// unit of the `group_scoped_rows=` audit token on `access_review.exported`: ROWS, one per
+/// principal per scope, so it is at most `rows.size()`. One helper for the three export sites.
+[[nodiscard]] std::size_t count_group_scoped_rows(const std::vector<AccessReviewRow>& rows) noexcept;
+
+/// The number of frozen grants at management-group scope. The unit of the `group_scoped_grants=`
+/// audit token on `access_review.campaign_opened`: GRANTS, one per (row, role), so it is at most
+/// `frozen.size()` (the `grants=` token's own unit). The two names differ because the units do.
+[[nodiscard]] std::size_t count_group_scoped_grants(const std::vector<GrantRef>& frozen) noexcept;
 
 /// Serialize rows to CSV (leading metadata line + header + one row per
 /// principal). `roles` is semicolon-joined within a field. RFC 4180-style

@@ -4032,25 +4032,30 @@ static const ToolDef kTools[] = {
     // ?format=csv export path has no MCP twin — a worker that wants CSV
     // evidence uses the REST endpoint directly.
     {"export_access_review",
-     "Stateless cross-principal grant export (SOC 2 CC6.2) — every user/group/engine-"
-     "principal's DIRECT role grants right now, with effective_permission_count, last "
-     "activity, classification, lifecycle_state, and provenance. Mirrors GET "
+     "Stateless cross-principal grant export (SOC 2 CC6.2) — every DIRECT role grant right "
+     "now, fleet-wide AND on a management group, one row per principal per scope (an IdP or "
+     "RBAC group's members are not listed), with scope, scope_group_id, scope_group_name, "
+     "effective_permission_count, last activity, classification, lifecycle_state, and "
+     "provenance. Mirrors GET "
      "/api/v1/access-reviews/export exactly, JSON ONLY (the REST twin's ?format=csv has no "
      "MCP equivalent — use the REST endpoint directly for a CSV download). Deliberately "
      "gated on a GLOBAL AccessReview:Read (a dedicated securable seeded to Administrator + "
      "the Reviewer role, NOT AuditLog:Read), not a management-group-confined read — a scoped "
-     "slice would be useless as fleet-wide CC6.2 evidence. rbac_enforcement "
+     "slice would be useless as fleet-wide CC6.2 evidence; a group-scoped grant is listed "
+     "with its group, not filtered by it. If the grant read fails the tool answers an "
+     "internal error with a retry hint, never a partial list. rbac_enforcement "
      "(enabled|disabled|degraded) stamps whether RBAC actually governs this grant population "
      "right now — degraded means the read could not confirm state, so gates deny "
      "defensively, NOT that an admin turned RBAC off. Self-audited as "
      "access_review.exported; if that audit write fails the export still stands and the "
      "result carries audit_persisted:false. Requires AccessReview:Read.",
      R"({"type":"object","properties":{}})",
-     R"j({"type":"object","properties":{"count":{"type":"integer"},"rows":{"type":"array","items":{"type":"object","properties":{"principal_type":{"type":"string"},"principal_id":{"type":"string"},"display_name":{"type":"string"},"owner_or_email":{"type":"string"},"roles":{"type":"array","items":{"type":"string"}},"effective_permission_count":{"type":"integer"},"last_activity_ms":{"type":"integer"},"last_activity_kind":{"type":"string"},"classification":{"type":"string"},"lifecycle_state":{"type":"string"},"source":{"type":"string"}}}},"rbac_enforcement":{"type":"string","enum":["enabled","disabled","degraded"]},"audit_persisted":{"type":"boolean","description":"Present (false) only when the audit write for this read itself failed"}},"required":["count","rows","rbac_enforcement"]})j"},
+     R"j({"type":"object","properties":{"count":{"type":"integer"},"rows":{"type":"array","items":{"type":"object","properties":{"principal_type":{"type":"string"},"principal_id":{"type":"string"},"scope":{"type":"string","enum":["fleet","management_group"]},"scope_group_id":{"type":"string"},"scope_group_name":{"type":"string"},"display_name":{"type":"string"},"owner_or_email":{"type":"string"},"roles":{"type":"array","items":{"type":"string"}},"effective_permission_count":{"type":"integer"},"last_activity_ms":{"type":"integer"},"last_activity_kind":{"type":"string"},"classification":{"type":"string"},"lifecycle_state":{"type":"string"},"source":{"type":"string"}},"required":["principal_type","principal_id","scope","scope_group_id","scope_group_name"]}},"rbac_enforcement":{"type":"string","enum":["enabled","disabled","degraded"]},"audit_persisted":{"type":"boolean","description":"Present (false) only when the audit write for this read itself failed"}},"required":["count","rows","rbac_enforcement"]})j"},
 
     {"open_access_review",
      "Open a review campaign — freeze the CURRENT cross-principal grant population "
-     "(export_access_review expanded to one row per (principal, role) grant) into a new, "
+     "(export_access_review expanded to one grant per (principal, scope, role), management-"
+     "group role grants included) into a new, "
      "durable campaign for reviewer attestation. A grant created after this call returns is "
      "out of scope for THIS campaign (review it in the next one); a grant revoked afterward "
      "stays reviewable (frozen, not re-derived from live state). The fleet's current RBAC "
@@ -33577,7 +33582,8 @@ McpServer::HandlerFn McpServer::build_handler(
                 if (deny_if_engine_session())
                     return;
                 auto rows_res = build_access_review(auth_db, rbac_store, engine_principal_store_,
-                                                    engine_credential_store_, directory_sync);
+                                                    engine_credential_store_, directory_sync,
+                                                    access_review_grant_owner_);
                 if (!rows_res) {
                     // FAIL LOUD — never a silent partial/empty result. An empty
                     // response on a CC6.2 evidence export reads as "nothing to
@@ -33601,6 +33607,9 @@ McpServer::HandlerFn McpServer::build_handler(
                     arr.add(JObj()
                                 .add("principal_type", r.principal_type)
                                 .add("principal_id", r.principal_id)
+                                .add("scope", std::string(scope_kind(r.scope_group_id)))
+                                .add("scope_group_id", r.scope_group_id)
+                                .add("scope_group_name", r.scope_group_name)
                                 .add("display_name", r.display_name)
                                 .add("owner_or_email", r.owner_or_email)
                                 .raw("roles", roles.str())
@@ -33618,7 +33627,9 @@ McpServer::HandlerFn McpServer::build_handler(
                 const bool audit_ok = audit_fn(req, "access_review.exported", "success",
                                                "AccessReview", "",
                                                "rows=" + std::to_string(rows.size()) +
-                                                   " rbac_enforcement=" + rbac_enforcement);
+                                                   " rbac_enforcement=" + rbac_enforcement +
+                                                   " group_scoped_rows=" +
+                                                   std::to_string(count_group_scoped_rows(rows)));
                 JObj payload;
                 payload.add("count", static_cast<int64_t>(rows.size()))
                     .raw("rows", arr.str())
@@ -33668,7 +33679,8 @@ McpServer::HandlerFn McpServer::build_handler(
                     return;
                 }
                 auto rows_res = build_access_review(auth_db, rbac_store, engine_principal_store_,
-                                                    engine_credential_store_, directory_sync);
+                                                    engine_credential_store_, directory_sync,
+                                                    access_review_grant_owner_);
                 if (!rows_res) {
                     mcp_audit("failure", rows_res.error());
                     (void)audit_fn(req, "access_review.campaign_opened", "failure", "AccessReview",
@@ -33711,7 +33723,9 @@ McpServer::HandlerFn McpServer::build_handler(
                 const bool audit_ok =
                     audit_fn(req, "access_review.campaign_opened", "success", "AccessReview",
                             *open_res, "grants=" + std::to_string(frozen.size()) +
-                                           " rbac_enforcement=" + rbac_enforcement);
+                                           " rbac_enforcement=" + rbac_enforcement +
+                                           " group_scoped_grants=" +
+                                           std::to_string(count_group_scoped_grants(frozen)));
                 JObj payload;
                 payload.add("campaign_id", *open_res)
                     .add("grant_count", static_cast<int64_t>(frozen.size()));

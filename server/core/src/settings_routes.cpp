@@ -1729,10 +1729,11 @@ std::string SettingsRoutes::render_access_review_fragment(const httplib::Request
 
     auto* auth_db = auth_mgr_ ? auth_mgr_->auth_db_ptr() : nullptr;
     auto rows_res = build_access_review(auth_db, rbac_store_, engine_principal_store_,
-                                        api_token_store_, directory_sync_);
+                                        api_token_store_, directory_sync_,
+                                        access_review_grant_owner_);
 
     html += "<table class=\"user-table\">"
-            "<thead><tr><th>Principal</th><th>Roles</th><th>Perms</th>"
+            "<thead><tr><th>Principal</th><th>Scope</th><th>Roles</th><th>Perms</th>"
             "<th>Last activity</th><th>Classification</th><th>Lifecycle</th><th>Source</th>"
             "</tr></thead><tbody>";
 
@@ -1741,14 +1742,14 @@ std::string SettingsRoutes::render_access_review_fragment(const httplib::Request
         // §1): surface the failure rather than render an empty table that
         // could be misread as "zero grants exist" — a false negative in
         // exactly the evidence this feature exists to produce.
-        html += "<tr><td colspan=\"7\" class=\"feedback-error\">Access review data unavailable (" +
+        html += "<tr><td colspan=\"8\" class=\"feedback-error\">Access review data unavailable (" +
                 html_escape(rows_res.error()) + ") — please retry.</td></tr></tbody></table>";
         return html;
     }
 
     const auto& rows = *rows_res;
     if (rows.empty()) {
-        html += "<tr><td colspan=\"7\" class=\"muted\">No principals found</td></tr>";
+        html += "<tr><td colspan=\"8\" class=\"muted\">No grants found</td></tr>";
     } else {
         // Render-capped so a large RBAC population can't emit an unbounded
         // HTML fragment (mirrors inventory_ui.cpp's kDeviceRenderCap
@@ -1778,7 +1779,12 @@ std::string SettingsRoutes::render_access_review_fragment(const httplib::Request
                 html += "<br><span class=\"hint\">" +
                         html_escape(r.owner_or_email) + "</span>";
             }
-            html += "</td>"
+            const auto scope = scope_cell(r.scope_group_id, r.scope_group_name);
+            html += "</td><td";
+            if (!scope.title.empty())
+                html += " title=\"" + html_escape(scope.title) + "\"";
+            html += ">" + html_escape(scope.text) +
+                    "</td>"
                     "<td>" +
                     html_escape(roles_joined) +
                     "</td>"
@@ -1802,7 +1808,7 @@ std::string SettingsRoutes::render_access_review_fragment(const httplib::Request
         if (total > kAccessReviewRenderCap) {
             html += "<div class=\"hint\" style=\"margin-top:0.3rem\">Showing " +
                     std::to_string(shown) + " of " + std::to_string(total) +
-                    " principals — the CSV export above has the complete evidence set.</div>";
+                    " grant rows — the CSV export above has the complete evidence set.</div>";
         }
     }
     if (rows.empty())
