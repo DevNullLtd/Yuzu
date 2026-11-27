@@ -16,8 +16,8 @@
  *    counting an unstarted root fails the never-started case; not releasing a nested root as the
  *    walk enters it fails the nested-root case.
  *  - closed kind: listing a directory only closed kinds want, or testing the deadline on one, fails
- *    the closed-kind case. Starting a closed kind's root, at the top or nested, shows there only
- *    when such directories are listed too: either guard alone keeps them unlisted.
+ *    the closed-kind case. Dropping such a directory when it is popped is the one rule for a queued
+ *    directory and for a closed kind's own root, at the top or nested.
  *  - deadline in a reader: opening a file after the deadline fails the one-deadline open count;
  *    reading through the unbounded filesystem fails the recorded-reads case; keeping the rows of a
  *    candidate whose reader returned late fails the dropped-row cases.

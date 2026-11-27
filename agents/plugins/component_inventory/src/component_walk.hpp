@@ -860,18 +860,11 @@ struct Root {
             continue;
         first.started = true;
         Slot top;
-        bool wanted = false;
         for (std::size_t k = 0; k < count; ++k) {
-            if (first.index[k] == kNone)
-                continue;
-            --work[k];
-            if (open[k]) {
-                top.at[k].root = first.index[k];
-                wanted = true;
-            }
+            top.at[k].root = first.index[k];
+            if (first.index[k] != kNone)
+                --work[k];
         }
-        if (!wanted)
-            continue;
         nodes.assign(1, {kNone, first.path});
         enqueue(top);
 
@@ -937,7 +930,7 @@ struct Root {
                         Slot next{static_cast<std::uint32_t>(nodes.size()), {}};
                         bool queued = false;
                         for (std::size_t k = 0; k < count; ++k) {
-                            const bool starts_here = open[k] && own_root != nullptr && own_root->index[k] != kNone;
+                            const bool starts_here = own_root != nullptr && own_root->index[k] != kNone;
                             if (live(k)) {
                                 const KindAt& at = cur.at[k];
                                 const bool deep = at.depth >= kinds[k].max_depth;
