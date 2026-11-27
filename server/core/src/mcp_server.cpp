@@ -7422,6 +7422,17 @@ static_assert(std::is_same_v<decltype(ToolDeps::ci_page_reader),
 static_assert(std::is_same_v<decltype(ToolDeps::ci_watermark_fn),
                              decltype(HardwareRoutes::Deps::ci_watermark_fn)>,
               "ToolDeps::ci_watermark_fn drifted from HardwareRoutes::Deps::ci_watermark_fn");
+static_assert(std::is_same_v<decltype(ToolDeps::removals_reader),
+                             decltype(HardwareRoutes::Deps::removals_reader)>,
+              "ToolDeps::removals_reader drifted from HardwareRoutes::Deps::removals_reader");
+static_assert(std::is_same_v<decltype(ToolDeps::removals_complete_since_fn),
+                             decltype(HardwareRoutes::Deps::removals_complete_since_fn)>,
+              "ToolDeps::removals_complete_since_fn drifted from "
+              "HardwareRoutes::Deps::removals_complete_since_fn");
+static_assert(std::is_same_v<decltype(ToolDeps::removals_watermark_fn),
+                             decltype(HardwareRoutes::Deps::removals_watermark_fn)>,
+              "ToolDeps::removals_watermark_fn drifted from "
+              "HardwareRoutes::Deps::removals_watermark_fn");
 static_assert(std::is_same_v<ToolDeps::DexScoreFn, HardwareRoutes::DexScoreFn>,
               "ToolDeps::DexScoreFn drifted from HardwareRoutes::DexScoreFn");
 static_assert(std::is_same_v<ToolDeps::CryptoAccessFn, McpServer::CryptoAccessFn>,

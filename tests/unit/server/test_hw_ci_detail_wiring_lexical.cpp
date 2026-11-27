@@ -37,6 +37,7 @@
 #include <cstddef>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace {
 
@@ -416,6 +417,67 @@ TEST_CASE("changed_since watermark wiring (LEXICAL pin, not behaviour): both bul
     CHECK(count_occurrences(mcp, "hardware_ci_page::with_watermark(") == 1);
     CHECK(count_occurrences(mcp, "hardware_ci_page::with_watermark(hardware_ci_page::read_page(") == 1);
     CHECK(count_occurrences(mcp, "hardware_ci_page::kMcpRowBudgetBytes),*rq,deps->ci_watermark_fn)") == 1);
+}
+
+// The device removals feed (GET /api/v1/inventory/removals and list_device_removals). An empty provider
+// answers 503 on every request (never an empty page), so a deps field that silently stayed empty in
+// production would take the feed down with no test noticing; a transport that grew its own bulk-read
+// cap, or took the device-CI collation gate it deliberately does not need (it never orders by
+// agent_id), would change the recorded design. This pins the production wiring: both transports are
+// handed the ONE closure per provider, each closure binds the store read and degrades to nullopt for
+// an unwired store, and each transport's one `read_page` call takes the SHARED bulk-read slots and no
+// gate, inside `with_watermark`.
+TEST_CASE("device removals feed wiring (LEXICAL pin, not behaviour): both transports are handed the one "
+          "production closure per provider, share the bulk-read slots and take no collation gate",
+          "[hardware][wiring][lexical][removals]") {
+    const std::string src = comment_free_source("server.cpp");
+    const std::string flat = squeeze(src);
+    for (const char* name : {"removals_reader", "removals_complete_since_fn", "removals_watermark_fn"}) {
+        INFO(name);
+        const std::string closure = std::string("dev_") + name;
+        REQUIRE(count_occurrences(flat, "auto" + closure + "=") == 1);
+        CHECK(count_occurrences(flat, "." + std::string(name) + "=" + closure + ",") == 1);
+        CHECK(count_occurrences(flat, "tool_deps." + std::string(name) + "=" + closure + ";") == 1);
+        CHECK(count_occurrences(flat, "." + std::string(name) + "=") == 2); // the two assignments
+        CHECK(count_occurrences(flat, std::string(name) + "=nullptr") == 0);
+        CHECK(count_occurrences(flat, std::string(name) + "={}") == 0);
+    }
+    // Each closure reads the store and answers nullopt for an unwired one, never a value of its own.
+    const auto body_of = [&](std::string_view name, std::string_view ret) {
+        return squeeze(lambda_body(src, name, ret));
+    };
+    const std::string reader = body_of("dev_removals_reader", "std::optional<std::vector<DeviceRemovalRow>>");
+    REQUIRE_FALSE(reader.empty());
+    CHECK(count_occurrences(reader, "device_inventory_store_->list_device_removals(q)") == 1);
+    CHECK(count_occurrences(reader, "returnstd::nullopt;") == 1);
+    for (const auto& [name, call] : {std::pair<const char*, const char*>{
+                                          "dev_removals_complete_since_fn",
+                                          "device_inventory_store_->removals_complete_since()"},
+                                      {"dev_removals_watermark_fn", "device_inventory_store_->removals_watermark()"}}) {
+        INFO(name);
+        const std::string body = body_of(name, "std::optional<std::int64_t>");
+        REQUIRE_FALSE(body.empty());
+        CHECK(count_occurrences(body, call) == 1);
+        CHECK(count_occurrences(body, "returnstd::nullopt;") == 1);
+        CHECK(count_occurrences(body, "chrono") == 0);
+    }
+    // Each transport's ONE read_page call: the shared slots (the same instance the bulk CI read
+    // uses), no collation gate, wrapped in with_watermark with its deps' provider.
+    const std::string rest = squeeze(comment_free_source("hardware_routes.cpp"));
+    CHECK(count_occurrences(rest, "device_removals_page::with_watermark(device_removals_page::read_page("
+                                  "deps_.removals_reader,deps_.removals_complete_since_fn,rq,gate.scope,"
+                                  "deps_.ci_read_slots,device_removals_page::kRestRowBudgetBytes),rq,"
+                                  "deps_.removals_watermark_fn)") == 1);
+    const std::string mcp = squeeze(comment_free_source("mcp_tools_hardware.cpp"));
+    CHECK(count_occurrences(mcp, "drp::with_watermark(drp::read_page(deps->removals_reader,"
+                                 "deps->removals_complete_since_fn,*rq,gate.scope,deps->ci_read_slots,"
+                                 "drp::kMcpRowBudgetBytes),*rq,deps->removals_watermark_fn)") == 1);
+    // The feed's own source never names the collation gate (a decision recorded in the model header).
+    const std::string model_hpp = squeeze(comment_free_source("device_removals_page_model.hpp"));
+    const std::string model_cpp = squeeze(comment_free_source("device_removals_page_model.cpp"));
+    CHECK(count_occurrences(model_hpp, "CollationGate") == 0);
+    CHECK(count_occurrences(model_cpp, "device_ci_read_gate") == 0);
+    CHECK(count_occurrences(model_cpp, "refuses(") == 0);
 }
 
 // The watermark statement cap (governance round 2): a first bulk page takes a SECOND lease for

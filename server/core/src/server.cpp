@@ -2068,7 +2068,8 @@ public:
         // Seeded so the first refusal reads as an increase from 0.
         metrics_.describe("yuzu_hardware_ci_read_busy_total",
                           "Bulk device-CI reads (GET /api/v1/hardware-ci and MCP "
-                          "list_hardware_ci_records) refused with a retryable 503 because every "
+                          "list_hardware_ci_records) and device removals reads (GET "
+                          "/api/v1/inventory/removals and MCP list_device_removals) refused with a retryable 503 because every "
                           "read slot on this replica was taken, by surface (rest/mcp)",
                           "counter");
         for (const char* surface : {"rest", "mcp"})
@@ -22218,6 +22219,25 @@ private:
                 return std::nullopt;
             return device_inventory_store_->device_ci_watermark();
         };
+        // The device removals feed behind GET /api/v1/inventory/removals and the MCP list_device_removals
+        // twin: ONE closure per provider for both. An unwired store reads as a degrade (nullopt),
+        // never an empty page or a guessed value. No collation gate: the read never orders by agent_id.
+        auto dev_removals_reader =
+            [this](const DeviceRemovalQuery& q) -> std::optional<std::vector<DeviceRemovalRow>> {
+            if (!device_inventory_store_)
+                return std::nullopt;
+            return device_inventory_store_->list_device_removals(q);
+        };
+        auto dev_removals_complete_since_fn = [this]() -> std::optional<std::int64_t> {
+            if (!device_inventory_store_)
+                return std::nullopt;
+            return device_inventory_store_->removals_complete_since();
+        };
+        auto dev_removals_watermark_fn = [this]() -> std::optional<std::int64_t> {
+            if (!device_inventory_store_)
+                return std::nullopt;
+            return device_inventory_store_->removals_watermark();
+        };
         // Counts a bulk read refused as busy. The label is chosen here from the closed Surface
         // enum, never from request text.
         auto hw_ci_read_busy_fn = [this](hardware_ci_page::Surface surface) {
@@ -22487,6 +22507,9 @@ private:
                              .ci_read_slots = hardware_ci_read_slots_.get(),
                              .ci_read_busy_fn = hw_ci_read_busy_fn,
                              .ci_watermark_fn = hw_ci_watermark_fn,
+                             .removals_reader = dev_removals_reader,
+                             .removals_complete_since_fn = dev_removals_complete_since_fn,
+                             .removals_watermark_fn = dev_removals_watermark_fn,
                              // Actions lens (generic action runner): the connected
                              // agent's advertised plugins/actions, copied into the
                              // gRPC-free HwPluginActions shape.
@@ -25482,6 +25505,9 @@ private:
             tool_deps.ci_read_slots = hardware_ci_read_slots_.get();
             tool_deps.ci_read_busy_fn = hw_ci_read_busy_fn;
             tool_deps.ci_watermark_fn = hw_ci_watermark_fn;
+            tool_deps.removals_reader = dev_removals_reader;
+            tool_deps.removals_complete_since_fn = dev_removals_complete_since_fn;
+            tool_deps.removals_watermark_fn = dev_removals_watermark_fn;
             tool_deps.dex_score_fn = hw_dex_score_fn;
             tool_deps.quarantine_list_fn = hw_quarantine_list_fn;
             // #7624: records an operator ended by force whose device still owes a release, for

@@ -1,0 +1,260 @@
+/// @file test_device_removals_feed_pg.cpp
+/// The device removals feed over a REAL `DeviceInventoryStore`: decommission a seeded device with
+/// `delete_agent`, then read its tombstone back through `GET /api/v1/inventory/removals` (the route
+/// the store closures of server.cpp feed, driven in-process through TestRouteSink). The fake-store
+/// unit cases live in test_device_removals_page_model.cpp and test_mcp_tools_hardware.cpp; this file
+/// proves the wired seam: the tombstone the write path appends is the row the keyset read serves,
+/// the watermark and `complete_since` come from the database clock, and a walk over a real table is
+/// complete, ordered by `seq` and free of duplicates.
+///
+/// Needs YUZU_TEST_POSTGRES_DSN (SKIPs without it).
+
+#include "device_inventory_store.hpp"
+#include "device_removals_page_model.hpp"
+#include "hardware_routes.hpp"
+#include "pg/pg_exec.hpp"
+#include "pg/pg_pool.hpp"
+#include "test_route_sink.hpp"
+#include "../test_helpers.hpp"
+
+#include <catch2/catch_test_macros.hpp>
+#include <nlohmann/json.hpp>
+
+#include <libpq-fe.h>
+
+#include <memory>
+
+#include <chrono>
+#include <cstdint>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+using namespace yuzu::server;
+using json = nlohmann::json;
+using yuzu::server::pg::PgPool;
+
+namespace {
+
+yuzu::test::PgTestTemplate removals_feed_tpl{"removals_feed", [](const std::string& dsn) {
+    PgPool pool{{.conninfo = dsn, .size = 1}};
+    DeviceInventoryStore store{pool};
+    if (!store.is_open())
+        throw std::runtime_error("removals feed template: store failed to migrate");
+}};
+
+// One CI record stored under `id`, so the decommission has a device_ci row to delete.
+void seed_ci(DeviceInventoryStore& store, const std::string& id) {
+    DeviceCiRecord r;
+    r.agent_id = id;
+    r.hostname = "host-" + id;
+    r.manufacturer = "Acme";
+    r.model = "M1";
+    r.serial = "SN-" + id;
+    r.blob_version = 1; // the older 22-field record: no section rows are needed
+    r.first_seen = 100;
+    r.last_seen = 200;
+    r.content_hash = DeviceInventoryStore::canonical_hash(r);
+    REQUIRE_FALSE(r.content_hash.empty());
+    REQUIRE(store.apply_device_ci(id, r.content_hash, std::optional<DeviceCiRecord>{r}, 1) ==
+            InventoryIngestOutcome::kStored);
+}
+
+std::int64_t db_now(PgPool& pool) {
+    auto lease = pool.acquire();
+    REQUIRE(lease);
+    auto res = yuzu::server::pg::exec_params(
+        lease.get(), "SELECT EXTRACT(EPOCH FROM clock_timestamp())::bigint", std::vector<std::string>{});
+    REQUIRE(res.status() == PGRES_TUPLES_OK);
+    return std::stoll(PQgetvalue(res.get(), 0, 0));
+}
+
+// The route over the real store: the same three closures server.cpp builds, an admit-everyone
+// global-read gate and an audit sink that records the detail it was given.
+struct Feed {
+    DeviceInventoryStore& store;
+    std::vector<std::string> audit_rows;    // action|result|type|id
+    std::vector<std::string> audit_details; // detail, parallel
+    HardwareRoutes routes;
+    // The sink is declared AFTER the route owner whose `this` its handlers capture.
+    test::TestRouteSink sink;
+
+    explicit Feed(DeviceInventoryStore& s) : store(s) {
+        HardwareRoutes::Deps deps;
+        deps.auth_fn = [](const httplib::Request&, httplib::Response&) {
+            return std::optional<auth::Session>(auth::Session{});
+        };
+        deps.scoped_perm_fn = [](const httplib::Request&, httplib::Response&, const std::string&,
+                                 const std::string&, const std::string&) { return true; };
+        deps.fleet_read_fn = [](const httplib::Request&, httplib::Response&, const std::string&,
+                                const std::string&) {
+            authz::FleetReadGate g;
+            g.admitted = true;
+            g.scope = std::nullopt; // global read (the default is deny-all)
+            return g;
+        };
+        deps.audit_fn = [this](const httplib::Request&, const std::string& a, const std::string& r,
+                               const std::string& tt, const std::string& tid, const std::string& d) {
+            audit_rows.push_back(a + "|" + r + "|" + tt + "|" + tid);
+            audit_details.push_back(d);
+            return true;
+        };
+        deps.removals_reader = [this](const DeviceRemovalQuery& q) { return store.list_device_removals(q); };
+        deps.removals_complete_since_fn = [this]() { return store.removals_complete_since(); };
+        deps.removals_watermark_fn = [this]() { return store.removals_watermark(); };
+        sink.default_headers = {{"Host", "yuzu.test"}, {"Origin", "https://yuzu.test"}};
+        routes.register_routes(sink, deps);
+    }
+
+    std::unique_ptr<httplib::Response> get(const std::string& query) {
+        auto res = sink.Get("/api/v1/inventory/removals" + query);
+        REQUIRE(res);
+        return res;
+    }
+};
+
+std::vector<std::string> ids_of(const json& data) {
+    std::vector<std::string> out;
+    for (const auto& r : data["removals"])
+        out.push_back(r["agent_id"].get<std::string>());
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("removals feed over a real store: a decommission is served back as a tombstone",
+          "[pg][removals][route]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, removals_feed_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 3}};
+    REQUIRE(pool.valid());
+    DeviceInventoryStore store{pool};
+    REQUIRE(store.is_open());
+    seed_ci(store, "agent-gone");
+    seed_ci(store, "agent-kept");
+
+    const auto complete_since = store.removals_complete_since();
+    REQUIRE(complete_since);
+    Feed feed(store);
+
+    const std::int64_t before = db_now(pool);
+    REQUIRE(store.delete_agent("agent-gone"));
+    const std::int64_t after = db_now(pool);
+
+    const auto res = feed.get("?removed_since=" + std::to_string(*complete_since));
+    REQUIRE(res->status == 200);
+    CHECK(res->get_header_value("Cache-Control") == "no-store");
+    const json body = json::parse(res->body);
+    CHECK(body["meta"]["api_version"] == "v1");
+    const json& data = body["data"];
+    REQUIRE(data["removals"].size() == 1);
+    CHECK(data["removals"][0]["agent_id"] == "agent-gone");
+    CHECK(data["removals"][0].size() == 2); // agent_id and removed_at, nothing else
+    CHECK(data["removals"][0]["removed_at"].get<std::int64_t>() >= before);
+    CHECK(data["removals"][0]["removed_at"].get<std::int64_t>() <= after);
+    CHECK(data["next_cursor"].is_null());
+    CHECK(data["complete_since"] == *complete_since);
+    // The first page carries the watermark: the database clock minus the 300 s margin.
+    REQUIRE(data.contains("next_removed_since"));
+    CHECK(data["next_removed_since"].get<std::int64_t>() >= before - 300 - 2);
+    CHECK(data["next_removed_since"].get<std::int64_t>() <= after - 300 + 2);
+
+    // One fail-closed audit row for the served page, no device id in it.
+    REQUIRE(feed.audit_rows.size() == 1);
+    CHECK(feed.audit_rows[0] == "inventory.devices.removals|success|Inventory|fleet");
+    CHECK(feed.audit_details[0] == "device removals (REST): rows=1");
+}
+
+TEST_CASE("removals feed over a real store: a device with no CI row still leaves a signal, and a retry repeats",
+          "[pg][removals][route]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, removals_feed_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 3}};
+    REQUIRE(pool.valid());
+    DeviceInventoryStore store{pool};
+    REQUIRE(store.is_open());
+    const auto complete_since = store.removals_complete_since();
+    REQUIRE(complete_since);
+    Feed feed(store);
+
+    // Never synced CI (an agent whose hardware section did not arrive): the tombstone is still
+    // appended, so the CMDB can erase the installed software it holds.
+    REQUIRE(store.delete_agent("software-only"));
+    REQUIRE(store.delete_agent("software-only")); // a retried cascade appends another row
+
+    const auto res = feed.get("?removed_since=" + std::to_string(*complete_since));
+    INFO(res->body);
+    REQUIRE(res->status == 200);
+    const json data = json::parse(res->body)["data"];
+    CHECK(ids_of(data) == std::vector<std::string>{"software-only", "software-only"});
+}
+
+TEST_CASE("removals feed over a real store: a walk with a small limit is complete, ordered and duplicate-free",
+          "[pg][removals][route]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, removals_feed_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 3}};
+    REQUIRE(pool.valid());
+    DeviceInventoryStore store{pool};
+    REQUIRE(store.is_open());
+    const auto complete_since = store.removals_complete_since();
+    REQUIRE(complete_since);
+    Feed feed(store);
+
+    // Ids chosen so byte order, locale order and seq order all differ: the feed is in seq order.
+    const std::vector<std::string> removed = {"zeta", "Alpha", "mid-1", "beta", "Mid-2"};
+    for (const auto& id : removed)
+        REQUIRE(store.delete_agent(id));
+
+    std::vector<std::string> seen;
+    std::string cursor;
+    int pages = 0;
+    do {
+        std::string q = "?removed_since=" + std::to_string(*complete_since) + "&limit=2";
+        if (!cursor.empty())
+            q += "&cursor=" + cursor;
+        const auto res = feed.get(q);
+        REQUIRE(res->status == 200);
+        const json data = json::parse(res->body)["data"];
+        for (const auto& id : ids_of(data))
+            seen.push_back(id);
+        // The watermark rides the FIRST page only.
+        CHECK(data.contains("next_removed_since") == (pages == 0));
+        cursor = data["next_cursor"].is_null() ? std::string{} : data["next_cursor"].get<std::string>();
+        REQUIRE(++pages <= 4);
+    } while (!cursor.empty());
+    CHECK(seen == removed); // seq order, each once
+    CHECK(pages == 3);      // 2 + 2 + 1
+
+    // The cursor is bound to removed_since: the same token with another value is refused.
+    const auto first = feed.get("?removed_since=" + std::to_string(*complete_since) + "&limit=2");
+    const std::string token = json::parse(first->body)["data"]["next_cursor"].get<std::string>();
+    const auto mismatch = feed.get("?removed_since=" + std::to_string(*complete_since + 1) +
+                                   "&limit=2&cursor=" + token);
+    CHECK(mismatch->status == 400);
+    CHECK(json::parse(mismatch->body)["error"]["message"] == "invalid cursor; restart from the first page");
+}
+
+TEST_CASE("removals feed over a real store: removed_since older than complete_since is the terminal refusal",
+          "[pg][removals][route][complete_since]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, removals_feed_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 3}};
+    REQUIRE(pool.valid());
+    DeviceInventoryStore store{pool};
+    REQUIRE(store.is_open());
+    const auto complete_since = store.removals_complete_since();
+    REQUIRE(complete_since);
+    REQUIRE(*complete_since > 1000);
+    Feed feed(store);
+    REQUIRE(store.delete_agent("agent-x"));
+
+    const auto old = feed.get("?removed_since=" + std::to_string(*complete_since - 1));
+    CHECK(old->status == 400);
+    const json err = json::parse(old->body)["error"];
+    CHECK(err["message"] == std::string(device_removals_page::kRemovedSinceTooOldMessage));
+    CHECK(err["retry_after_ms"].is_null()); // terminal: retrying unchanged cannot succeed
+    CHECK(feed.audit_rows.empty());         // a refused argument writes no audit row
+
+    // Exactly at complete_since is served; a value in the future past the skew is a 400 too.
+    CHECK(feed.get("?removed_since=" + std::to_string(*complete_since))->status == 200);
+    CHECK(feed.get("?removed_since=" + std::to_string(db_now(pool) + 3600))->status == 400);
+    CHECK(feed.get("")->status == 400); // removed_since is required
+}

@@ -14,6 +14,7 @@
 #include "execution_scope_rules.hpp" // execution_owner_key (the sync status route)
 #include "forensics_read_audit.hpp" // #4990: response.forensics.read
 #include "authz_model.hpp"          // authz::in_scope
+#include "device_removals_page_model.hpp"
 #include "hardware_ci_page_model.hpp"
 #include "http_route_sink.hpp"
 #include "model_param_helpers.hpp" // model_detail::to_params
@@ -912,6 +913,109 @@ void HardwareRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
         res.set_header("Cache-Control", "no-store");
         // The scalar fields are agent-supplied bytes: a byte that is not valid UTF-8 must not
         // throw out of dump() AFTER the access audit row persisted (the per-id route's rule).
+        res.set_content(out.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace),
+                        "application/json");
+    });
+
+    // -- REST v1: GET /api/v1/inventory/removals: the device removals feed --
+    // One keyset page of the tombstones a decommission appends (`agent_id` and `removed_at` only), so a
+    // CMDB can erase the hardware CI AND the installed software it holds for a removed device. The page
+    // logic is device_removals_page_model.hpp (shared with the MCP twin list_device_removals).
+    // SOLE gate: fleet_read_fn (never stacked). GLOBAL READ ONLY: a removed device has left every
+    // management group, so a confined caller is refused (a terminal 400) before any read.
+    // No collation gate on purpose: this read pages by the integer `seq` and never orders by,
+    // compares or looks up `agent_id`, so a collation change cannot make it skip or duplicate a row
+    // (the device-CI collation-gate routed-concern row, decision 5 of
+    // docs/security-reviews/device-removals-feed-2026-11.md).
+    // A tombstone ties a device identifier to a decommission, so each served page is ONE
+    // `inventory.devices.removals` audit row written AFTER the read and FAIL-CLOSED: a row that does
+    // not persist withholds the page. Argument errors and a busy refusal write no row.
+    sink.Get("/api/v1/inventory/removals", [this](const httplib::Request& req, httplib::Response& res) {
+        detail::ensure_correlation_id(res);
+        // EVERY response of this route is uncacheable, refusals included: the feed ties device
+        // identifiers to a decommission event, and the header is set before the gate runs so a gate
+        // refusal carries it too.
+        res.set_header("Cache-Control", "no-store");
+        if (!deps_.fleet_read_fn) {
+            res.status = 503;
+            res.set_content(detail::a4_error(res, "hardware service unavailable"), "application/json");
+            return;
+        }
+        auto gate = deps_.fleet_read_fn(req, res, "Inventory", "Read");
+        if (!gate.admitted) return;
+
+        if (!deps_.removals_reader) {
+            (void)detail::try_persist_audit(deps_.audit_fn, req, "inventory.devices.removals", "failure",
+                                            "Inventory", "fleet", "device removals provider unwired");
+            res.status = 503;
+            res.set_content(detail::a4_error(res, "device removals unavailable"), "application/json");
+            return;
+        }
+        const auto parsed = device_removals_page::parse_params(model_detail::to_params(req.params));
+        if (!parsed) {
+            res.status = 400;
+            res.set_content(detail::a4_error(res, parsed.error()), "application/json");
+            return;
+        }
+        const device_removals_page::Request& rq = *parsed;
+        // `deps_.ci_read_slots` is the SHARED bulk-read concurrency cap (bulk_read_slots.hpp), held
+        // across the store reads and this page's access-audit write (Page::hold). Null means no cap
+        // (tests only). `with_watermark` stamps `next_removed_since` on a FIRST page only (no cursor)
+        // while the slot is still held; an unwired or failed provider turns a first page into the
+        // kDegraded answer below (a 503), never a first page without the field.
+        auto read = device_removals_page::with_watermark(
+            device_removals_page::read_page(deps_.removals_reader, deps_.removals_complete_since_fn, rq,
+                                            gate.scope, deps_.ci_read_slots,
+                                            device_removals_page::kRestRowBudgetBytes),
+            rq, deps_.removals_watermark_fn);
+        if (!read) {
+            // ONE answer per failure, shared with MCP (device_removals_page::describe_read_error): a
+            // confined caller and a too-old removed_since are TERMINAL 400s (no row on REST), a
+            // refused cursor is a 400 with no row, a failed store read is a 503 with a retry hint
+            // (never an empty page; its domain row is best effort, nothing is served and a row that
+            // does not persist still marks the response Sec-Audit-Failed), and a busy cap is a 503
+            // with a Retry-After and no row.
+            const auto f = device_removals_page::describe_read_error(read.error(),
+                                                                     device_removals_page::Surface::kRest);
+            if (f.domain_audit_row)
+                (void)detail::emit_behavioral_audit(
+                    deps_.audit_fn, req, res, "inventory.devices.removals", std::string(f.audit_outcome),
+                    std::string(device_removals_page::kAuditTargetType),
+                    std::string(device_removals_page::kAuditTargetId), f.audit_detail);
+            res.status = f.unavailable ? 503 : 400;
+            if (read.error() == device_removals_page::ReadError::kBusy && deps_.ci_read_busy_fn)
+                deps_.ci_read_busy_fn(device_removals_page::Surface::kRest);
+            if (f.retry_after_header)
+                res.set_header("Retry-After", std::to_string((f.retry_after_ms + 999) / 1000));
+            detail::A4ErrorOpts opts;
+            if (f.retry_after_ms >= 0)
+                opts.retry_after_ms = f.retry_after_ms;
+            opts.remediation = f.remediation;
+            res.set_content(detail::a4_error(res, std::string(f.message), opts), "application/json");
+            return;
+        }
+        device_removals_page::Page& page = *read;
+
+        const bool persisted = detail::emit_behavioral_audit(
+            deps_.audit_fn, req, res, "inventory.devices.removals", "success",
+            std::string(device_removals_page::kAuditTargetType),
+            std::string(device_removals_page::kAuditTargetId),
+            device_removals_page::audit_detail(page, rq, "REST"));
+        // The bulk-read slot was held through the audit write above (#7951); free it now, before the
+        // response is built.
+        page.release_slot();
+        if (!persisted) {
+            res.status = 503;
+            res.set_content(detail::a4_error(res, "audit subsystem unavailable, request not served",
+                                             {.retry_after_ms = 5000}),
+                            "application/json");
+            return;
+        }
+
+        nlohmann::json out = {{"meta", {{"api_version", "v1"}}}};
+        out["data"] = device_removals_page::page_json(page);
+        // `agent_id` is stored text: a byte that is not valid UTF-8 must not throw out of dump() AFTER
+        // the access audit row persisted.
         res.set_content(out.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace),
                         "application/json");
     });

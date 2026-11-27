@@ -66,6 +66,7 @@
 #include "dex_api.hpp"            // DexApi's usage types (the abstract seam, no store)
 #include "dex_score_policy_writer.hpp"  // DexScorePolicyProvider::ReadFn, the write request / result / audit hook
 #include "hardware_ci_page_model.hpp" // hardware_ci_page::Reader
+#include "device_removals_page_model.hpp" // device_removals_page::Reader (the removals feed)
 #include "hardware_list_model.hpp" // HardwareCiDetail
 #include "inventory_types.hpp"    // InventoryDevicesResult
 #include "quarantine_visible.hpp" // QuarantineListFn
@@ -117,6 +118,12 @@ struct ToolDeps {
     // DeviceInventoryStore::device_ci_watermark, the SAME closure as REST's `Deps::ci_watermark_fn`.
     // Empty (unwired) fails a first page closed (hardware_ci_page::with_watermark).
     hardware_ci_page::Watermark ci_watermark_fn;
+    // The device removals feed's three providers (list_device_removals): the SAME closures as
+    // REST's `Deps::removals_*`. Any empty is unwired and the tool answers unavailable. The tool
+    // shares `ci_read_slots` and `ci_read_busy_fn` above and takes no collation gate.
+    device_removals_page::Reader removals_reader;
+    device_removals_page::CompleteSince removals_complete_since_fn;
+    device_removals_page::Watermark removals_watermark_fn;
     DexScoreFn dex_score_fn; // page rows only, never the whole roster (one query per call)
     QuarantineListFn quarantine_list_fn;
     // Records ended by force whose device still owes a release (include=release_owed, #7624);
