@@ -153,6 +153,16 @@ ClassifiedCommand command(const std::string& command_id, std::size_t payload_byt
     return ClassifiedCommandTestAccess::make(std::move(c));
 }
 
+/// One definition's text: from `signature` up to the next `scope` qualifier.
+std::string_view definition(std::string_view source, std::string_view signature,
+                            std::string_view scope) {
+    const auto begin = source.find(signature);
+    REQUIRE(begin != std::string_view::npos);
+    const auto end = source.find(scope, begin + signature.size());
+    REQUIRE(end != std::string_view::npos);
+    return source.substr(begin, end - begin);
+}
+
 } // namespace
 
 TEST_CASE("stream_write_deadline: 30 s per started 64 KiB up to 32 minutes",
@@ -203,7 +213,7 @@ TEST_CASE("state readers do not wait on a parked stream write",
     stream.park();
     Fixture f;
     const auto session = f.add("agent-1");
-    f.registry.set_stream("agent-1", &stream, nullptr, "", "sid-1");
+    f.registry.set_stream("agent-1", &stream, nullptr, "PEM", "sid-1");
     const auto cmd = command("c1");
     std::future<bool> sender;
     std::future<std::size_t> readers;
@@ -224,6 +234,10 @@ TEST_CASE("state readers do not wait on a parked stream write",
     REQUIRE(returned);
     CHECK(readers.get() == 1u);
     CHECK(sender.get());
+    // The session-id clear ran while the write was parked.
+    std::lock_guard lock(session->stream_mu);
+    CHECK(session->stream == nullptr);
+    CHECK(session->peer_cert_pem.empty());
 }
 
 TEST_CASE("a second attach and the registry do not wait on a parked stream write",
@@ -296,7 +310,8 @@ TEST_CASE("a send registers the write deadline for the size of its command",
     f.add("agent-1");
     f.registry.set_stream("agent-1", &stream);
     auto& watchdog = f.registry.write_watchdog_for_test();
-    const auto cmd = command("c1", large ? 64 * 1024 + 1 : 0);
+    // The large payload is exactly one unit; the serialised command is longer, so it is two.
+    const auto cmd = command("c1", large ? 64 * 1024 : 0);
     std::future<bool> sender;
     ReleaseOnExit release{stream};
     const auto before = std::chrono::steady_clock::now();
@@ -512,14 +527,9 @@ TEST_CASE("a gateway-routed session is queued and its stream is never written",
 // The handler itself needs a live RPC, so its use of the calls above is pinned on the source.
 TEST_CASE("Subscribe publishes the stream with its session id and detaches it on every exit",
           "[server][agent_registry][stream_write]") {
-    const std::string_view source =
-        yuzu::test::source_scan::comment_free_source("agent_service_impl.cpp");
-    constexpr std::string_view kSignature = "grpc::Status AgentServiceImpl::Subscribe(";
-    const auto begin = source.find(kSignature);
-    REQUIRE(begin != std::string_view::npos);
-    const auto end = source.find("AgentServiceImpl::", begin + kSignature.size());
-    REQUIRE(end != std::string_view::npos);
-    const auto body = source.substr(begin, end - begin);
+    const auto body =
+        definition(yuzu::test::source_scan::comment_free_source("agent_service_impl.cpp"),
+                   "grpc::Status AgentServiceImpl::Subscribe(", "AgentServiceImpl::");
 
     const auto attach = body.find("registry_.set_stream(");
     const auto read_loop = body.find("while (stream->Read(");
@@ -542,15 +552,7 @@ TEST_CASE("the registry publishes a stream and its session id together and regis
           "[server][agent_registry][stream_write]") {
     const std::string_view source =
         yuzu::test::source_scan::comment_free_source("agent_registry.cpp");
-    const auto definition = [source](std::string_view name) {
-        const auto begin = source.find(name);
-        REQUIRE(begin != std::string_view::npos);
-        const auto end = source.find("AgentRegistry::", begin + name.size());
-        REQUIRE(end != std::string_view::npos);
-        return source.substr(begin, end - begin);
-    };
-
-    const auto attach = definition("AgentRegistry::set_stream(");
+    const auto attach = definition(source, "AgentRegistry::set_stream(", "AgentRegistry::");
     constexpr std::string_view kHold = "std::lock_guard lock(mu_)";
     CHECK(yuzu::test::source_scan::count_occurrences(attach, kHold) == 1);
     const auto map = attach.find("map_session_locked(session_id, agent_id)");
@@ -560,7 +562,7 @@ TEST_CASE("the registry publishes a stream and its session id together and regis
     CHECK(map < publish);
     CHECK(attach.find("map_session(") == std::string_view::npos);
 
-    const auto deliver = definition("AgentRegistry::deliver(");
+    const auto deliver = definition(source, "AgentRegistry::deliver(", "AgentRegistry::");
     const auto registered = deliver.find("write_watchdog_.register_transfer(");
     const auto cancel = deliver.find("context->TryCancel()");
     const auto write = deliver.find("stream->Write(");
