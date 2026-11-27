@@ -185,10 +185,11 @@ using yuzu::hardware::wmi_rows::wmi_row_uint64;
 // not-found case, e.g. an empty accumulator string or a zero row count).
 //
 // #3404 sentinel-row decision: several callers below (do_bios,
-// do_processors, do_memory, do_disks) now track a `found`/`idx` flag across
-// this call and emit an explicit "unknown"-valued row when it stays
-// false/zero -- covering BOTH the connect/query failure case AND a
-// genuinely empty (connected, zero-row) result. The pre-migration WmiQuery
+// do_processors, do_memory) now track a `found`/`idx` flag across this call
+// and emit an explicit "unknown"-valued row when it stays false/zero (the
+// disks read does the same from an empty row list, in emit_disks) --
+// covering BOTH the connect/query failure case AND a genuinely empty
+// (connected, zero-row) result. The pre-migration WmiQuery
 // class only emitted that sentinel on a connect/query failure (`!wmi.valid()`);
 // a connected-but-empty query silently emitted no row at all, because the
 // per-row callback -- the only place those actions wrote output -- simply
