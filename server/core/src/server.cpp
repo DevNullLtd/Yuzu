@@ -7320,7 +7320,8 @@ public:
             // audit row (the counter and a once-a-minute log line are its whole signal).
             metrics_.describe("yuzu_server_guardian_reconciles_total",
                               "Guardian heartbeat reconcile outcomes by result: sent (re-push "
-                              "dispatched), rate_limited (per-agent 25 s slot), shed (admission "
+                              "dispatched), rate_limited (per-agent 25 s slot, or an earlier "
+                              "push still in flight), shed (admission "
                               "budget or per-second ceiling exhausted, or in-flight cap reached, "
                               "nothing sent, no audit row), degraded "
                               "(a store read failed, re-push aborted), no_session",
@@ -11249,8 +11250,9 @@ public:
                 registry_.reap_stale_sessions(cfg_.session_timeout);
                 // #5513: bound the Guardian reconcile per-agent claim map. In-memory,
                 // steady_clock cutoff over no store: a claim older than the 25 s
-                // rate-limit interval can no longer limit anything, so an entry older
-                // than twice that is erased (retention reasoning and the per-call erase
+                // rate-limit interval with no push in flight can no longer limit
+                // anything, so an entry older than twice that is erased unless its push
+                // is in flight (retention reasoning and the per-call erase
                 // and scan caps are in guardian_reconcile_gate.hpp). Not a retention pass
                 // over durable data, and it adds no thread.
                 try {
@@ -12417,7 +12419,7 @@ public:
         // whatever fast-fail unwind/store-call tail follows cancellation
         // (same shape as the fn-null-wait's bound, further down) instead of
         // by the registry's write deadlines (up to 32 minutes for each write
-        // such a thread is in or is waiting behind)
+        // still to finish)
         // (governance #3495: chaos-injector
         // HIGH + codex external tie-break, 2026-08-24; found on the
         // three-thread shape while reviewing #3425's addition of the third
@@ -15199,8 +15201,8 @@ private:
     /// answer); `execution_id` ties the replies to the run's tracker row. The send loop is
     /// synchronous in the request thread, as the other uncapped fan-outs are. ponytail: a background
     /// sender would free the request worker for a fleet-sized loop; each write is bounded by the
-    /// registry's write deadline (a send first waits for an earlier write to the same agent), and
-    /// the Runner's live-send bound (kMaxLiveRuns) caps the workers such loops can hold until then.
+    /// registry's write deadline, and the Runner's live-send bound (kMaxLiveRuns) caps the
+    /// workers such loops can hold until then.
     [[nodiscard]] yuzu::server::software_sync::DispatchResult
     push_sync_now_confined(const auth::Session& sess, const std::vector<std::string>& ids,
                            const std::string& source, std::int64_t delay_max_s = 0,

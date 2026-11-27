@@ -6,8 +6,8 @@
 /// WHY IT EXISTS. The reconcile path runs on the heartbeat thread of every agent that
 /// reports a policy generation behind the server's. At fleet scale a policy bump (or a
 /// fleet-wide restart) makes a large share of heartbeats eligible at once, and each
-/// push costs store reads and a send to the agent; the time inside that send (the wait for the
-/// agent's stream, then the write) is not charged (the flow excludes it). Admission is bounded
+/// push costs store reads and a send to the agent; the time inside that send is not charged
+/// (the flow excludes it). Admission is bounded
 /// by MEASURED COST, not by a guessed rate: a leaky bucket denominated in milliseconds of
 /// reconcile wall time per wall second. At a high per-push cost it admits few pushes per
 /// second, and when the cost falls it admits more, with no retuning. A count ceiling per

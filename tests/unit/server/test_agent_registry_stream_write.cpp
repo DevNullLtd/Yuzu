@@ -277,12 +277,16 @@ TEST_CASE("the stale-session reap leaves a session with a write in flight to the
     const auto cmd = command("c1");
     yuzu::test::LogCapture capture; // before the sender, so it outlives the sending thread
     std::future<bool> sender;
+    std::future<void> reap;
     ReleaseOnExit release{stream};
     sender = std::async(std::launch::async, [&] { return f.registry.send_to("agent-1", cmd); });
     REQUIRE(stream.await_write(1));
     session->last_activity_epoch_ms.store(0);
-    f.registry.reap_stale_sessions(90s);
-    stream.release(true);
+    // On a worker under a bounded wait: a reap that waited for the write fails here, not hangs.
+    reap = std::async(std::launch::async, [&] { f.registry.reap_stale_sessions(90s); });
+    const bool reaped = reap.wait_for(kBounded) == std::future_status::ready;
+    stream.release(true); // either way, so a reap that did wait can finish and be joined
+    REQUIRE(reaped);
     CHECK(sender.get());
     CHECK(f.cancels() == 0.0);
     capture.stop();
@@ -541,6 +545,7 @@ TEST_CASE("detach_stream clears the connection fields only for the session's cur
 
     f.registry.detach_stream(nullptr, &b); // no session
     f.registry.detach_stream(session, &b); // a repeat
+    f.registry.detach_stream(session, nullptr); // a null stream matches nothing
     std::lock_guard lock(session->stream_mu);
     CHECK(session->gateway_wire_capabilities.contains("later"));
 }
@@ -745,6 +750,14 @@ TEST_CASE("the registry publishes a stream and its session id together and regis
     REQUIRE(verdict != std::string_view::npos);
     CHECK(write < reset);
     CHECK(reset < verdict);
+
+    // The reap tries the write lock, never waits on it, and still cancels a stale session.
+    const auto reap = definition(source, "AgentRegistry::reap_stale_sessions(", "AgentRegistry::");
+    const auto try_lock = reap.find("std::unique_lock wlock(session->write_mu, std::try_to_lock)");
+    const auto reap_cancel = reap.find("session->server_context->TryCancel()");
+    REQUIRE(try_lock != std::string_view::npos);
+    REQUIRE(reap_cancel != std::string_view::npos);
+    CHECK(try_lock < reap_cancel);
 
     // The server builds the registry with the default sweep interval, so the default is not 0.
     const std::string_view header =
