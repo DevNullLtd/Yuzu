@@ -7432,18 +7432,22 @@ public:
                 // not operator instruction dispatch - deliberately NOT
                 // quarantine-gated (see dispatch_confined_arms.hpp).
                 .send_push = [this](const std::string& agent_id, const std::string& command_id,
-                                    const std::string& push_bytes) -> bool {
+                                    const std::string& push_bytes)
+                    -> yuzu::server::GuardianPushSend {
                     auto classified = build_classified_command(
                         yuzu::server::DispatchCaller{.system = true}, "__guard__", "push_rules",
                         command_id, /*parameters=*/{}, push_bytes);
-                    if (classified &&
-                        send_system_reserved(
-                            agent_id, *classified,
-                            yuzu::server::SystemReservedPush::guardian_push_rules)) {
+                    if (!classified)
+                        return {};
+                    // Only the send to the agent is timed.
+                    const auto send_started = std::chrono::steady_clock::now();
+                    const bool sent = send_system_reserved(
+                        agent_id, *classified,
+                        yuzu::server::SystemReservedPush::guardian_push_rules);
+                    const auto in_send = std::chrono::steady_clock::now() - send_started;
+                    if (sent)
                         forward_gateway_pending();
-                        return true;
-                    }
-                    return false;
+                    return {.sent = sent, .in_send = in_send};
                 },
                 .audit = [this](const AuditEvent& ev) {
                     if (audit_store_ && audit_store_->is_open())

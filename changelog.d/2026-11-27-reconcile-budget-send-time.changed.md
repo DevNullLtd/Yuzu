@@ -1,0 +1,1 @@
+- **The Guardian reconcile admission budget no longer counts the time a push spends in the send to its agent.** Store reads, the dispatch record and the audit row are charged as before. A push that is inside its send still counts against the in-flight cap of 256, and the send ends at the write deadline at the latest.

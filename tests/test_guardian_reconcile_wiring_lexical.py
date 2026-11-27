@@ -65,10 +65,12 @@ Invariants over the FLOW:
   n. A session-less Admit KEEPS its claim: the flow never calls `release(` (an agent
      heartbeating generation 0 in a loop would, with the claim released, turn each heartbeat into a
      fresh admission and let one credential drain the shared budget), and the `no_session` branch
-     counts then returns. Only the time spent BLOCKED on another thread's rule-set load is excluded
-     from the debit: there is EXACTLY ONE `admitted.exclude(` in run(), `exclude(bundle_waited)`
-     fed by the cache's `waited` out-parameter (a second would double-subtract); the generic
-     `excluding(` wrapper that also excluded the owner's own load must not return.
+     counts then returns. Exactly two spans are excluded from the debit, the time spent BLOCKED on
+     another thread's rule-set load and the time inside the send to the agent: there are EXACTLY
+     TWO `admitted.exclude(` in run(), each once, `exclude(bundle_waited)` fed by the cache's
+     `waited` out-parameter and `exclude(push_send.in_send)`, which sits after the `send_push_(`
+     call and before `if (push_send.sent)` (a third would subtract time that is the push's cost);
+     the generic `excluding(` wrapper that also excluded the owner's own load must not return.
   o. The bundle load goes through `guardian::load_reconcile_bundle(` (unit-tested for its
      evaluation order), and no statement anywhere in the flow, server.cpp or
      guardian_push_builder.cpp combines `filter_deployed_members(` with `std::move(`:
@@ -81,8 +83,9 @@ Invariants over the FLOW:
      pay for a load), no policy-generation gauge `.set(` anywhere in run() takes the cached
      `current` (only `fresh_generation`), and `admitted.exclude(` comes after the bundle get whose
      waited value it takes.
-  s. The push is counted `sent`, and audited `success`, ONLY inside `if (send_push_(`: a failed
-     send must not count, gauge or audit a reconcile that did not happen.
+  s. The push is counted `sent`, and audited `success`, ONLY inside `if (push_send.sent) {`,
+     where `push_send` is the result of the one `send_push_(` call: a failed send must not count,
+     gauge or audit a reconcile that did not happen.
 
   w. A rule bundle that an invalidation overtook is never sent (the epoch check): the flow reads
      `const auto bundle_epoch = guardian_rule_bundle_cache_.epoch();` BEFORE the fresh generation
@@ -135,7 +138,8 @@ Invariants over the WIRING (server.cpp):
      `eval_scope` uses `registry_.evaluate_scope_for_agent(` and never `evaluate_scope_local(`;
      `send_push` builds a `DispatchCaller{.system = true}` for `__guard__`/`push_rules`, sends
      through `send_system_reserved(... guardian_push_rules)` and calls `forward_gateway_pending()`
-     exactly once, only on the success branch; `audit` keeps the `audit_store_->is_open()` check;
+     exactly once, only under the result of that send; `audit` keeps the
+     `audit_store_->is_open()` check;
      `list_rules`, `deployed_ids`, `session_os` and `random_suffix` keep their sources. The
      callables are also pinned to their exact reviewed BODIES (whitespace, wrapping and comments
      are free; values are not), because the flow's tests stub them: `store_wired` is exactly
@@ -146,9 +150,11 @@ Invariants over the WIRING (server.cpp):
      `custom_properties_store_.get()`; `send_push` builds the command from its own `command_id`
      and `push_bytes` and sends to its own `agent_id`. `audit` is exactly
      `if (audit_store_ && audit_store_->is_open()) (void)audit_store_->log(ev);` (a `log(` of
-     anything but its own parameter, or an `is_open() || true`, is red), and `send_push`'s result
-     arms are pinned whole: `return true;` only inside the `forward_gateway_pending()` success
-     branch, a final `return false;`, and `classified && send_system_reserved(...)` (not `||`).
+     anything but its own parameter, or an `is_open() || true`, is red), and `send_push`'s body is
+     pinned whole: a command that is not classified returns `{}` before any send; the two
+     `steady_clock::now()` reads are the statements immediately before and after the
+     `send_system_reserved(` statement, so only the send is timed; `forward_gateway_pending()`
+     comes after them, under `if (sent)`; and the return carries both `sent` and `in_send`.
      (u) pins SPELLING, not only values: it is a lexical match against the reviewed text, so a
      semantically equivalent rewrite in a form the patterns do not list (for example a
      `std::optional` unwrapped through `value_or`) is red until the gate is updated. It
@@ -554,12 +560,19 @@ def flow_problems(src):
                    "or an unsubscribed agent's heartbeats become unbounded admissions (n)")
     if not re.search(r'\{ ?\{ ?"result", ?"no_session" ?\} ?\} ?\) ?\.increment\(\) ?; ?return ?;', b):
         out.append("the no_session branch is no longer counter-then-return (n)")
-    if len(re.findall(r"\badmitted\.exclude\(", b)) != 1:
-        out.append("the reconcile flow no longer has exactly one admitted.exclude( (a second would "
-                   "subtract the same wait twice) (n)")
-    if not re.search(r"\badmitted\.exclude\( ?bundle_waited ?\)", b):
+    if len(re.findall(r"\badmitted\.exclude\(", b)) != 2:
+        out.append("the reconcile flow no longer has exactly two admitted.exclude( (a third would "
+                   "subtract time twice, or time that is the push's cost) (n)")
+    if len(re.findall(r"\badmitted\.exclude\( ?bundle_waited ?\)", b)) != 1:
         out.append("the time blocked on another thread's rule-bundle load is no longer excluded from "
-                   "the budget debit (n)")
+                   "the budget debit exactly once (n)")
+    in_send = [m.start() for m in re.finditer(r"\badmitted\.exclude\( ?push_send\.in_send ?\) ?;", b)]
+    send_call = re.search(r"\bsend_push_\(", b)
+    sent_gate = re.search(r"\bif \( ?push_send\.sent ?\)", b)
+    if not (len(in_send) == 1 and send_call and sent_gate
+            and send_call.start() < in_send[0] < sent_gate.start()):
+        out.append("the time inside the send to the agent is no longer excluded exactly once, after "
+                   "the send_push_( call and before `if (push_send.sent)` (n)")
     if not re.search(r"guardian_rule_bundle_cache_\.get\(.*?, ?&bundle_waited ?\)", b):
         out.append("the bundle get no longer reports how long it was blocked (&bundle_waited) (n)")
     if re.search(r"\bexcluding\(", b):
@@ -572,9 +585,11 @@ def flow_problems(src):
     out.extend(move_filter_problems(t, "guardian_reconcile_flow.hpp"))
 
     # (s) sent / success audit only on a delivered push.
-    sent_if = re.search(r"\bif \( ?send_push_\([^;{}]*\) ?\) ?\{(.*)", b)
-    if not sent_if:
-        out.append("the push is no longer gated by `if (send_push_(...))` (s)")
+    bound = re.findall(r"\b(?:const )?(?:auto|GuardianPushSend) push_send ?= ?send_push_\(", b)
+    sent_if = re.search(r"\bif \( ?push_send\.sent ?\) ?\{(.*)", b)
+    if len(re.findall(r"\bsend_push_\(", b)) != 1 or len(bound) != 1 or not sent_if:
+        out.append("the push is no longer gated by `if (push_send.sent)` over the result of the one "
+                   "send_push_( call (s)")
     else:
         tail = sent_if.group(1)
         if not re.search(r'^ ?metrics_ ?\.counter\( ?"yuzu_server_guardian_reconciles_total", ?\{ ?\{ ?"result", ?"sent" ?\} ?\} ?\)'
@@ -895,10 +910,14 @@ def problems(src):
             exact.append(("send_push",
                           r"^\{ ?(?:const )?auto classified = build_classified_command\( ?yuzu::server::DispatchCaller ?\{ ?"
                           r"\.system = true ?\} ?, ?\"__guard__\", ?\"push_rules\", ?" + cmd_p + r", ?\{ ?\} ?, ?" + bytes_p +
-                          r" ?\) ?; ?if ?\( ?(?:classified|classified ?\. ?has_value\( ?\)|classified ?!= ?std::nullopt) ?&& ?"
-                          r"send_system_reserved\( ?" + agent_p + r", ?\* ?classified, ?"
-                          r"yuzu::server::SystemReservedPush::guardian_push_rules ?\) ?\) ?\{ ?forward_gateway_pending\( ?\) ?; ?"
-                          r"return true ?; ?\} ?return false ?; ?\}$"))
+                          r" ?\) ?; ?if ?\( ?(?:! ?classified|! ?classified ?\. ?has_value\( ?\)|classified ?== ?std::nullopt)"
+                          r" ?\) ?(?:\{ ?)?return ?\{ ?\} ?; ?(?:\} ?)?"
+                          r"(?:const )?auto (?P<start>\w+) ?= ?std::chrono::steady_clock::now\( ?\) ?; ?"
+                          r"(?:const )?(?:bool|auto) (?P<sent>\w+) ?= ?send_system_reserved\( ?" + agent_p + r", ?\* ?classified, ?"
+                          r"yuzu::server::SystemReservedPush::guardian_push_rules ?\) ?; ?"
+                          r"(?:const )?auto (?P<span>\w+) ?= ?std::chrono::steady_clock::now\( ?\) ?- ?(?P=start) ?; ?"
+                          r"if ?\( ?(?P=sent) ?\) ?(?:\{ ?)?forward_gateway_pending\( ?\) ?; ?(?:\} ?)?"
+                          r"return ?\{ ?\.sent = (?P=sent), ?\.in_send = (?P=span) ?\} ?; ?\}$"))
         else:
             out.append("could not read the .send_push lambda's parameters (u)")
         for name, pat in exact:
@@ -910,9 +929,10 @@ def problems(src):
             # (The command id, the push bytes and the target being the lambda's OWN parameters is
             # pinned by the whole-body match above, under whatever names the lambda declares.)
             if len(re.findall(r"\bforward_gateway_pending\(\)", sp)) != 1 or not re.search(
-                    r"\bsend_system_reserved\([^{}]*?\) ?\) ?\{ ?forward_gateway_pending\(\) ?; ?return true ?;", sp):
+                    r"\b(?:bool|auto) (?P<sent>\w+) ?= ?send_system_reserved\([^{}]*?\bif ?\( ?(?P=sent) ?\) ?(?:\{ ?)?"
+                    r"forward_gateway_pending\(\) ?;", sp):
                 out.append("the .send_push dependency must call forward_gateway_pending() exactly once, and only "
-                           "inside the send_system_reserved success branch (u)")
+                           "under the send_system_reserved result (u)")
 
     # (i) whole-file items.
     # (?<![\w"])/(?![\w"]): a string literal that is exactly the name is data, not a member.
@@ -1342,8 +1362,15 @@ MUTATIONS += [
      _sub('abort_degraded("baseline store degraded", err.detail);', "(void)0;"), "(m)"),
     ("session-less Admit releases its claim again",
      _resub(r'(\{\{"result", "no_session"\}\}\)\s*\.increment\(\);)', r"\1 guardian_reconcile_gate_.release(agent_id);"), "(n)"),
-    ("a second admitted.exclude( is added",
+    ("the rule-load wait is excluded twice",
      _sub("admitted.exclude(bundle_waited);", "admitted.exclude(bundle_waited); admitted.exclude(bundle_waited);"), "(n)"),
+    ("a third admitted.exclude( is added",
+     _sub("admitted.exclude(bundle_waited);", "admitted.exclude(bundle_waited); admitted.exclude(other_span);"), "(n)"),
+    ("time inside the send charged to the budget",
+     _sub("admitted.exclude(push_send.in_send);", ""), "(n)"),
+    ("time inside the send excluded only for a delivered push",
+     lambda s: s.replace("admitted.exclude(push_send.in_send);", "", 1).replace(
+         "if (push_send.sent) {", "if (push_send.sent) { admitted.exclude(push_send.in_send);", 1), "(n)"),
     ("no_session branch no longer returns right after counting",
      _resub(r'(\{\{"result", "no_session"\}\}\)\s*\.increment\(\);)', r"\1 (void)0;"), "(n)"),
     ("time blocked on another thread's load charged to the budget",
@@ -1456,8 +1483,8 @@ MUTATIONS += [
      lambda s: (lambda m: s[:m.start()] + s[m.end():])(
          re.search(r"if \(guardian_rule_bundle_cache_\.epoch\(\) != bundle_epoch\) \{.*?return;  // send NOTHING[^\n]*\n\s*\}",
                    s, re.S)).replace(
-         "if (send_push_(agent_id, command_id, push.SerializeAsString())) {",
-         "if (send_push_(agent_id, command_id, push.SerializeAsString())) { if (guardian_rule_bundle_cache_.epoch() != bundle_epoch) { abort_invalidated(\"rule bundle invalidated during load\", \"x\"); return; }", 1), "(w)"),
+         "if (push_send.sent) {",
+         "if (push_send.sent) { if (guardian_rule_bundle_cache_.epoch() != bundle_epoch) { abort_invalidated(\"rule bundle invalidated during load\", \"x\"); return; }", 1), "(w)"),
 ]
 
 # (v)/(x)/(y)/(z): the cache-invalidation owner, both hooks and the push fan-out ordering (server.cpp).
@@ -1558,10 +1585,12 @@ MUTATIONS += [
 ]
 
 # (s) the delivered-push branch.
-SEND = "if (send_push_(agent_id, command_id, push.SerializeAsString())) {"
+SEND = "if (push_send.sent) {"
 MUTATIONS += [
     ("sent counted without the send succeeding",
-     _sub(SEND, "if (true) { (void)send_push_(agent_id, command_id, push.SerializeAsString());"), "(s)"),
+     _sub(SEND, "if (true) {"), "(s)"),
+    ("a second send decides the delivered-push branch",
+     _sub(SEND, "if (send_push_(agent_id, command_id, push.SerializeAsString()).sent) {"), "(s)"),
     ("success audit dropped from the delivered-push branch",
      _after('ev.result = "success";', "audit_(ev);", "(void)0;"), "(s)"),
     ("sent counter label changed",
@@ -1685,7 +1714,7 @@ SERVER_MUTATIONS = [m for m in MUTATIONS if m[2] in SERVER_LETTERS] + [
      _sub("auto classified = build_classified_command(\n                        yuzu::server::DispatchCaller{.system = true}",
           "forward_gateway_pending();\n                    auto classified = build_classified_command(\n                        yuzu::server::DispatchCaller{.system = true}"), "(u)"),
     ("push dependency never forwards the gateway queue",
-     _after(FLOW_CTOR, "forward_gateway_pending();\n                        return true;", "return true;"), "(u)"),
+     _wafter(FLOW_CTOR, "if (sent) forward_gateway_pending();", "(void)sent;"), "(u)"),
     ("audit dependency loses the is_open check",
      _after(FLOW_CTOR, "if (audit_store_ && audit_store_->is_open())", "if (audit_store_)"), "(u)"),
     ("rule source reads something else",
@@ -1735,13 +1764,25 @@ SERVER_MUTATIONS = [m for m in MUTATIONS if m[2] in SERVER_LETTERS] + [
             "if (audit_store_ && (audit_store_->is_open() || true))"), "(u)"),
     ("audit dependency logs unconditionally",
      _after(FLOW_CTOR, "if (audit_store_ && audit_store_->is_open())\n", "if (true)\n"), "(u)"),
-    ("push dependency admits an unclassified command (classified ||)",
-     _wafter(FLOW_CTOR, "if (classified &&", "if (classified ||"), "(u)"),
-    ("push dependency reports success on its final fall-through",
-     _after(FLOW_CTOR, "return false;", "return true;"), "(u)"),
-    ("push dependency reports success without waiting for the send",
-     _wafter(FLOW_CTOR, "forward_gateway_pending(); return true; } return false;",
-             "forward_gateway_pending(); } return true;"), "(u)"),
+    ("push dependency sends an unclassified command (refusal dropped)",
+     _wafter(FLOW_CTOR, "if (!classified) return {};", ""), "(u)"),
+    ("push dependency reports success for an unclassified command",
+     _wafter(FLOW_CTOR, "return {};", "return {.sent = true};"), "(u)"),
+    ("push dependency reports success whatever the send said",
+     _wafter(FLOW_CTOR, "return {.sent = sent, .in_send = in_send};",
+             "return {.sent = true, .in_send = in_send};"), "(u)"),
+    # (u) only the send is timed, and the time is reported.
+    ("push dependency starts its clock before classification",
+     lambda s: _after(FLOW_CTOR, "auto classified = build_classified_command(",
+                      "const auto send_started = std::chrono::steady_clock::now(); "
+                      "auto classified = build_classified_command(")(
+         _wafter(FLOW_CTOR, "const auto send_started = std::chrono::steady_clock::now();", "")(s)), "(u)"),
+    ("push dependency times the gateway forward as part of the send",
+     lambda s: _wafter(FLOW_CTOR, "const auto in_send =",
+                       "if (sent) forward_gateway_pending(); const auto in_send =")(
+         _wafter(FLOW_CTOR, "if (sent) forward_gateway_pending();", "")(s)), "(u)"),
+    ("push dependency drops the time inside the send from its answer",
+     _wafter(FLOW_CTOR, "return {.sent = sent, .in_send = in_send};", "return {.sent = sent};"), "(u)"),
 ]
 
 # Mutations over guardian_push_builder.cpp (the bundle loader's evaluation order).
@@ -1806,8 +1847,8 @@ BENIGN_SERVER = [
      _wafter(FLOW_CTOR, "[this](const AuditEvent& ev) { if (audit_store_ && audit_store_->is_open()) (void)audit_store_->log(ev); }",
              "[this](const AuditEvent& event) { if (audit_store_ && audit_store_->is_open()) (void)audit_store_->log(event); }")),
     ("send_push parameters renamed",
-     _wafter(FLOW_CTOR, "[this](const std::string& agent_id, const std::string& command_id, const std::string& push_bytes) -> bool { auto classified = build_classified_command( yuzu::server::DispatchCaller{.system = true}, \"__guard__\", \"push_rules\", command_id, /*parameters=*/{}, push_bytes); if (classified && send_system_reserved( agent_id, *classified,",
-             "[this](const std::string& target, const std::string& cid, const std::string& bytes) -> bool { auto classified = build_classified_command( yuzu::server::DispatchCaller{.system = true}, \"__guard__\", \"push_rules\", cid, /*parameters=*/{}, bytes); if (classified && send_system_reserved( target, *classified,")),
+     _wafter(FLOW_CTOR, "[this](const std::string& agent_id, const std::string& command_id, const std::string& push_bytes) -> yuzu::server::GuardianPushSend { auto classified = build_classified_command( yuzu::server::DispatchCaller{.system = true}, \"__guard__\", \"push_rules\", command_id, /*parameters=*/{}, push_bytes); if (!classified) return {}; // Only the send to the agent is timed. const auto send_started = std::chrono::steady_clock::now(); const bool sent = send_system_reserved( agent_id, *classified,",
+             "[this](const std::string& target, const std::string& cid, const std::string& bytes) -> yuzu::server::GuardianPushSend { auto classified = build_classified_command( yuzu::server::DispatchCaller{.system = true}, \"__guard__\", \"push_rules\", cid, /*parameters=*/{}, bytes); if (!classified) return {}; const auto send_started = std::chrono::steady_clock::now(); const bool sent = send_system_reserved( target, *classified,")),
     ("rule-mutation hook calling the wrapper through this->",
      _wafter("set_on_rule_mutation(",
              "invalidate_guardian_reconcile_caches();", "this->invalidate_guardian_reconcile_caches();")),

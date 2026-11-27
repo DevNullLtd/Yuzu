@@ -19,6 +19,8 @@ A directly connected agent that does not accept a command within the write deadl
 
 **In short.** Affected: directly connected agents that do not accept a command in time, such as on a very slow link; gateway-connected agents are not affected. To do: nothing in advance. If `yuzu_server_agent_stream_write_deadline_exceeded_total` rises, check the named agent's link and process. The deadline cannot be configured. Send again anything reported as not sent.
 
+The Guardian reconcile budget no longer counts the time a push spends in the send to its agent (see Sizing the Guardian reconcile budget in Server Administration).
+
 ## Behaviour change: the firewall `state` and `rules` reads answer through granted privilege on macOS and a root snapshot broker on packaged Linux, and a Windows rule property that cannot be read is `unknown`
 
 This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build, and this page is not a procedure for a rolling or mixed-version upgrade.

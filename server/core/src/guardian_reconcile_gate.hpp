@@ -64,15 +64,16 @@
 /// no longer limiting.
 ///
 /// IN-FLIGHT CAP. `begin_admitted()` counts a push as in flight until its `Scoped` is
-/// destroyed; `decide()` sheds while that count is at `max_in_flight` so a slow store
-/// cannot pin an unbounded number of heartbeat threads inside admitted pushes (the time
-/// budget only reacts after pushes FINISH and debit). The count is taken at
+/// destroyed; `decide()` sheds while that count is at `max_in_flight` so a slow store or a
+/// slow send cannot pin an unbounded number of heartbeat threads inside admitted pushes (the
+/// time budget only reacts after pushes FINISH and debit). The count is taken at
 /// `begin_admitted()`, not at `decide()`, so a caller that decides but never begins (tests)
 /// cannot leak a slot; the cap is therefore soft by the number of threads between the two
 /// calls, which is bounded by the heartbeat thread count.
 ///
 /// DEBIT. A push is charged `max(elapsed - excluded, min_cost)`. `Scoped::exclude()` removes
-/// ONLY the time this push spent BLOCKED waiting on a rule-set load that ANOTHER thread was
+/// ONLY two spans: the time inside the send to its agent, and the time this push spent BLOCKED
+/// waiting on a rule-set load that ANOTHER thread was
 /// running (that wait is not this push's cost and would otherwise starve the budget when one
 /// slow load has many waiters). Everything else is charged: the fresh policy-generation read,
 /// the per-agent scope reads, and the push's own rule-set load when it is the thread that
@@ -195,9 +196,9 @@ public:
         ~Scoped() { finish(); }
 
         /// Exclude `d` from the debit. `d` must be ONLY time this push spent blocked waiting
-        /// on a load another thread was running; time spent doing work itself (including
-        /// running a load) is the push's cost and must not be passed. Negative values are
-        /// ignored. A no-op on a moved-from object.
+        /// on a load another thread was running, or time inside the send to its agent; any
+        /// other time (including running a load) is the push's cost and must not be passed.
+        /// Negative values are ignored. A no-op on a moved-from object.
         void exclude(std::chrono::nanoseconds d) noexcept {
             if (d.count() > 0)
                 excluded_ += d;

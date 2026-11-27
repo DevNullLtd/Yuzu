@@ -7,6 +7,11 @@
 /// tested (tests/unit/server/test_guardian_reconcile_flow.cpp) instead of being guarded only by
 /// the lexical gate (tests/test_guardian_reconcile_wiring_lexical.py).
 ///
+/// ADMISSION BUDGET. An admitted reconcile is charged its wall time less two spans, which are
+/// excluded from the debit (`Scoped::exclude`): the wait on another thread's rule-set load, and
+/// the time inside the send to its agent (`GuardianPushSend::in_send`). Everything else is
+/// charged.
+///
 /// `run()` is the control flow of that lambda, extracted so it can be unit tested. Only the
 /// dependencies that are NOT header-only value collaborators are injected, as ten callables
 /// (`store_wired`, `list_rules`, `deployed_ids`, `session_os`, `session_id`, `eval_scope`,
@@ -69,6 +74,13 @@
 
 namespace yuzu::server {
 
+/// What `send_push` reports: whether the push was sent, and how long the call spent inside the
+/// send to the agent. That time is not charged to the admission budget.
+struct GuardianPushSend {
+    bool sent{false};
+    std::chrono::nanoseconds in_send{0};
+};
+
 /// Everything the flow reads that is not constructed by it. The references are the
 /// header-only collaborators (concrete, so a test drives the real gate, caches and budget with
 /// manual clocks); the callables are the pieces that stay in `ServerImpl`. Every callable except
@@ -102,9 +114,10 @@ struct GuardianReconcileFlowDeps {
                                                       const ::yuzu::scope::Expression& expr)>
         eval_scope;
     /// Classify, send and (on success only) forward the gateway queue for a
-    /// `__guard__.push_rules` command. false = not classified or not delivered.
-    std::function<bool(const std::string& agent_id, const std::string& command_id,
-                       const std::string& push_bytes)>
+    /// `__guard__.push_rules` command. `sent` false = not classified or not delivered.
+    /// `in_send` is the time inside the send to the agent only.
+    std::function<GuardianPushSend(const std::string& agent_id, const std::string& command_id,
+                                   const std::string& push_bytes)>
         send_push;
     /// Write one audit row. Empty = discard. The "store is open" check lives in the callable.
     std::function<void(const AuditEvent&)> audit;
@@ -242,8 +255,9 @@ public:
                 // Worded by cause: the two have different remedies (a budget or
                 // per-second-ceiling shed means raise the budget or the ceiling, or
                 // look at slow pushes; a cap shed means pushes are stuck inside a
-                // store call). try_admit() classifies BOTH the leaky-bucket budget
-                // and the per-second COUNT ceiling as ShedCause::Budget.
+                // store call or a slow send). try_admit() classifies BOTH the
+                // leaky-bucket budget and the per-second COUNT ceiling as
+                // ShedCause::Budget.
                 const auto shed_so_far =
                     guardian_reconcile_budget_.shed_total() +
                     guardian_reconcile_gate_.in_flight_shed_total();
@@ -269,8 +283,9 @@ public:
         case GuardianReconcileGate::Decision::Admit:
             break;
         }
-        // Admitted: from here EVERY exit debits the measured wall time into the
-        // budget (RAII) and records it in the duration histogram.
+        // Admitted: from here EVERY exit debits the wall time, less the excluded
+        // spans, into the budget (RAII) and records the whole wall time in the
+        // duration histogram.
         auto admitted = guardian_reconcile_gate_.begin_admitted();
         struct DurationObserver {
             yuzu::Histogram* hist;
@@ -406,12 +421,13 @@ public:
         // evaluation order (the filter must see the deployed set before it is
         // moved into the bundle).
         //
-        // Only the time THIS push spent BLOCKED waiting on another thread's
-        // in-flight load is excluded from the budget debit (Scoped::exclude): that
-        // wait is not this push's cost. The fresh generation read above and this
-        // push's own load, when it is the thread that runs the loader, are charged
-        // in full. A failed load is remembered for a short negative TTL by the
-        // cache, so a failing store is not re-probed by every admitted push.
+        // Two spans are excluded from the budget debit (Scoped::exclude): the time
+        // THIS push spent BLOCKED waiting on another thread's in-flight load (that
+        // wait is not this push's cost), and the time inside the send to its agent
+        // (below). The fresh generation read above and this push's own load, when it
+        // is the thread that runs the loader, are charged in full. A failed load is
+        // remembered for a short negative TTL by the cache, so a failing store is
+        // not re-probed by every admitted push.
         std::chrono::nanoseconds bundle_waited{0};
         const auto bundle_result = guardian_rule_bundle_cache_.get(
             fresh_generation,
@@ -569,8 +585,12 @@ public:
         const auto command_id = "__guard__-reconcile-" + std::to_string(fresh_generation) + "-" +
                                 random_suffix_();
         // send_push_ classifies (system caller, PR1.9c), sends and, on success only,
-        // forwards the gateway queue (server.cpp).
-        if (send_push_(agent_id, command_id, push.SerializeAsString())) {
+        // forwards the gateway queue (server.cpp). The time it reports inside the send to the
+        // agent is not charged to the budget; everything else it does is.
+        const GuardianPushSend push_send =
+            send_push_(agent_id, command_id, push.SerializeAsString());
+        admitted.exclude(push_send.in_send);
+        if (push_send.sent) {
             metrics_
                 .counter("yuzu_server_guardian_reconciles_total",
                          {{"result", "sent"}})
@@ -669,7 +689,8 @@ private:
     const std::function<std::expected<bool, ScopeEvalError>(const std::string&,
                                                             const ::yuzu::scope::Expression&)>
         eval_scope_;
-    const std::function<bool(const std::string&, const std::string&, const std::string&)>
+    const std::function<GuardianPushSend(const std::string&, const std::string&,
+                                         const std::string&)>
         send_push_;
     const std::function<void(const AuditEvent&)> audit_;
     const std::function<std::string()> random_suffix_;

@@ -19,6 +19,7 @@
 
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 
 #include <spdlog/sinks/ostream_sink.h>
@@ -51,6 +52,7 @@
 using namespace std::chrono_literals;
 using yuzu::server::AuditEvent;
 using yuzu::server::GuardianGenerationCache;
+using yuzu::server::GuardianPushSend;
 using yuzu::server::GuardianReconcileBudget;
 using yuzu::server::GuardianReconcileFlow;
 using yuzu::server::GuardianReconcileFlowDeps;
@@ -275,7 +277,7 @@ public:
                 std::lock_guard lk(fx_mu);
                 note("send_push");
                 sent.push_back({agent_id, command_id, bytes});
-                return send_result;
+                return GuardianPushSend{send_result, send_in_send};
             },
             .audit = [this](const AuditEvent& ev) {
                 if (audit_hook)
@@ -366,6 +368,7 @@ public:
     std::vector<std::string> session_id_agents;
     std::unordered_map<std::string, ScopeOutcome> scope_outcomes;
     bool send_result{true};
+    std::chrono::nanoseconds send_in_send{0};  // what the stub reports as spent inside the send
     std::function<void()> list_hook;
     std::function<void()> eval_hook;
     // Run at the top of the matching stub, before it records anything; a test makes one throw.
@@ -1615,6 +1618,67 @@ TEST_CASE("GuardianReconcileFlow: the wait is excluded from the debit when the a
     CHECK(rig.audits[0].detail == aborted("rule store degraded", "owner load failed"));
     CHECK(rig.gate.in_flight() == 0);
     CHECK(rig.budget.balance_ms() == Catch::Approx(10'000.0 - 40.0).margin(0.01));
+}
+
+TEST_CASE("the time a push spends in the send to its agent is not charged to the budget",
+          "[guardian][reconcile_flow]") {
+    const bool delivered = GENERATE(true, false);
+    CAPTURE(delivered);
+    RigOptions o;
+    o.budget = {.budget_ms_per_s = 1.0, .burst_ms = 10'000.0, .max_per_s = 1000};
+    Rig rig(o);
+    rig.on_fetch = [&](int n) -> GuardianGenerationCache::Result {
+        if (n == 2)
+            rig.clock.advance(40ms);  // charged: the fresh generation read
+        return 7;
+    };
+    rig.send_hook = [&] { rig.clock.advance(60s); };
+    rig.send_in_send = 60s;
+    rig.send_result = delivered;
+    rig.run();
+
+    CHECK(rig.budget.balance_ms() == Catch::Approx(10'000.0 - 40.0).margin(0.01));
+    const auto send = std::find(rig.trace.begin(), rig.trace.end(), "send_push");
+    REQUIRE(send != rig.trace.end());
+    // The push is still in flight while it is inside the send.
+    CHECK(rig.inflight_at[static_cast<std::size_t>(send - rig.trace.begin())] == 1);
+}
+
+TEST_CASE("only the time the send reports is excluded", "[guardian][reconcile_flow]") {
+    RigOptions o;
+    o.budget = {.budget_ms_per_s = 1.0, .burst_ms = 10'000.0, .max_per_s = 1000};
+    Rig rig(o);
+    rig.on_fetch = [&](int n) -> GuardianGenerationCache::Result {
+        if (n == 2)
+            rig.clock.advance(40ms);  // the fresh generation read
+        return 7;
+    };
+    rig.send_hook = [&] { rig.clock.advance(500ms); };
+    rig.send_in_send = 300ms;
+    rig.run();
+    REQUIRE(rig.sent.size() == 1);
+    // 40 ms + 500 ms elapsed, 300 ms of it reported as inside the send.
+    CHECK(rig.budget.balance_ms() == Catch::Approx(10'000.0 - 240.0).margin(0.01));
+}
+
+TEST_CASE("the agent after a long send is admitted", "[guardian][reconcile_flow]") {
+    RigOptions o;
+    // The server defaults.
+    o.budget = {.budget_ms_per_s = 500.0, .burst_ms = 1000.0, .max_per_s = 1000};
+    Rig rig(o);
+    rig.send_hook = [&] { rig.clock.advance(60s); };
+    rig.send_in_send = 60s;
+    rig.send_result = false;
+    rig.run("agent-a");
+
+    rig.send_hook = {};
+    rig.send_in_send = 0ns;
+    rig.send_result = true;
+    rig.run("agent-b");
+
+    CHECK(rig.count("shed") == 0.0);
+    CHECK(rig.sent.size() == 2);
+    CHECK(rig.count("sent") == 1.0);
 }
 
 // ---------------------------------------------------------------------------------------
