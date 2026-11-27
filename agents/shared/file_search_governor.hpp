@@ -36,9 +36,9 @@
  * load.interval of the clock, before the quantum test, and never at or after the deadline. A reading can be
  * slow, so pace() reads the clock again after it: the work, the room left and the nap are all taken from the
  * time AFTER the reading (the reading's own time counts as work), and a reading that carries the clock to the
- * deadline is followed by no sleep. While the device is busy every nap adds load.busy_pause, in the back-off's
- * place when that is longer, under the same two rules: never more than half of what is left, never to the
- * deadline. yield_due() turns true after load.yield_after busy readings in a row; the caller ends the slice.
+ * deadline is followed by no sleep. While the device is busy every nap adds the longer of load.busy_pause and
+ * the back-off, under the same two rules: never more than half of what is left, never to the deadline.
+ * yield_due() turns true after load.yield_after busy readings in a row; the caller ends the slice.
  * With no tracker, or one with no reader, pace() is unchanged, call for call.
  *
  * State is per slice: a slice builds a new governor, so the ring and the back-off start empty each

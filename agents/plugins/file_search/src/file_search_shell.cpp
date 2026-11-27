@@ -104,16 +104,18 @@ RunOutcome<WorkResult> run_on_worker(std::chrono::milliseconds timeout, std::fun
 
 // ---- the slice ----
 
+fsr::LoadReader make_live_load_reader() {
+    return [baseline = yuzu::agent::DeviceLoadBaseline{}]() mutable {
+        return yuzu::agent::read_device_load(baseline);
+    };
+}
+
 SliceResult run_live_slice(const Request& req) {
     Boundaries b{.state = search_state(), .slot = g_slot};
     b.read_mounts = &os_read_mounts;
     b.make_leg = &os_make_leg;
     b.read_user_roots = &os_user_roots; // read by the driver on the worker, never here
-    b.make_load_reader = [] { // likewise made on the worker; the rate baseline lives as long as the slice
-        return fsr::LoadReader{[baseline = yuzu::agent::DeviceLoadBaseline{}]() mutable {
-            return yuzu::agent::read_device_load(baseline);
-        }};
-    };
+    b.make_load_reader = &make_live_load_reader; // likewise made on the worker
     b.run_bounded = &run_on_worker;
     b.now = [] { return fsr::Clock::now(); };
     b.sleep = [](std::chrono::milliseconds d) { std::this_thread::sleep_for(d); };

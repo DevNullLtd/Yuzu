@@ -150,15 +150,18 @@ void publish_heartbeat(const fs_plugin::SliceCounters& c) {
 }
 
 /// One WARN per slice that ended without a result (the query prefix and the reason: never a path or a
-/// pattern), one INFO per slice that stopped at a budget. A retryable slice logs here too: the search goes on
-/// from the same cursor, and the reason says which kind it was. One INFO more for a slice the device load
-/// check refused, ended early or slowed: the signals and the values of the last reading judged busy.
+/// pattern; it says so when a device load read is what has not returned), one INFO per slice that stopped at a
+/// budget. A retryable slice logs here too: the search goes on from the same cursor, and the reason says which
+/// kind it was. One INFO more for a slice the device load check refused, ended early or slowed: the status it
+/// answered with, then the signals and the values of the last reading judged busy.
 void log_slice(const fs_plugin::SliceResult& r) {
     if (r.status == fs_plugin::Status::failed)
-        spdlog::warn("file_search: search {} slice failed: {}", r.query, r.reason);
+        spdlog::warn("file_search: search {} slice failed: {}{}", r.query, r.reason,
+                     r.load_blocked ? " (a device load read has not returned; no load check until it does)" : "");
     else if (r.counters.budget_stops != 0)
         spdlog::info("file_search: search {} slice stopped at a budget: {}", r.query, r.reason);
-    if (const std::string busy = fs_plugin::fsr::load_log_text(r.load); !busy.empty())
+    if (const std::string busy = fs_plugin::fsr::load_log_text(r.load, fs_plugin::to_token(r.status));
+        !busy.empty())
         spdlog::info("file_search: search {} device busy, {}", r.query, busy);
 }
 

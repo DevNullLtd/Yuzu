@@ -6,7 +6,9 @@
  * FOUR SIGNALS: processor, disk response, memory and battery. Each is judged on its own, with hysteresis: it
  * turns busy at its busy limit and, once busy (latched), stays busy until it is past its clear limit. A signal
  * that cannot be read is named unchecked, never blocks a search and drops its latch; it never hides a signal
- * that can be read. No battery and external power are both clear.
+ * that can be read. No battery and external power are both clear. A reading that never returns is another
+ * matter: it holds the slice that asked, which the driver gives up on, and later slices run with no reader
+ * until it returns (file_search_driver.hpp).
  *
  * ONE SLICE. precheck() runs before any search work: a first reading that lacks a rate (processor or disk) is a
  * baseline only, so it waits precheck_window and judges a second one; a busy device refuses the slice. The pacer
@@ -27,6 +29,7 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 
 namespace yuzu::shared::file_search {
@@ -143,13 +146,15 @@ struct LoadReport {
     DeviceLoadReading last_busy_reading{}; // and the values of that same reading
 };
 
-/// The agent log's text for a slice the load check refused, ended early or slowed: which of the three, then the
-/// signals and the values of the last reading judged busy. Empty when no reading was busy.
-[[nodiscard]] inline std::string load_log_text(const LoadReport& r) {
+/// The agent log's text for a slice the load check refused, ended early or slowed: which of the three, the status
+/// the slice answered with (a busy answer made no progress), then the signals and the values of the last reading
+/// judged busy. Empty when no reading was busy.
+[[nodiscard]] inline std::string load_log_text(const LoadReport& r, std::string_view answer) {
     if (r.busy == 0)
         return {};
     const char* what = r.refused ? "not started" : r.yielded ? "slice ended early" : "slice slowed";
-    return std::format("{}: {} ({})", what, load_signals_token(r.last_busy), load_reading_text(r.last_busy_reading));
+    return std::format("{}, answered {}: {} ({})", what, answer, load_signals_token(r.last_busy),
+                       load_reading_text(r.last_busy_reading));
 }
 
 class LoadTracker {

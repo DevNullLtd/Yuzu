@@ -2,8 +2,9 @@
  * test_file_search_driver.cpp -- the request parser, the in-memory state and the one-slice driver of the
  * on-demand file search plugin (agents/plugins/file_search/src/file_search_{request,state,driver}.hpp),
  * proven over fakes only: an in-memory tree with a fake clock (MemTree), a mount table parsed from text, a
- * fake bounded runner and fake legs. No real filesystem, process, thread, clock or sleep is used; a
- * "worker that never returns" is a work function the fake runner keeps and never calls.
+ * fake bounded runner and fake legs. No real filesystem, process, clock or sleep is used; a "worker that never
+ * returns" is a work function the fake runner keeps and never calls or, where it must be inside a call when it
+ * is given up on, a thread gated on promises (Hang).
  *
  * MUTATION NOTES (each case FAILS if the named production rule is removed):
  *  - controls: a depth bound, a missing scope tag or a walk that skips the user directory fails the
@@ -30,6 +31,8 @@
  *    match cap or a byte budget that drops a row instead of ending the slice fails its own case.
  *  - load: a busy slice that reaches a leg, records a stall, issues a cursor with no progress, counts a budget
  *    stop, loses the latches or forgets the load columns fails the device load cases.
+ *  - given up: a worker blocked in a load read charged to its volume, a second one left to block there, a check
+ *    that never resumes, or a given-up worker that builds a leg or walks on fails the blocked load read cases.
  *  - cursor: issuing a cursor the validator refuses, or one with no spelling, fails the unencodable case;
  *    emitting the walk position's names readable in a cursor row fails the no-name case.
  */
@@ -2192,10 +2195,19 @@ TEST_CASE("file_search driver: the leg and the user roots are made only inside t
     CHECK(rig.state.abandoned_count() == 1);
     CHECK(rig.state.is_stalled(key));
 
-    // the held work is what builds the leg and reads the roots, when it finally runs
+    // the held work, run after the bound passed, was given up on: it builds nothing
     REQUIRE(rig.held);
     const WorkResult late = rig.held();
     CHECK_FALSE(late.threw);
+    CHECK(rig.legs.empty());
+    CHECK(rig.user_root_reads == 0);
+
+    // inside the bound it is the work that builds the leg and reads the roots, not the pool thread before it
+    rig.mode = Rig::Mode::run;
+    std::size_t made_before_work = 1;
+    rig.during_run = [&] { made_before_work = rig.legs.size() + static_cast<std::size_t>(rig.user_root_reads); };
+    CHECK(checked_slice(make_request(kCtl), rig.b).status == Status::ok);
+    CHECK(made_before_work == 0);
     CHECK(rig.legs == Strs{"/r"});
     CHECK(rig.user_root_reads == 1);
 }
@@ -2294,6 +2306,42 @@ bool coverage_says(const SliceResult& r, const std::string& columns) {
     return row_of(r, "coverage|").ends_with(columns);
 }
 
+/// A worker that hangs, with no clock: the runner runs the work on its own thread and gives up on it as soon as
+/// the work calls hang(); release() lets it go and waits for it to end.
+struct Hang {
+    std::promise<void> there, go;
+    std::shared_future<void> gate{go.get_future().share()};
+    std::atomic<bool> arrived{false};
+    std::future<void> worker;
+
+    void arrive() {
+        if (!arrived.exchange(true))
+            there.set_value();
+    }
+    void hang() {
+        arrive();
+        gate.wait();
+    }
+    BoundedRunner<WorkResult> runner() {
+        return [this](std::chrono::milliseconds, std::function<WorkResult()> work) {
+            const std::future<void> at_hang = there.get_future(); // taken before any thread can set it
+            worker = std::async(std::launch::async, [this, work = std::move(work)] {
+                static_cast<void>(work());
+                arrive(); // work that never hung must fail the case, not block it
+            });
+            at_hang.wait();
+            return RunOutcome<WorkResult>{RunStatus::timed_out, std::nullopt};
+        };
+    }
+    /// Lets a held worker go and waits for it to end; nothing when it already has.
+    void release() {
+        if (!worker.valid())
+            return;
+        go.set_value();
+        worker.get();
+    }
+};
+
 } // namespace
 
 TEST_CASE("file_search driver: a busy device refuses the slice before any search work",
@@ -2305,6 +2353,7 @@ TEST_CASE("file_search driver: a busy device refuses the slice before any search
     const SliceResult r = checked_slice(make_request(kCtl), rig.b);
     check_device_busy(r);
     CHECK(r.load.refused);
+    CHECK(rig.state.load_latched() == fsr::kLoadCpu); // a refused start keeps its latch
     CHECK(rig.legs.empty());
     CHECK(rig.user_root_reads == 0);
     CHECK(rig.fs.listed.empty());
@@ -2592,6 +2641,8 @@ TEST_CASE("file_search driver: the load reader is made on the worker, and a slic
         static_cast<void>(rig.held()); // the abandoned worker returns late: it touches no state
         CHECK(quiet.factories == 1);
         CHECK(rig.state.load_latched() == fsr::kLoadCpu);
+        CHECK(rig.legs.empty()); // its check came back clear, after the bound: no search is started
+        CHECK(rig.fs.listed.empty());
     }
     SECTION("a worker that throws after its check") {
         Rig rig;
@@ -2648,4 +2699,86 @@ TEST_CASE("file_search driver: the slice maximum and an unstable search win over
         CHECK(last.reason == "unstable");
         CHECK(starts(row_of(last, "volume|"), "volume|/|ext4|partial|unstable|"));
     }
+}
+
+TEST_CASE("file_search driver: a load read that never returns charges no volume, and the search runs unchecked until it does",
+          "[file_search][file_search_driver]") {
+    const bool two_volumes = GENERATE(false, true);
+    CAPTURE(two_volumes);
+    Rig rig;
+    rig.fs.add_file("/r/yuzu-fs-control-1.bin", "");
+    Strs want{"/r/yuzu-fs-control-1.bin"};
+    if (two_volumes) {
+        rig.mounts.add("/r/data", "ext4", "8:2");
+        rig.fs.add_file("/r/data/yuzu-fs-control-2.bin", "");
+        want.push_back("/r/data/yuzu-fs-control-2.bin");
+    }
+    Hang hang;
+    bool hung = false;
+    Load load{[&](int) { // the very first reading hangs; every other one answers
+        if (!std::exchange(hung, true))
+            hang.hang();
+        return load_at(0);
+    }};
+    load.attach(rig);
+    const yuzu::test::ScopeExit let_go{[&hang] { hang.release(); }}; // a failed case must not block on the worker
+    const auto run_here = rig.b.run_bounded;
+    rig.b.run_bounded = hang.runner();
+    const SliceResult first = checked_slice(make_request(kCtl), rig.b);
+    CHECK(first.status == Status::failed);
+    CHECK(first.reason == "timed_out");
+    CHECK(first.load_blocked);
+    CHECK(rig.state.load_blocked());
+    CHECK(rig.state.abandoned_count() == 0); // no volume reads stalled
+
+    rig.b.run_bounded = run_here;
+    const Run unchecked = search(rig, kCtl); // the same cursor again
+    CHECK(sorted(found(unchecked)) == sorted(want));
+    CHECK(complete(unchecked));
+    for (const SliceResult& s : unchecked.slices) {
+        CHECK(coverage_says(s, "|load_busy=none|load_unchecked=all"));
+        CHECK_FALSE(s.load_blocked);
+    }
+    CHECK(rig.last_timeout == rig.b.limits.slice + kSliceGrace); // no load check, no measuring window
+    CHECK(load.factories == 1);                                  // so no second worker could block in a read
+    CHECK(rig.state.load_blocked());
+
+    const std::size_t legs = rig.legs.size();
+    const std::size_t listed = rig.fs.listed.size();
+    hang.release(); // the read returns, late and clear: the worker was given up on, so it starts no search
+    CHECK(rig.legs.size() == legs);
+    CHECK(rig.fs.listed.size() == listed);
+
+    const SliceResult resumed = checked_slice(make_request(kCtl), rig.b);
+    CHECK_FALSE(rig.state.load_blocked());
+    CHECK(coverage_says(resumed, "|load_busy=none|load_unchecked=none"));
+    CHECK(load.factories == 2);
+}
+
+TEST_CASE("file_search driver: a load read that hangs mid-walk charges no volume, and the walk ends when it returns",
+          "[file_search][file_search_driver]") {
+    Rig rig;
+    add_control_dirs(rig);
+    read_often(rig);
+    Hang hang;
+    std::size_t listed_at_hang = 0;
+    Load load{[&](int n) { // the check before the slice is clear; the first reading of the walk hangs
+        if (n == 1) {
+            listed_at_hang = rig.fs.listed.size();
+            hang.hang();
+        }
+        return load_at(0);
+    }};
+    load.attach(rig);
+    const yuzu::test::ScopeExit let_go{[&hang] { hang.release(); }}; // a failed case must not block on the worker
+    rig.b.run_bounded = hang.runner();
+    const SliceResult r = checked_slice(make_request(kCtl), rig.b);
+    CHECK(r.reason == "timed_out");
+    CHECK(r.load_blocked);
+    CHECK(rig.state.load_blocked());
+    CHECK(rig.state.abandoned_count() == 0);
+
+    hang.release();
+    REQUIRE(listed_at_hang > 0); // it did hang inside the walk
+    CHECK(rig.fs.listed.size() == listed_at_hang);
 }

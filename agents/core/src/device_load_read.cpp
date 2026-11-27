@@ -1,13 +1,24 @@
 /**
  * device_load_read.cpp -- the per-OS glue of read_device_load() (device_load_read.hpp) over the existing core
  * readers and derivations. Each signal is acquired, derived and re-baselined inside its own detail::contained
- * call. A rate signal moves its previous counters out before acquiring, so a failed or throwing read leaves that
- * signal's baseline at its default and the next reading starts a fresh delta.
+ * call, except on Windows, where processor, memory and disk share one counter read and one call. A rate signal
+ * moves its previous counters out before acquiring, so a failed or throwing read leaves that signal's baseline at
+ * its default and the next reading starts a fresh delta.
  */
 
 #include "device_load_read.hpp"
 
 #include <yuzu/agent/battery_read.hpp>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h> // GetActiveProcessorGroupCount
+#endif
 
 #include <atomic>
 #include <optional>
@@ -40,15 +51,8 @@ yuzu::shared::DeviceLoadReading read_device_load(DeviceLoadBaseline& baseline) n
     out = detail::contained<yuzu::shared::DeviceLoadReading>([&baseline] {
         const win::PerfBreachCounters prev = std::exchange(baseline.counters, {});
         baseline.counters = win::read_perf_breach_counters();
-        const win::PerfBreachSample s = win::derive_breach_sample(prev, baseline.counters);
-        yuzu::shared::DeviceLoadReading r;
-        if (s.valid)
-            r.cpu_pct = s.cpu_pct;
-        if (s.valid && s.disk_valid)
-            r.disk_ms = s.disk_lat_ms;
-        if (s.commit_valid)
-            r.memory_pct = s.commit_pct;
-        return r;
+        return detail::windows_load_reading(win::derive_breach_sample(prev, baseline.counters),
+                                            ::GetActiveProcessorGroupCount());
     });
 #elif defined(__APPLE__)
     using Value = std::optional<double>;

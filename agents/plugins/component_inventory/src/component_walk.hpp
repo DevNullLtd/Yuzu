@@ -321,8 +321,8 @@ private:
 
     [[nodiscard]] bool time_up() const { return fs_.now() >= deadline_; }
 
-    // The row cap: max_rows reached, or the caller's own hook (a byte budget, a cancel or a device-load
-    // yield) says to stop. All end the slice the same way, at the same position.
+    // The row cap: max_rows reached, or the caller's own hook (a byte budget, a cancel, a device-load yield
+    // or a slice given up on) says to stop. All end the slice the same way, at the same position.
     [[nodiscard]] bool rows_capped() const {
         return out_.rows >= limits_.max_rows || (rows_full_ && rows_full_());
     }
@@ -570,11 +570,10 @@ private:
  * past its deadline): Stop::budget_time. stats.entries >= limits.max_entries is checked before each new
  * entry: Stop::budget_entries. rows reaching limits.max_rows ends the slice immediately after the visit
  * that produced the last row: Stop::section_rows. `rows_full`, when set, is a second row cap the caller
- * owns (a byte budget, a cancel or a device-load yield): it is asked at the same two points as max_rows
- * and, once true, ends the slice with the same stop at the same position; unset it changes nothing. It is
- * asked before every listing too (as is max_rows): while a resume path is being re-read it ends the slice
- * with `resume` itself, advanced false. A zero max_entries or max_rows
- * admits nothing: the slice
+ * owns (a byte budget, a cancel, a device-load yield or a slice given up on). It and max_rows are asked
+ * before every listing, before every new entry and after every visit; once true the slice ends with that
+ * stop at the position it has reached (while a resume path is being re-read: `resume` itself, advanced
+ * false). Unset, rows_full changes nothing. A zero max_entries or max_rows admits nothing: the slice
  * returns `resume` itself, advanced false, without listing anything. Stop takes no other value; the other
  * causes are gaps.
  *

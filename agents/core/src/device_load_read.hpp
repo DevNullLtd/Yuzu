@@ -6,7 +6,8 @@
  * derivations (dex_perf_breach.hpp, dex_macos_perf.hpp, dex_linux_proc.hpp, battery_read.hpp) and adds no rate
  * arithmetic. Per OS: Windows processor busy, commit charge and disk time per operation; macOS processor busy,
  * 100 - kern.memorystatus_level and disk SERVICE time; Linux processor busy, 100 * (MemTotal - MemAvailable) /
- * MemTotal and disk time per operation over whole local disks.
+ * MemTotal and disk time per operation over whole local disks. Windows processor busy is read only on a host with
+ * one processor group: the counter behind it covers one group.
  *
  * Core keeps no state: the caller owns the baseline the processor and disk rates are taken against, so a first
  * reading on a fresh baseline has no rate (on Windows no memory either: its derivation needs two readings).
@@ -17,11 +18,10 @@
 
 #include <yuzu/plugin.h> // YUZU_EXPORT
 
-#if defined(_WIN32)
-#include "dex_perf_breach.hpp"
-#elif defined(__APPLE__)
+#include "dex_perf_breach.hpp" // portable: the Windows counter sample and its pure derivation
+#if defined(__APPLE__)
 #include "dex_macos_perf.hpp"
-#else
+#elif !defined(_WIN32)
 #include "dex_linux_proc.hpp"
 #endif
 
@@ -43,7 +43,8 @@ struct DeviceLoadBaseline {
 };
 
 /// One reading, against and into `baseline`. Never throws: a signal whose acquisition fails or throws is
-/// unreadable, and only that one.
+/// unreadable, and only that one, except that on Windows processor, memory and disk come from one counter read
+/// and a throw there, or a failed comparison with the previous read, leaves all three unreadable.
 [[nodiscard]] YUZU_EXPORT yuzu::shared::DeviceLoadReading read_device_load(DeviceLoadBaseline& baseline) noexcept;
 
 namespace detail {
@@ -57,6 +58,21 @@ template <typename T, typename F>
     } catch (...) {
         return T{};
     }
+}
+
+/// PURE: one derived Windows counter sample as the reading's processor, disk and memory figures (no battery).
+/// GetSystemTimes covers only the calling thread's processor group, so with more than one active group the
+/// processor figure stays unread; memory and disk cover the whole device.
+[[nodiscard]] inline yuzu::shared::DeviceLoadReading windows_load_reading(const win::PerfBreachSample& s,
+                                                                          unsigned processor_groups) noexcept {
+    yuzu::shared::DeviceLoadReading r;
+    if (s.valid && processor_groups <= 1)
+        r.cpu_pct = s.cpu_pct;
+    if (s.valid && s.disk_valid)
+        r.disk_ms = s.disk_lat_ms;
+    if (s.commit_valid)
+        r.memory_pct = s.commit_pct;
+    return r;
 }
 
 using DeviceLoadFn = yuzu::shared::DeviceLoadReading (*)(DeviceLoadBaseline&);

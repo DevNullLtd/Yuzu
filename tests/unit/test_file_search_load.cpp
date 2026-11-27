@@ -221,20 +221,22 @@ TEST_CASE("load text: signal sets and one reading", "[file_search][file_search_l
     CHECK(fs::load_reading_text(with_battery(PowerSource::battery, -1)).ends_with(" battery=-"));
 }
 
-TEST_CASE("load log text: what the slice did and the last busy reading, nothing when no reading was busy",
+TEST_CASE("load log text: what the slice did, its answer and the last busy reading, nothing when no reading was busy",
           "[file_search][file_search_load]") {
     fs::LoadReport r;
-    CHECK(fs::load_log_text(r).empty());
+    CHECK(fs::load_log_text(r, "ok").empty());
     r.busy = fs::kLoadCpu | fs::kLoadDisk; // the slice's union; the line names the last busy reading only
     r.last_busy = fs::kLoadCpu;
     r.last_busy_reading = with_cpu(95);
     const std::string last = ": cpu (cpu=95.0 disk_ms=1.0 memory=20.0 battery=none)";
-    CHECK(fs::load_log_text(r) == "slice slowed" + last);
+    CHECK(fs::load_log_text(r, "ok") == "slice slowed, answered ok" + last);
+    // the same slice with no progress answers busy: its line must not read like one that advanced
+    CHECK(fs::load_log_text(r, "busy") == "slice slowed, answered busy" + last);
     r.yielded = true;
-    CHECK(fs::load_log_text(r) == "slice ended early" + last);
+    CHECK(fs::load_log_text(r, "ok") == "slice ended early, answered ok" + last);
     r.yielded = false;
     r.refused = true;
-    CHECK(fs::load_log_text(r) == "not started" + last);
+    CHECK(fs::load_log_text(r, "busy") == "not started, answered busy" + last);
 }
 
 TEST_CASE("load tracker: with no reader nothing is called and nothing was checked",

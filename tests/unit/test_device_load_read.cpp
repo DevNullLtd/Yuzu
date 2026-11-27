@@ -1,9 +1,10 @@
 /**
  * test_device_load_read.cpp -- agent core's device load reading (agents/core/src/device_load_read.hpp) and the
- * battery read under it. The seam and the per-signal containment are driven with injected values; the real reads
- * assert only that nothing throws, that every value present is inside its range (never the host's load) and, on
- * macOS and Linux, that the memory figure is present where its source answers; the Linux sysfs battery leg runs
- * over a temporary directory, the one case here that writes to disk.
+ * battery read under it. The seam, the containment and the Windows counter mapping are driven with injected
+ * values; the real reads assert only that nothing throws, that every value present is inside its range (never the
+ * host's load), that the battery is present where the battery read gives one and, on macOS and Linux, that the
+ * memory figure is present where its source answers; the Linux sysfs battery leg runs over a temporary directory,
+ * the one case here that writes to disk.
  */
 #include <catch2/catch_test_macros.hpp>
 
@@ -43,7 +44,7 @@ TEST_CASE("device load: an installed function is the reading, and restoring brin
     CHECK(agent::read_device_load(baseline).cpu_pct != 1234.0); // no real device reads 1234 percent
 }
 
-TEST_CASE("device load: a throwing acquisition is that one signal unreadable", "[device_load]") {
+TEST_CASE("device load: contained answers its type's unreadable value when the acquisition throws", "[device_load]") {
     using Value = std::optional<double>;
     const auto thrown_rate = []() -> Value { throw std::runtime_error("rate"); };
     const auto thrown_battery = []() -> BatteryPower { throw std::runtime_error("battery"); };
@@ -58,6 +59,20 @@ TEST_CASE("device load: a throwing acquisition is that one signal unreadable", "
     const fsr::LoadVerdict v = fsr::judge_load(0, r, {});
     CHECK(v.busy == fsr::kLoadCpu);
     CHECK(v.unchecked == fsr::kLoadBattery);
+}
+
+TEST_CASE("device load: with more than one processor group the Windows processor figure is not read", "[device_load]") {
+    const agent::win::PerfBreachSample s{.valid = true,
+                                         .commit_valid = true,
+                                         .disk_valid = true,
+                                         .cpu_pct = 12.0,
+                                         .commit_pct = 34.0,
+                                         .disk_lat_ms = 5.0};
+    CHECK(agent::detail::windows_load_reading(s, 1).cpu_pct == 12.0);
+    const DeviceLoadReading two = agent::detail::windows_load_reading(s, 2);
+    CHECK_FALSE(two.cpu_pct.has_value());
+    CHECK(two.memory_pct == 34.0);
+    CHECK(two.disk_ms == 5.0);
 }
 
 TEST_CASE("device load: the real reading never throws and stays in range", "[device_load]") {
@@ -103,8 +118,18 @@ TEST_CASE("device load: the real reading carries the memory figure where its sou
 TEST_CASE("read_battery: never throws, and is never complete without an answer", "[device_load]") {
     yuzu::shared::BatteryRead r;
     CHECK_NOTHROW(r = agent::read_battery());
+#if defined(__APPLE__)
+    CHECK(r.ok); // this leg answers on every path
+#endif
     if (!r.ok) // a host with no battery answers ok with zero rows or an absent-battery row
         CHECK_FALSE(r.complete);
+}
+
+TEST_CASE("device load: the real reading carries the battery where the battery read gives one", "[device_load]") {
+    if (yuzu::shared::battery_power(agent::read_battery()).source == PowerSource::unreadable)
+        SKIP("this host's power sources give no power fact");
+    agent::DeviceLoadBaseline baseline;
+    REQUIRE(agent::read_device_load(baseline).battery.source != PowerSource::unreadable);
 }
 
 #if defined(__linux__)

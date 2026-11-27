@@ -44,7 +44,8 @@
  *    does not hand the flag to the driver fails the shutdown case (the next search is not cancelled, or the
  *    one after a re-init still is).
  *  - load: a shell that does not hand the driver the core load reading fails the busy case (the search runs)
- *    and the quiet coverage checks (every signal reads unchecked).
+ *    and the quiet coverage checks (every signal reads unchecked); a reader factory whose rate baseline does not
+ *    outlive one reading fails the baseline case.
  */
 #include <catch2/catch_test_macros.hpp>
 
@@ -53,6 +54,7 @@
 #include <yuzu/plugin.h>
 #include <yuzu/plugin.hpp>
 
+#include "file_search_execute.hpp"
 #include "file_search_rows.hpp"
 #include "file_search_test_support.hpp"
 #include "file_search_win_rules.hpp"
@@ -71,6 +73,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #if defined(_WIN32)
@@ -899,6 +902,26 @@ TEST_CASE("file_search plugin: the heartbeat totals count from this process's st
 }
 
 #endif // !_WIN32
+
+// The shell's own reader factory, as this test binary compiles it; no plugin is loaded and nothing is dispatched.
+TEST_CASE("file_search shell: the load reader keeps one rate baseline for all its readings",
+          "[file_search][file_search_dispatcher]") {
+    const QuietDeviceLoad quiet_load; // restores the real reading at the end of the case
+    yuzu::agent::detail::set_device_load_for_test(
+        [](yuzu::agent::DeviceLoadBaseline& baseline) -> yuzu::shared::DeviceLoadReading {
+#if defined(_WIN32)
+            bool& mark = baseline.counters.valid;
+#else
+            bool& mark = baseline.cpu.valid;
+#endif
+            // a processor figure of 1 says the baseline still carries the mark of an earlier reading
+            return {std::exchange(mark, true) ? 1.0 : 0.0, {}, {}, {}};
+        },
+        true);
+    const auto reader = yuzu::file_search::make_live_load_reader();
+    CHECK(reader().cpu_pct == 0.0);
+    CHECK(reader().cpu_pct == 1.0);
+}
 
 // After the pin cases, like every case that inits the plugin.
 TEST_CASE("file_search plugin: a busy device answers the device_busy trailer alone and counts no slice",

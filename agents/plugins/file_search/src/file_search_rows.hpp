@@ -216,9 +216,9 @@ struct MatchInfo {
 
 /// The slice's own outcome. `ok`: the slice ran (a cursor, if one is issued, continues the search);
 /// `invalid`: the request or cursor was refused before anything ran; `busy`: another search slice holds
-/// the agent's one slot (reason busy), or the device is busy (reason device_busy: nothing was searched, or
-/// the slice made no progress while it read busy), and the same cursor is retried; `failed`: the slice or
-/// the search ended without a result for the reason named.
+/// the agent's one slot or two blocked workers are recorded (reason busy), or the device is busy (reason
+/// device_busy: nothing was searched, or the slice made no progress while it read busy), and the same cursor
+/// is retried; `failed`: the slice or the search ended without a result for the reason named.
 enum class Status { ok, invalid, busy, failed };
 
 [[nodiscard]] constexpr const char* to_token(Status s) noexcept {
