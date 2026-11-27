@@ -6,6 +6,7 @@
 #include "pg/pg_migration_runner.hpp"
 #include "pg/pg_pool.hpp"
 #include "pg/pg_raii.hpp"
+#include "pg/pg_retention_guard.hpp"
 #include "device_ci_section_digest.hpp"
 #include "sha256_hex.hpp"
 
@@ -48,6 +49,9 @@ constexpr const char* kKeysetStatementTimeout = "5s";
 // Hard cap on rows one keyset read materialises regardless of the caller's `limit`, so the
 // store can never allocate an unbounded result set.
 constexpr int kListRowCap = 100000;
+// The retention_meta key holding the epoch second from which the removal feed is complete (v7 seeds
+// it; the prune moves it forward). ONE spelling for the migration's literal, the read and the prune.
+constexpr const char* kRemovalsCompleteSinceKey = "removals_complete_since";
 
 // Read-degrade reason labels (mirror SoftwareInventoryStore / the alert taxonomy).
 constexpr const char* kReasonStoreNotOpen = "store_not_open";
@@ -376,6 +380,30 @@ const std::string kKeysetIndexCreateSql =
 const std::string kChangedAtIndexCreateSql =
     index_ddl(kChangedAtIndexName, kChangedAtIndexKey, "device_inventory_store.device_ci");
 
+// v7: the device removal feed. `device_removal` is an append-only tombstone log written by
+// `delete_agent` in the same statement that deletes the device_ci row: agent_id and removed_at
+// (epoch seconds, the PostgreSQL clock, the same expression that authors `changed_at`) and NOTHING
+// else, so a removed device's serial, MAC and UUID are not retained (right to erasure). `seq` is the
+// keyset column of the feed read: no text ordering, so no collation dependence. The index on
+// removed_at serves the retention prune's `removed_at < cutoff` probe and delete. `retention_meta`
+// holds the durable prune state (anchor, settled marker, last anomaly facts) and the feed's
+// `removals_complete_since`, seeded here with the creation time of the table: before that instant no
+// removal was recorded, so a consumer whose watermark is older must run a full walk. Created when
+// the store is first initialised on an empty database. Every statement is idempotent
+// (IF NOT EXISTS, ON CONFLICT DO NOTHING). Unqualified DDL: the runner sets the search_path.
+// FROZEN once written: its SHA-256 is pinned in test_device_inventory_store.cpp.
+constexpr const char* kMigrationV7Sql =
+    "CREATE TABLE IF NOT EXISTS device_removal ("
+    "  seq BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,"
+    "  agent_id TEXT NOT NULL,"
+    "  removed_at BIGINT NOT NULL);"
+    "CREATE INDEX IF NOT EXISTS device_removal_removed_at_idx ON device_removal (removed_at);"
+    "CREATE TABLE IF NOT EXISTS retention_meta ("
+    "  key TEXT PRIMARY KEY, value TEXT NOT NULL);"
+    "INSERT INTO retention_meta (key, value) "
+    "VALUES ('removals_complete_since', (EXTRACT(EPOCH FROM clock_timestamp())::bigint)::text) "
+    "ON CONFLICT (key) DO NOTHING;";
+
 const std::vector<pg::PgMigration>& migrations() {
     // Unqualified DDL: the runner sets `search_path` to the store schema for the
     // migration transaction, so `device_ci` lands in `device_inventory_store`.
@@ -421,6 +449,7 @@ const std::vector<pg::PgMigration>& migrations() {
         {4, kMigrationV4Sql},
         {5, kMigrationV5Sql},
         {6, kMigrationV6Sql},
+        {7, kMigrationV7Sql},
     };
     return kMigrations;
 }
@@ -653,6 +682,8 @@ DeviceInventoryStore::DeviceInventoryStore(pg::PgPool& pool) : pool_(pool) {
                 continue;
             probes.push_back({d.table, std::string("agent_id, ord, ") + d.columns});
         }
+        probes.push_back({"device_removal", "seq, agent_id, removed_at"});
+        probes.push_back({"retention_meta", "key, value"});
         for (const auto& p : probes) {
             const std::string sql =
                 "SELECT " + p.columns + " FROM device_inventory_store." + p.table + " LIMIT 0";
@@ -1275,6 +1306,195 @@ std::optional<std::int64_t> DeviceInventoryStore::device_ci_watermark() {
     return std::nullopt;
 }
 
+std::optional<std::int64_t> DeviceInventoryStore::read_scalar_i64(const std::string& sql,
+                                                                   std::vector<std::string> params,
+                                                                   const char* what) {
+    if (!open_) {
+        static DegradeSampler s;
+        if (note_read_degrade(metrics_, kReasonStoreNotOpen, s).should_log)
+            spdlog::warn("DeviceInventoryStore: {} read on a closed store", what);
+        return std::nullopt;
+    }
+    // Run in a transaction whose SELECT is capped by SET LOCAL statement_timeout (the keyset read's
+    // idiom): the statement is a single-row read, but a stalled backend must not hold one of the
+    // shared pool's connections for the pool's 30 s default. A timeout is a nullopt (a degrade)
+    // like any other query error, never a guessed value.
+    // Acquire first (bounded) so a lease timeout and a failure on a held connection (a failed
+    // BEGIN, a statement error, a timeout) keep their two distinct degrade reasons.
+    auto lease = pool_.try_acquire_for(kQueryAcquireTimeout);
+    if (!lease) {
+        static DegradeSampler s;
+        if (note_read_degrade(metrics_, kReasonPoolTimeout, s).should_log)
+            spdlog::warn("DeviceInventoryStore: {} read skipped, no connection in time ({})", what,
+                         pool_.last_error());
+        return std::nullopt;
+    }
+    std::optional<std::int64_t> out;
+    std::string err;
+    const bool ok = pool_.with_txn_on(std::move(lease), [&](PGconn* c) -> bool {
+        pg::PgResult t = pg::exec_params(
+            c, (std::string("SET LOCAL statement_timeout = '") + kDeviceCiWatermarkStatementTimeout + "'").c_str(),
+            std::vector<std::string>{});
+        if (t.status() != PGRES_COMMAND_OK) {
+            err = PQerrorMessage(c);
+            return false;
+        }
+        pg::PgResult res = pg::exec_params(c, sql.c_str(), params);
+        if (res.status() != PGRES_TUPLES_OK) {
+            err = PQerrorMessage(c);
+            return false;
+        }
+        if (PQntuples(res.get()) != 1 || PQgetisnull(res.get(), 0, 0)) {
+            err = "no value";
+            return false;
+        }
+        out = to_i64(PQgetvalue(res.get(), 0, 0));
+        return true;
+    });
+    if (ok)
+        return out;
+    static DegradeSampler s;
+    if (note_read_degrade(metrics_, kReasonQueryError, s).should_log) {
+        // `err` is empty when BEGIN failed (the helper logs that itself) or the COMMIT did not take.
+        spdlog::warn("DeviceInventoryStore: {} read failed: {}", what,
+                     err.empty() ? std::string("begin or commit failed") : ::yuzu::log_key_token(err));
+    }
+    return std::nullopt;
+}
+
+// `removed_at` is authored by kDbClockSecsExpr, the same expression as `changed_at`, so the removal
+// feed's watermark IS the CI delta's: one implementation, one margin.
+std::optional<std::int64_t> DeviceInventoryStore::removals_watermark() {
+    return device_ci_watermark();
+}
+
+std::optional<std::int64_t> DeviceInventoryStore::removals_complete_since() {
+    // The `::bigint` cast fails the statement on a non-numeric value (a hand-edited row), which is a
+    // degrade like any other query error, never a guessed bound.
+    return read_scalar_i64("SELECT value::bigint FROM device_inventory_store.retention_meta WHERE key = $1",
+                           std::vector<std::string>{kRemovalsCompleteSinceKey}, "removals complete_since");
+}
+
+std::optional<std::vector<DeviceRemovalRow>>
+DeviceInventoryStore::list_device_removals(const DeviceRemovalQuery& q) {
+    if (!open_) {
+        static DegradeSampler s;
+        if (note_read_degrade(metrics_, kReasonStoreNotOpen, s).should_log)
+            spdlog::warn("DeviceInventoryStore: removals list on a closed store");
+        return std::nullopt;
+    }
+    const int eff = q.limit > 0 && q.limit < kListRowCap ? q.limit : kListRowCap;
+    // Keyset on `seq` (append order): no text key is compared or ordered, so no collation spelling
+    // is needed here, unlike `list_device_ci_after`. `removed_at >=` is inclusive (at-least-once).
+    const std::string sql =
+        "SELECT seq, agent_id, removed_at FROM device_inventory_store.device_removal "
+        "WHERE removed_at >= $1::bigint AND seq > $2::bigint ORDER BY seq ASC LIMIT $3::bigint";
+    const std::vector<std::string> params{std::to_string(q.removed_since), std::to_string(q.after_seq),
+                                          std::to_string(eff)};
+    std::optional<std::vector<DeviceRemovalRow>> out;
+    bool entered = false;
+    std::string err;
+    const bool ok = pool_.with_txn_for(kQueryAcquireTimeout, [&](PGconn* c) -> bool {
+        entered = true;
+        pg::PgResult t = pg::exec_params(
+            c, (std::string("SET LOCAL statement_timeout = '") + kKeysetStatementTimeout + "'").c_str(),
+            std::vector<std::string>{});
+        if (t.status() != PGRES_COMMAND_OK) {
+            err = PQerrorMessage(c);
+            return false;
+        }
+        pg::PgResult res = pg::exec_params(c, sql.c_str(), params);
+        if (res.status() != PGRES_TUPLES_OK) {
+            err = PQerrorMessage(c);
+            return false;
+        }
+        const int rows = PQntuples(res.get());
+        std::vector<DeviceRemovalRow> page;
+        page.reserve(static_cast<std::size_t>(rows));
+        for (int i = 0; i < rows; ++i) {
+            DeviceRemovalRow r;
+            r.seq = to_i64(PQgetvalue(res.get(), i, 0));
+            r.agent_id = PQgetvalue(res.get(), i, 1);
+            r.removed_at = to_i64(PQgetvalue(res.get(), i, 2));
+            page.push_back(std::move(r));
+        }
+        out = std::move(page);
+        return true;
+    });
+    if (ok)
+        return out;
+    static DegradeSampler pool_sampler;
+    static DegradeSampler query_sampler;
+    if (note_read_degrade(metrics_, entered ? kReasonQueryError : kReasonPoolTimeout,
+                          entered ? query_sampler : pool_sampler)
+            .should_log) {
+        const std::string cause = !entered ? "pool acquire timeout or BEGIN failed: " + pool_.last_error()
+                                  : err.empty() ? std::string("commit failed")
+                                                : ::yuzu::log_key_token(err);
+        spdlog::warn("DeviceInventoryStore: removals list degraded: {}", cause);
+    }
+    return std::nullopt;
+}
+
+// Clock-guarded retention of the removal feed (docs/clock-guarded-retention.md, all seven parts
+// through the shared helper), modelled on SoftwareInventoryStore::run_retention_prune_changes.
+// Recorded decisions, per store:
+//  - part 6 (missing anchor) = Decline: a tombstone is the only record that a device left, so a
+//    from-boot skewed clock must not silently delete the log (audit_store's answer);
+//  - window 90 days in epoch SECONDS (removed_at); big_step_floor 1 day and implausibility_bound
+//    1 day (removed_at is the PostgreSQL clock, but a failover can step it); the cutoff and anchor
+//    read Postgres now(); min_plausible_reading year 2000;
+//  - cap_per_pass 50,000 at an hourly tick, a pass that hit the cap re-arms in the caller.
+// `removals_complete_since` follows ONLY a pass that ran (not declined, not skipped on the lock, not
+// failed): it is raised to that pass's cutoff and never lowered (GREATEST), so it always names an
+// instant before which the log may be missing rows. The raise is a second statement after the
+// guard's transaction (the shared helper owns that transaction); a failure between the two leaves
+// the claim older than the deletes until the next pass raises it, which an hourly tick bounds.
+int DeviceInventoryStore::run_retention_prune_removals() {
+    if (!open_)
+        return -1;
+    const pg::ClockGuardedPruneSpec spec{
+        .store_label = kStoreName,
+        .target_table = "device_inventory_store.device_removal",
+        .ts_column = "removed_at",
+        .now_expr = "(EXTRACT(EPOCH FROM now()))::bigint",
+        .meta_table = "device_inventory_store.retention_meta",
+        .anchor_key = "removals_prune_anchor",
+        .settled_key = "removals_prune_settled",
+        .facts_key = "removals_prune_facts",
+        .advisory_lock_key = "hashtext('device_inventory_store:removals_prune')",
+        .retention_window = kRemovalsRetentionSeconds,
+        .big_step_floor = 86'400,
+        .implausibility_bound = 86'400,
+        .min_plausible_reading = 946'684'800,
+        .cap_per_pass = kRemovalsPruneCapPerPass,
+        .missing_anchor = pg::MissingAnchorPolicy::Decline,
+    };
+    const auto r = pg::run_clock_guarded_prune(pool_, spec, kIngestAcquireTimeout);
+    if (r.error)
+        return -1;
+    if (r.declined || r.skipped_lock)
+        return r.deleted;
+    auto lease = pool_.try_acquire_for(kIngestAcquireTimeout);
+    if (!lease) {
+        spdlog::warn("DeviceInventoryStore: removals prune ran but its complete_since raise found no "
+                     "connection ({}); the next pass retries",
+                     pool_.last_error());
+        return r.deleted;
+    }
+    pg::PgResult raise = pg::exec_params(
+        lease.get(),
+        "INSERT INTO device_inventory_store.retention_meta (key, value) "
+        "VALUES ($1, ((EXTRACT(EPOCH FROM now()))::bigint - $2::bigint)::text) "
+        "ON CONFLICT (key) DO UPDATE SET value = GREATEST(retention_meta.value::bigint, "
+        "excluded.value::bigint)::text",
+        std::vector<std::string>{kRemovalsCompleteSinceKey, std::to_string(kRemovalsRetentionSeconds)});
+    if (raise.status() != PGRES_COMMAND_OK)
+        spdlog::warn("DeviceInventoryStore: removals prune ran but raising complete_since failed: {}",
+                     ::yuzu::log_key_token(PQerrorMessage(lease.get())));
+    return r.deleted;
+}
+
 namespace {
 
 /// The section reads of one device, run on a connection that is ALREADY inside a REPEATABLE READ
@@ -1482,9 +1702,16 @@ bool DeviceInventoryStore::delete_agent(std::string_view agent_id) {
                       agent_id, pool_.last_error());
         return false;
     }
+    // ONE statement: the data-modifying CTE always runs, so the tombstone is appended whether or not
+    // a device_ci row existed (a device with only software rows must still produce a removal
+    // signal), and the delete and the append commit or fail together. removed_at is the database
+    // clock (kDbClockSecsExpr), never the replica's. `$1` is used twice and is TEXT in both places.
+    const std::string sql =
+        "WITH d AS (DELETE FROM device_inventory_store.device_ci WHERE agent_id = $1 RETURNING 1) "
+        "INSERT INTO device_inventory_store.device_removal (agent_id, removed_at) VALUES ($1, " +
+        std::string(kDbClockSecsExpr) + ")";
     pg::PgResult res =
-        pg::exec_params(lease.get(), "DELETE FROM device_inventory_store.device_ci WHERE agent_id = $1",
-                        std::vector<std::string>{std::string(agent_id)});
+        pg::exec_params(lease.get(), sql.c_str(), std::vector<std::string>{std::string(agent_id)});
     if (res.status() != PGRES_COMMAND_OK) {
         spdlog::debug("DeviceInventoryStore: delete failed for agent={}: {}", agent_id,
                       PQerrorMessage(lease.get()));

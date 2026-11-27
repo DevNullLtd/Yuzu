@@ -242,11 +242,55 @@ public:
     [[nodiscard]] std::expected<DeviceCiWithSections, CiReadError>
     get_device_ci_with_sections(std::string_view agent_id);
 
-    /// Drop an agent's CI record (e.g. on agent removal). Returns true iff the
-    /// DELETE executed (COMMAND_OK); false on a closed store, a lease timeout, or
-    /// a SQL failure, or while `writes_deferred()` (nothing attempted), so the
-    /// decommission cascade records Failed, not a false "erased".
+    /// Drop an agent's CI record (e.g. on agent removal) AND append one removal tombstone
+    /// (`agent_id`, `removed_at` only) in the SAME statement, so the two commit or fail together.
+    /// The tombstone is appended whether or not a CI row existed: a device that has installed
+    /// software but never synced CI must still produce a removal signal. A retry of a failed
+    /// decommission cascade appends another tombstone for the same agent_id (harmless: the feed's
+    /// consumers erase idempotently). A tombstone does NOT block a later re-ingest: a device whose
+    /// agent is still running repopulates its rows, and a consumer decides by comparing `removed_at`
+    /// with the device's later `changed_at` / `last_seen`. Returns true iff the statement executed
+    /// (COMMAND_OK); false on a closed store, a lease timeout, or a SQL failure, or while
+    /// `writes_deferred()` (nothing attempted, no tombstone), so the decommission cascade records
+    /// Failed, not a false "erased".
     [[nodiscard]] bool delete_agent(std::string_view agent_id);
+
+    /// One KEYSET page of the removal feed, ordered by `seq` ascending (append order: no text key,
+    /// so no collation dependence and no collation gate): `removed_at >= q.removed_since AND seq >
+    /// q.after_seq`, up to `q.limit` rows (a `limit` `<= 0` or above the 100000-row ceiling reads the
+    /// ceiling). Runs under `SET LOCAL statement_timeout = '5s'` like the CI keyset read. Reads only
+    /// agent_id and a timestamp, but a caller must still sit behind the fail-closed audit and the
+    /// fleet-read gate: the ids name devices. Authoritative: `std::nullopt` on a closed store, a
+    /// lease timeout or a query error, NEVER an empty page. `seq` is assigned at INSERT, not at
+    /// commit, so two concurrent removals can become visible out of `seq` order; a consumer's
+    /// `removed_since` watermark (`removals_watermark`, which carries the same margin as the CI
+    /// delta) re-covers any such row on its next pull.
+    [[nodiscard]] std::optional<std::vector<DeviceRemovalRow>>
+    list_device_removals(const DeviceRemovalQuery& q);
+
+    /// The epoch second from which the removal feed is complete: the store's creation time on an
+    /// empty database, moved forward (never back) by each retention pass that ran. A consumer whose
+    /// `removed_since` is older than this has missed removals the feed no longer holds. `std::nullopt`
+    /// on a closed store, a lease timeout, a query error or a missing or unparseable row, NEVER a guess.
+    [[nodiscard]] std::optional<std::int64_t> removals_complete_since();
+
+    /// The value a removals consumer keeps as its next `removed_since`: exactly `device_ci_watermark`
+    /// (database clock minus `kChangedSinceMarginSecs`, one implementation), because `removed_at` is
+    /// authored from the same clock as `changed_at`. `std::nullopt` on a closed store, a lease timeout
+    /// or a query error.
+    [[nodiscard]] std::optional<std::int64_t> removals_watermark();
+
+    /// Clock-guarded, capped prune of `device_removal` rows older than `kRemovalsRetentionSeconds`
+    /// (docs/clock-guarded-retention.md, all seven parts through `pg::run_clock_guarded_prune`; a
+    /// missing anchor DECLINES the first pass). After a pass that actually ran (not declined, not
+    /// skipped on the advisory lock, not failed) it moves `retention_meta.removals_complete_since`
+    /// forward to that pass's cutoff, never backward. Returns rows deleted, 0 on a decline, a lost
+    /// lock race or nothing due, -1 when the store is not open or the pass failed. A pass that hit
+    /// the cap may have more: the caller re-arms.
+    int run_retention_prune_removals();
+
+    static constexpr std::int64_t kRemovalsRetentionSeconds = 90LL * 24 * 60 * 60;
+    static constexpr int kRemovalsPruneCapPerPass = 50'000;
 
 private:
     /// Count one refused write (`op` is "ingest" or "delete") and log once per entry into the
@@ -254,6 +298,12 @@ private:
     void note_write_deferred(const char* op) noexcept;
     /// Called when a write finds the gate open: re-arms the once-per-pause log line.
     void clear_write_pause_flag() noexcept;
+    /// One single-bigint SELECT in a transaction under `SET LOCAL statement_timeout`, with the
+    /// store's degrade accounting. `what` names the read in log lines. `std::nullopt` on a closed
+    /// store, a lease timeout, a query error or a result that is not exactly one non-null row.
+    [[nodiscard]] std::optional<std::int64_t> read_scalar_i64(const std::string& sql,
+                                                              std::vector<std::string> params,
+                                                              const char* what);
 
     pg::PgPool& pool_;
     bool open_{false};

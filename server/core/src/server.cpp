@@ -20187,6 +20187,39 @@ private:
                                       "continuing");
                     }
                 }
+                // Device removal feed retention (90 days), beside the SAM-14 prune above and on the same
+                // hourly cadence. Its own tick constant, so each prune's lexical gate sees exactly one
+                // use of its tick condition. Same drain: a pass that hit the cap re-arms immediately
+                // (bounded to 12 passes), any other result stops the drain until the next hour.
+                // ReplicaSafe, no leader_gate call: the guard's advisory lock lets one replica win a
+                // tick.
+                constexpr int kDeviceRemovalPruneEveryNTicks = 60; // ~1h at 60s/tick
+                if (device_inventory_store_ && device_inventory_store_->is_open() &&
+                    !stop_requested_.load(std::memory_order_acquire) &&
+                    tick % kDeviceRemovalPruneEveryNTicks == 1) {
+                    try {
+                        YUZU_ASSERT_BACKGROUND_JOB(
+                            "device_inventory_store.run_retention_prune_removals");
+                        for (int drain = 0;
+                             drain < 12 && !stop_requested_.load(std::memory_order_acquire);
+                             ++drain) {
+                            const int pruned =
+                                device_inventory_store_->run_retention_prune_removals();
+                            if (pruned < 0)
+                                spdlog::warn("device removal feed prune did not run (store not "
+                                             "open or no connection/transaction); retrying next "
+                                             "hour");
+                            if (pruned != DeviceInventoryStore::kRemovalsPruneCapPerPass)
+                                break;
+                        }
+                    } catch (const std::exception& e) {
+                        spdlog::error("device removal feed prune threw ({}); thread continuing",
+                                      e.what());
+                    } catch (...) {
+                        spdlog::error("device removal feed prune threw unknown exception; "
+                                      "continuing");
+                    }
+                }
                 // #5678 / #1545 UP-4: hourly clock-guarded prune of endpoint_state rows
                 // unseen for roster window + margin. Hosted on THIS thread, not
                 // health_recompute_thread_: the health tick's serial budget is shared

@@ -94,7 +94,7 @@ struct BackgroundJobDecl {
     std::string_view mechanism;     ///< why the class holds (the recorded rationale)
 };
 
-/// The exhaustive inventory (55 passes). Verified against the source sweep
+/// The exhaustive inventory (56 passes). Verified against the source sweep
 /// 2026-09-07 per the SWEEP METHODOLOGY above (plus the WS-4 4.2a addition of
 /// `gateway_route_store.reap_stale_routes`, 2026-09-11, the HA WS-8 addition
 /// of `pg_reachability_probe.tick`, 2026-09-24, and the #4982 Part B addition
@@ -107,7 +107,8 @@ struct BackgroundJobDecl {
 /// `software_inventory_store.run_retention_prune_changes`, the SAM-17 addition of
 /// `software_catalog_rollup.refresh_component_rollup`, the SAM-33 addition of
 /// `software_catalog_rollup.refresh_fleet_snapshot`, and the collation-version recheck
-/// `pg_collation_recheck.tick`, and the WP01 addition of `reregistration_audit.flush_summary`); keep the count
+/// `pg_collation_recheck.tick`, the WP01 addition of `reregistration_audit.flush_summary`, and the
+/// device removal feed's addition of `device_inventory_store.run_retention_prune_removals`); keep the count
 /// tripwire in `test_background_jobs.cpp` in step with any add/remove here.
 inline constexpr std::array kBackgroundJobs = std::to_array<BackgroundJobDecl>({
     // ---- result_set_maint_thread_ (2s tick) ----
@@ -208,6 +209,10 @@ inline constexpr std::array kBackgroundJobs = std::to_array<BackgroundJobDecl>({
      BackgroundJobClass::ReplicaSafe,
      "clock-guarded + pg_try_advisory_xact_lock, PG now() in-SQL (SAM-14); piggybacks the "
      "preflight thread"},
+    {"device_inventory_store.run_retention_prune_removals", "preflight_runner_thread_",
+     BackgroundJobClass::ReplicaSafe,
+     "clock-guarded + pg_try_advisory_xact_lock, PG now() in-SQL (device removal feed, 90 days); "
+     "piggybacks the preflight thread"},
 
     // ---- policy_eval_thread_ (10s tick) — tick() SPLITS into two passes (PR #4134) ----
     {"policy_evaluator.collect_ready", "policy_eval_thread_", BackgroundJobClass::ReplicaSafe,

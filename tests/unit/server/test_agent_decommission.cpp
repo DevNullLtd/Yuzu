@@ -365,6 +365,19 @@ long long child_rows(yuzu::server::pg::PgPool& pool, const std::string& table,
     return std::atoll(PQgetvalue(res.get(), 0, 0));
 }
 
+// Removal-feed tombstones one agent has (direct COUNT; -1 on any failure).
+long long removal_rows(yuzu::server::pg::PgPool& pool, const std::string& agent_id) {
+    auto lease = pool.acquire();
+    if (!lease)
+        return -1;
+    auto res = yuzu::server::pg::exec_params(
+        lease.get(), "SELECT count(*) FROM device_inventory_store.device_removal WHERE agent_id = $1",
+        std::vector<std::string>{agent_id});
+    if (res.status() != PGRES_TUPLES_OK || PQntuples(res.get()) != 1)
+        return -1;
+    return std::atoll(PQgetvalue(res.get(), 0, 0));
+}
+
 // Populate one agent across the eight seeded stores (the Guardian census is seeded separately).
 // `tag` distinguishes the target agent from the bystander so the assertions can prove
 // agent-scoping.
@@ -704,6 +717,12 @@ TEST_CASE("AgentDecommission erases an agent from every real store; a bystander 
     REQUIRE(lic_hash.has_value());
     CHECK_FALSE(lic_hash->has_value()); // state row gone
 
+    // The removal feed: the cascade left exactly one tombstone for the target (the device store's
+    // delete is the writer, so the store count and kCascadeStoreCount do not move) and none for the
+    // bystander.
+    CHECK(removal_rows(pool, "agent-del") == 1);
+    CHECK(removal_rows(pool, "agent-bystander") == 0);
+
     // The bystander is untouched in EVERY store (agent-scoped deletes).
     auto inv_by = inventory.get_agent_inventory("agent-bystander");
     REQUIRE(inv_by.has_value());
@@ -843,6 +862,9 @@ TEST_CASE("AgentDecommission reports a failing Guardian census delete as Failed,
     }
     // The failed erasure left the census row in place.
     CHECK(guaranteed_state.agent_rule_statuses_for_agent("agent-del").value().size() == 1);
+    // A failing OTHER store does not undo the device store's tombstone: the removal signal stands
+    // while the cascade is incomplete.
+    CHECK(removal_rows(pool, "agent-del") == 1);
 
     // Operator fixes the cause and re-issues: idempotent, completes the erasure.
     exec_ddl(db.dsn(), "DROP TRIGGER yuzu_test_decom_fail ON "
@@ -851,6 +873,9 @@ TEST_CASE("AgentDecommission reports a failing Guardian census delete as Failed,
     CHECK(retry.ok());
     CHECK(retry.deleted == 10);
     CHECK(guaranteed_state.agent_rule_statuses_for_agent("agent-del").value().empty());
+    // The retry re-ran the device store's delete, which appended a second tombstone for the same
+    // agent_id (harmless: the feed's consumers erase idempotently).
+    CHECK(removal_rows(pool, "agent-del") == 2);
 }
 
 // #6352: a membership store whose DELETE fails is reported Failed (never Deleted), the other nine
