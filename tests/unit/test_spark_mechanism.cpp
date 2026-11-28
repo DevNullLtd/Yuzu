@@ -21996,6 +21996,7 @@ struct RegRootShelterRig {
     explicit RegRootShelterRig(const char* tag, std::size_t n = 1)
         : base(make_base(tag)), count(n) {
         sweep_stale_once();
+        drain_root_change_latch();
     }
     ~RegRootShelterRig() {
         for (std::size_t i = 0; i < count; ++i) {
@@ -22042,6 +22043,25 @@ struct RegRootShelterRig {
     [[nodiscard]] bool create_sibling() const { return create_path(sibling()); }
 
 private:
+    /// The HKCU root remembers a change made while NO notify was pending on it (a previous rig's
+    /// teardown deletes top-level keys, the stale-key sweep above does too): the next
+    /// RegNotifyChangeKeyValue on the shared pseudo-handle completes AT ONCE, once, without any
+    /// new change (rig, build 26100.2605: 20/20 immediate on return, a second arm 0/20; a
+    /// fresh process that never armed the root has no latch). The mechanism's first root-sheltered
+    /// watch of the next case would then consume that stale completion as a fire, a deterministic
+    /// +1 that is residue of the fixture and not a loop. Arm a scratch notify here, before any
+    /// watch of this rig, so the latch is spent on it. The scratch notify stays pending against
+    /// its closed event until the next root change, the same bounded cost as a retired
+    /// root-sheltered watch (guard 1).
+    static void drain_root_change_latch() {
+        UniqueHandle ev(::CreateEventW(nullptr, FALSE, FALSE, nullptr));
+        if (ev.h == nullptr)
+            return;
+        (void)::RegNotifyChangeKeyValue(HKEY_CURRENT_USER, FALSE,
+                                        REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_THREAD_AGNOSTIC, ev.h,
+                                        TRUE);
+        (void)::WaitForSingleObject(ev.h, 0); // a latched change completes the arm on return
+    }
     [[nodiscard]] static std::string make_base(const char* tag) {
         static std::atomic<int> n{0};
         return std::string(kPrefix) + std::to_string(::GetCurrentProcessId()) + "_" +
