@@ -2829,7 +2829,9 @@ TEST_CASE("REST gs.push: a full_sync push that would send no enabled deployed ru
         CHECK(j["error"]["remediation"].get<std::string>().find("structured spec") !=
               std::string::npos);
         CHECK(j["error"]["remediation"].get<std::string>().find(
-                  "spark and assertion types must be ones the agent knows") != std::string::npos);
+                  "spark and assertion types must be ones the server publishes, with the "
+                  "assertion matching its spark: GET /api/v1/guaranteed-state/schemas lists "
+                  "them") != std::string::npos);
         CHECK(res->body.find("push_id") == std::string::npos);
         CHECK(h.guardian_push_calls == 0);
         REQUIRE(h.audit_log.size() == 1);
@@ -2923,12 +2925,22 @@ TEST_CASE("REST gs.push: a full_sync push that would send no enabled deployed ru
         refused(R"({"full_sync":true})", 1, 0, 1);
         acknowledged_proceeds(1);
     }
-    // An assertion type the server does not publish arms nothing either: authoring does not reject
-    // it, so the guard is where a typo is caught.
+    // An assertion type the server does not publish arms nothing either: authoring rejects an
+    // unknown type only in the `service-` family, so the guard is where other typos are caught.
     SECTION("the only enabled member has an unrecognised assertion type") {
         h.seed_rule("typo", "typo-assertion", /*enabled=*/true,
                     R"({"spark":{"type":"registry-change"},"assertion":{"type":"registry-value-equal"}})");
         h.seed_deployed_baseline("deployed", {"typo"});
+        refused(R"({"full_sync":true})", 1, 0, 1);
+        acknowledged_proceeds(1);
+    }
+    // A recognised spark type and a recognised assertion type that do not fit arm nothing on the
+    // agent (file-change takes only the file assertions, service-status-change the service ones,
+    // registry-change the registry one), so the guard does not count such a member.
+    SECTION("the only enabled member has a spark and assertion that do not fit") {
+        h.seed_rule("cross", "cross-pair", /*enabled=*/true,
+                    R"({"spark":{"type":"file-change"},"assertion":{"type":"service-running"}})");
+        h.seed_deployed_baseline("deployed", {"cross"});
         refused(R"({"full_sync":true})", 1, 0, 1);
         acknowledged_proceeds(1);
     }
@@ -2959,6 +2971,17 @@ TEST_CASE("REST gs.push: a full_sync push that would send no enabled deployed ru
                     R"({"spark":{"type":"registry-change"},"assertion":{"type":"registry-value-equal"}})");
         h.seed_rule("r2", "rule-two");
         h.seed_deployed_baseline("deployed", {"typo", "r2"});
+        auto res = h.sink.Post("/api/v1/guaranteed-state/push", R"({"full_sync":true})");
+        REQUIRE(res);
+        CHECK(res->status == 202);
+        CHECK(h.guardian_push_calls == 1);
+    }
+    SECTION("a spark and assertion that do not fit beside an armable member: no acknowledgement "
+            "is needed") {
+        h.seed_rule("cross", "cross-pair", /*enabled=*/true,
+                    R"({"spark":{"type":"registry-change"},"assertion":{"type":"file-exists"}})");
+        h.seed_rule("r2", "rule-two");
+        h.seed_deployed_baseline("deployed", {"cross", "r2"});
         auto res = h.sink.Post("/api/v1/guaranteed-state/push", R"({"full_sync":true})");
         REQUIRE(res);
         CHECK(res->status == 202);

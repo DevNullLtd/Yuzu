@@ -74,8 +74,9 @@ inline constexpr const char* kPushFleetWideVerdictsDeniedDetail =
 /// `push_effective_set_is_empty(read_push_effective_set(...))` (guardian_push_builder.hpp), built
 /// on the same `filter_deployed_members` the fan-out uses and counts with the builder's own row-global
 /// decision (`push_row_is_deliverable`: enabled, a valid rule_id, a spec_json within the depth cap)
-/// and keeps only rows with a structured spec an agent can arm (`push_row_has_armable_spec`): a
-/// header-only member is sent but enforces nothing.
+/// and keeps only rows with a structured spec an agent can arm (`push_row_has_armable_spec`: a
+/// recognised spark type and assertion type that fit together): a header-only member, or one whose
+/// types are unrecognised or do not fit, is sent but enforces nothing.
 /// It reads the rule rows and the deployed member ids; it does not look at the per-agent OS-target
 /// and scope filters, and it is a separate read from the fan-out's. The policy-generation
 /// raise route still uses the row-count predicate `raise_target_set_is_empty`
@@ -89,7 +90,8 @@ inline constexpr const char* kPushEmptyRuleSetRefusal =
 /// `effective_rules` the members a push would send that an agent can arm, and `members` the
 /// enabled members of deployed Baselines the builder would send (`push_row_is_deliverable`),
 /// counted before the armable-spec test: `members > 0` with `effective_rules == 0` means the
-/// deployed rules carry no structured spec or an unrecognised spark type. `members=` is appended
+/// deployed rules carry no structured spec, an unrecognised spark or assertion type, or a spark and
+/// assertion that do not fit. `members=` is appended
 /// last so a parser of the earlier fields keeps working.
 [[nodiscard]] inline std::string push_empty_rule_set_denied_detail(std::size_t rules,
                                                                    std::size_t effective_rules,

@@ -8682,7 +8682,9 @@ TEST_CASE("MCP #5718: push_guardian_rules refuses a full_sync push that would se
         CHECK(body["error"]["data"]["remediation"].get<std::string>().find("structured spec") !=
               std::string::npos);
         CHECK(body["error"]["data"]["remediation"].get<std::string>().find(
-                  "spark and assertion types must be ones the agent knows") != std::string::npos);
+                  "spark and assertion types must be ones the server publishes, with the "
+                  "assertion matching its spark: get_guardian_schemas lists them") !=
+              std::string::npos);
         CHECK(fan_out_calls == 0);
         CHECK(push_rows() == std::vector<std::string>{"guaranteed_state.push|denied"});
         REQUIRE(ts.audit_details.size() == 1);
@@ -8777,12 +8779,21 @@ TEST_CASE("MCP #5718: push_guardian_rules refuses a full_sync push that would se
         refused(R"({"full_sync":true})", 1, 0, 1);
         acknowledged_proceeds(1);
     }
-    // An assertion type the server does not publish arms nothing either: authoring does not reject
-    // it, so the guard is where a typo is caught.
+    // An assertion type the server does not publish arms nothing either: authoring rejects an
+    // unknown type only in the `service-` family, so the guard is where other typos are caught.
     SECTION("the only enabled member has an unrecognised assertion type") {
         mcp_seed_rule(store, "typo", "typo-assertion", /*enabled=*/true,
                       R"({"spark":{"type":"registry-change"},"assertion":{"type":"registry-value-equal"}})");
         mcp_seed_deployed_baseline(baseline_store, "deployed", {"typo"});
+        refused(R"({"full_sync":true})", 1, 0, 1);
+        acknowledged_proceeds(1);
+    }
+    // A recognised spark type and a recognised assertion type that do not fit arm nothing on the
+    // agent, so the guard does not count such a member.
+    SECTION("the only enabled member has a spark and assertion that do not fit") {
+        mcp_seed_rule(store, "cross", "cross-pair", /*enabled=*/true,
+                      R"({"spark":{"type":"file-change"},"assertion":{"type":"service-running"}})");
+        mcp_seed_deployed_baseline(baseline_store, "deployed", {"cross"});
         refused(R"({"full_sync":true})", 1, 0, 1);
         acknowledged_proceeds(1);
     }
@@ -8813,6 +8824,17 @@ TEST_CASE("MCP #5718: push_guardian_rules refuses a full_sync push that would se
                       R"({"spark":{"type":"registry-change"},"assertion":{"type":"registry-value-equal"}})");
         mcp_seed_rule(store, "r2", "rule-two");
         mcp_seed_deployed_baseline(baseline_store, "deployed", {"typo", "r2"});
+        auto res = ts.call(mcp_push_body(++rpc, R"({"full_sync":true})"));
+        REQUIRE(res);
+        CHECK_FALSE(nlohmann::json::parse(res->body).contains("error"));
+        CHECK(fan_out_calls == 1);
+    }
+    SECTION("a spark and assertion that do not fit beside an armable member: no acknowledgement "
+            "is needed") {
+        mcp_seed_rule(store, "cross", "cross-pair", /*enabled=*/true,
+                      R"({"spark":{"type":"registry-change"},"assertion":{"type":"file-exists"}})");
+        mcp_seed_rule(store, "r2", "rule-two");
+        mcp_seed_deployed_baseline(baseline_store, "deployed", {"cross", "r2"});
         auto res = ts.call(mcp_push_body(++rpc, R"({"full_sync":true})"));
         REQUIRE(res);
         CHECK_FALSE(nlohmann::json::parse(res->body).contains("error"));
@@ -9611,13 +9633,15 @@ TEST_CASE("MCP #5718: push_guardian_rules advertises emit_verdicts in both schem
     CHECK(in_props["acknowledge_empty_rule_set"]["description"].get<std::string>().find(
               "structured spec") != std::string::npos);
     // #5718: the property text names the causes, including the two that are SENT but arm nothing
-    // (no structured spec, an unrecognised spark or assertion type), so an operator can tell them from "nothing
-    // deployed"; the tool description's byte budget is untouched.
+    // (no structured spec, an unrecognised spark or assertion type, a spark and assertion that do not fit),
+    // so an operator can tell them from "nothing deployed"; the tool description's byte budget is untouched.
     {
         const auto ack_text = in_props["acknowledge_empty_rule_set"]["description"].get<std::string>();
         for (const char* cause : {"no rule row", "no deployed Baseline", "malformed snapshot",
                                   "every member disabled", "nested too deeply",
-                                  "unrecognised spark or assertion type", "arms nothing", "members"}) {
+                                  "unrecognised spark or assertion type",
+                                  "a spark and assertion that do not fit", "arms nothing",
+                                  "members"}) {
             INFO(cause);
             CHECK(ack_text.find(cause) != std::string::npos);
         }

@@ -336,8 +336,8 @@ TEST_CASE("CROSS-CHECK: assertion-kind schema catalog == guardian::kKnownGuardAs
           "(#5718 empty-rule-set guard drift guard)",
           "[guardian][assertion][crosscheck]") {
     // The empty-rule-set guard (guardian_push_builder.cpp push_row_has_armable_spec) counts a row
-    // only when its assertion type is in kKnownGuardAssertionTypes. Authoring does not reject an
-    // unknown assertion type, so that array is the guard's whole notion of "published": it must be
+    // only when its assertion type is in kKnownGuardAssertionTypes. Authoring rejects an unknown
+    // assertion type only in the `service-` family, so that array is the guard's whole notion of "published": it must be
     // exactly the catalog's "assertion"-kind entries, or a published type would be refused as a
     // typo (a false refusal) or a retired one counted as armable.
     auto j = json::parse(guardian_schema_catalog().json);
@@ -365,6 +365,58 @@ TEST_CASE("CROSS-CHECK: assertion-kind schema catalog == guardian::kKnownGuardAs
         service_from_states.push_back("service-" + std::string(state));
     std::sort(service_from_states.begin(), service_from_states.end());
     CHECK(service_in_guard == service_from_states);
+}
+
+TEST_CASE("CROSS-CHECK: guardian::kKnownGuardPairs is bound to the published spark and assertion "
+          "types (#5718 empty-rule-set guard pairing)",
+          "[guardian][assertion][crosscheck]") {
+    // The empty-rule-set guard counts a row only when its spark and assertion types are a pair in
+    // kKnownGuardPairs. The catalog records no pairing, so the table is bound to the two published
+    // lists instead: every pair names a published spark type and a published assertion type, every
+    // assertion type is in at least one pair (or the guard would refuse a published type), and
+    // every spark type has at least one pair (or no row of that type could ever count).
+    namespace guardian = yuzu::server::guardian;
+    auto j = json::parse(guardian_schema_catalog().json);
+    std::vector<std::string> published_spark;
+    std::vector<std::string> published_assertion;
+    for (const auto& e : j["schemas"]) {
+        if (e["kind"] == "spark")
+            published_spark.push_back(e["type"].get<std::string>());
+        else if (e["kind"] == "assertion")
+            published_assertion.push_back(e["type"].get<std::string>());
+    }
+    const auto has = [](const std::vector<std::string>& v, std::string_view t) {
+        return std::find(v.begin(), v.end(), t) != v.end();
+    };
+    for (const auto& pair : guardian::kKnownGuardPairs) {
+        INFO(pair.spark_type << " + " << pair.assertion_type);
+        CHECK(has(published_spark, pair.spark_type));
+        CHECK(has(published_assertion, pair.assertion_type));
+        CHECK(std::find(guardian::kKnownGuardSparkTypes.begin(), guardian::kKnownGuardSparkTypes.end(),
+                        pair.spark_type) != guardian::kKnownGuardSparkTypes.end());
+        CHECK(std::find(guardian::kKnownGuardAssertionTypes.begin(),
+                        guardian::kKnownGuardAssertionTypes.end(),
+                        pair.assertion_type) != guardian::kKnownGuardAssertionTypes.end());
+    }
+    for (const auto& assertion : published_assertion) {
+        INFO("assertion type " << assertion);
+        CHECK(std::any_of(guardian::kKnownGuardPairs.begin(), guardian::kKnownGuardPairs.end(),
+                          [&](const auto& p) { return p.assertion_type == assertion; }));
+    }
+    for (const auto& spark : published_spark) {
+        INFO("spark type " << spark);
+        CHECK(std::any_of(guardian::kKnownGuardPairs.begin(), guardian::kKnownGuardPairs.end(),
+                          [&](const auto& p) { return p.spark_type == spark; }));
+    }
+    // No pair appears twice, and the service pairs are exactly the service family.
+    for (std::size_t i = 0; i < guardian::kKnownGuardPairs.size(); ++i)
+        for (std::size_t k = i + 1; k < guardian::kKnownGuardPairs.size(); ++k)
+            CHECK_FALSE((guardian::kKnownGuardPairs[i].spark_type == guardian::kKnownGuardPairs[k].spark_type &&
+                         guardian::kKnownGuardPairs[i].assertion_type ==
+                             guardian::kKnownGuardPairs[k].assertion_type));
+    for (const auto& pair : guardian::kKnownGuardPairs)
+        CHECK((pair.spark_type == "service-status-change") ==
+              (pair.assertion_type.rfind("service-", 0) == 0));
 }
 
 TEST_CASE("CROSS-CHECK: service-state schema == server set == agent set (H2 drift guard)",

@@ -210,10 +210,10 @@ bool push_row_has_armable_spec(const GuaranteedStateRuleRow& row) {
     const auto spec = nlohmann::json::parse(row.spec_json, nullptr, /*allow_exceptions=*/false);
     if (!spec.is_object())
         return false;
-    // Both types must be ones the server publishes (kKnownGuardSparkTypes, kKnownGuardAssertionTypes,
-    // exact match: a typo or a different case arms nothing). Authoring deliberately does not reject
-    // an unknown assertion type (the agent marks it errored), so this is the only place a typo'd
-    // one is caught before a push.
+    // Both types must be ones the server publishes AND form a pair the agent arms together
+    // (kKnownGuardPairs, exact match: a typo, a different case or a mismatched pair arms nothing).
+    // Authoring rejects an unknown assertion type only inside the `service-` family and does not
+    // check the pairing, so this is the only place either is caught before a push.
     const auto typed_block = [&spec](const char* key) -> const std::string* {
         const auto it = spec.find(key);
         if (it == spec.end() || !it->is_object())
@@ -225,14 +225,10 @@ bool push_row_has_armable_spec(const GuaranteedStateRuleRow& row) {
         return str.empty() ? nullptr : &str;
     };
     const std::string* spark_type = typed_block("spark");
-    if (spark_type == nullptr ||
-        std::find(kKnownGuardSparkTypes.begin(), kKnownGuardSparkTypes.end(), *spark_type) ==
-            kKnownGuardSparkTypes.end())
+    if (spark_type == nullptr)
         return false;
     const std::string* assertion_type = typed_block("assertion");
-    return assertion_type != nullptr &&
-           std::find(kKnownGuardAssertionTypes.begin(), kKnownGuardAssertionTypes.end(),
-                     *assertion_type) != kKnownGuardAssertionTypes.end();
+    return assertion_type != nullptr && guard_spark_assertion_fit(*spark_type, *assertion_type);
 }
 
 bool os_target_matches(std::string_view target, std::string_view agent_os) {

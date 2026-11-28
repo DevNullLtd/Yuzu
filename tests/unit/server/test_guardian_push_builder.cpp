@@ -1184,6 +1184,10 @@ TEST_CASE("read_push_effective_set: members counts the deployed deliverable memb
     typo_assertion.spec_json =
         R"({"spark":{"type":"registry-change"},"assertion":{"type":"registry-value-equal"}})";
 
+    GuaranteedStateRuleRow cross_pair = row("cross", "windows", "");
+    cross_pair.spec_json =
+        R"({"spark":{"type":"file-change"},"assertion":{"type":"service-running"}})";
+
     SECTION("nothing stored or deployed: members=0") {
         const auto set = read({}, {});
         REQUIRE(set.has_value());
@@ -1226,11 +1230,24 @@ TEST_CASE("read_push_effective_set: members counts the deployed deliverable memb
         CHECK(set->members == 1);
         CHECK(set->effective_rules == 0);
     }
-    SECTION("an armable member counts in both") {
-        const auto set = read({header_only, bogus, typo_assertion, row("ok", "windows", "")},
-                              {"meta", "bogus", "typo", "ok"});
+    SECTION("a spark and assertion that do not fit: members=1, effective_rules=0") {
+        const auto set = read({cross_pair}, {"cross"});
         REQUIRE(set.has_value());
-        CHECK(set->members == 4);
+        CHECK(set->members == 1);
+        CHECK(set->effective_rules == 0);
+    }
+    SECTION("a spark and assertion that do not fit beside an armable member: members counts it") {
+        const auto set = read({cross_pair, row("ok", "windows", "")}, {"cross", "ok"});
+        REQUIRE(set.has_value());
+        CHECK(set->members == 2);
+        CHECK(set->effective_rules == 1);
+        CHECK_FALSE(guardian::push_effective_set_is_empty(*set));
+    }
+    SECTION("an armable member counts in both") {
+        const auto set = read({header_only, bogus, typo_assertion, cross_pair, row("ok", "windows", "")},
+                              {"meta", "bogus", "typo", "cross", "ok"});
+        REQUIRE(set.has_value());
+        CHECK(set->members == 5);
         CHECK(set->effective_rules == 1);
     }
 }
@@ -1266,36 +1283,50 @@ TEST_CASE("push_row_has_armable_spec: a structured spark and assertion, each wit
         with_spec(R"({"spark":"registry-change","assertion":{"type":"registry-value-equals"}})")));
     CHECK(guardian::push_row_has_armable_spec(with_spec(
         R"({"spark":{"type":"registry-change"},"assertion":{"type":"registry-value-equals"}})")));
-    // The spark type must be one the server publishes (kKnownGuardSparkTypes, exact match). A typo,
-    // a different case and a type with a stray space arm nothing.
-    const auto spark_typed = [&](const char* spark_type) {
+    // The spark and assertion types are each checked against what the server publishes, then
+    // against the pairing table (kKnownGuardPairs): exact match for all. `typed` builds a row with
+    // the two types given.
+    const auto typed = [&](const char* spark_type, const char* assertion_type) {
         return with_spec(std::string(R"({"spark":{"type":")") + spark_type +
-                         R"("},"assertion":{"type":"registry-value-equals"}})");
+                         R"("},"assertion":{"type":")" + assertion_type + R"("}})");
     };
-    CHECK_FALSE(guardian::push_row_has_armable_spec(spark_typed("bogus")));
-    CHECK_FALSE(guardian::push_row_has_armable_spec(spark_typed("Registry-Change")));
-    CHECK_FALSE(guardian::push_row_has_armable_spec(spark_typed("registry-change ")));
-    CHECK_FALSE(guardian::push_row_has_armable_spec(spark_typed("file-changed")));
-    for (const auto known : guardian::kKnownGuardSparkTypes) {
-        INFO(known);
-        CHECK(guardian::push_row_has_armable_spec(spark_typed(std::string(known).c_str())));
+    // A typo, a different case and a type with a stray space arm nothing, on either side.
+    CHECK_FALSE(guardian::push_row_has_armable_spec(typed("bogus", "registry-value-equals")));
+    CHECK_FALSE(guardian::push_row_has_armable_spec(typed("Registry-Change", "registry-value-equals")));
+    CHECK_FALSE(guardian::push_row_has_armable_spec(typed("registry-change ", "registry-value-equals")));
+    CHECK_FALSE(guardian::push_row_has_armable_spec(typed("file-changed", "file-exists")));
+    CHECK_FALSE(guardian::push_row_has_armable_spec(typed("registry-change", "not-a-known-assertion")));
+    CHECK_FALSE(guardian::push_row_has_armable_spec(typed("registry-change", "Registry-Value-Equals")));
+    CHECK_FALSE(guardian::push_row_has_armable_spec(typed("registry-change", "registry-value-equals ")));
+    CHECK_FALSE(guardian::push_row_has_armable_spec(typed("registry-change", "registry-value-equal")));
+    CHECK_FALSE(guardian::push_row_has_armable_spec(typed("service-status-change", "service-paused")));
+    // Every pair in the table passes ...
+    for (const auto& pair : guardian::kKnownGuardPairs) {
+        INFO(pair.spark_type << " + " << pair.assertion_type);
+        CHECK(guardian::push_row_has_armable_spec(
+            typed(std::string(pair.spark_type).c_str(), std::string(pair.assertion_type).c_str())));
     }
-    // The assertion type is checked the same way (kKnownGuardAssertionTypes, exact match): authoring
-    // does not reject an unknown assertion type, so the guard is where a typo'd one is caught. One
-    // row per published type passes, with a recognised spark type.
-    const auto assertion_typed = [&](const char* assertion_type) {
-        return with_spec(std::string(R"({"spark":{"type":"registry-change"},"assertion":{"type":")") +
-                         assertion_type + R"("}})");
-    };
-    CHECK_FALSE(guardian::push_row_has_armable_spec(assertion_typed("not-a-known-assertion")));
-    CHECK_FALSE(guardian::push_row_has_armable_spec(assertion_typed("Registry-Value-Equals")));
-    CHECK_FALSE(guardian::push_row_has_armable_spec(assertion_typed("registry-value-equals ")));
-    CHECK_FALSE(guardian::push_row_has_armable_spec(assertion_typed("registry-value-equal")));
-    CHECK_FALSE(guardian::push_row_has_armable_spec(assertion_typed("service-paused")));
-    for (const auto known : guardian::kKnownGuardAssertionTypes) {
-        INFO(known);
-        CHECK(guardian::push_row_has_armable_spec(assertion_typed(std::string(known).c_str())));
+    // ... and every other combination of a published spark type with a published assertion type
+    // fails: the two are each recognised but do not fit, so an agent arms nothing.
+    std::size_t cross_pairs = 0;
+    for (const auto spark : guardian::kKnownGuardSparkTypes) {
+        for (const auto assertion : guardian::kKnownGuardAssertionTypes) {
+            if (guardian::guard_spark_assertion_fit(spark, assertion))
+                continue;
+            ++cross_pairs;
+            INFO(spark << " + " << assertion);
+            CHECK_FALSE(guardian::push_row_has_armable_spec(
+                typed(std::string(spark).c_str(), std::string(assertion).c_str())));
+        }
     }
+    CHECK(cross_pairs == 10);  // 3 spark types x 5 assertion types, less the 5 valid pairs
+    // The named mismatches the owner ruling calls out.
+    CHECK_FALSE(guardian::push_row_has_armable_spec(typed("file-change", "service-running")));
+    CHECK_FALSE(guardian::push_row_has_armable_spec(typed("file-change", "registry-value-equals")));
+    CHECK_FALSE(guardian::push_row_has_armable_spec(typed("registry-change", "file-exists")));
+    CHECK_FALSE(guardian::push_row_has_armable_spec(typed("registry-change", "service-stopped")));
+    CHECK_FALSE(guardian::push_row_has_armable_spec(typed("service-status-change", "file-hash-equals")));
+    CHECK_FALSE(guardian::push_row_has_armable_spec(typed("service-status-change", "registry-value-equals")));
     // A nesting past the depth cap is refused by this function itself, not only by its caller.
     {
         std::string deep = R"({"spark":{"type":"registry-change"},)"
@@ -1327,7 +1358,8 @@ TEST_CASE("push_row_is_deliverable: the row-global decision, with no OS or scope
 // header-only member is emitted (the builder's output is unchanged) but carries no type, so it is
 // the one place the two counts differ by design: the guard does not count a rule that arms nothing.
 // The per-agent OS and scope filters are the part they do not share, and are exercised separately.
-// The unrecognised-spark-type and unrecognised-assertion-type rows are deliberately NOT in this
+// The unrecognised-spark-type, unrecognised-assertion-type and mismatched-pair rows are
+// deliberately NOT in this
 // table: the builder still emits such a rule WITH a type (it does not validate the type), so the
 // emitted-typed count and effective_rules would compare different things; the predicate test and the
 // route sections pin those cases.
