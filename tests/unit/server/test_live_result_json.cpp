@@ -302,6 +302,30 @@ TEST_CASE("live_result_json: a status row is a note, not a data row", "[live][js
         const auto real = live::live_result_json("volumes", "volume|C:|C:/|PhysicalDrive0|NTFS|248158093312|-\n");
         CHECK(json::parse(real->body)["count"] == 1);
     }
+    SECTION("smart: a macOS device with no BSD name but a real model is a data row, not a placeholder") {
+        // disk_actions_macos.cpp writes device `-` for an IOBlockStorageDevice that resolved no BSD
+        // name, keeping its model: it must not be reported as a note.
+        const auto real = live::live_result_json(
+            "smart", "smart|-|APPLE SSD AP0512|nvme|ssd|unknown|-|-|no smart data\n");
+        REQUIRE(real);
+        CHECK(json::parse(real->body)["count"] == 1);
+        CHECK(json::parse(real->body)["rows"][0][1] == "APPLE SSD AP0512");
+        CHECK(json::parse(real->body)["notes"].empty());
+        // The macOS no-device placeholder and the IOKit-failure row both have device and model `-`.
+        const auto none = live::live_result_json(
+            "smart", "smart|-|-|unknown|unknown|unsupported|-|-|no block storage devices found\n");
+        CHECK(json::parse(none->body)["count"] == 0);
+        CHECK(json::parse(none->body)["notes"].size() == 1);
+        const auto failed = live::live_result_json(
+            "smart", "smart|-|-|unknown|unknown|unknown|-|-|IOServiceGetMatchingServices failed\n");
+        CHECK(json::parse(failed->body)["count"] == 0);
+        CHECK(json::parse(failed->body)["notes"].size() == 1);
+        // A real drive row beside the placeholder keeps only itself as data.
+        const auto mixed = live::live_result_json(
+            "smart", "smart|disk0|Samsung|nvme|ssd|ok|5|100|-\nsmart|-|-|unknown|unknown|unsupported|-|-|x\n");
+        CHECK(json::parse(mixed->body)["count"] == 1);
+        CHECK(json::parse(mixed->body)["notes"].size() == 1);
+    }
     SECTION("hw_drivers: the sentinel and the plugin's truncation marker are notes") {
         const auto s = live::live_result_json("hw_drivers", "driver|0|unknown||||\n");
         REQUIRE(s);

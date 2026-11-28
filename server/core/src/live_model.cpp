@@ -140,7 +140,10 @@ const std::vector<KindEntry>& kind_table() {
         thermal.rest_v1 = true;
         add("thermal", std::move(thermal));
         // SMART: Windows and macOS only. On Linux the plugin answers one placeholder row whose
-        // device is `-` and an unavailable status, so an empty data set is a normal answer.
+        // device and model are both `-` and an unavailable status, so an empty data set is a normal
+        // answer. The test needs the model column too: a macOS block device that resolved no BSD name
+        // is written with device `-` and its real model (disk_actions_macos.cpp), and that is a data
+        // row, not a placeholder.
         LiveKind smart{"disk_actions", "smart", "Disk health (SMART)", "device.live.smart", "", "",
                        "smart",
                        {"device", "model", "bus", "media", "health", "pct_used", "spare_pct",
@@ -148,7 +151,7 @@ const std::vector<KindEntry>& kind_table() {
         smart.escaped_rows = true; // device, model and detail go through safe_output_field
         smart.empty_is_normal = true;
         smart.mcp_max_rows = 128; // the Windows probe walks at most 64 physical drives
-        smart.status_rows = {{{0, "-", true}}};
+        smart.status_rows = {{{0, "-", true}, {1, "-", true}}};
         smart.rest_v1 = true;
         add("smart", std::move(smart));
         // Volumes: Windows and macOS only; the Linux placeholder row has volume `-`.
