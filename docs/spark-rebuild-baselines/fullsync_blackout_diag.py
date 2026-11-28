@@ -31,6 +31,10 @@ from ~2s up to ~108s) before becoming visible to ANY external reader, this scrip
 Widened ROOT_CAUSED_T0_TIMEOUT/ROOT_CAUSED_T1_TIMEOUT to compensate - a bounded workaround for
 this one-time measurement, NOT a proven-reliable fix.
 
+LATER (noted 2026-11-28): the paragraph above describes the agent as measured then. The agent now
+sets `flush_on(warn)` on its logger (agents/core/src/log_handoff.cpp), so a warn or error line
+flushes the file; info lines with no later warn or error line can still lag (#4608).
+
 FIXED 2026-09-07: `run_repeat()` folds `functional_valid` into `void_reason` itself for the
 clean-verdict phases (B/B2). Cohort service-watch targets use `BLACKOUT_SVC_OVERRIDE` (5
 services confirmed live, replacing 5 confirmed Stopped on DGRHP).

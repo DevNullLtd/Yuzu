@@ -4321,7 +4321,7 @@ at engine level. That run is a flip-gate line, not a merge gate for #3972.
 
 **#4685** (Guardian: Unsupported rules not re-reconciled after a File/Registry episode, #4658)
 - Detection signal: none dedicated. The fleet query and the agent log below are hints, not proof,
-  and no alert ships (last bullet).
+  and no alert ships on this condition (last bullet).
   - Fleet (aggregate: the gauges are server-side sums and cannot name a host). The query below
     returns a series while `yuzu_fleet_spark_unsupported` for the mechanism is above zero and
     that mechanism's `yuzu_fleet_spark_mechanisms` series equals `yuzu_fleet_spark_reporting`
@@ -4356,12 +4356,19 @@ at engine level. That run is a flip-gate line, not a merge gate for #3972.
     an empty search proves nothing because the agent log is not flushed per line (#4608), and
     the Guardian line and the `recovered` lines are logged at info level, so `--log-level warn`
     hides them (the `failing persistently` lines are error level).
-  - Alerts. None ships: `docs/prometheus/yuzu-alerts.yml` deliberately has no
-    `YuzuSparkUnsupported` rule and none on `yuzu_fleet_spark_mechanisms`. The per-mechanism
-    alert is tracked in #2084 and must ship before the flip. An alert on the query above also
-    wants the `for:` hold `docs/user-manual/metrics.md` gives for the mechanism series (at least
-    two heartbeats, 60 s at the default 30 s heartbeat; a paging alert at least 10 minutes,
-    tuned on fleet data).
+  - Alerts. None ships on the query above: `docs/prometheus/yuzu-alerts.yml` deliberately has no
+    `YuzuSparkUnsupported` rule. The per-mechanism alert that #2084 tracked as a flip
+    precondition has shipped for Windows File and Registry (`YuzuSparkFileMechanismInert` and
+    `YuzuSparkRegistryMechanismInert`, severity warning). Those two read the mechanism
+    shortfall, not this stuck `unsupported` state. Owner ruling (Dave, 2026-11-28, conditional
+    on a live firing, run the same day; what it covered is in
+    `docs/user-manual/guaranteed-state.md`): their warning severity, and leaving out #2084's
+    "while `yuzu_fleet_spark_unsupported` is above zero" condition, are accepted as satisfying
+    that precondition. The ruling covers that alert precondition only. The alerts are not tuned
+    on fleet data and cover neither Service nor another operating system.
+    An alert on the query above also wants the `for:` hold `docs/user-manual/metrics.md` gives
+    for the mechanism series (at least two heartbeats, 60 s at the default 30 s heartbeat; a
+    paging alert at least 10 minutes, tuned on fleet data).
 - Operator action: none today (see the compensating control). Once Spark is live the gap does
   not announce itself: an Unsupported placement returns `ReconcileOutcome::Inert`, which by
   design does not hold `policy_generation` (`guardian_engine.cpp`, `apply_rules()`), so the
@@ -4415,8 +4422,9 @@ at engine level. That run is a flip-gate line, not a merge gate for #3972.
   accurate description). `boot_inert` stays agent-local only - it is never serialised onto the
   wire or into the heartbeat, so the fleet-level query and the promtool fixtures in this entry's
   Detection signal bullet remain accurate as a description of the REMAINING (boot-inert-only)
-  case, and the per-mechanism alert this entry's Detection signal bullet says is missing (tracked
-  in #2084) is still missing - this fix adds no new telemetry. Registry parity for every test.
+  case, and the per-mechanism alert this entry's Detection signal bullet once recorded as
+  missing has since shipped for Windows File and Registry (#2084, see that bullet) - the #4685 fix itself adds
+  no new telemetry. Registry parity for every test.
 - Owner: fixed ahead of PR-5 by the author of the #4685 fix series, not deferred to the PR-5 (F14
   flip) author as this entry originally assumed.
 - Milestone: #4685 itself - fixed and merged via PR #5021.
@@ -4820,9 +4828,11 @@ driver.
 not re-reconciled on recovery) is now SATISFIED - fixed and merged via PR #5021
 (the additive `boot_inert` field, `guardian_engine.cpp`'s capability filter narrowed to
 `!boot_inert`); see its section 5 entry, now closed. The
-per-mechanism fleet alert tracked in #2084 must ship before the flip as well; it is an episode
-detector, not a stuck-state detector (its `for:` hold means it does not see an episode shorter than
-the hold, and short episodes are the ones that leave rules stuck), and this entry tracks no alert
+per-mechanism fleet alert tracked in #2084 was a precondition as well: it has shipped for Windows
+File and Registry and, by owner ruling (Dave, 2026-11-28), satisfies that alert precondition only
+(terms in the section 5 #4685 entry). It is an episode detector, not a stuck-state detector
+(its `for:` hold means it normally does not see an episode shorter than the hold, and short
+episodes are the ones that leave rules stuck), and this entry tracks no alert
 on the section 5 query. #4704 (a blocked log sink stalled the Registry sweeper WHILE IT HELD
 `mu_`, so `arm()`/`disarm()` on that mechanism stalled with it; File's equivalent lines were
 already off-lock) is FIXED (PR #5004, merged `063885c9e`): both mechanisms now write their pass-outcome

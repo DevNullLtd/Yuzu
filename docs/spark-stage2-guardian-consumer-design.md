@@ -100,7 +100,9 @@ history:
     mechanism alerts ship (R5.7 (g)(5), with how they fall short of the recorded requirement);
     the deferral notes record that `mech_unsupported_total` is a gauge and not an arm-rejection
     counter, and that liveness is partial; (g)(2) says what a failing Registry sweeper can still
-    report.
+    report. Owner ruling the same day: the shipped alerts satisfy the flip precondition for the
+    per-mechanism alert, and the Service worker-death liveness and arm-rejection counter
+    remainders moved to follow-up issues (FOLLOWUP-SERVICE-LIVENESS, FOLLOWUP-REJECT-COUNTER).
 ---
 
 # Spark Stage 2 — Guardian as the first SparkEngine consumer
@@ -1882,13 +1884,15 @@ consumer of `inert` needs and two further recorded limits.
    requirement above: they are severity warning, not paging; their threshold and hold are not
    tuned on fleet data; and they cover neither Service nor another operating system. Their
    limits are in `docs/user-manual/guaranteed-state.md` ("Diagnosing an inert File worker or
-   Registry sweeper (Windows)"). Whether the shipped alerts satisfy the flip precondition is
-   not decided here. Issue #2084 also asked for the comparison to apply only while
+   Registry sweeper (Windows)"). Issue #2084 also asked for the comparison to apply only while
    `yuzu_fleet_spark_unsupported{os,mechanism}` is above zero. That condition is not
    implemented: rules are classified unsupported only when an agent has `prefer_spark` enabled,
    which no production agent does, so a rule carrying the condition could not fire; and a
    runtime-degraded File worker or Registry sweeper lands no rule there (#4685), so the
-   condition would hide those episodes.
+   condition would hide those episodes. **Owner ruling (Dave, 2026-11-28):** the warning severity
+   and leaving that condition out are accepted as satisfying this flip precondition for the
+   per-mechanism alert. The ruling was conditional on a live firing, run the same day (what it
+   covered is in the runbook section named above), and covers this alert precondition only.
 
 **R5.7 as implemented (rung 9c PR-6 item 2, 2026-09-19)**: the re-measurement this section
 calls for is built and run. T2 is a new runtime-side log line at the LAST statement of
@@ -2662,16 +2666,19 @@ distinguishes them; **owned by rung 1** (observe-only), not left open. (sre F3.)
 > are registered **and functional**. Inert mechanisms still report their counters;
 > inertness suppresses the capability *claim*, not the telemetry.
 >
-> Still genuinely deferred to rung 2 (#2084): the **armed-but-deaf** liveness signal (a
+> Deferred to rung 2 under #2084 when this note was written (current status below): the
+> **armed-but-deaf** liveness signal (a
 > watcher that died after arming) and `mech_unsupported_total` (an arm-rejection counter
 > — nothing arms at rung 1, so it is structurally 0). Those really do need arming.
 >
 > **Status (#2084).** `mech_unsupported_total` shipped in F7 as a live gauge of rules
 > currently classified unsupported (`yuzu_fleet_spark_unsupported`), not as a counter of arm
-> rejections, so #2084's requirement for a counter at the arm-rejection path is NOT met. The
+> rejections, so #2084's requirement for a counter at the arm-rejection path is NOT met; that
+> remainder moved to a follow-up issue (FOLLOWUP-REJECT-COUNTER). The
 > `yuzu_fleet_spark_armed_faulted` gauge ships; its alert is still commented out. Liveness is
-> partial: Service worker death is not reported through `inert`. For the File and Registry
-> fleet alerts see R5.7 (g)(5).
+> partial: Service worker death is not reported through `inert`; that remainder moved to a
+> follow-up issue (FOLLOWUP-SERVICE-LIVENESS). For the File and Registry fleet alerts see
+> R5.7 (g)(5).
 
 ### Not-running distinguishability (rung 1)
 A spark-capable agent reports exactly one of four postures, and each is distinguishable
@@ -2875,10 +2882,11 @@ Each rung is an independently-governed PR on `dev`, run through the full
      boot failure was invisible — a failed agent emitted nothing, identical to a
      deliberate opt-out.
 
-   **Genuinely still deferred to rung 2** (#2084): the ARMED-BUT-DEAF liveness signal (a
+   **Deferred to rung 2 under #2084 at the time:** the ARMED-BUT-DEAF liveness signal (a
    watcher that dies after arming) and `mech_unsupported_total{os,mechanism}` — both need
-   arming to carry signal (current status: the #2084 note under §Inert-mechanism
-   distinguishability). The alert group is enabled at rung 2 (#2083), and NOT by
+   arming to carry signal. Current status is in the #2084 note under §Inert-mechanism
+   distinguishability: the Service worker-death liveness remainder and the arm-rejection counter
+   moved to follow-up issues (FOLLOWUP-SERVICE-LIVENESS, FOLLOWUP-REJECT-COUNTER). The alert group is enabled at rung 2 (#2083), and NOT by
    "counter-typing the fleet sums" — see §Fleet metrics for why that does not work.
 2. **Guardian detection consumer** — the queued consumer + arm-per-rule (with the
    `spark_key→rule` index, refcounted shared watchers, and the re-arm/initial-eval
