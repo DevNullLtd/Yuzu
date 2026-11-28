@@ -26,6 +26,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace yuzu::server;
@@ -84,6 +85,71 @@ TEST_CASE("reduce_rows: the answer is decided once ANY row is terminal, in eithe
         const std::vector<StoredResponse> rows{row(1, 100, 0, "proc|1|a\n"), row(2, 100, 1, "proc|2|b\n")};
         CHECK(live::reduce_rows(rows, "agent-1").outcome == live::LiveOutcome::kOk);
     }
+}
+
+// The typed plugin status (`plugin_result_status`) rides with the answer: the WORST over this agent's
+// rows read, in the order undeclared < ok < constrained < unavailable < permission_denied. The wire
+// values are 0 undeclared, 1 ok, 2 unavailable, 3 permission_denied, 4 constrained, so the order is
+// NOT the wire order.
+TEST_CASE("reduce_rows: the typed plugin status is the worst over the rows read", "[live][poll][status]") {
+    using S = live::LiveResultStatus;
+    const auto typed = [](std::int64_t id, int status, int wire, std::string agent = "agent-1") {
+        auto r = row(id, 100, status, "x|1\n", std::move(agent));
+        r.plugin_result_status = wire;
+        return r;
+    };
+    SECTION("no row typed one: undeclared") {
+        const std::vector<StoredResponse> rows{row(1, 100, 1, "x|1\n")};
+        CHECK(live::reduce_rows(rows, "agent-1").result_status == S::kUndeclared);
+    }
+    SECTION("a typed terminal row is not hidden by untyped chunk rows") {
+        const std::vector<StoredResponse> rows{typed(1, 0, 0), typed(2, 0, 0), typed(3, 1, 4)};
+        const auto v = live::reduce_rows(rows, "agent-1");
+        CHECK(v.outcome == live::LiveOutcome::kOk);
+        CHECK(v.result_status == S::kConstrained);
+    }
+    SECTION("each wire value maps to its token") {
+        for (const auto& [wire, expected] : std::vector<std::pair<int, S>>{
+                 {0, S::kUndeclared}, {1, S::kOk}, {2, S::kUnavailable},
+                 {3, S::kPermissionDenied}, {4, S::kConstrained}, {7, S::kUndeclared}, {-3, S::kUndeclared}}) {
+            CAPTURE(wire);
+            const std::vector<StoredResponse> rows{typed(1, 1, wire)};
+            CHECK(live::reduce_rows(rows, "agent-1").result_status == expected);
+        }
+    }
+    SECTION("the worst of several rows wins, whatever the order they arrived in") {
+        const std::vector<StoredResponse> a{typed(1, 0, 1), typed(2, 1, 4)};  // ok, constrained
+        CHECK(live::reduce_rows(a, "agent-1").result_status == S::kConstrained);
+        const std::vector<StoredResponse> b{typed(1, 0, 4), typed(2, 1, 2)};  // constrained, unavailable
+        CHECK(live::reduce_rows(b, "agent-1").result_status == S::kUnavailable);
+        const std::vector<StoredResponse> c{typed(1, 0, 3), typed(2, 1, 2)};  // permission_denied, unavailable
+        CHECK(live::reduce_rows(c, "agent-1").result_status == S::kPermissionDenied);
+        const std::vector<StoredResponse> d{typed(1, 0, 2), typed(2, 1, 1)};  // unavailable, ok
+        CHECK(live::reduce_rows(d, "agent-1").result_status == S::kUnavailable);
+    }
+    SECTION("another agent's typed row never counts") {
+        const std::vector<StoredResponse> rows{typed(1, 1, 1), typed(2, 1, 3, "agent-2")};
+        CHECK(live::reduce_rows(rows, "agent-1").result_status == S::kOk);
+    }
+    SECTION("the status changes no outcome: a constrained or unavailable answer is still kOk") {
+        const std::vector<StoredResponse> rows{typed(1, 1, 2)};
+        const auto v = live::reduce_rows(rows, "agent-1");
+        CHECK(v.outcome == live::LiveOutcome::kOk);
+        CHECK(v.result_status == S::kUnavailable);
+    }
+}
+
+TEST_CASE("poll_live_output: the typed plugin status reaches the outcome of an answered read", "[live][poll][status]") {
+    const auto out = live::poll_live_output(
+        []() -> std::optional<live::LiveRowsRead> {
+            auto a = row(1, 1, 0, "thermal|unavailable|pdh_open_failed\n");
+            auto b = row(2, 1, 1, "");
+            b.plugin_result_status = 2; // unavailable
+            return live::LiveRowsRead{{a, b}};
+        },
+        "agent-1", live::LivePollLimits{}, [](std::chrono::milliseconds) {});
+    CHECK(out.outcome == live::LiveOutcome::kOk);
+    CHECK(out.result_status == live::LiveResultStatus::kUnavailable);
 }
 
 TEST_CASE("reduce_rows: a RUNNING row with output plus a terminal failure row is a failure", "[live][poll]") {

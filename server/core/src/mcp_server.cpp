@@ -2765,12 +2765,10 @@ static const ToolDef kTools[] = {
     // LIVE read. Legacy dispatch branch (the registry lane does not dispatch). The row classifies
     // with the route's FIRST gate (GuaranteedState:Read); the handler enforces both scoped pairs.
     {"get_device_live",
-     "Read ONE device's live state from the agent right now. kind: uptime (display text, seconds), "
-     "processes (pid, name, path, SHA-256), disk (root volume bytes), or hw_disks, hw_memory, "
-     "hw_processors, hw_drivers, battery, thermal, smart, volumes (columns plus rows of strings). "
-     "agent_id comes from list_agents; for many devices use execute_instruction, not a loop of this "
+     "Read ONE device's live state from the agent right now; kind picks one of 11 reads (see its "
+     "schema). agent_id comes from list_agents; for many devices use execute_instruction, not a loop of this "
      "tool. THIS IS NOT A PASSIVE READ. Every call DISPATCHES a command to the device ('processes' "
-     "hashes every running executable on the endpoint and COSTS DEVICE CPU, so do not poll it), writes "
+     "hashes every running executable on the endpoint and COSTS DEVICE CPU: do not poll it), writes "
      "audit rows, and the result is stored in the response store for the retention period (90 days by "
      "default). Treat each call as an action: never retry one without retry_after_ms. SYNCHRONOUS: "
      "blocks until the device answers (about 20 seconds, never past the 25 second deadline plus one "
@@ -2781,14 +2779,16 @@ static const ToolDef kTools[] = {
      "store cannot be detected, so surviving rows may read as complete. Needs BOTH "
      "GuaranteedState:Read and Execution:Execute, each scoped to this device; 'readonly' and "
      "'supervised' tokens are refused, and so is every call in server read-only mode. Behavioural "
-     "data: process paths can contain user names; handle the output as personal data. A processes row "
+     "data: process paths can contain user names; treat output as personal data. A processes row "
      "can carry an empty sha256 and path (protected, kernel, network, device or non-fixed images) or a "
      "hash_unavailable:<cause> marker; an unprivileged Linux agent cannot read other users' images, "
      "and Linux kernel threads have no executable link even for a privileged agent. Every answer has "
      "'notes' (at most 16 of 256 bytes; notes_omitted counts the rest): device lines that are not data "
      "rows, such as an error line, thermal unavailable, a battery not present or an OS placeholder. "
-     "Read it before taking empty rows to mean nothing there. No data row is count 0 for hw_drivers, "
-     "battery, thermal, smart and volumes, device_error for the rest. Audit: the 'requested' row "
+     "'result_status' grades the plugin's answer (undeclared, ok, constrained, unavailable, "
+     "permission_denied, least to most severe): with empty rows, constrained or unavailable means the "
+     "read failed, not that nothing is there. No data row is count 0 for hw_drivers, battery, "
+     "thermal, smart and volumes (device_error if no line at all), device_error for the rest. Audit: the 'requested' row "
      "(device.live.<kind>, such as device.live.battery) is written before anything is sent and is FAIL "
      "CLOSED while the audit store is on: if it cannot be stored nothing is sent. With audit off the "
      "call proceeds. A success row lost afterwards is flagged as audit_persisted false. A refusal for "
@@ -2815,6 +2815,7 @@ static const ToolDef kTools[] = {
      R"j(},"required":["agent_id","kind"],"additionalProperties":false})j",
      R"j({"type":"object","properties":{"agent_id":{"type":"string"},)j"
      R"j("kind":{"type":"string","enum":["uptime","processes","disk","hw_disks","hw_memory","hw_processors","hw_drivers","battery","thermal","smart","volumes"]},)j"
+     R"j("result_status":{"type":"string","enum":["undeclared","ok","constrained","unavailable","permission_denied"],"description":"The plugin's own typed status for its answer, the worst over the rows read, least to most severe in enum order. Not an outcome: unavailable or constrained with empty rows means the read failed or covered part, not an empty device."},)j"
      R"j("uptime_display":{"type":"string"},"uptime_seconds":{"type":"integer"},)j"
      R"j("processes":{"type":"array","maxItems":1000,"items":{"type":"object","properties":{)j"
      R"j("pid":{"type":"integer"},"name":{"type":"string"},"sha256":{"type":"string"},"path":{"type":"string"}},)j"
@@ -2827,7 +2828,7 @@ static const ToolDef kTools[] = {
      R"j("raw_rows":{"type":"array","maxItems":1000,"items":{"type":"string"}},)j"
      R"j("notes":{"type":"array","maxItems":16,"items":{"type":"string","maxLength":256}},"notes_omitted":{"type":"integer"},)j"
      R"j("count":{"type":"integer"},"truncated":{"type":"boolean"},)j"
-     R"j("audit_persisted":{"type":"boolean"}},"required":["agent_id","kind","count","truncated"],)j"
+     R"j("audit_persisted":{"type":"boolean"}},"required":["agent_id","kind","result_status","count","truncated"],)j"
      R"j("allOf":[{"if":{"properties":{"kind":{"enum":["hw_disks","hw_memory","hw_processors","thermal","volumes"]}},"required":["kind"]},)j"
      R"j("then":{"properties":{"rows":{"maxItems":256},"raw_rows":{"maxItems":256}}}},)j"
      R"j({"if":{"properties":{"kind":{"const":"smart"}},"required":["kind"]},)j"
@@ -22671,7 +22672,8 @@ McpServer::HandlerFn McpServer::build_handler(
                     outcome = polled.outcome;
                     switch (polled.outcome) {
                     case live::LiveOutcome::kOk: {
-                        const auto rendered = live::live_result_json(kind, polled.output, lk->mcp_max_rows);
+                        const auto rendered = live::live_result_json(kind, polled.output, lk->mcp_max_rows,
+                                                                     polled.result_status);
                         if (!rendered) { // retry-hint-exempt: unreachable, the kind was resolved to a rest_v1 kind above
                             outcome = live::LiveOutcome::kInternal;
                             const bool row_ok = domain_row("failure", "reason=render_failed");

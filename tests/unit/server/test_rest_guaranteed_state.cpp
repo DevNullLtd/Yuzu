@@ -4403,6 +4403,95 @@ TEST_CASE("REST dex/devices/{id}/live: a status line is a note, an empty-is-norm
     CHECK(rest_live_count(h, "hw_processors", "device_error") == 1.0);
 }
 
+TEST_CASE("REST dex/devices/{id}/live: every answer carries the plugin's typed result_status, the worst over the rows read",
+          "[pg][rest][dex][device][live][kinds][status]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    struct Case {
+        const char* kind;
+        const char* plugin;
+        const char* output;
+        int wire;
+        const char* expected;
+    };
+    // The wire values are agent.proto PluginResultStatus: 1 ok, 2 unavailable, 3 permission_denied,
+    // 4 constrained.
+    const Case cases[] = {
+        {"uptime", "os_info", "uptime_seconds|5", 1, "ok"},
+        {"processes", "processes", "proc|1|init", 4, "constrained"},
+        {"disk", "disk_space", "disk|/|10|5|50", 0, "undeclared"},
+        {"battery", "power_health", "battery|0|unknown|-1|-1|-1|-1", 2, "unavailable"},
+        {"thermal", "power_health", "thermal|unavailable|pdh_open_failed", 3, "permission_denied"},
+        {"hw_drivers", "hardware", "driver|0|unknown||||", 2, "unavailable"},
+        {"smart", "disk_actions", "smart|-|-|unknown|unknown|unsupported|-|-|x", 4, "constrained"},
+        {"volumes", "disk_actions", "volume|C:|C:/|PhysicalDrive0|NTFS|1|-", 1, "ok"},
+        {"hw_disks", "hardware", "disk|0|Samsung SSD 980|931|nvme|nvme", 0, "undeclared"},
+    };
+    for (const auto& c : cases) {
+        // A fresh harness and database per case: the dispatch stub mints `<plugin>-live`, so cases
+        // that share a plugin would otherwise read each other's rows.
+        DYNAMIC_SECTION(c.kind << " " << c.expected) {
+            PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+            RestGsHarness h(true, true, true, true, &pool);
+            StoredResponse chunk;
+            chunk.instruction_id = std::string(c.plugin) + "-live";
+            chunk.agent_id = "WS-1";
+            chunk.status = 0; // an untyped chunk row, then the typed terminal row
+            chunk.output = c.output;
+            h.resp_store->store(chunk);
+            StoredResponse term;
+            term.instruction_id = chunk.instruction_id;
+            term.agent_id = "WS-1";
+            term.status = 1;
+            term.plugin_result_status = c.wire;
+            h.resp_store->store(term);
+            auto res = h.sink.Post(std::string("/api/v1/dex/devices/WS-1/live?kind=") + c.kind, "");
+            REQUIRE(res);
+            CHECK(res->status == 200);
+            const auto d = nlohmann::json::parse(res->body)["data"];
+            CHECK(d["kind"] == c.kind);
+            CHECK(d["result_status"] == c.expected);
+            // Position: second key of the body, straight after `kind`.
+            CHECK(res->body.find(std::string(R"("data":{"kind":")") + c.kind + R"(","result_status":")") !=
+                  std::string::npos);
+            CHECK(rest_live_count(h, c.kind, "ok") == 1.0);
+        }
+    }
+}
+
+TEST_CASE("REST dex/devices/{id}/live: a kind where no data row is normal still answers 502 device_error "
+          "when the device wrote no line at all",
+          "[pg][rest][dex][device][live][kinds][status]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    struct Case {
+        const char* kind;
+        const char* plugin;
+    };
+    const Case cases[] = {{"hw_drivers", "hardware"}, {"battery", "power_health"},
+                          {"thermal", "power_health"}, {"smart", "disk_actions"},
+                          {"volumes", "disk_actions"}};
+    for (const auto& c : cases) {
+        DYNAMIC_SECTION(c.kind) {
+            PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+            RestGsHarness h(true, true, true, true, &pool);
+            StoredResponse term;
+            term.instruction_id = std::string(c.plugin) + "-live";
+            term.agent_id = "WS-1";
+            term.status = 1; // a terminal success with no output rows
+            term.plugin_result_status = 1;
+            h.resp_store->store(term);
+            auto res = h.sink.Post(std::string("/api/v1/dex/devices/WS-1/live?kind=") + c.kind, "");
+            REQUIRE(res);
+            CHECK(res->status == 502);
+            const auto j = nlohmann::json::parse(res->body);
+            CHECK(j["error"]["reason"] == "device_error");
+            CHECK(j["error"]["message"].get<std::string>() == "the device returned no usable live data");
+            CHECK(j.contains("data") == false);
+            CHECK(rest_live_count(h, c.kind, "device_error") == 1.0);
+            CHECK(rest_live_count(h, c.kind, "ok") == 0.0);
+        }
+    }
+}
+
 TEST_CASE("REST dex/devices/{id}/live: a generic answer past the parser bound is refused 502 output_too_large, never a 200 cut short",
           "[pg][rest][dex][device][live][kinds]") {
     YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);

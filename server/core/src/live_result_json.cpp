@@ -48,7 +48,7 @@ void finish(LiveResultJson& r, json& o) {
 }
 
 LiveResultJson render_generic(const LiveKind& lk, const std::string& token, const std::string& output,
-                              std::size_t max_rows) {
+                              std::size_t max_rows, LiveResultStatus result_status) {
     LiveResultJson r;
     const auto g = parse_generic_rows(lk, output);
     std::vector<std::vector<std::string>> data;
@@ -89,13 +89,18 @@ LiveResultJson render_generic(const LiveKind& lk, const std::string& token, cons
 
     json o = json::object();
     o["kind"] = token;
+    o["result_status"] = std::string(to_token(result_status));
     o["columns"] = std::move(cols);
     o["rows"] = std::move(rows);
     o["raw_rows"] = std::move(raws);
     put_notes(o, notes);
     o["count"] = data.size();
     r.count = data.size();
-    r.empty = data.empty() && !lk.empty_is_normal;
+    // A kind where no data row is normal is still empty when the device wrote nothing at all:
+    // every plugin leg writes at least one line (a data row, a sentinel or a status row), so a
+    // terminal success with no line did not answer the question.
+    const bool no_lines = g.rows.empty() && g.raw_rows.empty();
+    r.empty = data.empty() && (!lk.empty_is_normal || no_lines);
     finish(r, o);
     return r;
 }
@@ -103,7 +108,7 @@ LiveResultJson render_generic(const LiveKind& lk, const std::string& token, cons
 } // namespace
 
 std::optional<LiveResultJson> live_result_json(std::string_view kind, const std::string& output,
-                                               std::size_t max_rows) {
+                                               std::size_t max_rows, LiveResultStatus result_status) {
     // Resolve through the one table, then render only a kind this function has a renderer for. A
     // table row with neither a bespoke renderer here nor `columns` fails closed (nullopt), never as
     // another kind's shape. Which kinds are served is the callers' decision (resolve_rest_kind).
@@ -117,6 +122,7 @@ std::optional<LiveResultJson> live_result_json(std::string_view kind, const std:
     if (kind == "uptime") {
         const auto u = parse_uptime(output, &skipped);
         o["kind"] = "uptime";
+        o["result_status"] = std::string(to_token(result_status));
         if (u.display)
             o["uptime_display"] = *u.display;
         if (u.seconds)
@@ -136,6 +142,7 @@ std::optional<LiveResultJson> live_result_json(std::string_view kind, const std:
         r.count = rows.size();
         r.empty = rows.empty();
         o["kind"] = "processes";
+        o["result_status"] = std::string(to_token(result_status));
         o["processes"] = std::move(procs);
         put_notes(o, skipped);
         o["count"] = r.count;
@@ -156,11 +163,12 @@ std::optional<LiveResultJson> live_result_json(std::string_view kind, const std:
         r.count = d.rows.size();
         r.empty = d.rows.empty() && !lk->empty_is_normal;
         o["kind"] = "disk";
+        o["result_status"] = std::string(to_token(result_status));
         o["filesystems"] = std::move(fs);
         put_notes(o, skipped);
         o["count"] = r.count;
     } else if (!lk->columns.empty()) {
-        return render_generic(*lk, std::string(kind), output, max_rows);
+        return render_generic(*lk, std::string(kind), output, max_rows, result_status);
     } else {
         return std::nullopt;
     }

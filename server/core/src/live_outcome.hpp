@@ -2,7 +2,8 @@
 
 /// @file live_outcome.hpp
 /// PURE closed vocabulary for the per-device live read (REST `POST /api/v1/dex/devices/{id}/live`
-/// and MCP `get_device_live`): the outcome token and the two metric label sets.
+/// and MCP `get_device_live`): the outcome token, the two metric label sets and the typed result
+/// status of the answer.
 ///
 /// `yuzu_server_live_requests_total{surface, kind, outcome}` takes every label value from this
 /// header, never from caller input, so its cardinality is bounded by construction:
@@ -213,5 +214,76 @@ inline constexpr std::array<LiveOutcome, 32> kAllLiveOutcomes = {
 static_assert(kAllLiveOutcomes.size() ==
                   static_cast<std::size_t>(LiveOutcome::kBadDeviceId) + 1,
               "kAllLiveOutcomes must list every LiveOutcome enumerator");
+
+// ── The typed result status a plugin reported for its answer ─────────────────────────────────
+
+/// The plugin's own typed status for the answer (agent.proto `PluginResultStatus`, stored per
+/// response row as `plugin_result_status`), as the `result_status` field of the live result body on
+/// every kind and on both surfaces. It is NOT a metric label and NOT an outcome: a read whose
+/// device answered stays `ok` however the plugin graded its own answer.
+///
+/// The enumerators are ordered from the least to the most severe, so the WORST of several rows is
+/// the largest enumerator (`worse`). `kUndeclared` is the least: a response row that carries no
+/// typed status (every chunk row but the terminal one on the direct path, and any plugin that never
+/// reported one) must not hide a typed status on another row of the same answer. After it come
+/// `kOk` (the plugin reported success), `kConstrained` (it examined only part of what was asked, so
+/// the rows may be incomplete), `kUnavailable` (the source could not be read, so the rows say
+/// nothing) and `kPermissionDenied` (the source refused the agent, so the cause is a privilege and
+/// not a fault).
+enum class LiveResultStatus : unsigned char {
+    kUndeclared,
+    kOk,
+    kConstrained,
+    kUnavailable,
+    kPermissionDenied,
+};
+
+[[nodiscard]] constexpr std::string_view to_token(LiveResultStatus s) noexcept {
+    switch (s) {
+    case LiveResultStatus::kUndeclared:
+        return "undeclared";
+    case LiveResultStatus::kOk:
+        return "ok";
+    case LiveResultStatus::kConstrained:
+        return "constrained";
+    case LiveResultStatus::kUnavailable:
+        return "unavailable";
+    case LiveResultStatus::kPermissionDenied:
+        return "permission_denied";
+    }
+    return "undeclared"; // unreachable for a valid enumerator; keeps the function total
+}
+
+/// The closed vocabulary of `result_status`, least to most severe: the OpenAPI and MCP schemas
+/// declare exactly this enum, and a test pins them to it.
+inline constexpr std::array<LiveResultStatus, 5> kAllLiveResultStatuses = {
+    LiveResultStatus::kUndeclared, LiveResultStatus::kOk, LiveResultStatus::kConstrained,
+    LiveResultStatus::kUnavailable, LiveResultStatus::kPermissionDenied};
+static_assert(kAllLiveResultStatuses.size() ==
+                  static_cast<std::size_t>(LiveResultStatus::kPermissionDenied) + 1,
+              "kAllLiveResultStatuses must list every LiveResultStatus enumerator");
+
+/// The stored wire value (agent.proto `PluginResultStatus`: 0 undeclared, 1 ok, 2 unavailable,
+/// 3 permission_denied, 4 constrained) as this vocabulary. A value outside the declared range is
+/// `kUndeclared`, never kept raw. Note that the wire order is NOT the severity order.
+[[nodiscard]] constexpr LiveResultStatus live_result_status_from_wire(int wire) noexcept {
+    switch (wire) {
+    case 1:
+        return LiveResultStatus::kOk;
+    case 2:
+        return LiveResultStatus::kUnavailable;
+    case 3:
+        return LiveResultStatus::kPermissionDenied;
+    case 4:
+        return LiveResultStatus::kConstrained;
+    default:
+        return LiveResultStatus::kUndeclared;
+    }
+}
+
+/// The more severe of two statuses (the enumerator order above).
+[[nodiscard]] constexpr LiveResultStatus worse(LiveResultStatus a, LiveResultStatus b) noexcept {
+    return static_cast<unsigned char>(a) >= static_cast<unsigned char>(b) ? a : b;
+}
 
 } // namespace yuzu::server::live

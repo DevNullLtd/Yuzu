@@ -5,12 +5,19 @@
 /// (`POST /api/v1/dex/devices/{id}/live`) and the MCP tool `get_device_live`, so the two
 /// surfaces cannot drift.
 ///
-/// Shapes (`kind` first, `notes` and `count` last):
-///   uptime    {kind, uptime_display?, uptime_seconds?, notes}
-///   processes {kind, processes[{pid,name,sha256,path}], notes, count}
-///   disk      {kind, filesystems[{path,total_bytes,free_bytes,percent_used}], notes, count}
-///   generic   {kind, columns[], rows[[cell...]], raw_rows[], notes, count}
-/// `notes_omitted` follows `notes` only when notes were left out. A generic kind is one whose
+/// Shapes (`kind` and `result_status` first, `notes` and `count` last):
+///   uptime    {kind, result_status, uptime_display?, uptime_seconds?, notes}
+///   processes {kind, result_status, processes[{pid,name,sha256,path}], notes, count}
+///   disk      {kind, result_status, filesystems[{path,total_bytes,free_bytes,percent_used}], notes, count}
+///   generic   {kind, result_status, columns[], rows[[cell...]], raw_rows[], notes, count}
+/// `notes_omitted` follows `notes` only when notes were left out.
+///
+/// `result_status` is on EVERY kind: the typed status the plugin reported for its own answer, the
+/// worst over the response rows read (live_outcome.hpp `LiveResultStatus`: undeclared, ok,
+/// constrained, unavailable or permission_denied, least to most severe). It is the plugin's
+/// grading, not an outcome: a read that answered stays a 200 whatever it says, and a caller that
+/// treats an empty `rows` as "nothing there" must read it first (an `unavailable` or `constrained`
+/// answer with no rows is "could not read", not "none"). `undeclared` means no row carried one. A generic kind is one whose
 /// table row declares `columns` (the physical-kit kinds); every cell is the device's text.
 ///
 /// `notes` versus `raw_rows` (the rule):
@@ -36,9 +43,11 @@
 /// answer is never a complete one: REST refuses it (`output_too_large`) and MCP flags it.
 ///
 /// Empty: `empty` is true when the result has no usable content, and each kind decides that: a kind
-/// whose table row has `empty_is_normal` is never empty (200 with `count` 0, the notes saying why
-/// when the plugin did); every other kind is empty when it has no data row (`uptime`: neither
-/// field). Both surfaces answer an empty result as `device_error`.
+/// whose table row has `empty_is_normal` is empty only when the device wrote NO output line at all
+/// (every plugin leg writes at least one line, a data row or a status row, so a terminal success
+/// with nothing written did not answer the question); with any line, no data row is a 200 with
+/// `count` 0 and the notes saying why when the plugin did. Every other kind is empty when it has
+/// no data row (`uptime`: neither field). Both surfaces answer an empty result as `device_error`.
 ///
 /// Which kinds render: a kind this unit has a renderer for (uptime, processes, disk and every kind
 /// with `columns`). Which kinds are SERVED is decided by the callers through `resolve_rest_kind`
@@ -47,6 +56,8 @@
 ///
 /// Wire-format parsing stays in live_model.hpp; this unit only maps the parsed fields to JSON.
 /// Pure: no store, httplib or HTML. Enrolled in the `device` seam-closure family.
+
+#include "live_outcome.hpp"
 
 #include <cstddef>
 #include <optional>
@@ -80,14 +91,16 @@ struct LiveResultJson {
 
 /// Render `output` (the device's plugin output) for `kind`.
 ///
-/// `max_rows` bounds the data rows (and a generic kind's `raw_rows`) emitted; 0 means no bound
-/// (REST). When there are more, only the first `max_rows` are emitted and `truncated` is set (MCP
-/// passes the kind's `mcp_max_rows`). Strings are serialised with invalid UTF-8 replaced, so the
-/// body is always valid JSON.
+/// `max_rows` bounds the data rows (and a generic kind's `raw_rows`) emitted; 0 means no bound in
+/// THIS unit (a caller that serves an untrusted answer passes a bound: REST passes
+/// `kLiveRestMaxRows` and refuses an answer it cut, MCP passes the kind's `mcp_max_rows`). When
+/// there are more, only the first `max_rows` are emitted and `truncated` is set. `result_status`
+/// is written as the `result_status` field of every kind. Strings are serialised with invalid UTF-8
+/// replaced, so the body is always valid JSON.
 ///
 /// Returns `std::nullopt` for a kind this unit has no renderer for.
-[[nodiscard]] std::optional<LiveResultJson> live_result_json(std::string_view kind,
-                                                             const std::string& output,
-                                                             std::size_t max_rows = 0);
+[[nodiscard]] std::optional<LiveResultJson> live_result_json(
+    std::string_view kind, const std::string& output, std::size_t max_rows = 0,
+    LiveResultStatus result_status = LiveResultStatus::kUndeclared);
 
 } // namespace yuzu::server::live

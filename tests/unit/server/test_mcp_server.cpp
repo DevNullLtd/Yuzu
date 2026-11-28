@@ -11803,7 +11803,8 @@ struct LiveMcpFixture {
     }
 
     void put_row(const std::string& command_id, const std::string& agent, int status,
-                 const std::string& output, const std::string& error_detail = {}, int64_t ts_s = 0) {
+                 const std::string& output, const std::string& error_detail = {}, int64_t ts_s = 0,
+                 int plugin_result_status = 0) {
         yuzu::server::StoredResponse r;
         r.instruction_id = command_id;
         r.agent_id = agent;
@@ -11811,6 +11812,7 @@ struct LiveMcpFixture {
         r.output = output;
         r.error_detail = error_detail;
         r.timestamp = ts_s;
+        r.plugin_result_status = plugin_result_status; // agent.proto PluginResultStatus
         store.store(r);
     }
 
@@ -12018,6 +12020,73 @@ TEST_CASE("MCP get_device_live: a status line is a note and a kind where no data
         CHECK(mcp_live_count(f.metrics, "hw_processors", "device_error") == 1.0);
         // The success row is not written for a refused answer.
         CHECK(f.ts.audit_log.back() != "mcp.get_device_live|success");
+    }
+}
+
+TEST_CASE("MCP get_device_live: every answer carries the plugin's typed result_status, the worst over the rows read",
+          "[pg][mcp][integration][live][2146][kinds][status]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    struct Case {
+        const char* kind;
+        const char* output;
+        int wire;
+        const char* expected;
+    };
+    // The wire values are agent.proto PluginResultStatus: 1 ok, 2 unavailable, 3 permission_denied,
+    // 4 constrained. A kind where no data row is normal still answers 200 count 0, and the status is
+    // what tells "the read failed" from "nothing there".
+    const Case cases[] = {
+        {"uptime", "uptime_seconds|5", 1, "ok"},
+        {"processes", "proc|1|init", 4, "constrained"},
+        {"disk", "disk|/|10|5|50", 0, "undeclared"},
+        {"battery", "battery|0|unknown|-1|-1|-1|-1", 2, "unavailable"},
+        {"thermal", "thermal|unavailable|pdh_open_failed", 3, "permission_denied"},
+        {"hw_drivers", "driver|0|unknown||||", 2, "unavailable"},
+        {"smart", "smart|-|-|unknown|unknown|unsupported|-|-|x", 4, "constrained"},
+        {"volumes", "volume|C:|C:/|PhysicalDrive0|NTFS|1|-", 1, "ok"},
+        {"hw_disks", "disk|0|Samsung SSD 980|931|nvme|nvme", 0, "undeclared"},
+    };
+    for (const auto& c : cases) {
+        DYNAMIC_SECTION(c.kind << " " << c.expected) {
+            LiveMcpFixture f{db.dsn()};
+            const std::string cid = std::string("live-cmd-status-") + c.kind;
+            f.probe.result.command_id = cid;
+            // An untyped chunk row, then the typed terminal row: the status is not hidden by the chunk.
+            f.put_row(cid, "WS-1", 0, c.output);
+            f.put_row(cid, "WS-1", 1, "", {}, 0, c.wire);
+            f.start();
+            const auto p = live_payload(f.call("WS-1", c.kind));
+            CHECK(p["result_status"] == c.expected);
+            CHECK(p["kind"] == c.kind);
+            CHECK(mcp_live_count(f.metrics, c.kind, "ok") == 1.0);
+        }
+    }
+    SECTION("the worst of several typed rows wins") {
+        LiveMcpFixture f{db.dsn()};
+        f.probe.result.command_id = "live-cmd-status-worst";
+        f.put_row("live-cmd-status-worst", "WS-1", 0, "battery|1|ok|50|-1|-1|-1", {}, 0, 4);
+        f.put_row("live-cmd-status-worst", "WS-1", 1, "", {}, 0, 3);
+        f.start();
+        CHECK(live_payload(f.call("WS-1", "battery"))["result_status"] == "permission_denied");
+    }
+}
+
+TEST_CASE("MCP get_device_live: a kind where no data row is normal still refuses an answer with no line at all",
+          "[pg][mcp][integration][live][2146][kinds][status]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    for (const char* kind : {"hw_drivers", "battery", "thermal", "smart", "volumes"}) {
+        DYNAMIC_SECTION(kind) {
+            LiveMcpFixture f{db.dsn()};
+            f.probe.result.command_id = std::string("live-cmd-noline-") + kind;
+            f.put_row(f.probe.result.command_id, "WS-1", 1, "", {}, 0, 1);
+            f.start();
+            const auto err = live_error(f.call("WS-1", kind));
+            CHECK(err["message"].get<std::string>().find("no usable live data") != std::string::npos);
+            CHECK(err["data"]["reason"] == "device_error");
+            CHECK(mcp_live_count(f.metrics, kind, "device_error") == 1.0);
+            CHECK(mcp_live_count(f.metrics, kind, "ok") == 0.0);
+            CHECK(f.ts.audit_log.back() != "mcp.get_device_live|success");
+        }
     }
 }
 
@@ -12278,7 +12347,16 @@ TEST_CASE("MCP get_device_live: the served schemas pin the kind enum to the REST
         CHECK(raw_cap == lk->mcp_max_rows);
         CHECK(out["properties"]["columns"]["maxItems"].get<std::size_t>() >= lk->columns.size());
     }
-    CHECK(out["required"] == nlohmann::json::array({"agent_id", "kind", "count", "truncated"}));
+    CHECK(out["required"] == nlohmann::json::array({"agent_id", "kind", "result_status", "count", "truncated"}));
+    // result_status: a bounded enum that is exactly the closed vocabulary, in severity order.
+    std::vector<std::string> status_enum;
+    for (const auto& v : out["properties"]["result_status"]["enum"])
+        status_enum.push_back(v.get<std::string>());
+    std::vector<std::string> status_tokens;
+    for (const auto v : yuzu::server::live::kAllLiveResultStatuses)
+        status_tokens.emplace_back(yuzu::server::live::to_token(v));
+    CHECK(status_enum == status_tokens);
+    CHECK(out["properties"]["result_status"]["type"] == "string");
     // Annotations: honest labels. The call dispatches a command to the device and stores the
     // result, so it is neither read-only nor idempotent; it only adds rows (not destructive); the
     // target is a managed device (not open-world, like execute_instruction).

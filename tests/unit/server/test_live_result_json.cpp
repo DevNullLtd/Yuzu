@@ -10,6 +10,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <nlohmann/json.hpp>
 
+#include <array>
 #include <set>
 #include <string>
 
@@ -19,7 +20,7 @@ using json = nlohmann::json;
 TEST_CASE("live_result_json: uptime renders display and seconds in wire order", "[live][json]") {
     const auto r = live::live_result_json("uptime", "uptime_display|3d 4h\nuptime_seconds|273600\n");
     REQUIRE(r);
-    CHECK(r->body == R"({"kind":"uptime","uptime_display":"3d 4h","uptime_seconds":273600,"notes":[]})");
+    CHECK(r->body == R"({"kind":"uptime","result_status":"undeclared","uptime_display":"3d 4h","uptime_seconds":273600,"notes":[]})");
     CHECK_FALSE(r->truncated);
     CHECK(r->count == 0);
 }
@@ -27,11 +28,11 @@ TEST_CASE("live_result_json: uptime renders display and seconds in wire order", 
 TEST_CASE("live_result_json: uptime with only one field, and with empty output", "[live][json]") {
     const auto only_seconds = live::live_result_json("uptime", "uptime_seconds|42\n");
     REQUIRE(only_seconds);
-    CHECK(only_seconds->body == R"({"kind":"uptime","uptime_seconds":42,"notes":[]})");
+    CHECK(only_seconds->body == R"({"kind":"uptime","result_status":"undeclared","uptime_seconds":42,"notes":[]})");
 
     const auto empty = live::live_result_json("uptime", "");
     REQUIRE(empty);
-    CHECK(empty->body == R"({"kind":"uptime","notes":[]})");
+    CHECK(empty->body == R"({"kind":"uptime","result_status":"undeclared","notes":[]})");
     CHECK(empty->empty);
 }
 
@@ -51,13 +52,13 @@ TEST_CASE("live_result_json: processes renders the full and the short row forms"
     CHECK(j["processes"][1] == json{{"pid", 200}, {"name", "bash"}, {"sha256", "ddeeff"}, {"path", ""}});
     CHECK(j["processes"][2] == json{{"pid", 300}, {"name", "init"}, {"sha256", ""}, {"path", ""}});
     // Row key order is part of the wire shape.
-    CHECK(r->body.find(R"({"kind":"processes","processes":[{"pid":100,"name":"sshd","sha256":"aabbcc","path":"/usr/sbin/sshd"})") == 0);
+    CHECK(r->body.find(R"({"kind":"processes","result_status":"undeclared","processes":[{"pid":100,"name":"sshd","sha256":"aabbcc","path":"/usr/sbin/sshd"})") == 0);
 }
 
 TEST_CASE("live_result_json: empty processes output renders an empty list and is flagged empty", "[live][json]") {
     const auto r = live::live_result_json("processes", "");
     REQUIRE(r);
-    CHECK(r->body == R"({"kind":"processes","processes":[],"notes":[],"count":0})");
+    CHECK(r->body == R"({"kind":"processes","result_status":"undeclared","processes":[],"notes":[],"count":0})");
     CHECK(r->count == 0);
     CHECK_FALSE(r->truncated);
     // Both surfaces answer an empty result as outcome device_error, never a 200 success.
@@ -253,7 +254,7 @@ TEST_CASE("live_result_json: a generic kind renders columns, rows, raw_rows, not
     CHECK_FALSE(r->empty);
     CHECK_FALSE(r->truncated);
     CHECK(r->body ==
-          R"({"kind":"hw_disks","columns":["index","model","size_gb","media_type","interface"],)"
+          R"({"kind":"hw_disks","result_status":"undeclared","columns":["index","model","size_gb","media_type","interface"],)"
           R"("rows":[["0","Samsung SSD 980","931","nvme","nvme"],["1","WD Blue","1863","ssd","sata"]],)"
           R"("raw_rows":["warning|smartctl missing"],"notes":["warning|smartctl missing"],"count":2})");
 }
@@ -357,10 +358,21 @@ TEST_CASE("live_result_json: the per-kind empty rule", "[live][json][generic]") 
     CHECK(live::live_result_json("disk", "")->empty);
     CHECK(live::live_result_json("disk", "error|nope\n")->empty);
     CHECK_FALSE(live::live_result_json("hw_processors", "cpu|0|Intel i7|8|16|3600|-|-\n")->empty);
-    // Kinds where no data row is a normal answer: 200 with count 0.
+    // Kinds where no data row is a normal answer: 200 with count 0 when the device wrote at least one
+    // line (a status row or a foreign line says why there is no data row).
     for (const char* kind : {"hw_drivers", "battery", "thermal", "smart", "volumes"}) {
         CAPTURE(kind);
-        CHECK_FALSE(live::live_result_json(kind, "")->empty);
+        const auto lk = live::resolve_dashboard_kind(kind);
+        REQUIRE(lk);
+        const auto with_line = live::live_result_json(kind, "warning|nothing to report\n");
+        CHECK_FALSE(with_line->empty);
+        CHECK(with_line->count == 0);
+        // A device that wrote NO line at all is not a normal empty answer: every plugin leg writes at
+        // least one line (a data row, a sentinel or a status row), so a terminal success with no
+        // output did not answer the question. This used to be a 200 with count 0 on these five kinds;
+        // both surfaces now answer it as device_error.
+        CHECK(live::live_result_json(kind, "")->empty);
+        CHECK(live::live_result_json(kind, "\n\r\n")->empty);
         CHECK(live::live_result_json(kind, "")->count == 0);
     }
     // The flag is the table's, not a literal here.
@@ -375,7 +387,7 @@ TEST_CASE("live_result_json: disk renders filesystems in bytes", "[live][json][d
     REQUIRE(r);
     CHECK(r->count == 1);
     CHECK(r->body ==
-          R"({"kind":"disk","filesystems":[{"path":"C:\\","total_bytes":500107862016,)"
+          R"({"kind":"disk","result_status":"undeclared","filesystems":[{"path":"C:\\","total_bytes":500107862016,)"
           R"("free_bytes":123456789,"percent_used":75}],"notes":[],"count":1})");
     // A short row is a note, and the clamp keeps percent in range.
     const auto j = json::parse(live::live_result_json("disk", "disk|/|10|5\ndisk|/data|100|1|250\n")->body);
@@ -444,4 +456,66 @@ TEST_CASE("live_result_json: generic cells are the device's text, escaped and va
     const auto m = live::live_result_json("hw_memory", "dimm|DIMM\\|A|8192|DDR4|3200|-|-|-\n");
     REQUIRE(m);
     CHECK(json::parse(m->body)["rows"][0][0] == "DIMM|A");
+}
+
+// ── result_status: the plugin's own typed grade, on every kind ──────────────────────────────
+
+TEST_CASE("live_result_json: every served kind carries result_status right after kind, defaulting to undeclared",
+          "[live][json][status]") {
+    for (const auto& token : live::rest_kind_tokens()) {
+        CAPTURE(token);
+        const auto lk = live::resolve_rest_kind(token);
+        REQUIRE(lk);
+        // One well-formed line per kind so every renderer has something to render.
+        std::string line;
+        if (token == "uptime")
+            line = "uptime_seconds|10\n";
+        else if (token == "processes")
+            line = "proc|1|init\n";
+        else if (token == "disk")
+            line = "disk|/|10|5|50\n";
+        else
+            line = lk->row_prefix + "|x\n";
+        const auto def = live::live_result_json(token, line);
+        REQUIRE(def);
+        const auto j = json::parse(def->body);
+        REQUIRE(j.contains("result_status"));
+        CHECK(j["result_status"] == "undeclared");
+        // Position: kind first, result_status second (the body is ordered).
+        CHECK(def->body.find(R"({"kind":")" + token + R"(","result_status":")") == 0);
+        for (const auto status : live::kAllLiveResultStatuses) {
+            const auto r = live::live_result_json(token, line, 0, status);
+            REQUIRE(r);
+            CHECK(json::parse(r->body)["result_status"] == std::string(live::to_token(status)));
+        }
+    }
+}
+
+TEST_CASE("LiveResultStatus: the wire values map to the closed vocabulary and the severity order is total",
+          "[live][json][status]") {
+    // agent.proto PluginResultStatus: 0 undeclared, 1 ok, 2 unavailable, 3 permission_denied, 4 constrained.
+    using S = live::LiveResultStatus;
+    CHECK(live::live_result_status_from_wire(0) == S::kUndeclared);
+    CHECK(live::live_result_status_from_wire(1) == S::kOk);
+    CHECK(live::live_result_status_from_wire(2) == S::kUnavailable);
+    CHECK(live::live_result_status_from_wire(3) == S::kPermissionDenied);
+    CHECK(live::live_result_status_from_wire(4) == S::kConstrained);
+    // A value outside the declared range is undeclared, never kept raw.
+    for (const int v : {-1, 5, 99, 1 << 20})
+        CHECK(live::live_result_status_from_wire(v) == S::kUndeclared);
+    // Least to most severe: undeclared < ok < constrained < unavailable < permission_denied.
+    CHECK(live::kAllLiveResultStatuses ==
+          std::array<S, 5>{S::kUndeclared, S::kOk, S::kConstrained, S::kUnavailable, S::kPermissionDenied});
+    for (std::size_t i = 0; i < live::kAllLiveResultStatuses.size(); ++i)
+        for (std::size_t j = 0; j < live::kAllLiveResultStatuses.size(); ++j) {
+            const auto a = live::kAllLiveResultStatuses[i];
+            const auto b = live::kAllLiveResultStatuses[j];
+            CHECK(live::worse(a, b) == (i >= j ? a : b));
+        }
+    // The tokens are the closed, lowercase vocabulary the schemas declare.
+    std::set<std::string> tokens;
+    for (const auto s : live::kAllLiveResultStatuses)
+        tokens.insert(std::string(live::to_token(s)));
+    CHECK(tokens == std::set<std::string>{"undeclared", "ok", "constrained", "unavailable",
+                                          "permission_denied"});
 }
