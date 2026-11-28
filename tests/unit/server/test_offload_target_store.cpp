@@ -35,6 +35,7 @@
 #include "test_blocking_http_sink.hpp"
 #include "test_raw_listener.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <string>
 #include <thread>
@@ -818,9 +819,11 @@ TEST_CASE("OffloadTargetStore[pg]: a stored row aimed at a metadata address is n
     OffloadTargetStorePg store;
     yuzu::MetricsRegistry metrics;
     store->set_metrics(&metrics);
-    int sink_calls = 0;
+    // Atomic: the sink runs on the delivery thread, which records the row BEFORE it bumps the metric
+    // and calls the sink (offload_target_store.cpp), so the test thread can see the row first.
+    std::atomic<int> sink_calls{0};
     store->set_delivery_refused_sink([&](std::int64_t, std::string_view, std::string_view,
-                                         const std::string&) { ++sink_calls; });
+                                         const std::string&) { sink_calls.fetch_add(1); });
     auto id = store->create_target("t", "http://127.0.0.1:1/h", OffloadAuthType::None, "",
                                    "agent.registered");
     REQUIRE(id.has_value());
@@ -842,10 +845,16 @@ TEST_CASE("OffloadTargetStore[pg]: a stored row aimed at a metadata address is n
     REQUIRE(d.size() == 1);
     CHECK(d[0].error == "destination_refused");
     CHECK(d[0].status_code == 0);
+    // The row is written first; wait (bounded) for the metric bump and the sink call that follow it.
+    for (int i = 0; i < 250 && (sink_calls.load() < 1 ||
+                                metrics.counter("yuzu_server_offload_delivery_refused_total",
+                                                {{"cause", "destination_refused"}}).value() < 1.0);
+         ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
     CHECK(metrics.counter("yuzu_server_offload_delivery_refused_total",
                           {{"cause", "destination_refused"}}).value() == 1.0);
     CHECK(metrics.counter("yuzu_server_offload_delivery_failed_total").value() == 0.0);
-    CHECK(sink_calls == 1);
+    CHECK(sink_calls.load() == 1);
 }
 
 // ── delivery to a name with several vetted addresses ─────────────────────────
