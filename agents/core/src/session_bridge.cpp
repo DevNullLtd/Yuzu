@@ -9,6 +9,7 @@
 #include "session_bridge.hpp"
 
 #include "command_frames.hpp"
+#include "session_bridge_win_rules.hpp"
 #include "session_stream_state.hpp"
 
 #include <session_bridge_wire.hpp>
@@ -24,6 +25,7 @@
 #else
 #include <openssl/rand.h>
 #endif
+#include <openssl/evp.h> // service_sid (SHA-1)
 
 #include <algorithm>
 #include <atomic>
@@ -210,7 +212,43 @@ void set_session_router(SessionRouter* router) noexcept { g_session_router.store
 
 SessionRouter* session_router() noexcept { return g_session_router.load(); }
 
+void poke_session_bridge() noexcept {
+    if (SessionRouter* router = g_session_router.load())
+        router->poke();
+}
+
+#ifndef _WIN32
+// Windows defines its own in session_bridge_win.cpp.
 std::unique_ptr<SessionBackend> make_platform_session_backend() { return nullptr; }
+#endif
+
+std::string service_sid(std::string_view service_name) {
+    if (service_name.empty() ||
+        std::ranges::any_of(service_name, [](char c) { return static_cast<unsigned char>(c) >= 0x80; }))
+        return {};
+    // UTF-16LE of the upper-cased name: for ASCII, each byte then a zero byte. SHA-1 here is the
+    // operating system's naming rule for service SIDs, a name derivation and not a protection.
+    std::string utf16;
+    for (const char c : service_name) {
+        utf16.push_back(c >= 'a' && c <= 'z' ? static_cast<char>(c - 'a' + 'A') : c);
+        utf16.push_back('\0');
+    }
+    unsigned char digest[EVP_MAX_MD_SIZE];
+    unsigned int length = 0;
+    if (EVP_Digest(utf16.data(), utf16.size(), digest, &length, EVP_sha1(), nullptr) != 1 ||
+        length != 20)
+        return {};
+    std::string sid = "S-1-5-80";
+    for (std::size_t word = 0; word < 5; ++word) {
+        const unsigned char* d = digest + word * 4;
+        const std::uint32_t value = static_cast<std::uint32_t>(d[0]) |
+                                    (static_cast<std::uint32_t>(d[1]) << 8) |
+                                    (static_cast<std::uint32_t>(d[2]) << 16) |
+                                    (static_cast<std::uint32_t>(d[3]) << 24);
+        sid += '-' + std::to_string(value);
+    }
+    return sid;
+}
 
 BridgeEnv system_bridge_env(ClaimRecorder record_claim) {
     return {&system_steady, &system_wall, &crypto_random_bytes, std::move(record_claim)};

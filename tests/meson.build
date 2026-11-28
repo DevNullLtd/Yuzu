@@ -451,11 +451,13 @@ agent_test_exe = executable(
                                               # TU on Windows via the file's own #ifndef _WIN32 guard),
                                               # same pattern as test_users_posix_actions.cpp
     'unit/test_interaction_parsers.cpp',
+    'unit/test_interaction_form_model.cpp',  # interaction native forms: the pure model (validation, layout at a DPI, scroll, answer cleaning, outcome rows, deadlines), every OS
     'unit/test_session_bridge_wire.cpp',   # user-session bridge: frame codec, helper-row checks against the server's parser, payload budgets
     'unit/test_session_bridge_route.cpp',  # user-session bridge: pure declaration, routing, targeting and aggregation decisions
     'unit/test_session_bridge.cpp',        # user-session bridge: the daemon side over a scripted backend and pipe (no process, pipe or file)
     'unit/test_session_stream_state.cpp',  # user-session bridge: surveys, the pure reducer, budgets, admission, purge and rendering
     'unit/test_session_helper.cpp',        # user-session bridge: the helper loop over an in-memory channel with the real fixture plugins
+    'unit/test_session_bridge_win_rules.cpp',  # user-session bridge, Windows: SID and SDDL rules, pipe suffix and owner, service SID, session resolution (pure, every OS)
     'unit/test_hardware_disks_macos.cpp',
     'unit/test_certificates_macos.cpp',  # A-1.11 (INT-2 handoff): existed unregistered on the branch;
                                           # macos_console_user.hpp already reachable via the agents/shared
@@ -602,6 +604,8 @@ agent_test_exe = executable(
     'unit/test_proc_snapshot_read.cpp',        # SRE-1: agent-core bounded libproc snapshot driver (portable; the reader is injected)
     'unit/test_bounded_single_flight.cpp',      # the shared single-flight slot, bounded driver and status mapping (portable; the call is injected)
     'unit/test_win_wts_sessions.cpp',           # agent-core bounded WTS session read (injected reader on every OS; one real-API case on Windows)
+    'unit/test_win_account_sid.cpp',            # agent-core bounded account-name to SID lookup (injected reader on every OS; one real-API case on Windows)
+    'unit/test_win_session_task.cpp',           # agent-core bounded Task Scheduler calls for the session helper (injected runner on every OS; one real-API case on a task nobody registered)
     'unit/test_win_share_enum.cpp',             # agent-core bounded share enumeration
     'unit/test_win_session_enum.cpp',           # agent-core bounded server-session enumeration
     'unit/test_win_account_enum.cpp',           # agent-core bounded account enumeration

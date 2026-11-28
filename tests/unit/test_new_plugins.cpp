@@ -328,7 +328,7 @@ bool test_is_valid_wmi_namespace(std::string_view ns) {
 
 DESCRIPTOR_TEST("http_client", "http_client", 3, "download", "get", "head")
 DESCRIPTOR_TEST("content_dist", "content_dist", 5, "stage", "execute_staged", "list_staged", "cleanup", "upload_file")
-DESCRIPTOR_TEST("interaction", "interaction", 5, "notify", "message_box", "input", "survey", "set_dnd")
+DESCRIPTOR_TEST("interaction", "interaction", 7, "notify", "message_box", "input", "survey", "set_dnd", "survey_result", "survey_cancel")
 DESCRIPTOR_TEST("agent_logging", "agent_logging", 2, "get_log", "get_key_files")
 DESCRIPTOR_TEST("storage", "storage", 5, "set", "get", "delete", "list", "clear")
 DESCRIPTOR_TEST("registry", "registry", 12, "get_value", "set_value", "delete_value", "delete_key", "key_exists", "enumerate_keys", "enumerate_values", "get_user_value", "list_profiles", "set_user_value", "delete_user_value", "apply")

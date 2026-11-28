@@ -3,3 +3,12 @@
   still loads unchanged), and the host adds `yuzu_ctx_time_left_ms`. The agent refuses a plugin whose
   session tables are not valid (`invalid session declaration`), and `__bridge__` is now a reserved
   plugin name.
+- **`interaction` on Windows needs the helper and its task.** `notify`, `message_box`, `input` and
+  `survey` run in the signed-in user's session through the bridge, so they need the installer-registered
+  task and `yuzu-session-helper.exe`; with nobody signed in, or the task absent, they answer
+  `status|not_reachable`. `input` and `survey` are native forms and no longer run PowerShell, which moves
+  them from rung 3 to rung 1, and `message_box` is the same native form. An `input` answered with OK and
+  no text now returns an empty `response|` row instead of `cancelled|true`. `notify` answers
+  `status|ok` only when the notification icon was accepted, and `status|error` otherwise. A form that
+  reaches its time answers `status|unavailable|dialog timed out`. Do-not-disturb is read from storage on
+  every call, so a change made in the agent is seen by a helper that is already running.

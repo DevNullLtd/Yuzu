@@ -7,39 +7,48 @@
  *   "input"       — Show a text input dialog, return entered text.
  *   "survey"      — Show a multi-question survey form, collect responses.
  *   "set_dnd"     — Enable/disable Do Not Disturb mode (suppress notifications).
+ *   "survey_result", "survey_cancel" — read or withdraw an answer-later survey. The agent
+ *                   core answers them from its store; they reach this plugin only where the
+ *                   core did not (an OS with no answer-later survey), and answer an error.
  *
  * Output is pipe-delimited, one field per line via write_output():
  *   key|value
  *
  * Platform support:
- *   Windows — ShellNotifyIconW, MessageBoxW, PowerShell InputBox / Forms
+ *   Windows — runs in the signed-in user's session, in the user-session helper, through the
+ *             agent's user-session bridge (the tables below say which actions): a native
+ *             Win32 form for message_box, input and survey (interaction_form_win.cpp, its
+ *             rules in interaction_form_model.hpp), Shell_NotifyIconW for notify. No
+ *             interpreter and no subprocess. A survey may be answered later (a collector).
  *   Linux   — notify-send, zenity
  *   macOS   — osascript (display notification, display dialog)
  *
  * Input validation: title/message/prompt fields are sanitized before being
- * embedded in an osascript/PowerShell script fragment or passed as a zenity/
- * notify-send argument. Every spawn goes through the bounded argv runner
- * (yuzu::agent::run_bounded_subprocess) with clean argv end to end on every
- * OS — no shell is ever invoked. On macOS, osascript's own multi-statement
- * `-e` form carries each AppleScript fragment as its own argv element
- * (ADR-3002 Decision 5: osascript is the deepest interpreter intentionally
- * invoked and sets the rung, but the outer spawn is argv-clean, same
- * principle as PowerShell's `-Command`). On Linux, zenity/notify-send are
- * plain binaries with no interpreter role at all — ordinary rung-2 argv
- * candidates, each flag/value its own argv element. Only alphanumeric,
- * spaces, and safe punctuation are allowed through sanitize().
+ * embedded in an osascript script fragment or passed as a zenity/notify-send
+ * argument (and, as ever, before they reach a Windows form). Every spawn goes
+ * through the bounded argv runner (yuzu::agent::run_bounded_subprocess) with
+ * clean argv end to end on every OS — no shell is ever invoked. On macOS,
+ * osascript's own multi-statement `-e` form carries each AppleScript fragment
+ * as its own argv element (ADR-3002 Decision 5: osascript is the deepest
+ * interpreter intentionally invoked and sets the rung, but the outer spawn is
+ * argv-clean). On Linux, zenity/notify-send are plain binaries with no
+ * interpreter role at all — ordinary rung-2 argv candidates, each flag/value
+ * its own argv element. Only alphanumeric, spaces, and safe punctuation are
+ * allowed through sanitize().
  */
 
 #include <yuzu/plugin.hpp>
 
+#include "interaction_form_model.hpp"
 #include "interaction_parsers.hpp"
 
 #include <algorithm>
 #include <charconv>
 #include <chrono>
+#include <cstdint>
 #include <cstdlib>
 #include <format>
-#include <sstream>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -54,8 +63,6 @@
 #include <windows.h>
 #include <shellapi.h>
 #include <win_str.hpp>  // shared yuzu::win wide<->UTF-8 helpers (#1681)
-#include <yuzu/agent/runner_status.hpp>     // yuzu::agent::forward_runner_failure (ABI4 result seam)
-#include <yuzu/agent/subprocess_runner.hpp> // yuzu::agent::run_bounded_subprocess / probe_tool_path (ADR-3002)
 #else
 #include <yuzu/agent/runner_status.hpp>     // yuzu::agent::forward_runner_failure (ABI4 result seam)
 #include <yuzu/agent/subprocess_runner.hpp> // yuzu::agent::run_bounded_subprocess (arch-L1)
@@ -71,14 +78,13 @@ namespace {
  * newlines, single quotes, double quotes, and other metacharacters.
  *
  * M13: Single and double quotes are blocked on macOS/Linux because
- * osascript's AppleScript fragments and PowerShell's `-Command` script embed
- * this text inside their own string literal syntax (`"..."`) — an
- * unescaped quote would break out of that literal into the surrounding
- * script, an AppleScript/PowerShell-syntax injection even though the outer
- * process spawn itself is clean argv with no shell involved. Allowing
- * quotes would enable exactly that break-out. On Windows notify/message_box,
- * native APIs (MessageBoxW, ShellNotifyIconW) are used so quotes are safe —
- * but we block them uniformly for defense-in-depth.
+ * osascript's AppleScript fragments embed this text inside their own string
+ * literal syntax (`"..."`) — an unescaped quote would break out of that
+ * literal into the surrounding script, an AppleScript-syntax injection even
+ * though the outer process spawn itself is clean argv with no shell involved.
+ * Allowing quotes would enable exactly that break-out. On Windows the text
+ * goes to a native form and Shell_NotifyIconW, where quotes are safe — but we
+ * block them uniformly for defense-in-depth.
  */
 bool is_safe_char(char c) {
     if (c >= 'a' && c <= 'z') return true;
@@ -87,8 +93,8 @@ bool is_safe_char(char c) {
     // Safe punctuation: space, period, comma, hyphen, underscore, colon,
     // question mark, exclamation, slash, at, hash, percent, plus, equals.
     // Note: single quote and double quote are intentionally excluded (M13)
-    // to prevent AppleScript/PowerShell string-literal injection into the
-    // script fragments these values are embedded in.
+    // to prevent AppleScript string-literal injection into the script
+    // fragments these values are embedded in.
     switch (c) {
     case ' ':  case '.':  case ',':  case '-':  case '_':
     case ':':  case '?':  case '!':  case '/':  case '@':
@@ -127,32 +133,6 @@ bool require_param(yuzu::CommandContext& ctx, std::string_view value,
     }
     return true;
 }
-
-#if defined(_WIN32)
-// Same generous per-call wall-clock bound as kInteractionCmdDeadline below,
-// for the single-field PowerShell InputBox site (input). Interactive and can
-// legitimately block on a user, so this is deliberately long — it only fires
-// on a genuinely wedged invocation.
-constexpr std::chrono::seconds kInteractionCmdDeadlineWin{120};
-
-// platform_survey builds ONE PowerShell script covering every question and
-// issues a single bounded call for the whole form (unlike the POSIX legs,
-// which loop and issue one osascript/zenity call PER question, so each
-// question implicitly gets its own fresh deadline). A multi-question form
-// can legitimately take a human several minutes combined to fill in, so this
-// gets its own, longer bound rather than reusing kInteractionCmdDeadlineWin
-// -- the pre-migration _popen call had no timeout at all here, so a bound
-// this tight would be a newly-introduced usability regression for a
-// legitimately slow-but-real multi-question response (Gate 4 finding F1).
-constexpr std::chrono::seconds kInteractionSurveyCmdDeadlineWin{600};
-
-// The stable, well-known location of Windows PowerShell 5.1 -- the only
-// candidate probed (ADR-3002 "tool path probing"): probe_tool_path()
-// verifies it exists and is executable at call time rather than assuming a
-// hardcoded path is safe to exec unchecked.
-constexpr const char* kPowerShellPath =
-    "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
-#endif
 
 #if !defined(_WIN32)
 // A generous per-call wall-clock bound for the interaction dialog spawns.
@@ -254,52 +234,62 @@ CommandResult run_tool(std::vector<std::string> argv, bool merge_stderr = false)
 
 #ifdef _WIN32
 
+// A tray balloon from a hidden top-level window of this thread, taken down again after a few
+// seconds. The balloon stays for the shorter of kNotifyShow and what the call has left less the
+// form return margin (never below 0), while this thread pumps its messages: no timer. An icon the
+// shell did not accept shows nothing, and the answer says so.
 int platform_notify(yuzu::CommandContext& ctx, const std::string& title,
                     const std::string& message, const std::string& type) {
-    // Convert strings to wide
-    // wide conversion via the shared win_str.hpp helper (#1681). NOTE: to_wide uses an
-    // explicit length, so an embedded NUL in title/message is no longer truncated at
-    // conversion -- safe here only because wtitle/wmessage are consumed via c_str() by
-    // NUL-terminated Win32 APIs (MessageBoxW / Shell_NotifyIconW). A future length-aware
-    // consumer of operator-supplied text would need to strip/reject embedded NULs first.
     using yuzu::win::to_wide;
+    constexpr std::chrono::seconds kNotifyShow{5};
 
-    std::wstring wtitle = to_wide(title);
-    std::wstring wmessage = to_wide(message);
+    // to_wide keeps an embedded NUL; the buffers below are filled by wcsncpy_s, which stops at one.
+    const std::wstring wtitle = to_wide(title);
+    const std::wstring wmessage = to_wide(message);
 
-    // Create a hidden window for the notification
+    // A top-level window that is never shown: the shell wants a window to hang the icon on.
+    HWND window = CreateWindowExW(WS_EX_TOOLWINDOW, L"STATIC", L"", WS_POPUP, 0, 0, 0, 0, nullptr,
+                                  nullptr, GetModuleHandleW(nullptr), nullptr);
     NOTIFYICONDATAW nid{};
     nid.cbSize = sizeof(nid);
-    nid.hWnd = nullptr; // No window — use task tray
+    nid.hWnd = window;
     nid.uID = 1;
     nid.uFlags = NIF_INFO | NIF_ICON | NIF_TIP;
-    nid.dwInfoFlags = NIIF_NONE;
-
-    // Map type to icon
-    if (type == "warning") {
-        nid.dwInfoFlags = NIIF_WARNING;
-    } else if (type == "error") {
-        nid.dwInfoFlags = NIIF_ERROR;
-    } else {
-        nid.dwInfoFlags = NIIF_INFO;
-    }
-
+    nid.dwInfoFlags = type == "warning" ? NIIF_WARNING : type == "error" ? NIIF_ERROR : NIIF_INFO;
     wcsncpy_s(nid.szInfoTitle, wtitle.c_str(), _TRUNCATE);
     wcsncpy_s(nid.szInfo, wmessage.c_str(), _TRUNCATE);
     wcsncpy_s(nid.szTip, L"Yuzu Agent", _TRUNCATE);
-
-    // Load default application icon
     nid.hIcon = LoadIconW(nullptr, MAKEINTRESOURCEW(32516)); // IDI_INFORMATION
 
-    Shell_NotifyIconW(NIM_ADD, &nid);
-    Shell_NotifyIconW(NIM_MODIFY, &nid);
+    const bool added = window != nullptr && Shell_NotifyIconW(NIM_ADD, &nid) != FALSE;
+    if (added) {
+        const auto hold = yuzu::interaction::form_wait(kNotifyShow, ctx.time_left_ms());
+        const ULONGLONG end = GetTickCount64() + static_cast<ULONGLONG>(hold.count());
+        for (;;) {
+            MSG msg;
+            while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            const ULONGLONG now = GetTickCount64();
+            if (now >= end)
+                break;
+            MsgWaitForMultipleObjectsEx(0, nullptr, static_cast<DWORD>(end - now), QS_ALLINPUT,
+                                        MWMO_INPUTAVAILABLE);
+        }
+        // Best effort: a failed delete leaves the icon until the user points at it, and there is
+        // nothing more to do about it here.
+        Shell_NotifyIconW(NIM_DELETE, &nid);
+    }
+    if (window != nullptr)
+        DestroyWindow(window);
 
-    // Brief sleep so the notification is visible, then clean up
-    Sleep(100);
-    Shell_NotifyIconW(NIM_DELETE, &nid);
-
-    ctx.write_output("status|ok");
-    return 0;
+    const auto decision = yuzu::interaction::classify_notify_add(added);
+    if (decision.unavailable)
+        ctx.set_result_status(YUZU_RESULT_STATUS_UNAVAILABLE, YUZU_RESULT_COMPLETENESS_PARTIAL,
+                              "interaction:notify_icon_failed");
+    ctx.write_output(decision.output_line);
+    return decision.rc;
 }
 
 #elif defined(__APPLE__)
@@ -388,37 +378,38 @@ int platform_notify(yuzu::CommandContext& ctx, const std::string& /*title*/,
 
 #ifdef _WIN32
 
+/// Show `spec` for at most `fixed` (or what the call has left, less the margin), and report how it
+/// ended: the rows, the return code and the typed status come from the pure model.
+int run_form_call(yuzu::CommandContext& ctx, const yuzu::interaction::FormSpec& spec,
+                  std::chrono::seconds fixed) {
+    using namespace yuzu::interaction;
+    if (const auto refused = validate_form(spec)) {
+        ctx.write_output(*refused);
+        return 1;
+    }
+    const auto wait = form_wait(fixed, ctx.time_left_ms());
+    FormAnswers answers;
+    answers.end = FormEnd::timed_out; // a form with no time to show is a form that timed out
+    if (form_may_show(wait))
+        answers = show_form(spec, FormWait{wait, nullptr});
+    const CallOutcome outcome = call_outcome(spec, answers);
+    if (outcome.typed)
+        ctx.set_result_status(outcome.status, outcome.completeness, outcome.provenance);
+    for (const auto& row : outcome.rows)
+        ctx.write_output(row);
+    return outcome.rc;
+}
+
 int platform_message_box(yuzu::CommandContext& ctx, const std::string& title,
                          const std::string& message, const std::string& buttons) {
-    // wide conversion via the shared win_str.hpp helper (#1681). NOTE: to_wide uses an
-    // explicit length, so an embedded NUL in title/message is no longer truncated at
-    // conversion -- safe here only because wtitle/wmessage are consumed via c_str() by
-    // NUL-terminated Win32 APIs (MessageBoxW / Shell_NotifyIconW). A future length-aware
-    // consumer of operator-supplied text would need to strip/reject embedded NULs first.
-    using yuzu::win::to_wide;
-
-    UINT mb_type = MB_TOPMOST | MB_SETFOREGROUND;
-    if (buttons == "okcancel") {
-        mb_type |= MB_OKCANCEL;
-    } else if (buttons == "yesno") {
-        mb_type |= MB_YESNO;
-    } else {
-        mb_type |= MB_OK;
-    }
-
-    std::wstring wtitle = to_wide(title);
-    std::wstring wmessage = to_wide(message);
-
-    int result = MessageBoxW(nullptr, wmessage.c_str(), wtitle.c_str(), mb_type);
-
-    switch (result) {
-    case IDOK:     ctx.write_output("response|ok");     break;
-    case IDCANCEL: ctx.write_output("response|cancel"); break;
-    case IDYES:    ctx.write_output("response|yes");    break;
-    case IDNO:     ctx.write_output("response|no");     break;
-    default:       ctx.write_output("response|ok");     break;
-    }
-    return 0;
+    yuzu::interaction::FormSpec spec;
+    spec.kind = yuzu::interaction::FormKind::message;
+    spec.title = title;
+    spec.body = message;
+    spec.buttons = buttons == "okcancel" ? yuzu::interaction::FormButtons::ok_cancel
+                   : buttons == "yesno"  ? yuzu::interaction::FormButtons::yes_no
+                                         : yuzu::interaction::FormButtons::ok;
+    return run_form_call(ctx, spec, std::chrono::seconds{270});
 }
 
 #elif defined(__APPLE__)
@@ -574,67 +565,12 @@ int platform_message_box(yuzu::CommandContext& ctx, const std::string& /*title*/
 
 int platform_input(yuzu::CommandContext& ctx, const std::string& title,
                    const std::string& prompt, const std::string& default_value) {
-    // Use PowerShell to show an InputBox dialog via VB interaction
-    std::string safe_title = sanitize(title);
-    std::string safe_prompt = sanitize(prompt);
-    std::string safe_default = sanitize(default_value);
-
-    // PowerShell script using .NET VisualBasic.Interaction (available on all Windows)
-    std::string ps_script = std::format(
-        "Add-Type -AssemblyName Microsoft.VisualBasic; "
-        "$result = [Microsoft.VisualBasic.Interaction]::InputBox('{}', '{}', '{}'); "
-        "if ($result -eq $null -or $result -eq '') {{ Write-Output '##CANCELLED##' }} "
-        "else {{ Write-Output $result }}",
-        safe_prompt, safe_title, safe_default);
-
-    // interaction/input_windows#1 -- clean argv via the bounded runner instead
-    // of a raw _popen shell string; the script text itself remains a single
-    // argv element PowerShell interprets (ADR-3002 Decision 5: the outer
-    // invocation is now argv-clean, but the deepest interpreter intentionally
-    // invoked -- PowerShell -- still sets the rung, rung 3, same as before).
-    auto ps_path = yuzu::agent::probe_tool_path({kPowerShellPath});
-    if (ps_path.empty()) {
-        ctx.write_output("status|error|failed to launch PowerShell");
-        return 1;
-    }
-
-    auto res = yuzu::agent::run_bounded_subprocess(
-        {ps_path, "-NoProfile", "-NonInteractive", "-Command", ps_script},
-        yuzu::agent::SubprocessOptions{.deadline = kInteractionCmdDeadlineWin});
-
-    // Consolidated runner-failure/exit-code decision (classify_windows_dialog_
-    // capture, unit-tested): a killed-at-deadline dialog can still have
-    // tool_ran=true with empty or partial output (subprocess_runner.hpp's
-    // documented contract) -- without the timed_out check, empty output falls
-    // through to the "cancelled" branch below and silently misreports a
-    // timeout as a user cancel. The exit_code check closes the remaining gap:
-    // a ShowDialog()/InputBox() exception under a non-interactive session
-    // exits nonzero with empty output (its error text never reaches `output`
-    // -- merge_stderr defaults false), which previously fell through to
-    // "cancelled|true" as a fabricated user outcome. None of these three
-    // cases may be reinterpreted as a real dialog response, matching
-    // classify_input_capture's macOS/Linux contract.
-    auto decision = yuzu::interaction::classify_windows_dialog_capture(
-        res.tool_ran, res.timed_out, res.exit_code);
-    if (decision.is_failure) {
-        yuzu::agent::forward_runner_failure(ctx, res);
-        ctx.write_output(decision.output_line);
-        return decision.rc;
-    }
-
-    std::string output = std::move(res.output);
-    // Trim trailing whitespace
-    while (!output.empty() && (output.back() == '\n' || output.back() == '\r' ||
-                                output.back() == ' ')) {
-        output.pop_back();
-    }
-
-    if (output == "##CANCELLED##" || output.empty()) {
-        ctx.write_output("cancelled|true");
-    } else {
-        ctx.write_output(std::format("response|{}", output));
-    }
-    return 0;
+    yuzu::interaction::FormSpec spec;
+    spec.kind = yuzu::interaction::FormKind::input;
+    spec.title = title;
+    spec.body = prompt;
+    spec.default_value = default_value;
+    return run_form_call(ctx, spec, std::chrono::seconds{120});
 }
 
 #elif defined(__APPLE__)
@@ -817,145 +753,29 @@ std::vector<SurveyQuestion> parse_questions_json(std::string_view json) {
 
 #ifdef _WIN32
 
+/// The form of a survey: the same sanitised text every leg shows.
+yuzu::interaction::FormSpec survey_spec(const std::string& title,
+                                        const std::vector<SurveyQuestion>& questions) {
+    using namespace yuzu::interaction;
+    FormSpec spec;
+    spec.kind = FormKind::survey;
+    spec.title = title;
+    for (const auto& q : questions) {
+        FormQuestion form_question;
+        form_question.prompt = sanitize(q.prompt);
+        form_question.type = q.type == "yesno"    ? QuestionType::yesno
+                             : q.type == "choice" ? QuestionType::choice
+                                                  : QuestionType::text;
+        for (const auto& choice : q.choices)
+            form_question.choices.push_back(sanitize(choice));
+        spec.questions.push_back(std::move(form_question));
+    }
+    return spec;
+}
+
 int platform_survey(yuzu::CommandContext& ctx, const std::string& title,
                     const std::vector<SurveyQuestion>& questions) {
-    // Build a PowerShell script that creates a Windows.Forms dialog
-    std::string ps;
-    ps += "Add-Type -AssemblyName System.Windows.Forms; ";
-    ps += "$form = New-Object System.Windows.Forms.Form; ";
-    ps += std::format("$form.Text = '{}'; ", sanitize(title));
-    ps += "$form.Width = 450; $form.StartPosition = 'CenterScreen'; ";
-    ps += "$form.AutoSize = $true; $form.AutoSizeMode = 'GrowOnly'; ";
-    ps += "$form.FormBorderStyle = 'FixedDialog'; $form.MaximizeBox = $false; ";
-    ps += "$y = 10; $controls = @(); ";
-
-    for (size_t i = 0; i < questions.size(); ++i) {
-        const auto& q = questions[i];
-        std::string safe_prompt = sanitize(q.prompt);
-        std::string idx = std::to_string(i);
-
-        // Label
-        ps += std::format(
-            "$lbl{} = New-Object System.Windows.Forms.Label; "
-            "$lbl{}.Text = '{}'; $lbl{}.Location = New-Object System.Drawing.Point(10,$y); "
-            "$lbl{}.AutoSize = $true; $form.Controls.Add($lbl{}); $y += 22; ",
-            idx, idx, safe_prompt, idx, idx, idx);
-
-        if (q.type == "yesno") {
-            ps += std::format(
-                "$cb{} = New-Object System.Windows.Forms.CheckBox; "
-                "$cb{}.Text = 'Yes'; $cb{}.Location = New-Object System.Drawing.Point(10,$y); "
-                "$form.Controls.Add($cb{}); $controls += $cb{}; $y += 30; ",
-                idx, idx, idx, idx, idx);
-        } else if (q.type == "choice" && !q.choices.empty()) {
-            ps += std::format(
-                "$cmb{} = New-Object System.Windows.Forms.ComboBox; "
-                "$cmb{}.DropDownStyle = 'DropDownList'; "
-                "$cmb{}.Location = New-Object System.Drawing.Point(10,$y); "
-                "$cmb{}.Width = 400; ",
-                idx, idx, idx, idx);
-            for (const auto& ch : q.choices) {
-                ps += std::format("$cmb{}.Items.Add('{}') | Out-Null; ", idx, sanitize(ch));
-            }
-            ps += std::format(
-                "if($cmb{}.Items.Count -gt 0){{ $cmb{}.SelectedIndex = 0 }}; "
-                "$form.Controls.Add($cmb{}); $controls += $cmb{}; $y += 30; ",
-                idx, idx, idx, idx);
-        } else {
-            // text
-            ps += std::format(
-                "$txt{} = New-Object System.Windows.Forms.TextBox; "
-                "$txt{}.Location = New-Object System.Drawing.Point(10,$y); "
-                "$txt{}.Width = 400; "
-                "$form.Controls.Add($txt{}); $controls += $txt{}; $y += 30; ",
-                idx, idx, idx, idx, idx);
-        }
-    }
-
-    // OK/Cancel buttons
-    ps += "$y += 10; ";
-    ps += "$ok = New-Object System.Windows.Forms.Button; $ok.Text = 'OK'; ";
-    ps += "$ok.Location = New-Object System.Drawing.Point(250,$y); ";
-    ps += "$ok.DialogResult = [System.Windows.Forms.DialogResult]::OK; ";
-    ps += "$form.Controls.Add($ok); $form.AcceptButton = $ok; ";
-    ps += "$cancel = New-Object System.Windows.Forms.Button; $cancel.Text = 'Cancel'; ";
-    ps += "$cancel.Location = New-Object System.Drawing.Point(340,$y); ";
-    ps += "$cancel.DialogResult = [System.Windows.Forms.DialogResult]::Cancel; ";
-    ps += "$form.Controls.Add($cancel); $form.CancelButton = $cancel; ";
-    ps += "$form.TopMost = $true; ";
-    ps += "$result = $form.ShowDialog(); ";
-    ps += "if($result -eq [System.Windows.Forms.DialogResult]::Cancel){ ";
-    ps += "  Write-Output '##CANCELLED##'; exit; } ";
-
-    // Collect results
-    ps += "foreach($c in $controls){ ";
-    ps += "  if($c -is [System.Windows.Forms.CheckBox]){ ";
-    ps += "    if($c.Checked){ Write-Output 'yes' } else { Write-Output 'no' } ";
-    ps += "  } elseif($c -is [System.Windows.Forms.ComboBox]){ ";
-    ps += "    Write-Output $c.SelectedItem ";
-    ps += "  } else { Write-Output $c.Text } ";
-    ps += "} ";
-
-    // interaction/survey_windows#1 -- clean argv via the bounded runner
-    // instead of a raw _popen shell string; the script text itself remains a
-    // single argv element PowerShell interprets (ADR-3002 Decision 5: the
-    // outer invocation is now argv-clean, but the deepest interpreter
-    // intentionally invoked -- PowerShell -- still sets the rung, rung 3,
-    // same as before).
-    auto ps_path = yuzu::agent::probe_tool_path({kPowerShellPath});
-    if (ps_path.empty()) {
-        ctx.write_output("status|error|failed to launch PowerShell");
-        return 1;
-    }
-
-    auto res = yuzu::agent::run_bounded_subprocess(
-        {ps_path, "-NoProfile", "-NonInteractive", "-Command", ps},
-        yuzu::agent::SubprocessOptions{.deadline = kInteractionSurveyCmdDeadlineWin});
-
-    // Consolidated runner-failure/exit-code decision (classify_windows_dialog_
-    // capture, unit-tested): a killed-at-deadline dialog can still have
-    // tool_ran=true with empty or partial output (subprocess_runner.hpp's
-    // documented contract). Without the timed_out check, empty output falls
-    // through to the answer-parse loop below and reports "cancelled|false" +
-    // "question_count|N" with zero answer_ lines -- reading to a caller as
-    // "survey completed, nothing answered" rather than the honest truth that
-    // the dialog never delivered a result. The exit_code check closes the
-    // remaining gap: a WinForms exception under a non-interactive session
-    // (tool_ran=true, not timed out, nonzero exit, empty output) previously
-    // hit that same fabricated-completion branch.
-    auto decision = yuzu::interaction::classify_windows_dialog_capture(
-        res.tool_ran, res.timed_out, res.exit_code);
-    if (decision.is_failure) {
-        yuzu::agent::forward_runner_failure(ctx, res);
-        ctx.write_output(decision.output_line);
-        return decision.rc;
-    }
-
-    std::string output = std::move(res.output);
-    // Trim trailing whitespace
-    while (!output.empty() && (output.back() == '\n' || output.back() == '\r' ||
-                                output.back() == ' ')) {
-        output.pop_back();
-    }
-
-    if (output == "##CANCELLED##") {
-        ctx.write_output("cancelled|true");
-        return 0;
-    }
-
-    // Parse line-by-line responses
-    ctx.write_output("cancelled|false");
-    std::istringstream iss(output);
-    std::string line;
-    size_t qi = 0;
-    while (std::getline(iss, line) && qi < questions.size()) {
-        while (!line.empty() && (line.back() == '\r' || line.back() == '\n'))
-            line.pop_back();
-        ctx.write_output(std::format("answer_{}|{}", qi, line));
-        ++qi;
-    }
-    ctx.write_output(std::format("question_count|{}", questions.size()));
-    return 0;
+    return run_form_call(ctx, survey_spec(title, questions), std::chrono::seconds{600});
 }
 
 #elif defined(__APPLE__)
@@ -1254,58 +1074,163 @@ int platform_survey(yuzu::CommandContext& ctx, const std::string& /*title*/,
 // running as a root LaunchDaemon (docs/agent-privilege-model.md); the code
 // explicitly detects and reports that ("no reachable GUI session" /
 // "not_reachable"), so those 4 legs are CONSTRAINED rather than SUPPORTED.
-// windows: notify/message_box are native Win32 (Shell_NotifyIconW /
-// MessageBoxW, rung 1); input/survey spawn powershell.exe via
-// run_bounded_subprocess with clean argv (rung 3 -- an interpreter payload,
-// same principle as osascript; ADR-3002 Decision 5 -- the outer invocation
-// is argv-clean, but PowerShell interpreting its own -Command script is
-// still the deepest interpreter intentionally invoked, so the rung is
-// unchanged from the prior popen-based mechanism).
+// windows: all four run in the signed-in user's session, in the user-session
+// helper, reached through the agent's user-session bridge. message_box,
+// input and survey are one native Win32 form (interaction_form_win.cpp) and
+// notify is Shell_NotifyIconW: no interpreter and no subprocess, rung 1.
+// survey_result and survey_cancel are answered by the agent core from its
+// store on Windows; on Linux and macOS they are planned with the bridge.
 // set_dnd is a pure in-process KV-store write on every OS (rung 1).
+constexpr const char* kWindowsSessionNote =
+    "runs in the signed-in user's session; not_reachable when nobody is signed in or the "
+    "installer task is absent";
+constexpr const char* kWindowsNotifyNote =
+    "runs in the signed-in user's session; not_reachable when nobody is signed in or the "
+    "installer task is absent; can be suppressed by the user's notification settings";
+
 const YuzuActionDescriptor kActionDescriptors[] = {
     {"notify",
      /* linux   = */ {YUZU_SUPPORT_SUPPORTED, 2, "notify_send", nullptr},
      /* macos   = */
      {YUZU_SUPPORT_CONSTRAINED, 3, "osascript",
       "no reachable GUI session under a headless/root LaunchDaemon"},
-     /* windows = */ {YUZU_SUPPORT_SUPPORTED, 1, "shell_notifyicon", nullptr}},
+     /* windows = */
+     {YUZU_SUPPORT_SUPPORTED, 1, "user_session_bridge+shell_notifyicon", kWindowsNotifyNote}},
     {"message_box",
      /* linux   = */ {YUZU_SUPPORT_SUPPORTED, 2, "zenity", nullptr},
      /* macos   = */
      {YUZU_SUPPORT_CONSTRAINED, 3, "osascript",
       "no reachable GUI session under a headless/root LaunchDaemon"},
-     /* windows = */ {YUZU_SUPPORT_SUPPORTED, 1, "messageboxw", nullptr}},
+     /* windows = */
+     {YUZU_SUPPORT_SUPPORTED, 1, "user_session_bridge+native_form", kWindowsSessionNote}},
     {"input",
      /* linux   = */ {YUZU_SUPPORT_SUPPORTED, 2, "zenity", nullptr},
      /* macos   = */
      {YUZU_SUPPORT_CONSTRAINED, 3, "osascript",
       "no reachable GUI session under a headless/root LaunchDaemon"},
-     /* windows = */ {YUZU_SUPPORT_SUPPORTED, 3, "powershell_inputbox", nullptr}},
+     /* windows = */
+     {YUZU_SUPPORT_SUPPORTED, 1, "user_session_bridge+native_form", kWindowsSessionNote}},
     {"survey",
      /* linux   = */ {YUZU_SUPPORT_SUPPORTED, 2, "zenity", nullptr},
      /* macos   = */
      {YUZU_SUPPORT_CONSTRAINED, 3, "osascript",
       "no reachable GUI session under a headless/root LaunchDaemon"},
-     /* windows = */ {YUZU_SUPPORT_SUPPORTED, 3, "powershell_winforms", nullptr}},
+     /* windows = */
+     {YUZU_SUPPORT_SUPPORTED, 1, "user_session_bridge+native_form", kWindowsSessionNote}},
     {"set_dnd",
      /* linux   = */ {YUZU_SUPPORT_SUPPORTED, 1, "local_kv_store", nullptr},
      /* macos   = */ {YUZU_SUPPORT_SUPPORTED, 1, "local_kv_store", nullptr},
      /* windows = */ {YUZU_SUPPORT_SUPPORTED, 1, "local_kv_store", nullptr}},
+    {"survey_result",
+     /* linux   = */ {YUZU_SUPPORT_PLANNED, 1, "user_session_bridge", nullptr},
+     /* macos   = */ {YUZU_SUPPORT_PLANNED, 1, "user_session_bridge", nullptr},
+     /* windows = */ {YUZU_SUPPORT_SUPPORTED, 1, "agent_store", nullptr}},
+    {"survey_cancel",
+     /* linux   = */ {YUZU_SUPPORT_PLANNED, 1, "user_session_bridge", nullptr},
+     /* macos   = */ {YUZU_SUPPORT_PLANNED, 1, "user_session_bridge", nullptr},
+     /* windows = */ {YUZU_SUPPORT_SUPPORTED, 1, "agent_store", nullptr}},
 };
+
+// ── Session bridge declarations (ABI v5) ────────────────────────────────────
+//
+// Never #ifdef'd on the target OS: os_mask says where each entry applies. On Windows the four
+// dialog actions run in the user's session, in the helper, never in the agent daemon; a survey may
+// be answered later, by the `survey` collector, which the core serves through survey_result and
+// survey_cancel. Linux and macOS declare nothing yet, so their legs are untouched. The longest one
+// call may take is each action's form time (270 s, 120 s, 600 s) with room to return the answer.
+// do-not-disturb is read from storage in the helper, so a change made in the daemon is seen there.
+
+constexpr std::uint32_t kWindowsOnly = YUZU_SESSION_OS_WINDOWS;
+
+int survey_collect(YuzuPluginContext* plugin, YuzuStreamContext* stream, const YuzuParam* params,
+                   size_t count);
+
+const YuzuSessionAction kSessionActions[] = {
+    {"notify", kWindowsOnly, 30, nullptr},
+    {"message_box", kWindowsOnly, 300, nullptr},
+    {"input", kWindowsOnly, 150, nullptr},
+    {"survey", kWindowsOnly, 630, "survey"},
+};
+
+const YuzuSessionCollector kSessionCollectors[] = {
+    {"survey", kWindowsOnly, &survey_collect, "survey_result", "survey_cancel"},
+};
+
+const char* const kSessionStorageKeys[] = {"dnd_enabled", "dnd_expires_at", nullptr};
+
+// ── Do not disturb ──────────────────────────────────────────────────────────
+
+/// Read from storage on every call, not cached, so a toggle made in the daemon reaches a helper
+/// that is already running. set_dnd is the only writer.
+bool is_dnd_active(yuzu::PluginContext storage) {
+    const auto now = std::chrono::duration_cast<std::chrono::seconds>(
+                         std::chrono::system_clock::now().time_since_epoch())
+                         .count();
+    return yuzu::interaction::dnd_active(storage.storage_get("dnd_enabled"),
+                                         storage.storage_get("dnd_expires_at"), now);
+}
+
+// ── The survey collector ────────────────────────────────────────────────────
+
+/// An answer-later survey, on the helper's worker thread for one user: shown as the same form a
+/// call shows, for as long as the answer window lasts (the daemon's cancel closes it sooner).
+/// Rows it emits are the rows of a call. It returns YUZU_COLLECT_DONE for an answer,
+/// YUZU_COLLECT_DECLINED when the user closed it, YUZU_COLLECT_SUPPRESSED when nothing was shown
+/// and nothing will be, and YUZU_COLLECT_RETRY otherwise (the daemon shows it again).
+int survey_collect(YuzuPluginContext* plugin, YuzuStreamContext* stream, const YuzuParam* params,
+                   size_t count) {
+#ifdef _WIN32
+    try {
+        yuzu::StreamContext rows{stream};
+        if (is_dnd_active(yuzu::PluginContext{plugin})) {
+            rows.emit("status|suppressed|do not disturb is active");
+            return YUZU_COLLECT_SUPPRESSED;
+        }
+        const yuzu::Params wanted{std::span<const YuzuParam>{params, count}};
+        const std::string title = sanitize(wanted.get("title"));
+        const auto spec = survey_spec(title, parse_questions_json(wanted.get("questions")));
+        if (const auto refused = yuzu::interaction::validate_form(spec)) {
+            rows.emit(*refused);
+            return YUZU_COLLECT_SUPPRESSED; // nothing was shown, and a retry would be refused the same
+        }
+        // For as long as the window lasts, and a little more as a backstop: the daemon's cancel is
+        // what normally ends it.
+        const auto now = std::chrono::duration_cast<std::chrono::seconds>(
+                             std::chrono::system_clock::now().time_since_epoch())
+                             .count();
+        const std::chrono::milliseconds backstop{
+            (std::max<std::int64_t>)(0, rows.expires_at() - now) * 1000 + 30'000};
+        const auto answers =
+            yuzu::interaction::show_form(spec, yuzu::interaction::FormWait{backstop, stream});
+        for (const auto& row : yuzu::interaction::call_outcome(spec, answers).rows)
+            rows.emit(row);
+        return yuzu::interaction::collect_code(answers.end);
+    } catch (...) { // nothing may unwind through the plugin ABI
+        return YUZU_COLLECT_RETRY;
+    }
+#else
+    (void)plugin;
+    (void)stream;
+    (void)params;
+    (void)count;
+    return YUZU_COLLECT_RETRY; // declared for Windows only: the host never runs it elsewhere
+#endif
+}
 
 } // namespace
 
 class InteractionPlugin final : public yuzu::Plugin {
 public:
     std::string_view name() const noexcept override { return "interaction"; }
-    std::string_view version() const noexcept override { return "0.3.0"; }
+    std::string_view version() const noexcept override { return "0.4.0"; }
     std::string_view description() const noexcept override {
         return "Desktop user interaction — notifications, message boxes, input dialogs, surveys, DND";
     }
 
     const char* const* actions() const noexcept override {
-        static const char* acts[] = {
-            "notify", "message_box", "input", "survey", "set_dnd", nullptr};
+        static const char* acts[] = {"notify",        "message_box",   "input",
+                                     "survey",        "set_dnd",       "survey_result",
+                                     "survey_cancel", nullptr};
         return acts;
     }
 
@@ -1316,24 +1241,30 @@ public:
         return sizeof(kActionDescriptors) / sizeof(kActionDescriptors[0]);
     }
 
+    const YuzuSessionAction* session_actions() const noexcept override { return kSessionActions; }
+    size_t session_action_count() const noexcept override {
+        return sizeof(kSessionActions) / sizeof(kSessionActions[0]);
+    }
+    const YuzuSessionCollector* session_collectors() const noexcept override {
+        return kSessionCollectors;
+    }
+    size_t session_collector_count() const noexcept override {
+        return sizeof(kSessionCollectors) / sizeof(kSessionCollectors[0]);
+    }
+    const char* const* session_storage_keys() const noexcept override {
+        return kSessionStorageKeys;
+    }
+
     yuzu::Result<void> init(yuzu::PluginContext& ctx) override {
         plugin_ctx_ = ctx.raw();
-        // Restore DND state from KV store
-        yuzu::PluginContext wrap{plugin_ctx_};
-        auto dnd_val = wrap.storage_get("dnd_enabled");
-        if (dnd_val == "true") {
-            dnd_enabled_ = true;
-            auto exp_str = wrap.storage_get("dnd_expires_at");
-            if (!exp_str.empty()) {
-                int64_t exp = 0;
-                std::from_chars(exp_str.data(), exp_str.data() + exp_str.size(), exp);
-                dnd_expires_at_ = exp;
-            }
-        }
         return {};
     }
 
-    void shutdown(yuzu::PluginContext& /*ctx*/) noexcept override {}
+    void shutdown(yuzu::PluginContext& /*ctx*/) noexcept override {
+#ifdef _WIN32
+        yuzu::interaction::release_form_resources();
+#endif
+    }
 
     int execute(yuzu::CommandContext& ctx, std::string_view action,
                 yuzu::Params params) override {
@@ -1347,6 +1278,12 @@ public:
             return do_survey(ctx, params);
         if (action == "set_dnd")
             return do_set_dnd(ctx, params);
+        if (action == "survey_result" || action == "survey_cancel") {
+            // The agent core answers these from its store. They reach the plugin only where the
+            // core did not take them: an OS with no answer-later survey.
+            ctx.write_output("status|error|answer-later surveys are not available on this OS");
+            return 1;
+        }
 
         ctx.write_output(std::format("status|error|unknown action: {}", action));
         return 1;
@@ -1355,7 +1292,7 @@ public:
 private:
     int do_notify(yuzu::CommandContext& ctx, yuzu::Params params) {
         // Check DND — suppress notifications when active
-        if (is_dnd_active()) {
+        if (is_dnd_active(yuzu::PluginContext{plugin_ctx_})) {
             ctx.write_output("status|suppressed|do not disturb is active");
             return 0;
         }
@@ -1408,8 +1345,15 @@ private:
     }
 
     int do_survey(yuzu::CommandContext& ctx, yuzu::Params params) {
+        // An answer window is the agent core's to serve, where it can: a survey that reaches the
+        // plugin with one is on an OS that cannot defer it, and says so rather than asking now.
+        if (params.has("answer_window_minutes")) {
+            ctx.write_output("status|error|answer-later surveys are not available on this OS");
+            return 1;
+        }
+
         // Check DND
-        if (is_dnd_active()) {
+        if (is_dnd_active(yuzu::PluginContext{plugin_ctx_})) {
             ctx.write_output("status|suppressed|do not disturb is active");
             return 0;
         }
@@ -1441,61 +1385,31 @@ private:
                             duration_minutes);
         }
 
-        dnd_enabled_ = enabled;
-
+        std::int64_t expires_at = 0; // epoch seconds, 0 = indefinite
         if (enabled && duration_minutes > 0) {
             auto now = std::chrono::duration_cast<std::chrono::seconds>(
                            std::chrono::system_clock::now().time_since_epoch())
                            .count();
-            dnd_expires_at_ = now + (static_cast<int64_t>(duration_minutes) * 60);
-        } else {
-            dnd_expires_at_ = 0;
+            expires_at = now + (static_cast<int64_t>(duration_minutes) * 60);
         }
 
-        // Persist to KV store
+        // Persist to KV store: the only copy. Every reader asks storage, so nothing is cached here.
         if (plugin_ctx_) {
             yuzu::PluginContext wrap{plugin_ctx_};
             wrap.storage_set("dnd_enabled", enabled ? "true" : "false");
-            wrap.storage_set("dnd_expires_at", std::to_string(dnd_expires_at_));
+            wrap.storage_set("dnd_expires_at", std::to_string(expires_at));
         }
 
         ctx.write_output(std::format("dnd_enabled|{}", enabled ? "true" : "false"));
         if (enabled && duration_minutes > 0) {
             ctx.write_output(std::format("dnd_duration_minutes|{}", duration_minutes));
-            ctx.write_output(std::format("dnd_expires_at|{}", dnd_expires_at_));
+            ctx.write_output(std::format("dnd_expires_at|{}", expires_at));
         }
         ctx.write_output("status|ok");
         return 0;
     }
 
-    // ── DND state ────────────────────────────────────────────────────────────
-
-    bool is_dnd_active() const {
-        if (!dnd_enabled_) return false;
-        if (dnd_expires_at_ > 0) {
-            auto now = std::chrono::duration_cast<std::chrono::seconds>(
-                           std::chrono::system_clock::now().time_since_epoch())
-                           .count();
-            if (now >= dnd_expires_at_) {
-                // DND has expired — clear it
-                // const_cast because we need to update state in a const method;
-                // this is safe as the agent serializes execute() calls per command.
-                const_cast<InteractionPlugin*>(this)->dnd_enabled_ = false;
-                const_cast<InteractionPlugin*>(this)->dnd_expires_at_ = 0;
-                if (plugin_ctx_) {
-                    yuzu::PluginContext wrap{const_cast<InteractionPlugin*>(this)->plugin_ctx_};
-                    wrap.storage_set("dnd_enabled", "false");
-                    wrap.storage_set("dnd_expires_at", "0");
-                }
-                return false;
-            }
-        }
-        return true;
-    }
-
     YuzuPluginContext* plugin_ctx_{nullptr};
-    bool dnd_enabled_{false};
-    int64_t dnd_expires_at_{0};  // epoch seconds, 0 = indefinite
 };
 
 YUZU_PLUGIN_EXPORT(InteractionPlugin)

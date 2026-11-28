@@ -11,6 +11,7 @@
 #include <yuzu/plugin.h>
 
 #include <chrono>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -44,5 +45,15 @@ struct HelperExit {
 /// must outlive the returned workers.
 [[nodiscard]] YUZU_EXPORT HelperExit run_session_helper(HelperChannel& channel,
                                                         const HelperTimes& times);
+
+#ifdef _WIN32
+/// The whole of the Windows helper process (yuzu-session-helper.exe): open the pipe the daemon made
+/// (its name is `pipe_suffix`), check that it is the daemon's, and serve it with run_session_helper()
+/// until the loop ends. Returns the process exit code. When workers are still running at the end (a
+/// form on screen, a wedged plugin call) it ends the process itself and does not return. Defined in
+/// session_bridge_win.cpp.
+[[nodiscard]] YUZU_EXPORT int run_windows_session_helper(std::string_view pipe_suffix,
+                                                         std::chrono::seconds idle);
+#endif
 
 } // namespace yuzu::agent

@@ -11,3 +11,17 @@
   until the window ends, and answers by `stream_id` or by the request's command id. The record keeps
   a delivery trail (shown, shown again, closed and why) that is written before a form is shown, and
   is purged 30 days after the window ends behind a clock guard.
+- **Windows backend of the user-session bridge (agent).** The agent reaches a signed-in user through a
+  helper program, `yuzu-session-helper.exe`, that a scheduled task the installer registers starts in
+  that user's session (`yuzu-agent --register-session-task` and `--unregister-session-task` do the
+  registering and removing). The agent names the user from the Terminal Services session list and the
+  account database, with the registry's logged-on-user record as a fallback, and a signed-in user it
+  cannot identify is reported as not reachable, never left out. The two ends talk over a private named
+  pipe the agent creates, readable and writable only by the agent and that one user, in the session the
+  task was started for; the helper checks that the pipe is the agent's before it serves it.
+- **Native forms for message boxes, inputs and surveys (Windows).** The three dialogs are one native
+  window shown in the user's session: always on top without taking the keyboard, laid out for the
+  monitor's DPI, with Tab, Enter and Esc as in any dialog, a scroll bar when the form is taller than the
+  screen, and a close that is reported as a decline. It closes when its time is up, when the agent
+  withdraws it, or when the user signs out. A survey holds up to 20 questions with up to 32 choices each,
+  and an answer is cut at 500 characters (1,024 for an input).

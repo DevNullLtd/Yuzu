@@ -123,11 +123,18 @@ class YUZU_EXPORT SessionRouter {
 public:
     virtual ~SessionRouter() = default;
     [[nodiscard]] virtual RouteReply route(const RouteRequest& request) = 0;
+    /// The operating system says a session changed (a sign-in, a sign-out, an unlock): look at the
+    /// deadlines again. Safe from any thread; the default does nothing.
+    virtual void poke() noexcept {}
 };
 
 /// The process-wide router the daemon hands session actions to. Null: they answer not_reachable.
 YUZU_EXPORT void set_session_router(SessionRouter* router) noexcept;
 [[nodiscard]] YUZU_EXPORT SessionRouter* session_router() noexcept;
+
+/// Poke the process-wide router, if there is one. For the service control handler, which calls it
+/// from the SCM's thread while the agent is alive (service_win.cpp holds the agent's lock).
+YUZU_EXPORT void poke_session_bridge() noexcept;
 
 /// This platform's backend, or null when it has none.
 [[nodiscard]] std::unique_ptr<SessionBackend> make_platform_session_backend();
@@ -180,8 +187,8 @@ public:
     /// route() still running returns not_reachable, so the object must outlive it.
     void stop() noexcept;
 
-    /// Look at the deadlines again now: the clock has moved.
-    void poke() noexcept;
+    /// Look at the deadlines again now: the clock has moved, or a session has changed.
+    void poke() noexcept override;
 
 private:
     struct Impl;
