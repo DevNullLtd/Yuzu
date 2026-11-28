@@ -9289,21 +9289,13 @@ tests:
         exp_alerts:
           - exp_labels: {job: yuzu, mechanism: file, os: windows, severity: warning}
             exp_annotations:
-              summary: "SparkEngine file mechanism missing on some windows agents in job yuzu (last computed fleet count 1)"
+              summary: "SparkEngine file mechanism missing on some windows agents in job yuzu (fleet count 1)"
               description: >-
-                Check the windows agent logs for a File mechanism start failure, a failed registration, or a File
-                worker with three consecutive failed passes and none successful since. The alert names no endpoint;
-                the runbook lists the log lines. A start or registration failure is not retried: fix the cause, then
-                restart the agent. A File worker episode clears once a pass succeeds. Guardian does not enforce
-                through Spark in production (prefer_spark is off), so legacy detection is unaffected by this.
-                Meaning: in job yuzu, agents reporting SparkEngine running outnumber those listing the file
-                mechanism by 1, summed across core replicas, and the figure stayed above 0 across 10 minutes of
-                evaluations. That is not proof that any one endpoint was affected that long, and neither these
-                series nor yuzu_fleet_spark_unsupported can attribute the shortfall to a cause. A resolved alert is
-                not proof of a repair: a restart of the server, even with only one server, can reset the 10 minute
-                hold or resolve a firing alert, because agents report back one at a time; it fires again after the
-                hold once the affected agent reports, if it still lacks the mechanism. Windows only. The inputs are
-                agent-self-reported, hence a warning. Other limits are in the runbook.
+                The fleet count is agents reporting SparkEngine running but not listing the file mechanism. No
+                endpoint is named: check the windows agent logs (the runbook lists the log lines and the limits).
+                Legacy Guardian detection is unaffected (prefer_spark is off). A resolved alert is not proof of
+                repair: a server restart, even with only one server, can reset the 10 minute hold or resolve the
+                alert.
               runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/guaranteed-state.md#diagnosing-an-inert-file-worker-or-registry-sweeper-windows"
 
   # CASE SM15b -- isolation (and the rendered annotations, verbatim): only the Registry count is short.
@@ -9333,23 +9325,13 @@ tests:
         exp_alerts:
           - exp_labels: {job: yuzu, mechanism: registry, os: windows, severity: warning}
             exp_annotations:
-              summary: "SparkEngine registry mechanism missing on some windows agents in job yuzu (last computed fleet count 1)"
+              summary: "SparkEngine registry mechanism missing on some windows agents in job yuzu (fleet count 1)"
               description: >-
-                Check the windows agent logs for a Registry mechanism start failure, a failed registration, or a
-                Registry sweeper with three consecutive failed passes and none successful since. The alert names no
-                endpoint; the runbook lists the log lines. A start or registration failure is not retried: fix the
-                cause, then restart the agent. A Registry sweeper episode clears once a pass succeeds. Guardian does
-                not enforce through Spark in production (prefer_spark is off), so legacy detection is unaffected by
-                this. While the Registry sweeper is failing, each already armed watch can report at most one further
-                change until a sweep pass re-arms it. Meaning: in job yuzu, agents reporting SparkEngine running
-                outnumber those listing the registry mechanism by 1, summed across core replicas, and the figure
-                stayed above 0 across 10 minutes of evaluations. That is not proof that any one endpoint was
-                affected that long, and neither these series nor yuzu_fleet_spark_unsupported can attribute the
-                shortfall to a cause. A resolved alert is not proof of a repair: a restart of the server, even with
-                only one server, can reset the 10 minute hold or resolve a firing alert, because agents report back
-                one at a time; it fires again after the hold once the affected agent reports, if it still lacks the
-                mechanism. Windows only. The inputs are agent-self-reported, hence a warning. Other limits are in
-                the runbook.
+                The fleet count is agents reporting SparkEngine running but not listing the registry mechanism. No
+                endpoint is named: check the windows agent logs (the runbook lists the log lines and the limits).
+                Legacy Guardian detection is unaffected (prefer_spark is off). A resolved alert is not proof of
+                repair: a server restart, even with only one server, can reset the 10 minute hold or resolve the
+                alert.
               runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/guaranteed-state.md#diagnosing-an-inert-file-worker-or-registry-sweeper-windows"
 
   # CASE SM16 -- cross OS: Windows healthy; Linux agents list only service and macOS agents list no

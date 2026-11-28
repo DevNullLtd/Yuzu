@@ -7876,12 +7876,12 @@ groups:
   #    restarts `for:` (SM9). last_over_time over a subquery with a 1m step carries the last
   #    COMPUTED value across such a gap, for under 5 minutes. A computed 0 replaces the carried
   #    value at the next step, so recovery is not held back by the window (SM5).
-  #  - It does NOT bridge a partial gap: a failed scrape or restart of one replica leaves the
-  #    others' sum, which is a computed value and can be 0, restarting `for:` (SM21).
-  #  - A server restart, even with only one server, can do the same: the counts are rebuilt as
-  #    agents report back one at a time, so healthy agents counted first compute a 0, which
-  #    resolves a firing alert (SM23a) or resets the hold (SM23b). The alert fires again after
-  #    the hold once the affected agent reports. An accepted limit of this query.
+  #  - It does NOT bridge a partial gap, because what is left still computes and can be 0. A
+  #    failed scrape or restart of one replica can therefore restart `for:` (SM21). After a
+  #    server restart, even with only one server, the counts rebuild as agents report back one
+  #    at a time, so healthy agents counted first compute a 0 that resolves a firing alert
+  #    (SM23a) or resets the hold (SM23b); it fires again after the hold once the affected agent
+  #    reports. An accepted limit of this query.
   #  - The 1m subquery step samples the deficit once a minute whatever the rule interval is, so a
   #    change shorter than that can be missed, or read as lasting the whole minute.
   #  - `sum by (job, os)` drops `instance`: a failover in which the affected agent stays counted
@@ -7908,23 +7908,13 @@ groups:
           severity: warning
           mechanism: file
         annotations:
-          summary: "SparkEngine file mechanism missing on some {{ $labels.os }} agents in job {{ $labels.job }} (last computed fleet count {{ $value }})"
+          summary: "SparkEngine file mechanism missing on some {{ $labels.os }} agents in job {{ $labels.job }} (fleet count {{ $value }})"
           description: >-
-            Check the {{ $labels.os }} agent logs for a File mechanism start failure, a failed
-            registration, or a File worker with three consecutive failed passes and none successful
-            since. The alert names no endpoint; the runbook lists the log lines. A start or
-            registration failure is not retried: fix the cause, then restart the agent. A File
-            worker episode clears once a pass succeeds. Guardian does not enforce through Spark in
-            production (prefer_spark is off), so legacy detection is unaffected by this. Meaning: in
-            job {{ $labels.job }}, agents reporting SparkEngine running outnumber those listing the
-            file mechanism by {{ $value }}, summed across core replicas, and the figure stayed above
-            0 across 10 minutes of evaluations. That is not proof that any one endpoint was affected
-            that long, and neither these series nor yuzu_fleet_spark_unsupported can attribute the
-            shortfall to a cause. A resolved alert is not proof of a repair: a restart of the
-            server, even with only one server, can reset the 10 minute hold or resolve a firing
-            alert, because agents report back one at a time; it fires again after the hold once the
-            affected agent reports, if it still lacks the mechanism. Windows only. The inputs are
-            agent-self-reported, hence a warning. Other limits are in the runbook.
+            The fleet count is agents reporting SparkEngine running but not listing the file
+            mechanism. No endpoint is named: check the {{ $labels.os }} agent logs (the runbook
+            lists the log lines and the limits). Legacy Guardian detection is unaffected
+            (prefer_spark is off). A resolved alert is not proof of repair: a server restart, even
+            with only one server, can reset the 10 minute hold or resolve the alert.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/guaranteed-state.md#diagnosing-an-inert-file-worker-or-registry-sweeper-windows"
       - alert: YuzuSparkRegistryMechanismInert
         expr: |
@@ -7940,25 +7930,13 @@ groups:
           severity: warning
           mechanism: registry
         annotations:
-          summary: "SparkEngine registry mechanism missing on some {{ $labels.os }} agents in job {{ $labels.job }} (last computed fleet count {{ $value }})"
+          summary: "SparkEngine registry mechanism missing on some {{ $labels.os }} agents in job {{ $labels.job }} (fleet count {{ $value }})"
           description: >-
-            Check the {{ $labels.os }} agent logs for a Registry mechanism start failure, a failed
-            registration, or a Registry sweeper with three consecutive failed passes and none
-            successful since. The alert names no endpoint; the runbook lists the log lines. A start
-            or registration failure is not retried: fix the cause, then restart the agent. A
-            Registry sweeper episode clears once a pass succeeds. Guardian does not enforce through
-            Spark in production (prefer_spark is off), so legacy detection is unaffected by this.
-            While the Registry sweeper is failing, each already armed watch can report at most one
-            further change until a sweep pass re-arms it. Meaning: in job {{ $labels.job }}, agents
-            reporting SparkEngine running outnumber those listing the registry mechanism by
-            {{ $value }}, summed across core replicas, and the figure stayed above 0 across 10
-            minutes of evaluations. That is not proof that any one endpoint was affected that long,
-            and neither these series nor yuzu_fleet_spark_unsupported can attribute the shortfall to
-            a cause. A resolved alert is not proof of a repair: a restart of the server, even with
-            only one server, can reset the 10 minute hold or resolve a firing alert, because agents
-            report back one at a time; it fires again after the hold once the affected agent
-            reports, if it still lacks the mechanism. Windows only. The inputs are
-            agent-self-reported, hence a warning. Other limits are in the runbook.
+            The fleet count is agents reporting SparkEngine running but not listing the registry
+            mechanism. No endpoint is named: check the {{ $labels.os }} agent logs (the runbook
+            lists the log lines and the limits). Legacy Guardian detection is unaffected
+            (prefer_spark is off). A resolved alert is not proof of repair: a server restart, even
+            with only one server, can reset the 10 minute hold or resolve the alert.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/guaranteed-state.md#diagnosing-an-inert-file-worker-or-registry-sweeper-windows"
 
   # ── yuzu-guardian-journal - DISABLED, and not only because the journal is inert ──
