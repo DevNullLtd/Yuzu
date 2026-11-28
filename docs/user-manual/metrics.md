@@ -2341,12 +2341,15 @@ until the reporting agent restarts — the shipped **counter** alert templates
 (disabled until rung 2) use `increase(...[15m]) > 0` instead. `_unsupported` (F7,
 #2298 rung 2) is the other gauge exception: a **live current gauge**, not a
 counter - it can legally decrease, so it must never be alerted on with
-`increase()`/latching logic; see its own row below. Two rules ship
-**active** today: `YuzuSparkBootFailed` on `_failed` (a per-sweep state gauge,
-latch-free) — warning severity, 30m hold, and `YuzuGuardianBaselineUnpersisted` on
+`increase()`/latching logic; see its own row below. Four rules ship
+**active** today, all in `docs/prometheus/yuzu-alerts.yml`. In group `yuzu-fleet-spark-rung1`:
+`YuzuSparkBootFailed` on `_failed` (a per-sweep state gauge,
+latch-free; warning severity, 30m hold) and `YuzuGuardianBaselineUnpersisted` on
 `yuzu_fleet_guardian_baseline_unpersisted` (a current-value gauge; warning, 15m hold; see
-"Guardian baseline-persistence fleet gauges" below). Both are in `docs/prometheus/yuzu-alerts.yml`,
-group `yuzu-fleet-spark-rung1`.
+"Guardian baseline-persistence fleet gauges" below). In group `yuzu-fleet-spark-mechanism`:
+`YuzuSparkFileMechanismInert` and `YuzuSparkRegistryMechanismInert`, which compare `_reporting`
+with the `file` and `registry` series of `_mechanisms` (Windows only; warning, 10m hold; meaning
+and limits in [Guaranteed State](guaranteed-state.md#diagnosing-an-inert-file-worker-or-registry-sweeper-windows)).
 
 **Staged-rollout example:** these series only exist for agents that have been
 upgraded to a spark-capable (rung-1+) build. During a phased agent rollout of a
@@ -2383,7 +2386,11 @@ The Linux form is the same with `os="linux"` and `mechanism="service"` (the only
 
 Do NOT compare `_reporting` with the SUM over mechanisms. A healthy Windows agent contributes to three series (`file`, `registry`, `service`), so the sum is about 3N against N reporting, and a fleet with `file` dropped still sums to about 2N; the comparison stays quiet until the average agent has lost more than two of its three mechanisms, so it cannot detect one inert mechanism on Windows. On Linux the sum form fires only while at least one agent still reports `service`: a fleet in which every agent is inert publishes no `{os="linux"}` mechanism series at all, and the comparison (like a plain subtraction) then returns nothing.
 
-The fleet series cannot tell a boot-time inert from a runtime one (a File worker or Registry sweeper that failed three consecutive passes and has not yet recovered); the agent log does, see [Diagnosing an inert File worker or Registry sweeper](guaranteed-state.md#diagnosing-an-inert-file-worker-or-registry-sweeper-windows). No alert on `yuzu_fleet_spark_mechanisms` ships today. One written against a runtime-capable mechanism needs a `for:` hold of at least two heartbeats (60 s at the default 30 s heartbeat) or a self-clearing episode will fire it, and a paging alert wants at least 10 minutes, tuned on fleet data. The per-agent comparison is above zero while any one agent is in an episode, so a `for:` hold protects against one agent's short episode, not against many independent short ones across a large fleet: tune the hold and a fleet-fraction threshold on fleet data. Shipping such an alert is a precondition for turning Spark detection on (`docs/spark-flip-gate.md`).
+The fleet series cannot tell a boot-time inert from a runtime one (a File worker or Registry sweeper that failed three consecutive passes and has not yet recovered); the agent log does, see [Diagnosing an inert File worker or Registry sweeper](guaranteed-state.md#diagnosing-an-inert-file-worker-or-registry-sweeper-windows).
+
+The shipped File and Registry alerts do not use the query above as written. The query compares each replica (`instance`) separately, so when an affected agent moves to another replica a different result goes above zero, and a `for:` hold on the query starts again; the rules add up all replicas of a scrape `job` first, which keeps one alert and its hold while the agent stays counted. A plain subtraction also returns nothing while the reporting series is missing, which restarts a hold; the rules carry the last computed figure for under 5 minutes. Use the query for a current reading per replica.
+
+No shipped alert covers the Service mechanism or an operating system other than Windows. An alert you write yourself against a runtime-capable mechanism needs a `for:` hold of at least two heartbeats (60 s at the default 30 s heartbeat) or a self-clearing episode will fire it, and a paging alert wants at least 10 minutes, tuned on fleet data. The comparison is above zero while any one agent is in an episode, so a `for:` hold protects against one agent's short episode, not against many independent short ones across a large fleet: tune the hold and a fleet-fraction threshold on fleet data.
 
 See [Guaranteed State → SparkEngine](guaranteed-state.md#sparkengine--the-next-generation-detection-engine-observe-only)
 for the observe-only migration, the `--spark-disable` flag, and the per-rung

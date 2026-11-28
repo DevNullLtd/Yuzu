@@ -96,6 +96,10 @@ history:
     statement below that a rename of the PARENT is refused while the handle is open rests on the
     2026-09-21 probe (three runs); the File code comment that a handle follows its directory when
     "an ancestor" is renamed is NOT backed by any run and has been reworded.
+  - 2026-11-28 - #2084 status notes (no design change): the Windows File and Registry
+    mechanism alerts ship (R5.7 (g)(5), with how they fall short of the recorded requirement);
+    the deferral notes record that `mech_unsupported_total` is a gauge and not an arm-rejection
+    counter, and that liveness is partial.
 ---
 
 # Spark Stage 2 — Guardian as the first SparkEngine consumer
@@ -1849,12 +1853,17 @@ consumer of `inert` needs and two further recorded limits.
    `yuzu.spark_mechs`. The fleet series STILL cannot tell a boot-time inert from a runtime one even
    after #4685: `boot_inert` is agent-local only (Guardian's own in-process capability filter),
    never serialised onto the wire or into the heartbeat - this fix does not give fleet telemetry a
-   way to distinguish startup refusal from runtime degradation - and no alert on
-   `yuzu_fleet_spark_mechanisms` ships today. A per-OS, per-mechanism alert is an F14
-   precondition: it needs a `for:` hold of at least two heartbeats so a self-clearing episode does
-   not fire it, a paging alert wants at least 10 minutes, tuned on fleet data, and it compares
-   `_reporting` with the one mechanism's series, not the sum over mechanisms (see
-   `docs/user-manual/metrics.md`).
+   way to distinguish startup refusal from runtime degradation. A per-OS, per-mechanism alert is
+   an F14 precondition: it needs a `for:` hold of at least two heartbeats so a self-clearing
+   episode does not fire it, a paging alert wants at least 10 minutes, tuned on fleet data, and it
+   compares `_reporting` with the one mechanism's series, not the sum over mechanisms (see
+   `docs/user-manual/metrics.md`). **Shipped for Windows File and Registry (#2084):**
+   `YuzuSparkFileMechanismInert` and `YuzuSparkRegistryMechanismInert` (group
+   `yuzu-fleet-spark-mechanism`), each against its one series with `for: 10m`. Against the
+   requirement above: they are severity warning, not paging; their threshold and hold are not
+   tuned on fleet data; and they cover neither Service nor another operating system. Their
+   limits are in `docs/user-manual/guaranteed-state.md` ("Diagnosing an inert File worker or
+   Registry sweeper (Windows)").
 
 **R5.7 as implemented (rung 9c PR-6 item 2, 2026-09-19)**: the re-measurement this section
 calls for is built and run. T2 is a new runtime-side log line at the LAST statement of
@@ -2618,6 +2627,13 @@ distinguishes them; **owned by rung 1** (observe-only), not left open. (sre F3.)
 > Still genuinely deferred to rung 2 (#2084): the **armed-but-deaf** liveness signal (a
 > watcher that died after arming) and `mech_unsupported_total` (an arm-rejection counter
 > — nothing arms at rung 1, so it is structurally 0). Those really do need arming.
+>
+> **Status (#2084).** `mech_unsupported_total` shipped in F7 as a live gauge of rules
+> currently classified unsupported (`yuzu_fleet_spark_unsupported`), not as a counter of arm
+> rejections, so #2084's requirement for a counter at the arm-rejection path is NOT met. The
+> `yuzu_fleet_spark_armed_faulted` gauge ships; its alert is still commented out. Liveness is
+> partial: Service worker death is not reported through `inert`. For the File and Registry
+> fleet alerts see R5.7 (g)(5).
 
 ### Not-running distinguishability (rung 1)
 A spark-capable agent reports exactly one of four postures, and each is distinguishable
@@ -2823,7 +2839,8 @@ Each rung is an independently-governed PR on `dev`, run through the full
 
    **Genuinely still deferred to rung 2** (#2084): the ARMED-BUT-DEAF liveness signal (a
    watcher that dies after arming) and `mech_unsupported_total{os,mechanism}` — both need
-   arming to carry signal. The alert group is enabled at rung 2 (#2083), and NOT by
+   arming to carry signal (current status: the #2084 note under §Inert-mechanism
+   distinguishability). The alert group is enabled at rung 2 (#2083), and NOT by
    "counter-typing the fleet sums" — see §Fleet metrics for why that does not work.
 2. **Guardian detection consumer** — the queued consumer + arm-per-rule (with the
    `spark_key→rule` index, refcounted shared watchers, and the re-arm/initial-eval
