@@ -19,6 +19,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -397,4 +398,206 @@ TEST_CASE("retention guard: a failed txn reports error and deletes nothing",
     CHECK(r.deleted == 0);
     CHECK_FALSE(r.declined);
     CHECK_FALSE(r.skipped_lock);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The optional in-transaction hook (`ClockGuardedPruneSpec::after_delete_sql`).
+// ---------------------------------------------------------------------------------------------
+namespace {
+
+// A scratch log the hook writes to, one row per hook execution, so a test can count runs and read
+// the cutoff the hook was given.
+void setup_hook_log(PgPool& pool) {
+    REQUIRE(pool.with_txn_for(2000ms, [](PGconn* c) {
+        PgResult r{PQexec(c, "CREATE TABLE IF NOT EXISTS rg_test.hook_log (cutoff BIGINT NOT NULL);"
+                             "TRUNCATE rg_test.hook_log;")};
+        return r.status() == PGRES_COMMAND_OK || r.status() == PGRES_TUPLES_OK;
+    }));
+}
+
+constexpr const char* kHookSql = "INSERT INTO rg_test.hook_log (cutoff) VALUES ($1::bigint)";
+
+std::vector<std::int64_t> hook_cutoffs(PgPool& pool) {
+    std::vector<std::int64_t> out;
+    REQUIRE(pool.with_txn_for(2000ms, [&](PGconn* c) {
+        PgResult r = yuzu::server::pg::exec_params(
+            c, "SELECT cutoff FROM rg_test.hook_log ORDER BY cutoff", std::vector<std::string>{});
+        if (r.status() != PGRES_TUPLES_OK)
+            return false;
+        for (int i = 0; i < PQntuples(r.get()); ++i)
+            out.push_back(std::stoll(PQgetvalue(r.get(), i, 0)));
+        return true;
+    }));
+    return out;
+}
+
+std::optional<std::int64_t> meta_value(PgPool& pool, const std::string& key) {
+    std::optional<std::int64_t> out;
+    REQUIRE(pool.with_txn_for(2000ms, [&](PGconn* c) {
+        PgResult r = yuzu::server::pg::exec_params(
+            c, "SELECT value::bigint FROM rg_test.retention_meta WHERE key=$1",
+            std::vector<std::string>{key});
+        if (r.status() != PGRES_TUPLES_OK)
+            return false;
+        if (PQntuples(r.get()) == 1)
+            out = std::stoll(PQgetvalue(r.get(), 0, 0));
+        return true;
+    }));
+    return out;
+}
+
+} // namespace
+
+// Kills: a hook that runs outside the delete's transaction, with a cutoff the delete did not use, or
+// more than once per pass.
+TEST_CASE("retention guard hook: runs once, in the delete's transaction, with the delete's own cutoff",
+          "[pg][store][retention-guard][after-delete-hook]") {
+    YUZU_REQUIRE_PG_DB(db);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    setup_schema(pool);
+    setup_hook_log(pool);
+    seed(pool, 3, 3'600'000); // 3 expired
+    seed(pool, 1, 0);         // 1 recent: not would_wipe
+
+    auto s = spec(60'000, 100, MissingAnchorPolicy::Proceed);
+    s.after_delete_sql = kHookSql;
+    const auto r = run_clock_guarded_prune(pool, s, 2000ms);
+    CHECK_FALSE(r.error);
+    CHECK(r.deleted == 3);
+    CHECK(count_rows(pool) == 1);
+    const auto cutoffs = hook_cutoffs(pool);
+    REQUIRE(cutoffs.size() == 1);
+    // The delete's cutoff is exactly the pass's own reading (the persisted anchor) minus the window.
+    const auto anchor = meta_value(pool, "t_last_pass_now");
+    REQUIRE(anchor.has_value());
+    CHECK(cutoffs[0] == *anchor - 60'000);
+}
+
+TEST_CASE("retention guard hook: gets the ALIGNED cutoff the delete used",
+          "[pg][store][retention-guard][after-delete-hook]") {
+    YUZU_REQUIRE_PG_DB(db);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    setup_schema(pool);
+    setup_hook_log(pool);
+    seed(pool, 2, 3'600'000'000); // far older than any cutoff
+    seed(pool, 1, 0);
+
+    auto s = spec(60'000, 100, MissingAnchorPolicy::Proceed, /*cutoff_align*/ 3'600'000);
+    s.after_delete_sql = kHookSql;
+    const auto r = run_clock_guarded_prune(pool, s, 2000ms);
+    CHECK(r.deleted == 2);
+    const auto cutoffs = hook_cutoffs(pool);
+    REQUIRE(cutoffs.size() == 1);
+    const auto anchor = meta_value(pool, "t_last_pass_now");
+    REQUIRE(anchor.has_value());
+    const std::int64_t raw = *anchor - 60'000;
+    CHECK(cutoffs[0] == (raw / 3'600'000) * 3'600'000);
+    CHECK(cutoffs[0] % 3'600'000 == 0);
+}
+
+// Kills: a hook that runs on a pass that did not reach the delete.
+TEST_CASE("retention guard hook: NOT run when the pass is declined, lock-skipped or finds nothing expired",
+          "[pg][store][retention-guard][after-delete-hook]") {
+    YUZU_REQUIRE_PG_DB(db);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    setup_schema(pool);
+    setup_hook_log(pool);
+
+    SECTION("declined: the missing-anchor bootstrap decline") {
+        seed(pool, 5, 3'600'000);
+        seed(pool, 1, 0);
+        auto s = spec(60'000, 100, MissingAnchorPolicy::Decline);
+        s.after_delete_sql = kHookSql;
+        const auto r = run_clock_guarded_prune(pool, s, 2000ms);
+        CHECK(r.declined);
+        CHECK(r.deleted == 0);
+        CHECK(count_rows(pool) == 6);
+        CHECK(hook_cutoffs(pool).empty());
+    }
+    SECTION("lock-skipped: another session holds the advisory lock") {
+        seed(pool, 4, 3'600'000);
+        seed(pool, 1, 0);
+        set_meta(pool, "t_bootstrap_settled", "1");
+        set_meta(pool, "t_last_pass_now", std::to_string(db_now_ms(pool)));
+        PgConn holder{PQconnectdb(db.dsn().c_str())};
+        REQUIRE(PQstatus(holder.get()) == CONNECTION_OK);
+        PgResult lk{PQexec(holder.get(), "SELECT pg_advisory_lock(hashtext('rg_test:t_prune'))")};
+        REQUIRE(lk.status() == PGRES_TUPLES_OK);
+        auto s = spec(60'000, 100, MissingAnchorPolicy::Decline);
+        s.after_delete_sql = kHookSql;
+        const auto r = run_clock_guarded_prune(pool, s, 2000ms);
+        CHECK(r.skipped_lock);
+        CHECK(count_rows(pool) == 5);
+        CHECK(hook_cutoffs(pool).empty());
+        PgResult unlock{PQexec(holder.get(), "SELECT pg_advisory_unlock(hashtext('rg_test:t_prune'))")};
+        CHECK(unlock.status() == PGRES_TUPLES_OK);
+    }
+    SECTION("nothing expired: a clean pass with no delete") {
+        seed(pool, 3, 0);
+        set_meta(pool, "t_bootstrap_settled", "1");
+        set_meta(pool, "t_last_pass_now", std::to_string(db_now_ms(pool)));
+        auto s = spec(60'000, 100, MissingAnchorPolicy::Decline);
+        s.after_delete_sql = kHookSql;
+        const auto r = run_clock_guarded_prune(pool, s, 2000ms);
+        CHECK_FALSE(r.error);
+        CHECK_FALSE(r.declined);
+        CHECK(r.deleted == 0);
+        CHECK(count_rows(pool) == 3);
+        CHECK(hook_cutoffs(pool).empty());
+    }
+}
+
+// Kills: a hook failure that leaves the delete committed (the claim and the delete must stand or fall
+// together), or one that is swallowed and reported as success.
+TEST_CASE("retention guard hook: a failing hook rolls the delete back and reports error",
+          "[pg][store][retention-guard][after-delete-hook]") {
+    YUZU_REQUIRE_PG_DB(db);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    setup_schema(pool);
+    setup_hook_log(pool);
+    seed(pool, 3, 3'600'000);
+    seed(pool, 1, 0);
+
+    auto s = spec(60'000, 100, MissingAnchorPolicy::Proceed);
+    s.after_delete_sql = "INSERT INTO rg_test.hook_log (cutoff) VALUES ($1::bigint / 0)"; // division by zero
+    const auto r = run_clock_guarded_prune(pool, s, 2000ms);
+    CHECK(r.error);
+    CHECK(r.deleted == 0);
+    CHECK(count_rows(pool) == 4);        // the capped delete was undone
+    CHECK(hook_cutoffs(pool).empty());
+    // The whole pass rolled back, so the persisted anchor was not stamped either.
+    CHECK_FALSE(meta_value(pool, "t_last_pass_now").has_value());
+
+    // A hook that returns rows is not a command: it fails the pass the same way.
+    s.after_delete_sql = "SELECT $1::bigint";
+    const auto r2 = run_clock_guarded_prune(pool, s, 2000ms);
+    CHECK(r2.error);
+    CHECK(count_rows(pool) == 4);
+
+    // Fixing the hook lets the same table prune: nothing about the failed passes stuck.
+    s.after_delete_sql = kHookSql;
+    const auto r3 = run_clock_guarded_prune(pool, s, 2000ms);
+    CHECK_FALSE(r3.error);
+    CHECK(r3.deleted == 3);
+    CHECK(count_rows(pool) == 1);
+    CHECK(hook_cutoffs(pool).size() == 1);
+}
+
+// Kills: a default that is no longer empty, or an empty hook that changes a pass.
+TEST_CASE("retention guard hook: an empty hook (the default) changes nothing",
+          "[pg][store][retention-guard][after-delete-hook]") {
+    CHECK(ClockGuardedPruneSpec{}.after_delete_sql.empty());
+    YUZU_REQUIRE_PG_DB(db);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    setup_schema(pool);
+    setup_hook_log(pool);
+    seed(pool, 3, 3'600'000);
+    seed(pool, 1, 0);
+    const auto s = spec(60'000, 100, MissingAnchorPolicy::Proceed);
+    CHECK(s.after_delete_sql.empty());
+    const auto r = run_clock_guarded_prune(pool, s, 2000ms);
+    CHECK_FALSE(r.error);
+    CHECK(r.deleted == 3);
+    CHECK(count_rows(pool) == 1);
+    CHECK(hook_cutoffs(pool).empty());
 }

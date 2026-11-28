@@ -507,6 +507,17 @@ TEST_CASE("openapi_spec_json(): GET /inventory/removals documents the removals f
     CHECK(d.find("Every response this route produces carries Cache-Control: no-store") !=
           std::string::npos);
     CHECK(r400.find("confined to a scope") != std::string::npos);
+    // The claim is a stored value, and a first page's watermark is the larger of the clock term and it.
+    CHECK(d.find("STORED epoch second") != std::string::npos);
+    CHECK(d.find("never moves backward") == std::string::npos);
+    CHECK(d.find("the larger of the database clock minus 300 seconds and complete_since") != std::string::npos);
+    // REST service-scoped split: 403 when RBAC is off or the ceiling lacks Inventory:Read, terminal 400
+    // when RBAC is on and the ceiling admits it.
+    CHECK(d.find("a service-scoped token is refused with a 403 instead when RBAC enforcement is off or its "
+                 "ceiling lacks Inventory:Read") != std::string::npos);
+    const std::string r403 = get["responses"]["403"]["description"].get<std::string>();
+    CHECK(r403.find("service-scoped token while RBAC enforcement is off") != std::string::npos);
+    CHECK(r403.find("ITServiceOwner ceiling lacks Inventory:Read") != std::string::npos);
     CHECK(r400.find("terminal") != std::string::npos);
 
     const auto& schemas = spec["components"]["schemas"];

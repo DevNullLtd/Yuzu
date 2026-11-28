@@ -262,6 +262,17 @@ ClockGuardedPruneOutcome run_clock_guarded_prune(PgPool& pool, const ClockGuarde
             return false;
         }
         deleted = PQntuples(del.get());
+        // Optional in-transaction hook (spec.after_delete_sql): same txn, same cutoff the
+        // delete used. A failure returns false, which rolls the delete back with it.
+        if (!spec.after_delete_sql.empty() &&
+            pg::exec_params(conn, q(spec.after_delete_sql).c_str(),
+                            std::vector<std::string>{std::to_string(cutoff)})
+                    .status() != PGRES_COMMAND_OK) {
+            spdlog::error("clock_guarded_prune[{}]: after-delete statement failed: {}",
+                          spec.store_label, PQerrorMessage(conn));
+            deleted = 0;
+            return false;
+        }
         return true;
     });
 

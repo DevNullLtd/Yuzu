@@ -94,7 +94,7 @@ SINGLE-WRITER-safe, reading Postgres `now()` in-SQL (the shared clock). A fourth
 (keyed on the replica-stamped `observed_at`; the register row records why that clock split is
 accepted). A sixth,
 `device_inventory_store.run_retention_prune_removals` (#8842), adopts it on the same thread (keyed on the
-database-stamped `removed_at`, 90 days, Decline). The pass also advances the removals feed's `complete_since`, and does so FIRST: one autocommit statement raises `retention_meta.removals_complete_since` to `GREATEST(existing, db now - window + 60 s)` before the guarded delete runs (the 60 s margin covers the moment between that statement and the guard's own cutoff), and a failed raise skips the pass (nothing is deleted). Raising first can only over-claim incompleteness (a consumer gets a refusal), never claim completeness the delete has broken. The
+database-stamped `removed_at`, 90 days, Decline). The pass also advances the removals feed's `complete_since`, and does so inside the guard's own transaction: the shared helper's optional `after_delete_sql` runs right after the capped delete, from the same cutoff, so the claim and the delete are undone or kept together and the claim only ever equals a cutoff a committed delete used (or the creation seed). A declined, lock-skipped or empty pass leaves it alone. The
 `concurrency_claims` reconciler gained the same advisory lock, but **not** the shared
 clock — its clock authority stays replica-local and its part-3 sanitiser is
 floors-only, so it is **DisabledUntilFixed**, not ReplicaSafe, until the

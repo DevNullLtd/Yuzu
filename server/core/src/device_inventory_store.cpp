@@ -52,6 +52,14 @@ constexpr int kListRowCap = 100000;
 // The retention_meta key holding the epoch second from which the removal feed is complete (v7 seeds
 // it; the prune moves it forward). ONE spelling for the migration's literal, the read and the prune.
 constexpr const char* kRemovalsCompleteSinceKey = "removals_complete_since";
+// The prune's in-transaction claim raise (`ClockGuardedPruneSpec::after_delete_sql`): a compile-time
+// constant, `$1` = the cutoff the guarded delete just used. GREATEST keeps the claim monotonic. The
+// key literal here MUST equal kRemovalsCompleteSinceKey (pinned by a test that reads the row back).
+constexpr const char* kRemovalsRaiseClaimSql =
+    "INSERT INTO device_inventory_store.retention_meta (key, value) "
+    "VALUES ('removals_complete_since', $1::bigint::text) "
+    "ON CONFLICT (key) DO UPDATE SET value = "
+    "GREATEST(retention_meta.value::bigint, excluded.value::bigint)::text";
 
 // Read-degrade reason labels (mirror SoftwareInventoryStore / the alert taxonomy).
 constexpr const char* kReasonStoreNotOpen = "store_not_open";
@@ -387,8 +395,10 @@ const std::string kChangedAtIndexCreateSql =
 // keyset column of the feed read: no text ordering, so no collation dependence. The index on
 // removed_at serves the retention prune's `removed_at < cutoff` probe and delete. `retention_meta`
 // holds the durable prune state (anchor, settled marker, last anomaly facts) and the feed's
-// `removals_complete_since`, seeded here with the creation time of the table: before that instant no
-// removal was recorded, so a consumer whose watermark is older must run a full walk. Created when
+// `removals_complete_since`, seeded here with the creation time of the table minus 300 s (the margin
+// a first page's `next_removed_since` carries): before that instant no removal was recorded, so a
+// consumer whose watermark is older must run a full walk, and a first page's watermark is never
+// below the claim, so the claim does not slide. Created when
 // the store is first initialised on an empty database. Every statement is idempotent
 // (IF NOT EXISTS, ON CONFLICT DO NOTHING). Unqualified DDL: the runner sets the search_path.
 // FROZEN once written: its SHA-256 is pinned in test_device_inventory_store.cpp.
@@ -401,7 +411,7 @@ constexpr const char* kMigrationV7Sql =
     "CREATE TABLE IF NOT EXISTS retention_meta ("
     "  key TEXT PRIMARY KEY, value TEXT NOT NULL);"
     "INSERT INTO retention_meta (key, value) "
-    "VALUES ('removals_complete_since', (EXTRACT(EPOCH FROM clock_timestamp())::bigint)::text) "
+    "VALUES ('removals_complete_since', (EXTRACT(EPOCH FROM clock_timestamp())::bigint - 300)::text) "
     "ON CONFLICT (key) DO NOTHING;";
 
 const std::vector<pg::PgMigration>& migrations() {
@@ -1369,18 +1379,11 @@ std::optional<std::int64_t> DeviceInventoryStore::removals_watermark() {
 }
 
 std::optional<std::int64_t> DeviceInventoryStore::removals_complete_since() {
-    // The `::bigint` cast fails the statement on a non-numeric value (a hand-edited row), which is a
-    // degrade like any other query error, never a guessed bound. The stored value is CLAMPED to the
-    // database clock minus the watermark margin in the same statement: after a forward clock step the
-    // monotonic raise could otherwise pin the claim at a future instant, leaving no `removed_since`
-    // a consumer could present (a first page's `next_removed_since` is that same clock minus the
-    // margin). A legitimate stored value is about now minus the retention window, so the clamp never
-    // bites in normal operation.
-    return read_scalar_i64(std::string("SELECT LEAST(value::bigint, (") + kDbClockSecsExpr +
-                               ") - $2::bigint) FROM device_inventory_store.retention_meta WHERE key = $1",
-                           std::vector<std::string>{kRemovalsCompleteSinceKey,
-                                                    std::to_string(kChangedSinceMarginSecs)},
-                           "removals complete_since");
+    // The stored claim, as is. The `::bigint` cast fails the statement on a non-numeric value (a
+    // hand-edited row), which is a degrade like any other query error, never a guessed bound; a
+    // missing row degrades the same way.
+    return read_scalar_i64("SELECT value::bigint FROM device_inventory_store.retention_meta WHERE key = $1",
+                           std::vector<std::string>{kRemovalsCompleteSinceKey}, "removals complete_since");
 }
 
 std::optional<std::vector<DeviceRemovalRow>>
@@ -1453,37 +1456,17 @@ DeviceInventoryStore::list_device_removals(const DeviceRemovalQuery& q) {
 //    1 day (removed_at is the PostgreSQL clock, but a failover can step it); the cutoff and anchor
 //    read Postgres now(); min_plausible_reading year 2000;
 //  - cap_per_pass 50,000 at an hourly tick, a pass that hit the cap re-arms in the caller.
-// ORDER: `removals_complete_since` is raised FIRST, in ONE autocommit statement, to
-// GREATEST(existing, db now - window + kRemovalsPreRaiseMarginSeconds), and only then does the guarded delete run. The claim therefore
-// never runs behind the deletes: a pass that is declined, skipped on the advisory lock, fails or is
-// cut off after the raise leaves the claim at most one prune step AHEAD of the deletes, which makes a
-// consumer see a refusal (removed_since older than complete_since), never a 200 that silently lacks
-// removals. A failed raise skips the pass (-1, nothing deleted). It is never lowered (GREATEST).
+// CLAIM: `removals_complete_since` is raised by the guard's own `after_delete_sql` hook, INSIDE the
+// guard's transaction, right after the capped delete, from the SAME cutoff the delete used (bound as
+// `$1`) and monotonically (GREATEST). The claim is therefore either the seed or a cutoff whose delete
+// committed in the same transaction: a declined, lock-skipped, nothing-due or failed pass leaves it
+// untouched, and a failing hook rolls the delete back. It cannot be poisoned by a clock step the guard
+// declines. A forward step below the guard's 1-day big-step floor can leave the claim up to a day
+// ahead of true now minus the window; a consumer whose watermark falls in that band gets a refusal and
+// re-baselines, never a short 200. The prune takes no lease beyond the guard's own.
 int DeviceInventoryStore::run_retention_prune_removals() {
     if (!open_)
         return -1;
-    {
-        auto lease = pool_.try_acquire_for(kIngestAcquireTimeout);
-        if (!lease) {
-            spdlog::warn("DeviceInventoryStore: removals prune skipped, its complete_since raise found "
-                         "no connection ({}); the next pass retries",
-                         pool_.last_error());
-            return -1;
-        }
-        pg::PgResult raise = pg::exec_params(
-            lease.get(),
-            "INSERT INTO device_inventory_store.retention_meta (key, value) "
-            "VALUES ($1, ((EXTRACT(EPOCH FROM now()))::bigint - $2::bigint + $3::bigint)::text) "
-            "ON CONFLICT (key) DO UPDATE SET value = GREATEST(retention_meta.value::bigint, "
-            "excluded.value::bigint)::text",
-            std::vector<std::string>{kRemovalsCompleteSinceKey, std::to_string(kRemovalsRetentionSeconds),
-                                     std::to_string(kRemovalsPreRaiseMarginSeconds)});
-        if (raise.status() != PGRES_COMMAND_OK) {
-            spdlog::warn("DeviceInventoryStore: removals prune skipped, raising complete_since failed: {}",
-                         ::yuzu::log_key_token(PQerrorMessage(lease.get())));
-            return -1;
-        }
-    }
     const pg::ClockGuardedPruneSpec spec{
         .store_label = kStoreName,
         .target_table = "device_inventory_store.device_removal",
@@ -1500,6 +1483,7 @@ int DeviceInventoryStore::run_retention_prune_removals() {
         .min_plausible_reading = 946'684'800,
         .cap_per_pass = kRemovalsPruneCapPerPass,
         .missing_anchor = pg::MissingAnchorPolicy::Decline,
+        .after_delete_sql = kRemovalsRaiseClaimSql,
     };
     const auto r = pg::run_clock_guarded_prune(pool_, spec, kIngestAcquireTimeout);
     if (r.error)

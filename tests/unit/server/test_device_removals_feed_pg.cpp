@@ -70,20 +70,9 @@ std::int64_t db_now(PgPool& pool) {
     return std::stoll(PQgetvalue(res.get(), 0, 0));
 }
 
-// A freshly migrated store's `removals_complete_since` is its creation time, which the read clamps to
-// the database clock minus 300 s: for five minutes it SLIDES with the clock. Cases that use the value
-// as a `removed_since` need it stable, so they set the stored claim to the normal-operation shape (a
-// long time ago) first; the clamp then never bites.
-std::optional<std::int64_t> pin_complete_since(PgPool& pool, DeviceInventoryStore& store) {
-    auto lease = pool.acquire();
-    REQUIRE(lease);
-    auto res = yuzu::server::pg::exec_params(
-        lease.get(),
-        "UPDATE device_inventory_store.retention_meta SET value = "
-        "(EXTRACT(EPOCH FROM clock_timestamp())::bigint - 30 * 86400)::text "
-        "WHERE key = 'removals_complete_since'",
-        std::vector<std::string>{});
-    REQUIRE(res.status() == PGRES_COMMAND_OK);
+// A freshly migrated store's `removals_complete_since` is the seed (creation time minus 300 s): a
+// STORED value that does not move with the clock, so a case can use it directly as a `removed_since`.
+std::optional<std::int64_t> pin_complete_since(PgPool&, DeviceInventoryStore& store) {
     return store.removals_complete_since();
 }
 
@@ -277,8 +266,12 @@ TEST_CASE("removals feed over a real store: removed_since older than complete_si
     CHECK(feed.get("")->status == 400); // removed_since is required
 }
 
-TEST_CASE("removals feed over a real store: right after migration a first page's next_removed_since is never "
-          "below its complete_since",
+// The sliding-claim regression: a watermark handed out by a first page must be accepted by the NEXT
+// pull, right after the store was created and again after the database clock has moved on. A claim that
+// followed the clock (database clock minus 300 s, read back at pull time) would sit above the
+// watermark kept from an earlier pull and refuse it.
+TEST_CASE("removals feed over a real store: a kept next_removed_since is accepted by later pulls and "
+          "complete_since does not slide",
           "[pg][removals][route][complete_since]") {
     YUZU_REQUIRE_PG_DB_TPL(db, removals_feed_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 3}};
@@ -286,18 +279,75 @@ TEST_CASE("removals feed over a real store: right after migration a first page's
     DeviceInventoryStore store{pool};
     REQUIRE(store.is_open());
     Feed feed(store);
-    // The stored claim is the creation time (now); the read clamps it to now - 300 and the watermark
-    // is now - 300 too, so the two sit within a read latency of each other. The page keeps the
-    // invariant a consumer relies on: the watermark it is told to keep is accepted next time.
-    for (int i = 0; i < 5; ++i) {
-        const auto res = feed.get("?removed_since=" + std::to_string(db_now(pool)));
+    const auto first = feed.get("?removed_since=" + std::to_string(db_now(pool)));
+    REQUIRE(first->status == 200);
+    const json d1 = json::parse(first->body)["data"];
+    const auto since1 = d1["complete_since"].get<std::int64_t>();
+    const auto kept = d1["next_removed_since"].get<std::int64_t>();
+    CHECK(kept >= since1);
+    CHECK(since1 <= db_now(pool) - 300 + 10);
+
+    // Right away, and after the database clock moved on twice, the kept value is served and the claim
+    // is exactly what it was.
+    for (int i = 0; i < 3; ++i) {
+        if (i > 0) {
+            auto lease = pool.acquire();
+            REQUIRE(lease);
+            REQUIRE(yuzu::server::pg::exec_params(lease.get(), "SELECT pg_sleep(2)",
+                                                  std::vector<std::string>{})
+                        .status() == PGRES_TUPLES_OK);
+        }
+        const auto res = feed.get("?removed_since=" + std::to_string(kept));
         REQUIRE(res->status == 200);
-        const json data = json::parse(res->body)["data"];
-        const auto since = data["complete_since"].get<std::int64_t>();
-        const auto next = data["next_removed_since"].get<std::int64_t>();
-        CHECK(next >= since);
-        CHECK(since <= db_now(pool) - 300 + 10);
-        // The kept value is served by the very next pull.
-        CHECK(feed.get("?removed_since=" + std::to_string(next))->status == 200);
+        const json d = json::parse(res->body)["data"];
+        CHECK(d["complete_since"].get<std::int64_t>() == since1);
+        CHECK(d["next_removed_since"].get<std::int64_t>() >= kept);
     }
+}
+
+// Exactly at the claim is served, one second older is the terminal refusal, and a pass of the prune
+// raises the claim so the boundary moves with it.
+TEST_CASE("removals feed over a real store: the too-old boundary moves with a prune pass",
+          "[pg][removals][route][complete_since]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, removals_feed_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 3}};
+    REQUIRE(pool.valid());
+    DeviceInventoryStore store{pool};
+    REQUIRE(store.is_open());
+    Feed feed(store);
+    // A store old enough for a prune cutoff to pass its seed: the stored claim is far in the past.
+    {
+        auto lease = pool.acquire();
+        REQUIRE(lease);
+        REQUIRE(yuzu::server::pg::exec_params(
+                    lease.get(),
+                    "UPDATE device_inventory_store.retention_meta SET value = '1000' "
+                    "WHERE key = 'removals_complete_since'",
+                    std::vector<std::string>{})
+                    .status() == PGRES_COMMAND_OK);
+    }
+    const auto before = *store.removals_complete_since();
+    CHECK(before == 1000);
+    CHECK(feed.get("?removed_since=" + std::to_string(before))->status == 200);
+    // An expired tombstone and a surviving one; the first pass is the part-6 decline, the second prunes.
+    {
+        auto lease = pool.acquire();
+        REQUIRE(lease);
+        REQUIRE(yuzu::server::pg::exec_params(
+                    lease.get(),
+                    "INSERT INTO device_inventory_store.device_removal (agent_id, removed_at) VALUES "
+                    "('expired', EXTRACT(EPOCH FROM clock_timestamp())::bigint - 100 * 86400), "
+                    "('recent', EXTRACT(EPOCH FROM clock_timestamp())::bigint - 86400)",
+                    std::vector<std::string>{})
+                    .status() == PGRES_COMMAND_OK);
+    }
+    CHECK(store.run_retention_prune_removals() == 0);
+    CHECK(store.run_retention_prune_removals() == 1);
+    const auto after = *store.removals_complete_since();
+    CHECK(after > before);
+    CHECK(feed.get("?removed_since=" + std::to_string(after))->status == 200);
+    const auto old = feed.get("?removed_since=" + std::to_string(after - 1));
+    CHECK(old->status == 400);
+    CHECK(json::parse(old->body)["error"]["message"] ==
+          device_removals_page::removed_since_too_old_message(after));
 }

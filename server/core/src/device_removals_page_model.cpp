@@ -347,11 +347,11 @@ std::expected<Page, ReadFault> read_page(const Reader& read, const CompleteSince
         return std::unexpected(ReadFault{ReadError::kDegraded});
     if (rq.removed_since < *since)
         return std::unexpected(ReadFault{ReadError::kTooOld, *since}); // the rows are dropped
-    // The watermark was read before `complete_since`, and the store's clamped `complete_since` follows
-    // the same database clock minus the same 300 s margin, so for the first minutes of a store's life
-    // (or after a clock step) the later read can sit a read latency above the earlier one. The value
-    // handed out is never below the claim: a consumer that keeps it must be accepted next time. The
-    // shift is bounded by that latency and absorbed by the 300 s margin.
+    // The watermark (database clock minus 300 s) is never below the stored claim in normal operation:
+    // the seed is creation time minus 300 s and a prune only raises the claim to a cutoff about 90 days
+    // back. This is a belt-and-braces guarantee for the abnormal case (a clock step the guard did not
+    // decline, a hand-edited claim): the value handed out is never below the claim, so a consumer that
+    // keeps it is accepted by its next pull.
     if (next_removed_since && *next_removed_since < *since)
         next_removed_since = *since;
 

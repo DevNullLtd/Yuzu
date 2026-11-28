@@ -177,10 +177,10 @@ struct Page {
     std::optional<BulkReadSlots::Slot> hold;
     void release_slot() noexcept { hold.reset(); }
     /// The watermark a consumer keeps for its NEXT pull, set by `read_page` ONLY on a FIRST page (no
-    /// cursor). A cursor page leaves it empty and `page_json` omits the key. NEVER below
-    /// `complete_since` (raised to it when the two reads straddle a clock tick): the store clamps
-    /// `complete_since` to the database clock minus the same 300 s, so the value a consumer keeps is
-    /// always accepted by its next pull.
+    /// cursor). A cursor page leaves it empty and `page_json` omits the key. `max(database clock
+    /// minus 300 s, complete_since)`, so it is NEVER below `complete_since` and the value a consumer
+    /// keeps is accepted by its next pull. In normal operation the maximum is the clock term (the
+    /// stored claim is the seed, creation time minus 300 s, or a prune cutoff about 90 days back).
     std::optional<std::int64_t> next_removed_since;
 };
 

@@ -65,7 +65,20 @@
 /// of them is a server-side SQL-injection vector. Only the numeric values
 /// (`retention_window` → `cutoff`, `cap_per_pass`) are runtime, and those are
 /// bound as `$N` params. EXTEND this helper for a new store by adding a call site
-/// with constant fields; never route a runtime string through them.
+/// with constant fields; never route a runtime string through them. The same holds
+/// for the optional `after_delete_sql` statement text (see below): a compile-time
+/// constant only, its one runtime value (the cutoff) arrives as the bound `$1`.
+///
+/// OPTIONAL in-transaction hook (an EXTENSION of the seven parts, not a fork of
+/// them). `after_delete_sql`, when non-empty, runs inside the SAME transaction,
+/// immediately after the capped delete succeeded, with `$1` = the delete's own
+/// cutoff. It exists so a store can record a fact that must be true exactly when
+/// (and only when) that delete committed, from the SAME cutoff the delete used: a
+/// claim raised in a separate statement can run ahead of or behind the delete it
+/// describes. It is never run on a pass that is skipped on the lock, declined, finds
+/// nothing expired or fails before the delete, and a failure of the hook fails the
+/// whole pass (the delete rolls back, `error=true`). Empty (the default) leaves
+/// every other call site's behaviour unchanged.
 
 #include "pg_pool.hpp"
 
@@ -116,6 +129,12 @@ struct ClockGuardedPruneSpec {
     /// boundary crossing. `app_perf`'s day-floored-seconds `day` sets 86400; the
     /// ms stores leave it 0.
     std::int64_t cutoff_align = 0;
+    /// Optional statement run INSIDE the prune transaction right after the capped
+    /// delete succeeded, with `$1` bound to the delete's cutoff (a decimal bigint in
+    /// the column's unit, after any `cutoff_align`). Default empty = none. Compile-time
+    /// constant text only (see the TRUSTED-CONSTANTS CONTRACT). It must be a command
+    /// (INSERT/UPDATE), not a query; any failure rolls back the delete too.
+    std::string_view after_delete_sql = {};
 };
 
 struct ClockGuardedPruneOutcome {

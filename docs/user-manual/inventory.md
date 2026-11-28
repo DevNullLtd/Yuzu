@@ -2394,9 +2394,15 @@ sync, defeating the hash-skip protocol.
   for the next run. One feed covers the hardware CI AND the installed software, because a
   decommission removes both. The consumer recipe: for each `agent_id`, erase the hardware CI and the
   installed software the CMDB holds for the device, unless the device registered again after
-  `removed_at` (the hardware record's `changed_at`, or the software's `last_seen`, is newer); a
+  `removed_at` (the hardware record's `changed_at`, or the software's `last_seen`, is at or after it:
+  the test is `>=`, so a same-second re-registration keeps the row); a
   tombstone does not block re-ingest, so a decommission of a device whose agent is still running is
-  undone by that agent's next report. Delivery is at-least-once (a repeat tombstone is harmless, the
+  undone by that agent's next report. A tombstone means the device store deleted its rows, not that
+  all ten cascade stores did: apply the re-registration test to EVERY row of any later walk for a
+  tombstoned `agent_id`, because a partial cascade can leave software rows that a walk made before
+  the operator retries the decommission returns again. `removed_at` is the database clock and the
+  software `last_seen` is the server receipt time on a replica, so a gap under 300 seconds is "keep
+  it and verify on the next full walk". Delivery is at-least-once (a repeat tombstone is harmless, the
   erase must be idempotent), and the periodic full walk of the hardware CI and of the installed
   software is the backstop: the 300 second margin on both watermarks is an estimate, and the feed
   says nothing about a device that stopped reporting without being decommissioned. A pull older than
@@ -2404,7 +2410,14 @@ sync, defeating the hash-skip protocol.
   (and to recover from that refusal), in this order: call the feed with `removed_since` set to the
   current time and keep the `next_removed_since` of that first page; then run the full walks of the
   hardware CI and of the installed software and reconcile; then continue pulling from the kept value.
-  The watermark comes first so that a removal landing during the walks is still delivered. Both routes need a fleet-wide
+  The watermark comes first so that a removal landing during the walks is still delivered. After
+  any database restore from backup, restart from a fresh watermark and run the full walks: the
+  tombstones and the feed's completeness claim revert together and the identity sequence rewinds, so a
+  saved cursor must be discarded. Yuzu gives no per-consumer acknowledgement; a consumer past the 90
+  day horizon keeps its copy until its own full walk, and erasing the CMDB copy is the consumer's duty
+  as controller. A tombstone holds the `agent_id`, which is operator-set and can embed a hostname, so
+  it is personal data on the same footing as the device identity and leaves the table only through the
+  90 day prune. Both routes need a fleet-wide
   `Inventory:Read` credential and share the per-replica bulk-read slots (see [Server
   administration](server-admin.md#bulk-device-ci-read-concurrency)). Details and the client loop:
   [REST API](rest-api.md#get-apiv1inventoryremovals).

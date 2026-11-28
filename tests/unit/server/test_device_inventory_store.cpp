@@ -5117,6 +5117,23 @@ void seed_tombstone(PgPool& pool, const std::string& agent_id, long long secs_ag
     REQUIRE(res.status() == PGRES_COMMAND_OK);
 }
 
+void db_sleep(PgPool& pool, int secs) {
+    auto lease = pool.acquire();
+    REQUIRE(lease);
+    auto res = yuzu::server::pg::exec_params(lease.get(), "SELECT pg_sleep($1::int)",
+                                             std::vector<std::string>{std::to_string(secs)});
+    REQUIRE(res.status() == PGRES_TUPLES_OK);
+}
+
+// The stored text of a retention_meta key, or nullopt when the row is absent.
+std::optional<std::string> meta_text(PgPool& pool, const std::string& key) {
+    const auto rows = removal_query(
+        pool, "SELECT value FROM device_inventory_store.retention_meta WHERE key = '" + key + "'");
+    if (rows.empty())
+        return std::nullopt;
+    return rows[0][0];
+}
+
 void set_complete_since(PgPool& pool, long long value) {
     auto lease = pool.acquire();
     REQUIRE(lease);
@@ -5153,6 +5170,7 @@ TEST_CASE("migration v7 creates the removal tombstone table and retention_meta, 
           std::string::npos);
     CHECK(sql.find("CREATE TABLE IF NOT EXISTS retention_meta") != std::string::npos);
     CHECK(sql.find("ON CONFLICT (key) DO NOTHING") != std::string::npos);
+    CHECK(sql.find("clock_timestamp())::bigint - 300)::text") != std::string::npos); // seed = creation time - 300 s
     CHECK(sql.find("CONCURRENTLY") == std::string::npos);
     CHECK(sql.find("DROP") == std::string::npos);
     CHECK(sql.find("serial") == std::string::npos);
@@ -5160,7 +5178,7 @@ TEST_CASE("migration v7 creates the removal tombstone table and retention_meta, 
     CHECK(sql.find("uuid") == std::string::npos);
     const auto d = yuzu::server::sha256_hex(sql);
     REQUIRE(d.has_value());
-    CHECK(*d == "696866a4e5f9bb56927fe384139b7564971dc65b210c09223147347e2faba7b1");
+    CHECK(*d == "1fd0f230b6dadea9f9547c5e608b814e5cb6ff0252024df2fd74a59ae0e1b815");
 }
 
 TEST_CASE("migration v7 schema: tombstone columns, identity key, removed_at index, seeded complete_since",
@@ -5193,157 +5211,27 @@ TEST_CASE("migration v7 schema: tombstone columns, identity key, removed_at inde
     CHECK(count_rows(pool, "SELECT count(*) FROM pg_indexes WHERE schemaname = 'device_inventory_store' "
                            "AND tablename = 'device_removal' AND indexname = 'device_removal_removed_at_idx'") == 1);
 
-    // The feed is complete from the moment the table was created: the STORED claim is that instant.
+    // The claim is seeded with the creation time minus the 300 s watermark margin, so a first page's
+    // watermark (database clock minus 300 s) is never below it and the claim does not slide.
     const auto stored = removal_query(pool,
                                       "SELECT value::bigint FROM device_inventory_store.retention_meta "
                                       "WHERE key = 'removals_complete_since'");
     REQUIRE(stored.size() == 1);
-    CHECK(std::stoll(stored[0][0]) >= before);
-    CHECK(std::stoll(stored[0][0]) <= after);
-    // The READ clamps it to the database clock minus the 300 s watermark margin (it is newer than
-    // that for the first five minutes), so it never exceeds what a first page's watermark can be.
+    CHECK(std::stoll(stored[0][0]) >= before - yuzu::server::kChangedSinceMarginSecs);
+    CHECK(std::stoll(stored[0][0]) <= after - yuzu::server::kChangedSinceMarginSecs);
+    // The READ returns the stored value as is.
     const auto since = store.removals_complete_since();
     REQUIRE(since.has_value());
-    CHECK(*since <= db_now_secs(pool) - yuzu::server::kChangedSinceMarginSecs);
-    CHECK(*since >= before - yuzu::server::kChangedSinceMarginSecs - 10);
+    CHECK(*since == std::stoll(stored[0][0]));
+    // Stable across time: a second read after the clock has moved returns the same value.
+    db_sleep(pool, 2);
+    CHECK(store.removals_complete_since() == since);
+    const auto wm = store.removals_watermark();
+    REQUIRE(wm.has_value());
+    CHECK(*wm >= *since);
 }
 
-TEST_CASE("delete_agent appends exactly one tombstone with the database clock and still deletes the CI row",
-          "[pg][device_ci][removals]") {
-    YUZU_REQUIRE_PG_DB_TPL(db, device_ci_tpl);
-    PgPool pool{{.conninfo = db.dsn(), .size = 3}};
-    REQUIRE(pool.valid());
-    DeviceInventoryStore store{pool};
-    REQUIRE(store.is_open());
-    REQUIRE(put_ci(store, "agent-gone", "h1") == InventoryIngestOutcome::kStored);
-    REQUIRE(put_ci(store, "agent-kept", "h2") == InventoryIngestOutcome::kStored);
-
-    const long long b = db_now_secs(pool);
-    REQUIRE(store.delete_agent("agent-gone"));
-    const long long a = db_now_secs(pool);
-
-    CHECK(ci_column(pool, "agent-gone", "last_seen") == -1); // the CI row (and its children) are gone
-    CHECK(count_rows(pool, "SELECT count(*) FROM device_inventory_store.device_ci_section WHERE "
-                           "agent_id = 'agent-gone'") == 0);
-    CHECK(count_rows(pool, "SELECT count(*) FROM device_inventory_store.device_ci WHERE agent_id = "
-                           "'agent-kept'") == 1);
-    REQUIRE(tombstone_count(pool, "agent-gone") == 1);
-    CHECK(tombstone_count(pool, "agent-kept") == 0);
-    const auto rows = removal_query(pool, "SELECT removed_at FROM device_inventory_store.device_removal");
-    REQUIRE(rows.size() == 1);
-    CHECK(std::stoll(rows[0][0]) >= b);
-    CHECK(std::stoll(rows[0][0]) <= a);
-}
-
-TEST_CASE("delete_agent appends a tombstone for a device with no CI row, and again on a retry",
-          "[pg][device_ci][removals]") {
-    YUZU_REQUIRE_PG_DB_TPL(db, device_ci_tpl);
-    PgPool pool{{.conninfo = db.dsn(), .size = 3}};
-    REQUIRE(pool.valid());
-    DeviceInventoryStore store{pool};
-    REQUIRE(store.is_open());
-
-    // A device that only ever had software rows has no device_ci row: it must still produce a signal.
-    REQUIRE(store.delete_agent("agent-sw-only"));
-    CHECK(tombstone_count(pool, "agent-sw-only") == 1);
-    // A retried cascade appends another row for the same agent_id (consumers erase idempotently).
-    REQUIRE(store.delete_agent("agent-sw-only"));
-    CHECK(tombstone_count(pool, "agent-sw-only") == 2);
-    // seq is distinct and ascending.
-    const auto rows = removal_query(pool, "SELECT seq FROM device_inventory_store.device_removal ORDER BY seq");
-    REQUIRE(rows.size() == 2);
-    CHECK(std::stoll(rows[0][0]) < std::stoll(rows[1][0]));
-
-    // The false-returns write nothing: an empty id.
-    CHECK_FALSE(store.delete_agent(""));
-    CHECK(count_rows(pool, "SELECT count(*) FROM device_inventory_store.device_removal") == 2);
-}
-
-TEST_CASE("delete_agent on a closed store returns false and the feed reads degrade, never empty",
-          "[device_ci][removals]") {
-    PgPool pool{{.conninfo = "host=127.0.0.1 port=1 connect_timeout=1 dbname=x user=x", .size = 1}};
-    DeviceInventoryStore store{pool};
-    REQUIRE_FALSE(store.is_open());
-    CHECK_FALSE(store.delete_agent("a"));
-    CHECK_FALSE(store.list_device_removals({}).has_value());
-    CHECK_FALSE(store.removals_complete_since().has_value());
-    CHECK_FALSE(store.removals_watermark().has_value());
-    CHECK(store.run_retention_prune_removals() == -1);
-}
-
-TEST_CASE("list_device_removals pages by seq, filters removed_since inclusively and after_seq exclusively",
-          "[pg][device_ci][removals]") {
-    YUZU_REQUIRE_PG_DB_TPL(db, device_ci_tpl);
-    PgPool pool{{.conninfo = db.dsn(), .size = 3}};
-    REQUIRE(pool.valid());
-    DeviceInventoryStore store{pool};
-    REQUIRE(store.is_open());
-
-    // An empty feed is an answered empty page, not a degrade.
-    {
-        const auto page = store.list_device_removals({});
-        REQUIRE(page.has_value());
-        CHECK(page->empty());
-    }
-
-    // Appended in an order that is neither alphabetical nor by age: the page order is seq.
-    seed_tombstone(pool, "zz-first", 500);
-    seed_tombstone(pool, "aa-second", 400);
-    seed_tombstone(pool, "mm-third", 300);
-    seed_tombstone(pool, "bb-fourth", 200);
-    seed_tombstone(pool, "cc-fifth", 100);
-
-    const long long now = db_now_secs(pool);
-    yuzu::server::DeviceRemovalQuery q;
-    q.removed_since = 0;
-    {
-        const auto page = store.list_device_removals(q);
-        CHECK(removal_agents(page) ==
-              std::vector<std::string>{"zz-first", "aa-second", "mm-third", "bb-fourth", "cc-fifth"});
-        for (std::size_t i = 1; i < page->size(); ++i)
-            CHECK((*page)[i - 1].seq < (*page)[i].seq);
-        CHECK((*page)[0].removed_at <= now - 499);
-    }
-
-    // limit pages exactly, with after_seq exclusive.
-    q.limit = 2;
-    auto p1 = store.list_device_removals(q);
-    CHECK(removal_agents(p1) == std::vector<std::string>{"zz-first", "aa-second"});
-    q.after_seq = p1->back().seq;
-    auto p2 = store.list_device_removals(q);
-    CHECK(removal_agents(p2) == std::vector<std::string>{"mm-third", "bb-fourth"});
-    q.after_seq = p2->back().seq;
-    auto p3 = store.list_device_removals(q);
-    CHECK(removal_agents(p3) == std::vector<std::string>{"cc-fifth"});
-    q.after_seq = p3->back().seq;
-    auto p4 = store.list_device_removals(q);
-    REQUIRE(p4.has_value());
-    CHECK(p4->empty());
-
-    // removed_since is inclusive: the row stamped exactly at the bound is delivered, the older one is not.
-    const auto all = store.list_device_removals({});
-    REQUIRE(all.has_value());
-    REQUIRE(all->size() == 5);
-    yuzu::server::DeviceRemovalQuery since;
-    since.removed_since = (*all)[2].removed_at; // "mm-third"
-    CHECK(removal_agents(store.list_device_removals(since)) ==
-          std::vector<std::string>{"mm-third", "bb-fourth", "cc-fifth"});
-    since.removed_since = (*all)[2].removed_at + 1;
-    CHECK(removal_agents(store.list_device_removals(since)) ==
-          std::vector<std::string>{"bb-fourth", "cc-fifth"});
-    // the two filters combine (AND)
-    since.after_seq = (*all)[3].seq;
-    CHECK(removal_agents(store.list_device_removals(since)) == std::vector<std::string>{"cc-fifth"});
-
-    // a limit of zero or below reads the ceiling (never zero rows)
-    yuzu::server::DeviceRemovalQuery zero;
-    zero.limit = 0;
-    CHECK(removal_agents(store.list_device_removals(zero)).size() == 5);
-    zero.limit = -3;
-    CHECK(removal_agents(store.list_device_removals(zero)).size() == 5);
-}
-
-TEST_CASE("removals_watermark is the CI delta's watermark and removals_complete_since reads the meta row",
+TEST_CASE("removals_watermark is the CI delta's watermark and removals_complete_since returns the stored row as is",
           "[pg][device_ci][removals]") {
     YUZU_REQUIRE_PG_DB_TPL(db, device_ci_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 3}};
@@ -5362,22 +5250,12 @@ TEST_CASE("removals_watermark is the CI delta's watermark and removals_complete_
     CHECK(*ci >= *w);
     CHECK(*ci - *w <= 10); // same expression, same margin; two reads a moment apart
 
+    // The stored claim comes back unchanged, whatever it is: no read-time adjustment.
     set_complete_since(pool, 123456);
     CHECK(store.removals_complete_since() == std::optional<std::int64_t>{123456});
-    // A stored value in the FUTURE (a forward clock step raised the claim) is clamped on read to the
-    // database clock minus the margin, in SQL: no `removed_since` is left without a valid value, and
-    // the first page's `next_removed_since` (the same clock minus the same margin) is never below it.
     const long long b2 = db_now_secs(pool);
     set_complete_since(pool, b2 + 10 * 86400);
-    const auto clamped = store.removals_complete_since();
-    const long long a2 = db_now_secs(pool);
-    REQUIRE(clamped.has_value());
-    CHECK(*clamped >= b2 - yuzu::server::kChangedSinceMarginSecs);
-    CHECK(*clamped <= a2 - yuzu::server::kChangedSinceMarginSecs);
-    const auto wm = store.removals_watermark();
-    REQUIRE(wm.has_value());
-    CHECK(*wm >= *clamped - 10);
-    // A legitimate value (about the retention window ago) is returned exactly as stored.
+    CHECK(store.removals_complete_since() == std::optional<std::int64_t>{b2 + 10 * 86400});
     set_complete_since(pool, b2 - 90 * 86400);
     CHECK(store.removals_complete_since() == std::optional<std::int64_t>{b2 - 90 * 86400});
     set_complete_since(pool, 123456);
@@ -5390,7 +5268,7 @@ TEST_CASE("removals_watermark is the CI delta's watermark and removals_complete_
 }
 
 TEST_CASE("run_retention_prune_removals: 90-day window under the clock guard, capped per pass, "
-          "complete_since is raised BEFORE the delete and never above now minus the window",
+          "complete_since is raised in the delete's own transaction to the delete's cutoff",
           "[pg][device_ci][removals][retention]") {
     YUZU_REQUIRE_PG_DB_TPL(db, device_ci_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
@@ -5401,7 +5279,6 @@ TEST_CASE("run_retention_prune_removals: 90-day window under the clock guard, ca
     const auto remaining = [&] {
         return count_rows(pool, "SELECT count(*) FROM device_inventory_store.device_removal");
     };
-    const auto cutoff_now = [&] { return db_now_secs(pool) - 90 * kDay; };
 
     seed_tombstone(pool, "old", 91 * kDay);
     seed_tombstone(pool, "fresh-89", 89 * kDay);
@@ -5409,27 +5286,15 @@ TEST_CASE("run_retention_prune_removals: 90-day window under the clock guard, ca
     // A baseline far in the past, so an advance is unmistakable (the seed is the creation time).
     set_complete_since(pool, 1000);
 
-    // The claim is raised FIRST (one statement, before the guarded delete), so even a pass that
-    // goes on to be declined leaves it raised to now minus the window and no higher: it over-claims
-    // incompleteness (a consumer gets a refusal), never completeness the delete may have broken.
-    const long long lo0 = cutoff_now();
     // Part 6: a tombstone log is the only record that a device left, so a store with data and no
-    // persisted anchor DECLINES its first pass: nothing deleted.
+    // persisted anchor DECLINES its first pass: nothing deleted, and the claim is NOT touched.
     CHECK(store.run_retention_prune_removals() == 0);
-    const long long hi0 = cutoff_now() + 10 + yuzu::server::DeviceInventoryStore::kRemovalsPreRaiseMarginSeconds;
     CHECK(remaining() == 3);
-    {
-        const auto declined = store.removals_complete_since();
-        REQUIRE(declined.has_value());
-        CHECK(*declined >= lo0); // raised by the pre-raise alone
-        CHECK(*declined <= hi0); // never above now minus the window plus the pre-raise margin
-    }
+    CHECK(store.removals_complete_since() == std::optional<std::int64_t>{1000});
     CHECK(count_rows(pool, "SELECT count(*) FROM device_inventory_store.retention_meta WHERE key = "
                            "'removals_prune_anchor'") == 1);
 
-    // A pass held off by another replica's advisory lock is skipped: nothing deleted, and the claim
-    // is again raised by the pre-raise only.
-    set_complete_since(pool, 1000);
+    // A pass held off by another replica's advisory lock is skipped: nothing deleted, claim untouched.
     {
         auto holder = pool.acquire();
         REQUIRE(holder);
@@ -5439,31 +5304,27 @@ TEST_CASE("run_retention_prune_removals: 90-day window under the clock guard, ca
                     holder.get(), "SELECT pg_advisory_xact_lock(hashtext('device_inventory_store:removals_prune'))",
                     std::vector<std::string>{})
                     .status() == PGRES_TUPLES_OK);
-        const long long lo1 = cutoff_now();
         CHECK(store.run_retention_prune_removals() == 0);
         CHECK(remaining() == 3);
-        const auto skipped = store.removals_complete_since();
-        REQUIRE(skipped.has_value());
-        CHECK(*skipped >= lo1);
-        CHECK(*skipped <= cutoff_now() + 10 + yuzu::server::DeviceInventoryStore::kRemovalsPreRaiseMarginSeconds);
+        CHECK(store.removals_complete_since() == std::optional<std::int64_t>{1000});
         (void)yuzu::server::pg::exec_params(holder.get(), "ROLLBACK", std::vector<std::string>{});
     }
 
-    // The next pass deletes the 91-day row, keeps the newer ones and leaves complete_since at ~cutoff.
-    set_complete_since(pool, 1000);
-    const long long lo = cutoff_now();
+    // The next pass deletes the 91-day row, keeps the newer ones and raises the claim to EXACTLY the
+    // cutoff the delete used: the persisted anchor (the pass's own reading) minus the window.
     CHECK(store.run_retention_prune_removals() == 1);
-    const long long hi = cutoff_now() + 10 + yuzu::server::DeviceInventoryStore::kRemovalsPreRaiseMarginSeconds;
     CHECK(remaining() == 2);
     CHECK(tombstone_count(pool, "old") == 0);
     CHECK(tombstone_count(pool, "fresh-89") == 1);
     CHECK(tombstone_count(pool, "fresh-1") == 1);
-    const auto raised = store.removals_complete_since();
-    REQUIRE(raised.has_value());
-    CHECK(*raised >= lo);
-    CHECK(*raised <= hi);
+    const auto anchor = meta_text(pool, "removals_prune_anchor");
+    REQUIRE(anchor.has_value());
+    const long long cutoff = std::stoll(*anchor) - 90 * kDay;
+    CHECK(store.removals_complete_since() == std::optional<std::int64_t>{cutoff});
+    CHECK(cutoff >= db_now_secs(pool) - 90 * kDay - 30);
+    CHECK(cutoff <= db_now_secs(pool) - 90 * kDay);
 
-    // Never earlier: a complete_since already ahead of this pass's cutoff is left alone.
+    // Never lowered: a claim already ahead of this pass's cutoff is left alone.
     const long long ahead = db_now_secs(pool) - 10 * kDay;
     set_complete_since(pool, ahead);
     seed_tombstone(pool, "old-2", 95 * kDay);
@@ -5471,27 +5332,28 @@ TEST_CASE("run_retention_prune_removals: 90-day window under the clock guard, ca
     CHECK(store.removals_complete_since() == std::optional<std::int64_t>{ahead});
     CHECK(remaining() == 2);
 
-    // A pass with nothing due still raises complete_since to the cutoff when that is ahead.
+    // A pass with nothing expired does not touch the claim: it only ever follows a delete.
     set_complete_since(pool, 1000);
     CHECK(store.run_retention_prune_removals() == 0);
-    CHECK(*store.removals_complete_since() >= lo);
+    CHECK(store.removals_complete_since() == std::optional<std::int64_t>{1000});
 
-    // The cap: at most kRemovalsPruneCapPerPass rows go in one pass; the rest drain on the next.
+    // The cap: at most kRemovalsPruneCapPerPass rows go in one pass; the rest drain on the next, and
+    // each pass that deleted raises the claim.
     exec_stmt(pool, "INSERT INTO device_inventory_store.device_removal (agent_id, removed_at) "
                     "SELECT 'bulk-' || i, EXTRACT(EPOCH FROM clock_timestamp())::bigint - 100 * 86400 "
                     "FROM generate_series(1, " +
                         std::to_string(DeviceInventoryStore::kRemovalsPruneCapPerPass + 7) + ") AS i");
     CHECK(store.run_retention_prune_removals() == DeviceInventoryStore::kRemovalsPruneCapPerPass);
     CHECK(remaining() == 2 + 7);
+    CHECK(*store.removals_complete_since() > 1000);
     CHECK(store.run_retention_prune_removals() == 7);
     CHECK(remaining() == 2);
 }
 
-// Kills: the claim raised AFTER the delete in a second statement (a failed or cut-off pass would then
-// leave the claim BEHIND the deletes and a consumer could be served a complete-looking short feed),
-// and a pass that deletes after its raise failed.
-TEST_CASE("run_retention_prune_removals: a failed raise skips the pass (-1, nothing deleted); a failed delete "
-          "leaves the claim already raised",
+// Kills: a claim raised in a separate statement or transaction from the delete (a failure between
+// them would leave the claim ahead of or behind the deletes), and a failed raise that leaves the
+// delete committed.
+TEST_CASE("run_retention_prune_removals: a pass whose claim raise fails rolls back the delete AND the claim",
           "[pg][device_ci][removals][retention]") {
     YUZU_REQUIRE_PG_DB_TPL(db, device_ci_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 3}};
@@ -5504,31 +5366,45 @@ TEST_CASE("run_retention_prune_removals: a failed raise skips the pass (-1, noth
     };
     seed_tombstone(pool, "old", 91 * kDay);
     seed_tombstone(pool, "fresh", 1 * kDay);
+    // The first pass is the part-6 decline that settles the bootstrap marker; the failing pass below
+    // is the first that reaches the delete.
+    CHECK(store.run_retention_prune_removals() == 0);
 
-    SECTION("the pre-raise statement fails: the pass is skipped and deletes nothing") {
-        // A hand-edited, non-numeric claim makes the GREATEST(...::bigint) statement fail.
-        exec_stmt(pool, "UPDATE device_inventory_store.retention_meta SET value = 'garbled' "
-                        "WHERE key = 'removals_complete_since'");
-        CHECK(store.run_retention_prune_removals() == -1);
-        CHECK(remaining() == 2);
-        CHECK(tombstone_count(pool, "old") == 1);
-        // Run twice: a second attempt behaves the same (and has not written an anchor-driven delete).
-        CHECK(store.run_retention_prune_removals() == -1);
-        CHECK(remaining() == 2);
-    }
-    SECTION("the guarded delete fails after the raise: the claim stays raised, never behind") {
-        set_complete_since(pool, 1000);
-        const long long lo = db_now_secs(pool) - 90 * kDay;
-        exec_stmt(pool, "DROP TABLE device_inventory_store.device_removal");
-        CHECK(store.run_retention_prune_removals() == -1);
-        const auto claim = store.removals_complete_since();
-        REQUIRE(claim.has_value());
-        CHECK(*claim >= lo);
-        CHECK(*claim <= db_now_secs(pool) - 90 * kDay + 10 + yuzu::server::DeviceInventoryStore::kRemovalsPreRaiseMarginSeconds);
-    }
+    // A hand-edited, non-numeric claim makes the in-transaction raise (GREATEST over ::bigint) fail
+    // AFTER the capped delete ran: the delete must be undone with it.
+    exec_stmt(pool, "UPDATE device_inventory_store.retention_meta SET value = 'garbled' "
+                    "WHERE key = 'removals_complete_since'");
+    const auto anchor_before = meta_text(pool, "removals_prune_anchor");
+    CHECK(store.run_retention_prune_removals() == -1);
+    CHECK(remaining() == 2);
+    CHECK(tombstone_count(pool, "old") == 1);
+    CHECK(meta_text(pool, "removals_complete_since") == std::optional<std::string>{"garbled"});
+    CHECK(meta_text(pool, "removals_prune_anchor") == anchor_before); // the whole pass rolled back
+    // The same on a second attempt: nothing sticks.
+    CHECK(store.run_retention_prune_removals() == -1);
+    CHECK(remaining() == 2);
+
+    // Repair the claim: the next pass deletes and raises together.
+    set_complete_since(pool, 1000);
+    CHECK(store.run_retention_prune_removals() == 1);
+    CHECK(remaining() == 1);
+    CHECK(*store.removals_complete_since() > 1000);
 }
 
-TEST_CASE("run_retention_prune_removals declines when every row is expired (would wipe the log)",
+TEST_CASE("run_retention_prune_removals: a delete that fails (table gone) is -1 and leaves the claim as it was",
+          "[pg][device_ci][removals][retention]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, device_ci_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 3}};
+    REQUIRE(pool.valid());
+    DeviceInventoryStore store{pool};
+    REQUIRE(store.is_open());
+    set_complete_since(pool, 1000);
+    exec_stmt(pool, "DROP TABLE device_inventory_store.device_removal");
+    CHECK(store.run_retention_prune_removals() == -1);
+    CHECK(store.removals_complete_since() == std::optional<std::int64_t>{1000});
+}
+
+TEST_CASE("run_retention_prune_removals declines when every row is expired (would wipe the log) and the claim stays",
           "[pg][device_ci][removals][retention]") {
     YUZU_REQUIRE_PG_DB_TPL(db, device_ci_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 3}};
@@ -5540,17 +5416,38 @@ TEST_CASE("run_retention_prune_removals declines when every row is expired (woul
     seed_tombstone(pool, "old-b", 100 * kDay);
     set_complete_since(pool, 1000);
     // First pass: no anchor (declined). Second: the settled marker exists but every datable row is
-    // expired, so the shared guard still treats it as a wipe and declines, and complete_since stays.
-    const long long lo = db_now_secs(pool) - 90 * kDay;
+    // expired, so the shared guard still treats it as a wipe and declines.
     CHECK(store.run_retention_prune_removals() == 0);
     CHECK(store.run_retention_prune_removals() == 0);
     CHECK(count_rows(pool, "SELECT count(*) FROM device_inventory_store.device_removal") == 2);
-    // Declined: nothing was deleted, and the claim is whatever the pre-raise set (now minus the
-    // window), never above it.
-    const auto claim = store.removals_complete_since();
-    REQUIRE(claim.has_value());
-    CHECK(*claim >= lo);
-    CHECK(*claim <= db_now_secs(pool) - 90 * kDay + 10 + yuzu::server::DeviceInventoryStore::kRemovalsPreRaiseMarginSeconds);
+    // Declined: nothing was deleted, so the claim is exactly what it was.
+    CHECK(store.removals_complete_since() == std::optional<std::int64_t>{1000});
+}
+
+// Kills: the seed and the first-page watermark disagreeing (a claim that slides with the clock would
+// refuse a watermark the server just handed out), and a first page that is not stable across time.
+TEST_CASE("a watermark kept from a first page is accepted by a later pull, and again after the clock moves on",
+          "[pg][device_ci][removals]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, device_ci_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 3}};
+    REQUIRE(pool.valid());
+    DeviceInventoryStore store{pool};
+    REQUIRE(store.is_open());
+    const auto claim0 = store.removals_complete_since();
+    REQUIRE(claim0.has_value());
+    // The first page's watermark is the database clock minus 300 s: at or above the seed.
+    const auto w1 = store.removals_watermark();
+    REQUIRE(w1.has_value());
+    CHECK(*w1 >= *claim0);
+    db_sleep(pool, 2);
+    // The claim did not move with the clock, so the kept watermark is still not below it.
+    CHECK(store.removals_complete_since() == claim0);
+    CHECK(*w1 >= *store.removals_complete_since());
+    db_sleep(pool, 2);
+    const auto w2 = store.removals_watermark();
+    REQUIRE(w2.has_value());
+    CHECK(*w2 >= *w1);
+    CHECK(store.removals_complete_since() == claim0);
 }
 
 // Kills: a delete that tombstones in a separate statement or transaction (a failure between them

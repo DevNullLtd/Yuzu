@@ -615,7 +615,8 @@ TEST_CASE("removals page model: next_removed_since is stamped on a first page on
 TEST_CASE("removals page model: a first page's next_removed_since is never below its complete_since",
           "[removals][page_model][watermark][complete_since]") {
     auto s = store_of(2);
-    // The clamped claim can sit a read latency above the watermark read just before it.
+    // Belt and braces: a stored claim above the watermark (an abnormal state, not the seed or a prune
+    // cutoff) never makes the page hand out a value its own next pull would refuse.
     s.watermark = 5000;
     s.complete_since = 5001;
     const auto p = page_of(s, request(5001));
