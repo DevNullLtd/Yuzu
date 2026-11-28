@@ -1079,9 +1079,12 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
          "leaf-name pattern: names, types, sizes, times and the extents of every matched file; "
          "matched files are opened and never read and no file content is read or hashed. One call is one slice: "
          "repeat with the cursor row until a slice answers without one, and read the coverage row "
-         "(an empty result is never confusable with a partial or failed one). Linux, macOS and "
+         "(an empty result is never confusable with a partial or failed one); a busy answer has "
+         "neither and does not end the search. Linux, macOS and "
          "Windows (fixed volumes, walk and extents only); read-only, on by default, AdminOrApproval; stored results are "
-         "readable only with Forensics:Read; busy, timed_out, rejected, no_progress retryable "
+         "readable only with Forensics:Read; busy, device_busy (the device is under load: retry "
+         "after a pause with the same cursor, or with the new one when the answer carries one), "
+         "timed_out, rejected, no_progress retryable "
          "on the same cursor; bad_cursor, max_slices, mount_table_changed terminal; each slice "
          "is its own dispatch, and a non-admin on the supervised MCP tier needs ONE approval "
          "for the whole search (the first slice spends it, later slices that carry the cursor "
@@ -1862,7 +1865,7 @@ std::string AgentRegistry::palette_html(std::string_view query) const {
     return html;
 }
 
-std::vector<std::string> AgentRegistry::all_ids() const {
+std::vector<std::string> AgentRegistry::all_ids(bool* degraded) const {
     // HA WS-5: live_presence() is cached (kPresenceCacheTtl) and runs OFF
     // mu_ — the same rule the evaluate_scope preloads follow, never holding
     // the registry lock across Postgres I/O. An empty presence_reader_
@@ -1882,7 +1885,13 @@ std::vector<std::string> AgentRegistry::all_ids() const {
     // (confined_broadcast's sink, an empty-scope Guardian push) are already
     // tracked separately for the same weakness (#5007) and are not widened
     // here.
-    std::vector<PresenceIdentity> presence = live_presence().value_or(std::vector<PresenceIdentity>{});
+    // #2673: `degraded` reports THIS read, the one the list is built from, so a caller can
+    // never pair a narrowed list with a later successful read.
+    auto read = live_presence();
+    if (degraded)
+        *degraded = !read.has_value();
+    std::vector<PresenceIdentity> presence =
+        std::move(read).value_or(std::vector<PresenceIdentity>{});
 
     std::lock_guard lock(mu_);
     std::vector<std::string> ids;

@@ -1224,6 +1224,47 @@ TEST_CASE("walk_ordered: rows_full ends the slice with the same stop at the same
     CHECK_FALSE(none.advanced);
 }
 
+TEST_CASE("walk_ordered: a stop hook that turns true while the resume path is re-read ends the slice there",
+          "[walk_ordered][file_search][component_walk]") {
+    const auto build = [](Rig& r) {
+        r.dir("/r", {D("a"), F("z")});
+        r.dir("/r/a", {D("b")});
+        r.dir("/r/a/b", {D("c")});
+        r.dir("/r/a/b/c", {F("f1"), F("f2")});
+    };
+    const auto walk = [](Rig& r, const fsr::Position& resume, const WalkLimits& lim, const std::function<bool()>& full) {
+        auto ops = r.ops();
+        return walk_ordered("/r", resume, lim, ops, r.fs.clock + 1h, r.visitor(), kMaxOrderedRetainedBytes, full);
+    };
+    Rig first;
+    build(first);
+    WalkLimits four;
+    four.max_rows = 4; // a, b, c, f1
+    const auto cut = walk(first, {}, four, {});
+    REQUIRE(cut.position.dirs.size() == 3);
+
+    Rig reference;
+    build(reference);
+    const auto uninterrupted = walk(reference, cut.position, {}, {});
+    REQUIRE(uninterrupted.stop == Stop::complete);
+    REQUIRE(reference.visits == Strs{"/r/a/b/c/f2", "/r/z"});
+
+    Rig hooked;
+    build(hooked);
+    const auto held = walk(hooked, cut.position, {}, [&hooked] { return hooked.fs.listed.size() >= 2; });
+    CHECK(held.stop == Stop::section_rows);
+    CHECK(held.position == cut.position);
+    CHECK_FALSE(held.advanced);
+    CHECK_FALSE(held.restarted);
+    CHECK(hooked.visits.empty());
+    CHECK(hooked.fs.listed == Strs{"/r", "/r/a"}); // no listing once the hook turned true
+
+    // and a resume from there finds exactly what an uninterrupted one finds
+    const auto rest = walk(hooked, held.position, {}, {});
+    CHECK(rest.stop == Stop::complete);
+    CHECK(hooked.visits == reference.visits);
+}
+
 TEST_CASE("walk_ordered: a name with a slash or a NUL is a gap and is never joined into a listed path",
           "[walk_ordered][file_search][component_walk]") {
     Rig r;
