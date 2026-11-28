@@ -146,7 +146,8 @@ constexpr const char* kSessionMetadataKey = "x-yuzu-session-id";
 // service_win.cpp's own wording on the same relationship, not "well under").
 //
 // TWO watchdogs on the external-trigger path, and their budgets are independent, not
-// shared: run()'s ScopeExit re-calls guardian_->stop() on EVERY exit (comment below),
+// shared: run()'s ScopeExit re-calls guardian_->stop() (and, since #2181, also drains
+// dex_observer_ - inside W2 too, so W2 additionally bounds that drain) on EVERY exit (comment below),
 // unconditionally, even when AgentImpl::stop() already called it — and GuardianEngine::
 // stop() has no early-out (verified above), so a second call blocks on its own mtx_ then
 // RE-EXECUTES. In the worst case this composes SEQUENTIALLY in wall-clock time: stop()'s
@@ -1498,6 +1499,28 @@ public:
             // idempotency - see above, neither needed an AgentImpl-level layer on top).
             if (guardian_)
                 guardian_->stop();
+            // dex_observer_ (#2181): until now it was stopped ONLY by Agent::stop(), which
+            // now skips it pre-boot_done_ - so a stop() that races the boot block would
+            // otherwise leave it running to ~AgentImpl. Same order as Agent::stop():
+            // guardian_, then dex_observer_, then spark_engine_. Deliberately NO boot-latch
+            // gate here, for the same reason as the spark_engine_ call below (run()'s own
+            // thread, after the boot block - no cross-thread pointer race).
+            // The lock is REQUIRED: dex_observer_->stop() is not safe against concurrent
+            // entry (on Linux two concurrent calls join the same std::thread twice, see
+            // dex_linux_collector.cpp and stop_mu_'s comment), and the watcher / OTA self-
+            // stop thread may be inside Agent::stop() on it right now. A sequential repeat
+            // is safe on all three observers. The lock covers THIS ONE STATEMENT ONLY and
+            // must NEVER be extended over quiesce_run_workers() below: that joins
+            // update_thread_, and the OTA self-stop thread may be parked on stop_mu_ inside
+            // stop() - holding stop_mu_ across the join would deadlock.
+            // Invariant: no `return` may be added between the dex_observer_ store in run()'s
+            // boot block and this ScopeExit's construction - an early exit there would skip
+            // this stop, and stop() skips dex_observer_ pre-latch.
+            {
+                std::lock_guard<std::mutex> lk(stop_mu_);
+                if (dex_observer_)
+                    dex_observer_->stop();
+            }
             // Before thread_pool_ is reset below. Rung 1's engine does not
             // borrow the pool, but rung 2's queued Guardian consumer is expected
             // to dispatch through it (#2037's bounded-dispatch pattern), and this
@@ -1740,6 +1763,15 @@ public:
         // above), so no rule places on spark and detection behavior
         // is unchanged - the wiring exercises construction/shutdown of the spark
         // subsystem before rung 7.7b turns on placement.
+        // #2181: Agent::stop() no longer calls guardian_->stop() before boot_done_, so a stop
+        // requested during this boot block would otherwise leave Guardian un-stopped here and
+        // let start_local() below arm cached enforcing rules. Re-create today's "a stop during
+        // boot leaves Guardian sticky-stopped" behaviour on THIS thread: stop_requested_ is
+        // set at the top of stop() (release), before anything else it does. After this,
+        // wire_spark_engine() and start_local() both no-op on a stopped engine (the Unwired
+        // arm below stays reachable).
+        if (stop_requested_.load(std::memory_order_acquire))
+            guardian_->stop();
         guardian_->wire_spark_engine(
             spark_engine_.get(), cfg_.spark_disable,
             [this](const OutboxEntry& e) { return send_guardian_outbox_entry(e); });
@@ -1783,21 +1815,22 @@ public:
                          r.error());
         }
 
-        // Publish "the spark slot is final" to cross-thread readers — REQUIRED, not
+        // Publish "the boot slots are final" to cross-thread readers - REQUIRED, not
         // advisory. Handlers are installed and g_agent is published BEFORE run() (so a
         // wedged make_agent can still be interrupted), which means Agent::stop() on the
-        // shutdown-watcher / SCM / console thread is concurrent with THIS boot block —
-        // and the catch paths above FREE the engine via reset(). A bare `if
-        // (spark_engine_)` in stop() during that window is a load racing a store/free:
-        // TSan caught it for real (randomized-SIGTERM fuzz, 101 ms delay — read at
-        // stop()'s spark gate vs the make_unique store above). stop() therefore gates
-        // its spark access on this latch and SKIPS spark before it flips: that is safe,
-        // not a leak, because this thread's OWN ScopeExit (armed above) stops the
-        // engine on every run() exit — same thread, no race. After the latch flips the
-        // slot is never written again until ~AgentImpl, which runs after the watcher
-        // join / g_agent_mu barrier. (Governance Gate-3 cpp-safety SAFE-1; the same
+        // shutdown-watcher / SCM / console thread is concurrent with THIS boot block - and
+        // the boot block stores guardian_ and dex_observer_ and stores (and, on the catch
+        // paths above, FREES via reset()) spark_engine_. A bare `if (guardian_)` /
+        // `if (dex_observer_)` / `if (spark_engine_)` in stop() during that window is a load
+        // racing a store/free: TSan caught it for real (spark_engine_: randomized-SIGTERM fuzz,
+        // 101 ms delay; guardian_/dex_observer_: #2181 boot-window fuzz). stop() therefore
+        // gates all three on this latch and SKIPS them before it flips: that is safe, not a
+        // leak, because this thread's OWN ScopeExit (armed above) stops each of them on every
+        // run() exit - same thread, no race. After the latch flips the slots are never
+        // written again until ~AgentImpl, which runs after the watcher join / g_agent_mu
+        // barrier. (Governance Gate-3 cpp-safety SAFE-1, widened by #2181; the same
         // boot-window shape updater_ already handles with updater_mu_.)
-        spark_boot_done_.store(true, std::memory_order_release);
+        boot_done_.store(true, std::memory_order_release);
 
         // Wire trigger dispatch + start the engine. Plugins registered their
         // triggers during init() (above); the engine has been holding them
@@ -4520,25 +4553,31 @@ public:
         // Cancel under ctx_mu_ — see the member's note. The context is a STACK object owned
         // by run()'s reconnect frame, and this runs on the watcher / SCM thread.
         cancel_ctx(subscribe_ctx_);
-        if (guardian_)
-            guardian_->stop();
-        if (dex_observer_)
-            dex_observer_->stop();
-        // Gate on the boot latch BEFORE touching the pointer. This runs on the watcher /
-        // SCM / console thread; run()'s boot block stores AND (on the degrade path) FREES
-        // spark_engine_ until the latch flips — a bare `if (spark_engine_)` here raced
-        // that window (TSan-confirmed via the randomized-SIGTERM fuzz at 101 ms).
-        // Skipping spark pre-latch is safe: run()'s ScopeExit stops the engine on every
-        // run() exit, on run()'s own thread, with NO boot-latch gate of its own (adversarial
-        // review Kimi K1: an earlier revision of this PR gave the ScopeExit's call the same
-        // gate via a shared once-only-flag method, which broke this exact safety net - a
-        // stop() that raced the boot window would set the flag without ever having called
-        // spark_engine_->stop(), permanently skipping the ScopeExit's retry too. Reverted -
-        // each caller keeps its own, deliberately different, gating). Acquire pairs with the
-        // release store at the end of the boot block, so a post-latch read sees the final
-        // pointer value.
-        if (spark_boot_done_.load(std::memory_order_acquire) && spark_engine_)
-            spark_engine_->stop(); // idempotent; completion-barriered by lifecycle_mu_
+        // Gate ALL THREE engine pointers on the boot latch BEFORE touching them (#2181). This
+        // runs on the watcher / SCM / console thread; run()'s boot block stores guardian_,
+        // dex_observer_ and spark_engine_ (and, on the degrade path, FREES spark_engine_)
+        // until the latch flips - a bare `if (guardian_)` here raced those stores (TSan-
+        // confirmed via the randomized-SIGTERM fuzz at 101 ms for spark_engine_, and the
+        // #2181 boot-window fuzz for guardian_/dex_observer_). Skipping them pre-latch is
+        // safe: run()'s ScopeExit stops all three, on run()'s own thread, on every run()
+        // exit, with NO boot-latch gate of its own (adversarial review Kimi K1: an earlier
+        // revision of this PR gave the ScopeExit's call the same gate via a shared once-only-
+        // flag method, which broke this exact safety net - a stop() that raced the boot
+        // window would set the flag without ever having called spark_engine_->stop(),
+        // permanently skipping the ScopeExit's retry too. Reverted - each caller keeps its
+        // own, deliberately different, gating). Guardian's own stop-during-boot is covered
+        // by the stop_requested_ check before wire_spark_engine() in run(). Acquire pairs
+        // with the release store at the end of the boot block, so a post-latch read sees the
+        // final pointer values. Order is load-bearing and unchanged: guardian_, then
+        // dex_observer_, then spark_engine_.
+        if (boot_done_.load(std::memory_order_acquire)) {
+            if (guardian_)
+                guardian_->stop();
+            if (dex_observer_)
+                dex_observer_->stop();
+            if (spark_engine_)
+                spark_engine_->stop(); // idempotent; completion-barriered by lifecycle_mu_
+        }
         // LOCAL COPY. This runs on the watcher / SCM thread while run() may be publishing a
         // fresh Updater on reconnect; the copy keeps this one alive for the whole stop().
         if (auto u = updater())
@@ -4566,7 +4605,7 @@ public:
         // Route A (corrected), #2012/#3840 plan: additive sum of Guardian's
         // own bounded-I/O workers and every Spark mechanism's detached probe
         // workers (spark_detached_workers_, see its own doc comment on why
-        // this NEVER dereferences spark_engine_/spark_boot_done_ - that is
+        // this NEVER dereferences spark_engine_/boot_done_ - that is
         // the whole point of Route A, which fixed a real gap Route B (an
         // earlier design summing only through guardian_'s wired pointer)
         // had: a window where a mechanism's detached worker could exist
@@ -5094,8 +5133,9 @@ private:
     // context and stop() the updater first — `Updater::stop()` now TryCancels
     // its in-flight OTA RPC too (#1434 UP-1), so a stalled download can't hang
     // the join. This is a SUPERSET of what stop() unblocks (stop() additionally
-    // cancels the Subscribe stream and drains guardian_/dex_observer_, which are
-    // member-owned and joined by their own dtors — deliberately NOT joined here).
+    // cancels the Subscribe stream and drains guardian_/dex_observer_. The Run()-exit
+    // ScopeExit has ALREADY stopped (drained) both, inside its W2 watchdog, before it calls
+    // this - #2181 - so they are not joined HERE; the member dtors only free them).
     //
     // TERMINAL-ONLY: this sets stop_requested_, so it must be called only on a
     // path that is actually shutting the agent down (the Run()-exit ScopeExit,
@@ -5249,7 +5289,7 @@ private:
     // Makes Agent::stop()'s own "Thread-safe" doc comment (agent.hpp) actually true.
     std::mutex stop_mu_;
     // A plain bool guarded by stop_mu_, not std::atomic<bool> like stop_requested_/
-    // spark_boot_done_ above - deliberate, not a drift from that idiom: every read and write
+    // boot_done_ above - deliberate, not a drift from that idiom: every read and write
     // of this flag already falls inside the same stop_mu_ critical section (it gates
     // whole-method mutual exclusion, not just a single flag check), so a bare atomic would
     // add nothing and would invite a future edit to check it outside the lock.
@@ -5422,7 +5462,7 @@ private:
     // covering every window the F3 sum must be correct in (pre-boot, mid-
     // boot, post-exception-reset, post-sticky-stop-skip-wiring - Astra's
     // round-3 finding, "F3 orphan-exit accounting - Route A (corrected)").
-    // Never read through spark_engine_ or spark_boot_done_ (that IS the
+    // Never read through spark_engine_ or boot_done_ (that IS the
     // point of Route A - see guardian_active_io_workers() below); its own
     // shared_ptr semantics keep the underlying atomic alive independent of
     // AgentImpl's member-destruction order, since any worker still holding a
@@ -5473,18 +5513,21 @@ private:
     // declaration-order position does not itself require reordering any
     // constructor-body statement.
     std::unique_ptr<GuardianEngine> guardian_;
-    /// TRUE once run()'s spark boot block has finished mutating spark_engine_ (set on
-    /// every path: instantiated, --spark-disable, or degrade-to-no-spark). Agent::stop()
-    /// — which runs on the watcher/SCM/console thread and is reachable from the moment
-    /// g_agent is published, BEFORE run() — must acquire-load this latch before reading
-    /// spark_engine_: the boot block both stores and (on the catch paths) FREES the
-    /// pointer, and TSan caught the bare read racing that window for real (randomized-
-    /// SIGTERM fuzz, 101 ms delay). Pre-latch, stop() skips spark; run()'s own ScopeExit
-    /// covers teardown on that same thread. Post-latch, the slot is never written again
-    /// until ~AgentImpl (after the watcher join / g_agent_mu barrier). The heartbeat
-    /// thread needs no latch — it is spawned by run() AFTER the boot block, so its reads
-    /// are sequenced by thread creation. (Gate-3 cpp-safety SAFE-1.)
-    std::atomic<bool> spark_boot_done_{false};
+    /// TRUE once run()'s boot block has finished mutating guardian_, dex_observer_ and
+    /// spark_engine_ (set on every path: instantiated, --spark-disable, or degrade-to-no-spark;
+    /// guardian_ and dex_observer_ are stored earlier in the same block, spark_engine_ last).
+    /// Agent::stop() - which runs on the watcher/SCM/console thread and is reachable from the
+    /// moment g_agent is published, BEFORE run() - must acquire-load this latch before reading
+    /// any of the three: the boot block both stores them and (on the spark catch paths) FREES
+    /// spark_engine_, and TSan caught the bare reads racing that window for real (spark_engine_:
+    /// randomized-SIGTERM fuzz, 101 ms delay; guardian_/dex_observer_: #2181 boot-window fuzz).
+    /// Pre-latch, stop() skips all three; run()'s own ScopeExit covers teardown of each on that
+    /// same thread (guardian_, dex_observer_, spark_engine_, in that order). Post-latch, the
+    /// slots are never written again until ~AgentImpl (after the watcher join / g_agent_mu
+    /// barrier). The heartbeat thread needs no latch - it is spawned by run() AFTER the boot
+    /// block, so its reads are sequenced by thread creation. (Gate-3 cpp-safety SAFE-1; widened
+    /// from spark_engine_ alone by #2181.)
+    std::atomic<bool> boot_done_{false};
     /// SHARED_PTR BEHIND A MUTEX, not a unique_ptr — and not a std::atomic<shared_ptr> either.
     ///
     /// WHY IT IS SHARED. run() REASSIGNS this on every reconnect (a fresh Updater per
