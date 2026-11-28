@@ -14,6 +14,7 @@
 
 #include <yuzu/agent/win_physical_drives.hpp>
 
+#include "test_bounded_return.hpp"
 #include "test_helpers.hpp"
 
 #include <atomic>
@@ -102,14 +103,20 @@ TEST_CASE("a never-returning drive read times out, then Abandoned, then recovers
         return DriveIdentity{17, false};
     };
 
-    const auto first = read_physical_drives_for_test(200ms, {0u, 1u}, stalled);
+    PhysicalDrives first;
+    yuzu::test::must_return_within(10s, "drive read, never returns", [&] {
+        first = read_physical_drives_for_test(200ms, {0u, 1u}, stalled);
+    });
     CHECK(first.status == BoundedStatus::TimedOut);
     REQUIRE(first.identities.size() == 2); // one entry per index, none kept
     CHECK_FALSE(first.identities[0]);
     CHECK_FALSE(first.identities[1]);
     REQUIRE(entered_f.wait_for(5s) == std::future_status::ready);
 
-    const auto second = read_physical_drives_for_test(kNeverHit, {0u}, stalled);
+    PhysicalDrives second;
+    yuzu::test::must_return_within(10s, "drive read on an abandoned slot", [&] {
+        second = read_physical_drives_for_test(kNeverHit, {0u}, stalled);
+    });
     CHECK(second.status == BoundedStatus::Abandoned);
     REQUIRE(second.identities.size() == 1);
     CHECK_FALSE(second.identities[0]);
@@ -122,6 +129,88 @@ TEST_CASE("a never-returning drive read times out, then Abandoned, then recovers
                }).status == BoundedStatus::Completed;
     }));
 }
+
+TEST_CASE("a drive read waits for a healthy one inside its deadline, then reads for itself",
+          "[bounded_os_call][agent]") {
+    std::promise<void> gate;
+    bool gate_open = false;
+    const auto release = [&] {
+        if (!gate_open) {
+            gate_open = true;
+            gate.set_value();
+        }
+    };
+    yuzu::test::ScopeExit opener{release}; // a failing REQUIRE must not leave the slot held
+    auto entered = std::make_shared<std::promise<void>>();
+    auto entered_f = entered->get_future();
+    auto active = std::make_shared<std::atomic<int>>(0);
+    auto most = std::make_shared<std::atomic<int>>(0);
+    auto fast_calls = std::make_shared<std::atomic<int>>(0);
+    const auto enter = [active, most] {
+        const int now = ++*active;
+        int seen = most->load();
+        while (now > seen && !most->compare_exchange_weak(seen, now)) {}
+    };
+    const Read healthy = [opened = gate.get_future().share(), entered, active,
+                          enter](std::uint32_t index) -> std::optional<DriveIdentity> {
+        enter();
+        entered->set_value();
+        opened.wait();
+        --*active;
+        return DriveIdentity{index, false};
+    };
+    const Read fast = [active, fast_calls,
+                       enter](std::uint32_t index) -> std::optional<DriveIdentity> {
+        enter();
+        ++*fast_calls;
+        --*active;
+        return DriveIdentity{index, true};
+    };
+
+    auto first = std::async(std::launch::async,
+                            [&] { return read_physical_drives_for_test(kNeverHit, {1u}, healthy); });
+    REQUIRE(entered_f.wait_for(5s) == std::future_status::ready);
+
+    // A caller whose budget ends while the healthy read is still running is told Busy and its
+    // reader never starts.
+    PhysicalDrives short_budget;
+    yuzu::test::must_return_within(10s, "drive read behind a healthy one, short budget", [&] {
+        short_budget = read_physical_drives_for_test(200ms, {2u}, fast);
+    });
+    CHECK(short_budget.status == BoundedStatus::Busy);
+    REQUIRE(short_budget.identities.size() == 1);
+    CHECK_FALSE(short_budget.identities[0]);
+    CHECK(fast_calls->load() == 0);
+
+    // One with budget waits for it and then reads for itself.
+    auto second = std::async(std::launch::async,
+                             [&] { return read_physical_drives_for_test(kNeverHit, {3u}, fast); });
+    CHECK(second.wait_for(300ms) == std::future_status::timeout); // parked, not answered Busy
+    release();
+    const auto a = first.get();
+    const auto b = second.get();
+    REQUIRE(a.status == BoundedStatus::Completed);
+    REQUIRE(a.identities.size() == 1);
+    REQUIRE(a.identities[0]);
+    CHECK(a.identities[0]->bus_type == 1);
+    REQUIRE(b.status == BoundedStatus::Completed);
+    REQUIRE(b.identities.size() == 1);
+    REQUIRE(b.identities[0]);
+    CHECK(b.identities[0]->bus_type == 3);
+    CHECK(most->load() == 1); // never two readers at once
+}
+
+#ifndef _WIN32
+TEST_CASE("read_physical_drives keeps no answer for a drive on a host with no physical drives",
+          "[bounded_os_call][agent]") {
+    const auto r = read_physical_drives(yuzu::agent::win::kPhysicalDrivesDeadline,
+                                        {0u, 63u, 64u, std::nullopt});
+    CHECK(r.status == BoundedStatus::Completed);
+    REQUIRE(r.identities.size() == 4);
+    for (const auto& id : r.identities)
+        CHECK_FALSE(id);
+}
+#endif
 
 TEST_CASE("read_physical_drives asked for no drive completes with no answer",
           "[bounded_os_call][agent]") {
