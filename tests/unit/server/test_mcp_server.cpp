@@ -11926,63 +11926,197 @@ TEST_CASE("MCP get_device_live processes: dispatches processes/list_hashed, pars
 
 // The nine kinds added after uptime and processes: each dispatches its own (plugin, action) as the
 // caller, audits its own per-kind verb, and answers the generic or disk shape with notes.
+namespace {
+// The nine kinds C1 added to the MCP tool: the dispatched pair, one well-formed data row and a cell
+// of it, and an answer that is a status line only with the per-kind rule for it (a count 0 answer
+// carrying the line as a note, or a device_error). The same table is in test_rest_guaranteed_state.cpp.
+struct McpLiveKindCase {
+    const char* kind;
+    const char* plugin;
+    const char* action;
+    const char* normal;
+    const char* cell_pointer;
+    const char* cell_value;
+    const char* status_only;
+    bool empty_is_normal;
+};
+const McpLiveKindCase kMcpLiveKindCases[] = {
+    {"disk", "disk_space", "free", "disk|/|500107862016|123456789|75", "/filesystems/0/path", "/",
+     "warning|disk unreadable", false},
+    {"hw_disks", "hardware", "disks", "disk|0|Samsung SSD 980|931|nvme|nvme", "/rows/0/1",
+     "Samsung SSD 980", "disk|0|unknown|0|unknown|unknown", false},
+    {"hw_memory", "hardware", "memory", "dimm|DIMM0|16384|DDR4|3200|-|-|-", "/rows/0/0", "DIMM0",
+     "dimm|unknown|0|unknown|0|-|-|-", false},
+    {"hw_processors", "hardware", "processors", "cpu|0|Intel i7|8|16|3600|-|-", "/rows/0/1",
+     "Intel i7", "cpu|0|unknown|0|0|0|-|-", false},
+    {"hw_drivers", "hardware", "drivers", "driver|0|nvme|1.0|2024-01-01|MS|SCSIAdapter",
+     "/rows/0/1", "nvme", "driver|0|unknown", true},
+    {"battery", "power_health", "battery", "battery|1|charging|83|-1|312|91", "/rows/0/1",
+     "charging", "battery|0|unknown|-1|-1|-1|-1", true},
+    {"thermal", "power_health", "thermal", "thermal|ok|acpitz|41.0", "/rows/0/1", "acpitz",
+     "thermal|constrained|no_thermal_zones_exposed", true},
+    {"smart", "disk_actions", "smart", "smart|PhysicalDrive0|Samsung|nvme|ssd|ok|5|100|-",
+     "/rows/0/1", "Samsung",
+     "smart|-|-|unknown|unknown|unsupported|-|-|drive health is not implemented", true},
+    {"volumes", "disk_actions", "volumes", "volume|C:|C:/|PhysicalDrive0|NTFS|248158093312|-",
+     "/rows/0/0", "C:", "volume|-|-|-|-|-|not implemented", true},
+};
+} // namespace
+
 TEST_CASE("MCP get_device_live: each of the nine hardware and disk kinds dispatches its own pair, audits its own "
           "verb and answers its own shape",
           "[pg][mcp][integration][live][2146][kinds]") {
     YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
-    struct Case {
-        const char* kind;
-        const char* plugin;
-        const char* action;
-        const char* output;
-        std::size_t rows;
-    };
-    const Case cases[] = {
-        {"disk", "disk_space", "free", "disk|/|500107862016|123456789|75", 1},
-        {"hw_disks", "hardware", "disks", "disk|0|Samsung SSD 980|931|nvme|nvme", 1},
-        {"hw_memory", "hardware", "memory", "dimm|DIMM0|16384|DDR4|3200|-|-|-", 1},
-        {"hw_processors", "hardware", "processors", "cpu|0|Intel i7|8|16|3600|-|-", 1},
-        {"hw_drivers", "hardware", "drivers", "driver|0|nvme|1.0|2024-01-01|MS|SCSIAdapter", 1},
-        {"battery", "power_health", "battery", "battery|1|charging|83|-1|312|91", 1},
-        {"thermal", "power_health", "thermal", "thermal|ok|acpitz|41.0", 1},
-        {"smart", "disk_actions", "smart", "smart|PhysicalDrive0|Samsung|nvme|ssd|ok|5|100|-", 1},
-        {"volumes", "disk_actions", "volumes", "volume|C:|C:/|PhysicalDrive0|NTFS|248158093312|-", 1},
-    };
-    for (const auto& c : cases) {
-        INFO(c.kind);
-        LiveMcpFixture f{db.dsn()};
-        const std::string cid = std::string("live-cmd-kind-") + c.kind;
-        f.probe.result.command_id = cid;
-        f.put_row(cid, "WS-1", 1, c.output);
-        f.start();
-        const auto res = f.call("WS-1", c.kind);
-        const auto p = live_payload(res);
-        CHECK(f.probe.plugin == c.plugin);
-        CHECK(f.probe.action == c.action);
-        CHECK(f.probe.agent_ids == std::vector<std::string>{"WS-1"});
-        CHECK(f.probe.params.empty());
-        CHECK(f.probe.caller.approval_provenance == yuzu::server::ApprovalProvenance::None);
-        CHECK(p["kind"] == c.kind);
-        CHECK(p["count"] == c.rows);
-        CHECK(p["truncated"] == false);
-        CHECK(p["notes"].is_array());
-        CHECK(p["notes"].empty());
-        if (std::string_view(c.kind) == "disk") {
-            CHECK(p["filesystems"].size() == 1);
-            CHECK(p["filesystems"][0]["total_bytes"] == 500107862016LL);
-        } else {
-            CHECK(p["rows"].size() == c.rows);
-            CHECK(p["columns"].is_array());
-            CHECK(p["raw_rows"].is_array());
+    for (const auto& c : kMcpLiveKindCases) {
+        DYNAMIC_SECTION(c.kind) {
+            LiveMcpFixture f{db.dsn()};
+            const std::string cid = std::string("live-cmd-kind-") + c.kind;
+            f.probe.result.command_id = cid;
+            f.put_row(cid, "WS-1", 1, c.normal);
+            f.start();
+            const auto res = f.call("WS-1", c.kind);
+            const auto p = live_payload(res);
+            CHECK(f.probe.plugin == c.plugin);
+            CHECK(f.probe.action == c.action);
+            CHECK(f.probe.agent_ids == std::vector<std::string>{"WS-1"});
+            CHECK(f.probe.params.empty());
+            CHECK(f.probe.caller.approval_provenance == yuzu::server::ApprovalProvenance::None);
+            CHECK(p["kind"] == c.kind);
+            CHECK(p["count"] == 1);
+            CHECK(p["truncated"] == false);
+            REQUIRE(p["notes"].is_array());
+            CHECK(p["notes"].empty()); // a data row is not a note
+            CHECK(p.at(nlohmann::json::json_pointer(c.cell_pointer)) == c.cell_value);
+            if (std::string_view(c.kind) == "disk") {
+                CHECK(p["filesystems"].size() == 1);
+                CHECK(p["filesystems"][0]["total_bytes"] == 500107862016LL);
+            } else {
+                CHECK(p["rows"].size() == 1);
+                CHECK(p["columns"].is_array());
+                CHECK(p["raw_rows"].empty());
+            }
+            // The per-kind audit verb, exactly as the dashboard path names it.
+            REQUIRE(live_domain_rows(f.ts).size() == 1);
+            CHECK(live_domain_rows(f.ts)[0] == std::string("device.live.") + c.kind + "|requested");
+            CHECK(f.ts.audit_log.back() == "mcp.get_device_live|success");
+            CHECK(mcp_live_count(f.metrics, c.kind, "ok") == 1.0);
+            // structuredContent mirrors the text.
+            CHECK(nlohmann::json::parse(res->body)["result"]["structuredContent"] == p);
         }
-        // The per-kind audit verb, exactly as the dashboard path names it.
-        REQUIRE(live_domain_rows(f.ts).size() == 1);
-        CHECK(live_domain_rows(f.ts)[0] == std::string("device.live.") + c.kind + "|requested");
-        CHECK(f.ts.audit_log.back() == "mcp.get_device_live|success");
-        CHECK(mcp_live_count(f.metrics, c.kind, "ok") == 1.0);
-        // structuredContent mirrors the text.
-        CHECK(nlohmann::json::parse(res->body)["result"]["structuredContent"] == p);
     }
+}
+
+TEST_CASE("MCP get_device_live: an answer of a status line only is count 0 with the line as a note where no data "
+          "row is normal, and a device_error elsewhere",
+          "[pg][mcp][integration][live][2146][kinds]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    for (const auto& c : kMcpLiveKindCases) {
+        DYNAMIC_SECTION(c.kind << (c.empty_is_normal ? " count 0" : " device_error")) {
+            LiveMcpFixture f{db.dsn()};
+            // The expected rule is the table's own flag, so a flipped flag fails here.
+            CHECK(yuzu::server::live::resolve_rest_kind(c.kind)->empty_is_normal == c.empty_is_normal);
+            const std::string cid = std::string("live-cmd-status-only-") + c.kind;
+            f.probe.result.command_id = cid;
+            f.put_row(cid, "WS-1", 1, std::string(c.status_only) + "\n");
+            f.start();
+            if (c.empty_is_normal) {
+                const auto p = live_payload(f.call("WS-1", c.kind));
+                CHECK(p["count"] == 0);
+                CHECK(p["rows"].empty());
+                CHECK(p["notes"] == nlohmann::json::array({c.status_only}));
+                CHECK(p["truncated"] == false);
+                CHECK(mcp_live_count(f.metrics, c.kind, "ok") == 1.0);
+            } else {
+                const auto err = live_error(f.call("WS-1", c.kind));
+                CHECK(err["message"].get<std::string>().find("no usable live data") != std::string::npos);
+                CHECK(err["data"]["reason"] == "device_error");
+                CHECK(mcp_live_count(f.metrics, c.kind, "device_error") == 1.0);
+                CHECK(mcp_live_count(f.metrics, c.kind, "ok") == 0.0);
+                CHECK(f.ts.audit_log.back() != "mcp.get_device_live|success");
+            }
+        }
+    }
+}
+
+TEST_CASE("MCP get_device_live: each kind's row cap is its table value; more rows are cut and flagged truncated",
+          "[pg][mcp][integration][live][2146][kinds]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    for (const auto& c : kMcpLiveKindCases) {
+        DYNAMIC_SECTION(c.kind) {
+            LiveMcpFixture f{db.dsn()};
+            const auto lk = yuzu::server::live::resolve_rest_kind(c.kind);
+            REQUIRE(lk);
+            const std::size_t cap = lk->mcp_max_rows;
+            // The schema's maxItems is the same number (pinned in the schema test); here the handler
+            // is shown to cut at it. cap + 1 well-formed data rows of the kind.
+            std::string out;
+            for (std::size_t i = 0; i < cap + 1; ++i)
+                out += std::string(c.normal) + "\n";
+            const std::string cid = std::string("live-cmd-cap-") + c.kind;
+            f.probe.result.command_id = cid;
+            f.put_row(cid, "WS-1", 1, out);
+            f.start();
+            const auto p = live_payload(f.call("WS-1", c.kind));
+            const char* array = std::string_view(c.kind) == "disk" ? "filesystems" : "rows";
+            CHECK(p[array].size() == cap);
+            CHECK(p["count"] == cap);
+            CHECK(p["truncated"] == true);
+            CHECK(f.ts.audit_details.back().find("truncated=true") != std::string::npos);
+        }
+    }
+}
+
+TEST_CASE("MCP get_device_live: the driver list's own truncation marker is a note and does not set truncated",
+          "[pg][mcp][integration][live][2146][kinds]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    LiveMcpFixture f{db.dsn()};
+    f.probe.result.command_id = "live-cmd-marker";
+    f.put_row("live-cmd-marker", "WS-1", 1,
+              "driver|0|nvme|1.0|2024-01-01|MS|SCSIAdapter\ndriver|1|__truncated__||||\n");
+    f.start();
+    const auto p = live_payload(f.call("WS-1", "hw_drivers"));
+    CHECK(p["count"] == 1);
+    CHECK(p["rows"][0][1] == "nvme");
+    CHECK(p["notes"] == nlohmann::json::array({"driver|1|__truncated__"}));
+    // Owner decision: the marker is the plugin's own cap (Windows, 512 rows), reported as a note; the
+    // server's `truncated` flag is for the server's own cuts.
+    CHECK(p["truncated"] == false);
+}
+
+TEST_CASE("MCP get_device_live: a generic answer of CRLF lines and invalid bytes renders valid JSON with no "
+          "carriage return in any cell",
+          "[pg][mcp][integration][live][2146][kinds]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    LiveMcpFixture f{db.dsn()};
+    f.probe.result.command_id = "live-cmd-crlf";
+    f.put_row("live-cmd-crlf", "WS-1", 1,
+              "disk|0|Bad\xff\xfe Name|10|ssd|nvme\r\ndisk|1|Second|20|hdd|sata\r\n");
+    f.start();
+    const auto p = live_payload(f.call("WS-1", "hw_disks"));
+    CHECK(p["count"] == 2);
+    CHECK(p["rows"][1][1] == "Second");
+    CHECK(p["rows"][1][4] == "sata"); // the CRLF terminator is not part of the last cell
+    for (const auto& row : p["rows"])
+        for (const auto& cell : row)
+            CHECK(cell.get<std::string>().find('\r') == std::string::npos);
+}
+
+TEST_CASE("MCP get_device_live: a generic answer spread over several stored rows is read whole and in order",
+          "[pg][mcp][integration][live][2146][kinds]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    LiveMcpFixture f{db.dsn()};
+    f.probe.result.command_id = "live-cmd-chunks";
+    f.put_row("live-cmd-chunks", "WS-1", 0, "disk|0|First|10|ssd|nvme\n");
+    f.put_row("live-cmd-chunks", "WS-1", 0, "disk|1|Second|20|ssd|sata\n");
+    f.put_row("live-cmd-chunks", "WS-1", 0, "disk|2|Third|30|hdd|sata");
+    f.put_row("live-cmd-chunks", "WS-1", 1, "");
+    f.start();
+    const auto p = live_payload(f.call("WS-1", "hw_disks"));
+    CHECK(p["count"] == 3);
+    CHECK(p["rows"][0][1] == "First");
+    CHECK(p["rows"][1][1] == "Second");
+    CHECK(p["rows"][2][1] == "Third");
+    CHECK(p["notes"].empty());
 }
 
 TEST_CASE("MCP get_device_live: a status line is a note and a kind where no data row is normal answers count 0; "
@@ -12467,6 +12601,42 @@ TEST_CASE("MCP get_device_live: refused under --mcp-read-only, with a denied row
     CHECK(probe.calls == 0);
     CHECK(ts.audit_log == std::vector<std::string>{"mcp.get_device_live|denied"});
     CHECK(mcp_live_count(metrics, "uptime", "read_only_refused") == 1.0);
+}
+
+TEST_CASE("MCP get_device_live: every served kind is refused for a supervised or readonly token and in "
+          "read-only mode, counted under its own kind, with nothing sent and no domain row",
+          "[mcp][integration][live][2146][kinds]") {
+    struct Mode {
+        const char* name;
+        const char* tier;
+        bool read_only_mode;
+        const char* outcome;
+    };
+    const Mode modes[] = {{"supervised", "supervised", false, "approval_refused"},
+                          {"readonly", "readonly", false, "tier_refused"},
+                          {"read-only server", "operator", true, "read_only_refused"}};
+    for (const auto& mode : modes) {
+        for (const auto& kind : yuzu::server::live::rest_kind_tokens()) {
+            DYNAMIC_SECTION(mode.name << " " << kind) {
+                yuzu::MetricsRegistry metrics;
+                LiveDispatchProbe probe;
+                McpTestServer ts;
+                ts.metrics_for_test = &metrics;
+                ts.read_only_mode_ = mode.read_only_mode;
+                ts.scoped_perm_fn_for_test = [](const httplib::Request&, httplib::Response&,
+                                                const std::string&, const std::string&,
+                                                const std::string&) { return true; };
+                ts.start_with_dispatch(probe.fn(), mode.tier);
+                const auto err = live_error(ts.call(live_req(live_args("WS-1", kind))));
+                CHECK(err["code"] == yuzu::server::mcp::kTierDenied);
+                CHECK(probe.calls == 0);
+                CHECK(live_domain_rows(ts).empty());
+                CHECK(ts.audit_log == std::vector<std::string>{"mcp.get_device_live|denied"});
+                CHECK(mcp_live_count(metrics, kind, mode.outcome) == 1.0);
+                CHECK(mcp_live_count(metrics, "unknown", mode.outcome) == 0.0);
+            }
+        }
+    }
 }
 
 TEST_CASE("MCP get_device_live: the scoped gates run before the supervised and read-only refusals, so "
