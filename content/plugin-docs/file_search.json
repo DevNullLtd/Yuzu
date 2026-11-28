@@ -307,17 +307,17 @@
           },
           "row_count": 8,
           "rows": [
-            "match|/tmp/yuzu_test_file_search_sample/n1/n2/n3/n4/n5/n6/n7/n8/n9/n10/n11/yuzu-fs-control-d12.bin|file|0000000000000830:00000000000d4348|8|1795498457|system",
-            "extents|0000000000000830:00000000000d4348|ok|1|0:0:4096:delalloc",
-            "match|/tmp/yuzu_test_file_search_sample/yuzu-fs-control-d1.bin|file|0000000000000830:0000000000029a5b|8|1795498457|system",
-            "extents|0000000000000830:0000000000029a5b|ok|1|0:0:4096:delalloc",
-            "match|/tmp/yuzu_test_file_search_sample/yuzu-fs-control-dir|directory|0000000000000830:00000000000d4349|-|-|system"
+            "match|/tmp/yuzu_test_file_search_sample/n1/n2/n3/n4/n5/n6/n7/n8/n9/n10/n11/yuzu-fs-control-d12.bin|file|0000000000000830:00000000000774c2|8|1795872193|system",
+            "extents|0000000000000830:00000000000774c2|ok|1|0:0:4096:delalloc",
+            "match|/tmp/yuzu_test_file_search_sample/yuzu-fs-control-d1.bin|file|0000000000000830:00000000000774c3|8|1795872193|system",
+            "extents|0000000000000830:00000000000774c3|ok|1|0:0:4096:delalloc",
+            "match|/tmp/yuzu_test_file_search_sample/yuzu-fs-control-dir|directory|0000000000000830:000000000007725c|-|-|system"
           ],
           "truncated": false
         }
       ],
       "stamp": {
-        "date": "2026-11-24",
+        "date": "2026-11-28",
         "host_class": "vm",
         "leg_hash": "d2997fe1071a",
         "os": "linux",
