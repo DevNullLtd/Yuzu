@@ -143,7 +143,7 @@ enum class LiveKindClass : unsigned char { kQuick, kSlow };
 
 /// The class of the allowlist-resolved kind token, read from the kind table's `slow` flag
 /// (live_model.hpp `LiveKind::slow`): the table is the ONE place that names the slow kinds, and
-/// every retry hint below follows it. `processes` is the only one marked (its plugin budget is
+/// every retry hint below follows it. `processes` is the only SERVED one marked (`process_tree` is marked too but unserved; the budget is
 /// `kActionBudget`, pinned to `kLiveReadProcessesTimeoutRetryMs` by
 /// tests/test_live_retry_budget_lexical.py). A token that is not a table row is QUICK.
 [[nodiscard]] inline LiveKindClass live_kind_class(std::string_view kind) {

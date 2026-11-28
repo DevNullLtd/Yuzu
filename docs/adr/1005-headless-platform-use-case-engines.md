@@ -2252,7 +2252,7 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
        (`output_too_large`); MCP cuts each kind at its own row cap held in the
        table (`mcp_max_rows`: 1000, 256, 128, 64 or 16, mirrored in the output
        schema's `maxItems` and pinned by a test) and sets `truncated`. The retry
-       class of each kind is the table's `slow` flag; only `processes` is slow.
+       class of each kind is the table's `slow` flag; only `processes` is slow among the served kinds (`process_tree`, unserved, is marked slow in the table for C2).
      - **Gates and audit.** The two scoped gates and the fail-closed `requested`
        row are unchanged and apply to every kind, each under its own
        `device.live.<kind>` verb (eleven). Each of the eleven pairs classifies

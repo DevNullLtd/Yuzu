@@ -15,7 +15,7 @@ namespace {
 using json = nlohmann::ordered_json; // insertion order: the REST key order is part of the wire shape
 
 /// `notes` (bounded) and, when some were left out, `notes_omitted`. Each note is at most
-/// kLiveNoteMaxBytes for valid UTF-8; for invalid input the note can be 1 to 3 bytes shorter.
+/// kLiveNoteMaxBytes; the cut backs up to a character boundary, so the note can be 1 to 3 bytes shorter (a multibyte character or invalid input at the cut).
 void put_notes(json& o, const std::vector<std::string>& lines) {
     json notes = json::array();
     const std::size_t kept = std::min(lines.size(), kLiveMaxNotes);
