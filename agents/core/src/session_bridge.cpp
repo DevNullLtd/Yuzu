@@ -920,7 +920,6 @@ bool SessionBridge::Impl::try_load_locked(std::int64_t now_w, SteadyTime now_s) 
         return false;
     }
     stream::Index fresh;
-    std::map<std::string, stream::Record> parsed;
     for (const auto& k : *keys) {
         const auto body = store.get_entry(kBridgeKvNamespace, k.key);
         if (!body) {
@@ -934,7 +933,10 @@ bool SessionBridge::Impl::try_load_locked(std::int64_t now_w, SteadyTime now_s) 
         stream::IndexEntry entry;
         if (rec && rec->id == id) {
             entry = stream::index_entry(*rec, static_cast<std::size_t>(k.bytes));
-            parsed.emplace(id, std::move(*rec));
+            // A crash may have left its claim in flight. Then the body is let go: one record in
+            // memory at a time, and only the open ones are read again below.
+            if (!rec->command_id.empty())
+                resolve_claim_locked(rec->command_id, rec->action, now_w, now_s);
         } else {
             // Kept, and never opened: only the purge deletes it.
             count(BridgeEvent::store_failed);
@@ -949,17 +951,7 @@ bool SessionBridge::Impl::try_load_locked(std::int64_t now_w, SteadyTime now_s) 
     index = std::move(fresh);
     open.clear();
     deferred.clear();
-    // Claims first, while every body is at hand: a crash may have left one in flight.
-    for (const auto& [id, rec] : parsed)
-        if (!rec.command_id.empty())
-            resolve_claim_locked(rec.command_id, rec.action, now_w, now_s);
-    const auto selected = stream::select_open(index, {}, now_w);
-    for (const auto& id : selected.open)
-        open.emplace(id, make_open(std::move(parsed.at(id))));
-    for (const auto& d : selected.deferred) {
-        deferred.insert(d.id);
-        count(BridgeEvent::reopen_deferred);
-    }
+    refresh_open_locked(now_w); // the one open-set rule: reads the selected bodies, counts the waiting
     return true;
 }
 

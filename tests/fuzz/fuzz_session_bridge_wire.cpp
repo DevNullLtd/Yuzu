@@ -34,7 +34,7 @@ void check_key(std::string key) {
         if (c >= 'A' && c <= 'Z')
             c = static_cast<char>(c - 'A' + 'a');
     }
-    for (const char* reserved : {"user", "session", "stream_id", "state", "expires_at", "gap"})
+    for (const char* reserved : {"user", "session", "stream_id", "state", "expires_at", "gap", "trail"})
         require(key != reserved);
 }
 

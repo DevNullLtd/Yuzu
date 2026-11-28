@@ -1609,6 +1609,16 @@ TEST_CASE("session bridge: stored surveys are read at start, and only open ones 
     store.set("__bridge__", "stream/" + bad_id, "{ this is not a record");
 
     std::atomic<int> body_reads{0};
+    std::mutex reads_mu;
+    std::vector<std::string> start_reads; // the stream bodies the start-up load asked for, in order
+    store.on_get_entry = [&](std::string_view, std::string_view key)
+        -> std::optional<yuzu::test::FakeJournalStore::ReadResult> {
+        if (key.starts_with("stream/")) {
+            const std::lock_guard lock(reads_mu);
+            start_reads.emplace_back(key.substr(7));
+        }
+        return std::nullopt;
+    };
     yuzu::MetricsRegistry metrics;
     auto backend = std::make_unique<FakeBackend>();
     backend->listing = SessionListing{ListingState::usable, {}};
@@ -1621,6 +1631,12 @@ TEST_CASE("session bridge: stored surveys are read at start, and only open ones 
                              std::vector<YuzuParam>{{"stream_id", id.c_str()}}, "c"});
     };
     CHECK(event("store_failed") == 1); // the one that does not parse: kept and counted
+    {
+        // One pass reads every record once and keeps only its index entry; the open survey's body
+        // is read again after that pass, and no other body is.
+        const std::lock_guard lock(reads_mu);
+        CHECK(start_reads == std::vector<std::string>{open_id, closed_id, bad_id, open_id});
+    }
 
     store.on_get_entry = [&](std::string_view, std::string_view key)
         -> std::optional<yuzu::test::FakeJournalStore::ReadResult> {
