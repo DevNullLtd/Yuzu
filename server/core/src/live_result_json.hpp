@@ -22,7 +22,8 @@
 ///
 /// `notes` versus `raw_rows` (the rule):
 ///   - `notes` is the machine-attention channel, present on EVERY kind: the plugin lines that are
-///     NOT data rows, so a caller never reads "unavailable" as an empty success. A line is a note
+///     NOT data rows, so a caller can see why a kind has no data row (read them with `result_status`:
+///     a failed read that still wrote a status line can answer count 0). A line is a note
 ///     when it is a non-empty output line that no data row was built from (a foreign prefix, an
 ///     `error|` line in the middle of the output, an unparseable `uptime_seconds|unknown`), or, for
 ///     a generic kind, a data-prefix row that the kind's `status_rows` name as a status row (a
