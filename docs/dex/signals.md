@@ -82,7 +82,8 @@ The same history is available from the device page's DEX tab.
 **Get live info.** On a device page, **Get live info** asks the device for live
 readings. Viewing a device page never dispatches anything on its own; the read
 happens only when you click. The REST route and the MCP tool support eleven kinds
-(uptime, processes, disk and eight hardware and power kinds). The device page
+(uptime, processes, disk and the eight hardware and disk kinds `hw_disks`, `hw_memory`,
+`hw_processors`, `hw_drivers`, `battery`, `thermal`, `smart` and `volumes`). The device page
 offers more, each with its own `device.live.<kind>` audit verb; see
 [device management](../user-manual/device-management.md#get-live-info).
 

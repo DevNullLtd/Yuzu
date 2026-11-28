@@ -2255,9 +2255,12 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
        class of each kind is the table's `slow` flag. Ten kinds are slow: `processes` and
        `process_tree` (the processes plugin's 120 s action budget; `process_tree` is
        unserved) and, by owner decision of 2026-11-28, the eight hardware and disk
-       kinds, whose Windows reads can outlive the 25 s poll (WMI up to 60 s;
-       `smart` and `volumes` have no deadline at all). Their 120 s hint is a
-       conservative price, not a measured budget, and no hint is fully honest for
+       kinds `hw_disks`, `hw_memory`, `hw_processors`, `hw_drivers`, `battery`, `thermal`, `smart` and `volumes`. On Windows `hw_disks`, `hw_memory`, `hw_processors` and
+       `hw_drivers` can take up to 60 s through WMI (above the 25 s poll),
+       `smart` and `volumes` have no deadline at all, and `battery` and
+       `thermal` are fast there; all eight are priced in the one class so that a
+       single rule covers every hardware and disk read, conservatively. Their
+       120 s hint is a conservative price, not a measured budget, and no hint is fully honest for
        Windows `smart` and `volumes`; only `uptime` and `disk` stay quick. Non-data
        lines past the parser's 20000-line bound are counted into `notes_omitted` and
        cut the answer like a further data row, for every kind (REST
