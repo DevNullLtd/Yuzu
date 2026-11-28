@@ -19,8 +19,8 @@ struct KindEntry {
     LiveKind kind;
 };
 
-// The ONE kind table. Order is the dashboard's historical order. Only `uptime` and
-// `processes` carry rest_v1 = true: that is the whole REST subset.
+// The ONE kind table. Order is the dashboard's historical order. The rows flagged rest_v1 are
+// the REST and MCP subset.
 const std::vector<KindEntry>& kind_table() {
     static const std::vector<KindEntry> kTable = [] {
         std::vector<KindEntry> t;
@@ -50,7 +50,11 @@ const std::vector<KindEntry>& kind_table() {
                                     "device.live.connections"});
         add("capture_sources",
             LiveKind{"echo", "status", "Capture sources", "device.live.capture_sources"});
-        add("disk", LiveKind{"disk_space", "free", "Disk space", "device.live.disk"});
+        // disk_space/free writes exactly one `disk|` row (the platform root volume) or an `error|`
+        // line with a non-zero exit, so an answer with no row is never a normal one.
+        LiveKind disk{"disk_space", "free", "Disk space", "device.live.disk"};
+        disk.mcp_max_rows = 16;
+        add("disk", std::move(disk));
 
         // Physical-kit panels. Ten cards surfacing physical-hardware detail, reusing plugin
         // actions that already exist on the agent. Each emits flat
@@ -58,8 +62,20 @@ const std::vector<KindEntry>& kind_table() {
         // pipe-row path (parse_generic_rows + render_device_live_generic) drives all ten
         // off the `columns` list rather than a bespoke parser per kind. plugin2/action2 are
         // empty: these kinds have no secondary joined dispatch.
-        add("hw_disks", LiveKind{"hardware", "disks", "Disks", "device.live.hw_disks", "", "",
-                                 "disk", {"index", "model", "size_gb", "media_type", "interface"}});
+        // The JSON surfaces (rest_v1) report a status row (a placeholder or an "unavailable" marker
+        // the plugin writes under the kind's own prefix) as a `notes` entry and not as a data row.
+        // `empty_is_normal` is the per-kind answer to "can a healthy device return no data row".
+        // Evidence per kind is the producing plugin: hardware/disks, memory and processors write a
+        // sentinel row only when the read failed (every device has disks, memory and a CPU), so an
+        // answer with no data row stays a `device_error`. mcp_max_rows is the MCP row cap (the output
+        // schema's maxItems mirror it): a device has at most a few dozen of each of these.
+        LiveKind hw_disks{"hardware", "disks", "Disks", "device.live.hw_disks", "", "",
+                          "disk", {"index", "model", "size_gb", "media_type", "interface"}};
+        hw_disks.mcp_max_rows = 256;
+        // `disk|0|unknown|0|unknown|unknown`: written when no disk could be enumerated.
+        hw_disks.status_rows = {{{0, "0", true}, {1, "unknown", true}, {2, "0", true},
+                                 {3, "unknown", true}, {4, "unknown", true}}};
+        add("hw_disks", std::move(hw_disks));
         // The hardware plugin's cpu and dimm rows write a literal pipe in firmware text as `\|`
         // and fold a backslash to `/` (#7040), so exactly these two kinds declare `escaped_rows`.
         // Every other kind keeps the raw split: its action writes raw text (the hardware disk and
@@ -68,29 +84,66 @@ const std::vector<KindEntry>& kind_table() {
         LiveKind hw_memory{"hardware", "memory", "Memory", "device.live.hw_memory", "", "",
                            "dimm", {"slot", "size_mb", "type", "speed_mhz"}};
         hw_memory.escaped_rows = true;
+        hw_memory.mcp_max_rows = 256;
+        // `dimm|unknown|0|unknown|0|-|-|-` (no module read) and `dimm|total|unknown|unknown|0|-|-|-`
+        // (the macOS total could not be read). A `dimm|total|<N>|...` row with a number is data.
+        hw_memory.status_rows = {{{0, "unknown", true}, {1, "0", true}, {2, "unknown", true}},
+                                 {{0, "total", true}, {1, "unknown", true}}};
         add("hw_memory", std::move(hw_memory));
         LiveKind hw_processors{"hardware", "processors", "Processors", "device.live.hw_processors",
                                "", "", "cpu", {"index", "model", "cores", "threads", "clock_mhz"}};
         hw_processors.escaped_rows = true;
+        hw_processors.mcp_max_rows = 256;
+        // `cpu|0|unknown|0|0|0|-|-`: written when no processor could be read.
+        hw_processors.status_rows = {{{0, "0", true}, {1, "unknown", true}, {2, "0", true},
+                                      {3, "0", true}, {4, "0", true}}};
         add("hw_processors", std::move(hw_processors));
-        add("hw_drivers",
-            LiveKind{"hardware", "drivers", "Drivers", "device.live.hw_drivers", "", "", "driver",
-                     {"index", "name", "version", "date", "provider", "device_class"}});
-        add("battery",
-            LiveKind{"power_health", "battery", "Battery", "device.live.battery", "", "",
-                     "battery",
-                     {"present", "state", "percent", "time_to_empty_min", "cycle_count",
-                      "health_percent"}});
-        add("thermal", LiveKind{"power_health", "thermal", "Thermal", "device.live.thermal", "", "",
-                                "thermal", {"status", "zone_or_detail", "celsius"}});
-        add("smart",
-            LiveKind{"disk_actions", "smart", "Disk health (SMART)", "device.live.smart", "", "",
-                     "smart",
-                     {"device", "model", "bus", "media", "health", "pct_used", "spare_pct",
-                      "detail"}});
-        add("volumes",
-            LiveKind{"disk_actions", "volumes", "Volumes", "device.live.volumes", "", "", "volume",
-                     {"volume", "mount_points", "device", "fstype", "total_bytes", "detail"}});
+        // Drivers: Windows and Linux. The plugin answers a sentinel row on macOS (no leg) and on a
+        // Linux kernel with no loaded module, so a healthy device can have no data row. A
+        // `driver|<N>|__truncated__` row is the plugin's own row-cap marker (Windows, 512 rows):
+        // the list is incomplete, and the marker is reported as a note.
+        LiveKind hw_drivers{"hardware", "drivers", "Drivers", "device.live.hw_drivers", "", "",
+                            "driver", {"index", "name", "version", "date", "provider", "device_class"}};
+        hw_drivers.empty_is_normal = true;
+        hw_drivers.mcp_max_rows = 1000;
+        hw_drivers.status_rows = {{{0, "0", true}, {1, "unknown", true}},
+                                  {{1, "__truncated__", true}}};
+        add("hw_drivers", std::move(hw_drivers));
+        // Battery: the plugin always writes one row; `present` 0 (a desktop, a server, a VM) is a
+        // normal answer, reported as a note.
+        LiveKind battery{"power_health", "battery", "Battery", "device.live.battery", "", "",
+                         "battery",
+                         {"present", "state", "percent", "time_to_empty_min", "cycle_count",
+                          "health_percent"}};
+        battery.empty_is_normal = true;
+        battery.mcp_max_rows = 64;
+        battery.status_rows = {{{0, "1", false}}};
+        add("battery", std::move(battery));
+        // Thermal: status `ok` rows carry a zone and a temperature; `constrained` (no zone exposed,
+        // the normal case on a desktop or a VM) and `unavailable` rows are notes.
+        LiveKind thermal{"power_health", "thermal", "Thermal", "device.live.thermal", "", "",
+                         "thermal", {"status", "zone_or_detail", "celsius"}};
+        thermal.empty_is_normal = true;
+        thermal.mcp_max_rows = 256;
+        thermal.status_rows = {{{0, "ok", false}}};
+        add("thermal", std::move(thermal));
+        // SMART: Windows and macOS only. On Linux the plugin answers one placeholder row whose
+        // device is `-` and an unavailable status, so an empty data set is a normal answer.
+        LiveKind smart{"disk_actions", "smart", "Disk health (SMART)", "device.live.smart", "", "",
+                       "smart",
+                       {"device", "model", "bus", "media", "health", "pct_used", "spare_pct",
+                        "detail"}};
+        smart.empty_is_normal = true;
+        smart.mcp_max_rows = 128; // the Windows probe walks at most 64 physical drives
+        smart.status_rows = {{{0, "-", true}}};
+        add("smart", std::move(smart));
+        // Volumes: Windows and macOS only; the Linux placeholder row has volume `-`.
+        LiveKind volumes{"disk_actions", "volumes", "Volumes", "device.live.volumes", "", "",
+                         "volume", {"volume", "mount_points", "device", "fstype", "total_bytes", "detail"}};
+        volumes.empty_is_normal = true;
+        volumes.mcp_max_rows = 256;
+        volumes.status_rows = {{{0, "-", true}}};
+        add("volumes", std::move(volumes));
         add("adapters", LiveKind{"network_config", "adapters", "Network adapters",
                                  "device.live.adapters", "", "", "adapter",
                                  {"name", "mac", "speed_mbps", "status"}});
@@ -121,6 +174,23 @@ std::optional<LiveKind> resolve_rest_kind(const std::string& kind) {
         if (kind == e.token)
             return e.kind.rest_v1 ? std::optional<LiveKind>(e.kind) : std::nullopt;
     return std::nullopt;
+}
+
+bool is_status_row(const LiveKind& kind, const std::vector<std::string>& fields) {
+    for (const auto& conj : kind.status_rows) {
+        bool all = !conj.empty();
+        for (const auto& t : conj) {
+            const bool eq = t.column < fields.size() && fields[t.column] == t.value;
+            const bool eq_empty = t.column >= fields.size() && t.value.empty();
+            if ((eq || eq_empty) != t.equal) {
+                all = false;
+                break;
+            }
+        }
+        if (all)
+            return true;
+    }
+    return false;
 }
 
 std::vector<std::string> dashboard_kind_tokens() {
@@ -160,15 +230,26 @@ std::vector<std::string> pipe_fields(const std::string& line) {
     return f;
 }
 
-std::vector<ProcRow> parse_processes(const std::string& output) {
+namespace {
+void keep_skipped(std::vector<std::string>* skipped, const std::string& line) {
+    if (skipped != nullptr && skipped->size() < kMaxLiveRows)
+        skipped->push_back(line);
+}
+} // namespace
+
+std::vector<ProcRow> parse_processes(const std::string& output, std::vector<std::string>* skipped) {
     std::vector<ProcRow> procs;
     for (const auto& l : split_lines(output)) {
-        if (l.rfind("proc|", 0) != 0)
+        if (l.rfind("proc|", 0) != 0) {
+            keep_skipped(skipped, l);
             continue;
+        }
         const auto a = l.find('|');        // after "proc"
         const auto b = l.find('|', a + 1); // after pid
-        if (b == std::string::npos)
+        if (b == std::string::npos) {
+            keep_skipped(skipped, l);
             continue;
+        }
         const auto c = l.find('|', b + 1); // after name
         ProcRow p;
         try {
@@ -193,12 +274,14 @@ std::vector<ProcRow> parse_processes(const std::string& output) {
     return procs;
 }
 
-Uptime parse_uptime(const std::string& output) {
+Uptime parse_uptime(const std::string& output, std::vector<std::string>* skipped) {
     Uptime u;
     for (const auto& l : split_lines(output)) {
         const auto bar = l.find('|');
-        if (bar == std::string::npos)
+        if (bar == std::string::npos) {
+            keep_skipped(skipped, l);
             continue;
+        }
         const auto k = l.substr(0, bar);
         const auto v = l.substr(bar + 1);
         if (k == "uptime_display") {
@@ -207,7 +290,10 @@ Uptime parse_uptime(const std::string& output) {
             try {
                 u.seconds = static_cast<std::int64_t>(std::stoll(v));
             } catch (...) {
+                keep_skipped(skipped, l);
             }
+        } else {
+            keep_skipped(skipped, l);
         }
     }
     return u;
@@ -537,14 +623,22 @@ LiveCaptureSources parse_capture_sources(const std::string& output) {
     return out;
 }
 
-LiveDisks parse_disk(const std::string& output) {
+LiveDisks parse_disk(const std::string& output, std::vector<std::string>* skipped) {
     LiveDisks out; // disk|<path>|<total_bytes>|<free_bytes>|<percent_used>
     for (const auto& l : split_lines(output)) {
-        if (!l.starts_with("disk|"))
+        if (!l.starts_with("disk|")) {
+            keep_skipped(skipped, l);
             continue;
+        }
         auto f = pipe_fields(l);
-        if (f.size() < 5)
+        if (f.size() < 5) {
+            keep_skipped(skipped, l);
             continue;
+        }
+        if (out.rows.size() >= kMaxLiveRows) {
+            out.rows_capped = true;
+            break;
+        }
         LiveDiskVolume v;
         v.path = f[1];
         try {
@@ -570,8 +664,6 @@ LiveDisks parse_disk(const std::string& output) {
         if (v.total > 0 && v.percent_used > out.worst_used)
             out.worst_used = v.percent_used;
         out.rows.push_back(std::move(v));
-        if (out.rows.size() >= kMaxLiveRows)
-            break;
     }
     return out;
 }
@@ -589,16 +681,20 @@ LiveGenericRows parse_generic_rows(const LiveKind& kind, const std::string& outp
         if (!l.starts_with(prefix)) {
             if (out.rows.size() + out.raw_rows.size() < kMaxLiveRows)
                 out.raw_rows.push_back(l);
+            else
+                out.raw_rows_capped = true;
             continue;
         }
         auto f = kind.escaped_rows ? split_all_pipes(l) : pipe_fields(l);
         if (f.empty())
             continue;
+        if (out.rows.size() >= kMaxLiveRows) {
+            out.rows_capped = true; // a further data row exists: the cap cut something
+            break;
+        }
         f.erase(f.begin());             // drop the prefix token itself
         f.resize(kind.columns.size());  // pad short / trim long rows to the declared width
         out.rows.push_back(std::move(f));
-        if (out.rows.size() >= kMaxLiveRows)
-            break;
     }
     return out;
 }

@@ -1,39 +1,125 @@
 #include "live_result_json.hpp"
 
 #include "live_model.hpp"
+#include "utf8_clamp.hpp"
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <utility>
+#include <vector>
 
 namespace yuzu::server::live {
 
 namespace {
 using json = nlohmann::ordered_json; // insertion order: the REST key order is part of the wire shape
+
+/// `notes` (bounded) and, when some were left out, `notes_omitted`.
+void put_notes(json& o, const std::vector<std::string>& lines) {
+    json notes = json::array();
+    const std::size_t kept = std::min(lines.size(), kLiveMaxNotes);
+    for (std::size_t i = 0; i < kept; ++i)
+        notes.push_back(yuzu::server::utf8_clean_clamp(lines[i], kLiveNoteMaxBytes));
+    o["notes"] = std::move(notes);
+    if (lines.size() > kept)
+        o["notes_omitted"] = lines.size() - kept;
+}
+
+/// A generic status row as the note text: the kind's prefix and its columns joined by `|`, without
+/// trailing empty columns.
+std::string status_row_text(const LiveKind& lk, const std::vector<std::string>& fields) {
+    std::string s = lk.row_prefix;
+    for (const auto& f : fields) {
+        s += '|';
+        s += f;
+    }
+    while (!s.empty() && s.back() == '|')
+        s.pop_back();
+    return s;
+}
+
+void finish(LiveResultJson& r, json& o) {
+    r.body = o.dump(-1, ' ', false, json::error_handler_t::replace);
+}
+
+LiveResultJson render_generic(const LiveKind& lk, const std::string& token, const std::string& output,
+                              std::size_t max_rows) {
+    LiveResultJson r;
+    const auto g = parse_generic_rows(lk, output);
+    std::vector<std::vector<std::string>> data;
+    std::vector<std::string> notes;
+    for (const auto& row : g.rows) {
+        if (is_status_row(lk, row))
+            notes.push_back(status_row_text(lk, row));
+        else
+            data.push_back(row);
+    }
+    for (const auto& raw : g.raw_rows)
+        notes.push_back(raw);
+
+    auto raw_rows = g.raw_rows;
+    r.truncated = g.rows_capped || g.raw_rows_capped;
+    if (max_rows > 0 && data.size() > max_rows) {
+        data.resize(max_rows);
+        r.truncated = true;
+    }
+    if (max_rows > 0 && raw_rows.size() > max_rows) {
+        raw_rows.resize(max_rows);
+        r.truncated = true;
+    }
+
+    json cols = json::array();
+    for (const auto& c : lk.columns)
+        cols.push_back(c);
+    json rows = json::array();
+    for (const auto& row : data) {
+        json jr = json::array();
+        for (const auto& cell : row)
+            jr.push_back(cell);
+        rows.push_back(std::move(jr));
+    }
+    json raws = json::array();
+    for (const auto& line : raw_rows)
+        raws.push_back(line);
+
+    json o = json::object();
+    o["kind"] = token;
+    o["columns"] = std::move(cols);
+    o["rows"] = std::move(rows);
+    o["raw_rows"] = std::move(raws);
+    put_notes(o, notes);
+    o["count"] = data.size();
+    r.count = data.size();
+    r.empty = data.empty() && !lk.empty_is_normal;
+    finish(r, o);
+    return r;
+}
+
 } // namespace
 
 std::optional<LiveResultJson> live_result_json(std::string_view kind, const std::string& output,
                                                std::size_t max_rows) {
-    // Only the two rest_v1 kinds exist on this seam. Resolving through the kind table as well
-    // means a kind that is later flagged rest_v1 without teaching this function fails closed
-    // here (nullopt) rather than rendering as processes.
-    if (kind != "uptime" && kind != "processes")
-        return std::nullopt;
-    if (!resolve_rest_kind(std::string(kind)))
+    // Resolve through the one table, then render only a kind this function has a renderer for. A
+    // table row with neither a bespoke renderer here nor `columns` fails closed (nullopt), never as
+    // another kind's shape. Which kinds are served is the callers' decision (resolve_rest_kind).
+    const auto lk = resolve_dashboard_kind(std::string(kind));
+    if (!lk)
         return std::nullopt;
 
     LiveResultJson r;
     json o = json::object();
+    std::vector<std::string> skipped;
     if (kind == "uptime") {
-        const auto u = parse_uptime(output);
+        const auto u = parse_uptime(output, &skipped);
         o["kind"] = "uptime";
         if (u.display)
             o["uptime_display"] = *u.display;
         if (u.seconds)
             o["uptime_seconds"] = *u.seconds;
+        put_notes(o, skipped);
         r.empty = !u.display && !u.seconds;
-    } else {
-        auto rows = parse_processes(output);
+    } else if (kind == "processes") {
+        auto rows = parse_processes(output, &skipped);
         if (max_rows > 0 && rows.size() > max_rows) {
             rows.resize(max_rows);
             r.truncated = true;
@@ -46,8 +132,34 @@ std::optional<LiveResultJson> live_result_json(std::string_view kind, const std:
         r.empty = rows.empty();
         o["kind"] = "processes";
         o["processes"] = std::move(procs);
+        put_notes(o, skipped);
+        o["count"] = r.count;
+    } else if (kind == "disk") {
+        auto d = parse_disk(output, &skipped);
+        r.truncated = d.rows_capped;
+        if (max_rows > 0 && d.rows.size() > max_rows) {
+            d.rows.resize(max_rows);
+            r.truncated = true;
+        }
+        json fs = json::array();
+        for (const auto& v : d.rows) {
+            fs.push_back(json{{"path", v.path},
+                              {"total_bytes", v.total},
+                              {"free_bytes", v.free},
+                              {"percent_used", v.percent_used}});
+        }
+        r.count = d.rows.size();
+        r.empty = d.rows.empty() && !lk->empty_is_normal;
+        o["kind"] = "disk";
+        o["filesystems"] = std::move(fs);
+        put_notes(o, skipped);
+        o["count"] = r.count;
+    } else if (!lk->columns.empty()) {
+        return render_generic(*lk, std::string(kind), output, max_rows);
+    } else {
+        return std::nullopt;
     }
-    r.body = o.dump(-1, ' ', false, json::error_handler_t::replace);
+    finish(r, o);
     return r;
 }
 

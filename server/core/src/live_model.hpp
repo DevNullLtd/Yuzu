@@ -17,12 +17,11 @@
 /// (scripts/ci/check-seam-closure.py), so a store include here fails CI.
 ///
 /// ONE table, two views. All 22 kinds the dashboard offers are rows of the table; the
-/// REST route accepts only the rows flagged `rest_v1` (today `uptime` and `processes`).
-/// resolve_dashboard_kind() and resolve_rest_kind() are the only two ways to look a
-/// kind up, so widening the REST surface never needs a second table. It is NOT a
-/// one-flag change, though: it takes flipping `rest_v1` on the row AND teaching
-/// live_result_json (live_result_json.cpp) the kind, because that function renders every
-/// kind other than `uptime` as the processes shape.
+/// REST route and the MCP tool accept only the rows flagged `rest_v1`. resolve_dashboard_kind()
+/// and resolve_rest_kind() are the only two ways to look a kind up, so widening the REST
+/// surface never needs a second table. Serving a kind takes flipping `rest_v1` on its row
+/// and, for a kind with a bespoke parser, teaching live_result_json (live_result_json.cpp)
+/// to render it: a generic kind (non-empty `columns`) is rendered from its row alone.
 
 #include <cstddef>
 #include <cstdint>
@@ -99,6 +98,13 @@ inline constexpr std::size_t kMaxLiveRows = 20000;
 /// silently bind to `rest_v1` (the hazard raised in review of #8122, which appended a
 /// positional `bool escaped_rows`). The `rest == {uptime, processes}` and `escaped == {hw_memory,
 /// hw_processors}` pins in test_live_model.cpp are the tripwires for such a mis-port.
+/// One test on a column of a generic row (columns are the kind's declared columns, 0-based).
+struct LiveFieldTest {
+    std::size_t column{0};
+    std::string value;
+    bool equal{true}; ///< true: the column equals `value`; false: the column differs from it
+};
+
 struct LiveKind {
     std::string plugin;
     std::string action;
@@ -116,9 +122,9 @@ struct LiveKind {
     /// handle it. Both stay empty for every kind with a bespoke parser/renderer.
     std::string row_prefix;
     std::vector<std::string> columns;
-    /// True iff the REST route /api/v1/dex/devices/{id}/live accepts this kind. Exactly
-    /// the rows that `live::live_result_json` (live_result_json.cpp) can render; widening the REST
-    /// surface means flipping this flag AND teaching that function the kind.
+    /// True iff the REST route /api/v1/dex/devices/{id}/live and the MCP tool get_device_live
+    /// accept this kind. Every rest_v1 kind must be one `live::live_result_json`
+    /// (live_result_json.cpp) can render (a test pins it).
     bool rest_v1{false};
     /// True only for a kind whose producing action writes every free-text field of the row through
     /// yuzu::util::safe_output_field (a literal pipe becomes `\|`, a literal backslash is folded to
@@ -128,6 +134,21 @@ struct LiveKind {
     /// the next separator. Set BY NAME beside each kind in the table. A kind whose producing action
     /// changes (hw_drivers moving to the `drivers_inventory` action, say) must flip this with it.
     bool escaped_rows{false};
+    /// REST and MCP only (the dashboard ignores it). True when a device can legitimately answer
+    /// with no data row: the answer is then 200 with `count` 0 (and `notes` when the plugin said
+    /// why) instead of the `device_error` refusal a `false` kind gets for "nothing usable". Decide it
+    /// per kind from the producing plugin; a kind whose every device has data (processors, memory)
+    /// stays false, so an answer of only status lines is an error there.
+    bool empty_is_normal{false};
+    /// Generic kinds only. Data-prefix rows that are status rows rather than data (a placeholder
+    /// row, an "unavailable" marker); REST and MCP report them as `notes`, never as `rows`. The
+    /// dashboard still renders them as rows. A row is a status row when ALL tests of any one entry
+    /// hold (see `is_status_row`).
+    std::vector<std::vector<LiveFieldTest>> status_rows;
+    /// MCP only: the most `rows` (and `raw_rows`) one answer carries; more are cut and the answer
+    /// is flagged `truncated`. The output schema's `maxItems` mirror these values (a test pins
+    /// them). REST has no such cut: it refuses an answer past kMaxLiveRows rows.
+    std::size_t mcp_max_rows{1000};
 };
 
 /// Any of the 22 dashboard kinds (the closed allowlist the dashboard routes accept).
@@ -147,6 +168,10 @@ std::optional<LiveKind> resolve_rest_kind(const std::string& kind);
 /// Every token of the table, in table order (the dashboard's historical order). The closed metric
 /// label vocabulary in live_outcome.hpp is cross-checked against this list by a test.
 std::vector<std::string> dashboard_kind_tokens();
+
+/// True when `fields` (one parsed row of a generic kind, padded to its columns) is a status row of
+/// `kind`: all tests of any one `status_rows` entry hold. A column past the row's end counts as "".
+[[nodiscard]] bool is_status_row(const LiveKind& kind, const std::vector<std::string>& fields);
 
 // ── Line / field helpers ─────────────────────────────────────────────────────────
 
@@ -172,15 +197,19 @@ struct ProcRow {
 };
 
 /// Parse `proc|pid|name|sha256|path` rows (tolerate the shorter `proc|pid|name` and
-/// `proc|pid|name|sha256` forms).
-std::vector<ProcRow> parse_processes(const std::string& output);
+/// `proc|pid|name|sha256` forms). There is no row cap here: the caller bounds the rows. When
+/// `skipped` is non-null, every non-empty line that produced no row is appended to it, in order
+/// (at most kMaxLiveRows lines are kept).
+std::vector<ProcRow> parse_processes(const std::string& output,
+                                     std::vector<std::string>* skipped = nullptr);
 
 struct Uptime {
     std::optional<std::string> display; // present iff an `uptime_display|` line existed
     std::optional<std::int64_t> seconds;
 };
 
-Uptime parse_uptime(const std::string& output);
+/// `skipped` as for parse_processes: the non-empty lines that set neither field.
+Uptime parse_uptime(const std::string& output, std::vector<std::string>* skipped = nullptr);
 
 /// processes/list_tree: `proc|pid|ppid|name|sha256|path`. A pid above UINT32_MAX drops the
 /// row; a ppid above it (or unparseable) becomes 0 (root).
@@ -221,20 +250,31 @@ LiveCaptureSources parse_capture_sources(const std::string& output);
 struct LiveDisks {
     std::vector<LiveDiskVolume> rows;
     int worst_used = -1; ///< highest %-used over MEASURED (total > 0) volumes; -1 = none
+    /// True only when a further parseable `disk|` row existed past kMaxLiveRows (exactly
+    /// kMaxLiveRows rows is not a cap hit).
+    bool rows_capped = false;
 };
 
-/// disk_space/free: `disk|<path>|<total>|<free>|<percent_used>`; percent clamped 0..100.
-LiveDisks parse_disk(const std::string& output);
+/// disk_space/free: `disk|<path>|<total>|<free>|<percent_used>`; percent clamped 0..100. `skipped`
+/// as for parse_processes: the non-empty lines that produced no row.
+LiveDisks parse_disk(const std::string& output, std::vector<std::string>* skipped = nullptr);
 
 struct LiveGenericRows {
     std::vector<std::vector<std::string>> rows; ///< prefix token dropped, padded/trimmed to columns
     std::vector<std::string> raw_rows;          ///< non-matching lines, preserved verbatim
+    /// True only when a further data row existed past kMaxLiveRows (exactly kMaxLiveRows rows is
+    /// not a cap hit).
+    bool rows_capped = false;
+    /// True when a non-matching line was dropped because rows + raw_rows had reached
+    /// kMaxLiveRows.
+    bool raw_rows_capped = false;
 };
 
 /// The ten physical-kit kinds: flat `<row_prefix>|field...` rows per `kind.columns`. A line
 /// under any other prefix is kept verbatim in `raw_rows`. Bounds: `rows` never exceeds
-/// kMaxLiveRows (parsing stops once it reaches it), and a raw line is kept only while
-/// rows.size() + raw_rows.size() is still below kMaxLiveRows. The two bounds are
+/// kMaxLiveRows (parsing stops at the first further data row, which sets `rows_capped`), and a raw
+/// line is kept only while rows.size() + raw_rows.size() is still below kMaxLiveRows (a dropped
+/// one sets `raw_rows_capped`). The two bounds are
 /// therefore NOT one combined cap: raw lines arriving before the data rows can fill
 /// raw_rows to kMaxLiveRows and rows can then still grow to kMaxLiveRows, so the
 /// combined total can reach 2 x kMaxLiveRows.

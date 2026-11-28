@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <functional>
+#include <map>
 #include <set>
 #include <string>
 #include <utility>
@@ -505,4 +506,102 @@ TEST_CASE("live parsers: generic rows bound rows and raw rows by two separate ch
         CHECK(g.rows.size() == kCap - 5);
         CHECK(g.raw_rows.size() == 5); // (kCap - 5) + 5 == kCap, the 6th raw line is dropped
     }
+}
+
+// ── Per-kind JSON-surface fields (the kind table's empty / status-row / cap decisions) ───────
+
+TEST_CASE("live kind table: status_rows exist only on generic kinds, and every generic kind's tests are in range",
+          "[live][model][notes]") {
+    for (const auto& k : all_kinds()) {
+        const auto d = live::resolve_dashboard_kind(k);
+        REQUIRE(d);
+        CAPTURE(k);
+        if (d->columns.empty()) {
+            CHECK(d->status_rows.empty());
+            continue;
+        }
+        for (const auto& conj : d->status_rows) {
+            CHECK_FALSE(conj.empty());
+            for (const auto& t : conj)
+                CHECK(t.column < d->columns.size());
+        }
+    }
+    // The kinds that name status rows are exactly these (a new generic kind states its own).
+    std::set<std::string> with;
+    for (const auto& k : all_kinds())
+        if (!live::resolve_dashboard_kind(k)->status_rows.empty())
+            with.insert(k);
+    CHECK(with == std::set<std::string>{"hw_disks", "hw_memory", "hw_processors", "hw_drivers",
+                                        "battery", "thermal", "smart", "volumes"});
+}
+
+TEST_CASE("live kind table: empty_is_normal and the MCP row caps are the recorded per-kind decisions",
+          "[live][model][notes]") {
+    std::set<std::string> normal;
+    for (const auto& k : all_kinds())
+        if (live::resolve_dashboard_kind(k)->empty_is_normal)
+            normal.insert(k);
+    CHECK(normal == std::set<std::string>{"hw_drivers", "battery", "thermal", "smart", "volumes"});
+    const std::map<std::string, std::size_t> caps{
+        {"processes", 1000}, {"hw_drivers", 1000}, {"disk", 16},     {"hw_disks", 256},
+        {"hw_memory", 256},  {"hw_processors", 256}, {"battery", 64}, {"thermal", 256},
+        {"smart", 128},      {"volumes", 256}};
+    for (const auto& [k, cap] : caps) {
+        CAPTURE(k);
+        CHECK(live::resolve_dashboard_kind(k)->mcp_max_rows == cap);
+    }
+}
+
+TEST_CASE("is_status_row: a conjunction needs every test, a negated test means differs, a missing column is empty",
+          "[live][model][notes]") {
+    live::LiveKind k;
+    k.status_rows = {{{0, "a", true}, {1, "b", true}}, {{2, "x", false}}};
+    CHECK(live::is_status_row(k, {"a", "b", "c"}));
+    CHECK_FALSE(live::is_status_row(k, {"a", "z", "x"}));   // first needs both, second needs != x
+    CHECK(live::is_status_row(k, {"q", "q", "y"}));          // second entry: column 2 differs from x
+    CHECK(live::is_status_row(k, {"q", "q"}));               // a missing column reads as "", which differs from x
+    CHECK_FALSE(live::is_status_row(k, {"q", "q", "x"}));
+    live::LiveKind none;
+    CHECK_FALSE(live::is_status_row(none, {"a"}));
+}
+
+TEST_CASE("live parsers: the cap-hit signal is set only when a further row existed", "[live][model][cap]") {
+    const auto lk = live::resolve_dashboard_kind("battery");
+    REQUIRE(lk);
+    const auto rows = [](std::size_t n) {
+        std::string s;
+        for (std::size_t i = 0; i < n; ++i)
+            s += "battery|1|ok|1|-1|-1|-1\n";
+        return s;
+    };
+    CHECK_FALSE(live::parse_generic_rows(*lk, rows(live::kMaxLiveRows - 1)).rows_capped);
+    CHECK_FALSE(live::parse_generic_rows(*lk, rows(live::kMaxLiveRows)).rows_capped);
+    const auto over = live::parse_generic_rows(*lk, rows(live::kMaxLiveRows + 1));
+    CHECK(over.rows_capped);
+    CHECK(over.rows.size() == live::kMaxLiveRows);
+
+    std::string disks;
+    for (std::size_t i = 0; i < live::kMaxLiveRows; ++i)
+        disks += "disk|/|10|5|50\n";
+    CHECK_FALSE(live::parse_disk(disks).rows_capped);
+    CHECK(live::parse_disk(disks + "disk|/|10|5|50\n").rows_capped);
+    // A short (unparsed) row past the bound is not a further row.
+    CHECK_FALSE(live::parse_disk(disks + "disk|/|10\n").rows_capped);
+}
+
+TEST_CASE("live parsers: skipped lines are reported in order and bounded", "[live][model][notes]") {
+    std::vector<std::string> skipped;
+    (void)live::parse_processes("a\nproc|1|x\nproc|2\nb\n", &skipped);
+    CHECK(skipped == std::vector<std::string>{"a", "proc|2", "b"});
+    skipped.clear();
+    (void)live::parse_uptime("uptime_display|1d\nuptime_seconds|zz\nother|1\nplain\n", &skipped);
+    CHECK(skipped == std::vector<std::string>{"uptime_seconds|zz", "other|1", "plain"});
+    skipped.clear();
+    std::string many;
+    for (std::size_t i = 0; i < live::kMaxLiveRows + 10; ++i)
+        many += "z\n";
+    (void)live::parse_processes(many, &skipped);
+    CHECK(skipped.size() == live::kMaxLiveRows);
+    // No sink: the parsers behave as before.
+    CHECK(live::parse_processes("proc|1|x\n").size() == 1);
 }

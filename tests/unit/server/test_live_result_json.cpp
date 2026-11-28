@@ -1,8 +1,8 @@
 /// @file test_live_result_json.cpp
 /// live_result_json.{hpp,cpp}: the ONE `data` JSON builder shared by the REST live route and the
 /// MCP tool. Pins the wire shape (key order included, because the REST body is byte-compared by
-/// clients), the row cap and `truncated` flag, the short row forms, and the refusal of any kind
-/// other than the two rest_v1 ones.
+/// clients), the row cap and `truncated` flag, the short row forms, the per-kind `empty` rule, the
+/// bounded `notes`, and the refusal of a kind that has no renderer.
 
 #include "live_model.hpp"
 #include "live_result_json.hpp"
@@ -10,6 +10,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <nlohmann/json.hpp>
 
+#include <set>
 #include <string>
 
 namespace live = yuzu::server::live;
@@ -18,7 +19,7 @@ using json = nlohmann::json;
 TEST_CASE("live_result_json: uptime renders display and seconds in wire order", "[live][json]") {
     const auto r = live::live_result_json("uptime", "uptime_display|3d 4h\nuptime_seconds|273600\n");
     REQUIRE(r);
-    CHECK(r->body == R"({"kind":"uptime","uptime_display":"3d 4h","uptime_seconds":273600})");
+    CHECK(r->body == R"({"kind":"uptime","uptime_display":"3d 4h","uptime_seconds":273600,"notes":[]})");
     CHECK_FALSE(r->truncated);
     CHECK(r->count == 0);
 }
@@ -26,11 +27,11 @@ TEST_CASE("live_result_json: uptime renders display and seconds in wire order", 
 TEST_CASE("live_result_json: uptime with only one field, and with empty output", "[live][json]") {
     const auto only_seconds = live::live_result_json("uptime", "uptime_seconds|42\n");
     REQUIRE(only_seconds);
-    CHECK(only_seconds->body == R"({"kind":"uptime","uptime_seconds":42})");
+    CHECK(only_seconds->body == R"({"kind":"uptime","uptime_seconds":42,"notes":[]})");
 
     const auto empty = live::live_result_json("uptime", "");
     REQUIRE(empty);
-    CHECK(empty->body == R"({"kind":"uptime"})");
+    CHECK(empty->body == R"({"kind":"uptime","notes":[]})");
     CHECK(empty->empty);
 }
 
@@ -56,7 +57,7 @@ TEST_CASE("live_result_json: processes renders the full and the short row forms"
 TEST_CASE("live_result_json: empty processes output renders an empty list and is flagged empty", "[live][json]") {
     const auto r = live::live_result_json("processes", "");
     REQUIRE(r);
-    CHECK(r->body == R"({"kind":"processes","processes":[]})");
+    CHECK(r->body == R"({"kind":"processes","processes":[],"notes":[],"count":0})");
     CHECK(r->count == 0);
     CHECK_FALSE(r->truncated);
     // Both surfaces answer an empty result as outcome device_error, never a 200 success.
@@ -134,9 +135,9 @@ TEST_CASE("live_result_json: row cap cuts the rows and sets truncated", "[live][
     }
 }
 
-TEST_CASE("live_result_json: a kind other than the two rest_v1 kinds is refused, never rendered as processes",
+TEST_CASE("live_result_json: a kind with no renderer is refused, never rendered as processes",
           "[live][json]") {
-    // process_tree and services are real dashboard kinds but not rest_v1.
+    // process_tree and services are real dashboard kinds with no renderer in this unit.
     CHECK_FALSE(live::live_result_json("process_tree", "proc|1|a|b|c|d\n"));
     CHECK_FALSE(live::live_result_json("services", ""));
     CHECK_FALSE(live::live_result_json("", ""));
@@ -144,13 +145,23 @@ TEST_CASE("live_result_json: a kind other than the two rest_v1 kinds is refused,
     CHECK_FALSE(live::live_result_json("nope", "proc|1|a\n"));
 }
 
-TEST_CASE("live_result_json: the served kinds are exactly the rest_v1 rows of the kind table", "[live][json]") {
+TEST_CASE("live_result_json: every rest_v1 kind renders, and the kinds with no renderer are exactly the typed dashboard kinds",
+          "[live][json]") {
     // If a kind is flagged rest_v1 in live_model without teaching the builder, this fails.
-    for (const char* kind : {"uptime", "processes"}) {
+    for (const auto& kind : live::dashboard_kind_tokens()) {
         CAPTURE(kind);
-        REQUIRE(live::resolve_rest_kind(kind));
-        CHECK(live::live_result_json(kind, ""));
+        if (live::resolve_rest_kind(kind))
+            CHECK(live::live_result_json(kind, ""));
     }
+    // The renderers: uptime, processes, disk and every generic (`columns`) kind. Exactly these
+    // typed kinds have none yet.
+    std::set<std::string> none;
+    for (const auto& kind : live::dashboard_kind_tokens())
+        if (!live::live_result_json(kind, ""))
+            none.insert(kind);
+    CHECK(none == std::set<std::string>{"process_tree", "services", "users", "netconfig", "arp",
+                                        "dns_cache", "listening", "connections",
+                                        "capture_sources"});
 }
 
 TEST_CASE("live_result_json: agent bytes that are not valid UTF-8 never make invalid JSON", "[live][json]") {
@@ -166,4 +177,239 @@ TEST_CASE("live_result_json: quotes, backslashes and controls in a field are esc
     const auto j = json::parse(r->body);
     CHECK(j["processes"][0]["name"] == "a\"b\\c");
     CHECK(j["processes"][0]["path"] == "/p\ta");
+}
+
+// ── Notes: the bounded non-data lines every kind returns ─────────────────────────────────────
+
+TEST_CASE("live_result_json: notes carry lines that built no data row, on every kind", "[live][json][notes]") {
+    SECTION("uptime: an unparseable seconds value and a foreign line") {
+        const auto r = live::live_result_json("uptime", "uptime_seconds|unknown\nuptime_display|3d\nweird|x\nno bar\n");
+        REQUIRE(r);
+        const auto j = json::parse(r->body);
+        CHECK(j["notes"] == json::array({"uptime_seconds|unknown", "weird|x", "no bar"}));
+        CHECK_FALSE(r->empty); // the display is usable
+    }
+    SECTION("processes: an error| line in the middle of the output") {
+        const auto r = live::live_result_json("processes", "proc|1|a\nerror|partial failure\nproc|2|b\nproc|3\n");
+        REQUIRE(r);
+        const auto j = json::parse(r->body);
+        CHECK(j["processes"].size() == 2);
+        CHECK(j["notes"] == json::array({"error|partial failure", "proc|3"}));
+        CHECK(j["count"] == 2);
+    }
+    SECTION("a clean answer has an empty notes array, always present") {
+        const auto j = json::parse(live::live_result_json("processes", "proc|1|a\n")->body);
+        CHECK(j["notes"].is_array());
+        CHECK(j["notes"].empty());
+        CHECK_FALSE(j.contains("notes_omitted"));
+    }
+}
+
+TEST_CASE("live_result_json: notes are bounded in count and bytes, and the omitted count is stated",
+          "[live][json][notes]") {
+    std::string out = "proc|1|a\n";
+    for (int i = 0; i < 20; ++i)
+        out += "junk" + std::to_string(i) + "\n";
+    const auto r = live::live_result_json("processes", out);
+    REQUIRE(r);
+    const auto j = json::parse(r->body);
+    CHECK(j["notes"].size() == live::kLiveMaxNotes);
+    CHECK(live::kLiveMaxNotes == 16);
+    CHECK(j["notes_omitted"] == 4);
+    CHECK(j["notes"][0] == "junk0");
+
+    // A long note is cut to kLiveNoteMaxBytes on a character boundary.
+    const std::string longline = std::string(300, 'a');
+    const auto j2 = json::parse(live::live_result_json("processes", longline + "\n")->body);
+    CHECK(j2["notes"][0].get<std::string>().size() == live::kLiveNoteMaxBytes);
+    CHECK(live::kLiveNoteMaxBytes == 256);
+    // 255 ASCII bytes then a two-byte character: the cut backs up over it (255 bytes kept).
+    const std::string two = std::string(255, 'b') + "\xc3\xa9" + "tail";
+    const auto j3 = json::parse(live::live_result_json("processes", two + "\n")->body);
+    CHECK(j3["notes"][0].get<std::string>() == std::string(255, 'b'));
+    // Invalid bytes are replaced before the cut, so the body stays valid JSON.
+    CHECK_NOTHROW(json::parse(live::live_result_json("processes", "bad\xff\xfe\n")->body));
+}
+
+// ── The generic (physical-kit) kinds ─────────────────────────────────────────────────────────
+
+TEST_CASE("live_result_json: a generic kind renders columns, rows, raw_rows, notes and count in wire order",
+          "[live][json][generic]") {
+    const std::string out =
+        "disk|0|Samsung SSD 980|931|nvme|nvme\n"
+        "disk|1|WD Blue|1863|ssd|sata\n"
+        "warning|smartctl missing\n";
+    const auto r = live::live_result_json("hw_disks", out);
+    REQUIRE(r);
+    CHECK(r->count == 2);
+    CHECK_FALSE(r->empty);
+    CHECK_FALSE(r->truncated);
+    CHECK(r->body ==
+          R"({"kind":"hw_disks","columns":["index","model","size_gb","media_type","interface"],)"
+          R"("rows":[["0","Samsung SSD 980","931","nvme","nvme"],["1","WD Blue","1863","ssd","sata"]],)"
+          R"("raw_rows":["warning|smartctl missing"],"notes":["warning|smartctl missing"],"count":2})");
+}
+
+TEST_CASE("live_result_json: a status row is a note, not a data row", "[live][json][generic]") {
+    SECTION("thermal: unavailable and constrained are notes, ok rows are data") {
+        const auto a = live::live_result_json("thermal", "thermal|unavailable|pdh_open_failed\n");
+        REQUIRE(a);
+        const auto ja = json::parse(a->body);
+        CHECK(ja["rows"].empty());
+        CHECK(ja["notes"] == json::array({"thermal|unavailable|pdh_open_failed"}));
+        CHECK(ja["count"] == 0);
+        CHECK_FALSE(a->empty); // thermal: an empty data set is a normal answer
+
+        const auto c = live::live_result_json("thermal", "thermal|constrained|no_thermal_zones_exposed\n");
+        CHECK(json::parse(c->body)["notes"] == json::array({"thermal|constrained|no_thermal_zones_exposed"}));
+
+        const auto ok = live::live_result_json("thermal", "thermal|ok|acpitz|41.0\nthermal|ok|x86_pkg_temp|52.5\n");
+        const auto jok = json::parse(ok->body);
+        CHECK(jok["count"] == 2);
+        CHECK(jok["notes"].empty());
+        CHECK(jok["rows"][1] == json::array({"ok", "x86_pkg_temp", "52.5"}));
+    }
+    SECTION("battery: present=0 is a note, present=1 is data") {
+        const auto none = live::live_result_json("battery", "battery|0|unknown|-1|-1|-1|-1\n");
+        REQUIRE(none);
+        const auto jn = json::parse(none->body);
+        CHECK(jn["count"] == 0);
+        CHECK(jn["notes"] == json::array({"battery|0|unknown|-1|-1|-1|-1"}));
+        CHECK_FALSE(none->empty);
+        const auto has = live::live_result_json("battery", "battery|1|charging|83|-1|312|91\n");
+        CHECK(json::parse(has->body)["count"] == 1);
+        CHECK(json::parse(has->body)["notes"].empty());
+    }
+    SECTION("smart and volumes: the Linux placeholder row (identity `-`) is a note") {
+        const auto s = live::live_result_json(
+            "smart", "smart|-|-|unknown|unknown|unsupported|-|-|drive health is not implemented\n");
+        REQUIRE(s);
+        CHECK(json::parse(s->body)["count"] == 0);
+        CHECK(json::parse(s->body)["notes"].size() == 1);
+        CHECK_FALSE(s->empty);
+        const auto v = live::live_result_json("volumes", "volume|-|-|-|-|-|not implemented\n");
+        REQUIRE(v);
+        CHECK(json::parse(v->body)["count"] == 0);
+        CHECK_FALSE(v->empty);
+        const auto real = live::live_result_json("volumes", "volume|C:|C:/|PhysicalDrive0|NTFS|248158093312|-\n");
+        CHECK(json::parse(real->body)["count"] == 1);
+    }
+    SECTION("hw_drivers: the sentinel and the plugin's truncation marker are notes") {
+        const auto s = live::live_result_json("hw_drivers", "driver|0|unknown||||\n");
+        REQUIRE(s);
+        CHECK(json::parse(s->body)["count"] == 0);
+        CHECK(json::parse(s->body)["notes"] == json::array({"driver|0|unknown"}));
+        CHECK_FALSE(s->empty); // drivers: no data row is normal (macOS, a module-less kernel)
+        const auto t = live::live_result_json("hw_drivers",
+                                              "driver|0|nvme|1.0|2024-01-01|MS|SCSIAdapter\ndriver|1|__truncated__||||\n");
+        const auto jt = json::parse(t->body);
+        CHECK(jt["count"] == 1);
+        CHECK(jt["notes"] == json::array({"driver|1|__truncated__"}));
+    }
+    SECTION("hw_memory: only the unknown sentinels are status rows; total with a size is data") {
+        const auto total = live::live_result_json("hw_memory", "dimm|total|16384|unknown|0|-|-|-\n");
+        CHECK(json::parse(total->body)["count"] == 1);
+        const auto bad = live::live_result_json("hw_memory", "dimm|total|unknown|unknown|0|-|-|-\n");
+        CHECK(json::parse(bad->body)["count"] == 0);
+        const auto none = live::live_result_json("hw_memory", "dimm|unknown|0|unknown|0|-|-|-\n");
+        CHECK(json::parse(none->body)["count"] == 0);
+    }
+}
+
+TEST_CASE("live_result_json: the per-kind empty rule", "[live][json][generic]") {
+    // Kinds where every healthy device has data: only status lines (or nothing) is an error.
+    CHECK(live::live_result_json("hw_disks", "")->empty);
+    CHECK(live::live_result_json("hw_disks", "disk|0|unknown|0|unknown|unknown\n")->empty);
+    CHECK(live::live_result_json("hw_memory", "dimm|unknown|0|unknown|0|-|-|-\n")->empty);
+    CHECK(live::live_result_json("hw_processors", "cpu|0|unknown|0|0|0|-|-\n")->empty);
+    CHECK(live::live_result_json("disk", "")->empty);
+    CHECK(live::live_result_json("disk", "error|nope\n")->empty);
+    CHECK_FALSE(live::live_result_json("hw_processors", "cpu|0|Intel i7|8|16|3600|-|-\n")->empty);
+    // Kinds where no data row is a normal answer: 200 with count 0.
+    for (const char* kind : {"hw_drivers", "battery", "thermal", "smart", "volumes"}) {
+        CAPTURE(kind);
+        CHECK_FALSE(live::live_result_json(kind, "")->empty);
+        CHECK(live::live_result_json(kind, "")->count == 0);
+    }
+    // The flag is the table's, not a literal here.
+    for (const char* kind : {"hw_drivers", "battery", "thermal", "smart", "volumes"})
+        CHECK(live::resolve_dashboard_kind(kind)->empty_is_normal);
+    for (const char* kind : {"hw_disks", "hw_memory", "hw_processors", "disk", "uptime", "processes"})
+        CHECK_FALSE(live::resolve_dashboard_kind(kind)->empty_is_normal);
+}
+
+TEST_CASE("live_result_json: disk renders filesystems in bytes", "[live][json][disk]") {
+    const auto r = live::live_result_json("disk", "disk|C:\\|500107862016|123456789|75\n");
+    REQUIRE(r);
+    CHECK(r->count == 1);
+    CHECK(r->body ==
+          R"({"kind":"disk","filesystems":[{"path":"C:\\","total_bytes":500107862016,)"
+          R"("free_bytes":123456789,"percent_used":75}],"notes":[],"count":1})");
+    // A short row is a note, and the clamp keeps percent in range.
+    const auto j = json::parse(live::live_result_json("disk", "disk|/|10|5\ndisk|/data|100|1|250\n")->body);
+    CHECK(j["count"] == 1);
+    CHECK(j["filesystems"][0]["percent_used"] == 100);
+    CHECK(j["notes"] == json::array({"disk|/|10|5"}));
+}
+
+// ── Cap-hit: truncated is truthful, and exactly the bound is not a hit ──────────────────────
+
+TEST_CASE("live_result_json: a generic kind's parser bound sets truncated only when a further row existed",
+          "[live][json][generic][cap]") {
+    const auto make = [](std::size_t n) {
+        std::string out;
+        for (std::size_t i = 0; i < n; ++i)
+            out += "battery|1|ok|" + std::to_string(i % 100) + "|-1|-1|-1\n";
+        return out;
+    };
+    SECTION("exactly kMaxLiveRows rows is not truncation") {
+        const auto r = live::live_result_json("battery", make(live::kMaxLiveRows));
+        REQUIRE(r);
+        CHECK(r->count == live::kMaxLiveRows);
+        CHECK_FALSE(r->truncated);
+    }
+    SECTION("one more row is") {
+        const auto r = live::live_result_json("battery", make(live::kMaxLiveRows + 1));
+        REQUIRE(r);
+        CHECK(r->count == live::kMaxLiveRows);
+        CHECK(r->truncated);
+    }
+    SECTION("a typed kind (disk) reports its bound the same way") {
+        std::string out;
+        for (std::size_t i = 0; i < live::kMaxLiveRows + 1; ++i)
+            out += "disk|/v" + std::to_string(i) + "|10|5|50\n";
+        CHECK(live::live_result_json("disk", out)->truncated);
+        out.resize(out.rfind("disk|/v"));
+        CHECK_FALSE(live::live_result_json("disk", out)->truncated);
+    }
+    SECTION("a dropped raw line is truncation too") {
+        std::string out;
+        for (std::size_t i = 0; i < live::kMaxLiveRows + 1; ++i)
+            out += "junk" + std::to_string(i) + "\n";
+        const auto r = live::live_result_json("battery", out);
+        REQUIRE(r);
+        CHECK(r->truncated);
+    }
+    SECTION("max_rows cuts rows and raw_rows and sets truncated") {
+        const auto r = live::live_result_json("battery", make(5) + "x1\nx2\nx3\n", 2);
+        REQUIRE(r);
+        const auto j = json::parse(r->body);
+        CHECK(r->truncated);
+        CHECK(j["rows"].size() == 2);
+        CHECK(j["raw_rows"].size() == 2);
+        CHECK(j["count"] == 2);
+        // Notes still list every non-data line the parser kept.
+        CHECK(j["notes"].size() == 3);
+    }
+}
+
+TEST_CASE("live_result_json: generic cells are the device's text, escaped and valid JSON", "[live][json][generic]") {
+    const auto r = live::live_result_json("hw_disks", "disk|0|Fa\"ke\\Disk\xff|1|ssd|nvme\n");
+    REQUIRE(r);
+    const auto j = json::parse(r->body);
+    CHECK(j["rows"][0][1].get<std::string>().find("Fa\"ke\\Disk") == 0);
+    // The escape-aware split (hw_memory) keeps an escaped pipe in one cell.
+    const auto m = live::live_result_json("hw_memory", "dimm|DIMM\\|A|8192|DDR4|3200|-|-|-\n");
+    REQUIRE(m);
+    CHECK(json::parse(m->body)["rows"][0][0] == "DIMM|A");
 }

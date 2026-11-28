@@ -5,10 +5,45 @@
 /// (`POST /api/v1/dex/devices/{id}/live`) and the MCP tool `get_device_live`, so the two
 /// surfaces cannot drift.
 ///
-/// Only the kinds flagged `rest_v1` in live_model.hpp's table are rendered, and today those are
-/// `uptime` and `processes`. Any other kind returns `std::nullopt` instead of being rendered as
-/// the processes shape (the previous TU-local function did exactly that for every
-/// non-`uptime` kind).
+/// Shapes (`kind` first, `notes` and `count` last):
+///   uptime    {kind, uptime_display?, uptime_seconds?, notes}
+///   processes {kind, processes[{pid,name,sha256,path}], notes, count}
+///   disk      {kind, filesystems[{path,total_bytes,free_bytes,percent_used}], notes, count}
+///   generic   {kind, columns[], rows[[cell...]], raw_rows[], notes, count}
+/// `notes_omitted` follows `notes` only when notes were left out. A generic kind is one whose
+/// table row declares `columns` (the physical-kit kinds); every cell is the device's text.
+///
+/// `notes` versus `raw_rows` (the rule):
+///   - `notes` is the machine-attention channel, present on EVERY kind: the plugin lines that are
+///     NOT data rows, so a caller never reads "unavailable" as an empty success. A line is a note
+///     when it is a non-empty output line that no data row was built from (a foreign prefix, an
+///     `error|` line in the middle of the output, an unparseable `uptime_seconds|unknown`), or, for
+///     a generic kind, a data-prefix row that the kind's `status_rows` name as a status row (a
+///     placeholder row, `thermal|unavailable|...`, a battery that is not present). Such a status
+///     row is rendered as the row prefix and its columns joined by `|` without trailing empty
+///     columns. Notes are bounded: at most kLiveMaxNotes entries, each cut to kLiveNoteMaxBytes
+///     bytes at a character boundary (invalid bytes are replaced first); `notes_omitted` counts the
+///     ones left out. A status row is moved out of `rows` and `count`.
+///   - `raw_rows` exists on generic kinds only and is the verbatim list of lines that do not start
+///     with the kind's row prefix (the dashboard's diagnostic rows). It is NOT cut to
+///     kLiveNoteMaxBytes and is not limited to kLiveMaxNotes entries: it holds every such line the
+///     parser kept (at most kMaxLiveRows), and `max_rows` cuts it like `rows`. Every raw line is
+///     also a note (within the note bounds), so a caller that reads only `notes` misses nothing.
+///
+/// Counts and the cap-hit signal: `count` is the number of data rows emitted. `truncated` is true
+/// when `max_rows` cut `rows`/`raw_rows` (or the processes list), or when the parser's own bound
+/// kMaxLiveRows dropped a further row. Exactly kMaxLiveRows rows is not truncation. A truncated
+/// answer is never a complete one: REST refuses it (`output_too_large`) and MCP flags it.
+///
+/// Empty: `empty` is true when the result has no usable content, and each kind decides that: a kind
+/// whose table row has `empty_is_normal` is never empty (200 with `count` 0, the notes saying why
+/// when the plugin did); every other kind is empty when it has no data row (`uptime`: neither
+/// field). Both surfaces answer an empty result as `device_error`.
+///
+/// Which kinds render: a kind this unit has a renderer for (uptime, processes, disk and every kind
+/// with `columns`). Which kinds are SERVED is decided by the callers through `resolve_rest_kind`
+/// (the `rest_v1` flag); a kind with no renderer returns `std::nullopt` here instead of being
+/// rendered as another kind's shape.
 ///
 /// Wire-format parsing stays in live_model.hpp; this unit only maps the parsed fields to JSON.
 /// Pure: no store, httplib or HTML. Enrolled in the `device` seam-closure family.
@@ -24,29 +59,33 @@ namespace yuzu::server::live {
 /// true: the device finished without error but returned nothing a caller can use.
 inline constexpr std::string_view kLiveNoUsableDataDetail = "the device returned no usable live data";
 
+/// The most `notes` one answer carries, and the byte bound of each (cut at a UTF-8 boundary).
+inline constexpr std::size_t kLiveMaxNotes = 16;
+inline constexpr std::size_t kLiveNoteMaxBytes = 256;
+
 struct LiveResultJson {
-    /// The `data` object, serialised. `{"kind":"uptime", ...}` or
-    /// `{"kind":"processes","processes":[...]}`; no envelope fields.
+    /// The `data` object, serialised; no envelope fields.
     std::string body;
-    /// True iff `max_rows` cut the rows. Always false for `uptime` and when `max_rows` is 0.
+    /// True iff the answer was cut: `max_rows` cut the rows, or the parser's own row bound dropped
+    /// a further row. Always false for `uptime`.
     bool truncated = false;
-    /// Process rows emitted into `body` (0 for `uptime`).
+    /// Data rows emitted into `body` (0 for `uptime`).
     std::size_t count = 0;
-    /// True when the rendered result has no usable content: `processes` with zero rows, or
-    /// `uptime` with neither `uptime_seconds` nor `uptime_display`. Both surfaces answer such a
-    /// result as outcome `device_error` with `kLiveNoUsableDataDetail`, never as a success
-    /// (a device that returned nothing, or only lines the parser could not read, did not
-    /// answer the question).
+    /// True when the rendered result has no usable content (see the header comment). Both
+    /// surfaces answer such a result as outcome `device_error` with `kLiveNoUsableDataDetail`,
+    /// never as a success (a device that returned nothing, or only lines the parser could not read,
+    /// did not answer the question).
     bool empty = false;
 };
 
 /// Render `output` (the device's plugin output) for `kind`.
 ///
-/// `max_rows` bounds the process rows emitted; 0 means no bound (REST). When the parsed rows
-/// exceed it, only the first `max_rows` are emitted and `truncated` is set (MCP passes 1000).
-/// Strings are serialised with invalid UTF-8 replaced, so the body is always valid JSON.
+/// `max_rows` bounds the data rows (and a generic kind's `raw_rows`) emitted; 0 means no bound
+/// (REST). When there are more, only the first `max_rows` are emitted and `truncated` is set (MCP
+/// passes the kind's `mcp_max_rows`). Strings are serialised with invalid UTF-8 replaced, so the
+/// body is always valid JSON.
 ///
-/// Returns `std::nullopt` for a kind other than `uptime` / `processes`.
+/// Returns `std::nullopt` for a kind this unit has no renderer for.
 [[nodiscard]] std::optional<LiveResultJson> live_result_json(std::string_view kind,
                                                              const std::string& output,
                                                              std::size_t max_rows = 0);
