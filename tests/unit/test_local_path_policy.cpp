@@ -56,6 +56,10 @@
 
 #include <proc_stat.hpp>
 
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
+
 #include <yuzu/agent/plugin_loader.hpp>
 #include <yuzu/plugin.h>
 
@@ -1488,8 +1492,15 @@ constexpr std::uintmax_t kImageHashCapForTest = 512ull * 1024 * 1024;
 class SleepChild {
 public:
     explicit SleepChild(const std::string& exe) {
+        const pid_t parent = ::getpid();
         pid_ = ::fork();
         if (pid_ == 0) {
+            // Killed with the test process even if it dies before the destructor runs (a CI
+            // timeout, SIGKILL), so a 3600 s child never lingers on a shared runner. The getppid()
+            // check closes the window where the parent died before prctl took effect.
+            ::prctl(PR_SET_PDEATHSIG, SIGKILL);
+            if (::getppid() != parent)
+                ::_exit(127);
             char* argv[] = {const_cast<char*>("sleep"), const_cast<char*>("3600"), nullptr};
             ::execv(exe.c_str(), argv);
             ::_exit(127);

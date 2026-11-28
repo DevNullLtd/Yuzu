@@ -2,6 +2,14 @@
 // so a processes row never pairs one process's name with another's image hash.
 
 #include "proc_stat.hpp"
+#include "helper_budget.hpp"
+
+#include <string_view>
+
+// is_image_neutral_hash spells the two helper markers as literals; pin them to helper_budget.hpp's
+// constants at compile time on every OS.
+static_assert(std::string_view{yuzu::shared::kHashUnavailableTimeout} == "hash_unavailable:timeout");
+static_assert(std::string_view{yuzu::shared::kHashUnavailableSkipped} == "hash_unavailable:skipped");
 
 #include <sstream>
 #include <catch2/catch_test_macros.hpp>

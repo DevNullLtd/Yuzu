@@ -298,7 +298,8 @@ jobs:
     # 46158801699) used 68.7 of these 75 minutes and still lost pg shard A to its
     # per-test timeout. On a cold cache the x64-linux-tsan vcpkg step alone is ~20
     # minutes and the build ~14, the test phase is now bounded by the slowest test
-    # at the 3x multiplier below (pg shards 700 s x 3 = 2100 s = 35 minutes), and
+    # at the 3x multiplier below (pg shards 700 s x 3 = 2100 s = 35 minutes; the
+    # 720 s image vulnerability gate 2160 s), and
     # the gdb capture on a red run took 11.5 minutes (it is capped at 15). 105
     # leaves room for all of them, so a red run still uploads its logs instead of
     # being cancelled mid-capture.
