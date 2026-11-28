@@ -434,8 +434,8 @@ pass over them would still have finished inside the timeout. That depends on the
 not on set size alone (5,000 sets of 1,001 members already qualify if their pass fits). The uncapped
 query finished a 20M-row pass in 13.35 s (a Gate 8 measurement on PostgreSQL 16, 2026-11-21). Where
 the uncapped pass would have exceeded the timeout it deleted nothing, and the cap is a pure gain;
-the row count at which that starts was not independently measured. Running further passes in the
-same tick is an open follow-up with no tracking issue yet (no issue was authorized in this change).
+the row count at which that starts was not independently measured. Additional bounded passes in the
+same tick are tracked in [#8966](https://github.com/DevNullLtd/Yuzu/issues/8966).
 At open the store checks that the four triggers are present,
 `ENABLE ALWAYS`, of v7's shape and bound to v7's function bodies; otherwise, or if the check cannot be read, it
 logs an error and serves membership uncached. A writer that disables the triggers while servers run, or writes

@@ -4837,8 +4837,11 @@ TEST_CASE("REST result-set producers store distinct members across insert batche
     }
     const auto stored = h.store->member_set_owned(set_id, "operator-1");
     REQUIRE(stored.has_value());
-    CHECK(*stored == std::unordered_set<std::string>(h.all_agent_ids_override.begin(),
-                                                      h.all_agent_ids_override.end()));
+    REQUIRE(stored->ids);
+    CHECK(stored->complete);
+    const std::unordered_set<std::string> expected(h.all_agent_ids_override.begin(),
+                                                   h.all_agent_ids_override.end());
+    CHECK(*stored->ids == expected);
 }
 
 TEST_CASE("materialise: one agent that answers error|refused is counted and the set is partial",

@@ -136,3 +136,5 @@ anchor and compute the same anomaly before selecting deletion candidates. The pa
 budget only changes the later candidate selection. The existing clock-authority issue is
 [#2914](https://github.com/DevNullLtd/Yuzu/issues/2914). The new per-pass drain ceiling
 remains an open packet finding (`perf-12`).
+
+On 2026-11-28 Nathan authorized a throughput follow-up. [Issue #8966](https://github.com/DevNullLtd/Yuzu/issues/8966) tracks perf-12, including the per-tick work bound, concurrent sweepers and WAL measurements.
