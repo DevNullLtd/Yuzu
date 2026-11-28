@@ -104,11 +104,14 @@ parse_raise_request(const nlohmann::json& body) {
     return RaiseRequest{target, acknowledge_empty};
 }
 
-/// True when the server holds nothing the agents would converge to: no deployed Baseline,
-/// or no rule row at all. Both counts are the checked reads the handlers take before the
-/// attempted audit row. A raise in that state converges every agent behind the new value to
-/// zero guards (a full sync with no rules is a teardown), so it needs the second
-/// acknowledgement. One predicate, shared by the REST route and the MCP tool.
+/// True when the row COUNTS say the server holds nothing the agents would converge to: no
+/// deployed Baseline, or no rule row at all. Both counts are the checked reads the handlers take
+/// before the attempted audit row. It counts rows only: a deployed Baseline with an empty or
+/// malformed snapshot, no member rules, or only disabled members still converges agents to zero
+/// guards and is NOT caught here (the operator PUSH routes use
+/// `push_effective_set_is_empty` in guardian_push_builder.hpp, which does catch it). A raise in the
+/// counted-empty state needs the second acknowledgement. One predicate, shared by the REST route
+/// and the MCP tool.
 [[nodiscard]] inline bool raise_target_set_is_empty(std::size_t rules,
                                                     std::size_t deployed_baselines) {
     return rules == 0 || deployed_baselines == 0;

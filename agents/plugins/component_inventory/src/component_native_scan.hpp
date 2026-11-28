@@ -58,6 +58,45 @@ inline constexpr std::string_view kNativeAction = "native";
 using NativeParse =
     std::function<std::optional<NativeDescription>(std::string_view leaf, const ReadAt& rd, std::uint64_t size)>;
 
+namespace native_detail {
+
+/**
+ * Reads one candidate library: one row to `add(Row&&)` when `parse` says it is a library.
+ * `record(Stop)` takes a file that changed while it was read or could not be opened. `fs` is the
+ * caller's deadline_bounded copy, so no read the parse asks for starts after the deadline.
+ */
+template <class Record, class Add>
+inline void read_native(const Candidate& c, const FsOps& fs, const NativeParse& parse, Record&& record,
+                        Add&& add) {
+    const std::string_view leaf = scan_detail::leaf_of(c.path);
+
+    Row row;
+    row.kind = "native";
+    row.path = c.path;
+    row.anchor_app = c.anchor_app;
+
+    std::optional<NativeDescription> desc;
+    if (const auto fv = fs.open_file(c.path)) {
+        row.size = fv->size;
+        row.mtime = fv->mtime;
+        desc = parse(leaf, fv->read_at, fv->size);
+        if (!fv->unchanged())
+            record(Stop::archive_changed);
+    } else {
+        record(Stop::archive_changed); // listed, then not openable: it changed under the scan
+        return;
+    }
+    if (!desc)
+        return; // the name matched, the header did not: not a library
+
+    row.name = std::move(desc->name);
+    row.version = std::move(desc->version);
+    row.version_source = std::string(to_token(desc->version_source));
+    add(std::move(row));
+}
+
+} // namespace native_detail
+
 /**
  * Walk `roots` under `policy`, then read every candidate library through `parse`.
  */
@@ -75,6 +114,9 @@ using NativeParse =
             out.stop = s;
     };
 
+    // The deadline holds inside a parse: a read after it answers nullopt, which the shared readers
+    // report as io (unreadable).
+    const FsOps bounded = deadline_bounded(fs, deadline);
     // One row per candidate at most, and the walk already holds its candidates to the section and
     // per-anchor caps: neither can be exceeded here, so this loop keeps no quota of its own.
     for (const auto& c : walked.candidates) {
@@ -82,41 +124,8 @@ using NativeParse =
             record(Stop::budget_time);
             break;
         }
-        const std::string_view leaf = scan_detail::leaf_of(c.path);
-
-        Row row;
-        row.kind = "native";
-        row.path = c.path;
-        row.anchor_app = c.anchor_app;
-
-        std::optional<NativeDescription> desc;
-        if (const auto fv = fs.open_file(c.path)) {
-            row.size = fv->size;
-            row.mtime = fv->mtime;
-            // The deadline holds inside a parse: a read after it answers nullopt, which the shared
-            // readers report as io (unreadable). A read in flight still is not interrupted.
-            const ReadAt bounded = [&fs, &fv, deadline](std::uint64_t off, std::size_t len) -> std::optional<std::string> {
-                if (fs.now() >= deadline)
-                    return std::nullopt;
-                return fv->read_at(off, len);
-            };
-            desc = parse(leaf, bounded, fv->size);
-            if (!fv->unchanged())
-                record(Stop::archive_changed);
-        } else {
-            record(Stop::archive_changed); // listed, then not openable: it changed under the scan
-            continue;
-        }
-        if (!desc)
-            continue; // the name matched, the header did not: not a library
-
-        row.name = std::move(desc->name);
-        row.version = std::move(desc->version);
-        row.version_source = std::string(to_token(desc->version_source));
-
-        if (desc->version_source == NativeVersionSource::unreadable)
-            ++out.version_unreadable;
-        out.rows.push_back(std::move(row));
+        native_detail::read_native(c, bounded, parse, record,
+                                   [&out](Row&& row) { scan_detail::keep_row(out, std::move(row)); });
     }
 
     const auto finished = fs.now();
