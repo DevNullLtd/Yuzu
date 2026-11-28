@@ -816,12 +816,14 @@ TEST_CASE("OffloadTargetStore[pg]: a literal link-local or metadata URL is refus
 
 TEST_CASE("OffloadTargetStore[pg]: a stored row aimed at a metadata address is never connected to",
           "[offload_store][pg][security]") {
-    OffloadTargetStorePg store;
+    // `metrics` and `sink_calls` are borrowed by the store's delivery workers, so they are declared
+    // BEFORE the store: they outlive its destructor's drain even when a REQUIRE below throws first.
     yuzu::MetricsRegistry metrics;
-    store->set_metrics(&metrics);
     // Atomic: the sink runs on the delivery thread, which records the row BEFORE it bumps the metric
     // and calls the sink (offload_target_store.cpp), so the test thread can see the row first.
     std::atomic<int> sink_calls{0};
+    OffloadTargetStorePg store;
+    store->set_metrics(&metrics);
     store->set_delivery_refused_sink([&](std::int64_t, std::string_view, std::string_view,
                                          const std::string&) { sink_calls.fetch_add(1); });
     auto id = store->create_target("t", "http://127.0.0.1:1/h", OffloadAuthType::None, "",

@@ -50,7 +50,11 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <csignal>
+#include <optional>
+
+#include <proc_stat.hpp>
 
 #include <yuzu/agent/plugin_loader.hpp>
 #include <yuzu/plugin.h>
@@ -1475,15 +1479,18 @@ namespace {
 // The 512 MiB image-hash cap of procfetch and processes (kMaxImageHashBytes in each plugin).
 constexpr std::uintmax_t kImageHashCapForTest = 512ull * 1024 * 1024;
 
-// A child that runs `exe` (argv[0] "sleep", one argument "30"), killed and reaped on every exit path.
-// The child is the hashed image's owner, so the test asserts on a small, known image instead of
-// this test binary (whose size depends on the build: an ASan+UBSan one exceeds the cap).
+// A child that runs `exe` (argv[0] "sleep", one argument "3600"), killed and reaped on every exit
+// path. The child is the hashed image's owner, so the test asserts on a small, known image instead
+// of this test binary (whose size depends on the build: an ASan+UBSan one exceeds the cap). The
+// sleep must outlast every dispatch of the case: a whole-box hash takes ~15 s per action on a
+// 600-process host and can take the full 120 s action budget on a loaded runner, and a child that
+// exits early is a zombie with no exe link (an empty hash). The destructor kills it regardless.
 class SleepChild {
 public:
     explicit SleepChild(const std::string& exe) {
         pid_ = ::fork();
         if (pid_ == 0) {
-            char* argv[] = {const_cast<char*>("sleep"), const_cast<char*>("30"), nullptr};
+            char* argv[] = {const_cast<char*>("sleep"), const_cast<char*>("3600"), nullptr};
             ::execv(exe.c_str(), argv);
             ::_exit(127);
         }
@@ -1492,7 +1499,8 @@ public:
         if (pid_ > 0) {
             ::kill(pid_, SIGKILL);
             int st = 0;
-            ::waitpid(pid_, &st, 0);
+            while (::waitpid(pid_, &st, 0) < 0 && errno == EINTR) {
+            }
         }
     }
     SleepChild(const SleepChild&) = delete;
@@ -1580,98 +1588,106 @@ bool make_oversize_sleep(const fs::path& dest) {
 
 } // namespace
 
-TEST_CASE("procfetch plugin: a child's image is hashed through its exe link and the value is the file's hash",
+// One dispatch per action (procfetch, list_hashed, list_tree): each is a whole-box hash, so the
+// ordinary and the oversize child share it rather than paying for a second walk.
+TEST_CASE("procfetch plugin: a child's image is hashed through its exe link, and one over the 512 MiB cap reads hash_unavailable:too_large",
           "[shared][local_path][procfetch]") {
     if (find_plugin("procfetch").empty())
         SKIP("procfetch is a demo plugin, not built with -Dbuild_examples=false");
     auto plugin = load_or_fail("procfetch");
     const std::string exe = fs::canonical("/bin/sleep").string();
     SleepChild child{exe};
+    REQUIRE(child.pid() > 0);
     REQUIRE(child.wait_for_exec(exe));
+    yuzu::test::TempDir tmp{"yuzu_test_bigimg_"};
+    REQUIRE(fs::create_directory(tmp.path));
+    const auto big = tmp.path / "bigsleep";
+    std::optional<SleepChild> big_child; // declared after `tmp`: killed and reaped before it is removed
+    bool big_running = false;
+    if (make_oversize_sleep(big)) {
+        big_child.emplace(big.string());
+        REQUIRE(big_child->pid() > 0);
+        big_running = big_child->wait_for_exec(big.string());
+    }
     yuzu::agent::LocalDispatcher dispatcher;
     const auto r = dispatcher.run(plugin.descriptor, "procfetch_fetch");
     CHECK(r.rc == 0);
+    REQUIRE(child.exec_done(exe)); // still running when the dispatch finished: its row is not a zombie's
     const std::string sha1 = procfetch_sha1_of(r.captured, child.pid());
     CHECK(is_lower_hex(sha1, 40));
     // The VALUE, not the shape: the SHA-1 of that very executable, computed independently.
     CHECK(sha1 == file_sha1(exe.c_str()));
+    if (!big_running)
+        SKIP("cannot create a sparse oversize executable, or exec it from the temp directory (noexec mount?)");
+    REQUIRE(big_child->exec_done(big.string()));
+    CHECK(procfetch_sha1_of(r.captured, big_child->pid()) == "hash_unavailable:too_large");
 }
 
-TEST_CASE("procfetch plugin: an image over the 512 MiB cap reads hash_unavailable:too_large, not an empty field",
-          "[shared][local_path][procfetch]") {
-    if (find_plugin("procfetch").empty())
-        SKIP("procfetch is a demo plugin, not built with -Dbuild_examples=false");
-    auto plugin = load_or_fail("procfetch");
-    yuzu::test::TempDir tmp{"yuzu_test_bigimg_"};
-    REQUIRE(fs::create_directory(tmp.path));
-    const auto big = tmp.path / "bigsleep";
-    if (!make_oversize_sleep(big))
-        SKIP("cannot create a sparse oversize executable here");
-    SleepChild child{big.string()};
-    if (!child.wait_for_exec(big.string()))
-        SKIP("cannot exec from the temp directory (noexec mount?)");
-    yuzu::agent::LocalDispatcher dispatcher;
-    const auto r = dispatcher.run(plugin.descriptor, "procfetch_fetch");
-    CHECK(r.rc == 0);
-    CHECK(procfetch_sha1_of(r.captured, child.pid()) == "hash_unavailable:too_large");
-}
-
-TEST_CASE("processes plugin: list_hashed hashes a child's image through the exe link and the value is the file's hash",
+TEST_CASE("processes plugin: list_hashed and list_tree hash a child's image through the exe link, and one over the 512 MiB cap reads hash_unavailable:too_large",
           "[shared][local_path][processes]") {
     auto plugin = load_or_fail("processes");
     const std::string exe = fs::canonical("/bin/sleep").string();
     SleepChild child{exe};
+    REQUIRE(child.pid() > 0);
     REQUIRE(child.wait_for_exec(exe));
-    yuzu::agent::LocalDispatcher dispatcher;
-    const auto r = dispatcher.run(plugin.descriptor, "list_hashed");
-    CHECK(r.rc == 0);
-    const std::string sha256 = processes_sha256_of(r.captured, child.pid());
-    CHECK(is_lower_hex(sha256, 64));
-    // The VALUE, not the shape: the SHA-256 of that very executable, read independently.
-    CHECK(sha256 == file_sha256(exe.c_str()));
-}
-
-TEST_CASE("processes plugin: an image over the 512 MiB cap reads hash_unavailable:too_large in list_hashed and list_tree",
-          "[shared][local_path][processes]") {
-    auto plugin = load_or_fail("processes");
     yuzu::test::TempDir tmp{"yuzu_test_bigimg_"};
     REQUIRE(fs::create_directory(tmp.path));
     const auto big = tmp.path / "bigsleep";
-    if (!make_oversize_sleep(big))
-        SKIP("cannot create a sparse oversize executable here");
-    SleepChild child{big.string()};
-    if (!child.wait_for_exec(big.string()))
-        SKIP("cannot exec from the temp directory (noexec mount?)");
+    std::optional<SleepChild> big_child; // declared after `tmp`: killed and reaped before it is removed
+    bool big_running = false;
+    if (make_oversize_sleep(big)) {
+        big_child.emplace(big.string());
+        REQUIRE(big_child->pid() > 0);
+        big_running = big_child->wait_for_exec(big.string());
+    }
+    const std::string want = file_sha256(exe.c_str());
     yuzu::agent::LocalDispatcher dispatcher;
     const auto hashed = dispatcher.run(plugin.descriptor, "list_hashed");
     CHECK(hashed.rc == 0);
-    CHECK(processes_sha256_of(hashed.captured, child.pid()) == "hash_unavailable:too_large");
     // proc|pid|ppid|name|sha256|path
     const auto tree = dispatcher.run(plugin.descriptor, "list_tree");
     CHECK(tree.rc == 0);
-    const auto f = split_bar(row_starting(tree.captured, "proc|" + std::to_string(child.pid()) + "|"));
-    REQUIRE(f.size() >= 6);
-    CHECK(f[4] == "hash_unavailable:too_large");
+    REQUIRE(child.exec_done(exe)); // still running after both dispatches: no row is a zombie's
+    const std::string sha256 = processes_sha256_of(hashed.captured, child.pid());
+    CHECK(is_lower_hex(sha256, 64));
+    // The VALUE, not the shape: the SHA-256 of that very executable, read independently.
+    CHECK(sha256 == want);
+    const auto t = split_bar(row_starting(tree.captured, "proc|" + std::to_string(child.pid()) + "|"));
+    REQUIRE(t.size() >= 6);
+    CHECK(t[4] == want);
+    if (!big_running)
+        SKIP("cannot create a sparse oversize executable, or exec it from the temp directory (noexec mount?)");
+    REQUIRE(big_child->exec_done(big.string()));
+    CHECK(processes_sha256_of(hashed.captured, big_child->pid()) == "hash_unavailable:too_large");
+    const auto bt = split_bar(row_starting(tree.captured, "proc|" + std::to_string(big_child->pid()) + "|"));
+    REQUIRE(bt.size() >= 6);
+    CHECK(bt[4] == "hash_unavailable:too_large");
 }
 
+#endif // __linux__
 TEST_CASE("helper_budget: too_large is a distinguishable marker with the shared prefix",
           "[shared][local_path][helper_budget]") {
     CHECK(std::string{yuzu::shared::kHashUnavailableTooLarge} == "hash_unavailable:too_large");
     CHECK(yuzu::shared::hash_unavailable("too_large") == yuzu::shared::kHashUnavailableTooLarge);
     CHECK(std::string{yuzu::shared::kHashUnavailableTooLarge} != yuzu::shared::kHashUnavailableTimeout);
     CHECK(std::string{yuzu::shared::kHashUnavailableTooLarge} != yuzu::shared::kHashUnavailableSkipped);
+    // proc_stat.hpp's keep-list spells the helper markers as literals: pin them to these constants,
+    // and too_large (a claim about one image) to the side that a recycled pid converts.
+    CHECK(yuzu::shared::is_image_neutral_hash(yuzu::shared::kHashUnavailableTimeout));
+    CHECK(yuzu::shared::is_image_neutral_hash(yuzu::shared::kHashUnavailableSkipped));
+    CHECK(yuzu::shared::is_image_neutral_hash(""));
+    CHECK_FALSE(yuzu::shared::is_image_neutral_hash(yuzu::shared::kHashUnavailableTooLarge));
     // An oversize file through the shared POSIX hash seam is `oversize`, which the plugins map to it.
     yuzu::test::TempDir tmp{"yuzu_test_bigfile_"};
     REQUIRE(fs::create_directory(tmp.path));
     const auto f = tmp.path / "f";
     { std::ofstream(f, std::ios::binary) << std::string(4096, 'x'); }
-    const int fd = ::open(f.c_str(), O_RDONLY);
-    REQUIRE(fd >= 0);
-    const auto st = yuzu::shared::hash_fd_regular(fd, 1024, yuzu::shared::HashClock::now() + std::chrono::seconds(5)).status;
-    ::close(fd);
+    const yuzu::shared::ScopedFile fd{::open(f.c_str(), O_RDONLY | O_CLOEXEC)};
+    REQUIRE(fd.valid());
+    const auto st = yuzu::shared::hash_fd_regular(fd.fd(), 1024, yuzu::shared::HashClock::now() + std::chrono::seconds(5)).status;
     CHECK(st == yuzu::shared::HashStatus::oversize);
 }
-#endif // __linux__
+
 
 #endif // !_WIN32
 

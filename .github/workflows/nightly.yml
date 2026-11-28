@@ -296,11 +296,12 @@ jobs:
     # 60->75: see the sanitize-asan job's identical comment above (#4018 hardening).
     # 75->105 (#8946): the first nightly on the 0.16.0 code (main 4becdfabf0, run
     # 46158801699) used 68.7 of these 75 minutes and still lost pg shard A to its
-    # per-test timeout. The cold x64-linux-tsan vcpkg step alone is ~20 minutes
-    # every run, the test phase is now bounded by the slowest shard at the 3x
-    # multiplier below (700 s x 3 = 2100 s = 35 minutes), and the gdb capture on
-    # a red run took 11.5 minutes. 105 leaves room for all three, so a red run
-    # still uploads its logs instead of being cancelled mid-capture.
+    # per-test timeout. On a cold cache the x64-linux-tsan vcpkg step alone is ~20
+    # minutes and the build ~14, the test phase is now bounded by the slowest test
+    # at the 3x multiplier below (pg shards 700 s x 3 = 2100 s = 35 minutes), and
+    # the gdb capture on a red run took 11.5 minutes (it is capped at 15). 105
+    # leaves room for all of them, so a red run still uploads its logs instead of
+    # being cancelled mid-capture.
     timeout-minutes: 105
     env:
       # TSan suppressions are COMPILED INTO the test binaries
@@ -437,8 +438,8 @@ jobs:
         # step, are sized for uninstrumented runs). TSan is the slowest leg: on the
         # 0.16.0 code (#8946, run 46158801699) pg shard A timed out at 1401.6 s
         # against 700 s x 2, and shards C, F and I finished at 1303 s, 1134 s and
-        # 1125 s, all within 20% of the old limit. At 3x the limit is 2100 s, so
-        # shards C, F and I sit at 62% or less of it (shard A's real time is
+        # 1125 s, 80% to 93% of the old limit. At 3x the limit is 2100 s, so
+        # shards C, F and I sit at about 62% or less of it (shard A's real time is
         # unknown: it was killed at 1401.6 s). A hung shard is still killed,
         # only 700 s later. The pg shard count stays at the maintainer cap
         # of 14 (tests/meson.build), so the headroom comes from the multiplier.

@@ -3433,8 +3433,9 @@ TEST_CASE("live pool of 10: a flood of one unknown name cannot pin the workers",
         httplib::Client warm("127.0.0.1", port);
         warm.set_read_timeout(10, 0);
         auto r = warm.Get("/healthz");
-        REQUIRE(r);
-        REQUIRE(r->status == 200);
+        // CHECK, not REQUIRE: `server_thread` is joinable here, so a throw would std::terminate.
+        CHECK(r);
+        CHECK((r && r->status == 200));
     }
     // A same-name request that holds the stripe for seconds (a slow hash, a stalled lockout read)
     // is modelled by holding it here. The flood below is the K same-unknown-name logins behind it.
