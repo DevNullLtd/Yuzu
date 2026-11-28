@@ -146,8 +146,7 @@ constexpr const char* kSessionMetadataKey = "x-yuzu-session-id";
 // service_win.cpp's own wording on the same relationship, not "well under").
 //
 // TWO watchdogs on the external-trigger path, and their budgets are independent, not
-// shared: run()'s ScopeExit re-calls guardian_->stop() (and, since #2181, also drains
-// dex_observer_ - inside W2 too, so W2 additionally bounds that drain) on EVERY exit (comment below),
+// shared: run()'s ScopeExit re-calls guardian_->stop() on EVERY exit (comment below),
 // unconditionally, even when AgentImpl::stop() already called it — and GuardianEngine::
 // stop() has no early-out (verified above), so a second call blocks on its own mtx_ then
 // RE-EXECUTES. In the worst case this composes SEQUENTIALLY in wall-clock time: stop()'s
@@ -156,6 +155,11 @@ constexpr const char* kSessionMetadataKey = "x-yuzu-session-id";
 // OWN guardian_->stop() re-run to <20s without firing — up to ~40s total elapsed before
 // either individually reaches its own floor, exceeding the 30s SCM hint with NEITHER
 // watchdog firing (external review, PR #3737, verified against this exact call graph).
+// Since #2181 the ScopeExit also drains dex_observer_ under stop_mu_, inside W2, so W2 also
+// covers waiting for an in-flight AgentImpl::stop() to release stop_mu_. That wait is bounded
+// by the holder's own W1, which is always armed first, but on an internal run() exit that a
+// SIGTERM then races, W2 (armed earlier) can now fire on a slow-but-finite DEX drain that W1
+// alone would have let finish (the #2233/#3756 composition class, not a new hang).
 // Accepted, not fixed here: in this specific composed-but-neither-fires case the process
 // is NOT stuck — both phases genuinely complete, just slowly, and the agent reaches a
 // normal SERVICE_STOPPED/NO_ERROR report. Per SERVICE_FAILURE_ACTIONS_FLAG's documented
@@ -1513,9 +1517,9 @@ public:
             // must NEVER be extended over quiesce_run_workers() below: that joins
             // update_thread_, and the OTA self-stop thread may be parked on stop_mu_ inside
             // stop() - holding stop_mu_ across the join would deadlock.
-            // Invariant: no `return` may be added between the dex_observer_ store in run()'s
-            // boot block and this ScopeExit's construction - an early exit there would skip
-            // this stop, and stop() skips dex_observer_ pre-latch.
+            // Invariant: no `return` may be added between the guardian_ store in run()'s boot
+            // block and this ScopeExit's construction - an early exit there would skip these
+            // stops, and stop() skips guardian_ and dex_observer_ pre-latch.
             {
                 std::lock_guard<std::mutex> lk(stop_mu_);
                 if (dex_observer_)
@@ -1766,10 +1770,13 @@ public:
         // #2181: Agent::stop() no longer calls guardian_->stop() before boot_done_, so a stop
         // requested during this boot block would otherwise leave Guardian un-stopped here and
         // let start_local() below arm cached enforcing rules. Re-create today's "a stop during
-        // boot leaves Guardian sticky-stopped" behaviour on THIS thread: stop_requested_ is
-        // set at the top of stop() (release), before anything else it does. After this,
-        // wire_spark_engine() and start_local() both no-op on a stopped engine (the Unwired
-        // arm below stays reachable).
+        // boot leaves Guardian sticky-stopped" behaviour on THIS thread: stop() sets
+        // stop_requested_ (release) before any teardown step. After this, wire_spark_engine()
+        // and start_local() both no-op on a stopped engine (the Unwired arm below stays
+        // reachable). Accepted residual: a stop() that sets the flag after this load but before
+        // boot_done_ flips below is skipped by stop() too, so start_local() arms the cached rules
+        // until the reconnect loop sees stop_requested_ and this thread's ScopeExit stops Guardian
+        // (delayed, not lost).
         if (stop_requested_.load(std::memory_order_acquire))
             guardian_->stop();
         guardian_->wire_spark_engine(
@@ -4566,7 +4573,9 @@ public:
         // window would set the flag without ever having called spark_engine_->stop(),
         // permanently skipping the ScopeExit's retry too. Reverted - each caller keeps its
         // own, deliberately different, gating). Guardian's own stop-during-boot is covered
-        // by the stop_requested_ check before wire_spark_engine() in run(). Acquire pairs
+        // by the stop_requested_ check before wire_spark_engine() in run(), except for a stop
+        // landing between that check and the latch, which the ScopeExit stops later (see the
+        // accepted-residual note at that check). Acquire pairs
         // with the release store at the end of the boot block, so a post-latch read sees the
         // final pointer values. Order is load-bearing and unchanged: guardian_, then
         // dex_observer_, then spark_engine_.
@@ -5133,9 +5142,10 @@ private:
     // context and stop() the updater first — `Updater::stop()` now TryCancels
     // its in-flight OTA RPC too (#1434 UP-1), so a stalled download can't hang
     // the join. This is a SUPERSET of what stop() unblocks (stop() additionally
-    // cancels the Subscribe stream and drains guardian_/dex_observer_. The Run()-exit
-    // ScopeExit has ALREADY stopped (drained) both, inside its W2 watchdog, before it calls
-    // this - #2181 - so they are not joined HERE; the member dtors only free them).
+    // cancels the Subscribe stream and drains guardian_/dex_observer_. Neither is joined
+    // HERE: the Run()-exit ScopeExit stops (drains) both inside its W2 watchdog - #2181 -
+    // before its own call to this helper, and after the reconnect-loop teardown's call; the
+    // member dtors' own stop() calls are then no-op repeats).
     //
     // TERMINAL-ONLY: this sets stop_requested_, so it must be called only on a
     // path that is actually shutting the agent down (the Run()-exit ScopeExit,
@@ -5287,6 +5297,9 @@ private:
     // safe against concurrent entry (its Windows implementation touches poller_/subs_
     // outside state_->mu_; its Linux implementation can double-join the same std::thread).
     // Makes Agent::stop()'s own "Thread-safe" doc comment (agent.hpp) actually true.
+    // SECOND holder (#2181): run()'s ScopeExit takes it around its dex_observer_->stop() call
+    // ONLY. Never widen that hold over quiesce_run_workers(): it joins update_thread_, and the
+    // OTA self-stop may be parked on this mutex inside stop() - a join under it deadlocks.
     std::mutex stop_mu_;
     // A plain bool guarded by stop_mu_, not std::atomic<bool> like stop_requested_/
     // boot_done_ above - deliberate, not a drift from that idiom: every read and write

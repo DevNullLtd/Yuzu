@@ -5,11 +5,12 @@
 # main() spawns the self-pipe ShutdownWatcher thread BEFORE AgentImpl::run(), so a SIGTERM
 # in the first moments of life runs Agent::stop() on the watcher thread while run()'s boot
 # block is still storing guardian_ / dex_observer_ / spark_engine_ on the main thread. Before
-# #2181 stop() read the first two ungated (a data race, TSan-confirmed at roughly 1 run in 32);
-# stop() now gates all three on boot_done_ and run()'s ScopeExit stops them instead. A race is
-# only visible to ThreadSanitizer, so this test earns its keep on the sanitizer leg; on a
-# plain build it still proves the property that must hold regardless of how the signal
-# lands: the agent exits promptly with code 0.
+# #2181 stop() read the first two ungated (a data race, TSan-confirmed: 5 hits in 480 uniform-
+# mode iterations on the unfixed code); stop() now gates all three on boot_done_ and run()'s
+# ScopeExit stops them instead. The race is only visible to ThreadSanitizer, so only a TSan
+# run of this test is evidence for #2181, and a pass there is probabilistic. On a plain
+# build it is a liveness check only: it cannot see the race, and it asserts the property that
+# must hold however the signal lands - the agent exits promptly with code 0.
 #
 # Two delay modes, each a loop of ITERS agent launches (a REAL plugin symlink farm, an
 # unreachable server, a throwaway data dir):
@@ -27,13 +28,15 @@
 # Linux-only (/proc/<pid>/status). Run:
 #   bash tests/shell/test_agent_boot_window_sigterm.sh <BUILDDIR>
 # Environment overrides:
-#   YUZU_BOOT_SIGTERM_FUZZ_ITERS     iterations PER MODE (default 4; use 100+ on the sanitizer leg / soak - run several copies with different seeds in parallel)
+#   YUZU_BOOT_SIGTERM_FUZZ_ITERS     iterations PER MODE (default 4; raise it on the TSan leg;
+#                                    for a soak, run several copies with different seeds)
 #   YUZU_BOOT_SIGTERM_FUZZ_SEED      $RANDOM seed (default: random, printed so a red run replays)
-#   YUZU_BOOT_SIGTERM_FUZZ_BOUND_MS  exit bound after the signal (default 10000)
+#   YUZU_BOOT_SIGTERM_FUZZ_BOUND_MS  exit bound after the signal (default 15000)
 #
-# TIMING (measured, debug build, quiet box): every iteration exits ~4.0 s after the signal regardless
-# of the delay, because run() reaches its cloud-identity probes (AWS/Azure/GCP metadata, ~2 s each,
-# not interruptible) within a few ms of the boot block; the BOUND default is 2.5x that. The boot
+# TIMING (measured, debug, TSan and ASan builds): iterations exit 2, 4 or 6 s after the signal,
+# because run() reaches its cloud-identity probes (AWS/Azure/GCP metadata, up to 2 s each, not
+# interruptible) within a few ms of the boot block; the BOUND default is 2.5x the 6 s worst case
+# and stays below the 20 s shutdown watchdog, so a watchdog fire still fails the run. The boot
 # block itself is only a few ms wide, so most of the 0-400 ms uniform range lands after boot_done_;
 # the kvstore mode concentrates on the window.
 # TSAN_OPTIONS defaults to halt_on_error=1 when unset (the first race ends the process, exit 66).
@@ -44,10 +47,10 @@ set -uo pipefail
 BUILDDIR="$(cd "$1" 2>/dev/null && pwd)" || { echo "missing build dir: $1" >&2; exit 2; }
 BIN="$BUILDDIR/agents/core/yuzu-agent"
 [ -x "$BIN" ] || { echo "missing agent binary: $BIN" >&2; exit 2; }
-[ -r /proc/self/status ] || { echo "SKIP: no /proc/self/status"; exit 0; }
+[ -r /proc/self/status ] || { echo "SKIP: no /proc/self/status"; exit 77; }
 
 ITERS="${YUZU_BOOT_SIGTERM_FUZZ_ITERS:-4}"
-BOUND_MS="${YUZU_BOOT_SIGTERM_FUZZ_BOUND_MS:-10000}"
+BOUND_MS="${YUZU_BOOT_SIGTERM_FUZZ_BOUND_MS:-15000}"
 SEED="${YUZU_BOOT_SIGTERM_FUZZ_SEED:-$(( $(date +%s%N) % 32768 ))}"
 for v in "$ITERS" "$BOUND_MS" "$SEED"; do
   [[ "$v" =~ ^[0-9]+$ ]] || { echo "non-numeric override: $v" >&2; exit 2; }
