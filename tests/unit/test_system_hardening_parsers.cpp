@@ -111,13 +111,14 @@ bool has_token_for(const ConstraintAccumulator& acc, std::string_view key) {
 
 // ── allowlists ───────────────────────────────────────────────────────────
 
-TEST_CASE("system_hardening: the Linux allowlist is exactly the specified 11 keys, path derived from key",
+TEST_CASE("system_hardening: the Linux allowlist is exactly the specified keys, path derived from key",
           "[system_hardening][allowlist]") {
     const std::vector<std::string_view> expected{
         "kernel.randomize_va_space", "kernel.kptr_restrict", "kernel.yama.ptrace_scope",
         "kernel.dmesg_restrict",     "kernel.unprivileged_bpf_disabled", "kernel.sysrq",
         "fs.protected_hardlinks",    "fs.protected_symlinks", "fs.protected_fifos",
-        "fs.protected_regular",      "fs.suid_dumpable"};
+        "fs.protected_regular",      "fs.suid_dumpable",
+        "kernel.perf_event_paranoid", "net.core.bpf_jit_harden", "kernel.bpf_stats_enabled"};
     REQUIRE(kLinuxAllowlist.size() == expected.size());
     for (std::size_t i = 0; i < expected.size(); ++i) {
         CHECK(kLinuxAllowlist[i].key == expected[i]);
@@ -222,11 +223,29 @@ TEST_CASE("system_hardening: evaluate_linux maps every allowlisted key's documen
         {"fs.protected_regular", "2", P::enabled},
         {"fs.suid_dumpable", "0", P::enabled}, {"fs.suid_dumpable", "1", P::disabled},
         {"fs.suid_dumpable", "2", P::partial},
+        {"kernel.perf_event_paranoid", "-1\n", P::disabled},
+        {"kernel.perf_event_paranoid", "-1", P::disabled},
+        {"kernel.perf_event_paranoid", "0", P::partial},
+        {"kernel.perf_event_paranoid", "1", P::partial},
+        {"kernel.perf_event_paranoid", "2", P::enabled},
+        {"kernel.perf_event_paranoid", "3", P::enabled},
+        {"kernel.perf_event_paranoid", "4", P::enabled},
+        {"kernel.perf_event_paranoid", "2147483647", P::enabled},
+        {"net.core.bpf_jit_harden", "0", P::disabled}, {"net.core.bpf_jit_harden", "1", P::partial},
+        {"net.core.bpf_jit_harden", "2", P::enabled},
     };
     for (const auto& c : cases) {
         INFO(c.key << " = " << c.raw);
         CHECK(evaluate_linux(c.key, c.raw) == c.want);
     }
+}
+
+// Fails under: mapping the BPF run-statistics switch to a protection state (it is an accounting
+// switch; `disabled` would report a disabled protection that does not exist).
+TEST_CASE("system_hardening: kernel.bpf_stats_enabled is never a protection state",
+          "[system_hardening][mapper]") {
+    for (const char* raw : {"0", "0\n", "1", "2", "-1"})
+        CHECK(evaluate_linux("kernel.bpf_stats_enabled", raw) == PostureState::unmodelled);
 }
 
 TEST_CASE("system_hardening: evaluate_linux returns unmodelled, never a guess, for unmapped input",
@@ -235,6 +254,10 @@ TEST_CASE("system_hardening: evaluate_linux returns unmodelled, never a guess, f
         CHECK(evaluate_linux("kernel.randomize_va_space", raw) == PostureState::unmodelled);
     CHECK(evaluate_linux("kernel.sysrq", "512") == PostureState::unmodelled);
     CHECK(evaluate_linux("kernel.not_allowlisted", "1") == PostureState::unmodelled);
+    for (const char* raw : {"-2", "2147483648"})
+        CHECK(evaluate_linux("kernel.perf_event_paranoid", raw) == PostureState::unmodelled);
+    for (const char* raw : {"3", "-1"})
+        CHECK(evaluate_linux("net.core.bpf_jit_harden", raw) == PostureState::unmodelled);
 }
 
 TEST_CASE("system_hardening: evaluate_macos_int / evaluate_macos_string", "[system_hardening][mapper]") {
@@ -330,7 +353,7 @@ TEST_CASE("system_hardening: a run of only values and absent keys adds no token 
 }
 
 // Fails under: dropping the all-ENOENT canary (a confirmed procfs that still hides every key
-// reading as 11 independently-absent rows and a clean OK/FULL, indistinguishable from a healthy
+// reading as independently-absent rows and a clean OK/FULL, indistinguishable from a healthy
 // host). A hidden /proc/sys (ProcSubset=pid, a masked or tmpfs /proc/sys) never reaches this
 // layer as ENOENT -- the Linux leg remaps it to ENODEV -- so it is covered by the hidden-surface
 // case further down, not by this canary.
@@ -346,7 +369,7 @@ TEST_CASE("system_hardening: every key individually absent is a row fact; ALL of
         CHECK(r.state == PostureState::absent);
         CHECK(r.raw == "-");
     }
-    // But eleven-for-eleven ENOENT on a confirmed procfs is not a healthy host with nothing
+    // But every-key ENOENT on a confirmed procfs is not a healthy host with nothing
     // configured -- it is /proc/sys not being the tree this plugin expects. That downgrades the
     // overall result (CONSTRAINED with zero unreadable rows), without touching any row above.
     CHECK(acc.any_failure());
@@ -355,7 +378,7 @@ TEST_CASE("system_hardening: every key individually absent is a row fact; ALL of
 }
 
 // Fails under: the canary firing on a real host where some keys are legitimately absent
-// (e.g. no Yama LSM) but most keys read cleanly -- only ALL ELEVEN absent should trip it.
+// (e.g. no Yama LSM) but most keys read cleanly -- only EVERY key absent should trip it.
 TEST_CASE("system_hardening: a mostly-present host with a few legitimately-absent keys "
           "never trips the all-absent canary",
           "[system_hardening][collect]") {
@@ -639,9 +662,84 @@ TEST_CASE("system_hardening: kern.bootargs is judged and emitted whole",
           "posture|macos|kern.bootargs| -v|unmodelled");
 }
 
+namespace {
+constexpr std::string_view kNewKeys[] = {"kernel.perf_event_paranoid", "net.core.bpf_jit_harden",
+                                         "kernel.bpf_stats_enabled"};
+
+/// A reader that returns `refused` for one key and a clean "1" for every other.
+auto reader_failing_only(std::string_view key, int err) {
+    return [key = std::string{key}, err](std::string_view path) -> ReadOutcome {
+        for (const auto& k : kLinuxAllowlist)
+            if (k.path == path && k.key == key) return {err, 0, {}};
+        return {0, 0, "1\n"};
+    };
+}
+} // namespace
+
+// Fails under: a new key's refusal being dropped, read as absent, or not raising the denied
+// status; or its non-permission errno losing its token.
+TEST_CASE("system_hardening: each new key's refusal, I/O error and absence classify as the "
+          "existing rules say",
+          "[system_hardening][collect]") {
+    for (const auto key : kNewKeys) {
+        INFO(key);
+        for (const int err : {EACCES, EPERM}) {
+            ConstraintAccumulator acc;
+            const auto rows = collect_linux_posture(reader_failing_only(key, err), acc);
+            CHECK(state_of(rows, key) == PostureState::unreadable);
+            CHECK(raw_of(rows, key) == "-");
+            CHECK(acc.reason() == std::string{key} + ":eacces");
+            CHECK(any_denied(rows));
+            const auto s = select_status(acc, any_denied(rows));
+            CHECK(s.status == YUZU_RESULT_STATUS_PERMISSION_DENIED);
+        }
+        {
+            ConstraintAccumulator acc;
+            const auto rows = collect_linux_posture(reader_failing_only(key, EIO), acc);
+            CHECK(state_of(rows, key) == PostureState::unreadable);
+            CHECK(acc.reason() == std::string{key} + ":errno_" + std::to_string(EIO));
+            CHECK(select_status(acc, any_denied(rows)).status == YUZU_RESULT_STATUS_CONSTRAINED);
+        }
+        {
+            ConstraintAccumulator acc;
+            const auto rows = collect_linux_posture(reader_failing_only(key, ENOENT), acc);
+            CHECK(state_of(rows, key) == PostureState::absent);
+            CHECK(raw_of(rows, key) == "-");
+            CHECK_FALSE(acc.any_failure());
+            CHECK(select_status(acc, any_denied(rows)).status == YUZU_RESULT_STATUS_OK);
+        }
+    }
+}
+
+// Fails under: the unmodelled kernel.bpf_stats_enabled row adding a reason token or changing
+// the run status.
+TEST_CASE("system_hardening: a kernel.bpf_stats_enabled value reads unmodelled with the raw kept "
+          "and no token",
+          "[system_hardening][collect]") {
+    ConstraintAccumulator acc;
+    const auto rows = collect_linux_posture(
+        [](std::string_view) { return ReadOutcome{0, 0, "1\n"}; }, acc);
+    CHECK(state_of(rows, "kernel.bpf_stats_enabled") == PostureState::unmodelled);
+    CHECK(raw_of(rows, "kernel.bpf_stats_enabled") == "1");
+    CHECK_FALSE(has_token_for(acc, "kernel.bpf_stats_enabled"));
+    CHECK(select_status(acc, any_denied(rows)).status == YUZU_RESULT_STATUS_OK);
+}
+
+// Fails under: the net.core key's directory chain being wrong, or a hidden net subtree reading
+// as absent rather than unreadable.
+TEST_CASE("system_hardening: net.core.bpf_jit_harden probes net/core, net, /proc/sys; a hidden "
+          "net subtree is unreadable",
+          "[system_hardening][classify]") {
+    const std::string leaf = "/proc/sys/net/core/bpf_jit_harden";
+    CHECK(surface_probe_dirs(leaf) ==
+          std::vector<std::string>{"/proc/sys/net/core", "/proc/sys/net", "/proc/sys"});
+    FakeStatfs hidden{{{"/proc/sys/net", fs_of(kTmpfsMagic)}}, {}};
+    CHECK(resolve_leaf_errno(ENOENT, surface_is_procfs(leaf, hidden)) == ENODEV);
+}
+
 // Fails under: a hidden /proc/sys (what the Linux leg hands the pure layer after the surface
 // check) reading as absent/OK, losing a per-key token, or double-reporting via the canary.
-TEST_CASE("system_hardening: a hidden /proc/sys is eleven unreadable rows, never absent/OK",
+TEST_CASE("system_hardening: a hidden /proc/sys is all unreadable rows, never absent/OK",
           "[system_hardening][collect]") {
     ConstraintAccumulator acc;
     const auto rows = collect_linux_posture(

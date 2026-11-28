@@ -31,7 +31,7 @@
  *   <key>:not_regular     -> unreadable (Linux: the leaf opened but is not a
  *                            regular file -- a FIFO, device or directory)
  *   <key>:errno_<n>       -> unreadable (any other errno)
- *   proc_sys:not_visible  -> Linux only: ALL eleven keys read ENOENT on a
+ *   proc_sys:not_visible  -> Linux only: EVERY allowlisted key reads ENOENT on a
  *                            confirmed procfs (collect_linux_posture); every row
  *                            still reads `absent`, but the run is CONSTRAINED
  * ENOENT is the only errno that reads as `absent`, and it carries no token. The
@@ -114,7 +114,7 @@ struct ValueRule {
 namespace rules {
 using enum PostureState;
 
-// Linux value semantics: Documentation/admin-guide/sysctl/{kernel,fs}.rst and
+// Linux value semantics: Documentation/admin-guide/sysctl/{kernel,fs,net}.rst and
 // Documentation/admin-guide/LSM/Yama.rst.
 inline constexpr ValueRule kAslr[] = {{0, 0, disabled}, {1, 1, partial}, {2, 2, enabled}};
 inline constexpr ValueRule kKptr[] = {{0, 0, disabled}, {1, 1, partial}, {2, 2, enabled}};
@@ -131,6 +131,17 @@ inline constexpr ValueRule kSysrq[] = {{0, 0, enabled}, {1, 1, disabled}, {2, 51
 inline constexpr ValueRule kProtectedFile[] = {{0, 0, disabled}, {1, 1, partial}, {2, 2, enabled}};
 // suid_dumpable: 0 no dump (hardened), 1 debug (any dump), 2 root-readable only.
 inline constexpr ValueRule kSuidDump[] = {{0, 0, enabled}, {1, 1, disabled}, {2, 2, partial}};
+// perf_event_paranoid: -1 all events allowed; >=0, >=1, >=2 progressively refuse users
+// without CAP_PERFMON (default 2).
+inline constexpr ValueRule kPerfParanoid[] = {
+    {-1, -1, disabled}, {0, 1, partial}, {2, 2147483647, enabled}};
+// bpf_jit_harden: 0 off; 1 hardens unprivileged users only; 2 hardens all users.
+inline constexpr ValueRule kBpfJitHarden[] = {{0, 0, disabled}, {1, 1, partial}, {2, 2, enabled}};
+// bpf_stats_enabled: an accounting switch (per-program BPF run statistics), not a protection.
+// Neither documented value is a hardening state, so both read `unmodelled` on purpose and the
+// raw column carries the value. An explicit rule, not an empty span: the allowlist needs a
+// non-empty rule for every key.
+inline constexpr ValueRule kBpfStats[] = {{0, 1, unmodelled}};
 
 // kern.securelevel: -1/0 insecure, 1 secure, 2 highly secure (securelevel(7)).
 inline constexpr ValueRule kSecurelevel[] = {{-1, 0, disabled}, {1, 1, partial}, {2, 2, enabled}};
@@ -149,7 +160,7 @@ struct LinuxKey {
 
 // key -> path in ONE table; there is deliberately no /proc/sys walk and the
 // action takes no parameters, so no request-supplied text reaches a path.
-inline constexpr std::array<LinuxKey, 11> kLinuxAllowlist{{
+inline constexpr std::array<LinuxKey, 14> kLinuxAllowlist{{
     {"kernel.randomize_va_space", "/proc/sys/kernel/randomize_va_space", rules::kAslr},
     {"kernel.kptr_restrict", "/proc/sys/kernel/kptr_restrict", rules::kKptr},
     {"kernel.yama.ptrace_scope", "/proc/sys/kernel/yama/ptrace_scope", rules::kPtrace},
@@ -161,6 +172,9 @@ inline constexpr std::array<LinuxKey, 11> kLinuxAllowlist{{
     {"fs.protected_fifos", "/proc/sys/fs/protected_fifos", rules::kProtectedFile},
     {"fs.protected_regular", "/proc/sys/fs/protected_regular", rules::kProtectedFile},
     {"fs.suid_dumpable", "/proc/sys/fs/suid_dumpable", rules::kSuidDump},
+    {"kernel.perf_event_paranoid", "/proc/sys/kernel/perf_event_paranoid", rules::kPerfParanoid},
+    {"net.core.bpf_jit_harden", "/proc/sys/net/core/bpf_jit_harden", rules::kBpfJitHarden},
+    {"kernel.bpf_stats_enabled", "/proc/sys/kernel/bpf_stats_enabled", rules::kBpfStats},
 }};
 
 enum class SysctlKind { integer, string };
@@ -465,7 +479,7 @@ struct PostureStatus {
 ///
 /// Canary (a backstop): any ONE key legitimately not existing is a real, per-key `absent`
 /// (some kernels lack `kernel.yama.ptrace_scope`, for instance, and that alone is not
-/// suspicious). ALL ELEVEN keys reading ENOENT together is a different fact -- it means
+/// suspicious). EVERY allowlisted key reading ENOENT together is a different fact -- it means
 /// `/proc/sys` itself is not the tree this plugin expects, not that every hardening knob
 /// coincidentally vanished. The Linux leg already remaps ENOENT from an unconfirmed surface
 /// (remap_enoent_for_surface), so a hidden /proc/sys -- `ProcSubset=pid`, a masked or tmpfs

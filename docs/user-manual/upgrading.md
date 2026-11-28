@@ -139,6 +139,16 @@ This describes the build in a fresh deployment (see "Deployment contract (hard c
 - On each packaged Linux host, check the socket once the agent runs: `systemctl is-active yuzu-fw-snapshot.socket`. The socket starts with the agent (the agent unit pulls it in), so there is none until the agent has been started; the `.deb` enables the agent and does not start it, and the `.rpm`, installed with `rpm -i`, starts nothing and leaves enabling to the host's preset policy (on Rocky 9.9 the agent's unit read `disabled` after the install; enable and start the agent there with `systemctl enable --now yuzu-agent`). The troubleshooting list under "Firewall snapshot broker" in `security-hardening.md` covers a socket that is stopped, masked or failed.
 - Treat a Windows rule row with an `unknown` field, or a rule named `unknown` beside an `error|rule_property:` row, as a rule that was not fully read, not as a disabled, blocking or unnamed rule.
 
+## Behaviour change: `system_hardening.posture` reads three more Linux keys and can answer `PERMISSION_DENIED`/`PARTIAL` where the kernel refuses one of them
+
+This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build, and this page is not a procedure for a rolling or mixed-version upgrade.
+
+**In short.** Linux agents now report 14 `system_hardening.posture` rows instead of 11: `kernel.perf_event_paranoid`, `net.core.bpf_jit_harden` and `kernel.bpf_stats_enabled` are added.
+
+**Who is affected.** Linux agents on a kernel that exposes `net.core.bpf_jit_harden` in the agent's network namespace and refuses its read (measured on kernel 7.0.12, 2026-11-28: mode 0600, the read needs `CAP_SYS_ADMIN`). There the unprivileged agent reads that row `unreadable` and the action answers `PERMISSION_DENIED`/`PARTIAL` where it answered `OK`/`FULL`. Agents where the key is not registered (a private network namespace, a kernel without the BPF JIT) read it `absent` and the status does not change. Every Linux host also adds one `unmodelled` row from `kernel.bpf_stats_enabled`, which is an accounting switch and never a protection state.
+
+**What to do.** Key on the `key` column, read the reason token, and treat `net.core.bpf_jit_harden:eacces` as expected on such a kernel. Expect state counts to gain one `unmodelled` per Linux host.
+
 ## Behaviour change: the agent's HTTP clients do not decode compressed responses
 
 This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build, and this page is not a procedure for a rolling or mixed-version upgrade.

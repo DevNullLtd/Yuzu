@@ -49,7 +49,12 @@ const YuzuActionDescriptor kActionDescriptors[] = {
         {YUZU_SUPPORT_SUPPORTED, 1,
          "allowlisted /proc/sys reads (open/read, errno-classified absent/unreadable; a missing "
          "key is absent only when statfs confirms its nearest existing directory is procfs)",
-         nullptr},
+         "Measured 2026-11-28 on kernel 7.0.12: net.core.bpf_jit_harden is mode 0600 and its read "
+         "needs CAP_SYS_ADMIN, so where the kernel registers it in the agent's network namespace "
+         "and refuses the read, an unprivileged agent reports it `unreadable` and the action "
+         "PERMISSION_DENIED/PARTIAL; it is registered only in the initial network namespace, so "
+         "an agent in a private one reads it `absent`. The other thirteen keys are "
+         "world-readable on that kernel."},
         /* .macos_leg   = */
         {YUZU_SUPPORT_SUPPORTED, 1,
          "allowlisted sysctlbyname reads (kern.securelevel/coredump/sugid_coredump/bootargs)",
