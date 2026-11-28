@@ -640,28 +640,38 @@ than letting them go silent.
   and re-publishes them onto the local in-memory bus, so a subscriber
   sees live progress driven from any replica. The poll cursors on a
   Postgres commit-settle horizon (`w_xid < pg_snapshot_xmin(...)`) — its
-  live forward delivery is gapless, at-least-once, and skips this
-  replica's own already-published rows. Its horizon is initialized at
+  live forward delivery is at-least-once, skips no settled row except as
+  listed below, and skips this replica's own already-published rows. Its horizon is initialized at
   ExecutionTracker CONSTRUCTION (before SSE admission), so events that
   commit during the boot→first-poll window are delivered, not ceded. A
   long-running transaction anywhere on the substrate pins the horizon and
-  DELAYS (never drops) cross-replica delivery until it commits.
+  DELAYS cross-replica delivery until it commits (a delay past the 24 h
+  outbox retention loses the reaped rows).
   A single-replica deployment has nothing foreign to deliver.
-- **Own rows after a failed COMMIT report (#3844).** A COMMIT can land while
-  the writer is told it failed (a lost acknowledgement), and skip-own would
-  then hide the rows for good. Every appending transaction runs through
-  `with_outbox_txn`, which remembers the transaction id in that case; the poll
-  publishes whatever is stored under it once the id has settled, which can be
-  after newer events of the same execution. The memory is
-  per process and bounded (1024 ids, oldest forgotten with an error log), so a
-  restart forgets it.
+- **Own finish events after a failed COMMIT report (#3844).** A COMMIT can
+  land while the writer is told it failed (a lost acknowledgement), and
+  skip-own would then hide the rows for good. Every appending transaction runs
+  through `with_outbox_txn`, which remembers the transaction id in that case;
+  once the id has settled the poll publishes the **terminal** rows stored under
+  it (terminal-flagged `execution-progress` and `execution-completed`). The
+  in-progress rows are deliberately NOT re-sent: this publish is late, a
+  subscriber applies what arrives last, and an old count or agent status would
+  overwrite a newer one. A run's final status does not change after it
+  finishes, but a device answer arriving after the finish can move its counts
+  before the late events are sent. The memory is per process and bounded (1024
+  ids, oldest forgotten with an error log), so a restart forgets it, and rows
+  past the 24 h retention are forgotten without a message.
 - **Failover and restore (#3844).** The poll also reads the WAL timeline. If it
   changed, or the database's xmin is below the cursor, the cursor moves back to
-  cover rows created since 300 s before the last good pass, and those are
-  delivered again (`yuzu_exec_outbox_poll_horizon_rewind_total`). Not covered: a
-  new primary whose clock is further behind than that margin, and rows the
-  failover itself destroyed (their paired state writes are destroyed with them).
-  After a logical restore, restart the server.
+  cover rows created since 300 s before the last good pass, and those written by
+  OTHER server processes are delivered again
+  (`yuzu_exec_outbox_poll_horizon_rewind_total`). Those redelivered rows can
+  include in-progress events, which can then arrive after newer ones. Not
+  covered: a rewind on the SAME timeline whose xmin has already passed the old
+  cursor by the next pass (the §3 residuals of ADR-2002), a new primary whose
+  clock is further behind than that margin, and rows the failover itself
+  destroyed (their paired state writes are destroyed with them). Stop every
+  server before any restore.
 - **The live bus `id` is the per-channel counter, not the durable id
   (HA WS-2a-2 Option A).** The durable global `event_outbox.event_id`
   (a fleet-wide Postgres IDENTITY) is kept in the outbox — it drives the
@@ -680,8 +690,7 @@ than letting them go silent.
   `Last-Event-ID` that is that replica's LOCAL counter — meaningless on
   the new one. Loss-free cross-replica reconnect needs the durable outbox
   replay, served by `execution_id ORDER BY event_id`, with the durable
-  `event_id` becoming the cross-replica cursor (and delivered in id order
-  to avoid the commit-inversion skip). That is the WS-2a-2 follow-up slice
+  `event_id` becoming the cross-replica cursor. That is the WS-2a-2 follow-up slice
   and a precondition for enabling a second replica (ADR-2002 "no committed
   event lost across failover"). A bare `event_id` resume is not enough for it
   (see the ID-ordering contract below). Until it ships, cross-replica failover
@@ -771,7 +780,8 @@ delivery"); a LISTEN/NOTIFY hint is not built.
   transaction connection**, inside the same transaction (`with_outbox_txn`) as
   the state mutation that produced it — the `agent_exec_status` upsert
   (`upsert_agent_status_once`), the aggregate recompute / terminal transition
-  (`refresh_counts_once`), the cancel (`mark_cancelled`), and (#4982 Part B)
+  (`refresh_counts_once`, and the #2673 deadline sweep), the cancel
+  (`mark_cancelled`), and (#4982 Part B)
   the stuck-execution reap sweep's own atomic cancel UPDATE
   (`reap_stuck_running_executions`), which appends inline inside the SAME
   advisory-lock-held transaction rather than calling `mark_cancelled`. A

@@ -11,6 +11,10 @@ A statement elsewhere on this page that a rollback, a mixed fleet or an in-place
 
 Running `dev` between releases? Some entries below describe changes on `dev` that are not in a release yet. For what a `git pull` of `dev` changed, run the repository script `python3 scripts/whats-new.py` (`--versions` for the version bumps, rebuild notes and Docker image bumps); see `changelog.d/README.md`.
 
+## Behaviour change: live execution events can arrive late or twice (#3844)
+
+The live execution streams (`GET /api/v1/events` and the dashboard stream) now also send a run's finish events when the database write that finished it was reported failed but had committed, and send recent events again after a database failover. A client that follows the stream should treat an event as a notice, tolerate repeats and late arrivals, and confirm state with `GET /api/v1/executions/{id}`. There is no upgrade step, setting or database migration.
+
 ## ⚠️ Breaking: a run is `succeeded` only when every intended device succeeded, silent devices time out, and an empty target answers `422` (#2673, #2650)
 
 This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build, and this page is not a procedure for a rolling or mixed-version upgrade.

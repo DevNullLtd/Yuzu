@@ -356,6 +356,17 @@ the server's own record, and a response with no record is labelled `~unverified`
 was re-decided to 50,000 for the new inflow. The decision recorded above (a PG-backed correlation
 shared across replicas) is unchanged.
 
+**Update (2026-11-28, #3844 first slice): what the live delivery poll does today.** It differs from the
+target above and the target stands. The live bus `id` is still a per-channel counter, not the durable
+`event_id`. Cross-replica delivery is a ~2s poll over a Postgres commit-settle horizon
+(`w_xid < pg_snapshot_xmin(...)`); there is no `LISTEN`. A bare `event_id` resume is **not** safe: a
+lower id can commit after a higher one. The poll also publishes a process's own **finish** events from a
+transaction whose COMMIT was reported failed (remembered in memory only), and moves its cursor back over
+rows created since 300 s before its last good pass when the WAL timeline changes or `xmin` goes below the
+cursor. Not covered: a same-timeline rewind that `xmin` has already passed, a new primary whose clock is
+more than 300 s behind, a restart (remembered transactions are lost), events past the 24 h retention, and
+loss-free reconnect to a different replica. Detail: `docs/executions-history-ladder.md`.
+
 ### 6. Background workers — fenced leader + transactional outbox (Q6)
 A single **core** instance holds the **fenced** leader lock and runs the singleton loops. The correctness
 model, corrected per review — a claim alone does **not** give exactly-once, because a crash between

@@ -744,9 +744,9 @@ public:
     create_rerun_checked(const std::string& original_id, const std::string& user, bool failed_only);
 
     /// Returns false on a pool/query failure (governance PR review,
-    /// 2026-08-31) — the cancel is not confirmed (only a lost COMMIT
-    /// acknowledgement leaves it applied); callers must not report success (an audit "success" row or an HTTP 200) on a
-    /// false return. `[[nodiscard]]` for the same reason as
+    /// 2026-08-31): the cancel is not confirmed (it may have applied if only the
+    /// COMMIT acknowledgement was lost). Callers must not report success (an
+    /// audit "success" row or an HTTP 200) on a false return. `[[nodiscard]]` for the same reason as
     /// `set_agents_targeted` above.
     ///
     /// `false` conflates two different facts: a real pool/statement failure,
@@ -1116,8 +1116,9 @@ public:
     /// replicas and re-publishes each event onto THIS replica's in-memory
     /// `ExecutionEventBus` (which assigns its own per-channel id) — so a live SSE
     /// subscriber on this replica sees events produced on any replica. It also
-    /// publishes this replica's OWN rows from a transaction whose COMMIT was
-    /// reported failed (see `with_outbox_txn`). Meant to be called on a tight
+    /// publishes this replica's OWN finish events from a transaction whose COMMIT
+    /// was reported failed (see `with_outbox_txn`). It counts each event it
+    /// publishes in `yuzu_exec_outbox_poll_published_total`. Meant to be called on a tight
     /// cadence (~2s) from the maint thread; it is the SOLE caller, so the
     /// in-memory cursor below needs no lock.
     ///
@@ -1140,19 +1141,23 @@ public:
     [[nodiscard]] std::expected<int, std::string> poll_event_outbox_once();
 
     /// Test seam: the next `n` outbox transactions that commit are reported as failed,
-    /// as when the COMMIT acknowledgement is lost.
+    /// as when the COMMIT acknowledgement is lost. Exact only while one thread writes.
     void report_commits_as_failed_for_test(int n) noexcept { commit_failures_to_report_ = n; }
-    /// Test seam: remember `xid` (xid8 as decimal text) as an unconfirmed commit.
+    /// Test seam: remember `xid` (xid8 as decimal text) as an unconfirmed commit. Does not
+    /// apply the size bound.
     void remember_unconfirmed_xid_for_test(std::string xid) {
         std::lock_guard lock(unconfirmed_mu_);
         unconfirmed_xids_.push_back(std::move(xid));
     }
-    /// Test seam: place the poll cursor (xid8 as decimal text).
+    /// Test seam: place the poll cursor (xid8 as decimal text). The three poll seams below are
+    /// for the polling thread only.
     void set_poll_horizon_for_test(std::string horizon) { poll_horizon_ = std::move(horizon); }
     /// Test seam: the WAL timeline the poll reads, as text ('' = the real one).
     void set_poll_timeline_for_test(std::string timeline) {
         poll_timeline_override_ = std::move(timeline);
     }
+    /// Test seam: the database time recorded for the last successful pass.
+    void set_poll_db_now_for_test(std::int64_t epoch_s) noexcept { poll_db_now_ = epoch_s; }
 
     /// #4982 Part B — recovers an execution row permanently wedged at
     /// `status='running'`, `agents_targeted=0`: Part 1
@@ -1354,9 +1359,12 @@ private:
     /// reported failed, the COMMIT may still have landed and the writer will not publish:
     /// the xid is remembered and `poll_event_outbox_once` publishes its rows once settled.
     bool with_outbox_txn(const std::function<bool(pg_conn*, std::string& outbox_xid)>& body);
-    /// Publishes the rows of remembered xids that have settled (committed or rolled back).
+    /// Publishes the finish events of remembered xids that have settled (committed or rolled
+    /// back) and forgets those xids.
     std::expected<int, std::string> publish_unconfirmed_commits(pg_conn* conn);
-    /// Guards `unconfirmed_xids_`: writers add, the poll thread removes.
+    /// Counts one event published by the poll.
+    void note_published();
+    /// Guards `unconfirmed_xids_`: writers add and evict, the poll thread removes settled ones.
     std::mutex unconfirmed_mu_;
     std::vector<std::string> unconfirmed_xids_;
     std::atomic<int> commit_failures_to_report_{0}; // test seam
@@ -1383,8 +1391,8 @@ private:
     /// initializes it to the boot-time all-committed xmin).
     std::string poll_horizon_;
     bool poll_initialized_{false};
-    /// The WAL timeline and database time (epoch seconds) of the last successful pass,
-    /// both as text: a changed timeline triggers a rewind, and the time bounds it.
+    /// The WAL timeline (text) and database time (epoch seconds) of the last successful pass:
+    /// a changed timeline triggers a rewind, and the time bounds it.
     std::string poll_timeline_;
     std::int64_t poll_db_now_{0};
     std::string poll_timeline_override_; // test seam

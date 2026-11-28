@@ -4281,12 +4281,13 @@ public:
         metrics_.counter("yuzu_exec_outbox_store_degrade_total");
         // HA WS-2a-2 (ADR-2002 §5): events re-published onto this replica's
         // in-memory bus by the delivery poll — events that ORIGINATED on another
-        // replica, plus this replica's own after a COMMIT reported failed. On a
-        // single-replica deployment only the latter can move it.
+        // process, plus this process's own finish events after a COMMIT reported
+        // failed. A single replica also sees an earlier process's rows after a
+        // restart or a rewind.
         metrics_.describe("yuzu_exec_outbox_poll_published_total",
                           "Durable event_outbox rows re-published onto this replica's in-memory "
-                          "SSE bus by the delivery poll: other replicas' rows, and own rows after "
-                          "a commit reported failed",
+                          "SSE bus by the delivery poll: other server processes' rows, and own "
+                          "finish events after a commit reported failed",
                           "counter");
         metrics_.counter("yuzu_exec_outbox_poll_published_total");
         metrics_.describe("yuzu_exec_outbox_poll_horizon_rewind_total",
@@ -21312,13 +21313,11 @@ private:
                         if (execution_tracker_ && execution_tracker_->is_open()) {
                             // WS-10 ReplicaSafe — MUST run per-replica (ADR-2002 §5); never leader-gate.
                             YUZU_ASSERT_BACKGROUND_JOB("execution_tracker.poll_event_outbox_once");
-                            if (auto published = execution_tracker_->poll_event_outbox_once()) {
-                                if (*published > 0)
-                                    metrics_.counter("yuzu_exec_outbox_poll_published_total")
-                                        .increment(static_cast<double>(*published));
-                            } else {
+                            // The poll counts what it publishes itself.
+                            if (auto polled = execution_tracker_->poll_event_outbox_once();
+                                !polled) {
                                 spdlog::warn("event_outbox cross-replica poll failed: {}",
-                                             published.error());
+                                             polled.error());
                                 metrics_.counter("yuzu_exec_outbox_store_degrade_total")
                                     .increment();
                             }

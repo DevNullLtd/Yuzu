@@ -3285,8 +3285,8 @@ TEST_CASE("ExecutionTracker: #3844 a cancel whose commit was reported failed is 
     CHECK(bus.snapshot(*id).size() == 1);
 }
 
-TEST_CASE("ExecutionTracker: #3844 an agent status whose commits were both reported "
-          "failed is still published by the poll, and survives a failed poll",
+TEST_CASE("ExecutionTracker: #3844 an in-progress update whose commits were reported "
+          "failed is not published late over a newer one",
           "[pg][execution_tracker][outbox]") {
     yuzu::test::ExecutionTrackerPg tracker_bundle;
     ExecutionTracker& tracker = *tracker_bundle;
@@ -3295,13 +3295,72 @@ TEST_CASE("ExecutionTracker: #3844 an agent status whose commits were both repor
 
     auto id = tracker.create_execution(make_execution());
     REQUIRE(id.has_value());
+    REQUIRE(tracker.set_agents_targeted(*id, 2)); // one answer does not finish the run
 
     AgentExecStatus as;
     as.agent_id = "agent-1";
     as.status = "running";
     tracker.report_commits_as_failed_for_test(2); // the write and its one retry
     CHECK_FALSE(tracker.update_agent_status(*id, as));
-    CHECK(bus.snapshot(*id).empty());
+    as.status = "success";
+    as.completed_at = 1002;
+    REQUIRE(tracker.update_agent_status(*id, as));
+    const auto before = bus.snapshot(*id);
+    REQUIRE_FALSE(before.empty());
+    wait_until_settled(tracker_bundle.pool(), *id);
+
+    auto got = tracker.poll_event_outbox_once();
+    REQUIRE(got.has_value());
+    CHECK(*got == 0);
+    const auto after = bus.snapshot(*id);
+    CHECK(after.size() == before.size()); // the old "running" rows are not re-sent
+    for (const auto& ev : after)
+        CHECK(ev.data.find("\"running\"") == std::string::npos);
+}
+
+TEST_CASE("ExecutionTracker: #3844 a recount whose commit was reported failed publishes "
+          "the finish events late, once",
+          "[pg][execution_tracker][outbox]") {
+    yuzu::test::ExecutionTrackerPg tracker_bundle;
+    ExecutionTracker& tracker = *tracker_bundle;
+    ExecutionEventBus bus;
+    tracker.set_event_bus(&bus);
+
+    auto id = tracker.create_execution(make_execution());
+    REQUIRE(id.has_value());
+    AgentExecStatus as;
+    as.agent_id = "agent-1";
+    as.status = "success";
+    as.completed_at = 1002;
+    REQUIRE(tracker.update_agent_status(*id, as)); // no target count yet: not finished
+    REQUIRE(tracker.set_agents_targeted(*id, 1));
+    const auto completed = [&] {
+        int n = 0;
+        for (const auto& ev : bus.snapshot(*id))
+            n += ev.event_type == "execution-completed" ? 1 : 0;
+        return n;
+    };
+    REQUIRE(completed() == 0);
+
+    tracker.report_commits_as_failed_for_test(1);
+    tracker.refresh_counts(*id); // finishes the run; the retry finds it already finished
+    CHECK(completed() == 0);
+
+    for (int attempt = 0; attempt < 150 && completed() == 0; ++attempt) {
+        REQUIRE(tracker.poll_event_outbox_once().has_value());
+        std::this_thread::sleep_for(std::chrono::milliseconds{100});
+    }
+    REQUIRE(tracker.poll_event_outbox_once().has_value());
+    CHECK(completed() == 1);
+    CHECK(bus.snapshot(*id).back().event_type == "execution-completed");
+}
+
+TEST_CASE("ExecutionTracker: #3844 a failed poll leaves the cursor where it was",
+          "[pg][execution_tracker][outbox]") {
+    yuzu::test::ExecutionTrackerPg tracker_bundle;
+    ExecutionTracker& tracker = *tracker_bundle;
+    ExecutionEventBus bus;
+    tracker.set_event_bus(&bus);
 
     insert_other_replica_event(tracker_bundle.pool(), "exec-during-failure", "other",
                                "agent-transition", "f");
@@ -3313,12 +3372,115 @@ TEST_CASE("ExecutionTracker: #3844 an agent status whose commits were both repor
     tracker.set_poll_timeline_for_test("");
 
     poll_until(tracker, bus, "exec-during-failure", 1);
-    CHECK(bus.snapshot("exec-during-failure").size() == 1); // the cursor did not move
-    poll_until(tracker, bus, *id, 2);
-    auto snap = bus.snapshot(*id);
-    REQUIRE(snap.size() == 2); // at-least-once: one row per committed attempt
-    CHECK(snap[0].event_type == "agent-transition");
-    CHECK(snap[1].event_type == "agent-transition");
+    CHECK(bus.snapshot("exec-during-failure").size() == 1);
+}
+
+TEST_CASE("ExecutionTracker: #3844 a failed recovery query keeps the unconfirmed commit",
+          "[pg][execution_tracker][outbox]") {
+    yuzu::test::ExecutionTrackerPg tracker_bundle;
+    ExecutionTracker& tracker = *tracker_bundle;
+    ExecutionEventBus bus;
+    tracker.set_event_bus(&bus);
+
+    auto id = tracker.create_execution(make_execution());
+    REQUIRE(id.has_value());
+    tracker.report_commits_as_failed_for_test(1);
+    CHECK(tracker.mark_cancelled_checked(*id, "admin") ==
+          ExecutionTracker::MarkCancelledOutcome::kFailed);
+    wait_until_settled(tracker_bundle.pool(), *id);
+
+    const auto rename = [&](const char* sql) {
+        auto lease = tracker_bundle.pool().acquire();
+        REQUIRE(lease);
+        exec_ok(lease.get(), sql);
+    };
+    rename("ALTER TABLE execution_tracker.event_outbox RENAME COLUMN data TO data_away");
+    CHECK_FALSE(tracker.poll_event_outbox_once().has_value());
+    rename("ALTER TABLE execution_tracker.event_outbox RENAME COLUMN data_away TO data");
+
+    poll_until(tracker, bus, *id, 1);
+    CHECK(bus.snapshot(*id).size() == 1);
+}
+
+TEST_CASE("ExecutionTracker: #3844 settled transactions with no rows are forgotten and "
+          "do not hold back later ones",
+          "[pg][execution_tracker][outbox]") {
+    yuzu::test::ExecutionTrackerPg tracker_bundle;
+    ExecutionTracker& tracker = *tracker_bundle;
+    ExecutionEventBus bus;
+    tracker.set_event_bus(&bus);
+
+    // As after real rollbacks: a full pass's worth of settled ids that stored nothing.
+    for (int i = 0; i < 16; ++i) { // kUnconfirmedXidsPerPass
+        auto lease = tracker_bundle.pool().acquire();
+        REQUIRE(lease);
+        pg::PgResult r = pg::exec_params(lease.get(), "SELECT pg_current_xact_id()::text",
+                                         std::vector<std::string>{});
+        REQUIRE(r.status() == PGRES_TUPLES_OK);
+        tracker.remember_unconfirmed_xid_for_test(PQgetvalue(r.get(), 0, 0));
+    }
+    auto id = tracker.create_execution(make_execution());
+    REQUIRE(id.has_value());
+    tracker.report_commits_as_failed_for_test(1);
+    CHECK(tracker.mark_cancelled_checked(*id, "admin") ==
+          ExecutionTracker::MarkCancelledOutcome::kFailed);
+    wait_until_settled(tracker_bundle.pool(), *id);
+
+    for (int expected : {0, 1, 0}) {
+        auto got = tracker.poll_event_outbox_once();
+        REQUIRE(got.has_value());
+        CHECK(*got == expected);
+    }
+    CHECK(bus.snapshot(*id).size() == 1);
+}
+
+TEST_CASE("ExecutionTracker: #3844 writers with unconfirmed commits race the poll "
+          "without losing a finish event",
+          "[pg][execution_tracker][outbox]") {
+    yuzu::test::ExecutionTrackerPg tracker_bundle;
+    ExecutionTracker& tracker = *tracker_bundle;
+    ExecutionEventBus bus;
+    yuzu::MetricsRegistry metrics;
+    tracker.set_event_bus(&bus);
+    tracker.set_metrics(&metrics);
+
+    constexpr int kPerWriter = 20;
+    std::vector<std::string> ids;
+    for (int i = 0; i < 2 * kPerWriter; ++i) {
+        auto id = tracker.create_execution(make_execution());
+        REQUIRE(id.has_value());
+        ids.push_back(*id);
+    }
+    tracker.report_commits_as_failed_for_test(1000000);
+    std::atomic<int> writers_left{2};
+    std::atomic<int> unexpected_outcomes{0};
+    const auto writer = [&](int from) {
+        for (int i = from; i < from + kPerWriter; ++i)
+            if (tracker.mark_cancelled_checked(ids[static_cast<std::size_t>(i)], "admin") !=
+                ExecutionTracker::MarkCancelledOutcome::kFailed)
+                ++unexpected_outcomes;
+        --writers_left;
+    };
+    std::thread first(writer, 0);
+    std::thread second(writer, kPerWriter);
+    int poll_failures = 0; // this thread is the only poller
+    double published = 0;
+    for (int attempt = 0;
+         attempt < 600 && (writers_left.load() > 0 || published < 2 * kPerWriter); ++attempt) {
+        if (!tracker.poll_event_outbox_once().has_value())
+            ++poll_failures;
+        published = metrics.counter("yuzu_exec_outbox_poll_published_total").value();
+        std::this_thread::sleep_for(std::chrono::milliseconds{20});
+    }
+    first.join();
+    second.join();
+    tracker.report_commits_as_failed_for_test(0);
+
+    CHECK(unexpected_outcomes.load() == 0);
+    CHECK(poll_failures == 0);
+    CHECK(published == 2 * kPerWriter);
+    for (const auto& id : ids)
+        CHECK(bus.snapshot(id).size() == 1);
 }
 
 TEST_CASE("ExecutionTracker: #3844 only the newest 1024 unconfirmed commits are "
@@ -3459,7 +3621,7 @@ TEST_CASE("ExecutionTracker: #3844 recovering an unconfirmed commit publishes on
             lease.get(),
             "INSERT INTO execution_tracker.event_outbox "
             "(execution_id, event_type, data, is_terminal, created_at, w_xid, origin_replica) "
-            "SELECT 'exec-reused', 'agent-transition', 'x', false, created_at, w_xid, 'other' "
+            "SELECT 'exec-reused', 'execution-completed', 'x', true, created_at, w_xid, 'other' "
             "FROM execution_tracker.event_outbox WHERE execution_id = $1",
             std::vector<std::string>{*id});
         REQUIRE(r.status() == PGRES_COMMAND_OK);
@@ -3484,6 +3646,7 @@ TEST_CASE("ExecutionTracker: #3844 a horizon above the database's xmin rewinds "
 
     insert_other_replica_event(tracker_bundle.pool(), "exec-regress", "other", "agent-transition",
                                "r");
+    wait_until_settled(tracker_bundle.pool(), "exec-regress");
     // As after a restore or lossy promotion: transaction ids below the cursor.
     tracker.set_poll_horizon_for_test("9000000000000000000");
 
@@ -3515,6 +3678,15 @@ TEST_CASE("ExecutionTracker: #3844 a changed timeline rewinds over recent rows o
     }
     insert_other_replica_event(tracker_bundle.pool(), "exec-new", "other", "agent-transition",
                                "new");
+    {
+        auto lease = tracker_bundle.pool().acquire();
+        REQUIRE(lease);
+        exec_ok(lease.get(), (std::string(kForeignInsert) +
+                              "('exec-mid', 'agent-transition', 'mid', false, "
+                              "extract(epoch FROM now())::bigint - 120, 'other')")
+                                 .c_str());
+    }
+    poll_until(tracker, bus, "exec-mid", 1);
     poll_until(tracker, bus, "exec-old", 1);
     poll_until(tracker, bus, "exec-new", 1);
     REQUIRE(bus.snapshot("exec-old").size() == 1);
@@ -3528,7 +3700,110 @@ TEST_CASE("ExecutionTracker: #3844 a changed timeline rewinds over recent rows o
 
     poll_until(tracker, bus, "exec-new", 2);
     CHECK(bus.snapshot("exec-new").size() == 2); // re-delivered: a duplicate, never a gap
+    CHECK(bus.snapshot("exec-mid").size() == 2); // inside the margin
     CHECK(bus.snapshot("exec-old").size() == 1); // older than the margin
+    CHECK(metrics.counter("yuzu_exec_outbox_poll_horizon_rewind_total").value() == 1.0);
+}
+
+TEST_CASE("ExecutionTracker: #3844 a rewind with no recent rows moves the cursor down "
+          "to the database's xmin",
+          "[pg][execution_tracker][outbox]") {
+    yuzu::test::ExecutionTrackerPg tracker_bundle;
+    ExecutionTracker& tracker = *tracker_bundle;
+    ExecutionEventBus bus;
+    yuzu::MetricsRegistry metrics;
+    tracker.set_event_bus(&bus);
+    tracker.set_metrics(&metrics);
+
+    // An idle server after a restore: nothing recent to rewind to.
+    tracker.set_poll_horizon_for_test("9000000000000000000");
+    REQUIRE(tracker.poll_event_outbox_once().has_value());
+    insert_other_replica_event(tracker_bundle.pool(), "exec-after-idle", "other",
+                               "agent-transition", "i");
+    poll_until(tracker, bus, "exec-after-idle", 1);
+    CHECK(bus.snapshot("exec-after-idle").size() == 1);
+    CHECK(metrics.counter("yuzu_exec_outbox_poll_horizon_rewind_total").value() == 1.0);
+}
+
+TEST_CASE("ExecutionTracker: #3844 a rewind never moves the cursor past undelivered rows",
+          "[pg][execution_tracker][outbox]") {
+    yuzu::test::ExecutionTrackerPg tracker_bundle;
+    ExecutionTracker& tracker = *tracker_bundle;
+    ExecutionEventBus bus;
+    tracker.set_event_bus(&bus);
+
+    // Not yet delivered, and too old for the margin; then a recent row with a higher xid.
+    {
+        auto lease = tracker_bundle.pool().acquire();
+        REQUIRE(lease);
+        exec_ok(lease.get(), (std::string(kForeignInsert) +
+                              "('exec-backlog', 'agent-transition', 'old', false, "
+                              "extract(epoch FROM now())::bigint - 3600, 'other')")
+                                 .c_str());
+    }
+    insert_other_replica_event(tracker_bundle.pool(), "exec-recent", "other", "agent-transition",
+                               "new");
+    wait_until_settled(tracker_bundle.pool(), "exec-recent");
+    tracker.set_poll_timeline_for_test("999");
+    REQUIRE(tracker.poll_event_outbox_once().has_value());
+
+    poll_until(tracker, bus, "exec-recent", 1);
+    CHECK(bus.snapshot("exec-backlog").size() == 1);
+    CHECK(bus.snapshot("exec-recent").size() == 1);
+}
+
+TEST_CASE("ExecutionTracker: #3844 the rewind margin is measured from the last successful "
+          "pass",
+          "[pg][execution_tracker][outbox]") {
+    yuzu::test::ExecutionTrackerPg tracker_bundle;
+    ExecutionTracker& tracker = *tracker_bundle;
+    ExecutionEventBus bus;
+    tracker.set_event_bus(&bus);
+
+    {
+        auto lease = tracker_bundle.pool().acquire();
+        REQUIRE(lease);
+        exec_ok(lease.get(), (std::string(kForeignInsert) +
+                              "('exec-hour-old', 'agent-transition', 'old', false, "
+                              "extract(epoch FROM now())::bigint - 3600, 'other')")
+                                 .c_str());
+    }
+    tracker.set_poll_db_now_for_test(0); // a successful pass must replace this
+    poll_until(tracker, bus, "exec-hour-old", 1);
+    tracker.set_poll_timeline_for_test("999");
+    REQUIRE(tracker.poll_event_outbox_once().has_value());
+    insert_other_replica_event(tracker_bundle.pool(), "exec-marker", "other", "agent-transition",
+                               "m");
+    poll_until(tracker, bus, "exec-marker", 1);
+    CHECK(bus.snapshot("exec-hour-old").size() == 1);
+}
+
+TEST_CASE("ExecutionTracker: #3844 a failed rewind query changes nothing and is retried",
+          "[pg][execution_tracker][outbox]") {
+    yuzu::test::ExecutionTrackerPg tracker_bundle;
+    ExecutionTracker& tracker = *tracker_bundle;
+    ExecutionEventBus bus;
+    yuzu::MetricsRegistry metrics;
+    tracker.set_event_bus(&bus);
+    tracker.set_metrics(&metrics);
+
+    insert_other_replica_event(tracker_bundle.pool(), "exec-retry", "other", "agent-transition",
+                               "r");
+    poll_until(tracker, bus, "exec-retry", 1);
+    const auto rename = [&](const char* sql) {
+        auto lease = tracker_bundle.pool().acquire();
+        REQUIRE(lease);
+        exec_ok(lease.get(), sql);
+    };
+    // Only the rewind query reads created_at.
+    rename("ALTER TABLE execution_tracker.event_outbox RENAME COLUMN created_at TO created_away");
+    tracker.set_poll_timeline_for_test("999");
+    CHECK_FALSE(tracker.poll_event_outbox_once().has_value());
+    CHECK(metrics.counter("yuzu_exec_outbox_poll_horizon_rewind_total").value() == 0.0);
+    rename("ALTER TABLE execution_tracker.event_outbox RENAME COLUMN created_away TO created_at");
+
+    poll_until(tracker, bus, "exec-retry", 2);
+    CHECK(bus.snapshot("exec-retry").size() == 2);
     CHECK(metrics.counter("yuzu_exec_outbox_poll_horizon_rewind_total").value() == 1.0);
 }
 

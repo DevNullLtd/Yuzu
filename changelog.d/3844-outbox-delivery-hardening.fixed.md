@@ -1,6 +1,8 @@
-- **Live execution updates are no longer lost after a database failover or a lost commit
-  acknowledgement.** The delivery poll over the durable event outbox now moves back and re-delivers
-  recent events when the database timeline changes or its transaction horizon goes backwards
-  (`yuzu_exec_outbox_poll_horizon_rewind_total`), and publishes this server's own events when their
-  commit succeeded but was reported failed. Some events may arrive twice. Reconnecting to a
-  different server replica is still not loss-free, and a second replica remains unsupported.
+- **Fewer live execution updates are lost after a lost commit acknowledgement, a database failover
+  or a restore (#3844).** If a database write that finished a run was reported failed but had
+  committed, the server now publishes the run's finish events (remembered until restart);
+  in-progress updates from that write are not re-sent. When the database timeline changes, or its
+  transaction horizon goes backwards, the delivery poll re-reads recent events written by other
+  server processes (`yuzu_exec_outbox_poll_horizon_rewind_total`). Events may arrive twice or late,
+  so confirm a run's state with `GET /api/v1/executions/{id}`. Reconnecting to a different server
+  replica is still not loss-free, and a second replica remains unsupported.

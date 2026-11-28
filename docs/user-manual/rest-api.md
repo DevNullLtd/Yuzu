@@ -8368,7 +8368,7 @@ the change was applied, the success response carries `Sec-Audit-Failed: true`.
 ```
 
 `409`: the execution already finished (`succeeded`, `completed` or `cancelled`); nothing changed.
-`503` (with `retry_after_ms`): the tracker or audit store is degraded; nothing changed. A `503` without `retry_after_ms` means the credential resolves to no principal and retrying with it will not help. The same two `503` forms apply to rerun.
+`503` (with `retry_after_ms`): the tracker or audit store is degraded. Usually nothing changed, but if only the database's commit acknowledgement was lost the change was stored, so read the execution before retrying (a repeated rerun can create a second record). A `503` without `retry_after_ms` means the credential resolves to no principal and retrying with it will not help. The same two `503` forms apply to rerun.
 `500` (no `retry_after_ms`): the change itself threw, so whether the cancel landed is unknown; a `failure` row is written. Read the execution before issuing another request. The same `500` applies to rerun.
 
 **`POST /api/v1/executions/{id}/rerun`** takes an optional JSON object with one field,
@@ -15188,7 +15188,9 @@ inline drawer's live updates on the **Instructions → Executions** tab.
 
 **Reconnect / replay:** the server keeps a per-execution ring buffer of up to 1000 events covering ~30 seconds of activity. Browsers' `EventSource` automatically sends `Last-Event-ID` on reconnect; the server replays events whose monotonic id is greater than that value before resuming live publication.
 
-**Cross-replica delivery (HA WS-2a-2).** On a multi-replica HA deployment, events that originate on another server replica are delivered onto this replica's live stream by a ~2s cross-replica poll, so a subscriber sees live progress driven from any replica; this delivery is at-least-once (a duplicate may be re-sent, never dropped). The `id:` field is unchanged — it stays a per-channel monotonic value assigned in publish order, so `Last-Event-ID` / `?since` reconnect works exactly as before on the replica you are connected to. Reconnect *across* replicas after a failover is not yet loss-free — see `docs/executions-history-ladder.md`. Single-replica deployments are unaffected.
+**Cross-replica delivery (HA WS-2a-2).** On a multi-replica HA deployment, events that originate on another server replica are delivered onto this replica's live stream by a ~2s cross-replica poll, so a subscriber sees live progress driven from any replica; this delivery can repeat an event or send it late, and has the limits described under [`GET /api/v1/events`](#get-apiv1events) (**Delivery guarantees**). The `id:` field is unchanged — it stays a per-channel monotonic value assigned in publish order, so `Last-Event-ID` / `?since` reconnect works exactly as before on the replica you are connected to. Reconnect *across* replicas after a failover is not yet loss-free — see `docs/executions-history-ladder.md`. A second replica is not yet supported. On a single replica the same poll publishes the finish events of a transaction that was reported failed but had committed.
+
+**Delivery guarantees.** The stream tells you that something changed; it is not the record. An event can arrive more than once, and a late one can arrive after newer ones. `id` and the publish timestamp give publish order, not the order of state changes. If a database write that finished a run is reported failed but had committed, the server sends the finish events about two seconds or more later; its in-progress events from that write are not re-sent. Events can still be missed: after a server restart, after more than 1,024 such writes are outstanding, past the 24 hour retention of stored events, after some database failovers or restores, and on reconnecting to a different server replica (unsupported today). Confirm a run's state with `GET /api/v1/executions/{id}`, including after `execution-completed`.
 
 **Event types:**
 
