@@ -1773,10 +1773,10 @@ public:
         // boot leaves Guardian sticky-stopped" behaviour on THIS thread: stop() sets
         // stop_requested_ (release) before any teardown step. After this, wire_spark_engine()
         // and start_local() both no-op on a stopped engine (the Unwired arm below stays
-        // reachable). Accepted residual: a stop() that sets the flag after this load but before
-        // boot_done_ flips below is skipped by stop() too, so start_local() arms the cached rules
-        // until the reconnect loop sees stop_requested_ and this thread's ScopeExit stops Guardian
-        // (delayed, not lost).
+        // reachable). Accepted residual: a stop() that sets the flag after this load can also
+        // skip Guardian itself, if its boot_done_ load runs before the flip below; start_local()
+        // then arms the cached rules until the reconnect loop sees stop_requested_ and this
+        // thread's ScopeExit stops Guardian (delayed, not lost).
         if (stop_requested_.load(std::memory_order_acquire))
             guardian_->stop();
         guardian_->wire_spark_engine(
@@ -4573,8 +4573,8 @@ public:
         // window would set the flag without ever having called spark_engine_->stop(),
         // permanently skipping the ScopeExit's retry too. Reverted - each caller keeps its
         // own, deliberately different, gating). Guardian's own stop-during-boot is covered
-        // by the stop_requested_ check before wire_spark_engine() in run(), except for a stop
-        // landing between that check and the latch, which the ScopeExit stops later (see the
+        // by the stop_requested_ check before wire_spark_engine() in run(), except that a stop
+        // landing between that check and the latch may be left to the ScopeExit (see the
         // accepted-residual note at that check). Acquire pairs
         // with the release store at the end of the boot block, so a post-latch read sees the
         // final pointer values. Order is load-bearing and unchanged: guardian_, then
@@ -5143,9 +5143,10 @@ private:
     // its in-flight OTA RPC too (#1434 UP-1), so a stalled download can't hang
     // the join. This is a SUPERSET of what stop() unblocks (stop() additionally
     // cancels the Subscribe stream and drains guardian_/dex_observer_. Neither is joined
-    // HERE: the Run()-exit ScopeExit stops (drains) both inside its W2 watchdog - #2181 -
-    // before its own call to this helper, and after the reconnect-loop teardown's call; the
-    // member dtors' own stop() calls are then no-op repeats).
+    // HERE: run()'s ScopeExit stops (drains) both inside its W2 watchdog - #2181 - before
+    // its own call to this helper, and after the reconnect-loop teardown's call; the member
+    // dtors' own stop() calls are then safe repeats with nothing left to join, though
+    // GuardianEngine::stop() re-executes its body - see the ScopeExit comment).
     //
     // TERMINAL-ONLY: this sets stop_requested_, so it must be called only on a
     // path that is actually shutting the agent down (the Run()-exit ScopeExit,

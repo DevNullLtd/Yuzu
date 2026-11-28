@@ -36,7 +36,8 @@
 # TIMING (measured, debug, TSan and ASan builds): iterations exit 2, 4 or 6 s after the signal,
 # because run() reaches its cloud-identity probes (AWS/Azure/GCP metadata, up to 2 s each, not
 # interruptible) within a few ms of the boot block; the BOUND default is 2.5x the 6 s worst case
-# and stays below the 20 s shutdown watchdog, so a watchdog fire still fails the run. The boot
+# and below the agent's 20 s shutdown watchdog, so the harness reports a wedge itself before
+# that watchdog hard-exits (a watchdog exit, code 4, would fail the exit-code check anyway). The boot
 # block itself is only a few ms wide, so most of the 0-400 ms uniform range lands after boot_done_;
 # the kvstore mode concentrates on the window.
 # TSAN_OPTIONS defaults to halt_on_error=1 when unset (the first race ends the process, exit 66).

@@ -5592,8 +5592,8 @@ endif
 # The race is only VISIBLE to ThreadSanitizer (the sanitizer legs run this entry with their
 # TSAN_OPTIONS; raise YUZU_BOOT_SIGTERM_FUZZ_ITERS there or for a soak); on a plain build it
 # only asserts the bounded, exit-code-0 shutdown that must hold wherever the signal lands.
-# Linux-only (/proc/<pid>/status). Default 4 iterations per mode (2 modes, 2-6 s each: the
-# agent's uninterruptible cloud-identity probes dominate) keeps it far under the timeout.
+# Linux-only (/proc/<pid>/status). Default 4 iterations per mode, 2 modes, 2-6 s per iteration
+# (the agent's uninterruptible cloud-identity probes dominate): far under the timeout.
 # Depends on the plugins too: the script symlinks every built plugin into its farm.
 if (_bash_test.found() and meson.can_run_host_binaries() and build_agent
     and host_machine.system() == 'linux')
