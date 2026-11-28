@@ -1,0 +1,62 @@
+#!/usr/bin/env python3
+"""Pin the operator claim-repair statement of the device removals feed to its test constant.
+
+The statement is printed ONCE in the review record (DEVREM-CLOCK-STEP, decision 15(g)) and copied
+by hand into `kDocumentedRepair` in tests/unit/server/test_device_inventory_store.cpp, which the
+`[clock-repair]` case runs. A C++ unit test cannot read docs/, so a drift between the two would pass
+silently: this check fails when they differ, or when the statement uses the transaction-start
+`now()` or a `- 300` term (decision 15(g): the repair value is the clock at the moment it runs).
+"""
+import pathlib
+import re
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+RECORD = ROOT / "docs/security-reviews/device-removals-feed-2026-11.md"
+TEST = ROOT / "tests/unit/server/test_device_inventory_store.cpp"
+RUNBOOK = ROOT / "docs/user-manual/server-admin.md"
+
+DOC_RE = re.compile(r"`(UPDATE device_inventory_store\.retention_meta SET value = [^`]*removals_complete_since'?)`")
+
+
+def test_constant() -> str:
+    src = TEST.read_text(encoding="utf-8")
+    m = re.search(r"const std::string kDocumentedRepair =\s*((?:\"[^\"]*\"\s*)+);", src)
+    if not m:
+        sys.exit("kDocumentedRepair not found in test_device_inventory_store.cpp")
+    return "".join(re.findall(r"\"([^\"]*)\"", m.group(1)))
+
+
+def main() -> int:
+    doc = RECORD.read_text(encoding="utf-8")
+    stmts = DOC_RE.findall(doc)
+    if not stmts:
+        print("no operator repair statement found in the review record")
+        return 1
+    want = test_constant()
+    bad = 0
+    for s in stmts:
+        if s != want:
+            print(f"review record statement differs from the test constant:\n  doc : {s}\n  test: {want}")
+            bad += 1
+    book = [ln.strip() for ln in RUNBOOK.read_text(encoding="utf-8").splitlines()
+            if ln.startswith("UPDATE device_inventory_store.retention_meta SET value = ")]
+    if not book:
+        print("no operator repair statement found in the server administration guide")
+        return 1
+    for b in book:
+        if b != want:
+            print(f"runbook statement differs from the test constant:\n  book: {b}\n  test: {want}")
+            bad += 1
+    for label, s in (("doc", stmts[0]), ("test", want)):
+        if "now()" in s and "clock_timestamp" not in s:
+            print(f"{label} statement uses the transaction-start now()")
+            bad += 1
+        if re.search(r"-\s*300", s):
+            print(f"{label} statement subtracts 300 s (decision 15(g))")
+            bad += 1
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -545,8 +545,8 @@ TEST_CASE("the removals claim statements guard every cast with the regex CASE (L
     // The hook: a garbled stored value counts as 0.
     CHECK(count_occurrences(flat, squeeze("GREATEST(CASE WHEN retention_meta.value ~ '^[1-9][0-9]{9,17}$' THEN "
                                           "retention_meta.value::bigint ELSE 0 END, excluded.value::bigint)::text")) == 1);
-    // The every-pass repair: now (decision 15(g), never now - 300), only when the stored value is missing or does not match the 10 to 18 digit regex with no leading zero (which also covers every value before epoch second 1,000,000,000).
-    CHECK(count_occurrences(flat, squeeze("VALUES ('removals_complete_since', $1::bigint::text) ON CONFLICT (key) "
+    // The every-pass repair: clock_timestamp() floored at the pass's reading (decision 15(g), never now - 300), only when the stored value is missing or does not match the 10 to 18 digit regex with no leading zero (which also covers every value before epoch second 1,000,000,000).
+    CHECK(count_occurrences(flat, squeeze("VALUES ('removals_complete_since', GREATEST($1::bigint, EXTRACT(EPOCH FROM clock_timestamp())::bigint)::text) ON CONFLICT (key) "
                                           "DO UPDATE SET value = excluded.value WHERE retention_meta.value !~ "
                                           "'^[1-9][0-9]{9,17}$'")) == 1);
     // The reader: the regex decides before any cast, and no raw cast of the stored text remains.

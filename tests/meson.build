@@ -5401,6 +5401,15 @@ test('presence departure wiring lexical gate (#5678)',
   timeout: 30,
 )
 
+# The operator repair statement of the device removals feed is printed once in the review record and
+# copied into the [clock-repair] unit case; a C++ test cannot read docs/, so this pins the two together.
+test('removals repair statement pin (#8842)',
+  _python3_test,
+  args: [files('test_removals_repair_statement_pin.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
 # registry.write audit wiring: static lexical gate pinning that agent.cpp stamps the dispatched action
 # on every output frame and its terminal frame (the command loop is not constructible from a test), and
 # that each of the four frame-storing sites in agent_service_impl.cpp writes the audit row BEFORE the

@@ -628,24 +628,56 @@ TEST_CASE("removals page model: next_removed_since is stamped on a first page on
     CHECK(empty->next_removed_since.has_value());
 }
 
-TEST_CASE("removals page model: a first page's next_removed_since is never below its complete_since",
-          "[removals][page_model][watermark][complete_since]") {
+TEST_CASE("removals page model: a first page whose watermark is below complete_since is kClaimWarming",
+          "[removals][page_model][watermark][complete_since][claim-warming]") {
     auto s = store_of(2);
-    // Belt and braces: a stored claim above the watermark (an abnormal state, not the seed or a prune
-    // cutoff) never makes the page hand out a value its own next pull would refuse.
+    // The claim is the clock itself for the 300 s after a repair, so the watermark (clock minus 300 s)
+    // is below it: the page is NOT served with a shortened margin, it is a retryable refusal whose
+    // hint is the wait until the claim is 300 s old (plus one second so the retry is accepted).
     s.watermark = 5000;
-    s.complete_since = 5001;
-    const auto p = page_of(s, request(5001));
-    REQUIRE(p);
-    REQUIRE(p->next_removed_since);
-    CHECK(*p->next_removed_since == 5001);
-    CHECK(*p->next_removed_since >= p->complete_since);
+    s.complete_since = 5120;
+    const auto p = page_of(s, request(5120));
+    REQUIRE_FALSE(p);
+    CHECK(p.error() == drp::ReadError::kClaimWarming);
+    CHECK(p.error().complete_since == 5120);
+    CHECK(p.error().wait_s == 121);
+    const auto f = drp::describe_read_error(p.error(), drp::Surface::kRest);
+    CHECK(f.unavailable);
+    CHECK(f.retry_after_ms == 121'000);
+    CHECK(f.retry_after_header);
+    CHECK_FALSE(f.domain_audit_row);
+    // At the boundary (watermark equal to the claim) the page is served: the check is strict.
+    s.watermark = 5120;
+    const auto eq = page_of(s, request(5120));
+    REQUIRE(eq);
+    REQUIRE(eq->next_removed_since);
+    CHECK(*eq->next_removed_since == 5120);
+    CHECK(*eq->next_removed_since >= eq->complete_since);
     // The ordinary case is untouched: the watermark far above the claim is handed out as it is.
     s.watermark = 1'699'999'700;
     s.complete_since = 1000;
     const auto q = page_of(s, request(1000));
     REQUIRE(q);
     CHECK(*q->next_removed_since == 1'699'999'700);
+    // A claim far ahead of the watermark (a hand edit) caps the hint at 600 s; a claim only just above
+    // it still waits at least one second.
+    s.watermark = 5000;
+    s.complete_since = 9000;
+    CHECK(drp::describe_read_error(page_of(s, request(9000)).error(), drp::Surface::kMcp).retry_after_ms == 600'000);
+    s.complete_since = 5001;
+    CHECK(drp::describe_read_error(page_of(s, request(5001)).error(), drp::Surface::kMcp).retry_after_ms == 2000);
+}
+
+TEST_CASE("removals page model: a refused warming page frees its slot",
+          "[removals][page_model][watermark][bulk_read_slots][claim-warming]") {
+    auto s = store_of(3);
+    BulkReadSlots slots(1, std::chrono::milliseconds{20});
+    s.watermark = 5000;
+    s.complete_since = 5100;
+    const auto p = page_of(s, request(5100), std::nullopt, &slots);
+    REQUIRE_FALSE(p);
+    CHECK(p.error() == drp::ReadError::kClaimWarming);
+    CHECK(slots.in_use() == 0);
 }
 
 TEST_CASE("removals page model: a first page with no watermark is kDegraded and frees its slot",

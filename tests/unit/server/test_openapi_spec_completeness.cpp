@@ -508,10 +508,12 @@ TEST_CASE("openapi_spec_json(): GET /inventory/removals documents the removals f
     CHECK(d.find("Every response this route produces carries Cache-Control: no-store") !=
           std::string::npos);
     CHECK(r400.find("confined to a scope") != std::string::npos);
-    // The claim is a stored value, and a first page's watermark is the larger of the clock term and it.
+    // The claim is a stored value, and a first page's watermark is the clock term, never below it: a
+    // first page that would be (the claim was repaired to the clock a moment ago) is a retryable 503.
     CHECK(d.find("STORED epoch second") != std::string::npos);
     CHECK(d.find("never moves backward") == std::string::npos);
-    CHECK(d.find("the larger of the database clock minus 300 seconds and complete_since") != std::string::npos);
+    CHECK(d.find("is the database clock minus 300 seconds and is never below it") != std::string::npos);
+    CHECK(d.find("is a retryable 503 with Retry-After") != std::string::npos);
     // REST service-scoped split: 403 when RBAC is off or the ceiling lacks Inventory:Read, terminal 400
     // when RBAC is on and the ceiling admits it.
     CHECK(d.find("a service-scoped token is refused with a 403 instead when RBAC enforcement is off or its "

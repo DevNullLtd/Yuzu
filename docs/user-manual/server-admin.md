@@ -5028,6 +5028,30 @@ INSERT INTO device_inventory_store.retention_meta (key, value) VALUES ('removals
 
 **What this does not do.** It is manual: Yuzu does not detect that a restore happened and does not run the statement, so it protects consumers only if the operator remembers to run it, and a restore after which nobody runs it is exactly the silent case described above (the periodic full walk of the consumers is then the only cover). Yuzu writes no audit row for a SQL statement run directly on the database: your evidence that it was run is PostgreSQL's own statement logging (`log_statement = 'mod'` or the pgaudit extension). A REST or MCP action for it is not part of this release. The recipe for consumers is under `GET /api/v1/inventory/removals` in [rest-api.md](rest-api.md#get-apiv1inventoryremovals); the design record is `docs/security-reviews/device-removals-feed-2026-11.md` (decision 14, `DEVREM-RESTORE`, `DEVREM-EPOCH-BUMP-MANUAL`).
 
+### Device removals feed: repairing the completeness record after a clock anomaly
+
+The removals feed (`GET /api/v1/inventory/removals`, MCP `list_device_removals`) states the epoch second from which it is complete in every page as `complete_since`. The server keeps it in one stored row and moves it forward as the hourly retention pass deletes old tombstones. If the database host's clock jumped forward by more than 90 days, stayed there for at least three hourly passes, and was then corrected, the stored value is left in the FUTURE: every `removed_since` is refused as too old (the terminal `400`), including one set to the current time, until real time passes the stored value. No removal is served wrongly in that state. Run NTP on the database host so this does not happen.
+
+**Check first (read only).** Connected to the Yuzu database:
+
+```sql
+SELECT value, (EXTRACT(EPOCH FROM clock_timestamp()))::bigint AS database_now FROM device_inventory_store.retention_meta WHERE key = 'removals_complete_since';
+```
+
+If `value` is above `database_now`, the record is ahead of the clock. If the clock is still wrong, correct it first: the repair writes the database clock as it is when the statement runs.
+
+**The repair.** Run it on the primary (a standby is read-only), as a role that can update the table (the owner of the `device_inventory_store` tables, a superuser, or a role granted `USAGE` on the schema and `UPDATE` on `retention_meta`), as its own statement in autocommit mode (not inside a `BEGIN` block):
+
+```sql
+UPDATE device_inventory_store.retention_meta SET value = (EXTRACT(EPOCH FROM clock_timestamp()))::bigint::text WHERE key = 'removals_complete_since'
+```
+
+It answers `UPDATE 1`. `UPDATE 0` means the row is missing; the next hourly retention pass restores it by itself. Then run the epoch bump of the previous section, so every consumer that sends its kept `epoch` is refused and starts again. The repair is safe to run twice. On a healthy record it changes nothing a consumer can use except to make every consumer start again, so run it only for the anomaly above.
+
+**What the consumers see.** Every consumer whose kept `removed_since` is older than the repaired value gets the terminal `400` (MCP `-32602`) and follows the documented recipe: a first page with `removed_since` set to its current time, keep that page's `next_removed_since`, run the full walks of `GET /api/v1/hardware-ci` and of the installed-software inventory, reconcile, then continue. For the first 300 seconds after the repair that first page answers a retryable `503` with a `Retry-After` header (MCP: a retryable error with `retry_after_ms`), because the repaired value is the clock itself and the page needs the usual 300 seconds of margin; the same request succeeds once the value is 300 seconds old. Every consumer does this together, so the shared bulk-read slots can show busy refusals for a few minutes (`yuzu_hardware_ci_read_busy_total`).
+
+**What it does not leave behind.** Yuzu writes no audit row and no log line for this statement: it is a manual write to an integrity record, so the change record of your operation is the evidence, with the database's own statement log or an audit extension if you run one. A repair of a missing or damaged row by the hourly retention pass is separate, and logs one warning line from `clock_guarded_prune[device_inventory_store]`.
+
 ### PostgreSQL collation version
 
 Text-keyed indexes are ordered by the database's collation, which comes from the operating system's C library (or ICU) at the time the database was created. If an operating-system or libc upgrade changes the collation rules, an existing index can disagree with the new rules, and an ordered read of a text key (a keyset page walk, for example) can then skip or repeat rows without any error. PostgreSQL records the collation version a database was created with and can compute the version the operating system reports now. A mismatch usually follows an operating-system or libc upgrade that changes collation rules, a base-image change under an existing data volume, or, on managed PostgreSQL, a provider maintenance event you did not trigger. The server compares the two and reports a difference. **The check does not stop the server and does not change anything in the database.** Its output is the log line, the gauges, the counter and the alerts below, plus one operational effect on the device-CI table: while the latest conclusive check found a mismatch the server pauses writes to that table, and until the latest conclusive check found a match it refuses the bulk CI read and degrades the per-device CI reads (see "What a mismatch pauses and refuses" below). PostgreSQL itself also writes `WARNING: database "<name>" has a collation version mismatch` to the server's standard error on each new connection while a mismatch stands (libpq's default notice handling, which the pool does not change); that line comes from PostgreSQL, not from a second Yuzu check.

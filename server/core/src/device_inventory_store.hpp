@@ -273,9 +273,10 @@ public:
     /// below it) moved forward, never back, by each prune pass that deleted, to the cutoff that pass's
     /// delete used. A consumer whose `removed_since` is older than this has missed removals the feed
     /// may no longer hold. `std::nullopt` on a closed store, a lease timeout, a query error or a
-    /// missing or garbled row (not 10 to 18 decimal digits, no leading zero), NEVER a guess: the prune's every-pass
-    /// repair restores such a row to the database clock minus `kChangedSinceMarginSecs` within one
-    /// pass, so the reads degrade only until the next hourly pass.
+    /// missing or garbled row (not 10 to 18 decimal digits, no leading zero), NEVER a guess: the prune's
+    /// every-pass repair restores such a row to the database clock within one pass, so the reads
+    /// degrade only until the next hourly pass, and first pages wait until the repaired claim is 300 s
+    /// old (`device_removals_page::ReadError::kClaimWarming`).
     [[nodiscard]] std::optional<std::int64_t> removals_complete_since();
 
     /// The database epoch: `e1:` and 16 lowercase hex digits, a digest over the cluster's
@@ -318,7 +319,7 @@ public:
     /// as 0; a declined, lock-skipped, nothing-due or failed pass raises nothing, and a failing raise
     /// rolls the delete back. The guard's `every_pass_sql` statement runs first on every pass that
     /// holds the lock and was not declined (also a pass with nothing expired) and repairs a missing,
-    /// garbled or sub-floor claim to the database clock at that pass, leaving a valid row untouched.
+    /// garbled or sub-floor claim to the database clock, leaving a valid row untouched.
     /// Returns rows deleted, 0 on a decline, a lost lock race or nothing due, -1 when the store is not
     /// open or the pass failed. A pass that hit the cap may have more: the caller re-arms.
     int run_retention_prune_removals();

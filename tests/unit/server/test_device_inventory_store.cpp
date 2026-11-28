@@ -5942,10 +5942,12 @@ TEST_CASE("a repaired removals claim is never below a tombstone a pass already d
     REQUIRE(store.is_open());
     constexpr long long kDay = 86400;
     // The statement the design record prescribes (decision 15(g), DEVREM-CLOCK-STEP): keep this text
-    // identical to the one printed there and in the store comment.
+    // identical to the one printed there (tests/test_removals_repair_statement_pin.py enforces it).
+    // `clock_timestamp()`, never `now()`: inside a transaction that was open before a tombstone was
+    // stamped, `now()` is the transaction START and lands below that stamp.
     const std::string kDocumentedRepair =
-        "UPDATE device_inventory_store.retention_meta SET value = (EXTRACT(EPOCH FROM now()))::bigint::text "
-        "WHERE key = 'removals_complete_since'";
+        "UPDATE device_inventory_store.retention_meta SET value = "
+        "(EXTRACT(EPOCH FROM clock_timestamp()))::bigint::text WHERE key = 'removals_complete_since'";
 
     // A tombstone written 60 s ago that a future-cutoff pass has already deleted; the claim is the
     // future cutoff that pass raised it to (the state after DEVREM-CLOCK-STEP band iii).
@@ -5962,9 +5964,33 @@ TEST_CASE("a repaired removals claim is never below a tombstone a pass already d
         exec_stmt(pool, kDocumentedRepair);
         const auto claim = store.removals_complete_since();
         REQUIRE(claim.has_value());
-        CHECK(*claim >= victim_at);             // a consumer at victim_at - 60 is refused as too old
-        CHECK(victim_at - 60 < *claim);
+        CHECK(*claim > victim_at);              // a consumer at victim_at - 60 is refused as too old
         CHECK(*claim <= db_now_secs(pool) + 5); // and it is not left in the future
+    }
+    SECTION("the documented operator repair run inside a transaction opened before the tombstone") {
+        // The CDX-P1-01 review (UH-1): `now()` is the transaction START, so a repair run in a
+        // transaction that was already open lands below a tombstone stamped later. The statement uses
+        // `clock_timestamp()`, which is the moment it runs.
+        auto lease = pool.acquire();
+        REQUIRE(lease);
+        set_complete_since(pool, db_now_secs(pool) + 10 * kDay);
+        REQUIRE(yuzu::server::pg::exec_params(lease.get(), "BEGIN", std::vector<std::string>{}).status() ==
+                PGRES_COMMAND_OK);
+        // Pin the transaction start, then let the clock move past a whole second.
+        REQUIRE(yuzu::server::pg::exec_params(lease.get(), "SELECT now(), pg_sleep(1.3)", std::vector<std::string>{})
+                    .status() == PGRES_TUPLES_OK);
+        seed_tombstone(pool, "late-victim", 0); // stamped after the transaction started, committed on its own
+        const long long late_at = count_rows(
+            pool, "SELECT removed_at FROM device_inventory_store.device_removal WHERE agent_id = 'late-victim'");
+        REQUIRE(late_at > 0);
+        exec_stmt(pool, "DELETE FROM device_inventory_store.device_removal WHERE agent_id = 'late-victim'");
+        REQUIRE(yuzu::server::pg::exec_params(lease.get(), kDocumentedRepair.c_str(), std::vector<std::string>{})
+                    .status() == PGRES_COMMAND_OK);
+        REQUIRE(yuzu::server::pg::exec_params(lease.get(), "COMMIT", std::vector<std::string>{}).status() ==
+                PGRES_COMMAND_OK);
+        const auto claim = store.removals_complete_since();
+        REQUIRE(claim.has_value());
+        CHECK(*claim >= late_at); // with `now()` this is late_at - 1 or less
     }
     SECTION("the automatic repair of a deleted claim row") {
         exec_stmt(pool, "DELETE FROM device_inventory_store.retention_meta WHERE key = 'removals_complete_since'");
@@ -5972,8 +5998,7 @@ TEST_CASE("a repaired removals claim is never below a tombstone a pass already d
         CHECK(store.run_retention_prune_removals() == 0); // nothing deleted; the repair ran
         const auto claim = store.removals_complete_since();
         REQUIRE(claim.has_value());
-        CHECK(*claim >= victim_at);
-        CHECK(victim_at - 60 < *claim);
+        CHECK(*claim > victim_at);
         CHECK(*claim <= db_now_secs(pool) + 5);
     }
 }

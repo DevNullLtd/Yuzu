@@ -253,6 +253,9 @@ std::string read_error_message(ReadError e, std::int64_t complete_since) {
         return removed_since_too_old_message(complete_since);
     case ReadError::kEpochMismatch:
         return std::string(kEpochMismatchMessage);
+    case ReadError::kClaimWarming:
+        return "the device removals feed is refreshing its completeness record after a repair; "
+               "retry after the hint";
     case ReadError::kCount: // a sentinel, not an error: answered like an out-of-range value
         break;
     }
@@ -313,6 +316,17 @@ ReadFailure describe_read_error(const ReadFault& fault, Surface surface) {
         f.remediation = kEpochMismatchRemediation;
         f.audit_outcome = "denied";
         f.audit_detail = "invalid arguments: epoch mismatch";
+        return f;
+    case ReadError::kClaimWarming:
+        // RETRYABLE: the store is fine and nothing is served. A 503 with a Retry-After of the seconds
+        // until the claim is 300 s old (at least 1, at most 600), no domain audit row (like the busy
+        // and too-old refusals: nothing was served).
+        f.unavailable = true;
+        f.retry_after_ms = std::clamp<std::int64_t>(fault.wait_s, 1, 600) * 1000;
+        f.retry_after_header = true;
+        f.remediation = kClaimWarmingRemediation;
+        f.audit_outcome = "failure";
+        f.audit_detail = std::format("device removals ({}) state=completeness record repaired within 300 s", name);
         return f;
     case ReadError::kCount: // a sentinel, not an error: answered like an out-of-range value
         break;
@@ -392,13 +406,17 @@ std::expected<Page, ReadFault> read_page(const Reader& read, const CompleteSince
         return std::unexpected(ReadFault{ReadError::kDegraded});
     if (rq.removed_since < *since)
         return std::unexpected(ReadFault{ReadError::kTooOld, *since}); // the rows are dropped
-    // The watermark (database clock minus 300 s) is never below the stored claim in normal operation:
-    // the seed is creation time minus 300 s and a prune only raises the claim to a cutoff about 90 days
-    // back. This is a belt-and-braces guarantee for the abnormal case (a clock step the guard did not
-    // decline, a hand-edited claim): the value handed out is never below the claim, so a consumer that
-    // keeps it is accepted by its next pull.
+    // A first page's watermark (the database clock minus 300 s) is never below the stored claim in
+    // normal operation: the seed is creation time minus 300 s and a prune only raises the claim to a
+    // cutoff about 90 days back. The claim IS the clock for the 300 s after a repair (decision 15(g)
+    // of the review record), and a watermark handed out then would have to be the claim itself,
+    // which shrinks the late-commit margin below 300 s: a tombstone stamped before the repair and
+    // committed after a consumer's walk read its device would never be served. So the first page is
+    // refused as retryable until the claim is at least 300 s old, and the value handed out is
+    // always the clock term (a consumer that keeps it is accepted by its next pull).
     if (next_removed_since && *next_removed_since < *since)
-        next_removed_since = *since;
+        return std::unexpected(
+            ReadFault{ReadError::kClaimWarming, *since, *since - *next_removed_since + 1});
 
     Page out;
     out.complete_since = *since;

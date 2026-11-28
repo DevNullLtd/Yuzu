@@ -116,6 +116,10 @@ inline constexpr std::string_view kEpochMismatchRemediation =
     "request a first page with removed_since set to the current time and no epoch parameter, keep "
     "its next_removed_since and epoch, then run full walks of the hardware CI and the installed "
     "software, reconcile your copy, and continue pulling removals from the kept values";
+/// The remediation of the retryable `kClaimWarming` refusal (MCP hint; REST carries the same text).
+inline constexpr std::string_view kClaimWarmingRemediation =
+    "the completeness record of the feed was repaired a few minutes ago; retry after the hint (the "
+    "first page is served again once the record is at least 300 seconds old); no other action is needed";
 /// A supplied `epoch` that is not a token this feed issues (`e1:` and 16 lowercase hex digits).
 inline constexpr std::string_view kEpochInvalidMessage =
     "invalid epoch (expected the epoch string a previous page returned: e1: and 16 lowercase hex "
@@ -225,10 +229,12 @@ struct Page {
     std::optional<BulkReadSlots::Slot> hold;
     void release_slot() noexcept { hold.reset(); }
     /// The watermark a consumer keeps for its NEXT pull, set by `read_page` ONLY on a FIRST page (no
-    /// cursor). A cursor page leaves it empty and `page_json` omits the key. `max(database clock
-    /// minus 300 s, complete_since)`, so it is NEVER below `complete_since` and the value a consumer
-    /// keeps is accepted by its next pull. In normal operation the maximum is the clock term (the
-    /// stored claim is the seed, creation time minus 300 s, or a prune cutoff about 90 days back).
+    /// cursor). A cursor page leaves it empty and `page_json` omits the key. It is the database clock
+    /// minus 300 s and is NEVER below `complete_since`: a first page whose watermark would be below
+    /// the claim is refused as `kClaimWarming` instead of being served with a shorter margin (the
+    /// claim is the clock itself for the 300 s after a repair, so the 300 s late-commit margin would
+    /// otherwise shrink to the time since the repair). Normally the claim is the seed (creation time
+    /// minus 300 s) or a prune cutoff about 90 days back, far below the watermark.
     std::optional<std::int64_t> next_removed_since;
     /// The database epoch this page was read under, served on EVERY page (`data.epoch`) and bound
     /// into every cursor minted on it.
@@ -249,6 +255,12 @@ struct Page {
 ///  - `kEpochMismatch`: TERMINAL (400 / -32602). The request's `epoch` parameter, or the epoch inside
 ///    its cursor, differs from the database's current epoch (a restore or a failover happened since
 ///    it was issued). Decided from the epoch read, BEFORE any row is read: nothing is discarded.
+///  - `kClaimWarming`: RETRYABLE (503 with Retry-After). A FIRST page whose watermark (database clock
+///    minus 300 s) is below `complete_since`: the claim was repaired to the clock within the last 300 s
+///    (or hand-set ahead). Judged AFTER the rows were read, which are discarded. Handing out the
+///    claim as the watermark would shrink the late-commit margin below 300 s, so the consumer is
+///    asked to retry once the claim is at least 300 s old; nothing else is wrong and no store read
+///    failed. No domain audit row, like the too-old and busy refusals.
 ///  - `kCount`: NOT an error; a sentinel one past the last real enumerator (a test walks every value
 ///    and a `static_assert` ties a table to the count). A new enumerator goes BEFORE it.
 enum class ReadError {
@@ -259,17 +271,21 @@ enum class ReadError {
     kNeedsGlobalRead,
     kTooOld,
     kEpochMismatch,
+    kClaimWarming,
     kCount
 };
 
 /// Why `read_page` failed: the `ReadError` plus, for `kTooOld` only, the `complete_since` the request
-/// was older than (the message names it). Implicitly built from a bare `ReadError`; compares equal to
-/// a `ReadError` by its kind.
+/// was older than (the message names it), and for `kClaimWarming` only, the seconds until a retry can
+/// succeed (`wait_s`, the retry hint). Implicitly built from a bare `ReadError`; compares equal to a
+/// `ReadError` by its kind.
 struct ReadFault {
     ReadError kind{ReadError::kDegraded};
     std::int64_t complete_since{0};
+    std::int64_t wait_s{0};
     // NOLINTNEXTLINE(google-explicit-constructor): a bare ReadError IS a fault with no detail.
-    ReadFault(ReadError k, std::int64_t cs = 0) : kind(k), complete_since(cs) {}
+    ReadFault(ReadError k, std::int64_t cs = 0, std::int64_t wait = 0)
+        : kind(k), complete_since(cs), wait_s(wait) {}
     friend bool operator==(const ReadFault& f, ReadError e) { return f.kind == e; }
 };
 

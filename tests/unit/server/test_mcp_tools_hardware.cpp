@@ -3814,6 +3814,31 @@ TEST_CASE("removals REST: a removed_since older than complete_since is the termi
     CHECK(res->status == 200);
 }
 
+TEST_CASE("removals REST: a first page whose watermark is below complete_since is a retryable 503 with Retry-After",
+          "[hardware][route][rest][removals][complete_since][claim-warming]") {
+    Twin t;
+    seed_removals(t, 2);
+    // The claim was repaired to the clock a moment ago: it is 119 s above the watermark.
+    const std::int64_t claim = t.removals_store.watermark.value() + 119;
+    t.removals_store.complete_since = claim;
+    t.clear_audit();
+    auto res = t.sink.Get(std::string(kRemovalsPath) + since_query(claim));
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    CHECK(res->get_header_value("Retry-After") == "120");
+    const json err = json::parse(res->body)["error"];
+    CHECK(err["retry_after_ms"] == 120000);
+    CHECK(err.contains("remediation"));
+    CHECK(res->body.find("r1") == std::string::npos); // nothing served
+    CHECK(t.domain_rows.empty());                      // like busy and too-old: no domain row
+    CHECK(res->get_header_value("Sec-Audit-Failed").empty());
+    // Not the busy refusal: the cap was not hit.
+    CHECK(t.busy_seen.empty());
+    // Once the watermark has caught up with the claim the first page is served.
+    t.removals_store.watermark = claim;
+    CHECK(t.sink.Get(std::string(kRemovalsPath) + since_query(claim))->status == 200);
+}
+
 TEST_CASE("removals REST: a scope-confined caller is refused with a remediation and nothing is read",
           "[hardware][route][rest][removals][security]") {
     Twin t;
@@ -4198,6 +4223,26 @@ TEST_CASE("mcp list_device_removals: a removed_since older than complete_since i
     REQUIRE(t.generic_rows.size() == 1);
     CHECK(t.generic_rows[0] == "mcp.list_device_removals|denied");
     CHECK(r.dump().find("\"r1\"") == std::string::npos);
+}
+
+TEST_CASE("mcp list_device_removals: a first page whose watermark is below complete_since is a retryable error",
+          "[mcp][hardware][removals][complete_since][claim-warming]") {
+    Twin t;
+    seed_removals(t, 2);
+    const std::int64_t claim = t.removals_store.watermark.value() + 119;
+    t.removals_store.complete_since = claim;
+    t.clear_audit();
+    const json r = t.call("list_device_removals", {{"removed_since", claim}});
+    REQUIRE(r.contains("error"));
+    CHECK(r["error"]["code"] == mcp::kInternalError);
+    CHECK(r["error"]["data"]["retry_after_ms"] == 120000);
+    CHECK(r["error"]["data"]["remediation"].get<std::string>().find("retry after the hint") != std::string::npos);
+    CHECK(r.dump().find("\"r1\"") == std::string::npos);
+    CHECK(t.domain_rows.empty());
+    CHECK(t.generic_rows.empty()); // nothing was served and nothing was meant to persist
+    CHECK(t.busy_seen.empty());
+    t.removals_store.watermark = claim;
+    CHECK_FALSE(t.call("list_device_removals", {{"removed_since", claim}}).contains("error"));
 }
 
 TEST_CASE("mcp list_device_removals: a scope-confined caller gets a terminal -32602 and nothing is read",

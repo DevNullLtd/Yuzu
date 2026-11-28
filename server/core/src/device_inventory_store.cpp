@@ -65,15 +65,18 @@ constexpr const char* kRemovalsRaiseClaimSql =
 // `$1` = the pass's `now_unit` (database epoch seconds). It restores a missing, garbled (not 10 to 18
 // decimal digits with no leading zero, which also covers every value below epoch second
 // 1,000,000,000, September 2001) or otherwise unusable claim to
-// now (NOT now - 300: a claim the repair lowers must not sit below the removed_at of a tombstone a
-// committed pass deleted, and a pass with a future cutoff may have deleted one within the last 300 s;
-// decision 15(g) of the review record), and leaves a valid row untouched. The regex CASE (never
+// the database clock at the moment of the statement (`clock_timestamp()`, never the transaction-start
+// `now()` and never now - 300; GREATEST keeps the pass's own reading `$1` as a floor if the clock
+// steps back mid-pass), because a claim the repair lowers must not sit below the removed_at of a
+// tombstone a committed pass deleted (decision 15(g) of the review record; the first page then waits
+// until the claim is 300 s old, `ReadError::kClaimWarming`). A valid row is left untouched. The regex CASE (never
 // OR, whose short-circuit Postgres does not guarantee) keeps a non-numeric value from raising a cast
 // error. A repair means the consumers' kept watermarks may predate the claim, so they are refused as
 // too old and run full walks: the honest outcome.
 constexpr const char* kRemovalsRepairClaimSql =
     "INSERT INTO device_inventory_store.retention_meta (key, value) "
-    "VALUES ('removals_complete_since', $1::bigint::text) "
+    "VALUES ('removals_complete_since', "
+    "GREATEST($1::bigint, EXTRACT(EPOCH FROM clock_timestamp())::bigint)::text) "
     "ON CONFLICT (key) DO UPDATE SET value = excluded.value "
     "WHERE retention_meta.value !~ '^[1-9][0-9]{9,17}$'";
 // The database epoch (`DeviceInventoryStore::database_epoch`): a compile-time constant, no
@@ -1536,15 +1539,17 @@ DeviceInventoryStore::list_device_removals(const DeviceRemovalQuery& q) {
 //        removed_since = now is refused as too old and a handed-out watermark max(clock - 300,
 //        claim) is refused as in the future, until real time passes the claim or an operator
 //        repairs the row. No short 200 ever results: the claim is honest about deletes that
-//        happened. Repair (operator action on a clock anomaly, run after the clock is corrected): set
-//        the value to the database clock, NOT the clock minus 300 s (a value 300 s lower can sit
-//        below a tombstone a future-clock pass deleted within the last 300 s, which would serve a
-//        short 200; decision 15(g)); consumers then run full walks.
+//        happened. Repair (operator action on a clock anomaly, run after the clock is corrected, as its
+//        own autocommit statement): set the value to `clock_timestamp()`, NOT the clock minus 300 s (a
+//        value 300 s lower can sit below a tombstone a future-clock pass deleted within the last 300 s,
+//        which would serve a short 200; decision 15(g)), and run the epoch bump of the server-admin
+//        runbook with it; consumers then run full walks.
 // REPAIR: the guard's `every_pass_sql` statement runs on every pass that holds the lock and was not
 // declined (a pass with nothing expired included), BEFORE the delete, and restores a missing, garbled
 // (not 10 to 18 decimal digits with no leading zero, so also every value below epoch second
 // 1,000,000,000, September 2001) claim row to the database
-// clock at that pass (never minus 300 s, same reason), leaving a valid row untouched. A declined or lock-skipped pass repairs nothing,
+// clock (never minus 300 s, same reason), leaving a valid row untouched. A declined or lock-skipped
+// pass repairs nothing,
 // and the repair is logged at WARN by the guard. Until the next hourly pass reads degrade (503): the
 // reader never guesses. The prune takes no lease beyond the guard's own.
 int DeviceInventoryStore::run_retention_prune_removals() {
