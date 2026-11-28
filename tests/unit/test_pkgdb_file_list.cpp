@@ -320,6 +320,25 @@ TEST_CASE("file list, dpkg: an installed package returns its list from the info 
     CHECK(got.instances[0].version == p->version);
 }
 
+TEST_CASE("file list, dpkg: the real libacl1 list of each capture is returned line for line",
+          "[pkgdb][file_list]") {
+    for (const char* capture : {"debian12", "ubuntu2404"}) {
+        CAPTURE(capture);
+        Root root;
+        root.put("var/lib/dpkg/status", fixture(capture, "status"));
+        root.put("var/lib/dpkg/info/libacl1:arm64.list", fixture(capture, "lists/libacl1:arm64.list"));
+        std::vector<std::string> want;
+        std::istringstream ss(read_text(fixture(capture, "lists/libacl1:arm64.list")));
+        for (std::string line; std::getline(ss, line);)
+            if (line != "/.")
+                want.push_back(line);
+        const auto got = pkgdb::read_package_files(root.str(), "libacl1", pkgdb::Limits{}, {});
+        REQUIRE(got.failure.empty());
+        REQUIRE(got.instances.size() == 1);
+        CHECK(got.instances[0].files == want);
+    }
+}
+
 TEST_CASE("file list, dpkg: the arch-qualified list file wins over the bare one", "[pkgdb][file_list]") {
     Root root;
     put_debian_status(root);

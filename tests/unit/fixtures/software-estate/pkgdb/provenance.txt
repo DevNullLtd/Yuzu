@@ -105,11 +105,30 @@ rpm file lists: files.tsv beside each rpm capture (loaded by test_rpmdb_parsers.
   no file (gpg-pubkey) has no line. Intended capture, per capture, in the same image and with the same
   trimmed database as above (--network none):
     rpm --dbpath <scratch> -qa --queryformat '[%{NAME}\t%{FILENAMES}\n]'   (sorted by name, stable)
-  INTERIM PROVENANCE: the files in this tree were NOT produced by rpm. They were decoded from the
+  STILL INTERIM (rpm): the files.tsv in this tree were NOT produced by rpm. They were decoded from the
   committed database bytes by an independent reader written for this change (a Python script that walks
   the sqlite, ndb or Berkeley DB container and the header index itself, sharing no code with
-  agents/shared/rpmdb_parsers.hpp), because the run that captures them with rpm needs the image pulls
-  above and had no Docker access. They must be replaced by the rpm output before the PR is raised.
+  agents/shared/rpmdb_parsers.hpp). Capturing them with rpm needs rpm to EXECUTE: the committed databases
+  are the trimmed, rebuilt ones (fedora41 rpmdb.sqlite is 240 KB; the pinned image's own is 6.4 MB, a
+  different sha256), so a non-executing `docker create` + `docker cp` of the image's database cannot
+  stand in for them, and braga has no rpm binary. The smallest command, run in the pinned image with
+  --network none and the committed database directory mounted read-only as <scratch>:
+    rpm --dbpath <scratch> -qa --queryformat '[%{NAME}\t%{FILENAMES}\n]' | LC_ALL=C sort -s -t '\t' -k1,1
+  (once per rpm capture, same pinned digest). Replace the files.tsv with that output before the PR is raised.
+
+dpkg file lists: lists/libacl1:arm64.list under debian12 and ubuntu2404 (loaded by test_pkgdb_file_list.cpp)
+  REAL, byte for byte, captured 2026-11-28 on braga (Docker 29.7.2) without starting a container, from the
+  pinned arm64 platform manifests above (debian@sha256:268fb24c..., ubuntu@sha256:73b99939...):
+    docker pull <image>@<digest>
+    docker create <image>@<digest> /nonexistent          -> prints the container id
+    docker cp "<container id>:/var/lib/dpkg/info/libacl1:arm64.list" <scratch>/
+    docker cp <container id>:/var/lib/dpkg/status <scratch>/   (the ten committed stanzas were checked
+                                                                 to appear verbatim in it)
+    docker rm <container id>; docker rmi <image>@<digest>
+  sha256: debian12 91961fc0e9f00fdf8a70d82e1ebee3d27300edec6cdc85564fdd8a62359fd679
+          ubuntu2404 ecfbdaa7de02c32b940ae6bcdfe1434c26c6314918a02bf8939d1c0bd13abbfc
+  The two lists differ (libacl.so.1.1.2301 vs 1.1.2302; debian also lists changelog.gz). Only libacl1 is
+  committed: the other tests' packages are hand-built, and the tzdata list is 49 KB.
 
 The full, untrimmed captures
   The same parity case runs over the full S-7 captures when YUZU_TEST_PKGDB_FIXTURE_ROOT points at a
