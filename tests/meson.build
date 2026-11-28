@@ -559,6 +559,8 @@ agent_test_exe = executable(
     'unit/test_bounded_single_flight.cpp',      # the shared single-flight slot, bounded driver and status mapping (portable; the call is injected)
     'unit/test_win_wts_sessions.cpp',           # agent-core bounded WTS session read (injected reader on every OS; one real-API case on Windows)
     'unit/test_win_share_enum.cpp',             # agent-core bounded share enumeration
+    'unit/test_win_ntfs_enum.cpp',              # agent-core bounded NTFS enumeration (injected readers and the names loop on every OS; real-API cases on Windows)
+    'unit/test_ntfs_usn_parsers.cpp',           # NTFS USN record and hard-link decoders, volume-name grammar (agents/shared/ntfs_usn_parsers.hpp, [ntfs_usn], portable)
     'unit/test_win_session_enum.cpp',           # agent-core bounded server-session enumeration
     'unit/test_win_account_enum.cpp',           # agent-core bounded account enumeration
     'unit/test_users_win_rows.cpp',             # users plugin Windows row formatters
@@ -4825,6 +4827,22 @@ test('agent httplib clients disable response decompression lexical gate (WP14-A)
 test('plugin bounded OS call lexical gate (ADR-3008)',
   _python3_test,
   args: [files('test_bounded_os_call_lexical.py')],
+  suite: 'agent',
+  timeout: 30,
+)
+
+# ADR-3008: the NTFS volume reads moved into agent-core, outside the file_search plugin tripwire. This pins
+# the control codes, the two path opens and the rights win_ntfs_enum.cpp may spell. Lexical; the second
+# entry runs its own mutation self-test.
+test('agent-core NTFS volume read lexical gate (ADR-3008)',
+  _python3_test,
+  args: [files('test_win_ntfs_enum_lexical.py')],
+  suite: 'agent',
+  timeout: 30,
+)
+test('agent-core NTFS volume read lexical gate selftest (ADR-3008)',
+  _python3_test,
+  args: [files('test_win_ntfs_enum_lexical.py'), '--selftest'],
   suite: 'agent',
   timeout: 30,
 )

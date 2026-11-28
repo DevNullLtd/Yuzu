@@ -1,0 +1,149 @@
+#pragma once
+
+/**
+ * win_ntfs_enum.hpp -- bounded NTFS metadata reads: the facts of one volume, one page of its file
+ * records, and every name of a batch of files by id.
+ *
+ * WHY THIS LIVES IN AGENT-CORE
+ * ----------------------------
+ * Each read is a DeviceIoControl or an open-by-id with no deadline of its own. Bounding the wait
+ * needs a detached worker, whose code must not live in a plugin the agent can unload (ADR-3008,
+ * bounded_single_flight.hpp). A plugin calls the exported functions below and spells no volume
+ * open and no control code. Every function has its own process-wide slot: one read in flight, a
+ * second caller waits for a healthy read inside its own deadline, and after a deadline hit callers
+ * are answered Abandoned until the blocked worker returns. Every field of a result other than
+ * `status` is meaningful only when status == Completed.
+ *
+ * WHAT THEY MAY DO (pinned by tests/test_win_ntfs_enum_lexical.py)
+ *   - The volume argument must pass ntfs::valid_volume_name ("C:" or "Volume{guid}") or the answer
+ *     is win_error 87 with no call.
+ *   - read_ntfs_volume and read_usn_enum_page open the volume device GENERIC_READ with full
+ *     sharing and use it for FSCTL_GET_NTFS_VOLUME_DATA, FSCTL_QUERY_USN_JOURNAL,
+ *     IOCTL_STORAGE_QUERY_PROPERTY and FSCTL_ENUM_USN_DATA only. They never read file data from
+ *     it. That open needs an administrator: an unprivileged caller is answered Completed with
+ *     win_error 5 and decides for itself what that means.
+ *   - read_file_names_by_id never opens the volume device. It opens the volume root directory as
+ *     the OpenFileById hint, and each by-id open asks FILE_READ_ATTRIBUTES only. No privilege is
+ *     enabled or adjusted, so an ACL refusal stays a refusal (that id's win_error is 5).
+ *   - Non-Windows builds answer Completed with win_error 120 (ERROR_CALL_NOT_IMPLEMENTED).
+ * The worker opens, uses and closes every handle itself; its arguments are copies; the result is
+ * plain data.
+ */
+
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include <yuzu/agent/bounded_status.hpp>
+#include <yuzu/plugin.h> // YUZU_EXPORT
+
+#include <ntfs_usn_parsers.hpp> // agents/shared
+
+namespace yuzu::agent::win {
+
+/// Per call. The names call stops taking new ids at three quarters of it (see FileNames).
+inline constexpr std::chrono::milliseconds kNtfsVolumeDeadline{5000};
+inline constexpr std::chrono::milliseconds kUsnEnumDeadline{5000};
+inline constexpr std::chrono::milliseconds kFileNamesDeadline{5000};
+
+/// The most ids one read_file_names_by_id call takes. More is refused with win_error 87.
+inline constexpr std::size_t kMaxFileNameIds = 1024;
+
+/// A file id: the 64-bit NTFS file reference number, and the high half of a 128-bit id (always
+/// 0 on NTFS). An id with a non-zero high half is not resolved.
+struct NtfsFileId {
+    std::uint64_t lo = 0;
+    std::uint64_t hi = 0;
+};
+
+/// The facts of one volume. win_error is 0 when every fact was read, else the first failing
+/// control call's code. A volume that is not NTFS (ntfs false, win_error 0), a journal that is
+/// not active and a storage property the device does not answer are answers, not errors.
+struct NtfsVolume {
+    BoundedStatus status = BoundedStatus::Rejected;
+    std::uint32_t win_error = 0;
+    bool ntfs = false;
+    std::uint64_t volume_serial = 0;
+    std::uint64_t mft_valid_bytes = 0;
+    std::uint32_t bytes_per_file_record = 0;
+    bool journal_active = false;
+    std::uint64_t journal_id = 0;     ///< 0 when the journal is not active
+    std::uint32_t seek_penalty = 0;   ///< 0 unknown, 1 none (solid state), 2 incurs
+    std::uint32_t bus_type = 0;       ///< STORAGE_BUS_TYPE; 0 unknown
+};
+
+/// One FSCTL_ENUM_USN_DATA call.
+struct UsnEnumPage {
+    BoundedStatus status = BoundedStatus::Rejected;
+    std::uint32_t win_error = 0;
+    bool end = false;                 ///< ERROR_HANDLE_EOF: there is no page past the start id
+    std::uint64_t next_frn = 0;       ///< the start id to pass for the next page
+    std::optional<yuzu::shared::ntfs::UsnParseError> parse_error; ///< the buffer was refused: no records
+    std::vector<yuzu::shared::ntfs::UsnRecord> records;
+};
+
+/// What one id resolved to.
+struct FileNameEntry {
+    std::uint32_t win_error = 0;      ///< 0 resolved; else the id's own code, or the unattempted code
+    bool truncated = false;           ///< a name is missing: more links than the cap, or a parent
+                                      ///< directory this token cannot open
+    std::vector<std::u16string> paths; ///< one per hard link, volume-relative UTF-16
+};
+
+/// The names of a batch of files.
+///
+/// COMPLETENESS. When status is Completed, `entries` holds EXACTLY one entry per input id, in
+/// input order. Ids [processed, n) were not attempted, and each carries an explicit code and no
+/// paths: 1460 (ERROR_TIMEOUT) when the worker's time budget ended, 234 (ERROR_MORE_DATA) when
+/// the result size cap was reached. An attempted id keeps its own win_error (0 on success). A
+/// caller can therefore never read a short answer as a full one: it resumes from ids[processed].
+/// When status is not Completed, `entries` is empty and every id is unprocessed. When a whole
+/// call fails (the volume root cannot be opened, the volume name or id count is refused), every
+/// entry carries that code and processed is 0.
+///
+/// The worker stops taking new ids once three quarters of the call's deadline has elapsed, so the
+/// partial answer returns inside the caller's wait instead of being discarded as TimedOut. One
+/// by-id open that itself blocks past the whole deadline still ends the call as TimedOut.
+struct FileNames {
+    BoundedStatus status = BoundedStatus::Rejected;
+    std::uint32_t win_error = 0;      ///< the whole-call failure code, else 0
+    std::uint32_t processed = 0;      ///< ids handed to the resolver
+    std::vector<FileNameEntry> entries;
+};
+
+/// The facts of `volume`. One bounded read.
+YUZU_EXPORT NtfsVolume read_ntfs_volume(std::string_view volume,
+                                        std::chrono::milliseconds deadline);
+
+/// One FSCTL_ENUM_USN_DATA call (MFT_ENUM_DATA_V1, USN range 0 to the maximum, major versions 2
+/// to 3) from `start_frn`, into a 1 MiB buffer. Pacing between pages is the caller's.
+YUZU_EXPORT UsnEnumPage read_usn_enum_page(std::string_view volume, std::uint64_t start_frn,
+                                           std::chrono::milliseconds deadline);
+
+/// Every name of each of `ids` (at most kMaxFileNameIds). See FileNames.
+YUZU_EXPORT FileNames read_file_names_by_id(std::string_view volume,
+                                            const std::vector<NtfsFileId>& ids,
+                                            std::chrono::milliseconds deadline);
+
+/// Test seams: same driver, same slot, injected reader (it receives the validated name and the
+/// copied arguments, and must own everything it touches). The name and id count are validated
+/// before the reader is called. No default arguments (see keychain_read.hpp).
+YUZU_EXPORT NtfsVolume read_ntfs_volume_for_test(
+    std::string_view volume, std::chrono::milliseconds deadline,
+    const std::function<NtfsVolume(const std::string&)>& reader);
+
+YUZU_EXPORT UsnEnumPage read_usn_enum_page_for_test(
+    std::string_view volume, std::uint64_t start_frn, std::chrono::milliseconds deadline,
+    const std::function<UsnEnumPage(const std::string&, std::uint64_t)>& reader);
+
+YUZU_EXPORT FileNames read_file_names_by_id_for_test(
+    std::string_view volume, const std::vector<NtfsFileId>& ids,
+    std::chrono::milliseconds deadline,
+    const std::function<FileNames(const std::string&, const std::vector<NtfsFileId>&)>& reader);
+
+} // namespace yuzu::agent::win
