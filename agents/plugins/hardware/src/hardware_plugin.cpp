@@ -33,7 +33,6 @@
 #include <planned_leg.hpp> // shared planned-leg reporter (agents/shared)
 
 #include <algorithm>
-#include <atomic>
 #include <cstdint>
 #include <exception>
 #include <expected>
