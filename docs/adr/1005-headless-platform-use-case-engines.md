@@ -2221,7 +2221,7 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
        tool resolve through it and the MCP `kind` enum is pinned to it by a test
        in both directions. The `kind` label of
        `yuzu_server_live_requests_total` widens to the 22 names plus `unknown`
-       (1564 pre-seeded series instead of 204; the 192 of 0.16.0 became 204 when #2673 added the outcome words `no_targets` and `target_resolution_failed`); a not-yet-served kind of the 22
+       (1564 pre-seeded series instead of the 192 of 0.16.0, which became 204 when #2673 added the outcome words `no_targets` and `target_resolution_failed`); a not-yet-served kind of the 22
        is counted `bad_kind` under its own name. Both surfaces render through
        the one `live_result_json` builder, so their bodies cannot drift.
      - **`result_status` on every answer.** The worst typed status the plugin

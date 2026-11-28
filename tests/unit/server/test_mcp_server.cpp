@@ -12440,6 +12440,10 @@ TEST_CASE("MCP get_device_live: the served description states the lease limits t
     CHECK(description.find("may not be a prefix of the full answer") != std::string::npos);
     CHECK(description.find("they come from the newest stored output") == std::string::npos); // the old wording
     CHECK(description.find("they are the newest ones") == std::string::npos); // the ambiguous wording
+    // The permanent zero-reach refusal is in the never-retry list (the code answers -32602 with no
+    // retry_after_ms), so an agentic worker is never told to retry it.
+    CHECK(description.find("Never retry quarantined, plugin_not_found, kill_switched_os, no_targets, ") !=
+          std::string::npos);
     CHECK(description.size() < 4096);
     // A2/CA-5: the sentence that names the kinds where no data row is a normal answer is exactly the
     // table's `empty_is_normal` set, in table order, and the number of reads is the table's.
@@ -13266,6 +13270,7 @@ TEST_CASE("MCP get_device_live: a dispatch that reaches no agent is classified, 
         const auto err = live_error(res);
         CHECK(err["code"] == row.code);
         CHECK(err["data"]["reason"] == row.reason);
+        CHECK(err["data"].contains("retry_after_ms")); // present, null when permanent (A5)
         if (row.retryable)
             CHECK(err["data"]["retry_after_ms"] == 5000);
         else

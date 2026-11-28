@@ -6377,8 +6377,10 @@ TEST_CASE("REST dex/devices/{id}/live: a zero-reach cause is named in the answer
             CHECK(j["error"]["reason"].get<std::string>() == c.token);
             if (c.retryable)
                 CHECK(j["error"]["retry_after_ms"].get<int>() == 5000);
-            else
+            else {
+                CHECK(j["error"].contains("retry_after_ms")); // present, null when permanent (A5)
                 CHECK(j["error"]["retry_after_ms"].is_null());
+            }
             CHECK(h.live_dispatches == 1);
             REQUIRE(h.audit_log.size() == 2);
             CHECK(h.audit_log[0].result == "requested");
