@@ -8775,6 +8775,15 @@ TEST_CASE("MCP #5718: push_guardian_rules refuses a full_sync push that would se
         refused(R"({"full_sync":true})", 1, 0, 1);
         acknowledged_proceeds(1);
     }
+    // An assertion type the server does not publish arms nothing either: authoring does not reject
+    // it, so the guard is where a typo is caught.
+    SECTION("the only enabled member has an unrecognised assertion type") {
+        mcp_seed_rule(store, "typo", "typo-assertion", /*enabled=*/true,
+                      R"({"spark":{"type":"registry-change"},"assertion":{"type":"registry-value-equal"}})");
+        mcp_seed_deployed_baseline(baseline_store, "deployed", {"typo"});
+        refused(R"({"full_sync":true})", 1, 0, 1);
+        acknowledged_proceeds(1);
+    }
     // members counts the deliverable members before the armable-spec test, so two header-only
     // members and a disabled one read members=2, effective_rules=0.
     SECTION("two header-only members and a disabled one: members counts the sendable two") {
@@ -8791,6 +8800,17 @@ TEST_CASE("MCP #5718: push_guardian_rules refuses a full_sync push that would se
                       R"({"spark":{"type":"bogus"},"assertion":{"type":"registry-value-equals"}})");
         mcp_seed_rule(store, "r2", "rule-two");
         mcp_seed_deployed_baseline(baseline_store, "deployed", {"bogus", "r2"});
+        auto res = ts.call(mcp_push_body(++rpc, R"({"full_sync":true})"));
+        REQUIRE(res);
+        CHECK_FALSE(nlohmann::json::parse(res->body).contains("error"));
+        CHECK(fan_out_calls == 1);
+    }
+    SECTION("an unrecognised assertion type beside an armable member: no acknowledgement is "
+            "needed") {
+        mcp_seed_rule(store, "typo", "typo-assertion", /*enabled=*/true,
+                      R"({"spark":{"type":"registry-change"},"assertion":{"type":"registry-value-equal"}})");
+        mcp_seed_rule(store, "r2", "rule-two");
+        mcp_seed_deployed_baseline(baseline_store, "deployed", {"typo", "r2"});
         auto res = ts.call(mcp_push_body(++rpc, R"({"full_sync":true})"));
         REQUIRE(res);
         CHECK_FALSE(nlohmann::json::parse(res->body).contains("error"));

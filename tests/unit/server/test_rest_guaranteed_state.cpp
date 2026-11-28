@@ -2921,6 +2921,15 @@ TEST_CASE("REST gs.push: a full_sync push that would send no enabled deployed ru
         refused(R"({"full_sync":true})", 1, 0, 1);
         acknowledged_proceeds(1);
     }
+    // An assertion type the server does not publish arms nothing either: authoring does not reject
+    // it, so the guard is where a typo is caught.
+    SECTION("the only enabled member has an unrecognised assertion type") {
+        h.seed_rule("typo", "typo-assertion", /*enabled=*/true,
+                    R"({"spark":{"type":"registry-change"},"assertion":{"type":"registry-value-equal"}})");
+        h.seed_deployed_baseline("deployed", {"typo"});
+        refused(R"({"full_sync":true})", 1, 0, 1);
+        acknowledged_proceeds(1);
+    }
     // members counts the deliverable members before the armable-spec test, so two header-only
     // members and a disabled one read members=2, effective_rules=0.
     SECTION("two header-only members and a disabled one: members counts the sendable two") {
@@ -2937,6 +2946,17 @@ TEST_CASE("REST gs.push: a full_sync push that would send no enabled deployed ru
                     R"({"spark":{"type":"bogus"},"assertion":{"type":"registry-value-equals"}})");
         h.seed_rule("r2", "rule-two");
         h.seed_deployed_baseline("deployed", {"bogus", "r2"});
+        auto res = h.sink.Post("/api/v1/guaranteed-state/push", R"({"full_sync":true})");
+        REQUIRE(res);
+        CHECK(res->status == 202);
+        CHECK(h.guardian_push_calls == 1);
+    }
+    SECTION("an unrecognised assertion type beside an armable member: no acknowledgement is "
+            "needed") {
+        h.seed_rule("typo", "typo-assertion", /*enabled=*/true,
+                    R"({"spark":{"type":"registry-change"},"assertion":{"type":"registry-value-equal"}})");
+        h.seed_rule("r2", "rule-two");
+        h.seed_deployed_baseline("deployed", {"typo", "r2"});
         auto res = h.sink.Post("/api/v1/guaranteed-state/push", R"({"full_sync":true})");
         REQUIRE(res);
         CHECK(res->status == 202);

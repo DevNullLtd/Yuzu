@@ -332,6 +332,41 @@ TEST_CASE("CROSS-CHECK: spark-kind schema catalog == guardian::kKnownGuardSparkT
     CHECK(published == matrix);
 }
 
+TEST_CASE("CROSS-CHECK: assertion-kind schema catalog == guardian::kKnownGuardAssertionTypes "
+          "(#5718 empty-rule-set guard drift guard)",
+          "[guardian][assertion][crosscheck]") {
+    // The empty-rule-set guard (guardian_push_builder.cpp push_row_has_armable_spec) counts a row
+    // only when its assertion type is in kKnownGuardAssertionTypes. Authoring does not reject an
+    // unknown assertion type, so that array is the guard's whole notion of "published": it must be
+    // exactly the catalog's "assertion"-kind entries, or a published type would be refused as a
+    // typo (a false refusal) or a retired one counted as armable.
+    auto j = json::parse(guardian_schema_catalog().json);
+    std::vector<std::string> published;
+    for (const auto& e : j["schemas"])
+        if (e["kind"] == "assertion")
+            published.push_back(e["type"].get<std::string>());
+    std::sort(published.begin(), published.end());
+
+    std::vector<std::string> guard;
+    for (std::string_view t : yuzu::server::guardian::kKnownGuardAssertionTypes)
+        guard.emplace_back(t);
+    std::sort(guard.begin(), guard.end());
+
+    CHECK(published == guard);
+
+    // The service-<state> entries are derived from supported_service_states() (the set
+    // derive_rule_spec gates on), so they are bound to it too, not only to the catalog.
+    std::vector<std::string> service_in_guard;
+    for (const auto& t : guard)
+        if (t.rfind("service-", 0) == 0)
+            service_in_guard.push_back(t);
+    std::vector<std::string> service_from_states;
+    for (std::string_view state : supported_service_states())
+        service_from_states.push_back("service-" + std::string(state));
+    std::sort(service_from_states.begin(), service_from_states.end());
+    CHECK(service_in_guard == service_from_states);
+}
+
 TEST_CASE("CROSS-CHECK: service-state schema == server set == agent set (H2 drift guard)",
           "[guardian][service][crosscheck]") {
     using namespace yuzu::agent;

@@ -106,6 +106,20 @@ bool guardian_guard_supported_on_platform(std::string_view agent_os,
 inline constexpr std::array<std::string_view, 3> kKnownGuardSparkTypes = {
     "registry-change", "file-change", "service-status-change"};
 
+// The 5 assertion ("assertion.type") tokens the server publishes: the "assertion"-kind entries of
+// the schema catalog (guardian_schema_registry.cpp's build_catalog()), the types
+// validate_assertion_params (guardian_rule_spec.cpp) gives params checks to. The empty-rule-set
+// guard (`push_row_has_armable_spec`) counts a row only when its assertion type is one of these:
+// authoring deliberately does not reject an unknown assertion type (the agent marks it errored),
+// so a typo'd one reaches a push and arms nothing. test_guardian_resilience_schema.cpp's
+// CROSS-CHECK test binds this array to the catalog's "assertion"-kind entries, and its two
+// `service-<state>` entries to supported_service_states(), so a type added to the catalog without
+// an entry here fails that test. Update this array, the catalog and validate_assertion_params
+// together when adding an assertion type.
+inline constexpr std::array<std::string_view, 5> kKnownGuardAssertionTypes = {
+    "registry-value-equals", "file-exists", "file-hash-equals", "service-running",
+    "service-stopped"};
+
 // Human-facing label for a raw agent platform token, for dashboard copy:
 // "darwin" -> "macOS", "windows" -> "Windows", "linux" -> "Linux"; an
 // unknown/empty token -> "unknown". (The canonical wire/author token stays
@@ -153,34 +167,35 @@ load_reconcile_bundle(const RuleRowsSource& list_rules, const DeployedIdsSource&
 // True when the row carries a structured spec an agent can arm. CHECKED: `spec_json` is non-empty,
 // within the depth cap (this function makes that check itself, so it is safe to call on its own)
 // and parses to a JSON object whose `spark` and `assertion` members are objects with a non-empty
-// string `type`, and the spark `type` is one of `kKnownGuardSparkTypes` (exact match, so a typo or
-// a different case fails). NOT checked: whether the assertion `type` is recognised (the server has
-// no assertion-type registry; the agent's recognition is its own call), the assertion's params, a
-// spark and assertion that do not fit together, the agent's OS support, and the per-agent OS-target
-// and scope filters. A row without a structured spec, an empty or non-object `spec_json`, a
-// metadata-only rule or an unrecognised spark type, is still SENT as a header-only rule (the
-// builder's output is unchanged), but the agent withdraws it and arms nothing. The route-level
-// guard counts only rows that pass both this and `push_row_is_deliverable`, so a full_sync whose
-// only enabled members are such rows is refused like an empty one. Pure: no logging or metrics.
+// string `type`; the spark `type` is one of `kKnownGuardSparkTypes` and the assertion `type` one of
+// `kKnownGuardAssertionTypes` (exact match for both, so a typo, a different case or a stray space
+// fails). NOT checked: the assertion's params, whether the spark and the assertion fit together,
+// the agent's OS support, and the per-agent OS-target and scope filters. A row without a structured
+// spec (an empty or non-object `spec_json`, a metadata-only rule) or with an unrecognised spark or
+// assertion type is still SENT (the builder's output is unchanged), but the agent arms nothing from
+// it. The route-level guard counts only rows that pass both this and
+// `push_row_is_deliverable`, so a full_sync whose only enabled members are such rows is refused like
+// an empty one. Pure: no logging or metrics.
 [[nodiscard]] bool push_row_has_armable_spec(const GuaranteedStateRuleRow& row);
 
 // What an operator full_sync push would hand to the fleet, read once for the route-level guard
 // that refuses a push converging every agent to zero guards (#5718, UP-10). `rules` is every
 // rule row the store holds. `effective_rules` is the number of those that are members of a
 // deployed Baseline and pass `push_row_is_deliverable` (enabled, a valid rule_id, a spec_json
-// within the depth cap) AND `push_row_has_armable_spec` (a structured spark and assertion, the
-// spark type a recognised one; the assertion type is not checked for recognition): the
+// within the depth cap) AND `push_row_has_armable_spec` (a structured spark and assertion, each of
+// a recognised type; the assertion's params and the pairing of the two are not checked): the
 // rows `build_agent_push` would send to an agent that can arm, before its per-agent OS-target and
 // scope filters, which this count does not apply. It is zero when nothing is deployed, when a
 // deployed Baseline's snapshot is empty or malformed, when no rule is a member of one, when every
 // member is disabled, when every enabled member is one the builder drops for its rule_id or its
-// nesting depth, and when every enabled member is header-only (no structured spec, or a spark type
-// the agent does not know).
+// nesting depth, and when every enabled member is header-only (no structured spec, or a spark or
+// assertion type the server does not publish).
 // `members` is the number of rows that are members of a deployed Baseline and pass
 // `push_row_is_deliverable`, counted BEFORE the armable-spec test, so `effective_rules <= members`.
 // It exists for the denied detail: `members > 0 && effective_rules == 0` tells an operator the
-// deployed rules are sent but carry no structured spec or an unrecognised spark type, where
-// `members == 0` means nothing deployable is deployed.
+// deployed rules are sent but carry no structured spec or an unrecognised spark or assertion type
+// (a typo'd assertion type is `members` above 0 with `effective_rules` 0), where `members == 0`
+// means nothing deployable is deployed.
 struct PushEffectiveSet {
     std::size_t rules = 0;
     std::size_t members = 0;
