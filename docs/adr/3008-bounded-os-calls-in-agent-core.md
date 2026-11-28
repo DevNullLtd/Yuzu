@@ -136,6 +136,9 @@ covers the wait for the slot and the call together.
 | `read_vss_snapshots` | `win_vss_snapshots.hpp` | `kVssDeadline` | 15000 ms | `g_vss_slot` | the whole walk, up to 1,024 entries |
 | `read_wts_sessions` | `win_wts_sessions.hpp` | `kWtsSessionsDeadline` | 5000 ms | `g_wts_slot` | the list and its queries, up to 4,096 sessions |
 
+`yuzu::agent::read_device_load` (`agents/core/src/device_load_read.hpp`, `kDeviceLoadDeadline` 1000 ms,
+`g_load_slot`) bounds one device load reading on every OS.
+
 ### D7. Not covered; stays in #3925
 
 - File reads on dead network mounts.

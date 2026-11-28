@@ -6,6 +6,7 @@
 
 #include <file_search_coverage.hpp>
 
+#include <algorithm>
 #include <set>
 #include <string>
 #include <utility>
@@ -139,6 +140,18 @@ TEST_CASE("coverage: consistency and cumulative verdict", "[file_search][coverag
           "coverage|partial|slices=1|prior_gaps=1|consistency=single_pass");
 }
 
+TEST_CASE("coverage: the load check's two columns print on the coverage row only when set",
+          "[file_search][coverage]") {
+    auto e = clean();
+    const std::string today = "coverage|complete|slices=1|prior_gaps=0|consistency=single_pass";
+    CHECK(fs::format_coverage_rows(e).back() == today); // five fields, the row_kind discriminator counted
+    e.load_busy = "cpu+disk";
+    e.load_unchecked = "battery";
+    const auto row = fs::format_coverage_rows(e).back();
+    CHECK(row == today + "|load_busy=cpu+disk|load_unchecked=battery");
+    CHECK(std::count(row.begin(), row.end(), '|') == 6); // seven fields
+}
+
 TEST_CASE("coverage: add_gap caps at kMaxGaps", "[file_search][coverage]") {
     auto e = clean();
     for (std::size_t i = 0; i < fs::kMaxGaps + 5; ++i)
@@ -200,6 +213,7 @@ TEST_CASE("coverage: every reason and gap cause is spelled, and the shared token
         {Reason::max_slices, "max_slices"},
         {Reason::mount_table_changed, "mount_table_changed"},
         {Reason::firmlinks_only, "firmlinks_only"},
+        {Reason::device_busy, "device_busy"},
     };
     std::set<std::string> seen;
     for (const auto& [r, token] : reasons) {
