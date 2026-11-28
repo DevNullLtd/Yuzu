@@ -82,13 +82,21 @@ constexpr const char* kRemovalsRepairClaimSql =
 // through its own system_identifier, not the timeline; on a standby the WAL
 // function raises, which is a degrade), and the oid names the removal table (it changes when the
 // table is dropped and recreated, as a dump restore does). A missing table yields NULL, a degrade.
-// What it cannot see (two promotions on the same timeline number, TRUNCATE RESTART IDENTITY, ...) is
-// listed at the declaration in device_inventory_store.hpp.
+// A fourth input is the OPERATOR NONCE: the text of `retention_meta` key `removals_epoch_nonce`, or the
+// empty string when the row is absent (the normal state: nothing writes it but the documented operator
+// statement). The DBA runs that statement after a restore the other three inputs cannot see (two
+// promotions on the same timeline number, TRUNCATE RESTART IDENTITY, a snapshot reverted under a
+// stopped primary, a base backup restored without recovery, a data-only restore into the same table,
+// all listed at the declaration in device_inventory_store.hpp); the nonce is a fresh random value, so a
+// bump never repeats an earlier one, even when the restore reverted an earlier bump. The prune and the
+// every-pass repair never touch this row. No parameters, no server restart: it is read per request.
 constexpr const char* kDatabaseEpochSql =
     "SELECT 'e1:' || substr(encode(sha256(convert_to("
     "(SELECT system_identifier FROM pg_control_system())::text || ':' || "
     "substr(pg_walfile_name(pg_current_wal_lsn()), 1, 8) || ':' || "
-    "(to_regclass('device_inventory_store.device_removal')::oid)::text, 'UTF8')), 'hex'), 1, 16)";
+    "(to_regclass('device_inventory_store.device_removal')::oid)::text || ':' || "
+    "coalesce((SELECT value FROM device_inventory_store.retention_meta "
+    "WHERE key = 'removals_epoch_nonce'), ''), 'UTF8')), 'hex'), 1, 16)";
 
 // Read-degrade reason labels (mirror SoftwareInventoryStore / the alert taxonomy).
 constexpr const char* kReasonStoreNotOpen = "store_not_open";

@@ -5497,6 +5497,126 @@ TEST_CASE("database_epoch is a stable e1: token that changes when the removal ta
     CHECK(store.database_epoch() == second);
 }
 
+// The operator epoch bump: the DOCUMENTED statement, byte for byte (docs/user-manual/server-admin.md
+// quotes the same text). The DBA runs it after a restore the epoch cannot see on its own. It is a plain
+// INSERT ... ON CONFLICT on `retention_meta`, run as the table owner; nothing in the server writes it.
+constexpr const char* kOperatorEpochBumpSql =
+    "INSERT INTO device_inventory_store.retention_meta (key, value) VALUES ('removals_epoch_nonce', "
+    "gen_random_uuid()::text) ON CONFLICT (key) DO UPDATE SET value = excluded.value;";
+
+// Kills: a nonce that is not part of the digest (the statement would do nothing and the five restore
+// classes stay undetected), a nonce that is a counter or is reused (a bump after a restore that reverted
+// an earlier bump could repeat a value a consumer already holds), an absent row that is not the empty
+// string (a fresh deployment would need a seed), and an epoch that drifts between bumps.
+TEST_CASE("database_epoch: the documented operator bump changes the epoch, every run changes it again, and "
+          "an absent nonce reads as the empty string",
+          "[pg][device_ci][removals][epoch][epoch-bump]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, device_ci_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 3}};
+    REQUIRE(pool.valid());
+    DeviceInventoryStore store{pool};
+    REQUIRE(store.is_open());
+
+    // A fresh store has no nonce row: that is the normal state, and the epoch is a well-formed token.
+    CHECK_FALSE(meta_text(pool, "removals_epoch_nonce").has_value());
+    const auto base = store.database_epoch();
+    REQUIRE(base.has_value());
+    CHECK(std::regex_match(*base, std::regex("^e1:[0-9a-f]{16}$")));
+
+    // An EXPLICITLY empty nonce is the same input as an absent row: the token does not move.
+    exec_stmt(pool, "INSERT INTO device_inventory_store.retention_meta (key, value) "
+                    "VALUES ('removals_epoch_nonce', '')");
+    CHECK(store.database_epoch() == base);
+    exec_stmt(pool, "DELETE FROM device_inventory_store.retention_meta WHERE key = 'removals_epoch_nonce'");
+    CHECK(store.database_epoch() == base);
+
+    // The documented statement: a new epoch, the same shape, stable between calls and across stores.
+    exec_stmt(pool, kOperatorEpochBumpSql);
+    const auto nonce1 = meta_text(pool, "removals_epoch_nonce");
+    REQUIRE(nonce1.has_value());
+    CHECK(nonce1->size() == 36); // a UUID in text form
+    const auto bumped1 = store.database_epoch();
+    REQUIRE(bumped1.has_value());
+    CHECK(std::regex_match(*bumped1, std::regex("^e1:[0-9a-f]{16}$")));
+    CHECK(*bumped1 != *base);
+    CHECK(store.database_epoch() == bumped1);
+    CHECK(store.database_epoch() == bumped1);
+    {
+        DeviceInventoryStore other{pool};
+        REQUIRE(other.is_open());
+        CHECK(other.database_epoch() == bumped1);
+    }
+
+    // A second run is another random value, so another epoch, never a repeat of an earlier one.
+    exec_stmt(pool, kOperatorEpochBumpSql);
+    const auto nonce2 = meta_text(pool, "removals_epoch_nonce");
+    REQUIRE(nonce2.has_value());
+    CHECK(*nonce2 != *nonce1);
+    const auto bumped2 = store.database_epoch();
+    REQUIRE(bumped2.has_value());
+    CHECK(*bumped2 != *bumped1);
+    CHECK(*bumped2 != *base);
+    CHECK(store.database_epoch() == bumped2);
+    // Exactly one row: the statement upserts, it never accumulates.
+    CHECK(count_rows(pool, "SELECT count(*) FROM device_inventory_store.retention_meta WHERE key = "
+                           "'removals_epoch_nonce'") == 1);
+
+    // A restore that REVERTED the bump (the nonce row back to its earlier value) reverts the epoch too,
+    // and a fresh run of the statement then lands on a value no consumer can have seen.
+    exec_stmt(pool, "UPDATE device_inventory_store.retention_meta SET value = '" + *nonce1 +
+                        "' WHERE key = 'removals_epoch_nonce'");
+    CHECK(store.database_epoch() == bumped1);
+    exec_stmt(pool, kOperatorEpochBumpSql);
+    const auto bumped3 = store.database_epoch();
+    REQUIRE(bumped3.has_value());
+    CHECK(*bumped3 != *bumped1);
+    CHECK(*bumped3 != *bumped2);
+    CHECK(*bumped3 != *base);
+}
+
+// Kills: a bump that disturbs the retention anchors (it would shrink or lose `complete_since`), and a
+// prune or repair pass that deletes or rewrites the nonce (an operator bump would silently vanish).
+TEST_CASE("database_epoch: the operator nonce row is untouched by the prune and the repair, and the bump "
+          "leaves the retention claim and anchors alone",
+          "[pg][device_ci][removals][epoch][epoch-bump][retention]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, device_ci_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 3}};
+    REQUIRE(pool.valid());
+    DeviceInventoryStore store{pool};
+    REQUIRE(store.is_open());
+    constexpr long long kDay = 86400;
+    seed_tombstone(pool, "old", 91 * kDay);
+    seed_tombstone(pool, "fresh", 1 * kDay);
+    CHECK(store.run_retention_prune_removals() == 0); // settles the bootstrap marker (part-6 decline)
+    set_complete_since(pool, db_now_secs(pool) - 100 * kDay);
+
+    const auto others_before = removal_query(
+        pool, "SELECT key, value FROM device_inventory_store.retention_meta "
+              "WHERE key <> 'removals_epoch_nonce' ORDER BY key");
+    REQUIRE_FALSE(others_before.empty());
+    exec_stmt(pool, kOperatorEpochBumpSql);
+    CHECK(removal_query(pool, "SELECT key, value FROM device_inventory_store.retention_meta "
+                              "WHERE key <> 'removals_epoch_nonce' ORDER BY key") == others_before);
+    const auto nonce = meta_text(pool, "removals_epoch_nonce");
+    REQUIRE(nonce.has_value());
+    const auto epoch = store.database_epoch();
+    REQUIRE(epoch.has_value());
+
+    // A pass that deletes (and raises the claim) leaves the nonce and the epoch alone.
+    CHECK(store.run_retention_prune_removals() >= 1);
+    CHECK(tombstone_count(pool, "old") == 0);
+    CHECK(meta_text(pool, "removals_epoch_nonce") == nonce);
+    CHECK(store.database_epoch() == epoch);
+
+    // So does the every-pass repair of a garbled claim.
+    exec_stmt(pool, "UPDATE device_inventory_store.retention_meta SET value = 'garbled' "
+                    "WHERE key = 'removals_complete_since'");
+    CHECK(store.run_retention_prune_removals() >= 0);
+    CHECK(store.removals_complete_since().has_value());
+    CHECK(meta_text(pool, "removals_epoch_nonce") == nonce);
+    CHECK(store.database_epoch() == epoch);
+}
+
 TEST_CASE("database_epoch is nullopt on a closed store, never a token",
           "[device_ci][removals][epoch]") {
     PgPool pool{{.conninfo = "host=127.0.0.1 port=1 connect_timeout=1 dbname=x user=x", .size = 1}};

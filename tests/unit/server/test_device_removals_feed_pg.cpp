@@ -436,6 +436,83 @@ TEST_CASE("removals feed over a real store: every page names the epoch, a wrong 
     CHECK(feed.get(since + "&epoch=" + *after)->status == 200);
 }
 
+// The operator epoch bump, end to end: the documented statement (the exact text docs quote) is the whole
+// action. After it a kept epoch is the terminal 400, a cursor from before it is refused with the same
+// answer even with no epoch parameter, and a first page without an epoch is served and names the new one.
+TEST_CASE("removals feed over a real store: the documented operator epoch bump refuses a kept epoch and a "
+          "fresh first page names the new one",
+          "[pg][removals][route][epoch][epoch-bump]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, removals_feed_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 3}};
+    REQUIRE(pool.valid());
+    DeviceInventoryStore store{pool};
+    REQUIRE(store.is_open());
+    const auto complete_since = pin_complete_since(pool, store);
+    REQUIRE(complete_since);
+    Feed feed(store);
+    for (const char* id : {"a", "b", "c"})
+        REQUIRE(store.delete_agent(id));
+    const std::string since = "?removed_since=" + std::to_string(*complete_since);
+
+    const auto first = feed.get(since + "&limit=2");
+    REQUIRE(first->status == 200);
+    const json d1 = json::parse(first->body)["data"];
+    const std::string epoch = d1["epoch"].get<std::string>();
+    const std::string cursor = d1["next_cursor"].get<std::string>();
+    CHECK(feed.get(since + "&epoch=" + epoch)->status == 200);
+
+    // The DBA runs the documented statement (no server restart, no route).
+    {
+        auto lease = pool.acquire();
+        REQUIRE(lease);
+        REQUIRE(yuzu::server::pg::exec_params(
+                    lease.get(),
+                    "INSERT INTO device_inventory_store.retention_meta (key, value) VALUES "
+                    "('removals_epoch_nonce', gen_random_uuid()::text) ON CONFLICT (key) DO UPDATE SET "
+                    "value = excluded.value;",
+                    std::vector<std::string>{})
+                    .status() == PGRES_COMMAND_OK);
+    }
+    const auto after = store.database_epoch();
+    REQUIRE(after.has_value());
+    CHECK(*after != epoch);
+
+    // The kept epoch is refused, with the shared text and no audit row; so is the old cursor, with no epoch.
+    feed.audit_rows.clear();
+    const auto stale = feed.get(since + "&epoch=" + epoch);
+    CHECK(stale->status == 400);
+    CHECK(json::parse(stale->body)["error"]["message"] == std::string(device_removals_page::kEpochMismatchMessage));
+    const auto old_cursor = feed.get(since + "&limit=2&cursor=" + cursor);
+    CHECK(old_cursor->status == 400);
+    CHECK(json::parse(old_cursor->body)["error"]["message"] ==
+          std::string(device_removals_page::kEpochMismatchMessage));
+    CHECK(feed.audit_rows.empty());
+
+    // A first page without an epoch is served, names the new epoch, and that epoch is accepted.
+    const auto fresh = feed.get(since);
+    REQUIRE(fresh->status == 200);
+    CHECK(json::parse(fresh->body)["data"]["epoch"] == *after);
+    CHECK(feed.get(since + "&epoch=" + *after)->status == 200);
+
+    // Running the statement again is harmless and moves the epoch again (one more re-baseline).
+    {
+        auto lease = pool.acquire();
+        REQUIRE(lease);
+        REQUIRE(yuzu::server::pg::exec_params(
+                    lease.get(),
+                    "INSERT INTO device_inventory_store.retention_meta (key, value) VALUES "
+                    "('removals_epoch_nonce', gen_random_uuid()::text) ON CONFLICT (key) DO UPDATE SET "
+                    "value = excluded.value;",
+                    std::vector<std::string>{})
+                    .status() == PGRES_COMMAND_OK);
+    }
+    const auto again = store.database_epoch();
+    REQUIRE(again.has_value());
+    CHECK(*again != *after);
+    CHECK(feed.get(since + "&epoch=" + *after)->status == 400);
+    CHECK(feed.get(since + "&epoch=" + *again)->status == 200);
+}
+
 TEST_CASE("removals feed over a real store: a failed epoch read is a 503 and nothing is served",
           "[pg][removals][route][epoch][degraded]") {
     YUZU_REQUIRE_PG_DB_TPL(db, removals_feed_tpl);

@@ -291,9 +291,15 @@ public:
     /// base backup (a restore re-run from the same backup, an archive that lacks the earlier history
     /// file, diverged clones or a split-brain promotion: the system identifier, timeline and table
     /// OID are equal, so the epoch repeats while the data differs), or (5) `TRUNCATE ... RESTART
-    /// IDENTITY` on the removal table (the epoch is unchanged and `seq` rewinds). Those are covered
-    /// only by the consumers' generic "full walk after any restore" backstop. Computed on every
-    /// call and stored nowhere. `std::nullopt` on a closed store, a lease timeout, a query error, a
+    /// IDENTITY` on the removal table (the epoch is unchanged and `seq` rewinds). Those five are NOT
+    /// detected automatically: they are closed only when the operator runs the documented epoch bump
+    /// after the restore, a SQL statement that stores a fresh random nonce under `retention_meta` key
+    /// `removals_epoch_nonce` (a fourth input to the digest; an absent row reads as the empty string):
+    ///   INSERT INTO device_inventory_store.retention_meta (key, value) VALUES
+    ///   ('removals_epoch_nonce', gen_random_uuid()::text) ON CONFLICT (key) DO UPDATE SET value =
+    ///   excluded.value;
+    /// Until the operator runs it they are covered only by the consumers' generic "full walk after
+    /// any restore" backstop. Computed on every call and stored nowhere. `std::nullopt` on a closed store, a lease timeout, a query error, a
     /// standby (the WAL function raises there) or a missing table, NEVER a guess.
     [[nodiscard]] std::optional<std::string> database_epoch();
 

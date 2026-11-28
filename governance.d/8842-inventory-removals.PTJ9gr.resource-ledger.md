@@ -1,7 +1,7 @@
 # Resource Ledger: the device removals feed (migration v7, tombstone write, read, prune, REST route and MCP twin)
 
 Range reviewed: `origin/dev..HEAD` of `feat/inventory-removals-feed` (store and v7, docs, route and MCP twin, the PR 1 test flake fix, and
-governance fix rounds 1, 2 and 3, the owner-ordered round 4 (the restore epoch and the defensive claim row) and the final fix round 5 (the claim regex, the epoch recovery text, the documented cannot-detect list). Companion to the
+governance fix rounds 1, 2 and 3, the owner-ordered round 4 (the restore epoch and the defensive claim row), the final fix round 5 (the claim regex, the epoch recovery text, the documented cannot-detect list) and the owner-ordered round 6 (the operator epoch bump nonce). Companion to the
 `8842-inventory-removals.*.jsonl` fragment. This file is the corrected ledger: it lists the callback closures, the route handler lambda,
 the function-local samplers and the guard's two in-transaction statements.
 
@@ -37,6 +37,13 @@ counter, the sampled WARN); and every consumer re-baselining at once after a fai
 
 No new fd, HANDLE, SOCKET, `FILE*`, SQLite object, OpenSSL object, BCrypt handle, allocated C string, mapped library, temp path, subprocess or
 thread, and no raw cast or manual cleanup.
+
+**Round 6 (the operator epoch bump).** No new lease, closure, thread or resource: the nonce is one more scalar subquery inside the EXISTING
+`database_epoch` statement (`kDatabaseEpochSql`, a compile-time constant), so it is read on the same pooled lease as before, in the same
+statement and the same transaction-free single read; no new `DegradeSampler`, no new callback context and no new closure. The nonce row is
+written only by the documented operator SQL statement, run by a DBA outside the server; the server holds no writer for it (the prune and the
+every-pass repair do not touch it). The new test cases take their own `PgPool` and lease from it with the RAII lease, and run the documented
+statement from a string literal.
 
 ## Test code
 
