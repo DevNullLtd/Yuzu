@@ -20,6 +20,6 @@ New C++ resources, all RAII or borrowed:
 
 ## Sanitizer coverage needed
 
-- TSan on the `[interleave]` cases (the only threaded tests: the `got`/`err` read after `join` ordering) and on concurrent `AccessReviewGrantOwner::read_all_checked()` calls (`RefusalLogThrottle` mutex and `MetricsRegistry::counter` are never driven concurrently in tests). NOT run.
+- TSan on the `[interleave]` cases (the only threaded tests: the `got`/`err` read after `join` ordering): RUN at 5646fdfe06 (`[grant_owner]` 7 cases, `[settings][access_review]` 12, `[6969]` 51, real Postgres, 0 ThreadSanitizer reports). Only project code was instrumented: the instrumented vcpkg tree was months stale (httplib 0.37.1 against the 0.59.0 the server needs), so the build used the current uninstrumented dependency tree. Races inside third-party library code are not checked. Concurrent `AccessReviewGrantOwner::read_all_checked()` calls (`RefusalLogThrottle` mutex, `MetricsRegistry::counter`) are still never driven concurrently in tests: NOT run.
 - ASan: a cheap confirm of the move-heavy model code and `PgResult` lifetimes. NOT run.
 - Shutdown mid-export under a sanitizer build (chaos CH-9): NOT run.
