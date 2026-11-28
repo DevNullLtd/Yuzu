@@ -2785,10 +2785,10 @@ static const ToolDef kTools[] = {
      "hash_unavailable:<cause> marker; an unprivileged Linux agent cannot read other users' images, "
      "and Linux kernel threads have no executable link even for a privileged agent. Every answer has "
      "'notes' (at most 16 of 256 bytes; notes_omitted counts the rest): device lines that are not data "
-     "rows, such as an error line, thermal unavailable, a battery not present or an OS placeholder. "
+     "rows, such as an error line, a battery not present or an OS placeholder. "
      "'result_status' grades the plugin's answer (undeclared, ok, constrained, unavailable, "
-     "permission_denied, least to most severe): with empty rows, constrained or unavailable means the "
-     "read failed, not that nothing is there. No data row is count 0 for hw_drivers, battery, "
+     "permission_denied, least to most severe): with empty rows, constrained, unavailable or "
+     "permission_denied means the read failed, not that nothing is there. No data row is count 0 for hw_drivers, battery, "
      "thermal, smart and volumes (device_error if no line at all), device_error for the rest. Audit: "
      "the 'requested' row (device.live.<kind>) is written before anything is sent and is FAIL "
      "CLOSED while the audit store is on: if it cannot be stored nothing is sent. With audit off the "
@@ -2816,7 +2816,7 @@ static const ToolDef kTools[] = {
      R"j(},"required":["agent_id","kind"],"additionalProperties":false})j",
      R"j({"type":"object","properties":{"agent_id":{"type":"string"},)j"
      R"j("kind":{"type":"string","enum":["uptime","processes","disk","hw_disks","hw_memory","hw_processors","hw_drivers","battery","thermal","smart","volumes"]},)j"
-     R"j("result_status":{"type":"string","enum":["undeclared","ok","constrained","unavailable","permission_denied"],"description":"The plugin's own typed status for its answer, the worst over the rows read, least to most severe in enum order. Not an outcome: unavailable or constrained with empty rows means the read failed or covered part, not an empty device."},)j"
+     R"j("result_status":{"type":"string","enum":["undeclared","ok","constrained","unavailable","permission_denied"],"description":"The plugin's own typed status for its answer, the worst over the rows read, least to most severe in enum order. Not an outcome: constrained, unavailable or permission_denied with empty rows means the read failed or covered part, not an empty device."},)j"
      R"j("uptime_display":{"type":"string"},"uptime_seconds":{"type":"integer"},)j"
      R"j("processes":{"type":"array","maxItems":1000,"items":{"type":"object","properties":{)j"
      R"j("pid":{"type":"integer"},"name":{"type":"string"},"sha256":{"type":"string"},"path":{"type":"string"}},)j"
@@ -22250,7 +22250,7 @@ McpServer::HandlerFn McpServer::build_handler(
             }
 
             // ── get_device_live (#2146, api-parity PR B): the MCP twin of POST
-            // /api/v1/dex/devices/{id}/live, one device's LIVE uptime or process list. ──────────
+            // /api/v1/dex/devices/{id}/live, one device's LIVE read of any of the eleven kinds of the kind table. ──────────
             //
             // Registry row: the Read pair GuaranteedState:Read (the route's first gate), so the
             // generic C8 gate classifies it; THIS branch enforces. It decides both scoped pairs

@@ -151,11 +151,14 @@ struct LiveKind {
     /// True for a kind whose plugin action can run longer than the 25 s poll (its own budget is
     /// larger), so a retry is a fresh command that executes for real while the first may still be
     /// working. The retry hints (mcp_retry.hpp `live_kind_class`) price a slow kind at that
-    /// budget instead of the quick-kind price. Today only `processes` is marked: its plugin budget
-    /// is 120 s. No other kind is marked because none has been timed; the Windows WMI reads of the
-    /// hardware and disk_actions plugins go through the shared bounded-query helper whose default
-    /// whole-enumeration deadline is 60 s (agents/shared/wmi_bounded.hpp), above the poll, so a
-    /// measured slow kind is a one-line change here and every retry hint follows.
+    /// budget instead of the quick-kind price. Today `processes` and `process_tree` are marked: both
+    /// run under the processes plugin's 120 s action budget. No other kind is marked because none
+    /// has been timed. The Windows WMI hardware reads go through the shared bounded-query helper
+    /// whose default whole-enumeration deadline is 60 s (agents/shared/wmi_bounded.hpp), above the
+    /// poll. The Windows smart and volumes reads (disk_actions) have NO deadline at all
+    /// (DeviceIoControl and FindFirstVolumeW; see the banner in disk_actions_win.cpp), so they are
+    /// unmeasured and unbounded, not "bounded at 60 s". A measured slow kind is a one-line change
+    /// here and every retry hint follows.
     bool slow{false};
     /// MCP only: the most `rows` (and `raw_rows`) one answer carries; more are cut and the answer
     /// is flagged `truncated`. The output schema's `maxItems` mirror these values (a test pins

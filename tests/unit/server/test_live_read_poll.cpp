@@ -112,7 +112,7 @@ TEST_CASE("reduce_rows: the typed plugin status is the worst over the rows read"
     SECTION("each wire value maps to its token") {
         for (const auto& [wire, expected] : std::vector<std::pair<int, S>>{
                  {0, S::kUndeclared}, {1, S::kOk}, {2, S::kUnavailable},
-                 {3, S::kPermissionDenied}, {4, S::kConstrained}, {7, S::kUndeclared}, {-3, S::kUndeclared}}) {
+                 {3, S::kPermissionDenied}, {4, S::kConstrained}, {7, S::kConstrained}, {-3, S::kConstrained}}) {
             CAPTURE(wire);
             const std::vector<StoredResponse> rows{typed(1, 1, wire)};
             CHECK(live::reduce_rows(rows, "agent-1").result_status == expected);
@@ -718,6 +718,25 @@ TEST_CASE("poll_live_output: output past the cap decides at once, without waitin
         const auto out = live::poll_live_output(read, "agent-1", fast_limits(3), no_sleep);
         CHECK(out.outcome == live::LiveOutcome::kIncomplete);
     }
+}
+
+// The over-size PARTIAL branch decides the answer before any terminal row arrives; the worst typed
+// status over the rows read must ride with it, not be left at undeclared.
+TEST_CASE("poll_live_output: an over-size partial answer still carries the typed plugin status",
+          "[live][poll][status]") {
+    const std::string big = "aaaa\nbbbb\ncccc\n"; // 15 bytes, over the 12-byte cap below
+    auto limits = fast_limits();
+    limits.max_output_bytes = 12;
+    limits.over_cap = live::OverCapPolicy::kTruncateAtNewline;
+    const auto read = [&]() -> Rows {
+        auto chunk = row(1, 1, 0, big); // status 0: running, so no terminal row has arrived
+        chunk.plugin_result_status = 2; // unavailable
+        return std::vector<StoredResponse>{chunk};
+    };
+    const auto out = live::poll_live_output(read, "agent-1", limits, no_sleep);
+    CHECK(out.outcome == live::LiveOutcome::kOk);
+    CHECK(out.truncated);
+    CHECK(out.result_status == live::LiveResultStatus::kUnavailable);
 }
 
 TEST_CASE("poll_live_output: a read the store cut (its head is missing) is over the cap", "[live][poll]") {
@@ -1593,7 +1612,7 @@ TEST_CASE("live_read_incomplete_retry_ms: processes is priced at its run budget,
     CHECK(mcp::live_read_incomplete_retry_ms("processes") == mcp::live_read_timeout_retry_ms("processes"));
 }
 
-TEST_CASE("live_kind_class: processes is the one slow kind served, every other kind is quick and all three hints follow the class",
+TEST_CASE("live_kind_class: processes is the one slow kind served (process_tree is slow but not served), every other kind is quick and all three hints follow the class",
           "[live][retry][2146]") {
     namespace mcp = yuzu::server::mcp;
     CHECK(mcp::live_kind_class("processes") == mcp::LiveKindClass::kSlow);
@@ -1611,7 +1630,7 @@ TEST_CASE("live_kind_class: processes is the one slow kind served, every other k
 }
 
 // The class is DERIVED from the kind table's `slow` flag, never typed twice: for every table row the
-// class follows the flag, and the three hints follow the class. Today exactly one row is slow.
+// class follows the flag, and the three hints follow the class. Today exactly two rows are slow.
 TEST_CASE("live_kind_class: the class is the kind table's slow flag, for every table row",
           "[live][retry][2146]") {
     namespace mcp = yuzu::server::mcp;
@@ -1633,10 +1652,11 @@ TEST_CASE("live_kind_class: the class is the kind table's slow flag, for every t
         if (lk->slow)
             slow.insert(token);
     }
-    // No C1 kind other than `processes` is marked slow: none has been timed (the Windows WMI reads
-    // can run up to 60 s, above the 25 s poll, but no per-kind timing exists). Marking one is a
-    // recorded decision that changes this set.
-    CHECK(slow == std::set<std::string>{"processes"});
+    // Only the two kinds under the processes plugin's 120 s action budget are marked slow. No other
+    // kind has been timed: the Windows WMI hardware reads can run up to 60 s (above the 25 s poll)
+    // and the Windows smart and volumes reads have no deadline at all, so those are unmeasured and
+    // unbounded, not "bounded". Marking one is a recorded decision that changes this set.
+    CHECK(slow == std::set<std::string>{"processes", "process_tree"});
     // A token that is not a table row is quick, whatever it looks like.
     for (const char* k : {"", "Processes", "processes ", "unknown", "hw_"}) {
         CAPTURE(k);

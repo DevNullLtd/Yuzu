@@ -14,7 +14,8 @@ namespace yuzu::server::live {
 namespace {
 using json = nlohmann::ordered_json; // insertion order: the REST key order is part of the wire shape
 
-/// `notes` (bounded) and, when some were left out, `notes_omitted`.
+/// `notes` (bounded) and, when some were left out, `notes_omitted`. Each note is at most
+/// kLiveNoteMaxBytes for valid UTF-8; for invalid input the note can be 1 to 3 bytes shorter.
 void put_notes(json& o, const std::vector<std::string>& lines) {
     json notes = json::array();
     const std::size_t kept = std::min(lines.size(), kLiveMaxNotes);
@@ -98,7 +99,8 @@ LiveResultJson render_generic(const LiveKind& lk, const std::string& token, cons
     r.count = data.size();
     // A kind where no data row is normal is still empty when the device wrote nothing at all:
     // every plugin leg writes at least one line (a data row, a sentinel or a status row), so a
-    // terminal success with no line did not answer the question.
+    // terminal success with no line did not answer the question. "No line" means no line is left
+    // after the empty lines are dropped; a whitespace-only line is a line.
     const bool no_lines = g.rows.empty() && g.raw_rows.empty();
     r.empty = data.empty() && (!lk.empty_is_normal || no_lines);
     finish(r, o);

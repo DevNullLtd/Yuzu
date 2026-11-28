@@ -12383,6 +12383,22 @@ TEST_CASE("MCP get_device_live: the served description states the lease limits t
     CHECK(description.find("'result_status' grades the plugin's answer (undeclared, ok, constrained, "
                            "unavailable, permission_denied, least to most severe)") !=
           std::string::npos);
+    // The "empty rows mean the read failed" sentence names EVERY status that says so, in the order of
+    // the closed vocabulary (undeclared and ok are the two that do not): permission_denied included.
+    {
+        namespace live = yuzu::server::live;
+        std::string failed;
+        std::vector<std::string> names;
+        for (const auto st : live::kAllLiveResultStatuses)
+            if (st != live::LiveResultStatus::kUndeclared && st != live::LiveResultStatus::kOk)
+                names.emplace_back(live::to_token(st));
+        REQUIRE(names.size() >= 2);
+        for (std::size_t i = 0; i < names.size(); ++i)
+            failed += (i == 0 ? "" : (i + 1 == names.size() ? " or " : ", ")) + names[i];
+        CHECK(description.find("with empty rows, " + failed +
+                               " means the read failed, not that nothing is there") !=
+              std::string::npos);
+    }
     CHECK(description.find("are the start of what was read") != std::string::npos);
     CHECK(description.find("already the newest stored output") != std::string::npos);
     CHECK(description.find("may not be a prefix of the full answer") != std::string::npos);
@@ -12548,6 +12564,12 @@ TEST_CASE("MCP get_device_live: the served schemas pin the kind enum to the REST
         status_tokens.emplace_back(yuzu::server::live::to_token(v));
     CHECK(status_enum == status_tokens);
     CHECK(out["properties"]["result_status"]["type"] == "string");
+    // Its description names every status that says "the read failed" (all but undeclared and ok).
+    {
+        const auto d = out["properties"]["result_status"]["description"].get<std::string>();
+        CHECK(d.find("constrained, unavailable or permission_denied with empty rows means the read failed") !=
+              std::string::npos);
+    }
     // Annotations: honest labels. The call dispatches a command to the device and stores the
     // result, so it is neither read-only nor idempotent; it only adds rows (not destructive); the
     // target is a managed device (not open-world, like execute_instruction).

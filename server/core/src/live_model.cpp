@@ -38,8 +38,13 @@ const std::vector<KindEntry>& kind_table() {
         processes.slow = true;
         add("processes", std::move(processes));
         // tree + hash; joins live connections by pid (Windows)
-        add("process_tree", LiveKind{"processes", "list_tree", "Processes",
-                                     "device.live.process_tree", "network_diag", "connections"});
+        LiveKind process_tree{"processes", "list_tree", "Processes", "device.live.process_tree",
+                              "network_diag", "connections"};
+        // list_tree hashes every image under the same 120 s kActionBudget as list_hashed
+        // (processes_plugin.cpp do_list_tree). It is not served on REST or MCP today, so the flag
+        // changes no hint yet; it keeps the table honest for the day it is.
+        process_tree.slow = true;
+        add("process_tree", std::move(process_tree));
         add("services", LiveKind{"services", "list", "Services", "device.live.services"});
         add("users", LiveKind{"users", "logged_on", "Logged-in users", "device.live.users"});
         add("netconfig", LiveKind{"network_config", "ip_addresses", "Adapters & IP",
@@ -283,18 +288,20 @@ namespace {
 /// The first `max_fields` cells of a generic row. `escaped` splits on an unescaped pipe and
 /// unescapes each cell (the same split as `split_all_pipes`); otherwise every pipe separates. The
 /// split stops at `max_fields`, so a line made of pipes builds at most that many strings, and the
-/// vector holds no spare capacity beyond the reservation.
+/// vector holds no spare capacity beyond the reservation. As in `pipe_fields`, `max_fields` 0 means
+/// unbounded (callers pass columns + 1, which is at least 1).
 std::vector<std::string> split_cells(const std::string& line, bool escaped, std::size_t max_fields) {
     if (!escaped)
         return pipe_fields(line, max_fields);
     std::vector<std::string> cells;
-    cells.reserve(max_fields);
+    if (max_fields != 0)
+        cells.reserve(max_fields);
     std::size_t pos = 0;
     while (true) {
         const auto p = find_unescaped_pipe(line, pos);
         cells.push_back(unescape_pipes(
             line.substr(pos, p == std::string::npos ? std::string::npos : p - pos)));
-        if (p == std::string::npos || cells.size() >= max_fields)
+        if (p == std::string::npos || (max_fields != 0 && cells.size() >= max_fields))
             break;
         pos = p + 1;
     }

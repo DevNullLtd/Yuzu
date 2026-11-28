@@ -268,8 +268,11 @@ static_assert(kAllLiveResultStatuses.size() ==
               "kAllLiveResultStatuses must list every LiveResultStatus enumerator");
 
 /// The stored wire value (agent.proto `PluginResultStatus`: 0 undeclared, 1 ok, 2 unavailable,
-/// 3 permission_denied, 4 constrained) as this vocabulary. A value outside the declared range is
-/// `kUndeclared`, never kept raw. Note that the wire order is NOT the severity order.
+/// 3 permission_denied, 4 constrained) as this vocabulary. A value outside the declared range
+/// (including a negative one, or a status a newer agent adds) is `kConstrained`, never kept raw
+/// and never the least severe value: a status this server cannot read could not be graded
+/// complete, and reading it as `kUndeclared` would let a possibly failed read look unremarkable.
+/// Note that the wire order is NOT the severity order.
 [[nodiscard]] constexpr LiveResultStatus live_result_status_from_wire(int wire) noexcept {
     switch (wire) {
     case 1:
@@ -278,10 +281,11 @@ static_assert(kAllLiveResultStatuses.size() ==
         return LiveResultStatus::kUnavailable;
     case 3:
         return LiveResultStatus::kPermissionDenied;
-    case 4:
-        return LiveResultStatus::kConstrained;
-    default:
+    case 0:
         return LiveResultStatus::kUndeclared;
+    case 4:
+    default:
+        return LiveResultStatus::kConstrained;
     }
 }
 

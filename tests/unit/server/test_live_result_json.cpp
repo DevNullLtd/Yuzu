@@ -500,9 +500,10 @@ TEST_CASE("LiveResultStatus: the wire values map to the closed vocabulary and th
     CHECK(live::live_result_status_from_wire(2) == S::kUnavailable);
     CHECK(live::live_result_status_from_wire(3) == S::kPermissionDenied);
     CHECK(live::live_result_status_from_wire(4) == S::kConstrained);
-    // A value outside the declared range is undeclared, never kept raw.
-    for (const int v : {-1, 5, 99, 1 << 20})
-        CHECK(live::live_result_status_from_wire(v) == S::kUndeclared);
+    // A value outside the declared range (a negative one, or a status a newer agent adds) reads as
+    // constrained: it could not be graded complete, so it never reads as the least severe value.
+    for (const int v : {-3, -1, 5, 7, 99, 1 << 20})
+        CHECK(live::live_result_status_from_wire(v) == S::kConstrained);
     // Least to most severe: undeclared < ok < constrained < unavailable < permission_denied.
     CHECK(live::kAllLiveResultStatuses ==
           std::array<S, 5>{S::kUndeclared, S::kOk, S::kConstrained, S::kUnavailable, S::kPermissionDenied});

@@ -16,8 +16,8 @@
 /// worst over the response rows read (live_outcome.hpp `LiveResultStatus`: undeclared, ok,
 /// constrained, unavailable or permission_denied, least to most severe). It is the plugin's
 /// grading, not an outcome: a read that answered stays a 200 whatever it says, and a caller that
-/// treats an empty `rows` as "nothing there" must read it first (an `unavailable` or `constrained`
-/// answer with no rows is "could not read", not "none"). `undeclared` means no row carried one. A generic kind is one whose
+/// treats an empty `rows` as "nothing there" must read it first (a `constrained`, `unavailable` or
+/// `permission_denied` answer with no rows is "could not read", not "none"). `undeclared` means no row carried one. A generic kind is one whose
 /// table row declares `columns` (the physical-kit kinds); every cell is the device's text.
 ///
 /// `notes` versus `raw_rows` (the rule):

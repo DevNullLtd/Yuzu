@@ -780,6 +780,16 @@ TEST_CASE("live kind table: the OpenAPI kind enums and the empty-answer sentence
         statuses.emplace_back(live::to_token(s));
     CHECK(enum_of(result.at("properties").at("result_status")) == statuses);
     CHECK(result.at("required") == nlohmann::json::array({"kind", "result_status"}));
+    // The "empty rows mean the read failed" wording names every status that says so (all but
+    // undeclared and ok), in the order of the vocabulary: permission_denied included.
+    std::string failed_statuses;
+    for (std::size_t i = 2; i < statuses.size(); ++i)
+        failed_statuses += (i == 2 ? "" : (i + 1 == statuses.size() ? " or " : ", ")) + statuses[i];
+    CHECK(result.at("properties").at("result_status").at("description").get<std::string>().find(
+              failed_statuses + " with empty rows means the read failed") != std::string::npos);
+    CHECK(post.at("description").get<std::string>().find("a " + failed_statuses +
+                                                         " answer with empty rows is a read that failed") !=
+          std::string::npos);
     // The operation says which kinds answer 200 with no data row: exactly the table's set.
     const std::string description = post.at("description").get<std::string>();
     const std::string lead = "For ";

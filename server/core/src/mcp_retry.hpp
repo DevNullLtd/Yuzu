@@ -19,11 +19,14 @@
 /// Several constants below share a numeric value with a neighbour. That is
 /// coincidental historical pricing, not derivation — each comment says so
 /// explicitly so a future re-tuning of one does not silently drag the other.
-
-#include "live_model.hpp" // live::kind_is_slow: the kind table's `slow` flag (pure, no store)
+///
+/// The live-read helpers below call `live::kind_is_slow`, so a target that
+/// includes this header needs live_model.cpp at link time.
 
 #include <cstdint>
 #include <string_view>
+
+#include "live_model.hpp" // live::kind_is_slow: the kind table's `slow` flag (pure, no store)
 
 namespace yuzu::server::mcp {
 
