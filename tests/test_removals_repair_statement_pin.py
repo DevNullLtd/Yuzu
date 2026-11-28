@@ -14,6 +14,7 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 RECORD = ROOT / "docs/security-reviews/device-removals-feed-2026-11.md"
 TEST = ROOT / "tests/unit/server/test_device_inventory_store.cpp"
+STORE = ROOT / "server/core/src/device_inventory_store.cpp"
 RUNBOOK = ROOT / "docs/user-manual/server-admin.md"
 
 DOC_RE = re.compile(r"`(UPDATE device_inventory_store\.retention_meta SET value = [^`]*removals_complete_since'?)`")
@@ -60,6 +61,21 @@ def main() -> int:
         if re.search(r"-\s*300", s):
             print(f"{label} statement subtracts 300 s (decision 15(g))")
             bad += 1
+    # The every-pass MERGE printed in decision 15 equals the source constant (whitespace-normalised).
+    m = re.search(r"constexpr const char\* kRemovalsRepairClaimSql =\s*((?:\"(?:[^\"\\\\]|\\\\.)*\"\s*)+);",
+                  STORE.read_text(encoding="utf-8"))
+    if not m:
+        print("kRemovalsRepairClaimSql not found in device_inventory_store.cpp")
+        return 1
+    src_sql = "".join(re.findall(r"\"((?:[^\"\\\\]|\\\\.)*)\"", m.group(1)))
+    rec = re.search(r"one `(MERGE INTO device_inventory_store\.retention_meta[^`]*)`", doc)
+    if not rec:
+        print("the every-pass MERGE is not printed in the review record")
+        return 1
+    norm = lambda t: re.sub(r"\s+", " ", t).strip()
+    if norm(rec.group(1)) != norm(src_sql):
+        print(f"review record MERGE differs from the source constant:\n  doc : {norm(rec.group(1))}\n  src : {norm(src_sql)}")
+        bad += 1
     # Every residual id the record cites must be a defined table row (a deleted row once left three
     # dangling citations).
     defined = set(re.findall(r"^\| (DEVREM-[A-Z0-9-]+) \|", doc, re.M))

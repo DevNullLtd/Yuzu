@@ -6077,6 +6077,7 @@ TEST_CASE("a repaired removals claim is never below a tombstone a pass already d
         // With the old INSERT .. ON CONFLICT .. WHERE this is "canceling statement due to lock timeout".
         REQUIRE(res.status() == PGRES_COMMAND_OK);
         CHECK(std::string(PQcmdTuples(res.get())) == "0"); // a valid row: nothing changed
+        (void)yuzu::server::pg::exec_params(other.get(), "RESET lock_timeout", std::vector<std::string>{});
     }
     SECTION("the production text of the automatic repair writes the clock, floored at the pass reading") {
         // The guard binds `$1` = the pass's own reading. Run the PRODUCTION statement with a chosen
@@ -6084,15 +6085,17 @@ TEST_CASE("a repaired removals claim is never below a tombstone a pass already d
         // text would write the stale reading), a reading ahead of the clock is the floor, and a valid
         // row is left alone. The transaction section above covers `clock_timestamp()` vs `now()`.
         const std::string sql = DeviceInventoryStore::removals_repair_claim_sql();
-        const auto run = [&](long long reading) {
+        const auto run = [&](long long reading, const char* changed_rows) {
             auto lease = pool.acquire();
             REQUIRE(lease);
-            REQUIRE(yuzu::server::pg::exec_params(lease.get(), sql.c_str(),
-                                                  std::vector<std::string>{std::to_string(reading)})
-                        .status() == PGRES_COMMAND_OK);
+            auto res = yuzu::server::pg::exec_params(lease.get(), sql.c_str(),
+                                                     std::vector<std::string>{std::to_string(reading)});
+            REQUIRE(res.status() == PGRES_COMMAND_OK);
+            // The guard logs this count as `every_pass_changed` (its repair warning line).
+            CHECK(std::string(PQcmdTuples(res.get())) == changed_rows);
         };
         exec_stmt(pool, "DELETE FROM device_inventory_store.retention_meta WHERE key = 'removals_complete_since'");
-        run(db_now_secs(pool) - 1000);
+        run(db_now_secs(pool) - 1000, "1"); // a missing row is inserted: the command tag counts it
         auto claim = store.removals_complete_since();
         REQUIRE(claim.has_value());
         CHECK(*claim >= db_now_secs(pool) - 5);
@@ -6101,13 +6104,13 @@ TEST_CASE("a repaired removals claim is never below a tombstone a pass already d
         exec_stmt(pool, "UPDATE device_inventory_store.retention_meta SET value = 'garbled' "
                         "WHERE key = 'removals_complete_since'");
         const long long ahead = db_now_secs(pool) + 1000;
-        run(ahead);
+        run(ahead, "1"); // a damaged row is updated: the command tag counts it
         claim = store.removals_complete_since();
         REQUIRE(claim.has_value());
         CHECK(*claim == ahead);
 
         set_complete_since(pool, 1'700'000'000);
-        run(db_now_secs(pool));
+        run(db_now_secs(pool), "0"); // a valid row is left alone
         claim = store.removals_complete_since();
         REQUIRE(claim.has_value());
         CHECK(*claim == 1'700'000'000);
@@ -6125,6 +6128,55 @@ TEST_CASE("a repaired removals claim is never below a tombstone a pass already d
 
 // A clock-anomaly decline (a large forward step of the pass reading) leaves the claim exactly as it
 // was, garbled or not.
+// The residual `DEVREM-CLAIM-ROW-LOCK` pinned as designed: the raise of the completeness claim is part
+// of the delete's own transaction and writes the row, so an operator transaction left open on that row
+// makes a pass that deletes tombstones fail WHOLE after the pool's lock timeout (delete and claim
+// undone together, nothing lost), and the next pass after the operator's transaction ends deletes.
+TEST_CASE("run_retention_prune_removals: an operator transaction on the claim row fails a deleting pass whole "
+          "and loses nothing",
+          "[pg][device_ci][removals][retention][defensive][claim-row-lock]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, device_ci_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4, .lock_timeout_ms = 1500}};
+    REQUIRE(pool.valid());
+    DeviceInventoryStore store{pool};
+    REQUIRE(store.is_open());
+    constexpr long long kDay = 86400;
+    seed_tombstone(pool, "old", 91 * kDay);
+    seed_tombstone(pool, "fresh", 1 * kDay);
+    set_complete_since(pool, kOldClaim);
+    CHECK(store.run_retention_prune_removals() == 0); // the part-6 decline settles the bootstrap marker
+
+    {
+        auto holder = pool.acquire();
+        REQUIRE(holder);
+        struct RollbackOnExit {
+            explicit RollbackOnExit(PGconn* c) : conn(c) {}
+            RollbackOnExit(const RollbackOnExit&) = delete;
+            RollbackOnExit& operator=(const RollbackOnExit&) = delete;
+            ~RollbackOnExit() {
+                (void)yuzu::server::pg::exec_params(conn, "ROLLBACK", std::vector<std::string>{});
+            }
+            PGconn* conn;
+        } guard{holder.get()};
+        REQUIRE(yuzu::server::pg::exec_params(holder.get(), "BEGIN", std::vector<std::string>{}).status() ==
+                PGRES_COMMAND_OK);
+        REQUIRE(yuzu::server::pg::exec_params(
+                    holder.get(),
+                    "UPDATE device_inventory_store.retention_meta SET value = value WHERE key = 'removals_complete_since'",
+                    std::vector<std::string>{})
+                    .status() == PGRES_COMMAND_OK);
+        // The deleting pass reaches the raise, waits for the lock, times out and is undone whole.
+        CHECK(store.run_retention_prune_removals() == -1);
+        CHECK(tombstone_count(pool, "old") == 1); // the delete was undone with the claim
+        CHECK(tombstone_count(pool, "fresh") == 1);
+        CHECK(store.removals_complete_since() == std::optional<std::int64_t>{kOldClaim}); // and never moved
+    }
+    // The operator's transaction ended: the next pass deletes the expired row and raises the claim.
+    CHECK(store.run_retention_prune_removals() == 1);
+    CHECK(tombstone_count(pool, "old") == 0);
+    CHECK(store.removals_complete_since().value_or(0) > kOldClaim);
+}
+
 TEST_CASE("run_retention_prune_removals: a clock-step decline leaves even a damaged claim untouched",
           "[pg][device_ci][removals][retention][defensive][every-pass]") {
     YUZU_REQUIRE_PG_DB_TPL(db, device_ci_tpl);

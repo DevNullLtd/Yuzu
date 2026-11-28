@@ -70,10 +70,13 @@ constexpr const char* kRemovalsRaiseClaimSql =
 // steps back mid-pass), because a claim the repair lowers must not sit below the removed_at of a
 // tombstone a committed pass deleted (decision 15(g) of the review record; the first page then waits
 // until the claim is 300 s old, `ReadError::kClaimWarming`). A valid row is left untouched AND
-// UNLOCKED: this is one MERGE whose MATCHED arm acts only on a damaged value, so a healthy row is
-// never locked and an operator's open transaction on it cannot make every hourly pass fail (an
-// INSERT .. ON CONFLICT DO UPDATE .. WHERE locks the existing row even when the WHERE is false;
-// PostgreSQL 15 and later have MERGE, the documented floor is 16). The command tag counts the rows
+// UNLOCKED: this is one MERGE whose MATCHED arm acts only on a damaged value, so this statement
+// never waits on a healthy row (an INSERT .. ON CONFLICT DO UPDATE .. WHERE locks the existing row
+// even when the WHERE is false; PostgreSQL 15 and later have MERGE, the documented floor is 16).
+// It does NOT make the pass immune to an operator's open transaction on the row: the raise
+// (`kRemovalsRaiseClaimSql`) of a pass that deleted tombstones must write the row in the same
+// transaction as the delete, waits up to the pool's lock timeout and then undoes the whole pass
+// (`DEVREM-CLAIM-ROW-LOCK`). The command tag counts the rows
 // inserted or updated, which the guard logs. The regex is matched with `!~` on the text, so a
 // non-numeric value cannot raise a cast error. A repair means the consumers' kept watermarks may
 // predate the claim, so they are refused as too old and run full walks: the honest outcome.
