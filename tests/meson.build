@@ -319,6 +319,7 @@ agent_test_exe = executable(
     'unit/test_net_quality_sampler.cpp',
     'unit/test_dex_linux_proc.cpp',
     'unit/test_dex_macos_perf.cpp',
+    'unit/test_device_load_read.cpp',        # agent core device load reading: test seam, per-signal containment, real read, sysfs battery leg (Linux)
     'unit/test_dex_linux_journal.cpp',
     'unit/test_session_log_fingerprint.cpp', # #8159: session id never logged raw
     'unit/test_dex_linux_kmsg.cpp',
@@ -718,6 +719,7 @@ agent_test_exe = executable(
     'unit/test_file_search_query.cpp',           # file search core: leaf-name pattern + query hash (agents/shared/file_search_query.hpp), portable
     'unit/test_file_search_coverage.cpp',        # file search core: coverage envelope rows (agents/shared/file_search_coverage.hpp), portable
     'unit/test_file_search_governor.cpp',        # file search core: slice governor with injected clock and sleep (agents/shared/file_search_governor.hpp), portable
+    'unit/test_file_search_load.cpp',            # file search core: device load limits, judgement and tracker (agents/shared/file_search_load.hpp), pure
     'unit/test_file_search_resume_contract.cpp', # file search core: walk_ordered + cursor transitions + governor + coverage composed over MemTree (the resume contract), portable
     'unit/test_file_search_volumes.cpp',         # file search plugin: volume plan, units and refused rows, fsv1 cursor and its transition rule (agents/plugins/file_search/src), portable
     'unit/test_file_search_driver.cpp',          # file search plugin: request parsing, in-memory state and the one-slice driver over fakes (MemTree, fake clock, fake runner), portable
