@@ -907,17 +907,17 @@ jobs:
           # --gcov-ignore-parse-errors=negative_hits.warn: tests/unit/test_metrics_perf.cpp
           # runs hot concurrent writer loops that cause gcov's branch counters to race into
           # negative values. gcovr's own error message suggests this flag.
+          # No --branches: gcovr 8.7 removed it (unrecognized argument; the XML and HTML
+          # reports carry branch data without it), as scripts/test/coverage-gate.sh notes.
           gcovr --root . \
             --filter 'server/' --filter 'agents/' --filter 'sdk/' --filter 'tests/' \
             --exclude '.*\.pb\.(h|cc)$' \
-            --branches \
             --gcov-ignore-parse-errors=negative_hits.warn \
             --xml -o build-linux-coverage/coverage.xml
           mkdir -p build-linux-coverage/coverage-html
           gcovr --root . \
             --filter 'server/' --filter 'agents/' --filter 'sdk/' --filter 'tests/' \
             --exclude '.*\.pb\.(h|cc)$' \
-            --branches \
             --gcov-ignore-parse-errors=negative_hits.warn \
             --html --html-details -o build-linux-coverage/coverage-html/index.html
 
