@@ -37,6 +37,7 @@ struct PeLimits {
     std::size_t max_strings_per_table{128};
     std::size_t max_key_units{128};
     std::size_t max_value_units{4096};
+    std::size_t max_translations{64}; // over every VarFileInfo Translation value, in all
 };
 
 struct PeStringTable {
@@ -305,8 +306,11 @@ private:
                 return {};
             if (var.value_len > var.end - var.value_off)
                 return std::unexpected(ParseError::malformed);
-            for (std::size_t at = var.value_off; var.value_len - (at - var.value_off) >= 4; at += 4)
+            for (std::size_t at = var.value_off; var.value_len - (at - var.value_off) >= 4; at += 4) {
+                if (out_.translations.size() >= lim_.max_translations)
+                    return std::unexpected(ParseError::limit_exceeded);
                 out_.translations.emplace_back(u16(at), u16(at + 2));
+            }
             return {};
         });
     }

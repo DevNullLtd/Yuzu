@@ -872,4 +872,94 @@ TEST_CASE("the allow_populated_cloud policy still refuses a junction and a direc
     }
 }
 
+TEST_CASE("open_file_read_at returns a handle that reads a regular file's bytes, with its attributes, size and time",
+          "[confined_fs]") {
+    yuzu::test::TempDir tmp{"yuzu_test_confined_win_fileread_"};
+    write_file(tmp.path / "a.txt", "hello");
+    OpenRootResult opened = open_root(tmp.path);
+    REQUIRE(opened.root.has_value());
+
+    OpenFileResult f = open_file_read_at(opened.root->h_.get(), "a.txt", opened.root->identity());
+    REQUIRE(f.h.valid());
+    CHECK(f.reason == Reason::None);
+    CHECK(f.size == 5);
+    CHECK(f.mtime.has_value());
+    CHECK((f.attributes & FILE_ATTRIBUTE_DIRECTORY) == 0);
+    CHECK(f.reparse_tag == 0);
+    char bytes[8] = {};
+    DWORD got = 0;
+    REQUIRE(ReadFile(f.h.get(), bytes, sizeof(bytes), &got, nullptr) != 0);
+    CHECK(std::string(bytes, got) == "hello");
+}
+
+TEST_CASE("open_file_read_at refuses a directory, a missing name, a name with a separator, a dot-dot name and a wrong volume",
+          "[confined_fs]") {
+    yuzu::test::TempDir tmp{"yuzu_test_confined_win_fileread_refuse_"};
+    std::filesystem::create_directories(tmp.path / "sub");
+    write_file(tmp.path / "a.txt", "hello");
+    OpenRootResult opened = open_root(tmp.path);
+    REQUIRE(opened.root.has_value());
+    const HANDLE root_handle = opened.root->h_.get();
+    const FileIdentity& root_id = opened.root->identity();
+
+    CHECK_FALSE(open_file_read_at(root_handle, "sub", root_id).h.valid()); // the kernel refuses a directory
+    const OpenFileResult missing = open_file_read_at(root_handle, "nope.txt", root_id);
+    CHECK_FALSE(missing.h.valid());
+    CHECK(missing.reason == Reason::OsError);
+    CHECK(open_file_read_at(root_handle, "..", root_id).reason == Reason::InvalidName);
+    CHECK(open_file_read_at(root_handle, "a\\b", root_id).reason == Reason::InvalidName);
+    CHECK(open_file_read_at(root_handle, "a/b", root_id).reason == Reason::InvalidName);
+    CHECK(open_file_read_at(root_handle, "", root_id).reason == Reason::InvalidName);
+    const FileIdentity wrong_id{root_id.volume_serial + 1, root_id.file_index};
+    const OpenFileResult wrong = open_file_read_at(root_handle, "a.txt", wrong_id);
+    CHECK_FALSE(wrong.h.valid());
+    CHECK(wrong.reason == Reason::DeviceBoundary);
+}
+
+TEST_CASE("open_file_read_at opens a symlink leaf as itself: the reparse attribute shows and no target byte is read",
+          "[confined_fs]") {
+    yuzu::test::TempDir tmp{"yuzu_test_confined_win_fileread_link_"};
+    write_file(tmp.path / "target.txt", "hello");
+    // a file symlink needs the unprivileged-create flag (Developer Mode) or a privilege: skipped without
+    if (CreateSymbolicLinkW((tmp.path / "link.txt").c_str(), (tmp.path / "target.txt").c_str(),
+                            SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE) == 0) {
+        WARN("symlink case skipped: the account cannot create a symbolic link");
+        return;
+    }
+    OpenRootResult opened = open_root(tmp.path);
+    REQUIRE(opened.root.has_value());
+
+    OpenFileResult f = open_file_read_at(opened.root->h_.get(), "link.txt", opened.root->identity());
+    REQUIRE(f.h.valid()); // not rejected here: the caller decides from the attributes
+    CHECK((f.attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0);
+    CHECK(f.reparse_tag == IO_REPARSE_TAG_SYMLINK);
+    char bytes[8] = {};
+    DWORD got = 0;
+    const BOOL read_ok = ReadFile(f.h.get(), bytes, sizeof(bytes), &got, nullptr);
+    CHECK_FALSE((read_ok != 0 && std::string(bytes, got) == "hello")); // the target was never opened
+}
+
+TEST_CASE("open_file_read_at asks for the data right and nothing more, and never sends FILE_OPEN_NO_RECALL",
+          "[confined_fs][cloud]") {
+    yuzu::test::TempDir tmp{"yuzu_test_confined_win_fileread_spy_"};
+    write_file(tmp.path / "a.txt", "x");
+    OpenRootResult opened = open_root(tmp.path);
+    REQUIRE(opened.root.has_value());
+
+    const NtCreateFileSpy spy;
+    OpenFileResult data = open_file_read_at(opened.root->h_.get(), "a.txt", opened.root->identity());
+    OpenFileResult attrs = open_file_attributes_at(opened.root->h_.get(), "a.txt", opened.root->identity());
+    REQUIRE(data.h.valid());
+    REQUIRE(attrs.h.valid());
+    REQUIRE(g_seen_opens.size() == 2);
+    CHECK(g_seen_opens[0].access == (FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE));
+    CHECK((g_seen_opens[0].options & kNoRecallOption) == 0);
+    CHECK((g_seen_opens[0].options & kNonDirectoryFileOption) != 0);
+    CHECK((g_seen_opens[0].options & kOpenReparsePointOption) != 0);
+    CHECK((g_seen_opens[0].options & kDirectoryFileOption) == 0);
+    // the attribute-only open is unchanged: no data right
+    CHECK(g_seen_opens[1].access == (FILE_READ_ATTRIBUTES | SYNCHRONIZE));
+    CHECK(g_seen_opens[0].options == g_seen_opens[1].options); // otherwise the same open
+}
+
 #endif // _WIN32

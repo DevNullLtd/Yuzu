@@ -136,6 +136,8 @@ covers the wait for the slot and the call together.
 | `read_vss_snapshots` | `win_vss_snapshots.hpp` | `kVssDeadline` | 15000 ms | `g_vss_slot` | the whole walk, up to 1,024 entries |
 | `read_wts_sessions` | `win_wts_sessions.hpp` | `kWtsSessionsDeadline` | 5000 ms | `g_wts_slot` | the list and its queries, up to 4,096 sessions |
 
+`read_binary_version` (`yuzu::agent`, `binary_version_read.hpp`, constant `kBinaryVersionDeadline`, 2000 ms, slot `g_slot`) is the one portable read: a Linux, macOS and Windows worker that re-opens one file and reads its executable header, one file per call, and waits behind a healthy call inside the same deadline. Its worker owns every descriptor and handle (D3) and sets its own thread environment. The measured worst healthy time that sets the constant is reported in the pull request that adds the function, as D6 requires.
+
 ### D7. Not covered; stays in #3925
 
 - File reads on dead network mounts.

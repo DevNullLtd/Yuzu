@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
 """Tripwire: the file_search plugin's sources spell no call that reads a matched file's bytes, writes,
-syncs or creates a file; and the one-approval cover of a multi-slice read keeps its single production
-caller.
+syncs or creates a file, except the ONE bounded header read behind the version and product filters, which
+is a single agent-core function called once in each OS shell; and the one-approval cover of a multi-slice
+read keeps its single production caller.
 
-PART 1, the plugin sources. "A matched file is opened and never read, and a search never writes a file"
-is the plugin's first catastrophic clause (the plugin does write its output rows, through
-`write_output(`, which is not a file write). A unit test sees the pure request value (`fiemap_request()`),
-not the statement that copies it into the ioctl, and an open flag set is checked for set bits only
-(`O_RDONLY` is 0, so a bit test cannot see a write flag added beside it). Pinned lexically over
-`agents/plugins/file_search/src/**` and `agents/shared/file_search_*` (comments stripped), as EXACT
-spellings, never a `write*` or `read_file*` prefix, so the plugin's own `write_output(` and
-`read_file_extents(` do not count:
+PART 1, the plugin sources. "A matched file is read only when a `version` or `product` filter is present,
+and then only through `read_binary_version(`; a search never writes a file" is the plugin's first
+catastrophic clause (the plugin does write its output rows, through `write_output(`, which is not a file
+write). The read is ONE exported agent-core function (ADR-3008: the worker owns every descriptor and handle,
+re-opens the file itself and returns copied values), so the plugin sources still spell no open-for-read, no
+read and no hash. A unit test sees the pure request value (`fiemap_request()`), not the statement that
+copies it into the ioctl, and an open flag set is checked for set bits only (`O_RDONLY` is 0, so a bit test
+cannot see a write flag added beside it). Pinned lexically over `agents/plugins/file_search/src/**` and
+`agents/shared/file_search_*` (comments stripped), as EXACT spellings, never a `write*` or `read_file*`
+prefix, so the plugin's own `write_output(` and `read_file_extents(` do not count:
 
   - forbidden: `FIEMAP_FLAG_SYNC` (it writes dirty pages back); the open flags `O_RDWR`, `O_WRONLY`,
     `O_CREAT`, `O_TRUNC`, `O_APPEND`; the calls `write`, `pwrite`, `pwrite64`, `writev`, `pwritev`,
@@ -23,7 +26,8 @@ spellings, never a `write*` or `read_file*` prefix, so the plugin's own `write_o
     and set-information calls (`ReadFile`, `WriteFile`, `NtReadFile`, `SetFileInformationByHandle`,
     `DeleteFile`, `MoveFile*`, `MapViewOfFile*`, ...), every path-resolving open (`CreateFile*(`, `NtCreateFile`,
     `NtOpenFile`, `FindFirstFile*`: the plugin opens only through confined_fs), the destructive and bounded-read
-    members of confined_fs (`unlink_at`, `delete_matching`, `read_file_bounded`, `open_no_reparse`), every data
+    members of confined_fs (`unlink_at`, `delete_matching`, `read_file_bounded`, `open_no_reparse`) and its one
+    data-right open (`open_file_read_at`, agent core's alone), every data
     access right (`GENERIC_*`, `FILE_READ_DATA`, `FILE_LIST_DIRECTORY`, the write rights, `MAXIMUM_ALLOWED`, the bare
     `DELETE`, ...), the backup and restore privileges and `FILE_FLAG_BACKUP_SEMANTICS`, the process-wide
     `SetErrorMode(` and the process-wide placeholder compatibility switch `RtlSetProcessPlaceholderCompatibilityMode`
@@ -35,8 +39,17 @@ spellings, never a `write*` or `read_file*` prefix, so the plugin's own `write_o
   - the attribute-only file open of confined_fs (agents/core/src/confined_fs_win.cpp, loaded for this one
     check and never for the forbidden list: the primitive itself opens by path and lists directories)
     requests exactly `FILE_READ_ATTRIBUTES | SYNCHRONIZE`, so a handle the leg holds on a matched file has no
-    data right and can neither read nor hydrate it;
+    data right and can neither read nor hydrate it, and `FILE_READ_DATA` occurs exactly once in that file,
+    in `open_file_read_at`, the one data-right open (its one caller is the agent-core reader below);
   - exactly one `read(` call, the `::read(` of the mount table reader in file_search_posix.cpp;
+  - exactly one `read_binary_version(` call in file_search_posix.cpp, one in file_search_win.cpp and none in
+    any other file in scope (not the driver, not a shared file_search_ header): the one bounded header read
+    is made where a leg reaches a matched file, once per OS shell;
+  - the reader's thread environment (agents/core/src/binary_version_read.cpp, loaded for this check and never
+    for the forbidden list: it opens and reads by design) still holds the capability raise, the populated-cloud
+    directory policy, the exposed cloud-files view and the dataless guard: the worker is a new thread with
+    none of the search worker's per-thread state, and a reader that lost one would read a placeholder or
+    miss a protected file;
   - the extents request is built as `m->fm_flags = want.flags;` and that is the ONLY assignment to
     `fm_flags` in scope (the value is the pure builder's, which is flags 0).
 
@@ -83,14 +96,17 @@ SERVER_INCLUDE = os.path.join("server", "core", "include")
 EXTENTS_LINUX = os.path.join(PLUGIN_SRC, "file_search_extents_linux.cpp")
 POSIX_CPP = os.path.join(PLUGIN_SRC, "file_search_posix.cpp")
 CONFINED_WIN = os.path.join("agents", "core", "src", "confined_fs_win.cpp")
-# Loaded for the required-statement check only, never scanned for the forbidden spellings.
-PIN_ONLY = frozenset({CONFINED_WIN})
+READER_CPP = os.path.join("agents", "core", "src", "binary_version_read.cpp")
+# Loaded for the required-statement checks only, never scanned for the forbidden spellings.
+PIN_ONLY = frozenset({CONFINED_WIN, READER_CPP})
 APPROVAL_HPP = os.path.join(SERVER_SRC, "approval_manager.hpp")
 APPROVAL_CPP = os.path.join(SERVER_SRC, "approval_manager.cpp")
 MCP_CPP = os.path.join(SERVER_SRC, "mcp_server.cpp")
 SRC_HINT = (" (this gate pins that the file_search plugin spells no call that reads a matched file's bytes, "
-            "writes, syncs or creates a file, the forbidden spellings listed in its docstring; if a rule was "
-            "legitimately changed, a content or hash read is a NEW action with its own catalogue row: update "
+            "writes, syncs or creates a file, the forbidden spellings listed in its docstring, and that its one "
+            "bounded header read (read_binary_version(, behind the version and product filters) is called once in "
+            "each OS shell and nowhere else; if a rule was legitimately changed, a read beyond that header read, "
+            "and any hash, is a NEW action with its own catalogue row: update "
             "agents/plugins/file_search/README.md and the routed-concerns file_search row first, then "
             "tests/test_file_search_source_tripwire.py)")
 COVER_HINT = (" (this gate pins the one production caller of ApprovalManager::covers_continuation, the MCP "
@@ -124,16 +140,16 @@ SRC_FORBIDDEN: list[tuple[str, str, str]] = [
     ("sync-call", _ID + r"(?:fsync|fdatasync|syncfs|msync|sync_file_range|sync)\(",
      "a search never forces data to disk"),
     ("positional-read", _ID + r"pread\w*",
-     "a matched file is opened and never read"),
+     "the plugin spells no read of a matched file (read_binary_version( is its one bounded read)"),
     ("mapped-read", _ID + r"mmap\w*",
-     "a matched file is opened and never mapped"),
+     "a matched file is never mapped"),
     ("stream-read", _ID + r"(?:fopen|fdopen|fread|fgets)\(|" + _ID + r"[io]?fstream\b",
-     "a matched file is opened and never read through stdio or a stream"),
+     "a matched file is never read through stdio or a stream"),
     ("vector-read", _ID + r"(?:readv|recv|recvfrom|recvmsg)\(",
-     "a matched file is opened and never read"),
+     "the plugin spells no read of a matched file (read_binary_version( is its one bounded read)"),
     ("bounded-reader", _ID + r"(?:read_open_fd|read_file|read_file_at|read_file_no_follow|read_file_no_follow_at|"
      r"read_file_bounded|open_no_reparse)\b",
-     "the shared bounded readers read a file's bytes: a matched file is opened and never read"),
+     "the shared bounded readers read a file's bytes: the plugin spells no read of a matched file (read_binary_version( is its one bounded read)"),
     ("win-io-call", _ID + r"(?:ReadFile|ReadFileEx|ReadFileScatter|WriteFile|WriteFileEx|WriteFileGather|NtReadFile|"
      r"NtWriteFile|SetFileInformationByHandle|NtSetInformationFile|SetEndOfFile|FlushFileBuffers|DeleteFile[AW]?|"
      r"RemoveDirectory[AW]?|MoveFile\w*|MapViewOfFile\w*|CreateFileMapping\w*)\b",
@@ -142,6 +158,9 @@ SRC_FORBIDDEN: list[tuple[str, str, str]] = [
      "the plugin opens nothing by path: every open goes through confined_fs, parent-handle-relative"),
     ("confined-destructive", _ID + r"(?:unlink_at|delete_matching)\b",
      "the destructive members of confined_fs are never reachable from a search"),
+    ("confined-data-open", _ID + r"open_file_read_at\b",
+     "confined_fs's one data-right open is agent core's alone: the plugin opens a matched file only through the "
+     "attribute-only open and reads it only through read_binary_version("),
     ("data-access-right", _ID + r"(?:GENERIC_READ|GENERIC_WRITE|GENERIC_ALL|GENERIC_EXECUTE|FILE_GENERIC_READ|"
      r"FILE_GENERIC_WRITE|FILE_READ_DATA|FILE_WRITE_DATA|FILE_APPEND_DATA|FILE_LIST_DIRECTORY|FILE_ADD_FILE|"
      r"FILE_WRITE_ATTRIBUTES|FILE_WRITE_EA|FILE_ALL_ACCESS|MAXIMUM_ALLOWED|WRITE_DAC|WRITE_OWNER|DELETE)"
@@ -161,6 +180,9 @@ WIN_CPP = os.path.join(PLUGIN_SRC, "file_search_win.cpp")
 IOCTL_CALL = re.compile(_ID + r"DeviceIoControl\(")
 IOCTL_NAMES = ("FSCTL_GET_EXTERNAL_BACKING", "FSCTL_GET_RETRIEVAL_POINTERS")
 FM_FLAGS_WRITE = re.compile(_ID + r"fm_flags(?:<<|>>|[|&^+\-])?=(?!=)")
+VERSION_READ_CALL = re.compile(_ID + r"read_binary_version\(")
+VERSION_READ_SITES = {POSIX_CPP: 1, WIN_CPP: 1}
+DATA_RIGHT = re.compile(_ID + r"FILE_READ_DATA\b")
 
 # (id, file, a C++ snippet, why). The snippet is canonicalised like the text it is looked for in.
 SRC_REQUIRED: list[tuple[str, str, str, str]] = [
@@ -168,6 +190,16 @@ SRC_REQUIRED: list[tuple[str, str, str, str]] = [
      "the FIEMAP request carries the flags of the pure request builder (flags 0, no sync)"),
     ("attr-only-open", CONFINED_WIN, "nt_open_relative(parent, wide, FILE_READ_ATTRIBUTES | SYNCHRONIZE,",
      "the attribute-only file open asks for FILE_READ_ATTRIBUTES | SYNCHRONIZE and no data right"),
+    # The reader's thread environment: each name is the one use that sets it up.
+    ("reader-cap-raise", READER_CPP, "thread_caps::ScopedCapRaise",
+     "the reader raises the directory-search capability around its opens (the search worker drops it, and the "
+     "reader's thread inherits the dropped set)"),
+    ("reader-cloud-policy", READER_CPP, "ReparseDirs::allow_populated_cloud",
+     "the reader opens each directory under the populated-cloud policy, as the search leg does"),
+    ("reader-placeholder-view", READER_CPP, "win::ScopedExposedPlaceholderView",
+     "the reader's thread shows cloud files as they are, or its handles hide the recall and offline bits it refuses on"),
+    ("reader-dataless-guard", READER_CPP, "shared::DatalessMaterializationOff",
+     "the reader's thread keeps dataless materialisation off, or a read could download a file"),
 ]
 
 
@@ -228,6 +260,15 @@ def source_problems(texts: dict[str, str]) -> list[tuple[str, str]]:
     if writes != [(EXTENTS_LINUX, 1)]:
         found.append(("fm-flags-write", f"expected exactly one assignment to fm_flags, in {EXTENTS_LINUX}; "
                       f"found {writes or 'none'}: the extent request carries no flags{SRC_HINT}"))
+    sites = {path: n for path, text in sorted(texts.items()) if (n := len(VERSION_READ_CALL.findall(text)))}
+    if sites != VERSION_READ_SITES:
+        found.append(("version-read-count", f"expected read_binary_version( exactly once in {POSIX_CPP} and once in "
+                      f"{WIN_CPP} and nowhere else in scope; found {sites or 'none'}: the one bounded header read "
+                      f"is made once per OS shell{SRC_HINT}"))
+    data_rights = len(DATA_RIGHT.findall(pins.get(CONFINED_WIN, "")))
+    if data_rights != 1:
+        found.append(("data-right-count", f"{CONFINED_WIN} names FILE_READ_DATA {data_rights} time(s); it must name it "
+                      f"exactly once, in open_file_read_at, the one data-right open{SRC_HINT}"))
     for rid, path, snippet, why in SRC_REQUIRED:
         text = pins.get(path)
         if text is None:
@@ -402,6 +443,8 @@ def selftest() -> int:
                           ("win-path-open", "HANDLE h = FindFirstFileExW(p, 1, &d, 0, 0, 0);"),
                           ("confined-destructive", "auto r = confined_fs::unlink_at(h, n);"),
                           ("confined-destructive", "auto r = confined_fs::delete_matching(h, rules);"),
+                          ("confined-data-open", "auto r = cfs::open_file_read_at(h, n, id);"),
+                          ("confined-data-open", "auto r = yuzu::agent::confined_fs::open_file_read_at(parent, name, root);"),
                           ("data-access-right", "DWORD a = GENERIC_READ;"),
                           ("data-access-right", "DWORD a = GENERIC_WRITE;"),
                           ("data-access-right", "DWORD a = GENERIC_ALL;"),
@@ -513,6 +556,49 @@ def selftest() -> int:
            "ioctl: FSCTL_SET_EXTERNAL_BACKING beside the two allowed calls was NOT detected")
     expect("win-ioctl" in ioctl_ids({WIN_CPP: two + canonical("auto c = FSCTL_GET_REPARSE_POINT;")}),
            "ioctl: FSCTL_GET_REPARSE_POINT beside the two allowed calls was NOT detected")
+
+    # The one bounded header read: exactly once in each OS shell and nowhere else in scope.
+    def version_ids(replace: dict[str, str]) -> set[str]:
+        return {r for r, _ in source_problems(dict(src, **replace)) if r == "version-read-count"}
+
+    call = canonical("auto v = yuzu::agent::read_binary_version(request, deadline);")
+    expect(version_ids({}) == set(), "version-read-count: the real tree must hold one call in each OS shell")
+    for shell in (POSIX_CPP, WIN_CPP):
+        expect("version-read-count" in version_ids({shell: src[shell] + call}),
+               f"version-read-count: a second read_binary_version( in {shell} was NOT detected")
+        expect("version-read-count" in version_ids({shell: src[shell].replace("read_binary_version(", "read_binary_versions(", 1)}),
+               f"version-read-count: deleting the call in {shell} was NOT detected")
+    expect("version-read-count" in version_ids({driver: src[driver] + call}),
+           "version-read-count: a call in the driver was NOT detected")
+    expect("version-read-count" in version_ids({os.path.join(SHARED, "file_search_query.hpp"): src[os.path.join(SHARED, "file_search_query.hpp")] + call}),
+           "version-read-count: a call in a shared file_search_ header was NOT detected")
+    expect("version-read-count" not in version_ids({driver: src[driver] + canonical("// " + "auto v = read_binary_version(r, d);")}),
+           "version-read-count: a comment spelling the call must not count")
+    expect("version-read-count" not in version_ids({driver: src[driver] + canonical("auto v = read_binary_version_for_test(r, d, f); auto w = my_read_binary_version(r);")}),
+           "version-read-count: the _for_test seam and a longer name must not count as the one read")
+
+    # The one data-right open of confined_fs: FILE_READ_DATA occurs exactly once in confined_fs_win.cpp.
+    confined_text = src.get(CONFINED_WIN, "")
+    expect(len(DATA_RIGHT.findall(confined_text)) == 1, "data-right-count: the real file must name FILE_READ_DATA once (stale gate)")
+    expect("data-right-count" in {r for r, _ in source_problems(dict(src, **{CONFINED_WIN: confined_text + canonical("DWORD a = FILE_READ_DATA;")}))},
+           "data-right-count: a second data right in confined_fs_win.cpp was NOT detected")
+    expect("data-right-count" in {r for r, _ in source_problems(dict(src, **{CONFINED_WIN: confined_text.replace("FILE_READ_DATA", "FILE_READ_ATTRIBUTES", 1)}))},
+           "data-right-count: deleting the one data-right open was NOT detected")
+    expect("data-right-count" not in {r for r, _ in source_problems(dict(src, **{CONFINED_WIN: confined_text + canonical("// FILE_READ_DATA")}))},
+           "data-right-count: a comment must not count")
+    # a widened attribute-only open is still named while the data-right open exists beside it
+    widened = confined_text.replace(canonical("nt_open_relative(parent, wide, FILE_READ_ATTRIBUTES | SYNCHRONIZE,"),
+                                    canonical("nt_open_relative(parent, wide, FILE_READ_ATTRIBUTES | FILE_READ_DATA | SYNCHRONIZE,"), 1)
+    widened_ids = {r for r, _ in source_problems(dict(src, **{CONFINED_WIN: widened}))}
+    expect({"attr-only-open", "data-right-count"} <= widened_ids,
+           f"attr-only-open: widening the attribute-only open beside open_file_read_at was NOT named by both rules: {sorted(widened_ids)}")
+
+    # The reader's thread environment (loaded for the pins only).
+    expect(READER_CPP in src and READER_CPP not in _scope_files(REPO_ROOT),
+           "scope: binary_version_read.cpp must be loaded for its pins and stay outside the scanned scope")
+    expect(source_problems(dict(src, **{READER_CPP: src.get(READER_CPP, "") + canonical(
+        "ssize_t n = ::pread(fd, b, 4, 0); HANDLE h = h2; ReadFile(h, b, 4, &g, &o); DWORD r = FILE_READ_DATA;")})) == [],
+           "scope: reads in binary_version_read.cpp must not count (it is pinned, not scanned)")
 
     # The required statement: deleted, or only mentioned in a comment, is named.
     for rid, path, snippet, _why in SRC_REQUIRED:

@@ -32,8 +32,10 @@
  * returns, even by exception, and that flag is the only way an abandoned worker is ever seen to finish.
  * The slot is released ONLY by the pool thread of the slice that took it, through one RAII guard.
  *
- * ROWS. Matches and their extents rows first, then the coverage block (volume, gap, gaps_dropped,
- * volumes_dropped, coverage rows), the cursor row when one is issued, and last the one `search` trailer. An
+ * ROWS. Matches and their extents rows first (with a version or product filter each match is followed by its
+ * version row, and only a match whose header satisfied every filter is reported at all), then the coverage
+ * block (volume, gap, gaps_dropped, volumes_dropped, coverage rows), the cursor row when one is issued, and
+ * last the one `search` trailer. An
  * invalid or busy answer is the trailer alone. An empty answer is therefore never confusable with a failed
  * or partial one: the trailer says which, and the coverage row says whether it is complete.
  *
@@ -156,6 +158,8 @@ struct WorkInput {
     std::function<std::vector<std::string>(const Unit&)> read_user_roots; // likewise; may be empty
     fsr::Pattern pattern;
     fsr::Kinds kinds{fsr::Kinds::files};
+    std::optional<fsr::VersionFilter> version; // the request's filters: a header is read only when one is set
+    std::string product;                       // lower-cased
     std::string search_root;
     std::string walk_root;
     fsr::Position resume;
@@ -206,6 +210,33 @@ struct DirTally {
     std::size_t matches{0};
     bool capped{false};
 };
+
+/// What one file's header read means for a search that carries a version or product filter.
+enum class VersionVerdict {
+    report,    ///< every filter that is set holds: the file is a match
+    skip,      ///< a clean non-match (a file that is no binary, or declares no or another version or product)
+    unreadable ///< no verdict could be had: a gap, never a silent miss
+};
+
+/// ONE rule for the whole filter. A recognised binary that parsed is judged field by field: each filter that is
+/// set is tested against its own field, and a field the file does not declare fails that filter only. A file that
+/// is no binary is a clean non-match. Anything else, and a read that did not complete, is `unreadable`.
+[[nodiscard]] inline VersionVerdict judge_version(const std::optional<fsr::VersionFilter>& want_version,
+                                                  const std::string& want_product, const VersionFacts& v) {
+    namespace bv = yuzu::shared::binary_version;
+    if (!v.completed)
+        return VersionVerdict::unreadable;
+    if (v.facts.outcome == bv::Outcome::not_binary)
+        return VersionVerdict::skip;
+    if (v.facts.outcome != bv::Outcome::ok)
+        return VersionVerdict::unreadable;
+    if (want_version && (v.facts.version.empty() || !want_version->matches(v.facts.version)))
+        return VersionVerdict::skip;
+    if (!want_product.empty() &&
+        (v.facts.product_name.empty() || fsr::fold_ascii(v.facts.product_name) != want_product))
+        return VersionVerdict::skip;
+    return VersionVerdict::report;
+}
 
 /// The ONE gap rule, for the worker's own list and the pool thread's envelope alike: a gap whose path fits
 /// is kept up to fsr::kMaxGaps; any other is counted in `dropped`, never emitted.
@@ -263,7 +294,8 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
             return listed;
         };
 
-        yuzu::shared::RowByteBudget budget{.max_bytes = kMatchRowBudget}; // the match and extents rows of this slice
+        const bool filtering = in.version.has_value() || !in.product.empty();
+        yuzu::shared::RowByteBudget budget{.max_bytes = kMatchRowBudget}; // the match, extents and version rows of this slice
         std::unordered_map<std::string, DirTally> per_dir;
         const auto add_gap = [&out](std::string path, fsr::GapCause cause) {
             add_bounded_gap(out.gaps, out.gaps_dropped, std::move(path), cause);
@@ -293,7 +325,9 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
                 }
                 return false;
             }
-            ++tally.matches;
+            // With a filter the cap counts REPORTED matches only (counted below, when a row is emitted).
+            if (!filtering)
+                ++tally.matches;
 
             MatchInfo m;
             m.path = full;
@@ -302,30 +336,54 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
             m.scope = is_user_profile_path(full, in.os) || under_user_root(full, user_roots) ? Scope::user
                                                                                                : Scope::system;
             std::string extents_row;
-            if (!is_dir) { // a file is opened for its facts and never read; a directory is never opened
+            std::string version_row;
+            if (!is_dir) { // a file is opened for its facts; it is read only when a filter asks (below)
                 const FileFacts f = leg.facts(dir, e); // the leg owns its extents state, never rewritten here
                 if (f.facts.opened) {
                     m.size = f.facts.size;
                     m.mtime = f.facts.mtime;
                 }
                 extents_row = format_extents_row(m.id, f.extents);
+                // ponytail: the extents above are read before the verdict and wasted on a non-match; asking
+                // the version first (and the extents only for a match) is the upgrade if a filtered walk over
+                // a large tree measures the extra opens.
+                if (filtering) {
+                    const VersionFacts v = leg.version(dir, e, m.id);
+                    switch (judge_version(in.version, in.product, v)) {
+                    case VersionVerdict::skip:
+                        return false;
+                    case VersionVerdict::unreadable:
+                        add_gap(full, fsr::GapCause::version_unreadable);
+                        return false;
+                    case VersionVerdict::report:
+                        break;
+                    }
+                    version_row = format_version_row(m.id, v.facts);
+                }
             }
             std::string row = format_match_row(m);
             if (row.size() > kMaxMatchRowBytes || extents_row.size() > kMaxMatchRowBytes) {
                 add_gap(full, fsr::GapCause::name_too_long); // cannot be reported within the row bound
                 return false;
             }
-            budget.add(row.size() + 1 + (extents_row.empty() ? 0 : extents_row.size() + 1),
-                       extents_row.empty() ? 1 : 2);
+            if (filtering)
+                ++tally.matches;
+            budget.add(row.size() + 1 + (extents_row.empty() ? 0 : extents_row.size() + 1) +
+                           (version_row.empty() ? 0 : version_row.size() + 1),
+                       1 + (extents_row.empty() ? 0 : 1) + (version_row.empty() ? 0 : 1));
             out.rows.push_back(std::move(row));
             if (!extents_row.empty())
                 out.rows.push_back(std::move(extents_row));
+            if (!version_row.empty())
+                out.rows.push_back(std::move(version_row));
             return true;
         };
-        // Full once one more match with its extents might not fit the budget: the walker's second row cap,
-        // so the slice ends BEFORE a row would overflow and never drops one.
+        // Full once one more match with its extents (and, with a filter, its version row) might not fit the
+        // budget: the walker's second row cap, so the slice ends BEFORE a row would overflow and never drops
+        // one. An unfiltered slice reserves exactly what it always has.
+        const std::size_t reserve_rows = filtering ? 3 : 2;
         const std::function<bool()> rows_full = [&] {
-            return !budget.fits(2 * kMaxMatchRowBytes, 0) || (in.stop && in.stop());
+            return !budget.fits(reserve_rows * kMaxMatchRowBytes, 0) || (in.stop && in.stop());
         };
 
         out.walk = ci::walk_ordered(in.walk_root, in.resume, in.walk, ops, gov.deadline(), visit,
@@ -533,6 +591,8 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
                    .read_user_roots = b.read_user_roots,
                    .pattern = req.query.pattern,
                    .kinds = req.query.kinds,
+                   .version = req.query.version,
+                   .product = req.query.product,
                    .search_root = req.query.root,
                    .walk_root = unit.walk_root,
                    .resume = inner.position,

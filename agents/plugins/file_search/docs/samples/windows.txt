@@ -1,4 +1,4 @@
-captured: windows Windows 10.0.26200 x86_64 · bare-metal · 2026-11-23 · interactive user (elevated) · leg-hash d2997fe1071a
+captured: windows Windows 10.0.26200 x86_64 · bare-metal · 2026-11-23 · interactive user (elevated) · leg-hash pending
 == action=search root=C:\yuzu-dev\snr-fs-pr4-win\fixture pattern=yuzu-fs-control-* kinds=both
 match|/C:/yuzu-dev/snr-fs-pr4-win/fixture/level01/level02/level03/level04/level05/level06/level07/level08/level09/level10/level11/yuzu-fs-control-depth12.dat|file|342805ea2805abc4:0036000000077a85|262144|1795471224|system
 extents|342805ea2805abc4:0036000000077a85|ok|1|0:259646955520:262144:-

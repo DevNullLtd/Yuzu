@@ -610,6 +610,25 @@ TEST_CASE("binary_header_pe: every cap is exact", "[binary_header][pe]") {
         p.max_value_units = longest_value - 1;
         want(p, false);
     }
+    SECTION("translations") {
+        PeLimits l;
+        l.max_translations = 1; // the canonical image holds one
+        want(l, true);
+        l.max_translations = 0;
+        want(l, false);
+
+        // #8342: the default cap is 64 over the whole version resource
+        VerSpec v = canonical_spec();
+        v.translations.assign(64, {0x409, 1200});
+        ImageSpec s;
+        s.blob = build_version(v);
+        const auto at_cap = parse(build_image(s).bytes);
+        REQUIRE(at_cap.has_value());
+        CHECK(at_cap->translations.size() == 64);
+        v.translations.push_back({0x407, 1252});
+        s.blob = build_version(v);
+        CHECK(error_of(parse(build_image(s).bytes)) == ParseError::limit_exceeded);
+    }
     SECTION("read budget") {
         const auto r1 = parse(img.bytes, {}, ReadBudget{4ull * 1024 * 1024, 1});
         REQUIRE(!r1.has_value());
