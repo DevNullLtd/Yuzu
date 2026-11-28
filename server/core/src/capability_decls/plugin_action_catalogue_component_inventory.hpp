@@ -7,9 +7,11 @@
 #include "../command_capability.hpp"
 
 /// @file plugin_action_catalogue_component_inventory.hpp
-/// One fragment of the command capability catalogue: `component_inventory`'s four
-/// read-only actions (`agents/plugins/component_inventory/src/component_inventory_plugin.cpp`).
-/// Classified by READING the implementation.
+/// One fragment of the command capability catalogue: the four operator-dispatchable read-only
+/// actions of `component_inventory`
+/// (`agents/plugins/component_inventory/src/component_inventory_plugin.cpp`); the fifth, `sweep`,
+/// is system-reserved and its row is in core_dispatch_capabilities.hpp. Classified by READING the
+/// implementation.
 ///
 /// `scan` is ReadOnly/None: it lists directories and reads bounded, link-free file bytes
 /// (archive directories, two small entries per archive) under fixed machine roots, plus the
