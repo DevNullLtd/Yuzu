@@ -52,7 +52,7 @@ void seed_ci(DeviceInventoryStore& store, const std::string& id) {
     r.manufacturer = "Acme";
     r.model = "M1";
     r.serial = "SN-" + id;
-    r.blob_version = 1; // the older 22-field record: no section rows are needed
+    r.blob_version = 1; // the 22-field (v1) record: no section rows are needed
     r.first_seen = 100;
     r.last_seen = 200;
     r.content_hash = DeviceInventoryStore::canonical_hash(r);

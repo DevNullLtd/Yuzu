@@ -27,5 +27,5 @@ thread, and no raw cast or manual cleanup.
 
 ## Test code
 
-New fixtures use `PgPool` and lease RAII, `YUZU_REQUIRE_PG_DB_TPL` / `_MIGRATION_DB` clones (one database per case), no sleeps, no external paths.
+New fixtures use `PgPool` and lease RAII, `YUZU_REQUIRE_PG_DB_TPL` / `_MIGRATION_DB` clones (one database per case), no thread sleeps (one route case advances the database clock with `pg_sleep`), no external paths.
 `FakeRemovalsStore` is a plain value type; its `during_read` hook is a `std::function` owned by the fixture for the duration of one test.

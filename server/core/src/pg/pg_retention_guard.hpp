@@ -77,8 +77,10 @@
 /// claim raised in a separate statement can run ahead of or behind the delete it
 /// describes. It is never run on a pass that is skipped on the lock, declined, finds
 /// nothing expired or fails before the delete, and a failure of the hook fails the
-/// whole pass (the delete rolls back, `error=true`). Empty (the default) leaves
-/// every other call site's behaviour unchanged.
+/// whole pass (the delete rolls back, `error=true`). The statement MUST reference
+/// `$1`: it is sent with exactly one parameter, so a hook that does not bind it
+/// fails at execution. Empty (the default) leaves every other call site's
+/// behaviour unchanged.
 
 #include "pg_pool.hpp"
 

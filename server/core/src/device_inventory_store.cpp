@@ -398,8 +398,8 @@ const std::string kChangedAtIndexCreateSql =
 // `removals_complete_since`, seeded here with the creation time of the table minus 300 s (the margin
 // a first page's `next_removed_since` carries): before that instant no removal was recorded, so a
 // consumer whose watermark is older must run a full walk, and a first page's watermark is never
-// below the claim, so the claim does not slide. Created when
-// the store is first initialised on an empty database. Every statement is idempotent
+// below the claim, so the claim does not slide. Created when the store is first initialised on an
+// empty database. Every statement is idempotent
 // (IF NOT EXISTS, ON CONFLICT DO NOTHING). Unqualified DDL: the runner sets the search_path.
 // FROZEN once written: its SHA-256 is pinned in test_device_inventory_store.cpp.
 constexpr const char* kMigrationV7Sql =
@@ -1460,10 +1460,25 @@ DeviceInventoryStore::list_device_removals(const DeviceRemovalQuery& q) {
 // guard's transaction, right after the capped delete, from the SAME cutoff the delete used (bound as
 // `$1`) and monotonically (GREATEST). The claim is therefore either the seed or a cutoff whose delete
 // committed in the same transaction: a declined, lock-skipped, nothing-due or failed pass leaves it
-// untouched, and a failing hook rolls the delete back. It cannot be poisoned by a clock step the guard
-// declines. A forward step below the guard's 1-day big-step floor can leave the claim up to a day
-// ahead of true now minus the window; a consumer whose watermark falls in that band gets a refusal and
-// re-baselines, never a short 200. The prune takes no lease beyond the guard's own.
+// untouched, and a failing hook rolls the delete back. The reader returns the stored value as is (no
+// read-time clamp: a clamp would serve short 200s). CLOCK STEP bands, by how far the database clock
+// jumps forward and is then held for the hourly passes:
+//  (i)   a step under 1 day is below the guard's big-step floor and is not flagged: the claim moves
+//        by that step and sits less than 1 day ahead of the true horizon (true now minus the
+//        window); a consumer whose removed_since falls in that band is refused and re-baselines.
+//  (ii)  a step of 1 day or more held for 2 or more hourly passes (3 or more for a step over 90
+//        days: a Step decline, then a Wipe decline, then the repeat drains) moves the claim by the
+//        FULL step.
+//  (iii) a step over 90 days that is then corrected backward leaves the claim in the FUTURE:
+//        removed_since = now is refused as too old and a handed-out watermark max(clock - 300,
+//        claim) is refused as in the future, until real time passes the claim or an operator
+//        repairs the row. No short 200 ever results: the claim is honest about deletes that
+//        happened. Repair (operator action on a clock anomaly): set the value to the database
+//        clock minus 300 s; consumers then run full walks.
+// A missing claim row degrades reads (503) until a deleting pass re-creates it; a non-numeric value
+// fails the hook's ::bigint cast on every hourly pass and rolls the pass back (the delete, the
+// anchor and the facts), so tombstones stop being deleted and reads degrade, visible in logs only.
+// The prune takes no lease beyond the guard's own.
 int DeviceInventoryStore::run_retention_prune_removals() {
     if (!open_)
         return -1;

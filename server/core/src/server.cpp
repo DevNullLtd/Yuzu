@@ -20208,8 +20208,9 @@ private:
                                 device_inventory_store_->run_retention_prune_removals();
                             if (pruned < 0)
                                 spdlog::warn("device removal feed prune did not run (store not "
-                                             "open, its complete_since raise failed, or no "
-                                             "connection/transaction); retrying next hour");
+                                             "open, or the pass failed with nothing deleted "
+                                             "or raised, or no connection/transaction); "
+                                             "retrying next hour");
                             if (pruned != DeviceInventoryStore::kRemovalsPruneCapPerPass)
                                 break;
                         }

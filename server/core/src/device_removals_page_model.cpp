@@ -329,11 +329,11 @@ std::expected<Page, ReadFault> read_page(const Reader& read, const CompleteSince
     if (!rows)
         return std::unexpected(ReadFault{ReadError::kDegraded}); // `slot` is released on this return
 
-    // ORDER: rows, then (first page) the watermark, then `complete_since` LAST. A prune raises
-    // `complete_since` BEFORE it deletes, so a delete this page's rows could have missed has already
-    // raised the claim by the time it is read here: the request is then refused and the rows are
-    // discarded, never served as a short but complete-looking feed. An unwired provider and a failed
-    // read are the same answer: no page, never a guessed value.
+    // ORDER: rows, then (first page) the watermark, then `complete_since` LAST. The prune raises
+    // `complete_since` in the same transaction as its delete, so a delete this page's rows could have
+    // missed has committed together with its claim by the time the claim is read: the request is then
+    // refused and the rows discarded, never served short. An unwired provider and a failed read are
+    // the same answer: no page, never a guessed value.
     std::optional<std::int64_t> next_removed_since;
     if (rq.cursor.empty()) {
         // The watermark is stamped on a FIRST page only; a cursor page never calls the provider (no

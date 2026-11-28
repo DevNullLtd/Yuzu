@@ -370,11 +370,10 @@ void handle_list_device_removals(const ToolCallContext& ctx) {
                                     f.remediation.empty() ? "retry the request" : f.remediation);
             return;
         }
-        // A refusal (a confined caller or a too-old removed_since: both TERMINAL: a confined caller is refused before any store
-        // read, a too-old removed_since after the rows were read and then discarded; or a refused
-        // cursor). The domain verb's `denied` row is written only when the table
-        // says so (a confined caller); a refused argument, a too-old removed_since and a refused
-        // cursor write ONLY the generic row. Both are attempted, none carries a count or a device.
+        // A refusal: a confined caller (refused before any store read), a too-old removed_since
+        // (judged after the rows were read, which are then discarded), or a refused cursor. Only a
+        // confined caller also writes the domain `denied` row; the other two write only the generic
+        // row. Neither row carries a count or a device.
         const bool domain_ok =
             !f.domain_audit_row ||
             yuzu::server::detail::try_persist_audit(

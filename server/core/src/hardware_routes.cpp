@@ -969,8 +969,8 @@ void HardwareRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             gate.scope, deps_.ci_read_slots, device_removals_page::kRestRowBudgetBytes);
         if (!read) {
             // ONE answer per failure, shared with MCP (device_removals_page::describe_read_error): a
-            // confined caller and a too-old removed_since are TERMINAL 400s (a scope-confined caller gets a best-effort `denied` row, a too-old removed_since
-            // none), a
+            // confined caller and a too-old removed_since are TERMINAL 400s (a scope-confined caller
+            // gets a best-effort `denied` row, a too-old removed_since none), a
             // refused cursor is a 400 with no row, a failed store read is a 503 with a retry hint
             // (never an empty page; its domain row is best effort, nothing is served and a row that
             // does not persist still marks the response Sec-Audit-Failed), and a busy cap is a 503
