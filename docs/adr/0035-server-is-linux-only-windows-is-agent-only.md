@@ -490,7 +490,9 @@ is the runner-provisioning path (`deploy/windows/Provision-Windows-Runner.ps1`, 
      not fire). The refusal BRANCH has never fired on a release, by design: a server DLL is never
      planted in a public release. It ran in the Windows rehearsal below, and Docs Lint runs it on
      every change, under pwsh against planted DLLs, with mutants (`tests/test_release_agent_only.py`).
-     The optional CH-2b check (cancel `build-macos` mid-run) was not run. The macOS release job built and
+     The optional #7597 check that cancels `build-macos` mid-run, to confirm every publish job is
+     skipped and "Re-run failed jobs" then completes, was not run: those skip and recovery paths are
+     pinned by tests, not yet proven on a release. The macOS release job built and
      packaged the agent; nothing was rehearsed on macOS (no box). The publish wait is measured:
      all six publish jobs were created at 16:18:09, after the last build finished, and `:latest`
      did not move. If the refusal fails on
@@ -502,7 +504,7 @@ is the runner-provisioning path (`deploy/windows/Provision-Windows-Runner.ps1`, 
      build chain, which was `build-linux` then `build-gateway` (`build-windows` finished 13 min
      before `build-gateway` did);
      the whole run took 68 min, and the six publish jobs queued for up to 20 min on the Big Tam
-     pool, because that day's scheduled Nightly held two of its four runners with its ASan and
+     pool, because that day's scheduled Nightly (run 46158801699) held two of its four runners with its ASan and
      TSan jobs until 16:27 and 16:48. The figures come from one run, with a warm macOS ccache.
    - **Release publish coupling (owner decision, 2026-11-12; wording confirmed by the owner the
      same day; recovery sentence corrected and re-confirmed by the owner the same day).** The three image-publish jobs (`docker-publish`, `docker-publish-chisel`,
