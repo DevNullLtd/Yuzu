@@ -47,6 +47,7 @@ __declspec(allocate(".CRT$XCB"))
 #include "plugin_config_sync.hpp"
 #include "plugin_heartbeat_tags.hpp" // #1567 plugin heartbeat.* KV -> status tags
 #include "local_dispatcher.hpp"
+#include "session_bridge.hpp"     // route_execute: session actions go to the user-session bridge
 #include <wire_utf8.hpp>        // F70: yuzu::shared::scrub_wire_bytes at the plugin-output seam
 #include "ctx_slot.hpp"         // CtxSlot / cancel_ctx_slot (unit-tested, #2182)
 #include "command_frames.hpp"   // make_output_frame / make_final_frame (CommandResponse.action)
@@ -326,6 +327,9 @@ struct CommandContextImpl {
     // cmd.action() itself (command_frames.hpp; proto CommandResponse.action)
     std::string action;
     std::chrono::steady_clock::time_point start_time;
+    // When the host stops waiting for this command (yuzu_ctx_time_left_ms). Set only for a call a
+    // session helper runs; no daemon dispatch has one.
+    std::optional<std::chrono::steady_clock::time_point> deadline{};
     std::atomic<bool> first_output_sent{false};
 
     // Buffered output — flushed once after execute(), or when buffer exceeds threshold
@@ -572,6 +576,38 @@ pb::CommandResponse::PluginResultStatus to_proto_result_status(YuzuResultStatus 
     return pb::CommandResponse::PLUGIN_RESULT_UNDECLARED;
 }
 
+// The ONE caller of a plugin's execute() (tests/test_session_route_wiring_lexical.py). A session
+// action of this OS is never run by the daemon: it goes to the user-session bridge, whose rows and
+// typed result land on the same context as a plugin's own, and without a bridge it answers
+// not_reachable. Pre: ctx is the context execute() would be given. Throws what execute() throws.
+int route_execute(const YuzuPluginDescriptor* descriptor, CommandContextImpl& ctx,
+                  const char* action, const YuzuParam* params, std::size_t param_count,
+                  RouteMode mode, std::string_view origin_command_id) {
+    auto* raw_ctx = reinterpret_cast<YuzuCommandContext*>(&ctx);
+    const std::string_view action_name = action ? action : "";
+    const bool has_window = std::any_of(params, params + param_count, [](const YuzuParam& p) {
+        return p.key && kParamAnswerWindow == p.key;
+    });
+    const RouteKind kind =
+        decide_route(descriptor, action_name, has_window, kHostSessionOs, mode);
+    if (kind == RouteKind::in_process)
+        return descriptor->execute(raw_ctx, action, params, param_count);
+
+    RouteReply reply;
+    if (auto refusal = refusal_for(kind))
+        reply = std::move(*refusal);
+    else if (auto* router = session_router())
+        reply = router->route(
+            {kind, descriptor, action_name, {params, param_count}, origin_command_id});
+    else
+        reply = not_reachable_reply("bridge:no_backend");
+    for (const auto& line : reply.lines)
+        yuzu_ctx_write_output(raw_ctx, line.c_str());
+    yuzu_ctx_set_result_status(raw_ctx, reply.status, reply.completeness,
+                               reply.provenance.empty() ? nullptr : reply.provenance.c_str());
+    return reply.rc;
+}
+
 } // anonymous namespace
 
 // CC-07: derive the "effective" typed status for a finished command — the
@@ -599,13 +635,17 @@ YUZU_EXPORT YuzuResultStatus derive_effective_result_status(YuzuResultStatus rep
 // carries gRPC-typed streaming fields that would force local_dispatcher.cpp
 // to pull in grpcpp; this shim is the narrow boundary that contains that
 // coupling.
-int dispatch_with_capture(const YuzuPluginDescriptor* descriptor, const char* action,
-                          const YuzuParam* params, std::size_t param_count,
-                          std::string* capture_out, bool* truncated_out, std::size_t capture_cap,
-                          YuzuResultStatus* result_status_out,
-                          YuzuResultCompleteness* result_completeness_out,
-                          std::string* result_provenance_out) {
+namespace {
+
+int capture_dispatch(const YuzuPluginDescriptor* descriptor, const char* action,
+                     const YuzuParam* params, std::size_t param_count, std::string* capture_out,
+                     bool* truncated_out, std::size_t capture_cap,
+                     YuzuResultStatus* result_status_out,
+                     YuzuResultCompleteness* result_completeness_out,
+                     std::string* result_provenance_out, RouteMode mode,
+                     std::optional<std::chrono::steady_clock::time_point> deadline) {
     CommandContextImpl ctx_impl{};
+    ctx_impl.deadline = deadline;
     ctx_impl.command_id = "__local_dispatch__";
     ctx_impl.start_time = std::chrono::steady_clock::now();
     ctx_impl.capture = capture_out;
@@ -619,8 +659,7 @@ int dispatch_with_capture(const YuzuPluginDescriptor* descriptor, const char* ac
                   yuzu::agent::LocalDispatcher::kCaptureMaxBytes);
     ctx_impl.capture_max_bytes = capture_cap;
 
-    auto* raw_ctx = reinterpret_cast<YuzuCommandContext*>(&ctx_impl);
-    int rc = descriptor->execute(raw_ctx, action, params, param_count);
+    int rc = route_execute(descriptor, ctx_impl, action, params, param_count, mode, {});
     ctx_impl.flush_output(); // no-op in capture mode
     ctx_impl.apply_output_drop();
     if (ctx_impl.output_dropped.load(std::memory_order_relaxed)) {
@@ -643,6 +682,33 @@ int dispatch_with_capture(const YuzuPluginDescriptor* descriptor, const char* ac
     if (result_provenance_out)
         *result_provenance_out = ctx_impl.result_provenance;
     return rc;
+}
+
+} // namespace
+
+int dispatch_with_capture(const YuzuPluginDescriptor* descriptor, const char* action,
+                          const YuzuParam* params, std::size_t param_count,
+                          std::string* capture_out, bool* truncated_out, std::size_t capture_cap,
+                          YuzuResultStatus* result_status_out,
+                          YuzuResultCompleteness* result_completeness_out,
+                          std::string* result_provenance_out) {
+    return capture_dispatch(descriptor, action, params, param_count, capture_out, truncated_out,
+                            capture_cap, result_status_out, result_completeness_out,
+                            result_provenance_out, RouteMode::daemon, std::nullopt);
+}
+
+// The session helper's dispatch (session_helper.cpp, its only caller): the same capture, run in
+// helper mode so a session action executes here, with the time the daemon still allows the call.
+int dispatch_in_session_helper(const YuzuPluginDescriptor* descriptor, const char* action,
+                               const YuzuParam* params, std::size_t param_count,
+                               std::string* capture_out, bool* truncated_out,
+                               std::size_t capture_cap, YuzuResultStatus* result_status_out,
+                               YuzuResultCompleteness* result_completeness_out,
+                               std::string* result_provenance_out,
+                               std::chrono::steady_clock::time_point deadline) {
+    return capture_dispatch(descriptor, action, params, param_count, capture_out, truncated_out,
+                            capture_cap, result_status_out, result_completeness_out,
+                            result_provenance_out, RouteMode::helper, deadline);
 }
 
 // StandalonePluginContext (local_dispatcher.hpp): the one way a non-daemon
@@ -721,6 +787,17 @@ YUZU_EXPORT void yuzu_ctx_write_output(YuzuCommandContext* ctx, const char* text
 YUZU_EXPORT void yuzu_ctx_report_progress(YuzuCommandContext* ctx, int percent) {
     (void)ctx;
     spdlog::debug("Plugin progress: {}%", percent);
+}
+
+YUZU_EXPORT int64_t yuzu_ctx_time_left_ms(YuzuCommandContext* ctx) {
+    if (!ctx)
+        return -1;
+    const auto* impl = reinterpret_cast<const CommandContextImpl*>(ctx);
+    if (!impl->deadline)
+        return -1;
+    const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+        *impl->deadline - std::chrono::steady_clock::now());
+    return left.count() > 0 ? static_cast<int64_t>(left.count()) : 0;
 }
 
 YUZU_EXPORT void yuzu_ctx_set_result_status(YuzuCommandContext* ctx, YuzuResultStatus status,
@@ -979,6 +1056,8 @@ public:
                           "(allocation failure) and the result was marked constrained",
                           "counter");
         metrics_.describe("yuzu_agent_plugins_loaded", "Number of loaded plugins", "gauge");
+        metrics_.describe(std::string{kBridgeEventsMetric},
+                          "User-session bridge events by kind", "counter");
         metrics_.describe("yuzu_agent_plugin_rejected_total",
                           "Plugins rejected at load time, labeled by reason", "counter");
         metrics_.describe("yuzu_agent_dex_observer_armed",
@@ -1453,6 +1532,8 @@ public:
             // down: a task still queued in the pool would otherwise start against a plugin
             // whose shutdown() has run (only protective commands may start while closing).
             command_pool_closing_.store(true, std::memory_order_release);
+            // Before any plugin shutdown(): release the calls waiting on a session helper.
+            stop_session_bridge();
             // Guardian BEFORE SparkEngine, on EVERY run() exit - not just the
             // externally-triggered Agent::stop() path (handler_ex / the shutdown
             // watcher / the console handler). A run() exit that never went
@@ -1587,6 +1668,9 @@ public:
             startup_failed_ = true;
             return;
         }
+
+        // After the exit guard above, which stops it, and the command pool, whose threads call it.
+        start_session_bridge();
 
         // SparkEngine (ADR-0021 Stage-2, rung 1 — INSTANTIATE + OBSERVE).
         //
@@ -4282,6 +4366,10 @@ public:
                 // the queue, waits for in-flight tasks, and joins all worker threads,
                 // ensuring no task holds a dangling stream pointer.
                 command_pool_closing_.store(true, std::memory_order_release);
+                // On a final stop, first release the command threads waiting on a session helper:
+                // the pool join below waits for them.
+                if (stop_requested_.load(std::memory_order_acquire))
+                    stop_session_bridge();
                 thread_pool_.reset();
 
                 // Stop and join the OTA update thread
@@ -4353,6 +4441,8 @@ public:
                     // No plugin is shut down or unloaded under a detached installed-software
                     // worker (the ScopeExit above makes the same call).
                     drain_detached_collectors_or_exit();
+                    // Before the plugin shutdown loop (a stop requested after the check above).
+                    stop_session_bridge();
                     // Stop the TRIGGER ENGINE before the plugin shutdown loop, for the same
                     // reason the ScopeExit does (:766) — its workers dispatch into plugins_
                     // from their own threads, so shutting plugins down (and clearing the
@@ -4825,7 +4915,6 @@ private:
             .action = cmd.action(),
             .start_time = std::chrono::steady_clock::now(),
         };
-        auto* raw_ctx = reinterpret_cast<YuzuCommandContext*>(&ctx_impl);
 
         // Convert protobuf parameter map -> C ABI YuzuParam array
         // Direct construction: single vector of YuzuParam pointing at proto map
@@ -4850,7 +4939,8 @@ private:
         // doesn't have the same blast radius.
         int rc;
         try {
-            rc = target->execute(raw_ctx, cmd.action().c_str(), params.data(), params.size());
+            rc = route_execute(target, ctx_impl, cmd.action().c_str(), params.data(),
+                               params.size(), RouteMode::daemon, cmd.command_id());
         } catch (const std::exception& e) {
             spdlog::error("Plugin {} action {} threw std::exception: {}", cmd.plugin(),
                           cmd.action(), e.what());
@@ -5067,6 +5157,41 @@ private:
                 spdlog::error("Command {} failed to send dispatch-failure response", command_id);
             } catch (...) {}
         }
+    }
+
+    /// The user-session bridge: session actions run in a helper process in the user's session.
+    /// Built only on a platform with a session backend and with the KV store open; otherwise those
+    /// actions answer not_reachable. A failure to build it never stops the agent.
+    void start_session_bridge() noexcept {
+        try {
+            auto backend = make_platform_session_backend();
+            if (!backend)
+                return;
+            if (!kv_store_) {
+                spdlog::warn("session bridge not started: the agent KV store is unavailable");
+                return;
+            }
+            std::vector<ListedPlugin> listed;
+            for (const auto& handle : plugins_)
+                if (!handle.sha256().empty()) // declares a session entry for this OS
+                    listed.push_back({handle.source_path(), std::string{handle.sha256()}});
+            session_bridge_ = std::make_unique<SessionBridge>(
+                std::move(listed), std::move(backend), *kv_store_, metrics_,
+                +[] { return std::chrono::steady_clock::now(); });
+            set_session_router(session_bridge_.get());
+        } catch (const std::exception& e) {
+            spdlog::error("session bridge not started: {}", e.what());
+        } catch (...) {
+            spdlog::error("session bridge not started");
+        }
+    }
+
+    /// Fails the calls waiting on a helper and ends the helpers. Called on every path before a
+    /// plugin is shut down; safe to call again. The object lives on for any command thread still in
+    /// it (it is declared before thread_pool_).
+    void stop_session_bridge() noexcept {
+        if (session_bridge_)
+            session_bridge_->stop();
     }
 
     // #1420 / #1434 — single quiesce-and-join chokepoint for the three
@@ -5398,6 +5523,9 @@ private:
     std::unique_ptr<ISignalObserver> dex_observer_;
     // Declared BEFORE thread_pool_ (it outlives every pool and is read by the heartbeat thread).
     std::shared_ptr<PoolGauge> pool_gauge_ = std::make_shared<PoolGauge>();
+    // Declared BEFORE thread_pool_: command threads wait inside it (stop_session_bridge() releases
+    // them), so it must outlive every pool. Uses metrics_ and kv_store_, declared above.
+    std::unique_ptr<SessionBridge> session_bridge_;
     std::unique_ptr<ThreadPool> thread_pool_;
     // F3 orphan-exit accounting for mechanism-internal detached workers
     // (#2012/#3840 plan, "F3 orphan-exit accounting - Route A (corrected)").

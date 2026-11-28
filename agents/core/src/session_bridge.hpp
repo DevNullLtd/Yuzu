@@ -1,0 +1,155 @@
+#pragma once
+
+// session_bridge.hpp -- the agent daemon's side of the user-session bridge: the seams to the
+// operating system (SessionBackend, HelperChannel), the router agent.cpp hands session actions to,
+// and the bridge that runs them in one helper process per user session.
+
+#include "session_bridge_route.hpp"
+
+#include <yuzu/agent/kv_store.hpp>
+#include <yuzu/agent/plugin_loader.hpp>
+#include <yuzu/metrics.hpp>
+#include <yuzu/plugin.h>
+
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace yuzu::agent {
+
+/// The bridge's own KvStore namespace (reserved: plugin_loader.hpp).
+inline constexpr std::string_view kBridgeKvNamespace = "__bridge__";
+inline constexpr std::chrono::seconds kHelperIdle{60};   ///< an idle helper exits after this
+inline constexpr std::chrono::seconds kHelloTimeout{10}; ///< for the HelloAck, inside the deadline
+inline constexpr std::chrono::seconds kStopGrace{10};    ///< a run told to stop must end within it
+inline constexpr std::chrono::seconds kHelperSendBound{1}; ///< for a Cancel, or all the Byes
+inline constexpr std::size_t kMaxCallsPerHelper = 4;
+inline constexpr std::size_t kMaxRejectedFrames = 256; ///< one more closes the channel
+
+inline constexpr std::string_view kBridgeEventsMetric = "yuzu_agent_session_bridge_events_total";
+
+/// The closed set of values of the metric's `event` label.
+enum class BridgeEvent {
+    helper_started,
+    start_failed,
+    wrong_session,
+    frame_rejected,
+    row_dropped,
+    call_timeout,
+    store_failed,
+    admission_refused,
+    stream_cancelled,
+    purge_declined,
+    claim_resolved,
+    stop_ignored,
+    reopen_deferred,
+};
+inline constexpr std::string_view kBridgeEventNames[] = {
+    "helper_started",    "start_failed",   "wrong_session",  "frame_rejected", "row_dropped",
+    "call_timeout",      "store_failed",   "admission_refused",
+    "stream_cancelled",  "purge_declined", "claim_resolved", "stop_ignored",
+    "reopen_deferred"};
+
+enum class ChannelStatus { ok, closed, timeout };
+
+struct ChannelRead {
+    ChannelStatus status{ChannelStatus::closed};
+    std::size_t bytes{0};
+};
+
+/// One pipe to one helper. send() writes all of the data; recv() returns at least one byte when ok.
+/// A deadline of time_point::max() means none. One thread may send while another receives. A send()
+/// that finds the helper's end gone returns closed and leaves recv() able to return what the helper
+/// sent before it left. close() is safe from any thread, may be called again, does not block, and
+/// makes a blocked send() or recv() return.
+class YUZU_EXPORT HelperChannel {
+public:
+    virtual ~HelperChannel() = default;
+    /// The session the operating system says the peer is in; nullopt when it cannot say.
+    [[nodiscard]] virtual std::optional<std::uint32_t> peer_session_id() = 0;
+    [[nodiscard]] virtual ChannelStatus send(std::span<const std::byte> data,
+                                        std::chrono::steady_clock::time_point until) = 0;
+    [[nodiscard]] virtual ChannelRead recv(std::span<std::byte> buffer,
+                                        std::chrono::steady_clock::time_point until) = 0;
+    virtual void close() noexcept = 0;
+};
+
+struct StartError {
+    std::string provenance; ///< the target's not_reachable provenance token
+};
+
+/// The operating system's part. Both calls return by `until` and may run on several threads at
+/// once.
+class YUZU_EXPORT SessionBackend {
+public:
+    virtual ~SessionBackend() = default;
+    [[nodiscard]] virtual SessionListing
+    list_sessions(std::chrono::steady_clock::time_point until) = 0;
+    /// Start a helper in the target's session and return the connected pipe to it.
+    [[nodiscard]] virtual std::expected<std::unique_ptr<HelperChannel>, StartError>
+    start_helper(const SessionTarget& target, std::chrono::seconds idle,
+                 std::chrono::steady_clock::time_point until) = 0;
+};
+
+enum class FrameReadError { closed, timeout, bad_length };
+
+/// Read one whole frame (session_bridge_wire.hpp), length prefix included. The announced length is
+/// checked before room is made for the body.
+[[nodiscard]] std::expected<std::string, FrameReadError>
+read_frame(HelperChannel& channel, std::chrono::steady_clock::time_point until);
+
+struct RouteRequest {
+    RouteKind kind{RouteKind::session_call};
+    const YuzuPluginDescriptor* descriptor{nullptr};
+    std::string_view action;
+    std::span<const YuzuParam> params;
+    std::string_view origin_command_id; ///< empty when no server command asked
+};
+
+class YUZU_EXPORT SessionRouter {
+public:
+    virtual ~SessionRouter() = default;
+    [[nodiscard]] virtual RouteReply route(const RouteRequest& request) = 0;
+};
+
+/// The process-wide router the daemon hands session actions to. Null: they answer not_reachable.
+YUZU_EXPORT void set_session_router(SessionRouter* router) noexcept;
+[[nodiscard]] YUZU_EXPORT SessionRouter* session_router() noexcept;
+
+/// This platform's backend, or null when it has none.
+[[nodiscard]] std::unique_ptr<SessionBackend> make_platform_session_backend();
+
+class YUZU_EXPORT SessionBridge final : public SessionRouter {
+public:
+    using SteadyNow = std::chrono::steady_clock::time_point (*)();
+
+    /// `plugins` are the files a helper may load. `store` and `metrics` must outlive the bridge.
+    SessionBridge(std::vector<ListedPlugin> plugins, std::unique_ptr<SessionBackend> backend,
+                  IJournalStore& store, yuzu::MetricsRegistry& metrics, SteadyNow now);
+    ~SessionBridge() override;
+    SessionBridge(const SessionBridge&) = delete;
+    SessionBridge& operator=(const SessionBridge&) = delete;
+
+    [[nodiscard]] RouteReply route(const RouteRequest& request) override;
+
+    /// Say goodbye to every helper, close the channels, fail the pending calls and join the
+    /// bridge's threads; clears the process router if it is this bridge. Safe to call again. A
+    /// route() still running returns not_reachable, so the object must outlive it.
+    void stop() noexcept;
+
+    /// Look at the deadlines again now: the clock has moved.
+    void poke() noexcept;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace yuzu::agent

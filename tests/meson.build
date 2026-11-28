@@ -151,6 +151,36 @@ abi3_fixture_plugin = shared_library(
   install: false,
 )
 
+# ── Test fixture: FROZEN ABI4-layout plugin ──────────────────────────────────
+# The same shape for the layout before the ABI5 append: compiled against the
+# frozen tests/fixtures/abi4/plugin_abi4.h, never yuzu_sdk_dep, so the loader is
+# proved against a descriptor that really ends at action_descriptor_count.
+abi4_frozen_fixture_plugin = shared_library(
+  'abi4_frozen_fixture_plugin',
+  files('fixtures/abi4/abi4_frozen_fixture_plugin.cpp'),
+  name_prefix: '',
+  install: false,
+)
+
+# ── Test fixture: plugin declaring session bridge tables (ABI v5) ────────────
+# The invalid variant is the same source with a session table naming an action it
+# does not list: PluginLoader must refuse it.
+session_fixture_plugin = shared_library(
+  'session_fixture_plugin',
+  files('fixtures/abi5/session_fixture_plugin.cpp'),
+  name_prefix: '',
+  dependencies: [yuzu_sdk_dep, yuzu_agent_core_dep],
+  install: false,
+)
+session_invalid_fixture_plugin = shared_library(
+  'session_invalid_fixture_plugin',
+  files('fixtures/abi5/session_fixture_plugin.cpp'),
+  cpp_args: ['-DYUZU_SESSION_FIXTURE_INVALID'],
+  name_prefix: '',
+  dependencies: [yuzu_sdk_dep, yuzu_agent_core_dep],
+  install: false,
+)
+
 # ── Test fixture: ABI4 plugin that DECLARES capabilities (PR1.1 finding F10) ─
 # Every shipped plugin is still undeclared, so the capability-matrix gate only
 # ever observed the all-undeclared state and proved nothing about how
@@ -412,6 +442,9 @@ agent_test_exe = executable(
                                               # TU on Windows via the file's own #ifndef _WIN32 guard),
                                               # same pattern as test_users_posix_actions.cpp
     'unit/test_interaction_parsers.cpp',
+    'unit/test_session_bridge_wire.cpp',   # user-session bridge: frame codec, helper-row checks against the server's parser, payload budgets
+    'unit/test_session_bridge_route.cpp',  # user-session bridge: pure declaration, routing, targeting and aggregation decisions
+    'unit/test_session_bridge.cpp',        # user-session bridge: the daemon side over a scripted backend and pipe (no process, pipe or file)
     'unit/test_hardware_disks_macos.cpp',
     'unit/test_certificates_macos.cpp',  # A-1.11 (INT-2 handoff): existed unregistered on the branch;
                                           # macos_console_user.hpp already reachable via the agents/shared
@@ -938,6 +971,7 @@ agent_test_exe = executable(
   link_depends: [
                 abi3_fixture_plugin,
                 abi4_declared_fixture_plugin,
+                abi4_frozen_fixture_plugin,
                 agent_actions_plugin_lib,  # #4666 PR-2 W3a: MI-3 loads the real agent_actions plugin by path
                 certificates_plugin_lib,
                 content_dist_plugin_lib,
@@ -965,6 +999,8 @@ agent_test_exe = executable(
                 retired_name_fixture_plugin,
                 sccm_plugin_lib,
                 script_exec_plugin_lib,
+                session_fixture_plugin,
+                session_invalid_fixture_plugin,
                 software_actions_plugin_lib,
                 users_plugin_lib,
                 wifi_plugin_lib,
@@ -1300,7 +1336,7 @@ agent_shard_specs = {
 # firewall_plugin_lib (agents/plugins/firewall/meson.build): the [firewall_quarantine]
 # action-boundary cases load the real plugin by path and FAIL when it is missing under
 # `meson test`, so the shards must build it first.
-agent_shard_deps = [reserved_name_fixture_plugin, invalid_name_fixture_plugin, retired_name_fixture_plugin, abi3_fixture_plugin, abi4_declared_fixture_plugin, firewall_plugin_lib]
+agent_shard_deps = [reserved_name_fixture_plugin, invalid_name_fixture_plugin, retired_name_fixture_plugin, abi3_fixture_plugin, abi4_declared_fixture_plugin, abi4_frozen_fixture_plugin, session_fixture_plugin, session_invalid_fixture_plugin, firewall_plugin_lib]
 # Per-shard meson timeouts. Only shard C is raised (#7135); A and B keep the old single
 # entry's 240s, because only C was measured to need more.
 #

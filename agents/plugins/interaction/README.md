@@ -256,4 +256,5 @@ status|ok
 - Capability rows: `server/core/src/capability_decls/plugin_action_catalogue_d.hpp`
 - Tests: `tests/unit/test_interaction_parsers.cpp`
 - Privilege row: `docs/agent-privilege-model.md` (no row yet)
+- Changelog: `changelog.d/3211-interaction-user-session-bridge.added.md` · `changelog.d/3211-interaction-user-session-bridge.changed.md`
 <!-- END GENERATED -->

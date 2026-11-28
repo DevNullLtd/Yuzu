@@ -88,7 +88,8 @@ enum class KvRename { Renamed, NotFound, Conflict, Error };
 /// checkpoints can run against an in-memory test double instead of real SQLite I/O.
 /// Production always constructs the journal with a real KvStore. A second consumer is
 /// the Guardian boot-epoch claim (guardian_boot_epoch.hpp), which uses only get_entry, set
-/// and pragma_synchronous.
+/// and pragma_synchronous. A third is the user-session bridge (agents/core/src/
+/// session_bridge.hpp), which reads plugin storage values with get_entry.
 ///
 /// Contract every implementation MUST keep - the journal's multi-caller safety
 /// argument (see guardian_lifecycle_journal.hpp's CONCURRENCY block) rests on it:

@@ -1014,7 +1014,10 @@
     "capability_rows": [
       "server/core/src/capability_decls/plugin_action_catalogue_d.hpp"
     ],
-    "changelog": [],
+    "changelog": [
+      "changelog.d/3211-interaction-user-session-bridge.added.md",
+      "changelog.d/3211-interaction-user-session-bridge.changed.md"
+    ],
     "definitions": [
       "content/definitions/interaction.yaml"
     ],

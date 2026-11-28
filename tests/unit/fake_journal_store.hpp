@@ -44,6 +44,7 @@
 #include <atomic>
 #include <cstdint>
 #include <expected>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -103,8 +104,19 @@ public:
         return out;
     }
 
-    [[nodiscard]] std::expected<std::optional<std::string>, yuzu::agent::KvStoreError>
-    get_entry(std::string_view plugin, std::string_view key) override {
+    using ReadResult =
+        std::expected<std::optional<std::string>, yuzu::agent::KvStoreError>;
+
+    /// Test knob, off by default. When set, get_entry() asks it first, outside the store's lock;
+    /// an engaged answer is returned in place of the stored value, so a test can fail, replace or
+    /// hold a read. Set it before the store is shared between threads.
+    std::function<std::optional<ReadResult>(std::string_view plugin, std::string_view key)>
+        on_get_entry;
+
+    [[nodiscard]] ReadResult get_entry(std::string_view plugin, std::string_view key) override {
+        if (on_get_entry)
+            if (auto answer = on_get_entry(plugin, key))
+                return std::move(*answer);
         auto lock = acquire();
         const auto it = plugins_.find(std::string(plugin));
         if (it == plugins_.end())

@@ -15,6 +15,7 @@
 
 #include "plugin.h"
 
+#include <cstdint>
 #include <expected>
 #include <filesystem>
 #include <span>
@@ -73,6 +74,9 @@ public:
 
     void report_progress(int percent) { yuzu_ctx_report_progress(raw_, percent); }
 
+    /** Milliseconds left for this command, or -1 when the host set no deadline (ABI v5+). */
+    [[nodiscard]] int64_t time_left_ms() const noexcept { return yuzu_ctx_time_left_ms(raw_); }
+
     /**
      * Report the CC-07 typed result status for the command currently
      * executing (ABI v4+). Optional — a plugin that never calls this leaves
@@ -89,6 +93,32 @@ public:
 
 private:
     YuzuCommandContext* raw_;
+};
+
+// ── Session collector stream wrapper ──────────────────────────────────────────
+
+/** One run of a session collector (ABI v5+); see the yuzu_stream_* contract in plugin.h. */
+class StreamContext {
+public:
+    explicit StreamContext(YuzuStreamContext* raw) noexcept : raw_{raw} {}
+
+    /** Report one row. False when the host refused it. */
+    bool emit(std::string_view row) {
+        return yuzu_stream_emit(raw_, std::string{row}.c_str()) == 0;
+    }
+
+    [[nodiscard]] bool cancelled() const noexcept { return yuzu_stream_cancelled(raw_) != 0; }
+
+    /** Seconds since the Unix epoch. */
+    [[nodiscard]] int64_t expires_at() const noexcept { return yuzu_stream_expires_at(raw_); }
+
+    /** Set (or, with nullptr, clear) the cancel callback. */
+    bool on_cancel(void (*fn)(void* user), void* user) noexcept {
+        return yuzu_stream_on_cancel(raw_, fn, user) == 0;
+    }
+
+private:
+    YuzuStreamContext* raw_;
 };
 
 // ── Plugin context wrapper ────────────────────────────────────────────────────
@@ -231,6 +261,24 @@ public:
      * array of that length. Non-pure; defaults to 0 (undeclared).
      */
     [[nodiscard]] virtual size_t action_descriptor_count() const noexcept { return 0; }
+
+    /**
+     * Session bridge declarations (ABI v5+): the actions that run in a signed-in user's session,
+     * the collectors they name, and the NULL-terminated storage keys the plugin reads there.
+     * Override a table together with its count. The defaults declare nothing. Every returned
+     * pointer must stay valid for the lifetime of the plugin. See plugin.h.
+     */
+    [[nodiscard]] virtual const YuzuSessionAction* session_actions() const noexcept {
+        return nullptr;
+    }
+    [[nodiscard]] virtual size_t session_action_count() const noexcept { return 0; }
+    [[nodiscard]] virtual const YuzuSessionCollector* session_collectors() const noexcept {
+        return nullptr;
+    }
+    [[nodiscard]] virtual size_t session_collector_count() const noexcept { return 0; }
+    [[nodiscard]] virtual const char* const* session_storage_keys() const noexcept {
+        return nullptr;
+    }
 
     /**
      * Called once after the shared library is loaded.
@@ -478,6 +526,11 @@ private:
         .sdk_version = YUZU_PLUGIN_SDK_VERSION,                                                    \
         .action_descriptors = _yuzu_plugin_instance_.action_descriptors(),                         \
         .action_descriptor_count = _yuzu_plugin_instance_.action_descriptor_count(),               \
+        .session_actions = _yuzu_plugin_instance_.session_actions(),                               \
+        .session_action_count = _yuzu_plugin_instance_.session_action_count(),                     \
+        .session_collectors = _yuzu_plugin_instance_.session_collectors(),                         \
+        .session_collector_count = _yuzu_plugin_instance_.session_collector_count(),               \
+        .session_storage_keys = _yuzu_plugin_instance_.session_storage_keys(),                     \
     };                                                                                             \
                                                                                                    \
     extern "C" YUZU_PLUGIN_API const YuzuPluginDescriptor* yuzu_plugin_descriptor(void) {          \

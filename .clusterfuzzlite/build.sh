@@ -68,6 +68,11 @@ build_target fuzz_file_search_names \
 build_target fuzz_file_search_glob \
   "$SRC_DIR/tests/fuzz/fuzz_file_search_glob.cpp"
 
+# The frame codec takes the typed result enums and stream budgets from the SDK header.
+build_target fuzz_session_bridge_wire \
+  "-I$SRC_DIR/sdk/include" \
+  "$SRC_DIR/tests/fuzz/fuzz_session_bridge_wire.cpp"
+
 # file_search_volumes.hpp includes the shared file_search headers and the walker by bare name, so this
 # harness needs the three include paths tests/fuzz/meson.build gives it.
 build_target fuzz_file_search_volume_cursor \
