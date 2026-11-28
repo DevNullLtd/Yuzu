@@ -206,22 +206,24 @@ posture|macos|kern.bootargs||enabled
 [result_status] OK / FULL
 ```
 
-**Linux** — captured: linux Debian GNU/Linux 13 (trixie) aarch64 · container · 2026-09-23 · euid 0 · leg-hash e678758a486f
+**Linux** — captured: linux Ubuntu 26.04.1 LTS x86_64 · vm · 2026-11-28 · euid 65534 in the host network namespace · leg-hash e678758a486f
 
 ```
 == action=posture
 posture|linux|kernel.randomize_va_space|2|enabled
-posture|linux|kernel.kptr_restrict|0|disabled
-posture|linux|kernel.yama.ptrace_scope|-|absent
-posture|linux|kernel.dmesg_restrict|1|enabled
-posture|linux|kernel.unprivileged_bpf_disabled|0|disabled
-posture|linux|kernel.sysrq|1|disabled
+posture|linux|kernel.kptr_restrict|1|partial
+posture|linux|kernel.yama.ptrace_scope|1|enabled
+posture|linux|kernel.dmesg_restrict|0|disabled
+posture|linux|kernel.unprivileged_bpf_disabled|2|enabled
+posture|linux|kernel.sysrq|176|partial
 posture|linux|fs.protected_hardlinks|1|enabled
 posture|linux|fs.protected_symlinks|1|enabled
-posture|linux|fs.protected_fifos|0|disabled
-posture|linux|fs.protected_regular|0|disabled
+posture|linux|fs.protected_fifos|1|partial
+posture|linux|fs.protected_regular|2|enabled
 posture|linux|fs.suid_dumpable|0|enabled
-[result_status] OK / FULL
+posture|linux|kernel.perf_event_paranoid|2|enabled
+… 12 of 14 rows shown
+[result_status] PERMISSION_DENIED / PARTIAL / net.core.bpf_jit_harden:eacces
 ```
 <!-- END GENERATED -->
 

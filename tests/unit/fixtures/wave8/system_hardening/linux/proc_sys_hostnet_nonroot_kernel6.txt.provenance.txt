@@ -1,0 +1,7 @@
+host: WSL2 Linux host (x86_64)
+os: Linux 6.18.58.1-microsoft-standard-WSL2 (Ubuntu 26.04); kernel major 6, hence the kernel6 file name
+identity: nobody (uid 65534, gid 65534, supplementary groups cleared via setpriv) in the host network namespace
+command: for k in <14 allowlisted keys>; do p=/proc/sys/$(echo $k | tr . /); v=$(cat $p 2>&1) && printf "%s\tok\t%s\n" $k "$v" || printf "%s\terr\t%s\n" $k "$v"; done   (sh cap.sh)
+date: 2026-11-28
+status: REAL CAPTURE. net.core.bpf_jit_harden is registered in this namespace (mode 0600 root) and refused at open() for uid 65534 with EACCES: the real unreadable case. The other 13 keys are world-readable.
+lines: 14 (budget 20)

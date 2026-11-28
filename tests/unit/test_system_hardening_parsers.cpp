@@ -6,6 +6,8 @@
  * nothing here opens /proc, calls sysctlbyname or spawns anything. Fixtures
  * (tests/unit/fixtures/wave8/system_hardening/, each with a .provenance.txt):
  *   linux/proc_sys_debian12.txt             REAL CAPTURE (docker container)
+ *   linux/proc_sys_hostnet_nonroot_kernel6.txt  REAL CAPTURE (uid 65534, host netns)
+ *   linux/proc_sys_private_netns_kernel6.txt    REAL CAPTURE (root, private netns)
  *   macos/sysctl_posture_macos26.txt        REAL CAPTURE (this Mac)
  *   linux/proc_sys_malformed.txt            RECONSTRUCTION (malformed values)
  * Line shape: <key>\t<ok|err>\t<value or the tool's error text>.
@@ -919,6 +921,46 @@ TEST_CASE("system_hardening: REAL CAPTURE docker debian:12 /proc/sys reads",
     CHECK(raw_of(rows, "kernel.yama.ptrace_scope") == "-");
     CHECK_FALSE(acc.any_failure());
     CHECK(acc.reason().empty());
+}
+
+TEST_CASE("system_hardening: REAL CAPTURE uid 65534 in the host netns: bpf_jit_harden unreadable",
+          "[system_hardening][fixture]") {
+    ConstraintAccumulator acc;
+    const auto rows = collect_linux_posture(
+        linux_reader_over(load_fixture("linux", "proc_sys_hostnet_nonroot_kernel6.txt")), acc);
+    REQUIRE(rows.size() == kLinuxAllowlist.size());
+    REQUIRE(rows.size() == 14);
+    using P = PostureState;
+    CHECK(state_of(rows, "kernel.perf_event_paranoid") == P::enabled); // 2
+    CHECK(raw_of(rows, "kernel.perf_event_paranoid") == "2");
+    CHECK(state_of(rows, "kernel.bpf_stats_enabled") == P::unmodelled); // an accounting switch
+    CHECK(raw_of(rows, "kernel.bpf_stats_enabled") == "0");
+    // The refused read: registered here, mode 0600, EACCES at open() for a non-root uid.
+    CHECK(state_of(rows, "net.core.bpf_jit_harden") == P::unreadable);
+    CHECK(raw_of(rows, "net.core.bpf_jit_harden") == "-");
+    CHECK(acc.reason() == "net.core.bpf_jit_harden:eacces");
+    CHECK(any_denied(rows));
+    const auto s = select_status(acc, any_denied(rows));
+    CHECK(s.status == YUZU_RESULT_STATUS_PERMISSION_DENIED);
+    CHECK(s.completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
+    CHECK(s.provenance == "net.core.bpf_jit_harden:eacces");
+}
+
+TEST_CASE("system_hardening: REAL CAPTURE root in a private netns: bpf_jit_harden absent",
+          "[system_hardening][fixture]") {
+    ConstraintAccumulator acc;
+    const auto rows = collect_linux_posture(
+        linux_reader_over(load_fixture("linux", "proc_sys_private_netns_kernel6.txt")), acc);
+    REQUIRE(rows.size() == kLinuxAllowlist.size());
+    // Registered only in the initial network namespace: ENOENT on procfs is `absent`, no token.
+    CHECK(state_of(rows, "net.core.bpf_jit_harden") == PostureState::absent);
+    CHECK(raw_of(rows, "net.core.bpf_jit_harden") == "-");
+    CHECK_FALSE(has_token_for(acc, "net.core.bpf_jit_harden"));
+    CHECK_FALSE(acc.any_failure());
+    CHECK(acc.reason().empty());
+    const auto s = select_status(acc, any_denied(rows));
+    CHECK(s.status == YUZU_RESULT_STATUS_OK);
+    CHECK(s.completeness == YUZU_RESULT_COMPLETENESS_FULL);
 }
 
 TEST_CASE("system_hardening: REAL CAPTURE this Mac's sysctl reads (empty bootargs, kern.nx unknown oid)",

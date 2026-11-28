@@ -1,0 +1,14 @@
+kernel.randomize_va_space	ok	2
+kernel.kptr_restrict	ok	1
+kernel.yama.ptrace_scope	ok	1
+kernel.dmesg_restrict	ok	0
+kernel.unprivileged_bpf_disabled	ok	2
+kernel.sysrq	ok	176
+fs.protected_hardlinks	ok	1
+fs.protected_symlinks	ok	1
+fs.protected_fifos	ok	1
+fs.protected_regular	ok	2
+fs.suid_dumpable	ok	0
+kernel.perf_event_paranoid	ok	2
+net.core.bpf_jit_harden	err	cat: /proc/sys/net/core/bpf_jit_harden: No such file or directory
+kernel.bpf_stats_enabled	ok	0
