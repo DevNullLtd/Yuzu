@@ -487,8 +487,10 @@ is the runner-provisioning path (`deploy/windows/Provision-Windows-Runner.ps1`, 
    - **First release run: v0.16.0-rc1** (2026-11-28, run 46161076715; the first-RC checks are
      recorded in #7597). The Windows "Verify the agent runs from the packaged archive" step
      passed on a clean archive (`yuzu-agent.exe --help` ran with 75 plugin DLLs; the refusal did
-     not fire), so the refusal BRANCH has still run only in the Windows rehearsal below, by
-     design: a server DLL is never planted in a public release. The macOS release job built and
+     not fire). The refusal BRANCH has never fired on a release, by design: a server DLL is never
+     planted in a public release. It ran in the Windows rehearsal below, and Docs Lint runs it on
+     every change, under pwsh against planted DLLs, with mutants (`tests/test_release_agent_only.py`).
+     The optional CH-2b check (cancel `build-macos` mid-run) was not run. The macOS release job built and
      packaged the agent; nothing was rehearsed on macOS (no box). The publish wait is measured:
      all six publish jobs were created at 16:18:09, after the last build finished, and `:latest`
      did not move. If the refusal fails on
@@ -497,9 +499,11 @@ is the runner-provisioning path (`deploy/windows/Provision-Windows-Runner.ps1`, 
      `docker-publish-postgres` all need `build-windows` and `build-macos` (UP-12, pinned in
      `tests/test_release_agent_only.py`), so a failed agent packaging step pushes no versioned
      image. On v0.16.0-rc1 the images started 38 min after the run began, behind the slowest
-     build chain, which was `build-linux` then `build-gateway` (Windows finished 14 min earlier);
+     build chain, which was `build-linux` then `build-gateway` (`build-windows` finished 13 min
+     before `build-gateway` did);
      the whole run took 68 min, and the six publish jobs queued for up to 20 min on the Big Tam
-     pool while one of its runners was offline (#7838).
+     pool, because that day's scheduled Nightly held two of its four runners with its ASan and
+     TSan jobs until 16:27 and 16:48. The figures come from one run, with a warm macOS ccache.
    - **Release publish coupling (owner decision, 2026-11-12; wording confirmed by the owner the
      same day; recovery sentence corrected and re-confirmed by the owner the same day).** The three image-publish jobs (`docker-publish`, `docker-publish-chisel`,
      `docker-publish-postgres`) need all four build jobs (`build-linux`, `build-gateway`,
