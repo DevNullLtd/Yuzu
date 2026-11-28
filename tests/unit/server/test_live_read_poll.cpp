@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -1607,6 +1608,41 @@ TEST_CASE("live_kind_class: processes is the one slow kind served, every other k
     CHECK(mcp::live_read_timeout_retry_ms("processes") == mcp::kLiveReadProcessesTimeoutRetryMs);
     CHECK(mcp::live_read_incomplete_retry_ms("processes") == mcp::kLiveReadProcessesTimeoutRetryMs);
     CHECK(mcp::live_read_store_degraded_retry_ms("processes") == mcp::kLiveReadProcessesTimeoutRetryMs);
+}
+
+// The class is DERIVED from the kind table's `slow` flag, never typed twice: for every table row the
+// class follows the flag, and the three hints follow the class. Today exactly one row is slow.
+TEST_CASE("live_kind_class: the class is the kind table's slow flag, for every table row",
+          "[live][retry][2146]") {
+    namespace mcp = yuzu::server::mcp;
+    namespace live = yuzu::server::live;
+    std::set<std::string> slow;
+    for (const auto& token : live::dashboard_kind_tokens()) {
+        CAPTURE(token);
+        const auto lk = live::resolve_dashboard_kind(token);
+        REQUIRE(lk);
+        CHECK(live::kind_is_slow(token) == lk->slow);
+        CHECK(mcp::live_kind_class(token) ==
+              (lk->slow ? mcp::LiveKindClass::kSlow : mcp::LiveKindClass::kQuick));
+        CHECK(mcp::live_read_timeout_retry_ms(token) ==
+              (lk->slow ? mcp::kLiveReadProcessesTimeoutRetryMs : mcp::kMcpLiveReadDeviceTimeoutRetryMs));
+        CHECK(mcp::live_read_incomplete_retry_ms(token) ==
+              (lk->slow ? mcp::kLiveReadProcessesTimeoutRetryMs : mcp::kLiveReadIncompleteRetryMs));
+        CHECK(mcp::live_read_store_degraded_retry_ms(token) ==
+              (lk->slow ? mcp::kLiveReadProcessesTimeoutRetryMs : mcp::kMcpStoreFaultShortRetryMs));
+        if (lk->slow)
+            slow.insert(token);
+    }
+    // No C1 kind other than `processes` is marked slow: none has been timed (the Windows WMI reads
+    // can run up to 60 s, above the 25 s poll, but no per-kind timing exists). Marking one is a
+    // recorded decision that changes this set.
+    CHECK(slow == std::set<std::string>{"processes"});
+    // A token that is not a table row is quick, whatever it looks like.
+    for (const char* k : {"", "Processes", "processes ", "unknown", "hw_"}) {
+        CAPTURE(k);
+        CHECK_FALSE(live::kind_is_slow(k));
+        CHECK(mcp::live_kind_class(k) == mcp::LiveKindClass::kQuick);
+    }
 }
 
 // S3: the helper the REST and MCP error text goes through. Invalid bytes cannot reach those sites

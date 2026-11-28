@@ -146,6 +146,15 @@ struct LiveKind {
     /// dashboard still renders them as rows. A row is a status row when ALL tests of any one entry
     /// hold (see `is_status_row`).
     std::vector<std::vector<LiveFieldTest>> status_rows;
+    /// True for a kind whose plugin action can run longer than the 25 s poll (its own budget is
+    /// larger), so a retry is a fresh command that executes for real while the first may still be
+    /// working. The retry hints (mcp_retry.hpp `live_kind_class`) price a slow kind at that
+    /// budget instead of the quick-kind price. Today only `processes` is marked: its plugin budget
+    /// is 120 s. No other kind is marked because none has been timed; the Windows WMI reads of the
+    /// hardware and disk_actions plugins go through the shared bounded-query helper whose default
+    /// whole-enumeration deadline is 60 s (agents/shared/wmi_bounded.hpp), above the poll, so a
+    /// measured slow kind is a one-line change here and every retry hint follows.
+    bool slow{false};
     /// MCP only: the most `rows` (and `raw_rows`) one answer carries; more are cut and the answer
     /// is flagged `truncated`. The output schema's `maxItems` mirror these values (a test pins
     /// them). REST has no such cut: it refuses an answer past kMaxLiveRows rows.
@@ -162,6 +171,9 @@ struct LiveKind {
 /// answers 400 on an unresolved kind first (the live run route resolves first too, before
 /// it dispatches). Never call it with an unresolved kind.
 std::optional<LiveKind> resolve_dashboard_kind(const std::string& kind);
+
+/// True when the table row of `token` is flagged `slow`. A token that is not a table row is not slow.
+[[nodiscard]] bool kind_is_slow(std::string_view token);
 
 /// The REST v1 subset: only rows flagged `rest_v1`.
 std::optional<LiveKind> resolve_rest_kind(const std::string& kind);

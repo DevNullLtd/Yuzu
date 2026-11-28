@@ -33,6 +33,9 @@ const std::vector<KindEntry>& kind_table() {
         LiveKind processes{"processes", "list_hashed", "Running processes",
                            "device.live.processes"};
         processes.rest_v1 = true;
+        // list_hashed hashes every running image under the plugin's own 120 s action budget
+        // (kActionBudget in agents/plugins/processes/src/processes_plugin.cpp), above the 25 s poll.
+        processes.slow = true;
         add("processes", std::move(processes));
         // tree + hash; joins live connections by pid (Windows)
         add("process_tree", LiveKind{"processes", "list_tree", "Processes",
@@ -186,6 +189,13 @@ std::optional<LiveKind> resolve_dashboard_kind(const std::string& kind) {
         if (kind == e.token)
             return e.kind;
     return std::nullopt;
+}
+
+bool kind_is_slow(std::string_view token) {
+    for (const auto& e : kind_table())
+        if (token == e.token)
+            return e.kind.slow;
+    return false;
 }
 
 std::optional<LiveKind> resolve_rest_kind(const std::string& kind) {
