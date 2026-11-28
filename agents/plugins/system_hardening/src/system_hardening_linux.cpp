@@ -31,7 +31,7 @@
  * magic but implements only some of the keys; the rest read `absent`).
  *
  * net.core.bpf_jit_harden is registered only in the initial network namespace (a private one
- * reads `absent`) and, on the measured kernel (7.0.12, 2026-11-28), is mode 0600: open() is
+ * reads `absent`) and, on the measured kernels (7.0.12 and 6.18.58.1, 2026-11-28), is mode 0600: open() is
  * refused (EACCES) for a non-root uid and read() is refused (EPERM) for root without
  * CAP_SYS_ADMIN. Either refusal gives the same `<key>:eacces` row and PERMISSION_DENIED.
  */
