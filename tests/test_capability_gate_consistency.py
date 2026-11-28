@@ -150,6 +150,7 @@ FRAGMENT_FILES = [
     "server/core/src/capability_decls/plugin_action_catalogue_update_source_trust.hpp",
     "server/core/src/capability_decls/plugin_action_catalogue_app_control.hpp",
     "server/core/src/capability_decls/plugin_action_catalogue_firmware_posture.hpp",
+    "server/core/src/capability_decls/plugin_action_catalogue_interaction.hpp",
     "server/core/src/capability_decls/plugin_action_catalogue_component_inventory.hpp",
     "server/core/src/capability_decls/plugin_action_catalogue_runtimes.hpp",
     "server/core/src/capability_decls/plugin_action_catalogue_platform_security.hpp",
@@ -262,7 +263,8 @@ FRAGMENT_FILES = [
 # SAM-49 component_inventory python and node: +2 (ReadOnly/None, Inventory:Read, Low, gate None) on top of 255
 # = 257, re-derived by running this test. Both ship enabled: no kill-switch seed.
 # SAM-46 msi_packages.installer_records: +1 (ReadOnly/None, Inventory:Read, Low, gate None) on top of 257 = 258, re-derived by running this test (parse_fragment_gate_rows over FRAGMENT_FILES).
-EXPECTED_TOTAL_ROWS = 258
+# interaction.survey_result and interaction.survey_cancel: +2 (survey_result ReadOnly/None, Infrastructure:Read, gate None; survey_cancel Mutating/Irreversible, Infrastructure:Write, gate None; both StoredRowTier::ForensicsRead) on top of 258 = 260, re-derived by running this test (parse_fragment_gate_rows over FRAGMENT_FILES). The five existing interaction rows moved from fragment d to their own fragment unchanged in count.
+EXPECTED_TOTAL_ROWS = 260
 
 # Decision 1 (#1398 design doc): the ONLY prefixes a content-declared pair
 # with no catalogue row may carry — server-side handlers with no

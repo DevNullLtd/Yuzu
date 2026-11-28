@@ -25,3 +25,16 @@
   screen, and a close that is reported as a decline. It closes when its time is up, when the agent
   withdraws it, or when the user signs out. A survey holds up to 20 questions with up to 32 choices each,
   and an answer is cut at 500 characters (1,024 for an input).
+- **`survey_result` and `survey_cancel` (interaction).** Two new actions, `device.interaction.survey_result` and
+  `device.interaction.survey_cancel`, read and withdraw an answer-later survey. A survey is selected by
+  `stream_id` (the handle its call returned, one per device) or by `survey_command_id` (the command id of
+  the survey's dispatch, which reaches every device it was sent to, so one read or one cancel covers a
+  fleet). A device that holds no such survey answers `state|not_found` and succeeds. `survey_cancel`
+  needs `Infrastructure` Write and no approval; it closes the forms and keeps the answers already
+  collected until the 30-day purge. `session_user` (a single account) and `answer_window_minutes` are now
+  declared parameters of the dialog and survey definitions.
+- **User-session helper in the Windows installer.** The installer and the release zip ship
+  `yuzu-session-helper.exe` (signed with the agent), register the `YuzuSessionHelper` scheduled task
+  after the service (`yuzu-agent --register-session-task`), end any running helper before it replaces
+  files, and remove the task on uninstall. A repository check now refuses a plugin that enters a user's
+  session, takes a user's token or creates a raw Unix-domain socket outside the bridge's own files.

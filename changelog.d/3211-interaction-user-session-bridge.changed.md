@@ -12,3 +12,12 @@
   `status|ok` only when the notification icon was accepted, and `status|error` otherwise. A form that
   reaches its time answers `status|unavailable|dialog timed out`. Do-not-disturb is read from storage on
   every call, so a change made in the agent is seen by a helper that is already running.
+- **Interaction results are served only with `Forensics:Read`.** Every `interaction` action's stored
+  result (the text a user typed, the account that gave it, and the status of a notification or a
+  do-not-disturb change) is withheld from a caller without a global `Forensics:Read`, through the existing
+  Forensics read tier and the existing `response.forensics.read` audit row; there is no new permission.
+  Dispatching a dialog or a survey is unchanged (`Infrastructure` Write, an approval for a
+  non-administrator), so a sender without `Forensics:Read` can send a dialog and reads nothing back; the
+  command id of the sender's own dispatch still selects a survey for `survey_cancel`. The seven
+  `interaction` catalogue rows moved to their own fragment, and the `interaction` definitions of the
+  dialogs and survey gained the `user` and `session` result rows.

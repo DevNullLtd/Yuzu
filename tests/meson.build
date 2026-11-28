@@ -5812,6 +5812,24 @@ test('file_search read tier tripwire selftest',
   timeout: 60,
 )
 
+# A user-session action reaches the bridge through ONE route: execute() is called from one place
+# (route_execute), the helper mode is named in two files, the duplicate-delivery branch replays a
+# stream's handle rows before its terminal answer, the bridge stops before both plugin shutdown
+# loops, and RunEx, LookupAccountName and the pipe process-id call stay out of every other file. The
+# self-test mutates the sources in memory and requires each mutation to be named.
+test('session route wiring lexical',
+  _python3_test,
+  args: [files('test_session_route_wiring_lexical.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+test('session route wiring lexical selftest',
+  _python3_test,
+  args: [files('test_session_route_wiring_lexical.py'), '--selftest'],
+  suite: 'docs',
+  timeout: 60,
+)
+
 # The file_search plugin sources spell no call that reads a matched file's bytes, writes, syncs or creates
 # a file (the pinned spellings are listed in the script's docstring: the FIEMAP sync flag, the write,
 # create, truncate and append open flags, write, sync, stdio, stream, vectored, receive, pread and mmap

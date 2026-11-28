@@ -34,6 +34,7 @@
 #include "capability_decls/plugin_action_catalogue_file_search.hpp"
 #include "capability_decls/plugin_action_catalogue_filesystem_posture.hpp"
 #include "capability_decls/plugin_action_catalogue_firmware_posture.hpp"
+#include "capability_decls/plugin_action_catalogue_interaction.hpp"
 #include "capability_decls/plugin_action_catalogue_local_security_policy.hpp"
 #include "capability_decls/plugin_action_catalogue_mgmt_posture.hpp"
 #include "capability_decls/plugin_action_catalogue_middleware.hpp"
@@ -86,6 +87,7 @@
     ::yuzu::server::capdecls::plugin_action_catalogue_remote_access_audit(),\
     ::yuzu::server::capdecls::plugin_action_catalogue_process_introspect(),\
     ::yuzu::server::capdecls::plugin_action_catalogue_file_search(),\
+    ::yuzu::server::capdecls::plugin_action_catalogue_interaction(),\
     ::yuzu::server::capdecls::plugin_action_catalogue_middleware()
 
 // An overflow of CommandCapabilityRegistry::kMaxSources is otherwise only a boot-time throw, and
