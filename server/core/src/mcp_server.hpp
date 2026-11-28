@@ -11,6 +11,7 @@
 #include "audit_store.hpp"
 #include "auth_routes.hpp" // #4037: ListReadGate — get_guardian_status's require_list_read confinement seam
 #include "authz_gates.hpp" // #3290 Phase 2: authz::FleetReadGate — query_installed_software's real confinement seam
+#include "guardian_push_intent.hpp" // #5718: PushIntentFn -- GuardianPushFn's fourth parameter
 #include "mcp_tool_deps.hpp" // ToolDeps: provider closures a registry handler may reach
 #include "authz_model.hpp" // #1788: VisibleSet — MCP dispatch confinement (in_scope/filter_to_scope)
 #include "ca_routes.hpp" // IssueCodeSigningFn/CodeSigningIssuance (free at yuzu::server scope, unlike
@@ -748,7 +749,13 @@ public:
     /// own null-callback contract: `push_guardian_rules` degrades to ack-only
     /// with `agents:0` rather than failing (dispatch isn't wired — production
     /// always wires this; the unwired path is a test-only affordance).
-    using GuardianPushFn = std::function<int(const std::string& scope, bool full_sync)>;
+    /// The fourth parameter is the #5718 push-intent hook described on
+    /// `RestApiV1::GuardianPushFn`: called once with the resolved target list before the first
+    /// send, and a false return makes the fan-out send nothing and return
+    /// `guardian::kPushAuditRefused`.
+    using GuardianPushFn = std::function<int(const std::string& scope, bool full_sync,
+                                             bool emit_verdicts,
+                                             const guardian::PushIntentFn& on_intent)>;
     void set_guardian_push_fn(GuardianPushFn fn) { guardian_push_fn_ = std::move(fn); }
 
     /// The fleet "Sync now" run behind `sync_hardware_software` - the SAME instance
@@ -956,6 +963,17 @@ public:
     /// (`StreamBudget::try_acquire` does not consult its own closing flag). Unset (the default)
     /// is never draining: a harness that does not wire it. server.cpp wires `draining_`.
     void set_draining_fn(std::function<bool()> fn) { draining_fn_ = std::move(fn); }
+
+    /// The typed per-device scoped gate: the SAME body as `ScopedPermFn` (server.cpp wires the one
+    /// `scoped_gate_fn` lambda it hands the REST routes), returning the refusal class instead of a
+    /// bool. `get_device_live` uses it at its #7110 re-decision only, to tell a withdrawn
+    /// permission from a gate that could not read its authority (a store degrade, which is
+    /// retryable and is not a revocation). Unset (a harness that does not wire it) = the re-decision
+    /// fails closed: `get_device_live` answers a retryable `gate_unreadable` and sends nothing.
+    using ScopedGateFn = std::function<ScopedGateOutcome(
+        const httplib::Request&, httplib::Response&, const std::string& securable_type,
+        const std::string& operation, const std::string& agent_id)>;
+    void set_scoped_gate_fn(ScopedGateFn fn) { scoped_gate_fn_ = std::move(fn); }
 
     /// The wait before the single retry of an indeterminate per-step credential check in an
     /// `execute_workflow` run. Unset (the production default) is `kReauthorizeRetryDelay`; set
@@ -1544,6 +1562,7 @@ private:
     WorkflowRunFn workflow_run_fn_;                          // see set_workflow_run_fn
     WorkflowIdempotencyLookupFn workflow_idempotency_lookup_fn_; // see set_workflow_idempotency_lookup_fn
     std::function<bool()> draining_fn_;                      // see set_draining_fn
+    ScopedGateFn scoped_gate_fn_;                            // see set_scoped_gate_fn
     std::function<std::optional<std::string>(std::string_view)> workflow_digest_fn_; // see set_workflow_digest_fn
     std::optional<std::chrono::milliseconds> workflow_reauthorize_retry_delay_; // see set_workflow_reauthorize_retry_delay
     StreamRevalidateFn workflow_revalidate_fn_;              // see set_workflow_revalidate_fn

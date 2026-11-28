@@ -498,3 +498,14 @@ TEST_CASE("ScopeEngine: from_result_set evaluates membership via resolver",
     auto non_member = make_resolver(non_member_attrs);
     CHECK_FALSE(evaluate(*expr, non_member));
 }
+
+// #5718: the push routes treat an EMPTY scope as fleet-wide and nothing else. A whitespace-only scope
+// is not empty, so what keeps it from being fleet-wide is that the parser refuses it.
+TEST_CASE("ScopeEngine: a whitespace-only expression is refused, never an always-true scope",
+          "[scope][parser][5718]") {
+    for (const char* blank : {" ", "   ", "\t", "\n", " \t \n "}) {
+        INFO("blank expression of " << std::string(blank).size() << " bytes");
+        CHECK_FALSE(parse(blank).has_value());
+    }
+    CHECK_FALSE(parse("").has_value());
+}
