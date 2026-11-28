@@ -646,7 +646,22 @@ than letting them go silent.
   commit during the boot→first-poll window are delivered, not ceded. A
   long-running transaction anywhere on the substrate pins the horizon and
   DELAYS (never drops) cross-replica delivery until it commits.
-  Single-replica deployments are a no-op here (nothing foreign to deliver).
+  A single-replica deployment has nothing foreign to deliver.
+- **Own rows after a failed COMMIT report (#3844).** A COMMIT can land while
+  the writer is told it failed (a lost acknowledgement), and skip-own would
+  then hide the rows for good. Every appending transaction runs through
+  `with_outbox_txn`, which remembers the transaction id in that case; the poll
+  publishes whatever is stored under it once the id has settled, which can be
+  after newer events of the same execution. The memory is
+  per process and bounded (1024 ids, oldest forgotten with an error log), so a
+  restart forgets it.
+- **Failover and restore (#3844).** The poll also reads the WAL timeline. If it
+  changed, or the database's xmin is below the cursor, the cursor moves back to
+  cover rows created since 300 s before the last good pass, and those are
+  delivered again (`yuzu_exec_outbox_poll_horizon_rewind_total`). Not covered: a
+  new primary whose clock is further behind than that margin, and rows the
+  failover itself destroyed (their paired state writes are destroyed with them).
+  After a logical restore, restart the server.
 - **The live bus `id` is the per-channel counter, not the durable id
   (HA WS-2a-2 Option A).** The durable global `event_outbox.event_id`
   (a fleet-wide Postgres IDENTITY) is kept in the outbox — it drives the
@@ -668,7 +683,8 @@ than letting them go silent.
   `event_id` becoming the cross-replica cursor (and delivered in id order
   to avoid the commit-inversion skip). That is the WS-2a-2 follow-up slice
   and a precondition for enabling a second replica (ADR-2002 "no committed
-  event lost across failover"). Until it ships, cross-replica failover
+  event lost across failover"). A bare `event_id` resume is not enough for it
+  (see the ID-ordering contract below). Until it ships, cross-replica failover
   reconnect is not covered.
 
 ## Catastrophic invariants (routed-concern detail)
@@ -746,14 +762,14 @@ The "Restart loss" characteristic above is what WS-2a closes. `ExecutionTracker`
 gains a durable, append-only `event_outbox` table (migration v4) that shadows
 every event `ExecutionEventBus` fans out in-memory. The bus stays the *local*
 fan-out; the outbox is the durable, cross-replica feed. **2a-1 lands the outbox
-and its atomic write only — there is no consumer yet** (the in-memory bus still
-serves live SSE exactly as before). A later slice (2a-2) drives a
-LISTEN/NOTIFY-plus-cursor-poll loop from it.
+and its atomic write only** (the in-memory bus still serves live SSE). The
+consumer is the 2a-2 cursor poll described above ("Cross-replica live
+delivery"); a LISTEN/NOTIFY hint is not built.
 
 - **Atomic-write invariant (§5 invariant 1).** Each event is appended
   (`append_event_outbox`, `execution_tracker.cpp`) on the **caller's live
-  transaction connection**, inside the same `with_txn_for` as the state
-  mutation that produced it — the `agent_exec_status` upsert
+  transaction connection**, inside the same transaction (`with_outbox_txn`) as
+  the state mutation that produced it — the `agent_exec_status` upsert
   (`upsert_agent_status_once`), the aggregate recompute / terminal transition
   (`refresh_counts_once`), the cancel (`mark_cancelled`), and (#4982 Part B)
   the stuck-execution reap sweep's own atomic cancel UPDATE
@@ -785,11 +801,11 @@ LISTEN/NOTIFY-plus-cursor-poll loop from it.
   id until it is proven committed OR proven rolled back (aborted-txn gaps are
   permanent); or **(b)** a txid/snapshot-horizon cursor — poll only rows whose
   inserting xid is below the database's all-committed xmin horizon
-  (`pg_snapshot_xmin(pg_current_snapshot())`). The per-execution `Last-Event-ID`
-  reconnect replay (`execution_id = $1 AND event_id > $since`) is safe with a
-  bare id cursor — those rows are long-committed by reconnect time; the hazard is
-  the live-edge forward poll. The authoritative statement of this contract lives
-  at `append_event_outbox`.
+  (`pg_snapshot_xmin(pg_current_snapshot())`). A per-execution resume
+  (`execution_id = $1 AND event_id > $since`) is **not** safe on its own either:
+  concurrent transitions on one execution commit out of id order, and a client
+  can reconnect after a failover while a lower id is still in flight. The
+  authoritative statement of this contract lives at `append_event_outbox`.
 - **No FK, deliberately.** `event_outbox` carries no foreign key to
   `executions(id)` and no UNIQUE/CHECK beyond the PK — `execution_id`
   legitimately holds non-`executions` ids (`polchk-`/`preflight-`/…), and a

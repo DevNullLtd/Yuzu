@@ -1,6 +1,7 @@
 #include "leader_elector.hpp"
 
 #include "pg/pg_exec.hpp"
+#include "pg/pg_timeline.hpp"
 
 #include <libpq-fe.h>
 #include <spdlog/spdlog.h>
@@ -79,16 +80,9 @@ std::optional<std::int64_t> parse_i64(const char* s) {
 constexpr std::int64_t kEpochTimelineUnit = std::int64_t{1} << 32;
 constexpr std::int64_t kEpochCountMask = kEpochTimelineUnit - 1;
 
-// The Postgres WAL timeline of the primary this connection is writing to (#6535).
-// The first 8 hex digits of the current WAL file name ARE the insertion timeline,
-// and unlike pg_control_checkpoint().timeline_id (the control file lags a fast
-// promotion until the post-promotion checkpoint completes) it is already the NEW
-// timeline when the first write after a promotion runs. On a standby
-// pg_current_wal_lsn() raises, so a mint against a standby fails closed. Both
-// functions are PUBLIC-execute; the 8 hex digits zero-extend through bit(32).
-// A LITERAL, never built from input: it is spliced into the mint statement below.
-constexpr const char* kTimelineSql =
-    "('x' || substr(pg_walfile_name(pg_current_wal_lsn()), 1, 8))::bit(32)::bigint";
+// The WAL timeline expression (pg/pg_timeline.hpp). It raises on a standby, so a mint
+// against a standby fails closed.
+using pg::kTimelineSql;
 
 /// The epoch mint (#6535):
 ///   epoch = GREATEST((GREATEST(timeline, prev_row_epoch >> 32) << 32) + nextval(seq),

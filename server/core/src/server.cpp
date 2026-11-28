@@ -4280,14 +4280,21 @@ public:
                           "counter");
         metrics_.counter("yuzu_exec_outbox_store_degrade_total");
         // HA WS-2a-2 (ADR-2002 §5): events re-published onto this replica's
-        // in-memory bus by the cross-replica delivery poll — i.e. events that
-        // ORIGINATED on another replica and were fanned out to this replica's
-        // live SSE subscribers. Zero on a single-replica deployment.
+        // in-memory bus by the delivery poll — events that ORIGINATED on another
+        // replica, plus this replica's own after a COMMIT reported failed. On a
+        // single-replica deployment only the latter can move it.
         metrics_.describe("yuzu_exec_outbox_poll_published_total",
-                          "Durable event_outbox rows re-published cross-replica onto this "
-                          "replica's in-memory SSE bus by the WS-2a-2 delivery poll",
+                          "Durable event_outbox rows re-published onto this replica's in-memory "
+                          "SSE bus by the delivery poll: other replicas' rows, and own rows after "
+                          "a commit reported failed",
                           "counter");
         metrics_.counter("yuzu_exec_outbox_poll_published_total");
+        metrics_.describe("yuzu_exec_outbox_poll_horizon_rewind_total",
+                          "Times the delivery poll moved its cursor back because the database "
+                          "timeline changed or its transaction horizon went backwards (failover "
+                          "or restore)",
+                          "counter");
+        metrics_.counter("yuzu_exec_outbox_poll_horizon_rewind_total");
         // HA WS-4 4.2a governance fold: the reap-decline observability gap.
         // gateway_route_store.hpp's clock-guarded-retention header previously
         // claimed the parts-1/4 carve-out (no would-wipe probe, no fact-set

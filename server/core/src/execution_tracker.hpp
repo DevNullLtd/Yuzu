@@ -744,8 +744,8 @@ public:
     create_rerun_checked(const std::string& original_id, const std::string& user, bool failed_only);
 
     /// Returns false on a pool/query failure (governance PR review,
-    /// 2026-08-31) — the execution was NOT actually cancelled; callers must
-    /// not report success (an audit "success" row or an HTTP 200) on a
+    /// 2026-08-31) — the cancel is not confirmed (only a lost COMMIT
+    /// acknowledgement leaves it applied); callers must not report success (an audit "success" row or an HTTP 200) on a
     /// false return. `[[nodiscard]]` for the same reason as
     /// `set_agents_targeted` above.
     ///
@@ -762,7 +762,8 @@ public:
     enum class MarkCancelledOutcome {
         kCancelled, ///< a running row transitioned to cancelled.
         kNoOp,      ///< unknown id, or already terminal — nothing to do, not a failure.
-        kFailed,    ///< pool exhaustion or a failed statement; NOT actually cancelled.
+        kFailed,    ///< pool exhaustion, a failed statement or an unacknowledged COMMIT (which
+                    ///< may have cancelled the row); never report it as cancelled.
     };
     /// Same transaction/guard as `mark_cancelled`, but reports which of the
     /// three outcomes actually happened instead of collapsing two of them to
@@ -1113,20 +1114,23 @@ public:
     /// HA WS-2a-2 (ADR-2002 §5) cross-replica event delivery — ONE poll pass.
     /// Reads the durably-SETTLED tail of `event_outbox` that ORIGINATED on OTHER
     /// replicas and re-publishes each event onto THIS replica's in-memory
-    /// `ExecutionEventBus`, under its durable global `event_id` — so a live SSE
-    /// subscriber on this replica sees events produced on any replica. Meant to
-    /// be called on a tight cadence (~2s) from the maint thread; it is the SOLE
-    /// caller, so the in-memory cursor below needs no lock.
+    /// `ExecutionEventBus` (which assigns its own per-channel id) — so a live SSE
+    /// subscriber on this replica sees events produced on any replica. It also
+    /// publishes this replica's OWN rows from a transaction whose COMMIT was
+    /// reported failed (see `with_outbox_txn`). Meant to be called on a tight
+    /// cadence (~2s) from the maint thread; it is the SOLE caller, so the
+    /// in-memory cursor below needs no lock.
     ///
-    /// Cursor: an in-memory xid8 HORIZON (`poll_horizon_`), init'd on the first
-    /// pass to the current all-committed xmin (skipping all pre-boot history — a
-    /// reconnecting subscriber replays history from the durable outbox by
-    /// execution_id, a SEPARATE path, not this live poll). Each pass reads
-    /// `w_xid IN [horizon, xmin)` skip-own, ORDER BY (w_xid, event_id), and
-    /// advances the horizon to xmin. See the DERIVATION at the definition for why
-    /// the xmin horizon — not a bare `event_id` cursor nor an `(w_xid,event_id)`
-    /// keyset — is the loss-free cursor (endorsed by the 2026-09-02 architect
-    /// review), and why the batch cap is a hard compile-time floor.
+    /// Cursor: an in-memory xid8 HORIZON (`poll_horizon_`), set at construction
+    /// to the then all-committed xmin (or on the first pass if that read failed),
+    /// skipping earlier history. Each pass reads `w_xid IN [horizon, xmin)`
+    /// skip-own, ORDER BY (w_xid, event_id), and advances the horizon to xmin. If
+    /// the database's WAL timeline changed, or its xmin is below the horizon (a
+    /// failover or restore), the pass instead rewinds the horizon over recent rows
+    /// and publishes nothing from the window; the next pass delivers them again.
+    /// See the DERIVATION at the definition for why the xmin horizon — not a bare
+    /// `event_id` cursor nor an `(w_xid,event_id)` keyset — is the loss-free
+    /// cursor, and why the batch cap is a compile-time floor.
     ///
     /// Returns the count of events re-published this pass (0 on an empty window /
     /// no bus attached / closed store / the first init pass), or `unexpected` on
@@ -1134,6 +1138,21 @@ public:
     /// horizon, so the window is re-read next pass (a duplicate, never a gap;
     /// ADR-2002 §5 is at-least-once). The caller counts a degrade metric.
     [[nodiscard]] std::expected<int, std::string> poll_event_outbox_once();
+
+    /// Test seam: the next `n` outbox transactions that commit are reported as failed,
+    /// as when the COMMIT acknowledgement is lost.
+    void report_commits_as_failed_for_test(int n) noexcept { commit_failures_to_report_ = n; }
+    /// Test seam: remember `xid` (xid8 as decimal text) as an unconfirmed commit.
+    void remember_unconfirmed_xid_for_test(std::string xid) {
+        std::lock_guard lock(unconfirmed_mu_);
+        unconfirmed_xids_.push_back(std::move(xid));
+    }
+    /// Test seam: place the poll cursor (xid8 as decimal text).
+    void set_poll_horizon_for_test(std::string horizon) { poll_horizon_ = std::move(horizon); }
+    /// Test seam: the WAL timeline the poll reads, as text ('' = the real one).
+    void set_poll_timeline_for_test(std::string timeline) {
+        poll_timeline_override_ = std::move(timeline);
+    }
 
     /// #4982 Part B — recovers an execution row permanently wedged at
     /// `status='running'`, `agents_targeted=0`: Part 1
@@ -1269,10 +1288,11 @@ private:
     /// Events a recount appended to the outbox, to publish in-process after commit (defined in
     /// the .cpp, which keeps the JSON type out of this header).
     struct RefreshEvents;
-    /// The recount, terminal transition and outbox appends on the CALLER's transaction.
+    /// The recount, terminal transition and outbox appends on the CALLER's transaction,
+    /// which must be a `with_outbox_txn` body: `outbox_xid` is its argument.
     /// (`pg_conn` is libpq's `PGconn`, named by its struct tag to keep libpq out of here.)
     bool refresh_counts_in_txn(pg_conn* conn, const std::string& execution_id,
-                               RefreshEvents& events,
+                               RefreshEvents& events, std::string& outbox_xid,
                                const std::vector<std::string>* only_agents = nullptr,
                                bool force_incomplete = false);
     /// A final status write failed twice: remembered so the sweep says `unknown`.
@@ -1329,6 +1349,18 @@ private:
     // keeps the libpq `PGconn` type out of this header). Its contract and the
     // ID-ORDERING note for future consumers live at its definition.
 
+    /// The ONE way to run a transaction that appends to `event_outbox`. `body` hands its
+    /// outbox_xid argument to every append. If the body succeeded but the transaction is
+    /// reported failed, the COMMIT may still have landed and the writer will not publish:
+    /// the xid is remembered and `poll_event_outbox_once` publishes its rows once settled.
+    bool with_outbox_txn(const std::function<bool(pg_conn*, std::string& outbox_xid)>& body);
+    /// Publishes the rows of remembered xids that have settled (committed or rolled back).
+    std::expected<int, std::string> publish_unconfirmed_commits(pg_conn* conn);
+    /// Guards `unconfirmed_xids_`: writers add, the poll thread removes.
+    std::mutex unconfirmed_mu_;
+    std::vector<std::string> unconfirmed_xids_;
+    std::atomic<int> commit_failures_to_report_{0}; // test seam
+
     pg::PgPool& pool_;
     bool open_{false};
     /// #3678: dispatches this process sent without a recorded `dispatch_seq` advance (see
@@ -1351,6 +1383,11 @@ private:
     /// initializes it to the boot-time all-committed xmin).
     std::string poll_horizon_;
     bool poll_initialized_{false};
+    /// The WAL timeline and database time (epoch seconds) of the last successful pass,
+    /// both as text: a changed timeline triggers a rewind, and the time bounds it.
+    std::string poll_timeline_;
+    std::int64_t poll_db_now_{0};
+    std::string poll_timeline_override_; // test seam
     /// Borrowed — owned by the server. nullptr = no SSE publishing.
     ExecutionEventBus* event_bus_{nullptr};
     const ForensicsPluginSet* forensics_plugins_{nullptr}; // #4990, borrowed
