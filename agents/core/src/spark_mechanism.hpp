@@ -18,7 +18,8 @@
  * identity-verification thread per watched directory per path_verify_interval),
  * so its steady-state CPU and thread-creation cost is not O(mechanism). That
  * verification is deadline-driven, not notification-driven: each watched
- * directory is sampled on its own 5 s schedule (path_verify_interval), run by the
+ * directory is sampled on its own schedule (5 s by default, operator-settable at
+ * boot, 0 = off; path_verify_interval), run by the
  * File mechanism itself and NOT coalesced onto the SparkEngine's timer wheel.
  * The Windows Registry mechanism does the same per idle, healthy Target-mode watch
  * (#7836) WHEN ENABLED (off by default; opt-in at boot, floor 5 s): at the operator's
@@ -371,10 +372,15 @@ static_assert(clamp_file_path_verify(5) == kFilePathVerifyDefault,
 /// that guardian_active_io_workers() sums, so a probe still parked at
 /// shutdown is visible to the F3 hard-exit decision (spark_detached_call.hpp,
 /// "F3 / §24"). Same platform contract as the zero-argument form: real on
-/// Windows, `nullptr` elsewhere (the argument is ignored off Windows). A null
+/// Windows, `nullptr` elsewhere (the arguments are ignored off Windows). A null
 /// counter is accepted and behaves like the zero-argument form.
+/// `path_verify` (#7877 item 48) is the directory-identity verification interval,
+/// normally clamp_file_path_verify(cfg seconds): zero is OFF. The default argument is
+/// the 5 s default and must NEVER be zero, so a caller that passes only the counter
+/// keeps verification on; production passes the clamped operator value explicitly.
 [[nodiscard]] YUZU_EXPORT std::unique_ptr<ISparkMechanism>
-make_file_mechanism(std::shared_ptr<std::atomic<std::size_t>> f3_counter);
+make_file_mechanism(std::shared_ptr<std::atomic<std::size_t>> f3_counter,
+                    std::chrono::milliseconds path_verify = kFilePathVerifyDefault);
 
 /// The Registry mechanism's periodic path verification (#5719 item 5, #7836) is OFF
 /// by default: each verification opens the watched key by path, which on a key
@@ -668,9 +674,12 @@ struct FileMechanismTestControls {
     /// How often an idle, healthy watch re-opens its directory PATH and compares
     /// the identity of what it finds with the identity its handle was opened on
     /// (#5719 item 5: a renamed or replaced parent directory is otherwise silent).
-    /// Production default 5 s. Zero leaves the current value unchanged; a
-    /// shortened value takes effect at the next wake (the control call nudges the
-    /// worker), so a test can hold it long, change the world, then shorten it.
+    /// Production default 5 s (operator-settable at boot, #7877 item 48). Zero leaves
+    /// the current value unchanged: it can NOT switch verification off (a mechanism
+    /// built with an interval of zero, via make_file_mechanism's second argument, is
+    /// off, and a positive value here turns it on). A shortened value takes effect at
+    /// the next wake (the control call nudges the worker), so a test can hold it long,
+    /// change the world, then shorten it.
     std::chrono::milliseconds path_verify_interval{0};
     /// How long a lost path may wait for its cancelled read's completion before
     /// the stuck-drain observation (a counter and one warn) is made. Production
@@ -748,6 +757,9 @@ struct FileMechanismDebugCounters {
     std::uint64_t verify_same{0};
     std::uint64_t verify_lost{0};
     std::uint64_t verify_unverifiable{0};
+    std::uint64_t verify_launched{0};      ///< verify launches that started a worker (stays 0 with the
+                                           ///< interval off; counted before the publish-or-stale decision)
+    std::int64_t path_verify_ms{0};        ///< the effective verification interval, ms; 0 = off
     std::uint64_t verify_refused{0};       ///< verify launches refused by a full lane (expected 0:
                                            ///< admission is room-aware, so a nonzero value is a tripwire)
     std::uint64_t verify_launch_failed{0}; ///< verify launches attempted and failed to start a thread

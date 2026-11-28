@@ -2486,6 +2486,7 @@ TEST_CASE("platform factories honor the mechanism-or-null contract", "[spark][me
     CHECK(make_file_mechanism() == nullptr);     // off Windows → no mechanism → arm() rejects
     CHECK(make_registry_mechanism() == nullptr);
     CHECK(make_registry_mechanism(nullptr, std::chrono::seconds{5}) == nullptr); // opt-in ignored
+    CHECK(make_file_mechanism(nullptr, std::chrono::milliseconds{0}) == nullptr); // interval ignored
 #if defined(__linux__) && defined(YUZU_HAVE_LIBSYSTEMD)
     CHECK(make_service_mechanism() != nullptr);  // Linux + libsystemd → real sd-bus mechanism
 #else
@@ -16012,6 +16013,186 @@ TEST_CASE("File spark (real mechanism): an idle healthy watch is verified repeat
     // A real write still fires after several verifications.
     expect_fire_after_repair(*raw, engine, got, *sub, spec, tree.file);
     CHECK(engine.stats().armed_faulted == 0);
+    engine.disarm(*sub);
+    engine.stop();
+}
+
+// #7877 item 48: the File mechanism's periodic path verification is ON at 5 s by default and an
+// operator can turn it OFF at boot (an interval of zero). W1 pins what the factories seed; W2 and
+// W3 pin what "off" means. The interval is set by CONSTRUCTION (make_file_mechanism's second
+// argument), the production route: the test control treats zero as "leave unchanged" and cannot
+// switch verification off.
+TEST_CASE("File spark (real mechanism): the factories seed the verification interval (default "
+          "5 s, 0 is off) (#7877 item 48)",
+          "[spark][mechanism][windows][5719][7877]") {
+    const auto interval_of = [](std::unique_ptr<ISparkMechanism> mech) {
+        REQUIRE(mech != nullptr);
+        const auto d = file_debug_counters_for_test(*mech);
+        REQUIRE(d.has_value());
+        return d->path_verify_ms;
+    };
+    using std::chrono::milliseconds;
+    CHECK(interval_of(make_file_mechanism()) == 5000);                    // zero-argument form
+    CHECK(interval_of(make_file_mechanism(nullptr)) == 5000);             // counter only: the DEFAULT,
+                                                                          // never zero (off)
+    CHECK(interval_of(make_file_mechanism(nullptr, kFilePathVerifyDefault)) == 5000);
+    CHECK(interval_of(make_file_mechanism(nullptr, milliseconds{0})) == 0); // off
+    CHECK(interval_of(make_file_mechanism(nullptr, milliseconds{7000})) == 7000);
+    CHECK(interval_of(make_file_mechanism(nullptr, milliseconds{-1})) == 5000); // negative: default
+}
+
+TEST_CASE("File spark (real mechanism): interval 0 launches no verification, counts nothing and "
+          "leaves the worker idle, and a write still fires (#7877 item 48)",
+          "[spark][mechanism][windows][5719][7877]") {
+    DeafWatchTree tree("verify_off");
+    Collector got;
+    SparkEngine engine;
+    auto mech = make_file_mechanism(nullptr, std::chrono::milliseconds{0});
+    ISparkMechanism* raw = mech.get();
+    REQUIRE(engine.register_mechanism(SparkType::File, std::move(mech)).has_value());
+
+    // Secondary observer only: the hook runs on the detached verify worker, and a launch
+    // returns before the worker runs, so a zero hook count alone proves nothing. The launch
+    // counter (verify_launched) is the oracle. A control call WITHOUT a hook clears it, so
+    // every call re-passes it. Captured by value: the workers are detached.
+    auto hook_calls = std::make_shared<std::atomic<std::uint64_t>>(0);
+    const auto off_controls = [&] {
+        auto ctl = identity_controls(0ms); // 0 leaves the construction-time interval (off)
+        ctl.verify_hook = [hook_calls](std::wstring_view) -> unsigned long {
+            hook_calls->fetch_add(1, std::memory_order_relaxed);
+            return 0; // run the real check if it were ever scheduled
+        };
+        return ctl;
+    };
+    REQUIRE(set_file_test_controls_for_test(*raw, off_controls()));
+
+    auto c = engine.register_consumer("c", got.handler());
+    REQUIRE(c.has_value());
+    const auto spec = file_spec(tree.file.string());
+    auto sub = engine.arm(*c, spec);
+    REQUIRE(sub.has_value());
+    engine.start();
+    REQUIRE(eventually(
+        [&] { return deaf_coverage(engine, *sub) == SparkCoverage::Notification; }, kDeafBound));
+
+    const auto passes = [&] { return verify_counter(*raw, &FileMechanismDebugCounters::sweep_passes); };
+    // Quiescence: the sweep count unchanged across two 200 ms samples (establishment and its
+    // resync fire are over). A bound, not a timing property.
+    std::uint64_t last = passes();
+    REQUIRE(eventually(
+        [&] {
+            std::this_thread::sleep_for(200ms);
+            const auto now = passes();
+            const bool same = now == last;
+            last = now;
+            return same;
+        },
+        kDeafBound));
+
+    // Idle hold. With verification off the worker has NO deadline and waits INFINITE, so it
+    // runs no pass. A zero timeout (a hot spin) would run thousands; a leaked 20 ms cadence
+    // poll roughly 50 to 75 (the rig measured 16 per 500 ms). 10 kills both and tolerates a
+    // stray completion.
+    const auto p0 = passes();
+    std::this_thread::sleep_for(1500ms);
+    const auto idle_passes = passes() - p0;
+    INFO("sweep passes in 1500 ms at interval 0: " << idle_passes);
+    CHECK(idle_passes <= 10);
+
+    // Fence: nudge twice, each time waiting for one more pass to begin. The worker is
+    // single-threaded, so the second pass begins only after the first finished staging,
+    // launching and reconciling; both ran after the hold. A verification that were due
+    // would have been launched, and counted, before the assertions below.
+    for (int nudge = 0; nudge < 2; ++nudge) {
+        const auto before = passes();
+        REQUIRE(set_file_test_controls_for_test(*raw, off_controls()));
+        REQUIRE(eventually([&] { return passes() > before; }, kDeafBound));
+    }
+
+    const auto d = file_debug_counters_for_test(*raw);
+    REQUIRE(d.has_value());
+    CHECK(d->path_verify_ms == 0); // the effective interval itself, not only its silence
+    CHECK(d->verify_launched == 0);
+    CHECK(d->verify_same == 0);
+    CHECK(d->verify_lost == 0);
+    CHECK(d->verify_unverifiable == 0);
+    CHECK(d->verify_refused == 0);
+    CHECK(d->verify_launch_failed == 0);
+    CHECK(d->verify_starved == 0);
+    CHECK(hook_calls->load(std::memory_order_relaxed) == 0);
+    CHECK(engine.stats().armed_faulted == 0);
+    CHECK(deaf_coverage(engine, *sub) == SparkCoverage::Notification);
+
+    // The worker is still serving: a real write fires.
+    expect_fire_after_repair(*raw, engine, got, *sub, spec, tree.file);
+    engine.disarm(*sub);
+    engine.stop();
+}
+
+TEST_CASE("File spark (real mechanism): with interval 0 a renamed parent directory is not "
+          "detected; turning the interval on detects it (#7877 item 48)",
+          "[spark][mechanism][windows][5719][7877]") {
+    DeafWatchTree tree("verify_off_rename");
+    const auto renamed = tree.root / "renamed";
+    Collector got;
+    SparkEngine engine;
+    auto mech = make_file_mechanism(nullptr, std::chrono::milliseconds{0});
+    ISparkMechanism* raw = mech.get();
+    REQUIRE(engine.register_mechanism(SparkType::File, std::move(mech)).has_value());
+
+    auto hook_calls = std::make_shared<std::atomic<std::uint64_t>>(0);
+    const auto controls = [&](std::chrono::milliseconds verify) {
+        auto ctl = identity_controls(verify);
+        ctl.verify_hook = [hook_calls](std::wstring_view) -> unsigned long {
+            hook_calls->fetch_add(1, std::memory_order_relaxed);
+            return 0;
+        };
+        return ctl;
+    };
+    REQUIRE(set_file_test_controls_for_test(*raw, controls(0ms)));
+
+    auto c = engine.register_consumer("c", got.handler());
+    REQUIRE(c.has_value());
+    const auto spec = file_spec(tree.file.string());
+    auto sub = engine.arm(*c, spec);
+    REQUIRE(sub.has_value());
+    engine.start();
+    REQUIRE(eventually(
+        [&] { return deaf_coverage(engine, *sub) == SparkCoverage::Notification; }, kDeafBound));
+    REQUIRE(engine.stats().armed_faulted == 0);
+
+    std::error_code ec;
+    std::filesystem::rename(tree.parent, renamed, ec);
+    REQUIRE_FALSE(ec);
+    REQUIRE_FALSE(std::filesystem::exists(tree.parent));
+
+    // Off phase: 6.5 s, past the 5 s default, so a verification that was still scheduled
+    // would have run by now. The documented effect of 0: the rename is NOT detected.
+    std::this_thread::sleep_for(6500ms);
+    const auto passes = [&] { return verify_counter(*raw, &FileMechanismDebugCounters::sweep_passes); };
+    for (int nudge = 0; nudge < 2; ++nudge) { // fence (see the previous case)
+        const auto before = passes();
+        REQUIRE(set_file_test_controls_for_test(*raw, controls(0ms)));
+        REQUIRE(eventually([&] { return passes() > before; }, kDeafBound));
+    }
+    const std::string key = spark_key(spec);
+    CHECK(count_kind(got, key, SparkEventKind::Faulted) == 0);
+    CHECK(engine.stats().armed_faulted == 0);
+    CHECK(verify_counter(*raw, &FileMechanismDebugCounters::verify_launched) == 0);
+    CHECK(verify_counter(*raw, &FileMechanismDebugCounters::verify_lost) == 0);
+    CHECK(hook_calls->load(std::memory_order_relaxed) == 0);
+
+    // Positive control, same mechanism: turning the interval on (the test control) makes the
+    // verification find the loss, so the silence above was not a harness that cannot see it.
+    // Latched on the Collector's Faulted event, not on the polled level (it returns to 0 at
+    // recovery).
+    REQUIRE(set_file_test_controls_for_test(*raw, controls(50ms)));
+    const bool faulted = eventually(
+        [&] { return count_kind(got, key, SparkEventKind::Faulted) >= 1; }, kDeafBound);
+    INFO("coverage after enabling: " << deaf_coverage_text(engine, *sub));
+    CHECK(faulted);
+    CHECK(verify_counter(*raw, &FileMechanismDebugCounters::verify_launched) >= 1);
+    CHECK(verify_counter(*raw, &FileMechanismDebugCounters::verify_lost) >= 1);
     engine.disarm(*sub);
     engine.stop();
 }
