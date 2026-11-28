@@ -203,14 +203,21 @@ std::expected<Position, CursorError> decode_cursor(std::string_view token, std::
 
 // -- One page -----------------------------------------------------------------
 
-std::string_view read_error_message(ReadError e) {
+std::string removed_since_too_old_message(std::int64_t complete_since) {
+    std::string out(kRemovedSinceTooOldPrefix);
+    out += std::to_string(complete_since);
+    out += kRemovedSinceTooOldSuffix;
+    return out;
+}
+
+std::string read_error_message(ReadError e, std::int64_t complete_since) {
     switch (e) {
     case ReadError::kDegraded:
         return "device removals unavailable";
     case ReadError::kCursorMalformed:
-        return cursor_error_message(CursorError::kMalformed);
+        return std::string(cursor_error_message(CursorError::kMalformed));
     case ReadError::kCursorFilterMismatch:
-        return cursor_error_message(CursorError::kFilterMismatch);
+        return std::string(cursor_error_message(CursorError::kFilterMismatch));
     case ReadError::kBusy:
         // Generic: this replica is at its bulk-read cap, nothing about the pool or the cap's value.
         return "device removals bulk read capacity in use; retry after the hint";
@@ -220,17 +227,18 @@ std::string_view read_error_message(ReadError e) {
         return "the device removals feed needs a credential with global read; a scope-confined "
                "credential cannot read it";
     case ReadError::kTooOld:
-        return kRemovedSinceTooOldMessage;
+        return removed_since_too_old_message(complete_since);
     case ReadError::kCount: // a sentinel, not an error: answered like an out-of-range value
         break;
     }
     return "invalid request";
 }
 
-ReadFailure describe_read_error(ReadError e, Surface surface) {
+ReadFailure describe_read_error(const ReadFault& fault, Surface surface) {
+    const ReadError e = fault.kind;
     const std::string_view name = surface == Surface::kRest ? "REST" : "MCP";
     ReadFailure f;
-    f.message = read_error_message(e);
+    f.message = read_error_message(e, fault.complete_since);
     switch (e) {
     case ReadError::kDegraded:
         // A failed store read is never an empty page.
@@ -280,41 +288,35 @@ ReadFailure describe_read_error(ReadError e, Surface surface) {
     return f;
 }
 
-std::expected<Page, ReadError> read_page(const Reader& read, const CompleteSince& complete_since,
-                                         const Request& rq, const authz::VisibleSet& scope,
-                                         BulkReadSlots* slots, std::size_t row_budget_bytes) {
-    // FIRST: a confined caller (a present set, even one that covers the whole fleet) is refused
-    // before the cursor and before any read, so its answer cannot vary with a cursor or a store
-    // state. A removed device has left every group; no scope can be applied to its tombstone.
+std::expected<Page, ReadFault> read_page(const Reader& read, const CompleteSince& complete_since,
+                                         const Watermark& watermark, const Request& rq,
+                                         const authz::VisibleSet& scope, BulkReadSlots* slots,
+                                         std::size_t row_budget_bytes) {
+    // FIRST STATEMENT: a confined caller (a present set, even one that covers the whole fleet) is
+    // refused before the cursor, the slot and any store read, so its answer cannot vary with a cursor
+    // or a store state. A removed device has left every group; no scope can be applied to its
+    // tombstone. (Argument parsing in the transport comes before this call.)
     if (scope.has_value())
-        return std::unexpected(ReadError::kNeedsGlobalRead);
+        return std::unexpected(ReadFault{ReadError::kNeedsGlobalRead});
     const std::string fp = filter_fingerprint(rq);
     Position incoming; // the head: nothing served yet
     if (!rq.cursor.empty()) {
         auto cur = decode_cursor(rq.cursor, fp);
         if (!cur)
-            return std::unexpected(cur.error() == CursorError::kMalformed
-                                       ? ReadError::kCursorMalformed
-                                       : ReadError::kCursorFilterMismatch);
+            return std::unexpected(ReadFault{cur.error() == CursorError::kMalformed
+                                                 ? ReadError::kCursorMalformed
+                                                 : ReadError::kCursorFilterMismatch});
         incoming = *cur;
     }
 
-    // The concurrency cap, taken after every refusal above (they take no slot) and held across both
-    // store reads, then handed to the caller in `Page::hold` to be kept through its audit write.
+    // The concurrency cap, taken after every refusal above (they take no slot) and held across every
+    // store read, then handed to the caller in `Page::hold` to be kept through its audit write.
     std::optional<BulkReadSlots::Slot> slot;
     if (slots != nullptr) {
         slot = slots->try_acquire();
         if (!slot)
-            return std::unexpected(ReadError::kBusy);
+            return std::unexpected(ReadFault{ReadError::kBusy});
     }
-    // `complete_since` on EVERY page, so a prune that advanced past a walk's `removed_since` while
-    // the walk runs is refused (restart) rather than served as a feed that silently lacks rows. An
-    // unwired provider and a failed read are the same answer: no page, never a guessed value.
-    const auto since = complete_since ? complete_since() : std::nullopt;
-    if (!since)
-        return std::unexpected(ReadError::kDegraded); // `slot` is released on this return
-    if (rq.removed_since < *since)
-        return std::unexpected(ReadError::kTooOld);
 
     DeviceRemovalQuery q;
     q.removed_since = rq.removed_since;
@@ -325,10 +327,37 @@ std::expected<Page, ReadError> read_page(const Reader& read, const CompleteSince
     q.limit = want + 1; // one extra row tells whether this is the last page
     auto rows = read ? read(q) : std::nullopt;
     if (!rows)
-        return std::unexpected(ReadError::kDegraded);
+        return std::unexpected(ReadFault{ReadError::kDegraded}); // `slot` is released on this return
+
+    // ORDER: rows, then (first page) the watermark, then `complete_since` LAST. A prune raises
+    // `complete_since` BEFORE it deletes, so a delete this page's rows could have missed has already
+    // raised the claim by the time it is read here: the request is then refused and the rows are
+    // discarded, never served as a short but complete-looking feed. An unwired provider and a failed
+    // read are the same answer: no page, never a guessed value.
+    std::optional<std::int64_t> next_removed_since;
+    if (rq.cursor.empty()) {
+        // The watermark is stamped on a FIRST page only; a cursor page never calls the provider (no
+        // second lease, no new 503 dependency).
+        next_removed_since = watermark ? watermark() : std::nullopt;
+        if (!next_removed_since)
+            return std::unexpected(ReadFault{ReadError::kDegraded});
+    }
+    const auto since = complete_since ? complete_since() : std::nullopt;
+    if (!since)
+        return std::unexpected(ReadFault{ReadError::kDegraded});
+    if (rq.removed_since < *since)
+        return std::unexpected(ReadFault{ReadError::kTooOld, *since}); // the rows are dropped
+    // The watermark was read before `complete_since`, and the store's clamped `complete_since` follows
+    // the same database clock minus the same 300 s margin, so for the first minutes of a store's life
+    // (or after a clock step) the later read can sit a read latency above the earlier one. The value
+    // handed out is never below the claim: a consumer that keeps it must be accepted next time. The
+    // shift is bounded by that latency and absorbed by the 300 s margin.
+    if (next_removed_since && *next_removed_since < *since)
+        next_removed_since = *since;
 
     Page out;
     out.complete_since = *since;
+    out.next_removed_since = next_removed_since;
     out.hold = std::move(slot);
     const auto limit = static_cast<std::size_t>(want);
     bool more = false;
@@ -354,24 +383,6 @@ std::expected<Page, ReadError> read_page(const Reader& read, const CompleteSince
         out.next_cursor = encode_cursor({rows->back().seq}, fp);
     out.rows = std::move(*rows);
     return out;
-}
-
-std::expected<Page, ReadError> with_watermark(std::expected<Page, ReadError> read, const Request& rq,
-                                              const Watermark& watermark) {
-    if (!read)
-        return read;
-    // A cursor page is served as it is and the provider is never called for it: no second pool lease
-    // and no new 503 dependency.
-    if (!rq.cursor.empty())
-        return read;
-    // An unwired provider and a failed read are the same answer: no page, never a first page without
-    // the field. Returning early (or an exception from the provider) releases the slot, an RAII
-    // member of the `Page` held in `read`.
-    const auto w = watermark ? watermark() : std::nullopt;
-    if (!w)
-        return std::unexpected(ReadError::kDegraded);
-    read->next_removed_since = *w;
-    return read;
 }
 
 // -- JSON ---------------------------------------------------------------------

@@ -2400,8 +2400,11 @@ sync, defeating the hash-skip protocol.
   erase must be idempotent), and the periodic full walk of the hardware CI and of the installed
   software is the backstop: the 300 second margin on both watermarks is an estimate, and the feed
   says nothing about a device that stopped reporting without being decommissioned. A pull older than
-  90 days is refused with a terminal `400` (`removed_since` older than `complete_since`): run the full
-  walks, reconcile and restart from a fresh `next_removed_since`. Both routes need a fleet-wide
+  90 days is refused with a terminal `400` (`removed_since` older than `complete_since`). To start
+  (and to recover from that refusal), in this order: call the feed with `removed_since` set to the
+  current time and keep the `next_removed_since` of that first page; then run the full walks of the
+  hardware CI and of the installed software and reconcile; then continue pulling from the kept value.
+  The watermark comes first so that a removal landing during the walks is still delivered. Both routes need a fleet-wide
   `Inventory:Read` credential and share the per-replica bulk-read slots (see [Server
   administration](server-admin.md#bulk-device-ci-read-concurrency)). Details and the client loop:
   [REST API](rest-api.md#get-apiv1inventoryremovals).

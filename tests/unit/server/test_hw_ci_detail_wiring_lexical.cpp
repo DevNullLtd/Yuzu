@@ -425,8 +425,9 @@ TEST_CASE("changed_since watermark wiring (LEXICAL pin, not behaviour): both bul
 // cap, or took the device-CI collation gate it deliberately does not need (it never orders by
 // agent_id), would change the recorded design. This pins the production wiring: both transports are
 // handed the ONE closure per provider, each closure binds the store read and degrades to nullopt for
-// an unwired store, and each transport's one `read_page` call takes the SHARED bulk-read slots and no
-// gate, inside `with_watermark`.
+// an unwired store, and each transport's one `read_page` call takes all three providers (the rows,
+// the watermark and complete_since, read in that order inside the page model) and the SHARED
+// bulk-read slots, and no gate.
 TEST_CASE("device removals feed wiring (LEXICAL pin, not behaviour): both transports are handed the one "
           "production closure per provider, share the bulk-read slots and take no collation gate",
           "[hardware][wiring][lexical][removals]") {
@@ -462,16 +463,20 @@ TEST_CASE("device removals feed wiring (LEXICAL pin, not behaviour): both transp
         CHECK(count_occurrences(body, "chrono") == 0);
     }
     // Each transport's ONE read_page call: the shared slots (the same instance the bulk CI read
-    // uses), no collation gate, wrapped in with_watermark with its deps' provider.
+    // uses), no collation gate, with its deps' three providers.
     const std::string rest = squeeze(comment_free_source("hardware_routes.cpp"));
-    CHECK(count_occurrences(rest, "device_removals_page::with_watermark(device_removals_page::read_page("
-                                  "deps_.removals_reader,deps_.removals_complete_since_fn,rq,gate.scope,"
-                                  "deps_.ci_read_slots,device_removals_page::kRestRowBudgetBytes),rq,"
-                                  "deps_.removals_watermark_fn)") == 1);
+    CHECK(count_occurrences(rest, "device_removals_page::read_page(deps_.removals_reader,"
+                                  "deps_.removals_complete_since_fn,deps_.removals_watermark_fn,rq,"
+                                  "gate.scope,deps_.ci_read_slots,device_removals_page::kRestRowBudgetBytes)") == 1);
+    CHECK(count_occurrences(rest, "device_removals_page::read_page(") == 1);
+    // The watermark rides inside read_page now (rows, watermark, complete_since LAST): no wrapper.
+    CHECK(count_occurrences(rest, "device_removals_page::with_watermark") == 0);
     const std::string mcp = squeeze(comment_free_source("mcp_tools_hardware.cpp"));
-    CHECK(count_occurrences(mcp, "drp::with_watermark(drp::read_page(deps->removals_reader,"
-                                 "deps->removals_complete_since_fn,*rq,gate.scope,deps->ci_read_slots,"
-                                 "drp::kMcpRowBudgetBytes),*rq,deps->removals_watermark_fn)") == 1);
+    CHECK(count_occurrences(mcp, "drp::read_page(deps->removals_reader,deps->removals_complete_since_fn,"
+                                 "deps->removals_watermark_fn,*rq,gate.scope,deps->ci_read_slots,"
+                                 "drp::kMcpRowBudgetBytes)") == 1);
+    CHECK(count_occurrences(mcp, "drp::read_page(") == 1);
+    CHECK(count_occurrences(mcp, "drp::with_watermark") == 0);
     // The feed's own source never names the collation gate (a decision recorded in the model header).
     const std::string model_hpp = squeeze(comment_free_source("device_removals_page_model.hpp"));
     const std::string model_cpp = squeeze(comment_free_source("device_removals_page_model.cpp"));

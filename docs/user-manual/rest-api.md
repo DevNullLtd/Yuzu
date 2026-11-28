@@ -878,7 +878,7 @@ The device removals feed: one keyset page of tombstones, one per device that was
 
 | Parameter | Meaning |
 |---|---|
-| `removed_since` | **Required.** Only tombstones whose `removed_at` is at or after this value, in Unix epoch seconds (decimal digits only). Pass the `next_removed_since` your previous run kept. The accepted range is 0 up to the server's current time plus 60 seconds. A missing, malformed, negative or future value is a `400`. A value older than the server's `complete_since` (below) is a terminal `400` (message `removed_since is older than this server's removal history: run a full walk of GET /api/v1/hardware-ci and of the installed-software inventory, reconcile, then restart from next_removed_since`). |
+| `removed_since` | **Required.** Only tombstones whose `removed_at` is at or after this value, in Unix epoch seconds (decimal digits only). Pass the `next_removed_since` your previous run kept. The accepted range is 0 up to the server's current time plus 60 seconds. A missing, malformed, negative or future value is a `400`. A value older than the server's `complete_since` (below) is a terminal `400` (message `removed_since is older than this server's removal history (complete_since=<epoch>): keep next_removed_since from a first page requested with removed_since set to the current time, then run a full walk of GET /api/v1/hardware-ci and of the installed-software inventory, reconcile, and continue from the kept value`, with `<epoch>` replaced by the server's `complete_since`). The message gives the order to follow: take a fresh watermark first, walk afterwards. |
 | `cursor` | The `next_cursor` of the previous page. Omit it for the first page; an empty `cursor=` means "not given". It is opaque, has its own format (not the `GET /api/v1/hardware-ci` cursor), is bound to the `removed_since` it was issued for, and a cursor issued for a different `removed_since` is refused as `invalid cursor; restart from the first page`. Do not parse it. |
 | `limit` | Tombstones per page, `1` to `1000`, default `100`. An integer outside the range is clamped; text that is not a plain decimal integer is a `400`. |
 
@@ -888,8 +888,11 @@ A repeated parameter keeps its first value and an unknown parameter is ignored.
 
 - `removals` is ordered by the order the tombstones were recorded (a keyset on an append-only sequence), not by `agent_id` and not by `removed_at`. The page can be empty (`[]`): nothing was removed at or after `removed_since`.
 - `next_cursor` is `null` on the last page. A non-empty value means more remain, so never take a short page as the last.
-- `complete_since` is the epoch second from which the feed is complete: tombstones older than the retention window are pruned, and this value never moves backward. A `removed_since` below it is refused (above) rather than answered with a feed that silently lacks removals.
-- `next_removed_since` is present on the FIRST response of a walk only (the response that carries no `cursor`); cursor pages omit the key entirely (absent, not `null`, not `0`). It is the database clock when that first page is served, minus 300 seconds, in epoch seconds, and it is the value to keep for the next pull. The 300 seconds are the same margin as `GET /api/v1/hardware-ci`'s `next_changed_since`: a tombstone committed late, behind a transaction that stayed open, is still at or above the watermark. It is an estimate, not a proof, so run the periodic full walk below.
+- `complete_since` is the epoch second from which the feed is complete: tombstones older than the retention window are pruned, and the stored value never moves backward. The value the route reports is never later than 300 seconds before the database clock, so it can never exceed the `next_removed_since` of a first page (a forward step of the database clock cannot leave the feed with no valid `removed_since`). A `removed_since` below it is refused (above) rather than answered with a feed that silently lacks removals.
+- `page_bytes_capped` is present (`true`) only when the page ended early at the 4 MiB byte budget; it is absent otherwise. Such a page still carries a non-empty `next_cursor`, so keep following it.
+- `next_removed_since` is present on the FIRST response of a walk only (the response that carries no `cursor`); cursor pages omit the key entirely (absent, not `null`, not `0`). It is the database clock when that first page is served, minus 300 seconds, in epoch seconds, and it is the value to keep for the next pull. It is always at or above the page's own `complete_since`. The 300 seconds are the same margin as `GET /api/v1/hardware-ci`'s `next_changed_since`: a tombstone committed late, behind a transaction that stayed open, is still at or above the watermark. It is an estimate, not a proof, so run the periodic full walk below.
+
+**Read order.** A request that passes its argument and scope checks takes a bulk-read slot, reads the page of tombstones (and, on a first page, the watermark), and only then reads `complete_since` and checks it against `removed_since`. The completeness check comes last on purpose: a prune that commits while the request is in flight is caught by it, the rows already read are discarded and the request is refused with the terminal `400`. A request the prune overtakes is refused, never served short.
 
 **Errors:**
 
@@ -901,22 +904,58 @@ A repeated parameter keeps its first value and an unknown parameter is ignored.
 | `429` | The server's per-source-address rate limit (and, for an engine principal, its own per-principal limits); wait and retry the same cursor. |
 | `503` | The store could not be read (`retry_after_ms` 5000), the audit row for the page could not be persisted (the page is withheld; `Sec-Audit-Failed: true`, `retry_after_ms` 5000), or every bulk-read slot on this replica is taken (`retry_after_ms` 2000, `Retry-After: 2`, nothing read, no audit row). A failed store read is never a `200` with an empty page. |
 
-Every response carries `Cache-Control: no-store` and the A4 error envelope on a refusal. Wait `retry_after_ms` and retry the SAME cursor on a `503`; a `400` is terminal and retrying it unchanged cannot succeed.
+Every response this route produces carries `Cache-Control: no-store`, and a refusal carries the A4 error envelope. Wait `retry_after_ms` and retry the SAME cursor on a `503`; a `400` is terminal and retrying it unchanged cannot succeed.
 
 **Bulk-read slots.** The route takes one of the same per-replica bulk-read slots as `GET /api/v1/hardware-ci` and shares its cap (`--hardware-ci-read-concurrency`, see [server-admin.md](server-admin.md#bulk-device-ci-read-concurrency)), so a removals pull and a hardware pull compete for the same capacity. Walk one page at a time.
 
+**Examples.** Set `TOKEN` to an API token that holds a fleet-wide `Inventory:Read` grant (see above). First page of a walk, asking for removals since a time (`1762600000`); the response carries `next_removed_since`, which is the value to keep:
+
+```bash
+curl -sS -H "Authorization: Bearer $TOKEN" \
+  "https://yuzu.example.com/api/v1/inventory/removals?removed_since=1762600000&limit=100"
+```
+
+```json
+{
+  "data": {
+    "removals": [
+      { "agent_id": "agent-001", "removed_at": 1762689000 },
+      { "agent_id": "agent-017", "removed_at": 1762689412 }
+    ],
+    "next_cursor": "r1:998f4d3b5efac0b9:Mjo0Mh8",
+    "complete_since": 1754913600,
+    "next_removed_since": 1762689700
+  },
+  "meta": { "api_version": "v1" }
+}
+```
+
+A cursor page: pass the `next_cursor` back with the SAME `removed_since` (a cursor issued for another `removed_since` is refused). The response has no `next_removed_since`:
+
+```bash
+curl -sS -H "Authorization: Bearer $TOKEN" \
+  "https://yuzu.example.com/api/v1/inventory/removals?removed_since=1762600000&cursor=r1:998f4d3b5efac0b9:Mjo0Mh8"
+```
+
+Exact boundary: the filter is `removed_at >= removed_since`, so a `removed_since` equal to a tombstone's `removed_at` returns that tombstone again (delivery is at-least-once), and one second later does not:
+
+```bash
+curl -sS -H "Authorization: Bearer $TOKEN" \
+  "https://yuzu.example.com/api/v1/inventory/removals?removed_since=1762689000"
+```
+
 **Consumer recipe.** The feed says which devices were decommissioned; it does not carry the devices' data, so the consumer erases its own copy.
 
-1. Keep one value between runs: the `next_removed_since` of the first response of the last complete pull. To start, request the first removals page (for example with `removed_since` set to the current time) and keep its `next_removed_since` BEFORE you begin the initial full walks of `GET /api/v1/hardware-ci` and of the installed-software inventory, so a device removed while those walks run falls at or after the value you keep; use it as the first `removed_since`.
+1. Keep one value between runs: the `next_removed_since` of the first response of the last complete pull. To start, do the steps in this order: (a) call this route with `removed_since` set to the current time (epoch seconds) and keep the `next_removed_since` from that first page; (b) only then run the full walks of `GET /api/v1/hardware-ci` and of the installed-software inventory and reconcile your CMDB against them; (c) then continue pulling removals, using the kept value as the first `removed_since`. The watermark must be taken BEFORE the walks: a device decommissioned while the walks run then falls at or after the kept value and is delivered by (c), whereas a watermark taken after the walks would never deliver a removal that landed during them.
 2. Each run, request `removed_since=<kept value>` and follow `next_cursor` until it is `null`. Replace the kept value with this run's first-response `next_removed_since` only after the walk reached the end; after a failed or partial walk, reuse the old value and restart from the first page (never resume a saved cursor across runs).
 3. For each `agent_id`, erase the hardware CI and the installed software your CMDB holds for that device, UNLESS the device registered again after `removed_at`: a hardware record whose `changed_at` is newer than `removed_at`, or installed software whose `last_seen` is newer than `removed_at`, belongs to a device that came back, so keep it. A tombstone does not block re-ingest; a decommission of a device whose agent is still running is undone by that agent's next report, and the feed will carry the tombstone for it regardless.
 4. Delivery is at-least-once. A tombstone can be read again on the next pull (the filter is `removed_at >= removed_since`), and a decommission whose cascade failed and was retried records another tombstone for the same `agent_id`. Erasing a device already erased is a no-op, so the step must be idempotent.
 5. Run the periodic full walk (weekly) of `GET /api/v1/hardware-ci` and of the installed-software inventory, and reconcile your CMDB against it. It is the backstop for the 300 second margin (an estimate) and for everything the feed deliberately does not cover: it reports no removal that happened before `complete_since`, and it carries no removal for a device that stopped reporting but was never decommissioned.
-6. Tombstones are kept for 90 days. A consumer that has not pulled within that window finds its `removed_since` older than `complete_since` and receives the terminal `400`: run the full walks, reconcile, and restart from a fresh `next_removed_since`.
+6. Tombstones are kept for 90 days. A consumer that has not pulled within that window finds its `removed_since` older than `complete_since` and receives the terminal `400`. Repeat the start sequence of step 1: call this route with `removed_since` set to the current time and keep the `next_removed_since` of that first page; then run the full walks and reconcile; then continue pulling from the kept value. A first page requested with the current time as `removed_since` is accepted, because the `complete_since` the route reports is never later than 300 seconds before the database clock.
 
 A removals pull needs the same global credential as a delta; mint it as described in "Credential for a delta account" under `GET /api/v1/hardware-ci`.
 
-**Audit:** `inventory.devices.removals`, one row per served page, written after the read and fail-closed on the behavioural-PII tier (the `503` with `Sec-Audit-Failed: true` above). The device identifier is still tied to a decommission event, so a page whose audit row does not persist is not served. The detail never lists device ids. A failed store read writes the same verb with `result=failure`. A read refused as busy writes no audit row. See the `inventory.devices.removals` row of [audit-log.md](audit-log.md).
+**Audit:** `inventory.devices.removals`, one row per served page, written after the read and fail-closed on the behavioural-PII tier (the `503` with `Sec-Audit-Failed: true` above). The device identifier is still tied to a decommission event, so a page whose audit row does not persist is not served. The detail never lists device ids. A failed store read writes the same verb with `result=failure`. A read refused as busy writes no audit row, and neither does a refused argument (a missing, malformed, future or too-old `removed_since`, a bad `limit` or `cursor`). A scope-confined caller's `400` writes one `result=denied` row, best effort on REST. See the `inventory.devices.removals` row of [audit-log.md](audit-log.md).
 
 **Retention.** A background pass deletes tombstones older than 90 days, under the clock-guarded retention rules (`docs/clock-guarded-retention.md`), and records in the store how far back the feed is complete (`complete_since`).
 

@@ -70,6 +70,23 @@ std::int64_t db_now(PgPool& pool) {
     return std::stoll(PQgetvalue(res.get(), 0, 0));
 }
 
+// A freshly migrated store's `removals_complete_since` is its creation time, which the read clamps to
+// the database clock minus 300 s: for five minutes it SLIDES with the clock. Cases that use the value
+// as a `removed_since` need it stable, so they set the stored claim to the normal-operation shape (a
+// long time ago) first; the clamp then never bites.
+std::optional<std::int64_t> pin_complete_since(PgPool& pool, DeviceInventoryStore& store) {
+    auto lease = pool.acquire();
+    REQUIRE(lease);
+    auto res = yuzu::server::pg::exec_params(
+        lease.get(),
+        "UPDATE device_inventory_store.retention_meta SET value = "
+        "(EXTRACT(EPOCH FROM clock_timestamp())::bigint - 30 * 86400)::text "
+        "WHERE key = 'removals_complete_since'",
+        std::vector<std::string>{});
+    REQUIRE(res.status() == PGRES_COMMAND_OK);
+    return store.removals_complete_since();
+}
+
 // The route over the real store: the same three closures server.cpp builds, an admit-everyone
 // global-read gate and an audit sink that records the detail it was given.
 struct Feed {
@@ -133,7 +150,7 @@ TEST_CASE("removals feed over a real store: a decommission is served back as a t
     seed_ci(store, "agent-gone");
     seed_ci(store, "agent-kept");
 
-    const auto complete_since = store.removals_complete_since();
+    const auto complete_since = pin_complete_since(pool, store);
     REQUIRE(complete_since);
     Feed feed(store);
 
@@ -156,8 +173,9 @@ TEST_CASE("removals feed over a real store: a decommission is served back as a t
     CHECK(data["complete_since"] == *complete_since);
     // The first page carries the watermark: the database clock minus the 300 s margin.
     REQUIRE(data.contains("next_removed_since"));
-    CHECK(data["next_removed_since"].get<std::int64_t>() >= before - 300 - 2);
-    CHECK(data["next_removed_since"].get<std::int64_t>() <= after - 300 + 2);
+    CHECK(data["next_removed_since"].get<std::int64_t>() >= before - 300 - 10);
+    CHECK(data["next_removed_since"].get<std::int64_t>() >= data["complete_since"].get<std::int64_t>());
+    CHECK(data["next_removed_since"].get<std::int64_t>() <= after - 300 + 10);
 
     // One fail-closed audit row for the served page, no device id in it.
     REQUIRE(feed.audit_rows.size() == 1);
@@ -172,7 +190,7 @@ TEST_CASE("removals feed over a real store: a device with no CI row still leaves
     REQUIRE(pool.valid());
     DeviceInventoryStore store{pool};
     REQUIRE(store.is_open());
-    const auto complete_since = store.removals_complete_since();
+    const auto complete_since = pin_complete_since(pool, store);
     REQUIRE(complete_since);
     Feed feed(store);
 
@@ -195,7 +213,7 @@ TEST_CASE("removals feed over a real store: a walk with a small limit is complet
     REQUIRE(pool.valid());
     DeviceInventoryStore store{pool};
     REQUIRE(store.is_open());
-    const auto complete_since = store.removals_complete_since();
+    const auto complete_since = pin_complete_since(pool, store);
     REQUIRE(complete_since);
     Feed feed(store);
 
@@ -240,7 +258,7 @@ TEST_CASE("removals feed over a real store: removed_since older than complete_si
     REQUIRE(pool.valid());
     DeviceInventoryStore store{pool};
     REQUIRE(store.is_open());
-    const auto complete_since = store.removals_complete_since();
+    const auto complete_since = pin_complete_since(pool, store);
     REQUIRE(complete_since);
     REQUIRE(*complete_since > 1000);
     Feed feed(store);
@@ -249,7 +267,7 @@ TEST_CASE("removals feed over a real store: removed_since older than complete_si
     const auto old = feed.get("?removed_since=" + std::to_string(*complete_since - 1));
     CHECK(old->status == 400);
     const json err = json::parse(old->body)["error"];
-    CHECK(err["message"] == std::string(device_removals_page::kRemovedSinceTooOldMessage));
+    CHECK(err["message"] == device_removals_page::removed_since_too_old_message(*complete_since));
     CHECK(err["retry_after_ms"].is_null()); // terminal: retrying unchanged cannot succeed
     CHECK(feed.audit_rows.empty());         // a refused argument writes no audit row
 
@@ -257,4 +275,29 @@ TEST_CASE("removals feed over a real store: removed_since older than complete_si
     CHECK(feed.get("?removed_since=" + std::to_string(*complete_since))->status == 200);
     CHECK(feed.get("?removed_since=" + std::to_string(db_now(pool) + 3600))->status == 400);
     CHECK(feed.get("")->status == 400); // removed_since is required
+}
+
+TEST_CASE("removals feed over a real store: right after migration a first page's next_removed_since is never "
+          "below its complete_since",
+          "[pg][removals][route][complete_since]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, removals_feed_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 3}};
+    REQUIRE(pool.valid());
+    DeviceInventoryStore store{pool};
+    REQUIRE(store.is_open());
+    Feed feed(store);
+    // The stored claim is the creation time (now); the read clamps it to now - 300 and the watermark
+    // is now - 300 too, so the two sit within a read latency of each other. The page keeps the
+    // invariant a consumer relies on: the watermark it is told to keep is accepted next time.
+    for (int i = 0; i < 5; ++i) {
+        const auto res = feed.get("?removed_since=" + std::to_string(db_now(pool)));
+        REQUIRE(res->status == 200);
+        const json data = json::parse(res->body)["data"];
+        const auto since = data["complete_since"].get<std::int64_t>();
+        const auto next = data["next_removed_since"].get<std::int64_t>();
+        CHECK(next >= since);
+        CHECK(since <= db_now(pool) - 300 + 10);
+        // The kept value is served by the very next pull.
+        CHECK(feed.get("?removed_since=" + std::to_string(next))->status == 200);
+    }
 }

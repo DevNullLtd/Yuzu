@@ -3793,12 +3793,14 @@ TEST_CASE("removals REST: a removed_since older than complete_since is the termi
     CHECK(res->status == 400);
     const json err = json::parse(res->body)["error"];
     CHECK(err["message"] ==
-          "removed_since is older than this server's removal history: run a full walk of GET "
-          "/api/v1/hardware-ci and of the installed-software inventory, reconcile, then restart from "
-          "next_removed_since");
+          "removed_since is older than this server's removal history (complete_since=" +
+              std::to_string(kRemovalsSince + 10) +
+              "): keep next_removed_since from a first page requested with removed_since set to the "
+              "current time, then run a full walk of GET /api/v1/hardware-ci and of the "
+              "installed-software inventory, reconcile, and continue from the kept value");
     CHECK(err["retry_after_ms"].is_null());
     CHECK(err.contains("remediation"));
-    CHECK(t.removals_store.queries.empty()); // no page was read
+    CHECK(t.removals_store.queries.size() == 1); // the rows were read first and then discarded
     CHECK(t.domain_rows.empty());
     CHECK(res->body.find("r1") == std::string::npos);
     // At complete_since exactly it is served.
@@ -3892,7 +3894,8 @@ TEST_CASE("removals REST: a failed store read is a 503 with a hint and a failure
         auto res = t.sink.Get(std::string(kRemovalsPath) + since_query());
         CHECK(res->status == 503);
         CHECK(json::parse(res->body)["error"]["retry_after_ms"] == 5000);
-        CHECK(t.removals_store.queries.empty());
+        CHECK(t.removals_store.queries.size() == 1); // the rows are read first, then dropped
+        CHECK(res->body.find("r1") == std::string::npos);
     }
     SECTION("the watermark of a first page cannot be read: no page without it") {
         Twin t;
@@ -3932,7 +3935,7 @@ TEST_CASE("removals REST: unwired providers answer 503, never an empty page",
         Twin t(o);
         seed_removals(t, 1);
         CHECK(t.sink.Get(std::string(kRemovalsPath) + since_query())->status == 503);
-        CHECK(t.removals_store.queries.empty());
+        CHECK(t.removals_store.queries.size() == 1); // the rows are read first, then dropped
     }
     SECTION("no watermark provider") {
         Twin::Opts o;
@@ -4010,7 +4013,9 @@ TEST_CASE("mcp list_device_removals: served, confined Inventory:Read, read-only,
     REQUIRE(it != rows.end());
     CHECK(it->securable == "Inventory");
     CHECK(it->operation == "Read");
-    CHECK(it->service_scope == mcp::ServiceScopeClassForTest::kConfined);
+    // Every service-scoped caller is refused for this tool (a removed device has left every group), so
+    // the honest declaration is `denied`, not `confined` (clause 3 of the service-scope row).
+    CHECK(it->service_scope == mcp::ServiceScopeClassForTest::kDenied);
 
     auto res = t.post(R"({"jsonrpc":"2.0","method":"tools/list","id":1})");
     REQUIRE(res);
@@ -4037,7 +4042,8 @@ TEST_CASE("mcp list_device_removals: served, confined Inventory:Read, read-only,
          {"erase the hardware CI AND the installed software", "removed_since is REQUIRED", "next_removed_since",
           "UNLESS the device registered again after removed_at", "at-least-once", "complete_since",
           "fleet-wide Inventory:Read grant", "retry_after_ms, 5000", "retry_after_ms 2000", "fails CLOSED",
-          "inventory.devices.removals", "never resume a saved cursor across runs"}) {
+          "inventory.devices.removals", "never resume a saved cursor across runs",
+          "(1) call this tool with removed_since set to the current time"}) {
         INFO(needle);
         CHECK(d.find(needle) != std::string::npos);
     }
@@ -4170,9 +4176,12 @@ TEST_CASE("mcp list_device_removals: a removed_since older than complete_since i
     const json r = t.call("list_device_removals", {{"removed_since", kRemovalsSince}});
     REQUIRE(r.contains("error"));
     CHECK(r["error"]["code"] == mcp::kInvalidParams);
-    CHECK(r["error"]["message"] == std::string(drp::kRemovedSinceTooOldMessage));
+    CHECK(r["error"]["message"] == drp::removed_since_too_old_message(kRemovalsSince + 10));
+    CHECK(r["error"]["message"].get<std::string>().find("complete_since=" +
+                                                         std::to_string(kRemovalsSince + 10)) !=
+          std::string::npos);
     CHECK(r["error"]["data"]["retry_after_ms"].is_null());
-    CHECK(t.removals_store.queries.empty());
+    CHECK(t.removals_store.queries.size() == 1); // the rows were read first and then discarded
     CHECK(t.domain_rows.empty());
     REQUIRE(t.generic_rows.size() == 1);
     CHECK(t.generic_rows[0] == "mcp.list_device_removals|denied");
@@ -4313,6 +4322,52 @@ TEST_CASE("mcp list_device_removals: a saturated cap is a retryable error with n
     held.reset();
     CHECK_FALSE(t.call("list_device_removals", {{"removed_since", kRemovalsSince}}).contains("error"));
     CHECK(t.ci_slots->in_use() == 0);
+}
+
+TEST_CASE("removals REST: the slot is held through the audit write and freed after it",
+          "[hardware][route][rest][removals][bulk_read_slots]") {
+    Twin t(capped(1));
+    seed_removals(t, 1);
+    int in_use_during_audit = -1;
+    t.on_domain_audit = [&] { in_use_during_audit = t.ci_slots->in_use(); };
+    const auto res = t.sink.Get(std::string(kRemovalsPath) + since_query());
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    CHECK(in_use_during_audit == 1); // the read finished, the audit write still counts against the cap
+    CHECK(t.ci_slots->in_use() == 0);
+}
+
+TEST_CASE("removals: a page whose audit row is not persisted frees its slot, on REST and on MCP",
+          "[hardware][route][removals][bulk_read_slots][security]") {
+    SECTION("REST") {
+        Twin t(capped(1));
+        seed_removals(t, 2);
+        t.domain_audit_ok = false;
+        int in_use_during_audit = -1;
+        t.on_domain_audit = [&] { in_use_during_audit = t.ci_slots->in_use(); };
+        const auto res = t.sink.Get(std::string(kRemovalsPath) + since_query());
+        REQUIRE(res);
+        CHECK(res->status == 503);
+        CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
+        CHECK(in_use_during_audit == 1);
+        CHECK(t.ci_slots->in_use() == 0); // withheld, and the cap is whole again
+        // The next request is served (no slot leaked by the withheld one).
+        t.domain_audit_ok = true;
+        CHECK(t.sink.Get(std::string(kRemovalsPath) + since_query())->status == 200);
+        CHECK(t.ci_slots->in_use() == 0);
+    }
+    SECTION("MCP") {
+        Twin t(capped(1));
+        seed_removals(t, 2);
+        t.domain_audit_ok = false;
+        const json r = t.call("list_device_removals", {{"removed_since", kRemovalsSince}});
+        REQUIRE(r.contains("error"));
+        CHECK(r["error"]["message"] == "audit subsystem unavailable, request not served");
+        CHECK(t.ci_slots->in_use() == 0);
+        t.domain_audit_ok = true;
+        CHECK_FALSE(t.call("list_device_removals", {{"removed_since", kRemovalsSince}}).contains("error"));
+        CHECK(t.ci_slots->in_use() == 0);
+    }
 }
 
 TEST_CASE("mcp list_device_removals: the slot is held through both audit rows",

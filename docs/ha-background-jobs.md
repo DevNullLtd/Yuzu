@@ -49,7 +49,7 @@ recheck, provisional-MFA
 cleanup, OTA watchdog, MCP projector, the two store-worker delivery pools, and — since HA
 WS-8 — the Postgres reachability probe) each get their own entry too — the 2026-09-07 sweep
 (methodology recorded in the `kBackgroundJobs` header) brought the table to 40 after
-an earlier revision missed eight of these; later additions (55 passes now, including the one-shot
+an earlier revision missed eight of these; later additions (56 passes now, including the one-shot
 `inventory_store.purge_typed_sources` on `typed_purge_thread_`, the hourly
 `software_normalization_job.run_tick` on `SoftwareNormalizationJob::thread_`, and the per-replica
 fleet snapshot refresh on the catalogue rollup thread) are recorded in
@@ -94,7 +94,7 @@ SINGLE-WRITER-safe, reading Postgres `now()` in-SQL (the shared clock). A fourth
 (keyed on the replica-stamped `observed_at`; the register row records why that clock split is
 accepted). A sixth,
 `device_inventory_store.run_retention_prune_removals` (#8842), adopts it on the same thread (keyed on the
-database-stamped `removed_at`, 90 days, Decline; it also advances the removals feed's `complete_since`). The
+database-stamped `removed_at`, 90 days, Decline). The pass also advances the removals feed's `complete_since`, and does so FIRST: one autocommit statement raises `retention_meta.removals_complete_since` to `GREATEST(existing, db now - window + 60 s)` before the guarded delete runs (the 60 s margin covers the moment between that statement and the guard's own cutoff), and a failed raise skips the pass (nothing is deleted). Raising first can only over-claim incompleteness (a consumer gets a refusal), never claim completeness the delete has broken. The
 `concurrency_claims` reconciler gained the same advisory lock, but **not** the shared
 clock — its clock authority stays replica-local and its part-3 sanitiser is
 floors-only, so it is **DisabledUntilFixed**, not ReplicaSafe, until the

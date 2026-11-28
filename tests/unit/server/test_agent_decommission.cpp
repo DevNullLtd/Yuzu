@@ -44,6 +44,7 @@
 
 #include <libpq-fe.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -1234,4 +1235,89 @@ TEST_CASE("decommission cascade: store list is pinned to the DELETE route's docu
     CHECK(result.skipped == kCascadeStoreCount);
     CHECK(result.deleted == 0);
     CHECK(result.failed == 0);
+}
+
+// ── The tombstone follows software erasure (device removals feed, PR 2) ──────────────────────
+
+// Kills: reordering the cascade so `device_inventory` (which appends the removal tombstone) runs
+// BEFORE `software_inventory`. A consumer that acts on a tombstone erases what it holds, then
+// re-walks the software inventory to reconcile; if the tombstone were visible while the software
+// rows were still in the store, that walk would resurrect them. The tombstone must therefore follow
+// software erasure, and the only thing that guarantees it is this registration order.
+TEST_CASE("decommission cascade: software_inventory is registered BEFORE device_inventory (the tombstone "
+          "follows software erasure)",
+          "[decommission][removals]") {
+    AgentDecommission cascade{AgentDecommissionStores{}};
+    const auto result = cascade.decommission("agent-x");
+    std::ptrdiff_t software = -1;
+    std::ptrdiff_t device = -1;
+    for (std::size_t i = 0; i < result.stores.size(); ++i) {
+        if (result.stores[i].store == "software_inventory")
+            software = static_cast<std::ptrdiff_t>(i);
+        if (result.stores[i].store == "device_inventory")
+            device = static_cast<std::ptrdiff_t>(i);
+    }
+    REQUIRE(software >= 0);
+    REQUIRE(device >= 0);
+    CHECK(software < device);
+}
+
+// Kills: a paused device store that still appends a tombstone (it would announce a removal whose
+// device_ci row was never deleted), and a cascade that reports the paused store as anything but
+// Failed. The software rows are already gone at that point (the order above), which is the recorded
+// partial-cascade residual: no tombstone until a retry after the repair.
+TEST_CASE("AgentDecommission: a paused device store writes no tombstone and reports Failed, write_paused",
+          "[pg][decommission][removals]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, decommission_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 8}};
+    REQUIRE(pool.valid());
+    // Declared BEFORE the store that borrows it, so it is destroyed AFTER it.
+    std::atomic<yuzu::server::pg::CollationGate> gate{yuzu::server::pg::CollationGate::Mismatch};
+    yuzu::server::InventoryStore inventory{pool};
+    yuzu::server::SoftwareInventoryStore software_inventory{pool};
+    yuzu::server::AppPerfDailyStore app_perf_daily{pool};
+    yuzu::server::DeviceInventoryStore device_inventory{pool};
+    yuzu::server::SoftwareLicensingStore software_licensing{pool};
+    yuzu::server::AppUsageStore app_usage{pool};
+    yuzu::server::OfflineEndpointStore offline_endpoint{pool};
+    REQUIRE(inventory.is_open());
+    REQUIRE(software_inventory.is_open());
+    REQUIRE(app_perf_daily.is_open());
+    REQUIRE(device_inventory.is_open());
+    REQUIRE(software_licensing.is_open());
+    REQUIRE(app_usage.is_open());
+    REQUIRE(offline_endpoint.is_open());
+    seed_agent("agent-del", inventory, software_inventory, app_perf_daily, device_inventory,
+               software_licensing, app_usage, offline_endpoint);
+
+    device_inventory.set_write_gate(&gate);
+    REQUIRE(device_inventory.writes_deferred());
+
+    AgentDecommission cascade{AgentDecommissionStores{
+        .inventory = &inventory,
+        .software_inventory = &software_inventory,
+        .app_perf_daily = &app_perf_daily,
+        .device_inventory = &device_inventory,
+        .software_licensing = &software_licensing,
+        .app_usage = &app_usage,
+        .offline_endpoint = &offline_endpoint,
+    }};
+    const auto result = cascade.decommission("agent-del");
+
+    const auto* sw = find_store(result, "software_inventory");
+    const auto* dev = find_store(result, "device_inventory");
+    REQUIRE(sw != nullptr);
+    REQUIRE(dev != nullptr);
+    CHECK(sw->outcome == DecommissionOutcome::Deleted); // the software rows are already gone
+    CHECK(dev->outcome == DecommissionOutcome::Failed);
+    CHECK(dev->write_paused);
+    CHECK(removal_rows(pool, "agent-del") == 0);                  // no tombstone
+    CHECK(child_rows(pool, "device_ci", "agent-del") == 1);       // the CI row was not deleted
+
+    // After the repair a retry deletes the CI row and appends exactly one tombstone.
+    gate.store(yuzu::server::pg::CollationGate::Trusted);
+    const auto retry = cascade.decommission("agent-del");
+    CHECK(find_store(retry, "device_inventory")->outcome == DecommissionOutcome::Deleted);
+    CHECK(removal_rows(pool, "agent-del") == 1);
+    CHECK(child_rows(pool, "device_ci", "agent-del") == 0);
 }

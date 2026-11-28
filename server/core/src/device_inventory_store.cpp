@@ -1370,9 +1370,17 @@ std::optional<std::int64_t> DeviceInventoryStore::removals_watermark() {
 
 std::optional<std::int64_t> DeviceInventoryStore::removals_complete_since() {
     // The `::bigint` cast fails the statement on a non-numeric value (a hand-edited row), which is a
-    // degrade like any other query error, never a guessed bound.
-    return read_scalar_i64("SELECT value::bigint FROM device_inventory_store.retention_meta WHERE key = $1",
-                           std::vector<std::string>{kRemovalsCompleteSinceKey}, "removals complete_since");
+    // degrade like any other query error, never a guessed bound. The stored value is CLAMPED to the
+    // database clock minus the watermark margin in the same statement: after a forward clock step the
+    // monotonic raise could otherwise pin the claim at a future instant, leaving no `removed_since`
+    // a consumer could present (a first page's `next_removed_since` is that same clock minus the
+    // margin). A legitimate stored value is about now minus the retention window, so the clamp never
+    // bites in normal operation.
+    return read_scalar_i64(std::string("SELECT LEAST(value::bigint, (") + kDbClockSecsExpr +
+                               ") - $2::bigint) FROM device_inventory_store.retention_meta WHERE key = $1",
+                           std::vector<std::string>{kRemovalsCompleteSinceKey,
+                                                    std::to_string(kChangedSinceMarginSecs)},
+                           "removals complete_since");
 }
 
 std::optional<std::vector<DeviceRemovalRow>>
@@ -1445,14 +1453,37 @@ DeviceInventoryStore::list_device_removals(const DeviceRemovalQuery& q) {
 //    1 day (removed_at is the PostgreSQL clock, but a failover can step it); the cutoff and anchor
 //    read Postgres now(); min_plausible_reading year 2000;
 //  - cap_per_pass 50,000 at an hourly tick, a pass that hit the cap re-arms in the caller.
-// `removals_complete_since` follows ONLY a pass that ran (not declined, not skipped on the lock, not
-// failed): it is raised to that pass's cutoff and never lowered (GREATEST), so it always names an
-// instant before which the log may be missing rows. The raise is a second statement after the
-// guard's transaction (the shared helper owns that transaction); a failure between the two leaves
-// the claim older than the deletes until the next pass raises it, which an hourly tick bounds.
+// ORDER: `removals_complete_since` is raised FIRST, in ONE autocommit statement, to
+// GREATEST(existing, db now - window + kRemovalsPreRaiseMarginSeconds), and only then does the guarded delete run. The claim therefore
+// never runs behind the deletes: a pass that is declined, skipped on the advisory lock, fails or is
+// cut off after the raise leaves the claim at most one prune step AHEAD of the deletes, which makes a
+// consumer see a refusal (removed_since older than complete_since), never a 200 that silently lacks
+// removals. A failed raise skips the pass (-1, nothing deleted). It is never lowered (GREATEST).
 int DeviceInventoryStore::run_retention_prune_removals() {
     if (!open_)
         return -1;
+    {
+        auto lease = pool_.try_acquire_for(kIngestAcquireTimeout);
+        if (!lease) {
+            spdlog::warn("DeviceInventoryStore: removals prune skipped, its complete_since raise found "
+                         "no connection ({}); the next pass retries",
+                         pool_.last_error());
+            return -1;
+        }
+        pg::PgResult raise = pg::exec_params(
+            lease.get(),
+            "INSERT INTO device_inventory_store.retention_meta (key, value) "
+            "VALUES ($1, ((EXTRACT(EPOCH FROM now()))::bigint - $2::bigint + $3::bigint)::text) "
+            "ON CONFLICT (key) DO UPDATE SET value = GREATEST(retention_meta.value::bigint, "
+            "excluded.value::bigint)::text",
+            std::vector<std::string>{kRemovalsCompleteSinceKey, std::to_string(kRemovalsRetentionSeconds),
+                                     std::to_string(kRemovalsPreRaiseMarginSeconds)});
+        if (raise.status() != PGRES_COMMAND_OK) {
+            spdlog::warn("DeviceInventoryStore: removals prune skipped, raising complete_since failed: {}",
+                         ::yuzu::log_key_token(PQerrorMessage(lease.get())));
+            return -1;
+        }
+    }
     const pg::ClockGuardedPruneSpec spec{
         .store_label = kStoreName,
         .target_table = "device_inventory_store.device_removal",
@@ -1473,25 +1504,6 @@ int DeviceInventoryStore::run_retention_prune_removals() {
     const auto r = pg::run_clock_guarded_prune(pool_, spec, kIngestAcquireTimeout);
     if (r.error)
         return -1;
-    if (r.declined || r.skipped_lock)
-        return r.deleted;
-    auto lease = pool_.try_acquire_for(kIngestAcquireTimeout);
-    if (!lease) {
-        spdlog::warn("DeviceInventoryStore: removals prune ran but its complete_since raise found no "
-                     "connection ({}); the next pass retries",
-                     pool_.last_error());
-        return r.deleted;
-    }
-    pg::PgResult raise = pg::exec_params(
-        lease.get(),
-        "INSERT INTO device_inventory_store.retention_meta (key, value) "
-        "VALUES ($1, ((EXTRACT(EPOCH FROM now()))::bigint - $2::bigint)::text) "
-        "ON CONFLICT (key) DO UPDATE SET value = GREATEST(retention_meta.value::bigint, "
-        "excluded.value::bigint)::text",
-        std::vector<std::string>{kRemovalsCompleteSinceKey, std::to_string(kRemovalsRetentionSeconds)});
-    if (raise.status() != PGRES_COMMAND_OK)
-        spdlog::warn("DeviceInventoryStore: removals prune ran but raising complete_since failed: {}",
-                     ::yuzu::log_key_token(PQerrorMessage(lease.get())));
     return r.deleted;
 }
 

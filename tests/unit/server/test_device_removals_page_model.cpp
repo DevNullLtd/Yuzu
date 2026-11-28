@@ -50,11 +50,11 @@ FakeRemovalsStore store_of(int n, std::int64_t base = 1000) {
 
 constexpr std::size_t kBigBudget = 4u * 1024 * 1024;
 
-std::expected<drp::Page, drp::ReadError> page_of(FakeRemovalsStore& s, const drp::Request& rq,
+std::expected<drp::Page, drp::ReadFault> page_of(FakeRemovalsStore& s, const drp::Request& rq,
                                                  const authz::VisibleSet& scope = std::nullopt,
                                                  BulkReadSlots* slots = nullptr,
                                                  std::size_t budget = kBigBudget) {
-    return drp::read_page(s.reader(), s.complete_since_fn(), rq, scope, slots, budget);
+    return drp::read_page(s.reader(), s.complete_since_fn(), s.watermark_fn(), rq, scope, slots, budget);
 }
 
 } // namespace
@@ -358,6 +358,7 @@ TEST_CASE("removals page model: a confined caller is refused first, before the c
         CHECK(p.error() == drp::ReadError::kNeedsGlobalRead);
         CHECK(s.queries.empty());
         CHECK(s.complete_since_calls == 0);
+        CHECK(s.watermark_calls == 0);
     }
     // A caller with global read (nullopt) is served the whole feed.
     const auto global = page_of(s, request(1000), std::nullopt);
@@ -394,7 +395,8 @@ TEST_CASE("removals page model: a removed_since older than complete_since is ref
     const auto old = page_of(s, request(999));
     REQUIRE_FALSE(old);
     CHECK(old.error() == drp::ReadError::kTooOld);
-    CHECK(s.queries.empty()); // no page read
+    CHECK(old.error().complete_since == 1000); // the refusal names the claim it was older than
+    CHECK(s.queries.size() == 1); // the rows were read FIRST, then discarded: never served
     const auto eq = page_of(s, request(1000));
     REQUIRE(eq);
     CHECK(eq->complete_since == 1000);
@@ -405,6 +407,69 @@ TEST_CASE("removals page model: a removed_since older than complete_since is ref
     const auto mid = page_of(s, request(1000, drp::encode_cursor({1}, fp)));
     REQUIRE_FALSE(mid);
     CHECK(mid.error() == drp::ReadError::kTooOld);
+}
+
+TEST_CASE("removals page model: complete_since is read AFTER the rows, so a prune that overtakes the read "
+          "discards them and refuses",
+          "[removals][page_model][complete_since][read_order]") {
+    SECTION("a prune that raises complete_since DURING the page read: no rows are served") {
+        auto s = store_of(3);
+        s.complete_since = 500; // the request is fresh at the moment the read starts
+        s.during_read = [](FakeRemovalsStore& st) { st.complete_since = 5000; }; // the prune commits
+        BulkReadSlots slots(1, std::chrono::milliseconds{20});
+        const auto p = page_of(s, request(1000), std::nullopt, &slots);
+        REQUIRE_FALSE(p);
+        CHECK(p.error() == drp::ReadError::kTooOld);
+        CHECK(p.error().complete_since == 5000);
+        CHECK(s.queries.size() == 1);    // the rows WERE read, then dropped
+        CHECK(slots.in_use() == 0);      // and the slot is free again
+    }
+    SECTION("the same on a cursor page") {
+        auto s = store_of(3);
+        s.complete_since = 500;
+        s.during_read = [](FakeRemovalsStore& st) { st.complete_since = 5000; };
+        const auto fp = drp::filter_fingerprint(request(1000));
+        const auto p = page_of(s, request(1000, drp::encode_cursor({1}, fp)));
+        REQUIRE_FALSE(p);
+        CHECK(p.error() == drp::ReadError::kTooOld);
+    }
+    SECTION("a prune that does not pass removed_since leaves the page served") {
+        auto s = store_of(3);
+        s.complete_since = 500;
+        s.during_read = [](FakeRemovalsStore& st) { st.complete_since = 1000; }; // equal is served
+        const auto p = page_of(s, request(1000));
+        REQUIRE(p);
+        CHECK(p->rows.size() == 3);
+        CHECK(p->complete_since == 1000); // the value read AFTER the rows is the one served
+    }
+    SECTION("the order of the three store reads on a first page: rows, watermark, complete_since") {
+        auto s = store_of(2);
+        std::vector<std::string> order;
+        const drp::Reader reader = [&](const DeviceRemovalQuery& q) {
+            order.push_back("rows");
+            return s.read(q);
+        };
+        const drp::Watermark watermark = [&] {
+            order.push_back("watermark");
+            return s.watermark;
+        };
+        const drp::CompleteSince since = [&] {
+            order.push_back("complete_since");
+            return s.complete_since;
+        };
+        const auto p = drp::read_page(reader, since, watermark, request(1000), std::nullopt, nullptr,
+                                      kBigBudget);
+        REQUIRE(p);
+        CHECK(order == std::vector<std::string>{"rows", "watermark", "complete_since"});
+        // A cursor page makes no watermark call.
+        order.clear();
+        const auto fp = drp::filter_fingerprint(request(1000));
+        const auto c = drp::read_page(reader, since, watermark,
+                                      request(1000, drp::encode_cursor({1}, fp)), std::nullopt, nullptr,
+                                      kBigBudget);
+        REQUIRE(c);
+        CHECK(order == std::vector<std::string>{"rows", "complete_since"});
+    }
 }
 
 TEST_CASE("removals page model: a failed or unwired read is kDegraded, never an empty page",
@@ -422,16 +487,15 @@ TEST_CASE("removals page model: a failed or unwired read is kDegraded, never an 
         const auto p = page_of(s, request(1000));
         REQUIRE_FALSE(p);
         CHECK(p.error() == drp::ReadError::kDegraded);
-        CHECK(s.queries.empty());
     }
     SECTION("an unwired complete_since provider and an unwired reader") {
         auto s = store_of(2);
-        const auto no_since = drp::read_page(s.reader(), drp::CompleteSince{}, request(1000),
-                                             std::nullopt, nullptr, kBigBudget);
+        const auto no_since = drp::read_page(s.reader(), drp::CompleteSince{}, s.watermark_fn(),
+                                             request(1000), std::nullopt, nullptr, kBigBudget);
         REQUIRE_FALSE(no_since);
         CHECK(no_since.error() == drp::ReadError::kDegraded);
-        const auto no_reader = drp::read_page(drp::Reader{}, s.complete_since_fn(), request(1000),
-                                              std::nullopt, nullptr, kBigBudget);
+        const auto no_reader = drp::read_page(drp::Reader{}, s.complete_since_fn(), s.watermark_fn(),
+                                              request(1000), std::nullopt, nullptr, kBigBudget);
         REQUIRE_FALSE(no_reader);
         CHECK(no_reader.error() == drp::ReadError::kDegraded);
     }
@@ -524,7 +588,7 @@ TEST_CASE("removals page model: next_removed_since is stamped on a first page on
     s.watermark = 1'699'999'700;
 
     const auto rq = request(1000, {}, 2);
-    auto first = drp::with_watermark(page_of(s, rq), rq, s.watermark_fn());
+    auto first = page_of(s, rq);
     REQUIRE(first);
     REQUIRE(first->next_removed_since);
     CHECK(*first->next_removed_since == 1'699'999'700);
@@ -533,7 +597,7 @@ TEST_CASE("removals page model: next_removed_since is stamped on a first page on
 
     // A cursor page is passed through, the provider is NOT called and the key is ABSENT (not null).
     const auto cq = request(1000, first->next_cursor, 2);
-    auto later = drp::with_watermark(page_of(s, cq), cq, s.watermark_fn());
+    auto later = page_of(s, cq);
     REQUIRE(later);
     CHECK_FALSE(later->next_removed_since);
     CHECK(s.watermark_calls == 1);
@@ -542,10 +606,29 @@ TEST_CASE("removals page model: next_removed_since is stamped on a first page on
     // An empty page (nothing removed) still gets the watermark: the first page's shape does not
     // depend on the data.
     const auto eq = request(9000, {}, 2);
-    auto empty = drp::with_watermark(page_of(s, eq), eq, s.watermark_fn());
+    auto empty = page_of(s, eq);
     REQUIRE(empty);
     CHECK(empty->rows.empty());
     CHECK(empty->next_removed_since.has_value());
+}
+
+TEST_CASE("removals page model: a first page's next_removed_since is never below its complete_since",
+          "[removals][page_model][watermark][complete_since]") {
+    auto s = store_of(2);
+    // The clamped claim can sit a read latency above the watermark read just before it.
+    s.watermark = 5000;
+    s.complete_since = 5001;
+    const auto p = page_of(s, request(5001));
+    REQUIRE(p);
+    REQUIRE(p->next_removed_since);
+    CHECK(*p->next_removed_since == 5001);
+    CHECK(*p->next_removed_since >= p->complete_since);
+    // The ordinary case is untouched: the watermark far above the claim is handed out as it is.
+    s.watermark = 1'699'999'700;
+    s.complete_since = 1000;
+    const auto q = page_of(s, request(1000));
+    REQUIRE(q);
+    CHECK(*q->next_removed_since == 1'699'999'700);
 }
 
 TEST_CASE("removals page model: a first page with no watermark is kDegraded and frees its slot",
@@ -555,20 +638,21 @@ TEST_CASE("removals page model: a first page with no watermark is kDegraded and 
     const auto rq = request(1000);
     SECTION("the read failed") {
         s.watermark = std::nullopt;
-        const auto p = drp::with_watermark(page_of(s, rq, std::nullopt, &slots), rq, s.watermark_fn());
+        const auto p = page_of(s, rq, std::nullopt, &slots);
         REQUIRE_FALSE(p);
         CHECK(p.error() == drp::ReadError::kDegraded);
         CHECK(slots.in_use() == 0);
     }
     SECTION("the provider is unwired") {
-        const auto p = drp::with_watermark(page_of(s, rq, std::nullopt, &slots), rq, drp::Watermark{});
+        const auto p = drp::read_page(s.reader(), s.complete_since_fn(), drp::Watermark{}, rq,
+                                      std::nullopt, &slots, kBigBudget);
         REQUIRE_FALSE(p);
         CHECK(p.error() == drp::ReadError::kDegraded);
         CHECK(slots.in_use() == 0);
     }
-    SECTION("an error from read_page passes through and the provider is not called") {
+    SECTION("a failed page read is kDegraded and the provider is not called") {
         s.degraded = true;
-        const auto p = drp::with_watermark(page_of(s, rq), rq, s.watermark_fn());
+        const auto p = page_of(s, rq);
         REQUIRE_FALSE(p);
         CHECK(p.error() == drp::ReadError::kDegraded);
         CHECK(s.watermark_calls == 0);
@@ -576,7 +660,8 @@ TEST_CASE("removals page model: a first page with no watermark is kDegraded and 
     SECTION("a cursor page needs no provider at all") {
         const auto fp = drp::filter_fingerprint(request(1000));
         const auto cq = request(1000, drp::encode_cursor({1}, fp));
-        const auto p = drp::with_watermark(page_of(s, cq), cq, drp::Watermark{});
+        const auto p = drp::read_page(s.reader(), s.complete_since_fn(), drp::Watermark{}, cq,
+                                      std::nullopt, nullptr, kBigBudget);
         REQUIRE(p);
     }
 }
@@ -635,10 +720,28 @@ TEST_CASE("removals page model: describe_read_error answers every enumerator, on
         const auto scope = drp::describe_read_error(E::kNeedsGlobalRead, surface);
         CHECK(scope.audit_detail == "device removals (" + name + ") state=needs global read");
     }
-    CHECK(drp::describe_read_error(E::kTooOld, drp::Surface::kRest).message ==
-          "removed_since is older than this server's removal history: run a full walk of GET "
-          "/api/v1/hardware-ci and of the installed-software inventory, reconcile, then restart "
-          "from next_removed_since");
+    // The too-old message is the S4 text, naming the claim, with the watermark taken BEFORE the walks.
+    const std::string too_old_text =
+        "removed_since is older than this server's removal history (complete_since=1234): keep "
+        "next_removed_since from a first page requested with removed_since set to the current time, "
+        "then run a full walk of GET /api/v1/hardware-ci and of the installed-software inventory, "
+        "reconcile, and continue from the kept value";
+    CHECK(drp::describe_read_error(drp::ReadFault{E::kTooOld, 1234}, drp::Surface::kRest).message ==
+          too_old_text);
+    CHECK(drp::describe_read_error(drp::ReadFault{E::kTooOld, 1234}, drp::Surface::kMcp).message ==
+          too_old_text);
+    CHECK(drp::removed_since_too_old_message(1234) == too_old_text);
+    {
+        const std::string rem(drp::describe_read_error(E::kTooOld, drp::Surface::kRest).remediation);
+        const auto pos_first = rem.find("first page");
+        const auto pos_walk = rem.find("full walks");
+        const auto pos_continue = rem.find("continue pulling");
+        REQUIRE(pos_first != std::string::npos);
+        REQUIRE(pos_walk != std::string::npos);
+        REQUIRE(pos_continue != std::string::npos);
+        CHECK(pos_first < pos_walk); // the watermark is taken BEFORE the walks
+        CHECK(pos_walk < pos_continue);
+    }
     // The scope refusal names the credential it needs and no device or count.
     const auto confined = drp::describe_read_error(E::kNeedsGlobalRead, drp::Surface::kRest);
     CHECK(std::string(confined.remediation).find("fleet-wide Inventory:Read grant") != std::string::npos);
@@ -657,7 +760,7 @@ TEST_CASE("removals page model: the page JSON is exactly the documented shape",
     auto s = store_of(3);
     s.complete_since = 700;
     const auto rq = request(1000, {}, 2);
-    auto p = drp::with_watermark(page_of(s, rq), rq, s.watermark_fn());
+    auto p = page_of(s, rq);
     REQUIRE(p);
     const json j = drp::page_json(*p);
     CHECK(j["removals"].size() == 2);

@@ -960,14 +960,13 @@ void HardwareRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
         const device_removals_page::Request& rq = *parsed;
         // `deps_.ci_read_slots` is the SHARED bulk-read concurrency cap (bulk_read_slots.hpp), held
         // across the store reads and this page's access-audit write (Page::hold). Null means no cap
-        // (tests only). `with_watermark` stamps `next_removed_since` on a FIRST page only (no cursor)
-        // while the slot is still held; an unwired or failed provider turns a first page into the
-        // kDegraded answer below (a 503), never a first page without the field.
-        auto read = device_removals_page::with_watermark(
-            device_removals_page::read_page(deps_.removals_reader, deps_.removals_complete_since_fn, rq,
-                                            gate.scope, deps_.ci_read_slots,
-                                            device_removals_page::kRestRowBudgetBytes),
-            rq, deps_.removals_watermark_fn);
+        // (tests only). `read_page` reads the rows, then (a FIRST page only, no cursor) the watermark
+        // that becomes `next_removed_since`, then `complete_since` LAST: a request the prune has
+        // overtaken is refused with its rows discarded, never served short. An unwired or failed
+        // provider is the kDegraded answer below (a 503), never a first page without the field.
+        auto read = device_removals_page::read_page(
+            deps_.removals_reader, deps_.removals_complete_since_fn, deps_.removals_watermark_fn, rq,
+            gate.scope, deps_.ci_read_slots, device_removals_page::kRestRowBudgetBytes);
         if (!read) {
             // ONE answer per failure, shared with MCP (device_removals_page::describe_read_error): a
             // confined caller and a too-old removed_since are TERMINAL 400s (no row on REST), a
@@ -983,7 +982,7 @@ void HardwareRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                     std::string(device_removals_page::kAuditTargetType),
                     std::string(device_removals_page::kAuditTargetId), f.audit_detail);
             res.status = f.unavailable ? 503 : 400;
-            if (read.error() == device_removals_page::ReadError::kBusy && deps_.ci_read_busy_fn)
+            if (read.error().kind == device_removals_page::ReadError::kBusy && deps_.ci_read_busy_fn)
                 deps_.ci_read_busy_fn(device_removals_page::Surface::kRest);
             if (f.retry_after_header)
                 res.set_header("Retry-After", std::to_string((f.retry_after_ms + 999) / 1000));

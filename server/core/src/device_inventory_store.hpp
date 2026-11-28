@@ -269,9 +269,12 @@ public:
     list_device_removals(const DeviceRemovalQuery& q);
 
     /// The epoch second from which the removal feed is complete: the store's creation time on an
-    /// empty database, moved forward (never back) by each retention pass that ran. A consumer whose
-    /// `removed_since` is older than this has missed removals the feed no longer holds. `std::nullopt`
-    /// on a closed store, a lease timeout, a query error or a missing or unparseable row, NEVER a guess.
+    /// empty database, moved forward (never back) by each retention pass. A consumer whose
+    /// `removed_since` is older than this has missed removals the feed may no longer hold. The stored
+    /// value is clamped IN SQL to the database clock minus `kChangedSinceMarginSecs`
+    /// (`LEAST(stored, now - 300)`), so a forward clock step can never leave the claim ahead of the
+    /// `next_removed_since` a first page hands out. `std::nullopt` on a closed store, a lease
+    /// timeout, a query error or a missing or unparseable row, NEVER a guess.
     [[nodiscard]] std::optional<std::int64_t> removals_complete_since();
 
     /// The value a removals consumer keeps as its next `removed_since`: exactly `device_ci_watermark`
@@ -282,15 +285,22 @@ public:
 
     /// Clock-guarded, capped prune of `device_removal` rows older than `kRemovalsRetentionSeconds`
     /// (docs/clock-guarded-retention.md, all seven parts through `pg::run_clock_guarded_prune`; a
-    /// missing anchor DECLINES the first pass). After a pass that actually ran (not declined, not
-    /// skipped on the advisory lock, not failed) it moves `retention_meta.removals_complete_since`
-    /// forward to that pass's cutoff, never backward. Returns rows deleted, 0 on a decline, a lost
-    /// lock race or nothing due, -1 when the store is not open or the pass failed. A pass that hit
-    /// the cap may have more: the caller re-arms.
+    /// missing anchor DECLINES the first pass). ORDER: `retention_meta.removals_complete_since` is
+    /// raised FIRST, in one autocommit statement, to GREATEST(existing, database now minus the
+    /// window), and only then does the guarded delete run, so the claim never runs behind the deletes
+    /// (a declined, skipped or failed pass leaves it at most one prune step ahead, which a consumer
+    /// sees as a refusal, never a short 200). If the raise cannot be made the pass is skipped and
+    /// nothing is deleted. Returns rows deleted, 0 on a decline, a lost lock race or nothing due, -1
+    /// when the store is not open, the raise failed or the pass failed. A pass that hit the cap may
+    /// have more: the caller re-arms.
     int run_retention_prune_removals();
 
     static constexpr std::int64_t kRemovalsRetentionSeconds = 90LL * 24 * 60 * 60;
     static constexpr int kRemovalsPruneCapPerPass = 50'000;
+    /// The pre-raise claims `now - window + this`: the guard computes its own cutoff a moment later, and
+    /// over-claiming incompleteness by this margin keeps the claim at or ahead of every row the pass can
+    /// delete (a consumer about 90 days stale is refused a minute early, never served short).
+    static constexpr std::int64_t kRemovalsPreRaiseMarginSeconds = 60;
 
 private:
     /// Count one refused write (`op` is "ingest" or "delete") and log once per entry into the

@@ -497,9 +497,15 @@ TEST_CASE("openapi_spec_json(): GET /inventory/removals documents the removals f
         CHECK(d.find(needle) != std::string::npos);
     }
     const std::string r400 = get["responses"]["400"]["description"].get<std::string>();
-    CHECK(r400.find("removed_since is older than this server's removal history: run a full walk of GET "
-                    "/api/v1/hardware-ci and of the installed-software inventory, reconcile, then "
-                    "restart from next_removed_since") != std::string::npos);
+    CHECK(r400.find("removed_since is older than this server's removal history (complete_since=<epoch>): "
+                    "keep next_removed_since from a first page requested with removed_since set to the "
+                    "current time, then run a full walk of GET /api/v1/hardware-ci and of the "
+                    "installed-software inventory, reconcile, and continue from the kept value") !=
+          std::string::npos);
+    // The confined 400 writes a `denied` audit row, so the 400 text must not claim "no audit row".
+    CHECK(r400.find("A 400 writes no audit row") == std::string::npos);
+    CHECK(d.find("Every response this route produces carries Cache-Control: no-store") !=
+          std::string::npos);
     CHECK(r400.find("confined to a scope") != std::string::npos);
     CHECK(r400.find("terminal") != std::string::npos);
 

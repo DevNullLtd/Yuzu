@@ -16,9 +16,10 @@
 ///
 /// SCOPE: global read only. A removed device has left every management group, so a scope cannot be
 /// applied to its tombstone and a confined partial list would read as a complete one: a caller whose
-/// read is confined (the gate's `VisibleSet` is a present set) is refused FIRST, before the cursor and
-/// before any read, with a terminal `kNeedsGlobalRead` (400 / -32602). Nothing in a refusal or a page
-/// names a device outside any scope or carries a count.
+/// read is confined (the gate's `VisibleSet` is a present set) is refused with a terminal
+/// `kNeedsGlobalRead` (400 / -32602). That refusal is the FIRST statement of `read_page`, before the
+/// cursor, the slot and any store read (argument parsing in the transport comes before `read_page`).
+/// Nothing in a refusal or a page names a device outside any scope or carries a count.
 ///
 /// NO COLLATION GATE. The device-CI collation gate protects ordered reads of the text key `agent_id`.
 /// This read pages by the integer `seq` and filters by the integer `removed_at`; it never orders by,
@@ -63,7 +64,6 @@ inline constexpr std::int64_t kRemovedSinceFutureSkewSecs = 60;
 
 /// The transport-neutral pieces shared with the hardware CI bulk read.
 using Surface = hardware_ci_page::Surface;
-using ReadFailure = hardware_ci_page::ReadFailure;
 using ArgFault = hardware_ci_page::ArgFault;
 using ArgError = hardware_ci_page::ArgError;
 using Params = hardware_ci_page::Params;
@@ -81,13 +81,20 @@ inline constexpr std::string_view kRemovedSinceFutureMessage =
     "clock)";
 /// A `removed_since` older than `complete_since`: tombstones before it were pruned, so the feed
 /// would silently lack removals. TERMINAL; the same text on REST and MCP.
-inline constexpr std::string_view kRemovedSinceTooOldMessage =
-    "removed_since is older than this server's removal history: run a full walk of GET "
-    "/api/v1/hardware-ci and of the installed-software inventory, reconcile, then restart from "
-    "next_removed_since";
+/// The message ends with the ORDER that matters: take the fresh watermark BEFORE the walks, so a
+/// removal that lands while the walks run is still delivered by the pull that follows them.
+inline constexpr std::string_view kRemovedSinceTooOldPrefix =
+    "removed_since is older than this server's removal history (complete_since=";
+inline constexpr std::string_view kRemovedSinceTooOldSuffix =
+    "): keep next_removed_since from a first page requested with removed_since set to the current "
+    "time, then run a full walk of GET /api/v1/hardware-ci and of the installed-software inventory, "
+    "reconcile, and continue from the kept value";
+/// The full too-old message for a `complete_since` (epoch seconds): prefix + the number + suffix.
+[[nodiscard]] std::string removed_since_too_old_message(std::int64_t complete_since);
 inline constexpr std::string_view kRemovedSinceTooOldRemediation =
-    "run full walks of the hardware CI and the installed software, reconcile your copy, then "
-    "restart from the next_removed_since of a fresh first page";
+    "request a first page with removed_since set to the current time and keep its "
+    "next_removed_since, then run full walks of the hardware CI and the installed software, "
+    "reconcile your copy, and continue pulling removals from the kept value";
 /// The A4 `remediation` of a scope-confined caller, the same text on REST and MCP. It names the
 /// credential the caller needs.
 inline constexpr std::string_view kNeedsGlobalReadRemediation =
@@ -161,15 +168,19 @@ struct Page {
     std::string next_cursor;
     /// The byte budget (not the row count) ended the page.
     bool byte_capped{false};
-    /// The epoch second from which the feed is complete, read on this page. Served on every page.
+    /// The epoch second from which the feed is complete, read on this page AFTER its rows. Served on
+    /// every page.
     std::int64_t complete_since{0};
     /// The bulk-read slot, still HELD when `read_page` returns a served page: the transport keeps it
     /// through the access-audit write and calls `release_slot()` right after (the same contract as
     /// `hardware_ci_page::Page::hold`). Dropping the `Page` releases it too. Move-only.
     std::optional<BulkReadSlots::Slot> hold;
     void release_slot() noexcept { hold.reset(); }
-    /// The watermark a consumer keeps for its NEXT pull, set by `with_watermark` ONLY on a FIRST page
-    /// (no cursor). A cursor page leaves it empty and `page_json` omits the key.
+    /// The watermark a consumer keeps for its NEXT pull, set by `read_page` ONLY on a FIRST page (no
+    /// cursor). A cursor page leaves it empty and `page_json` omits the key. NEVER below
+    /// `complete_since` (raised to it when the two reads straddle a clock tick): the store clamps
+    /// `complete_since` to the database clock minus the same 300 s, so the value a consumer keeps is
+    /// always accepted by its next pull.
     std::optional<std::int64_t> next_removed_since;
 };
 
@@ -180,8 +191,10 @@ struct Page {
 ///  - `kBusy`: every bulk-read slot was taken for the whole bounded wait. A 503 with the busy hint
 ///    and a `Retry-After`; nothing was read or served, so NO audit row on either transport.
 ///  - `kNeedsGlobalRead`: TERMINAL (400 / -32602). The caller's read is confined to a scope. Decided
-///    from the scope alone, FIRST, before the cursor and any read.
-///  - `kTooOld`: TERMINAL (400 / -32602). `removed_since` is older than `complete_since`.
+///    from the scope alone: the first statement of `read_page`, before the cursor, the slot and any
+///    store read.
+///  - `kTooOld`: TERMINAL (400 / -32602). `removed_since` is older than `complete_since`, read AFTER
+///    the page rows: the rows already read are discarded, never served.
 ///  - `kCount`: NOT an error; a sentinel one past the last real enumerator (a test walks every value
 ///    and a `static_assert` ties a table to the count). A new enumerator goes BEFORE it.
 enum class ReadError {
@@ -194,9 +207,33 @@ enum class ReadError {
     kCount
 };
 
+/// Why `read_page` failed: the `ReadError` plus, for `kTooOld` only, the `complete_since` the request
+/// was older than (the message names it). Implicitly built from a bare `ReadError`; compares equal to
+/// a `ReadError` by its kind.
+struct ReadFault {
+    ReadError kind{ReadError::kDegraded};
+    std::int64_t complete_since{0};
+    // NOLINTNEXTLINE(google-explicit-constructor): a bare ReadError IS a fault with no detail.
+    ReadFault(ReadError k, std::int64_t cs = 0) : kind(k), complete_since(cs) {}
+    friend bool operator==(const ReadFault& f, ReadError e) { return f.kind == e; }
+};
+
 /// Wire message for a refused request. `kDegraded` has no caller-input message (it is a 503) and
-/// yields the generic unavailable text.
-[[nodiscard]] std::string_view read_error_message(ReadError e);
+/// yields the generic unavailable text. `complete_since` is read only for `kTooOld`.
+[[nodiscard]] std::string read_error_message(ReadError e, std::int64_t complete_since = 0);
+
+/// `hardware_ci_page::ReadFailure` with an OWNED message (the too-old text embeds a number). Same
+/// field meanings.
+struct ReadFailure {
+    bool unavailable{false};
+    std::string message;
+    std::string_view remediation;
+    std::int64_t retry_after_ms{-1};
+    bool retry_after_header{false};
+    bool domain_audit_row{false};
+    std::string_view audit_outcome;
+    std::string audit_detail;
+};
 
 /// Everything a transport needs to answer a failed `read_page`, decided in ONE place (a new
 /// `ReadError` enumerator is a `-Wswitch` warning here and fails the every-enumerator test). See
@@ -206,27 +243,25 @@ enum class ReadError {
 /// hardware CI delta's scope refusal does). Every other refusal (a cursor, a too-old removed_since)
 /// writes no domain row on either transport and on MCP only the generic `denied` row; a busy refusal
 /// writes none at all.
-[[nodiscard]] ReadFailure describe_read_error(ReadError e, Surface surface);
+[[nodiscard]] ReadFailure describe_read_error(const ReadFault& fault, Surface surface);
 
-/// One page: refuse a confined caller, decode the cursor, take a read slot, read `complete_since`
-/// (refusing a `removed_since` older than it), read the page, then cut to the count and to
-/// `row_budget_bytes`. `scope` is the gate's `VisibleSet`: present means confined. `slots` is the
-/// shared bulk-read cap and has NO default (null = no cap, tests only); the slot is held across both
-/// reads and handed back in `Page::hold`. Rows are kept while the running sum of `row_wire_bytes`
-/// stays within the budget; the first row is always kept. A `rq.limit` outside [1, kPageMax] is
-/// clamped. There is no collation gate parameter (see the file comment).
-[[nodiscard]] std::expected<Page, ReadError>
-read_page(const Reader& read, const CompleteSince& complete_since, const Request& rq,
-          const authz::VisibleSet& scope, BulkReadSlots* slots, std::size_t row_budget_bytes);
-
-/// Stamps `Page::next_removed_since` on a FIRST page (no cursor) and is the ONLY place that does. A
-/// cursor page is passed through and the provider is NOT called. An error passes through. On a first
-/// page an empty provider or a `nullopt` answer replaces the page with `ReadError::kDegraded` (the
-/// dropped `Page` releases its slot), never a first page without the field. Runs while the slot is
-/// still held.
-[[nodiscard]] std::expected<Page, ReadError> with_watermark(std::expected<Page, ReadError> read,
-                                                            const Request& rq,
-                                                            const Watermark& watermark);
+/// One page: refuse a confined caller (the FIRST statement), decode the cursor, take a read slot,
+/// read the page rows, then (on a FIRST page only, no cursor) the watermark, then LAST
+/// `complete_since`; a `removed_since` older than that `complete_since` DISCARDS the rows already read
+/// and answers `kTooOld`, so a prune that committed between the page read and the check can never
+/// leave a 200 that silently lacks removals. Then cut to the count and to `row_budget_bytes`. `scope`
+/// is the gate's `VisibleSet`: present means confined. `slots` is the shared bulk-read cap and has NO
+/// default (null = no cap, tests only); the slot is held across every store read and handed to the
+/// caller in `Page::hold`. An unwired or failed provider (`complete_since` always, `watermark` on a
+/// first page) is `kDegraded`, never a guessed value. `Page::next_removed_since` is stamped HERE and
+/// only here, and only on a first page: a cursor page never calls the watermark provider. Rows are
+/// kept while the running sum of `row_wire_bytes` stays within the budget; the first row is always
+/// kept. A `rq.limit` outside [1, kPageMax] is clamped. There is no collation gate parameter (see the
+/// file comment).
+[[nodiscard]] std::expected<Page, ReadFault>
+read_page(const Reader& read, const CompleteSince& complete_since, const Watermark& watermark,
+          const Request& rq, const authz::VisibleSet& scope, BulkReadSlots* slots,
+          std::size_t row_budget_bytes);
 
 /// The byte length of `row_json(row)` exactly as both surfaces serve it.
 [[nodiscard]] std::size_t row_wire_bytes(const DeviceRemovalRow& row);

@@ -107,7 +107,8 @@ void answer_roster_unreadable(const ToolCallContext& ctx, const char* verb, cons
 // audit table could park on a pooled connection (#7951). `yuzu_hardware_ci_read_busy_total` is the
 // record of a refusal. The envelope omits audit_persisted (nothing was meant to persist), like
 // answer_audit_withheld. The error is retryable with the failure table's hint.
-void answer_read_busy(const ToolCallContext& ctx, const hardware_ci_page::ReadFailure& f) {
+template <class Failure> // hardware_ci_page::ReadFailure or device_removals_page::ReadFailure
+void answer_read_busy(const ToolCallContext& ctx, const Failure& f) {
     answer(ctx, ctx.a4_error(kInternalError, std::string(f.message), std::string(f.remediation),
                              f.retry_after_ms, {}, /*audit_ok=*/true));
 }
@@ -344,17 +345,17 @@ void handle_list_device_removals(const ToolCallContext& ctx) {
     // deps->ci_read_slots: the bulk-read concurrency cap shared with list_hardware_ci_records and
     // REST, held across the store reads and this page's two audit rows (Page::hold). Null means no
     // cap (tests only). No collation gate: this read never orders by agent_id (see the model header).
-    // with_watermark stamps next_removed_since on a FIRST page only (no cursor) while the slot is
-    // still held; an unwired or failed provider is the kDegraded answer below, never a first page
-    // without the field.
-    auto read = drp::with_watermark(
-        drp::read_page(deps->removals_reader, deps->removals_complete_since_fn, *rq, gate.scope,
-                       deps->ci_read_slots, drp::kMcpRowBudgetBytes),
-        *rq, deps->removals_watermark_fn);
+    // read_page reads the rows, then (a FIRST page only, no cursor) the watermark that becomes
+    // next_removed_since, then complete_since LAST while the slot is still held: a request the prune
+    // has overtaken is refused with its rows discarded. An unwired or failed provider is the
+    // kDegraded answer below, never a first page without the field.
+    auto read = drp::read_page(deps->removals_reader, deps->removals_complete_since_fn,
+                               deps->removals_watermark_fn, *rq, gate.scope, deps->ci_read_slots,
+                               drp::kMcpRowBudgetBytes);
     if (!read) {
         // ONE answer per failure, shared with REST (drp::describe_read_error).
         const auto f = drp::describe_read_error(read.error(), drp::Surface::kMcp);
-        if (read.error() == drp::ReadError::kBusy) {
+        if (read.error().kind == drp::ReadError::kBusy) {
             // Busy: nothing was read or served, so no audit row at all (see answer_read_busy).
             if (deps->ci_read_busy_fn)
                 deps->ci_read_busy_fn(drp::Surface::kMcp);
@@ -651,13 +652,17 @@ constexpr ToolRecord kToolRecords[] = {
      "and use the REST route for a scheduled bulk pull); pass next_cursor back as cursor until it is "
      "null, and never treat a short page as the last (a page also ends early at 1 MiB of rows, "
      "page_bytes_capped true). complete_since is the epoch second from which the feed is complete "
-     "(tombstones are kept 90 days): a removed_since below it is a terminal -32602 (run the full walks, "
-     "reconcile, restart from a fresh next_removed_since). A missing, malformed, negative or "
+     "(tombstones are kept 90 days): a removed_since below it is a terminal -32602; recover in this "
+     "order: (1) call this tool with removed_since set to the current time (epoch seconds) and keep the "
+     "next_removed_since of that first page, (2) then run a full walk of list_hardware_ci_records and of "
+     "the installed-software inventory and reconcile, (3) then continue pulling removals from the kept "
+     "value (a watermark taken after the walks would miss removals that landed during them). A missing, malformed, negative or "
      "future-dated removed_since, a wrongly typed or out-of-range limit and a refused cursor (over 2048 "
      "bytes, malformed, or issued for a different removed_since) are -32602, never clamped; terminal, "
      "do not retry them unchanged. It needs a credential holding a fleet-wide Inventory:Read grant: a "
-     "scope-confined caller (management-group or service-scoped token) gets a terminal -32602, because a "
-     "removed device has left every group and no scope can be applied. A failed store read is a "
+     "scope-confined caller (management-group token) gets a terminal -32602, because a removed device has "
+     "left every group and no scope can be applied, and a service-scoped token is refused as for every "
+     "tool of the denied class. A failed store read is a "
      "retryable error (wait retry_after_ms, 5000, then call once more; do not loop), never an empty "
      "page. Read one page at a time: the tool shares the per-replica bulk-read slots with "
      "list_hardware_ci_records, and when every slot is taken the call is refused with a retryable "
@@ -667,7 +672,7 @@ constexpr ToolRecord kToolRecords[] = {
      "inventory.devices.removals and, unlike most MCP reads, fails CLOSED (no data, retryable error) "
      "when that audit row cannot be persisted.",
      R"j({"type":"object","properties":{"removed_since":{"type":"integer","minimum":0,"maximum":253402300799,"description":"Required. Only tombstones whose removed_at is at or after this, in epoch seconds. Use the next_removed_since of the FIRST response of your previous complete walk. Not in the future (up to 60 s past the server clock is accepted; the maximum here is coarser) and not older than the complete_since the feed reports (terminal -32602). Bound to the cursor."},"limit":{"type":"integer","minimum":1,"maximum":1000,"default":20,"description":"Maximum tombstones in the page, 1..1000. Default 20; prefer 20 or less for agentic use."},"cursor":{"type":"string","maxLength":2048,"description":"The next_cursor of the previous page. Omit it for the first page. Valid only with the same removed_since it was issued with."}},"required":["removed_since"]})j",
-     kRemovalsOutputSchema, "Inventory", "Read", ServiceScopeClass::confined, ToolEffect::ReadOnly, true,
+     kRemovalsOutputSchema, "Inventory", "Read", ServiceScopeClass::denied, ToolEffect::ReadOnly, true,
      "List device removals", &handle_list_device_removals},
     {"get_hardware_ci",
      "Get one device's full hardware record: identity, the synced CI blob (manufacturer, "

@@ -59,9 +59,9 @@ namespace {
 //    bulk device-CI read, for the same reason. The owner's approval of that exception is
 //    recorded on #6700.
 //  - `list_device_removals` (REST twin GET /api/v1/inventory/removals): the device removals feed,
-//    for the same reason (a v1-only route has no legal ledger row yet). The owner's approval of
-//    this name is NOT recorded yet: it needs a ruling on #6700 (the hardware entry's approval does
-//    not cover it).
+//    for the same reason (a v1-only route has no legal ledger row yet). The owner approved this
+//    name on 2026-11-27 (Dave); the ruling is to be posted on #6700 at push time (the hardware
+//    entry's approval does not cover it).
 // The change that lands #6700's row shape deletes all five names and lowers the cap back to 0.
 const std::set<std::string> kLedgerBackfill{"export_crypto_cbom", "list_crypto_widgets",
                                             "set_crypto_dashboard_layout",
