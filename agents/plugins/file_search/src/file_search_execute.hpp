@@ -132,7 +132,8 @@ inline int execute_search(yuzu::CommandContext& ctx, std::string_view action, st
 [[nodiscard]] SliceResult run_live_slice(const Request& req);
 
 /// The load reader of one slice: agent core's device load reading over its own rate baseline, which lives as
-/// long as the reader. The live slice makes one on its worker. Exported so its test makes the one the plugin runs.
+/// long as the reader; each reading is one bounded agent-core call. The live slice makes one on its worker.
+/// Exported so its test makes the one the plugin runs.
 [[nodiscard]] fsr::LoadReader make_live_load_reader();
 
 /// Runs `work` on a fresh worker thread for at most `timeout`, inside the OS's worker environment

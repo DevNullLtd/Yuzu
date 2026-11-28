@@ -15,8 +15,7 @@
  *   5. the current volume is stalled (an abandoned worker is still blocked in it): emit it as stalled,
  *      count one gap and move on to the next volume without walking;
  *   6. otherwise run the unit's slice on a worker through the bounded runner (slice time + grace, plus the
- *      measuring window when there is a load check; there is none while a worker given up on in its load
- *      check or a load read has not returned). The worker first checks the device's load
+ *      measuring window when there is a load check). The worker first checks the device's load
  *      (file_search_load.hpp; one measuring window when the first reading has no rates): a busy device
  *      returns at once, before any leg code. Then it makes the unit's
  *      leg (the leg factory runs INSIDE the bound, never before it), on the first slice asks the leg what the
@@ -39,10 +38,9 @@
  * The slot is released ONLY by the pool thread of the slice that took it, through one RAII guard.
  *
  * A SLICE GIVEN UP ON. When the bound passes, the pool thread tells the worker through a shared flag: one that
- * comes back makes no leg after its load check, and a walk under way ends at its next entry or listing. A
- * second flag is up for the whole load check before the search, its measuring window included, and during each
- * load read of the walk: a worker given up on then charges no volume (file_search_state.hpp), any other is
- * recorded against the unit's volume.
+ * comes back makes no leg after its load check, and a walk under way ends at its next entry or listing. The
+ * worker given up on is recorded against the unit's volume (file_search_state.hpp). A load reading itself does
+ * not hold a worker past its time limit (agents/core/src/device_load_read.hpp).
  *
  * ROWS. Matches and their extents rows first, then the coverage block (volume, gap, gaps_dropped,
  * volumes_dropped, coverage rows), the cursor row when one is issued, and last the one `search` trailer. An
@@ -169,7 +167,6 @@ struct SliceResult {
     // The worker's load check, `yielded` only for a walk that did not complete; untouched where no worker
     // result exists.
     fsr::LoadReport load;
-    bool load_blocked{false}; // the slice timed out with its worker in its load check or a load read
 };
 
 namespace driver_detail {
@@ -194,12 +191,9 @@ struct WorkInput {
     bool check_root{false};
     Os os{Os::linux_os};
     DoneFlag done;
-    // Both flags below are read and written in the default, sequentially consistent order on purpose: the worker
-    // lowers in_load_call then reads given_up, the pool thread raises given_up then reads in_load_call, and a
-    // weaker order lets both read the old value (a blocked load recorded for a worker that goes on to its leg).
-    // Up for the whole load check before the search, its measuring window included, and during each later read.
-    std::shared_ptr<std::atomic<bool>> in_load_call;
-    // Raised by the pool thread when the bound passed: nobody reads this result.
+    // Raised by the pool thread when the bound passed: nobody reads this result. The worker reads it after its
+    // load check and before every entry and listing, so one that returns late from making its leg, the root check
+    // or the profile read starts no walk.
     std::shared_ptr<std::atomic<bool>> given_up;
 };
 
@@ -207,14 +201,6 @@ struct WorkInput {
 struct LowerOnExit {
     std::atomic<bool>& flag;
     ~LowerOnExit() { flag.store(false, std::memory_order_release); }
-};
-
-/// Raises a flag for the scope and puts it back as it was found, by exception too.
-/// Sequentially consistent on purpose: see the two flags of WorkInput.
-struct RaiseInScope {
-    std::atomic<bool>& flag;
-    const bool was{flag.exchange(true)};
-    ~RaiseInScope() { flag.store(was); }
 };
 
 struct DoneOnExit {
@@ -271,18 +257,9 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
     WorkResult out;
     const DoneOnExit done{in.done};
     try {
-        fsr::LoadReader reader = in.make_load_reader ? in.make_load_reader() : fsr::LoadReader{};
-        if (reader) // every reading is taken with the flag up, the walk's too
-            reader = [take = std::move(reader), in_call = in.in_load_call] {
-                const RaiseInScope reading{*in_call};
-                return take();
-            };
-        fsr::LoadTracker load(in.limits.load, std::move(reader), in.load_latched);
-        bool refused = false;
-        if (load.enabled()) { // no volume is touched before the leg: the whole check, its window too, is the load's
-            const RaiseInScope checking{*in.in_load_call};
-            refused = load.precheck(in.sleep);
-        }
+        fsr::LoadTracker load(in.limits.load, in.make_load_reader ? in.make_load_reader() : fsr::LoadReader{},
+                              in.load_latched);
+        const bool refused = load.precheck(in.sleep);
         out.load = load.report(); // so every later return, a refused root included, carries it
         if (refused || in.given_up->load())
             return out;
@@ -591,16 +568,13 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
         return conclude(env, {}, Status::ok, fsr::to_token(fsr::Reason::stalled), next->value_or(std::string{}), 0);
     }
 
-    // 6. the unit's slice on a worker, bounded. While a worker given up on in its load check or a load read has
-    // not returned, this one gets no load reader: a read of its own could block too.
+    // 6. the unit's slice on a worker, bounded
     const DoneFlag done = make_done_flag();
-    const auto in_load_call = std::make_shared<std::atomic<bool>>(false);
     const auto given_up = std::make_shared<std::atomic<bool>>(false);
-    const auto make_load_reader = b.state.load_blocked() ? std::function<fsr::LoadReader()>{} : b.make_load_reader;
     WorkInput work{.make_leg = b.make_leg,
                    .unit = unit,
                    .read_user_roots = b.read_user_roots,
-                   .make_load_reader = make_load_reader,
+                   .make_load_reader = b.make_load_reader,
                    .load_latched = b.state.load_latched(),
                    .pattern = req.query.pattern,
                    .kinds = req.query.kinds,
@@ -615,19 +589,18 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
                    .check_root = !outer,
                    .os = b.os,
                    .done = done,
-                   .in_load_call = in_load_call,
                    .given_up = given_up};
     // The load check's measuring window runs before the slice's deadline starts: it is not taken out of the grace.
     const std::chrono::milliseconds window =
-        make_load_reader ? b.limits.load.precheck_window : std::chrono::milliseconds{0};
+        b.make_load_reader ? b.limits.load.precheck_window : std::chrono::milliseconds{0};
     RunOutcome<WorkResult> ran = b.run_bounded(b.limits.slice + window + kSliceGrace,
                                                [work = std::move(work)]() { return driver_detail::run_unit(work); });
 
     // A slice that returned no result (refused a worker, timed out, threw) is a non-advancing attempt on
     // its cursor, counted per lineage: the third in a row ends the search stalled. Its volume row reads
     // partial/stalled in all three cases: that is the one token for "no result", and the attempt did not
-    // advance. Only a timed-out slice leaves a worker behind, and only one given up on outside its load check and
-    // load reads is added to the abandoned list (below), which is what makes later slices skip the volume.
+    // advance. Only a timed-out slice leaves a worker behind: it is added to the abandoned list (below), which
+    // is what makes later slices skip the volume.
     const auto no_result = [&](Fault fault) {
         const fsr::GovernorState gov =
             fsr::record_failed_slice(b.state.carried(lineage), b.limits, inner.generation);
@@ -652,11 +625,7 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
     if (ran.status == RunStatus::timed_out) {
         counters.timed_out = 1;
         given_up->store(true);
-        out.load_blocked = in_load_call->load();
-        if (out.load_blocked)
-            b.state.add_blocked_load(done); // not the volume's fault: no volume is recorded
-        else
-            b.state.add_abandoned(unit.key(), done); // never blocks: the list had room when the slice began
+        b.state.add_abandoned(unit.key(), done); // never blocks: the list had room when the slice began
         return no_result(Fault::timed_out);
     }
     if (!ran.value || ran.value->threw)

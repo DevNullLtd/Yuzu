@@ -1,25 +1,18 @@
 /**
  * file_search_state.hpp -- the in-memory state of the on-demand file search: which volumes an abandoned
- * worker is still blocked in, whether one was given up on in its device load check or a load read, how many
- * times one cursor has stalled, and which device load signals were busy at the last judgement. Pure: STL only;
- * nothing durable lives here, nothing is serialised and no clock is read.
+ * worker is still blocked in, how many times one cursor has stalled, and which device load signals were busy at
+ * the last judgement. Pure: STL only; nothing durable lives here, nothing is serialised and no clock is read.
  *
  * THE AGENT KEEPS NO STATE ACROSS A RESTART. An agent restart forgets both tables: a volume that is still
  * dead costs the next slice one more timeout and one more abandoned worker, and a stall count starts at
  * zero again (bounded by the slice maximum). That is the whole recovery story, and no write-ahead marker,
  * boot id or stored record exists to make it better.
  *
- * STALLED VOLUME. A slice that times out with its worker outside its load check and its load reads leaves that
- * thread blocked in one volume. The pool thread records {volume key, the worker's own done flag}; a volume
- * reads stalled while any recorded worker for it has not set its flag. When the worker returns it sets only
- * that flag, the next slice drops the entry and the volume is searched again. At most kMaxAbandoned workers are
- * recorded: with that many still blocked every search answers busy until one returns.
- *
- * BLOCKED LOAD READ. A slice that times out while its worker is in the load check before the search (the
- * measuring window included) or inside a later load read says nothing about the volume. The pool thread records
- * that worker's done flag alone, in one entry that is not one of the kMaxAbandoned; while it is recorded every
- * slice runs with no load check, so no second worker blocks in the same read, and the next slice after the
- * worker returns drops it.
+ * STALLED VOLUME. A slice that times out leaves its worker thread blocked in one volume. The pool thread
+ * records {volume key, the worker's own done flag}; a volume reads stalled while any recorded worker for it
+ * has not set its flag. When the worker returns it sets only that flag, the next slice drops the entry and
+ * the volume is searched again. At most kMaxAbandoned workers are recorded: with that many still blocked
+ * every search answers busy until one returns.
  *
  * BLOCKED VOLUME QUERIES. The Windows shell asks the system about a volume inside a bounded call, and a call
  * that times out leaves its thread blocked. BlockedQueries records it (the same {key, done flag} record,
@@ -109,12 +102,9 @@ struct Lineage {
 
 class SearchState {
 public:
-    /// Forgets every abandoned worker that has returned, the one recorded for its load check or a load read
-    /// included.
+    /// Forgets every abandoned worker that has returned.
     void drop_finished() {
         std::erase_if(abandoned_, [](const Abandoned& a) { return a.done->load(std::memory_order_acquire); });
-        if (blocked_load_ && blocked_load_->load(std::memory_order_acquire))
-            blocked_load_.reset();
     }
 
     [[nodiscard]] std::size_t abandoned_count() const noexcept { return abandoned_.size(); }
@@ -160,17 +150,11 @@ public:
 
     [[nodiscard]] std::size_t lineage_count() const noexcept { return lineages_.size(); }
 
-    /// Records the one worker given up on in its load check or a load read. No slice reads the load while it
-    /// is recorded.
-    void add_blocked_load(DoneFlag done) noexcept { blocked_load_ = std::move(done); }
-    [[nodiscard]] bool load_blocked() const noexcept { return blocked_load_ != nullptr; }
-
     [[nodiscard]] fsr::LoadSignals load_latched() const noexcept { return load_latched_; }
     void set_load_latched(fsr::LoadSignals latched) noexcept { load_latched_ = latched; }
 
 private:
     fsr::LoadSignals load_latched_{0};
-    DoneFlag blocked_load_; // the done flag of the worker add_blocked_load recorded; empty = none
     std::vector<Abandoned> abandoned_;
     std::vector<std::pair<Lineage, fsr::GovernorState>> lineages_; // oldest first
 };

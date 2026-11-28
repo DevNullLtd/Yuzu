@@ -1,12 +1,15 @@
 /**
- * device_load_read.cpp -- the per-OS glue of read_device_load() (device_load_read.hpp) over the existing core
- * readers and derivations. Each signal is acquired, derived and re-baselined inside its own detail::contained
- * call, except on Windows, where processor, memory and disk share one counter read and one call. A rate signal
- * moves its previous counters out before acquiring, so a failed or throwing read leaves that signal's baseline at
- * its default and the next reading starts a fresh delta.
+ * device_load_read.cpp -- read_device_load() (device_load_read.hpp): the bounded shell, with its own
+ * single-flight slot, around the per-OS glue over the existing core readers and derivations. Each signal is
+ * acquired, derived and re-baselined inside its own detail::contained call, except on Windows, where processor,
+ * memory and disk share one counter read and one call. A rate signal moves its previous counters out before
+ * acquiring, so a failed or throwing read leaves that signal's baseline at its default and the next reading
+ * starts a fresh delta.
  */
 
 #include "device_load_read.hpp"
+
+#include "win_bounded_run.hpp"
 
 #include <yuzu/agent/battery_read.hpp>
 
@@ -28,6 +31,9 @@ namespace yuzu::agent {
 
 namespace {
 
+// Process-wide: one reading in flight.
+SingleFlightSlot& g_load_slot = win::detail::new_slot();
+
 std::atomic<detail::DeviceLoadFn> g_test_reading{nullptr};
 
 } // namespace
@@ -40,10 +46,9 @@ void set_device_load_for_test(DeviceLoadFn fn, bool enable) noexcept {
 
 } // namespace detail
 
-yuzu::shared::DeviceLoadReading read_device_load(DeviceLoadBaseline& baseline) noexcept {
-    if (const auto fn = g_test_reading.load())
-        return fn(baseline);
+namespace {
 
+yuzu::shared::DeviceLoadReading read_raw(DeviceLoadBaseline& baseline) noexcept {
     yuzu::shared::DeviceLoadReading out;
 
 #if defined(_WIN32)
@@ -89,6 +94,21 @@ yuzu::shared::DeviceLoadReading read_device_load(DeviceLoadBaseline& baseline) n
     out.battery = detail::contained<yuzu::shared::BatteryPower>(
         [] { return yuzu::shared::battery_power(read_battery()); });
     return out;
+}
+
+} // namespace
+
+// The driver is instantiated here so every byte the detached thread runs is agent-core text.
+
+DeviceLoadRead read_device_load(const DeviceLoadBaseline& previous, std::chrono::milliseconds deadline) {
+    // By value only: after the caller returns, the worker touches nothing but its own copies and the slot.
+    return win::detail::run_bounded_read<DeviceLoadRead>(
+        g_load_slot, deadline, "device_load", [baseline = previous, fn = g_test_reading.load()]() mutable {
+            DeviceLoadRead out;
+            out.reading = fn ? fn(baseline) : read_raw(baseline);
+            out.baseline = baseline;
+            return out;
+        });
 }
 
 } // namespace yuzu::agent

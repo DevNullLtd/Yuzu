@@ -6,14 +6,15 @@
  *
  * THREADS. Two kinds run here. The POOL thread is the one the agent called execute() on: it takes the
  * process-wide slot, reads the mount table, writes every row and every heartbeat key, and releases the slot.
- * The WORKER is a fresh thread per slice (shared::bounded_call_ex) that reads the device load, makes the
- * unit's leg, reads the profile roots and runs the walk. A worker touches only heap state it co-owns (its
- * leg, its pattern, its load baseline, its done flag) and the operating system: never the plugin context, the
- * slot or the search state. On a timeout the pool thread stops waiting and the worker runs on, abandoned,
- * until its next syscall returns; the plugin module is pinned in memory at init (file_search_plugin.cpp) so
- * no worker can ever run unmapped code. After shutdown() returns, a call still in flight when its quiesce
- * bound passed finishes on its pool thread inside the pinned module (it releases the slot, records its
- * abandoned worker and writes its rows), and an abandoned worker touches only state it owns.
+ * The WORKER is a fresh thread per slice (shared::bounded_call_ex) that asks agent core for each device load
+ * reading (the read itself runs on an agent-core thread), makes the unit's leg, reads the profile roots and
+ * runs the walk. A worker touches only heap state it co-owns (its leg, its pattern, its load baseline, its
+ * done flag) and the operating system: never the plugin context, the slot or the search state. On a timeout
+ * the pool thread stops waiting and the worker runs on, abandoned, until its next syscall returns; the plugin
+ * module is pinned in memory at init (file_search_plugin.cpp) so no worker can ever run unmapped code. After
+ * shutdown() returns, a call still in flight when its quiesce bound passed finishes on its pool thread inside
+ * the pinned module (it releases the slot, records its abandoned worker and writes its rows), and an abandoned
+ * worker touches only state it owns.
  *
  * THE CURSOR KEY. 32 random bytes from the OS (os_draw_cursor_key), drawn once per process on first use and
  * held for the life of the (pinned) module: init draws it and fails if it cannot, and a re-init never draws
@@ -104,9 +105,15 @@ RunOutcome<WorkResult> run_on_worker(std::chrono::milliseconds timeout, std::fun
 
 // ---- the slice ----
 
+static_assert(3 * yuzu::agent::kDeviceLoadDeadline < kSliceGrace,
+              "two readings before a slice and one in flight at its deadline must fit inside the grace");
+
+// ponytail: while agent core's read is abandoned a slice still waits one measuring window; have the reader say
+// 'no reading' if that second ever matters.
 fsr::LoadReader make_live_load_reader() {
     return [baseline = yuzu::agent::DeviceLoadBaseline{}]() mutable {
-        return yuzu::agent::read_device_load(baseline);
+        return yuzu::agent::keep_load_read(
+            baseline, yuzu::agent::read_device_load(baseline, yuzu::agent::kDeviceLoadDeadline));
     };
 }
 

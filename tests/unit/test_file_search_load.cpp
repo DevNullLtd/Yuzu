@@ -289,6 +289,37 @@ TEST_CASE("load tracker: a carried latch keeps a reading between the limits refu
     CHECK_FALSE(fresh.report().refused);
 }
 
+TEST_CASE("load tracker: a first reading that got no answer is the baseline like any other",
+          "[file_search][file_search_load]") {
+    auto second = with_memory(85); // between the limits, and no rate: the reader had no earlier reading
+    second.cpu_pct.reset();
+    second.disk_ms.reset();
+    {
+        Script s{{DeviceLoadReading{}, second}};
+        fs::LoadTracker t({}, s.reader(), fs::kLoadMemory);
+        CHECK(t.precheck(s.sleep()));
+        CHECK(s.calls == 2);
+        CHECK(s.sleeps == std::vector<milliseconds>{milliseconds{1'000}});
+        CHECK(t.report().busy == fs::kLoadMemory);
+        CHECK(t.report().latched == fs::kLoadMemory);
+        CHECK(t.report().unchecked == (fs::kLoadCpu | fs::kLoadDisk));
+    }
+    {
+        Script s{{DeviceLoadReading{}, second}};
+        fs::LoadTracker t({}, s.reader(), 0);
+        CHECK_FALSE(t.precheck(s.sleep()));
+        CHECK(t.report().busy == 0);
+        CHECK(t.report().unchecked == (fs::kLoadCpu | fs::kLoadDisk));
+    }
+    Script s{{DeviceLoadReading{}}}; // neither reading answered
+    fs::LoadTracker t({}, s.reader(), fs::kLoadAll);
+    CHECK_FALSE(t.precheck(s.sleep()));
+    CHECK(s.calls == 2);
+    CHECK(t.report().unchecked == fs::kLoadAll);
+    CHECK(t.report().latched == 0);
+    CHECK(t.report().busy == 0);
+}
+
 TEST_CASE("load tracker: a signal that cannot be read never hides one that can", "[file_search][file_search_load]") {
     auto r = with_battery(PowerSource::unreadable);
     r.cpu_pct = 95;

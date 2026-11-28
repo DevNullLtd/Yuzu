@@ -2704,92 +2704,11 @@ TEST_CASE("file_search driver: the slice maximum and an unstable search win over
     }
 }
 
-TEST_CASE("file_search driver: a load read that never returns charges no volume, and the search runs unchecked until it does",
-          "[file_search][file_search_driver]") {
-    const bool two_volumes = GENERATE(false, true);
-    CAPTURE(two_volumes);
-    Rig rig;
-    rig.fs.add_file("/r/yuzu-fs-control-1.bin", "");
-    Strs want{"/r/yuzu-fs-control-1.bin"};
-    if (two_volumes) {
-        rig.mounts.add("/r/data", "ext4", "8:2");
-        rig.fs.add_file("/r/data/yuzu-fs-control-2.bin", "");
-        want.push_back("/r/data/yuzu-fs-control-2.bin");
-    }
-    Hang hang;
-    bool hung = false;
-    Load load{[&](int) { // the very first reading hangs; every other one answers
-        if (!std::exchange(hung, true))
-            hang.hang();
-        return load_at(0);
-    }};
-    load.attach(rig);
-    const yuzu::test::ScopeExit let_go{[&hang] { hang.release(); }}; // a failed case must not block on the worker
-    const auto run_here = rig.b.run_bounded;
-    rig.b.run_bounded = hang.runner();
-    const SliceResult first = checked_slice(make_request(kCtl), rig.b);
-    CHECK(first.status == Status::failed);
-    CHECK(first.reason == "timed_out");
-    CHECK(first.load_blocked);
-    CHECK(rig.state.load_blocked());
-    CHECK(rig.state.abandoned_count() == 0); // no volume reads stalled
-
-    rig.b.run_bounded = run_here;
-    const Run unchecked = search(rig, kCtl); // the same cursor again
-    CHECK(sorted(found(unchecked)) == sorted(want));
-    CHECK(complete(unchecked));
-    for (const SliceResult& s : unchecked.slices) {
-        CHECK(coverage_says(s, "|load_busy=none|load_unchecked=all"));
-        CHECK_FALSE(s.load_blocked);
-    }
-    CHECK(rig.last_timeout == rig.b.limits.slice + kSliceGrace); // no load check, no measuring window
-    CHECK(load.factories == 1);                                  // so no second worker could block in a read
-    CHECK(rig.state.load_blocked());
-
-    const std::size_t legs = rig.legs.size();
-    const std::size_t listed = rig.fs.listed.size();
-    hang.release(); // the read returns, late and clear: the worker was given up on, so it starts no search
-    CHECK(rig.legs.size() == legs);
-    CHECK(rig.fs.listed.size() == listed);
-
-    const SliceResult resumed = checked_slice(make_request(kCtl), rig.b);
-    CHECK_FALSE(rig.state.load_blocked());
-    CHECK(coverage_says(resumed, "|load_busy=none|load_unchecked=none"));
-    CHECK(load.factories == 2);
-}
-
-TEST_CASE("file_search driver: a load read that hangs mid-walk charges no volume, and the walk ends when it returns",
-          "[file_search][file_search_driver]") {
-    Rig rig;
-    add_control_dirs(rig);
-    read_often(rig);
-    Hang hang;
-    std::size_t listed_at_hang = 0;
-    Load load{[&](int n) { // the check before the slice is clear; the first reading of the walk hangs
-        if (n == 1) {
-            listed_at_hang = rig.fs.listed.size();
-            hang.hang();
-        }
-        return load_at(0);
-    }};
-    load.attach(rig);
-    const yuzu::test::ScopeExit let_go{[&hang] { hang.release(); }}; // a failed case must not block on the worker
-    rig.b.run_bounded = hang.runner();
-    const SliceResult r = checked_slice(make_request(kCtl), rig.b);
-    CHECK(r.reason == "timed_out");
-    CHECK(r.load_blocked);
-    CHECK(rig.state.load_blocked());
-    CHECK(rig.state.abandoned_count() == 0);
-
-    hang.release();
-    REQUIRE(listed_at_hang > 0); // it did hang inside the walk
-    CHECK(rig.fs.listed.size() == listed_at_hang);
-}
-
-TEST_CASE("file_search driver: a slice given up on in the measuring window charges no volume and starts no search",
+TEST_CASE("file_search driver: a worker given up on before its leg is charged to its volume and starts no search",
           "[file_search][file_search_driver]") {
     Rig rig;
     rig.fs.add_file("/r/yuzu-fs-control-1.bin", "");
+    const std::string key = rig.plan().units[0].key();
     Hang hang;
     // The first reading of a slice has no rate, so the check waits the measuring window.
     Load load{[](int n) { return n == 0 ? DeviceLoadReading{} : load_at(0); }};
@@ -2805,9 +2724,8 @@ TEST_CASE("file_search driver: a slice given up on in the measuring window charg
     rig.b.run_bounded = hang.runner();
     const SliceResult first = checked_slice(make_request(kCtl), rig.b);
     CHECK(first.reason == "timed_out");
-    CHECK(first.load_blocked);
-    CHECK(rig.state.load_blocked());
-    CHECK(rig.state.abandoned_count() == 0); // no volume reads stalled
+    CHECK(rig.state.abandoned_count() == 1);
+    CHECK(rig.state.is_stalled(key));
 
     hang.release(); // the window ends and the second reading is clear, but the worker was given up on
     CHECK(rig.legs.empty());
@@ -2815,9 +2733,32 @@ TEST_CASE("file_search driver: a slice given up on in the measuring window charg
 
     rig.b.run_bounded = run_here;
     const SliceResult next = checked_slice(make_request(kCtl), rig.b);
-    CHECK_FALSE(rig.state.load_blocked());
-    CHECK(coverage_says(next, "|load_busy=none|load_unchecked=none"));
-    CHECK(load.factories == 2);
+    CHECK(rig.state.abandoned_count() == 0);
+    CHECK(found(Run{{next}}) == Strs{"/r/yuzu-fs-control-1.bin"});
+}
+
+TEST_CASE("file_search driver: readings that stop answering cost no slice and are named unchecked",
+          "[file_search][file_search_driver]") {
+    Rig rig;
+    add_control_dirs(rig);
+    read_often(rig);
+    int unanswered = 0;
+    Load load{[&unanswered](int n) { // clear before the slice, then what a read that did not complete looks like
+        if (n == 0)
+            return load_at(0);
+        ++unanswered;
+        return DeviceLoadReading{};
+    }};
+    load.attach(rig);
+    const SliceResult r = checked_slice(make_request(kCtl), rig.b);
+    REQUIRE(unanswered > 0);
+    CHECK(r.status == Status::ok);
+    CHECK(found(Run{{r}}).size() == 20);
+    CHECK(coverage_says(r, "|load_busy=none|load_unchecked=all"));
+    CHECK(r.counters.timed_out == 0);
+    CHECK(rig.state.abandoned_count() == 0);
+    CHECK(rig.state.lineage_count() == 0);
+    CHECK(rig.last_timeout == rig.b.limits.slice + rig.b.limits.load.precheck_window + kSliceGrace);
 }
 
 TEST_CASE("file_search driver: a worker blocked in a listing after clear load readings is charged to its volume",
@@ -2833,7 +2774,9 @@ TEST_CASE("file_search driver: a worker blocked in a listing after clear load re
         return load_at(0);
     }};
     quiet.attach(rig);
-    rig.list_hook = [&hang](const std::string& dir) {
+    Strs asked; // every listing the worker starts
+    rig.list_hook = [&](const std::string& dir) {
+        asked.push_back(dir);
         if (dir != "/r") // the walk's own readings come back first
             hang.hang();
     };
@@ -2841,9 +2784,10 @@ TEST_CASE("file_search driver: a worker blocked in a listing after clear load re
     rig.b.run_bounded = hang.runner();
     const SliceResult r = checked_slice(make_request(kCtl), rig.b);
     CHECK(r.reason == "timed_out");
-    CHECK_FALSE(r.load_blocked);
-    CHECK_FALSE(rig.state.load_blocked());
     CHECK(rig.state.abandoned_count() == 1);
     CHECK(rig.state.is_stalled(key));
     CHECK(readings > 1); // the check before the slice and at least one reading of the walk
+
+    hang.release(); // the listing returns: the worker was given up on, so it lists nothing further
+    CHECK(asked.size() == 2); // the root and the directory it was blocked in
 }

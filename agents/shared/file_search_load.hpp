@@ -6,9 +6,10 @@
  * FOUR SIGNALS: processor, disk response, memory and battery. Each is judged on its own, with hysteresis: it
  * turns busy at its busy limit and, once busy (latched), stays busy until it is past its clear limit. A signal
  * that cannot be read is named unchecked, never blocks a search and drops its latch; it never hides a signal
- * that can be read. No battery and external power are both clear. A reading that never returns is another
- * matter: it holds the slice that asked, which the driver gives up on, and later slices run with no reader
- * until it returns (file_search_driver.hpp).
+ * that can be read. No battery and external power are both clear. A reading agent core could not finish in its
+ * time limit arrives here as one with nothing readable (agents/core/src/device_load_read.hpp) and follows the
+ * same rules as any reading: judged, every signal is unchecked and every latch drops; as the first reading
+ * before a slice it is the baseline (ONE SLICE, below) and is not judged.
  *
  * ONE SLICE. precheck() runs before any search work: a first reading that lacks a rate (processor or disk) is a
  * baseline only, so it waits precheck_window and judges a second one; a busy device refuses the slice. The pacer
