@@ -20,9 +20,10 @@
  * verification is deadline-driven, not notification-driven: each watched
  * directory is sampled on its own 5 s schedule (path_verify_interval), run by the
  * File mechanism itself and NOT coalesced onto the SparkEngine's timer wheel.
- * The Windows Registry mechanism does the same per idle, healthy Target-mode watch
- * (#7836) WHEN ENABLED (off by default; opt-in at boot, floor 5 s): at the operator's
- * interval it re-opens the key's path on its existing probe lane (one
+ * The Windows Registry mechanism does the same per idle, healthy watch of either mode (an
+ * Ancestor-mode watch since #7877 item 33; not the empty-subkey root-key watch, which has no
+ * path to resolve) (#7836) WHEN ENABLED (off by default; opt-in at boot, floor 5 s): at the
+ * operator's interval it re-opens the key's path on its existing probe lane (one
  * short-lived detached worker per watched key per interval; the detection bound is
  * one interval plus a sweep wake plus the probe latency, plus the admission backoff
  * when the lane refused a launch).
@@ -779,8 +780,9 @@ struct RegistryMechanismTestControls {
     std::chrono::milliseconds backend_retry_base{0};
     std::chrono::milliseconds admission_backoff_seed{0};
     std::chrono::milliseconds sweep_cadence{0};
-    /// How often an idle, healthy Target-mode watch re-opens its registered path
-    /// and checks it still resolves to a key (#5719 item 5, #7836: a renamed
+    /// How often an idle, healthy watch re-opens its registered path and checks it still
+    /// resolves as it did (#5719 item 5, #7836; an Ancestor-mode watch, whose target does not
+    /// exist, re-walks the path to its shelter since #7877 item 33: a renamed
     /// parent key is otherwise silent; since #7877 item 31 R1 the check also compares the
     /// held handle's canonical name with the name recorded at commit, and the fresh
     /// open's name with the held one - see resolve_verify_locked in spark_registry.cpp).
@@ -863,18 +865,21 @@ struct RegistryMechanismDebugCounters {
     /// Name verdicts (#7877 item 31, R1), all test-only like the rest. `verify_lost` and
     /// `verify_undecided` keep their PATH-level meaning: `verify_undecided` is counted for
     /// every verification whose probe did not produce an `ok` result, BEFORE the name verdict,
-    /// so it is also counted when that verdict then faults. `verify_name_lost` counts the
-    /// held-versus-commit-time verdict, the fresh-versus-held verdict and the hive-unloaded
-    /// verdict. `verify_name_undecided` counts a verification where a name query (or the
+    /// so it is also counted when that verdict then faults. `verify_name_lost` counts the name
+    /// verdicts that FAULT: the held-versus-commit-time verdict, the fresh-versus-held verdict
+    /// and the hive-unloaded verdict of a Target watch, and an Ancestor watch's proven loss with
+    /// nothing committable or a shallower or unrelated fresh shelter. It never counts an
+    /// Ancestor re-commit (`verify_ancestor_recommitted` does). `verify_name_undecided` counts a verification where a name query (or the
     /// duplicate it needs) was attempted and could not yield a comparable pair; equal names,
     /// a root-key (empty subkey) watch, and a held name that reads fine against an EMPTY
     /// committed name (the held-versus-commit-time compare is disabled for that watch, and
     /// `commit_name_missing` is its discriminator) increment nothing.
     std::uint64_t verify_name_lost{0};
     std::uint64_t verify_name_undecided{0};
-    /// Commits that recorded a non-empty canonical name on the watch, and Target commits of a
-    /// non-root watch that could not (capture failed: the held-versus-commit-time compare is
-    /// then disabled for that watch until a later commit records a name).
+    /// Commits that recorded a non-empty canonical name on the watch, and commits of a non-root
+    /// watch that could not (a Target key, or an Ancestor shelter that is not a predefined hive
+    /// root: capture failed, and the held-versus-commit-time compare is then disabled for that
+    /// watch until a later commit records a name).
     std::uint64_t commit_name_recorded{0};
     std::uint64_t commit_name_missing{0};
     /// DuplicateHandle of the held key failed (or `verify_fail_duplicate`) for a verification.

@@ -12,6 +12,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 
@@ -207,5 +208,260 @@ TEST_CASE("Registry verdict: the Target name outcome keeps the verdict it had be
         CHECK(o.lost == HeldLoss::None);
         CHECK_FALSE(o.repointed);
         CHECK_FALSE(o.undecided);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Ancestor mode (#7877 item 33)
+// ---------------------------------------------------------------------------------------------
+
+TEST_CASE("Registry verdict: relation compares canonical names on a component boundary",
+          "[spark][mechanism][7877]") {
+    const std::string b = "\\REGISTRY\\USER\\S-1\\Software\\yuzu\\S\\A\\B";
+    SECTION("equal names are Equal, and the compare is exact on case") {
+        CHECK(relation<char>(b, b) == Relation::Equal);
+        // A case-only difference is not the same name here (the held-versus-commit-time compare
+        // decides a case-only rename before this is read). Mutation: a folded compare -> Equal.
+        std::string upper = b;
+        upper[upper.size() - 1] = 'b';
+        CHECK(relation<char>(upper, b) == Relation::Unrelated);
+    }
+    SECTION("a longer name below the held one is FreshDeeper") {
+        CHECK(relation<char>(b + "\\Mid", b) == Relation::FreshDeeper);
+    }
+    SECTION("a shorter name above the held one is FreshShallower") {
+        CHECK(relation<char>("\\REGISTRY\\USER\\S-1\\Software\\yuzu\\S", b) ==
+              Relation::FreshShallower);
+    }
+    SECTION("a sibling, a link target and a different hive are Unrelated") {
+        CHECK(relation<char>("\\REGISTRY\\USER\\S-1\\Software\\yuzu\\S\\A\\C", b) ==
+              Relation::Unrelated);
+        CHECK(relation<char>("\\REGISTRY\\USER\\S-1\\Software\\yuzu\\T2", "\\REGISTRY\\USER\\S-1\\"
+                                                                          "Software\\yuzu\\T1") ==
+              Relation::Unrelated);
+        CHECK(relation<char>("\\REGISTRY\\MACHINE\\SOFTWARE\\Classes\\K",
+                             "\\REGISTRY\\USER\\S-1_Classes\\K") == Relation::Unrelated);
+    }
+    SECTION("the component-boundary trap: a longer name that merely extends the last component") {
+        // Mutation: a bare prefix test -> `\A\BC` reads as below `\A\B` (a silent re-commit
+        // deeper onto a key the path never named).
+        CHECK(relation<char>(b + "C", b) == Relation::Unrelated);
+        CHECK(relation<char>("\\REGISTRY\\USER\\S-1\\Software\\yuzu\\S\\A\\B",
+                             "\\REGISTRY\\USER\\S-1\\Software\\yuzu\\S\\A\\BC") ==
+              Relation::Unrelated);
+    }
+    SECTION("the wide-character instantiation the mechanism uses behaves the same") {
+        const std::wstring wb = L"\\REGISTRY\\USER\\S-1\\Software\\yuzu\\S\\A\\B";
+        CHECK(relation<wchar_t>(wb, wb) == Relation::Equal);
+        CHECK(relation<wchar_t>(wb + L"\\Mid", wb) == Relation::FreshDeeper);
+        CHECK(relation<wchar_t>(L"\\REGISTRY\\USER\\S-1\\Software\\yuzu\\S", wb) ==
+              Relation::FreshShallower);
+        CHECK(relation<wchar_t>(wb + L"C", wb) == Relation::Unrelated);
+    }
+}
+
+TEST_CASE("Registry verdict: classify_ancestor_fresh orders its classes by precedence",
+          "[spark][mechanism][7877]") {
+    const auto cls = [](bool has, bool ok, bool target, unsigned refused, bool root, Fresh name) {
+        return classify_ancestor_fresh(has, ok, target, refused, root, name);
+    };
+    SECTION("no result, or a failed one, is FX whatever else the result carries") {
+        // Mutation: the ok test after the target test -> a failed open reads as an appearance.
+        CHECK(cls(false, true, true, 3, true, Fresh::Readable) == FreshClass::FX);
+        CHECK(cls(true, false, true, 3, true, Fresh::Readable) == FreshClass::FX);
+    }
+    SECTION("an ok Target result is FT before any walk evidence") {
+        CHECK(cls(true, true, true, 0, false, Fresh::Readable) == FreshClass::FT);
+        CHECK(cls(true, true, true, 2, true, Fresh::Unreadable) == FreshClass::FT);
+    }
+    SECTION("a refused ancestor is constrained before the root and before the name") {
+        // Mutation: root tested before refusal -> a constrained root walk reads as the forced
+        // discard and a refusal is never seen.
+        CHECK(cls(true, true, false, 1, true, Fresh::NotQueried) == FreshClass::FAc);
+        CHECK(cls(true, true, false, 1, false, Fresh::Readable) == FreshClass::FAc);
+        CHECK(cls(true, true, false, 1, false, Fresh::Unreadable) == FreshClass::FAc);
+    }
+    SECTION("the root with no refusal is FAr whatever the (absent) name says") {
+        CHECK(cls(true, true, false, 0, true, Fresh::NotQueried) == FreshClass::FAr);
+        CHECK(cls(true, true, false, 0, true, Fresh::Readable) == FreshClass::FAr);
+    }
+    SECTION("a clean ancestor is FA when its name was read and FAu otherwise") {
+        CHECK(cls(true, true, false, 0, false, Fresh::Readable) == FreshClass::FA);
+        CHECK(cls(true, true, false, 0, false, Fresh::Overflow) == FreshClass::FAu);
+        CHECK(cls(true, true, false, 0, false, Fresh::Unreadable) == FreshClass::FAu);
+        CHECK(cls(true, true, false, 0, false, Fresh::NotQueried) == FreshClass::FAu);
+    }
+}
+
+namespace {
+
+using A = AncestorAction;
+using F = FreshClass;
+
+constexpr Held kHeldKinds[] = {Held::RootHeld, Held::NotQueried, Held::Readable, Held::Deleted,
+                               Held::Unreadable};
+constexpr HeldLoss kLosses[] = {HeldLoss::None, HeldLoss::KeyMoved, HeldLoss::HiveUnloaded};
+constexpr F kFresh[] = {F::FT, F::FA, F::FAc, F::FAr, F::FAu, F::FX};
+constexpr Relation kRelations[] = {Relation::NotComparable, Relation::Equal, Relation::FreshDeeper,
+                                   Relation::FreshShallower, Relation::Unrelated};
+
+/// The design record's table, restated cell by cell and independently of ancestor_verdict:
+/// columns FT FA FAc FAr FAu FX; rows by held kind (a proven loss is its own row).
+constexpr A kLostRow[6] = {A::Appeared, A::Recommit,   A::FaultHeldLost,
+                           A::FaultHeldLost, A::FaultHeldLost, A::FaultHeldLost};
+constexpr A kUnreadableRow[6] = {A::Appeared, A::Strike, A::Strike, A::Strike, A::Strike, A::Strike};
+
+[[nodiscard]] A expected(Held kind, HeldLoss loss, F fresh, Relation rel, bool constrained,
+                         bool excused) {
+    const auto col = static_cast<std::size_t>(fresh);
+    if (loss != HeldLoss::None)
+        return kLostRow[col];
+    switch (kind) {
+    case Held::Unreadable:
+    case Held::NotQueried:
+        return kUnreadableRow[col];
+    case Held::Deleted: {
+        const A first = excused ? A::Strike : A::ExcusedDeleted;
+        const A row[6] = {A::Appeared, A::Recommit, first, first, A::Strike, A::Strike};
+        return row[col];
+    }
+    case Held::RootHeld: {
+        const A row[6] = {A::Appeared,
+                          A::Recommit,
+                          constrained ? A::SteadyConstrained : A::Strike,
+                          A::Discard,
+                          A::Strike,
+                          A::Strike};
+        return row[col];
+    }
+    case Held::Readable: {
+        A fa = A::FaultRepointed; // shallower, unrelated, or not comparable
+        if (rel == Relation::Equal)
+            fa = A::Discard;
+        else if (rel == Relation::FreshDeeper)
+            fa = A::RecommitDeeper;
+        A fac = A::Strike;
+        if (rel == Relation::FreshDeeper)
+            fac = A::RecommitDeeper;
+        else if (rel == Relation::Equal && constrained)
+            fac = A::SteadyConstrained;
+        const A row[6] = {A::Appeared, fa, fac, A::FaultRepointed, A::Strike, A::Strike};
+        return row[col];
+    }
+    }
+    return A::Strike;
+}
+
+} // namespace
+
+TEST_CASE("Registry verdict: the Ancestor verdict table is total and every cell is as designed",
+          "[spark][mechanism][7877]") {
+    // Every combination of the five held kinds, three held losses, six fresh classes, five
+    // relations and the two per-handle flags: 1800 inputs, each one verdict, each checked against
+    // the design record's cell. Mutation: any single cell changed in ancestor_verdict -> one
+    // failing combination, named by INFO.
+    std::size_t cells = 0;
+    for (const Held kind : kHeldKinds)
+        for (const HeldLoss loss : kLosses)
+            for (const F fresh : kFresh)
+                for (const Relation rel : kRelations)
+                    for (const bool constrained : {false, true})
+                        for (const bool excused : {false, true}) {
+                            AncestorInputs in;
+                            in.held = {kind, loss};
+                            in.fresh = fresh;
+                            in.rel = rel;
+                            in.shelter_constrained = constrained;
+                            in.deleted_excused = excused;
+                            INFO("held " << static_cast<int>(kind) << " loss "
+                                         << static_cast<int>(loss) << " fresh "
+                                         << static_cast<int>(fresh) << " rel "
+                                         << static_cast<int>(rel) << " constrained " << constrained
+                                         << " excused " << excused);
+                            CHECK(ancestor_verdict(in) ==
+                                  expected(kind, loss, fresh, rel, constrained, excused));
+                            ++cells;
+                        }
+    CHECK(cells == 5u * 3u * 6u * 5u * 2u * 2u);
+}
+
+TEST_CASE("Registry verdict: the named cells of the Ancestor table", "[spark][mechanism][7877]") {
+    const auto verdict = [](Held kind, HeldLoss loss, F fresh, Relation rel = Relation::NotComparable,
+                            bool constrained = false, bool excused = false) {
+        AncestorInputs in;
+        in.held = {kind, loss};
+        in.fresh = fresh;
+        in.rel = rel;
+        in.shelter_constrained = constrained;
+        in.deleted_excused = excused;
+        return ancestor_verdict(in);
+    };
+    SECTION("A1: a proven loss with a clean readable walk re-commits, F equal to H included") {
+        CHECK(verdict(Held::Readable, HeldLoss::KeyMoved, F::FA, Relation::Equal) == A::Recommit);
+        CHECK(verdict(Held::Unreadable, HeldLoss::HiveUnloaded, F::FA) == A::Recommit);
+    }
+    SECTION("A2: a proven loss with nothing committable faults, never strikes") {
+        for (const F f : {F::FAc, F::FAr, F::FAu, F::FX})
+            CHECK(verdict(Held::Readable, HeldLoss::KeyMoved, f) == A::FaultHeldLost);
+    }
+    SECTION("A3: the target present beats every held answer, a proven loss included") {
+        for (const Held k : kHeldKinds)
+            for (const HeldLoss l : kLosses)
+                CHECK(verdict(k, l, F::FT) == A::Appeared);
+    }
+    SECTION("A4, A5f, A6: the readable same-shelter row by relation") {
+        CHECK(verdict(Held::Readable, HeldLoss::None, F::FA, Relation::FreshDeeper) ==
+              A::RecommitDeeper);
+        CHECK(verdict(Held::Readable, HeldLoss::None, F::FA, Relation::FreshShallower) ==
+              A::FaultRepointed);
+        CHECK(verdict(Held::Readable, HeldLoss::None, F::FA, Relation::Unrelated) ==
+              A::FaultRepointed);
+        CHECK(verdict(Held::Readable, HeldLoss::None, F::FA, Relation::Equal) == A::Discard);
+        // Readable x FAr is rig-unreachable without a poisoned commit-time name: V1 only.
+        CHECK(verdict(Held::Readable, HeldLoss::None, F::FAr) == A::FaultRepointed);
+    }
+    SECTION("A6c and A7: a constrained walk is steady state only when it reproduces the shelter") {
+        // The F == H constrained cell with a clean-at-commit shelter is a strike (a new refusal
+        // below a working shelter); with a constrained-at-commit shelter it is decided.
+        CHECK(verdict(Held::Readable, HeldLoss::None, F::FAc, Relation::Equal, true) ==
+              A::SteadyConstrained);
+        CHECK(verdict(Held::Readable, HeldLoss::None, F::FAc, Relation::Equal, false) == A::Strike);
+        CHECK(verdict(Held::Readable, HeldLoss::None, F::FAc, Relation::FreshShallower, true) ==
+              A::Strike);
+        CHECK(verdict(Held::Readable, HeldLoss::None, F::FAc, Relation::Unrelated, true) ==
+              A::Strike);
+        CHECK(verdict(Held::Readable, HeldLoss::None, F::FAc, Relation::FreshDeeper, false) ==
+              A::RecommitDeeper);
+        CHECK(verdict(Held::Readable, HeldLoss::None, F::FAc, Relation::NotComparable, true) ==
+              A::Strike);
+    }
+    SECTION("the Deleted rows: re-commit, excused once per handle, then strike") {
+        CHECK(verdict(Held::Deleted, HeldLoss::None, F::FA) == A::Recommit);
+        for (const F f : {F::FAc, F::FAr}) {
+            CHECK(verdict(Held::Deleted, HeldLoss::None, f, Relation::NotComparable, false, false) ==
+                  A::ExcusedDeleted);
+            CHECK(verdict(Held::Deleted, HeldLoss::None, f, Relation::NotComparable, false, true) ==
+                  A::Strike);
+        }
+        // Not the sole indecision: never excused (a persistent decoy must be struck).
+        for (const F f : {F::FAu, F::FX})
+            CHECK(verdict(Held::Deleted, HeldLoss::None, f, Relation::NotComparable, false, false) ==
+                  A::Strike);
+    }
+    SECTION("RootHeld: no name, so only the fresh class decides") {
+        CHECK(verdict(Held::RootHeld, HeldLoss::None, F::FA) == A::Recommit);
+        CHECK(verdict(Held::RootHeld, HeldLoss::None, F::FAr) == A::Discard);
+        CHECK(verdict(Held::RootHeld, HeldLoss::None, F::FAc, Relation::NotComparable, true) ==
+              A::SteadyConstrained);
+        CHECK(verdict(Held::RootHeld, HeldLoss::None, F::FAc, Relation::NotComparable, false) ==
+              A::Strike);
+        CHECK(verdict(Held::RootHeld, HeldLoss::None, F::FAu) == A::Strike);
+        CHECK(verdict(Held::RootHeld, HeldLoss::None, F::FX) == A::Strike);
+    }
+    SECTION("an unreadable or unqueried held name strikes against every non-Target result") {
+        // Includes the no-result case (FX with no held information at all).
+        for (const Held k : {Held::NotQueried, Held::Unreadable})
+            for (const F f : {F::FA, F::FAc, F::FAr, F::FAu, F::FX})
+                CHECK(verdict(k, HeldLoss::None, f, Relation::Equal, true, true) == A::Strike);
     }
 }

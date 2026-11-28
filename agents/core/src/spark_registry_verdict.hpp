@@ -19,12 +19,21 @@
  * fresh name compared with the held one), and adds the two facts the strike rule needs: whether
  * the held key answered "deleted", and whether anything OTHER than that answer was undecided.
  *
+ * The Ancestor-mode half (#7877 item 33) is `relation`, `classify_ancestor_fresh` and
+ * `ancestor_verdict`: the TOTAL verdict table of an Ancestor-mode watch (a watch whose target
+ * path does not exist and which holds its nearest existing ancestor, the "shelter") as a pure
+ * function of the held side, the fresh class of the walk, the relation between the fresh and the
+ * held name, and the two per-handle flags the table reads. It returns WHAT to do; the mechanism
+ * does it (a re-commit, a staged re-arm, a fault, a discard, a strike) under its lock.
+ *
  * The status values below are the NTSTATUS codes the Registry mechanism reads; spark_registry.cpp
  * keeps its own LONG constants and static_asserts that they equal these.
  */
 #pragma once
 
 #include <cstdint>
+#include <string>
+#include <string_view>
 
 namespace yuzu::agent::registry_verdict {
 
@@ -172,6 +181,157 @@ template <class Name>
         break;
     }
     return o;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Ancestor mode (#7877 item 33)
+// ---------------------------------------------------------------------------------------------
+
+/// How the fresh name F of a verification's walk stands to the held name H, both canonical.
+/// Computed only when both are readable.
+enum class Relation : std::uint8_t {
+    NotComparable, ///< one side has no readable name
+    Equal,         ///< F == H (exact, case included)
+    FreshDeeper,   ///< F names a key below H (the path now shelters deeper than the held key)
+    FreshShallower, ///< F names a key above H (the path now shelters higher than the held key)
+    Unrelated      ///< neither contains the other (a re-pointed link, a shadowing key)
+};
+
+/// `f` versus `h` on canonical names. The test is on a COMPONENT boundary: `\A\BC` is not below
+/// `\A\B`. A backslash cannot occur inside a key name (a documented API rule; the canonical names
+/// of the HKCU, HKCR and link cases were read on the rig and carry no such byte), so the boundary
+/// test is exact. Equal is exact on code units, case included: a case-only difference is
+/// Unrelated here (and is decided by the held-versus-commit-time compare before this is read).
+template <class CharT>
+[[nodiscard]] inline Relation relation(const std::basic_string<CharT>& f,
+                                       const std::basic_string<CharT>& h) noexcept {
+    if (f == h)
+        return Relation::Equal;
+    const auto fv = std::basic_string_view<CharT>(f);
+    const auto hv = std::basic_string_view<CharT>(h);
+    const auto sep = static_cast<CharT>('\\');
+    if (fv.size() > hv.size() && fv.starts_with(hv) && fv[hv.size()] == sep)
+        return Relation::FreshDeeper;
+    if (hv.size() > fv.size() && hv.starts_with(fv) && hv[fv.size()] == sep)
+        return Relation::FreshShallower;
+    return Relation::Unrelated;
+}
+
+/// What the fresh walk of a verification of an Ancestor-mode watch produced, as one class. The
+/// classes are disjoint by precedence: no result or a failed one, then a Target key, then a
+/// refused ancestor (constrained), then the hive root, then the readability of the name.
+enum class FreshClass : std::uint8_t {
+    FT,  ///< the target itself opened: the path exists now (an appearance)
+    FA,  ///< a clean walk to a real ancestor whose name was read
+    FAc, ///< constrained: an ancestor of the walk refused the open (any shelter, the root included)
+    FAr, ///< the walk reached the hive root with no refusal: the root outcome, no key
+    FAu, ///< a clean walk to a real ancestor whose name could not be read (unreadable, past the cap)
+    FX   ///< no result at all, or the target open failed (refused, threw)
+};
+
+/// The class of one result. `has_result` false (the probe threw or never returned) is FX. `ok`
+/// and `target_mode` describe the result, `walk_refused` is the count of ancestor opens that
+/// failed with anything but "absent", `reached_root` says the walk ended at the hive root, and
+/// `name` is the class of the fresh name query of an ancestor key (NotQueried when it has no key).
+[[nodiscard]] constexpr FreshClass classify_ancestor_fresh(bool has_result, bool ok,
+                                                           bool target_mode,
+                                                           unsigned walk_refused,
+                                                           bool reached_root, Fresh name) noexcept {
+    if (!has_result || !ok)
+        return FreshClass::FX;
+    if (target_mode)
+        return FreshClass::FT;
+    if (walk_refused > 0)
+        return FreshClass::FAc;
+    if (reached_root)
+        return FreshClass::FAr;
+    return name == Fresh::Readable ? FreshClass::FA : FreshClass::FAu;
+}
+
+/// What the mechanism does with a verification of an Ancestor-mode watch. Row names are the
+/// design record's (A1..A7).
+enum class AncestorAction : std::uint8_t {
+    Appeared,         ///< A3: the target exists now; stage an ordinary confirmed re-arm, never commit
+    Recommit,         ///< A1: a proven loss with a clean readable walk; commit the fresh shelter
+    RecommitDeeper,   ///< A4: the walk reaches a deeper shelter than the held one; commit it
+    FaultHeldLost,    ///< A2: a proven loss with nothing committable; fault with the held reason
+    FaultRepointed,   ///< A5f: the fresh result is shallower or unrelated with no refusal; fault
+    Discard,          ///< A6: the same shelter (or the forced root outcome); keep the live notify
+    SteadyConstrained, ///< A6c: the same shelter, constrained at commit and again now; decided
+    ExcusedDeleted,   ///< a deleted held key as the sole indecision, first time per handle
+    Strike            ///< A7 and every other undecided cell: one strike of the streak
+};
+
+/// Everything the verdict reads. `held` comes from classify_held, `fresh` from
+/// classify_ancestor_fresh, `rel` from `relation` (NotComparable unless both names are readable),
+/// `shelter_constrained` is RegWatch::shelter_constrained (the walk that produced the installed
+/// shelter was refused at an ancestor) and `deleted_excused` is RegWatch::deleted_excused.
+struct AncestorInputs {
+    HeldVerdict held{};
+    FreshClass fresh{FreshClass::FX};
+    Relation rel{Relation::NotComparable};
+    bool shelter_constrained{false};
+    bool deleted_excused{false};
+};
+
+/// The TOTAL verdict table of an Ancestor-mode verification (6 held kinds x 6 fresh classes, the
+/// proven-loss rows decided by `held.loss`). Order of evaluation: an appearance (FT) beats every
+/// held answer; a proven held loss next; then the deleted rows; then RootHeld; then the readable
+/// same-shelter rows; everything else is undecided and strikes.
+[[nodiscard]] constexpr AncestorAction ancestor_verdict(const AncestorInputs& in) noexcept {
+    using A = AncestorAction;
+    using F = FreshClass;
+    if (in.fresh == F::FT)
+        return A::Appeared;
+    if (in.held.loss != HeldLoss::None) {
+        // A proven loss: a clean readable walk is a better shelter to re-commit; anything else has
+        // nothing safe to commit (a refused walk must never replace a shelter on a proven loss, a
+        // root outcome has no key) and is a visible fault, never a strike.
+        return in.fresh == F::FA ? A::Recommit : A::FaultHeldLost;
+    }
+    switch (in.held.kind) {
+    case Held::Deleted:
+        switch (in.fresh) {
+        case F::FA:
+            return A::Recommit; // the delete's own re-arm is benign; the shelter is re-resolved
+        case F::FAc:
+        case F::FAr:
+            return in.deleted_excused ? A::Strike : A::ExcusedDeleted;
+        default:
+            return A::Strike;
+        }
+    case Held::RootHeld:
+        switch (in.fresh) {
+        case F::FA:
+            return A::Recommit; // a real shelter now exists on the path
+        case F::FAc:
+            return in.shelter_constrained ? A::SteadyConstrained : A::Strike;
+        case F::FAr:
+            return A::Discard; // forced: the root outcome has no key to commit
+        default:
+            return A::Strike;
+        }
+    case Held::Readable:
+        switch (in.fresh) {
+        case F::FA:
+            if (in.rel == Relation::Equal)
+                return A::Discard;
+            return in.rel == Relation::FreshDeeper ? A::RecommitDeeper : A::FaultRepointed;
+        case F::FAc:
+            if (in.rel == Relation::FreshDeeper)
+                return A::RecommitDeeper;
+            return (in.rel == Relation::Equal && in.shelter_constrained) ? A::SteadyConstrained
+                                                                         : A::Strike;
+        case F::FAr:
+            return A::FaultRepointed; // the path no longer reaches the held (real) shelter at all
+        default:
+            return A::Strike;
+        }
+    case Held::NotQueried:
+    case Held::Unreadable:
+        return A::Strike;
+    }
+    return A::Strike;
 }
 
 } // namespace yuzu::agent::registry_verdict
