@@ -11748,8 +11748,10 @@ void RestApiV1::register_routes(
                 // store's only writer (the POST /api/v1/access-reviews handler
                 // above) always freezes it as a JObj().str() JSON object, so it is
                 // always valid JSON here — never caller-supplied text.
-                // Oldest first. previous_decision "" means "not recorded" (a decision
-                // backfilled from before the history table), never "pending".
+                // Oldest first. previous_decision "" means "not recorded", never "pending".
+                // The served enum deliberately omits "": a fresh database never stores it (the
+                // store writes pending|attested|flagged_revoke); only a database the deployment
+                // contract excludes can hold a backfilled one, and it is passed through, not remapped.
                 JArr history;
                 for (const auto& h : a.history)
                     history.add(JObj()

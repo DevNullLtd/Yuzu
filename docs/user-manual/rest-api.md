@@ -5392,7 +5392,7 @@ campaign id and the grant it identifies one history entry:
 
 | Outcome | `result` | `detail` (then the grant, as above) |
 |---|---|---|
-| Recorded | `success` | `decision=<d> previous=<pending\|attested\|flagged_revoke\|-> seq=<n> sod=pass` (`-` when no previous decision is stored) |
+| Recorded | `success` | `decision=<d> previous=<pending\|attested\|flagged_revoke> seq=<n> sod=pass` |
 | Reviewer is the user subject | `denied` | `sod_self_subject` |
 | Reviewer owns the engine now, or owned it when the campaign opened | `denied` | `sod_engine_owner` (covers the live-owner and the frozen-owner refusal; the two cannot be told apart in the audit row) |
 | Reviewer is a group member | `denied` | `sod_group_member` |

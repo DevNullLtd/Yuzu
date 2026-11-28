@@ -3560,6 +3560,12 @@ TEST_CASE(
           keys_of(bob["history"][0]));
     CHECK(att_schema["properties"]["history"]["items"]["$ref"] ==
           "#/components/schemas/AccessReviewAttestationHistoryEntry");
+    // The served previous_decision enum is the three live values, with no empty member, and the
+    // campaign's rbac_enforcement enum likewise (a fresh database never stores either empty).
+    const auto three = nlohmann::json::array({"pending", "attested", "flagged_revoke"});
+    CHECK(hist_schema["properties"]["previous_decision"]["enum"] == three);
+    CHECK(schemas["AccessReviewCampaign"]["properties"]["rbac_enforcement"]["enum"] ==
+          nlohmann::json::array({"enabled", "disabled", "degraded"}));
     // The OpenAPI prose states the preview length from the constant, so a change to one that
     // leaves the other behind fails.
     const std::string preview_chars =

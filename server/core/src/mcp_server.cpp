@@ -33990,7 +33990,9 @@ McpServer::HandlerFn McpServer::build_handler(
                     // grant_snapshot is raw-embedded, not escaped: this store's only
                     // writer (open_access_review/POST /api/v1/access-reviews) always
                     // freezes it as a JObj().str() JSON object.
-                    // Oldest first; previous_decision "" is "not recorded", never "pending".
+                    // Oldest first; previous_decision "" is "not recorded", never "pending". The
+                    // served enum omits "" on purpose (see the REST twin): a fresh database never
+                    // stores it, and an excluded database's value is passed through, not remapped.
                     JArr history;
                     for (const auto& h : a.history)
                         history.add(JObj()
