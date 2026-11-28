@@ -5,7 +5,7 @@
 //
 // Locks: `mu` (channels), `smu` (the stream tables), then a Channel's `mu`; `smu` is never taken while
 // `mu` is held. A store call under `smu` is local but can wait out the store's own busy budget
-// (5 s): the stream actions' waits on `smu` are not bounded by their own deadlines (filed). A
+// (5 s): the stream actions' waits on `smu` are not bounded by their own deadlines (#8976). A
 // Channel is never destroyed while `smu` is held: ~Channel joins its reader, which ends by taking
 // `smu`.
 
@@ -125,7 +125,7 @@ struct CallContext {
     std::span<const char* const> storage_keys;
     std::vector<wire::KeyValue> params;
     SteadyTime until;
-    std::uint64_t released; // the bridge's call_epoch when the call began
+    std::uint64_t epoch; // the bridge's call_epoch when the call began
 };
 
 /// Whether the helper on `channel` loaded `plugin`.
@@ -641,12 +641,12 @@ bool SessionBridge::Impl::exchange(Channel& channel, const CallContext& ctx, Tar
     }
 
     std::unique_lock lock(channel.mu);
-    while (!call->done && now() < ctx.until && call_epoch.load() == ctx.released)
+    while (!call->done && now() < ctx.until && call_epoch.load() == ctx.epoch)
         channel.changed.wait_for(lock, ctx.until - now());
     if (!call->done) {
         // The call keeps its slot until it answers or the channel closes. Out of time, or released
         // (release_calls): the helper is told to stop either way.
-        const bool released = now() < ctx.until;
+        const bool released = call_epoch.load() != ctx.epoch;
         call->stop_by = now() + kStopGrace;
         lock.unlock();
         count(BridgeEvent::call_timeout);

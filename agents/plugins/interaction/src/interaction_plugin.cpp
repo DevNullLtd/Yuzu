@@ -236,22 +236,30 @@ CommandResult run_tool(std::vector<std::string> argv, bool merge_stderr = false)
 
 /// The hidden window the icon hangs on, destroyed on every path out.
 struct NotifyWindow {
-    HWND hwnd;
+    explicit NotifyWindow(HWND window) : hwnd{window} {}
     ~NotifyWindow() {
         if (hwnd != nullptr)
             DestroyWindow(hwnd);
     }
+    NotifyWindow(const NotifyWindow&) = delete;
+    NotifyWindow& operator=(const NotifyWindow&) = delete;
+
+    HWND hwnd;
 };
 
 /// The tray icon, taken down on every path out. Best effort: a failed delete leaves the icon until
 /// the user points at it, and there is nothing more to do about it here.
 struct NotifyIcon {
-    NOTIFYICONDATAW* data;
-    bool added;
+    NotifyIcon(NOTIFYICONDATAW* icon, bool was_added) : data{icon}, added{was_added} {}
     ~NotifyIcon() {
         if (added)
             Shell_NotifyIconW(NIM_DELETE, data);
     }
+    NotifyIcon(const NotifyIcon&) = delete;
+    NotifyIcon& operator=(const NotifyIcon&) = delete;
+
+    NOTIFYICONDATAW* data;
+    bool added;
 };
 
 // A tray balloon from a hidden top-level window of this thread, taken down again after a few

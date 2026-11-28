@@ -10,8 +10,15 @@
   them from rung 3 to rung 1, and `message_box` is the same native form. An `input` answered with OK and
   no text now returns an empty `response|` row instead of `cancelled|true`. `notify` answers
   `status|ok` only when the notification icon was accepted, and `status|error` otherwise. A form that
-  reaches its time answers `status|unavailable|dialog timed out`. Do-not-disturb is read from storage on
+  reaches its time answers `status|unavailable|dialog timed out`. A call that finds four calls already
+  running on that helper answers `status|busy`, and one whose time ran out after it was sent answers
+  `status|timeout` (the form may have been seen).
+  Do-not-disturb is read from storage on
   every call, so a change made in the agent is seen by a helper that is already running.
+- **`set_dnd` can now fail, on every OS.** When the agent cannot store the setting it answers
+  `status|error|do-not-disturb setting could not be stored` with a failing exit code and changes
+  nothing; before, it answered `status|ok` and kept the flag in memory only. The stored setting is
+  now the only copy.
 - **Breaking — interaction results are served only with `Forensics:Read`.** Every `interaction` action's stored
   result (the text a user typed, the account that gave it, and the status of a notification or a
   do-not-disturb change) is withheld from a caller without a global `Forensics:Read`, through the existing

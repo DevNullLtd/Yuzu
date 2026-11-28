@@ -4382,7 +4382,8 @@ public:
                 command_pool_closing_.store(true, std::memory_order_release);
                 // Calls parked on a session helper stop waiting on every teardown (the pool join
                 // below waits for them); a final stop also stops the bridge.
-                release_session_calls();
+                if (session_bridge_)
+                    session_bridge_->release_calls();
                 if (stop_requested_.load(std::memory_order_acquire))
                     stop_session_bridge();
                 thread_pool_.reset();
@@ -5217,12 +5218,6 @@ private:
     void stop_session_bridge() noexcept {
         if (session_bridge_)
             session_bridge_->stop();
-    }
-
-    /// Ends the wait of every call parked on a session helper's answer (the helpers stay).
-    void release_session_calls() noexcept {
-        if (session_bridge_)
-            session_bridge_->release_calls();
     }
 
     // #1420 / #1434 — single quiesce-and-join chokepoint for the three

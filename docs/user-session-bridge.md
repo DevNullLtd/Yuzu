@@ -291,7 +291,10 @@ wall of failures. A survey waiting for room (section 9) reads `pending` with `CO
 
 **Cancel: `survey_cancel`.** Selected the same way. Every pending member becomes `cancelled`, the
 record's `cancelled_at` is set, live collectors are told to stop, and their forms close within the
-10 s stop grace. It answers `stream_id`, `state|cancelled` and `cancelled_members|<n>`.
+10 s stop grace. It answers `stream_id`, `state` and `cancelled_members|<n>`. The `state` row is the
+survey after the call: `cancelled` when this call withdrew it, otherwise the survey's own state
+(`complete`, `expired` or `cancelled`) with `cancelled_members|0`. That includes a survey whose last
+answer was held in memory: this call stores it, and the survey then reads `complete`.
 
 - **Answers already collected are kept** until the 30-day purge. Cancel withdraws the question; it
   does not delete what was answered. That includes an answer the store has not taken yet: it is kept

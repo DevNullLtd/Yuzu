@@ -586,14 +586,18 @@ void cancel_hook(void* form) {
 
 /// Ends the cancel callback before the window goes, then destroys the window, on every path out.
 struct WindowGuard {
-    FormState& st;
-    bool hooked{false};
+    explicit WindowGuard(FormState& state) : st{state} {}
     ~WindowGuard() {
         if (hooked)
             yuzu_stream_on_cancel(st.wait.stream, nullptr, nullptr); // returns once none is running
         if (st.hwnd != nullptr)
             ::DestroyWindow(st.hwnd);
     }
+    WindowGuard(const WindowGuard&) = delete;
+    WindowGuard& operator=(const WindowGuard&) = delete;
+
+    FormState& st;
+    bool hooked{false};
 };
 
 void pump(FormState& st) {
