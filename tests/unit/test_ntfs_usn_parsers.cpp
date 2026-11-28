@@ -297,6 +297,13 @@ TEST_CASE("file links: one entry and three chained entries", "[ntfs_usn]") {
     CHECK(three->links[2].name == u"c.dat");
 }
 
+TEST_CASE("file links: a buffer that returns no entries is no links", "[ntfs_usn]") {
+    const auto r = ntfs::parse_file_links_information(as_span(links(0, {})));
+    REQUIRE(r.has_value());
+    CHECK(r->links.empty());
+    CHECK_FALSE(r->truncated);
+}
+
 TEST_CASE("file links: a broken chain is refused", "[ntfs_usn]") {
     SECTION("NextEntryOffset not a multiple of 8 is malformed") {
         Bytes b = links(2, {{5, u"a"}, {6, u"b"}});

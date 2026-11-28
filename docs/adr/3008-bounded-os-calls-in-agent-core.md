@@ -100,6 +100,10 @@ covers the wait for the slot and the call together.
   flag). Its paging rule predates this decision and is unchanged: the row cap keeps the rows; a
   listing that stops advancing, or has an unanswered page, writes no share rows and still reports
   `CONSTRAINED` + `PARTIAL`.
+- `read_file_names_by_id` reports a partial batch per id, not with a flag: when it is `Completed`
+  there is one entry per input id, an id it did not attempt carries 1460 (time budget) or 234
+  (result size cap), and `processed` is the number attempted, so a caller resumes from
+  `ids[processed]`. `read_usn_enum_page` answers one page and carries neither flag.
 - How a plugin reports an OS error that a call answered with is not decided here.
 
 ### D5. The plugin boundary
@@ -115,8 +119,9 @@ covers the wait for the slot and the call together.
   and value names are compile-time constants in the caller, never operator input.
 - `bounded_wait.hpp` is superseded for plugin use. Agent-core and test binaries remain valid
   callers. Existing plugin-local sites are frozen by `tests/test_bounded_os_call_lexical.py` until
-  each moves. The gate also refuses the listed direct Windows calls, a direct include of the driver
-  and a `_for_test` seam in plugin sources.
+  each moves. The gate also refuses the listed direct Windows calls (`OpenFileById` among them), any
+  spelling of `FSCTL_ENUM_USN_DATA`, `FSCTL_QUERY_USN_JOURNAL` or `FSCTL_GET_NTFS_VOLUME_DATA`, a
+  direct include of the driver and a `_for_test` seam in plugin sources.
 
 ### D6. Deadline sizing
 

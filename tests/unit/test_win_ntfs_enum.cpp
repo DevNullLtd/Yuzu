@@ -44,6 +44,8 @@
 #include <filesystem>
 #include <fstream>
 #include <set>
+#include <string_view>
+#include <utility>
 #endif
 
 using namespace std::chrono_literals;
@@ -111,7 +113,7 @@ TEST_CASE("the _for_test seams pass the request and the injected result through"
                 out.bytes_per_file_record = 1024;
                 out.journal_active = true;
                 out.journal_id = 99;
-                out.seek_penalty = 1;
+                out.seek_penalty = win::SeekPenalty::none;
                 out.bus_type = 17;
                 return out;
             });
@@ -122,7 +124,7 @@ TEST_CASE("the _for_test seams pass the request and the injected result through"
         CHECK(r.bytes_per_file_record == 1024);
         CHECK(r.journal_active);
         CHECK(r.journal_id == 99);
-        CHECK(r.seek_penalty == 1);
+        CHECK(r.seek_penalty == win::SeekPenalty::none);
         CHECK(r.bus_type == 17);
     }
     SECTION("read_usn_enum_page") {
@@ -384,6 +386,38 @@ TEST_CASE("names loop: an empty id list gives no entries", "[bounded_os_call][ag
     CHECK(r.entries.empty());
 }
 
+TEST_CASE("names loop: the time budget is spent at exactly three quarters of the deadline",
+          "[bounded_os_call][agent]") {
+    const auto started = std::chrono::steady_clock::now();
+    CHECK_FALSE(win::detail::names_budget_spent(started, 4000ms, started));
+    CHECK_FALSE(win::detail::names_budget_spent(started, 4000ms, started + 3000ms - 1ns));
+    CHECK(win::detail::names_budget_spent(started, 4000ms, started + 3000ms));
+    CHECK(win::detail::names_budget_spent(started, 4000ms, started + 4000ms));
+}
+
+TEST_CASE("names loop: the budget rule stops the loop after three quarters of the deadline",
+          "[bounded_os_call][agent]") {
+    // The production rule on a fake clock the resolver advances one second per id: no sleep.
+    const auto started = std::chrono::steady_clock::now();
+    auto now = started;
+    const auto r = win::detail::resolve_names(
+        ids_of(6), [&] { return win::detail::names_budget_spent(started, 4000ms, now); },
+        [&](const NtfsFileId& id) {
+            now += 1000ms;
+            return entry_for(id);
+        },
+        kNoCap);
+    // Elapsed before each id: 0, 1, 2 s attempted; 3 s is three quarters of 4 s, so ids 4 to 6 stop.
+    CHECK(r.processed == 3);
+    REQUIRE(r.entries.size() == 6);
+    for (std::size_t i = 0; i < 3; ++i)
+        CHECK(r.entries[i].paths.size() == 1);
+    for (std::size_t i = 3; i < 6; ++i) {
+        CHECK(r.entries[i].win_error == 1460);
+        CHECK(r.entries[i].paths.empty());
+    }
+}
+
 // ---- this OS's answer ----------------------------------------------------------------------
 
 #ifndef _WIN32
@@ -414,32 +448,68 @@ TEST_CASE("non-Windows: each function completes with win_error 120", "[bounded_o
 
 namespace {
 
+constexpr const char* kNotLetteredNtfs = "the temp directory is not on a lettered NTFS volume";
+constexpr const char* kNeedsAdministrator = "the volume device open needs an administrator";
+
 std::string system_drive() {
     char dir[MAX_PATH] = {};
     REQUIRE(::GetWindowsDirectoryA(dir, MAX_PATH) >= 2);
     return std::string(dir, 2);
 }
 
-/// A scratch file with three hard links in a yuzu_test_ temp directory. `ready` is false where the
-/// temp directory is not on a lettered NTFS volume (a UNC path, a FAT drive).
+/// The drive ("C:") the temp directory is on when that is a lettered NTFS volume, else empty: the
+/// one cause the hard-link cases skip for. Every other failure here fails the case.
+std::string temp_ntfs_drive() {
+    std::error_code ec;
+    const auto temp = std::filesystem::temp_directory_path(ec);
+    REQUIRE(!ec);
+    const auto real = std::filesystem::canonical(temp, ec);
+    REQUIRE(!ec);
+    const std::string root = real.root_name().string();
+    if (root.size() != 2 || root[1] != ':')
+        return {};
+    const std::wstring root_dir = std::wstring(root.begin(), root.end()) + L"\\";
+    wchar_t fs_name[MAX_PATH + 1] = {};
+    REQUIRE(::GetVolumeInformationW(root_dir.c_str(), nullptr, 0, nullptr, nullptr, nullptr, fs_name,
+                                    MAX_PATH + 1));
+    return std::wstring_view{fs_name} == L"NTFS" ? root : std::string{};
+}
+
+/// `count` distinct link names of `units` UTF-16 units each.
+std::vector<std::string> link_names(std::size_t count, std::size_t units) {
+    std::vector<std::string> names;
+    for (std::size_t i = 0; i < count; ++i) {
+        std::string name = std::to_string(i) + "_";
+        name.resize(units - 4, 'x');
+        names.push_back(name + ".dat");
+    }
+    return names;
+}
+
+/// A scratch file with one hard link per name, in a yuzu_test_ temp directory on `drive`. Every
+/// step of the setup must succeed: a failure here fails the case, it never reads as a pass.
 struct LinkedFile {
     yuzu::test::TempDir dir{"yuzu_test_ntfs_names_"};
-    std::vector<std::string> names{"first.dat", "second.dat", "third.dat"};
+    std::vector<std::string> names;
     std::string volume;
     NtfsFileId id;
-    bool ready = false;
 
-    LinkedFile() {
-        const std::string root = dir.path.root_name().string();
-        if (root.size() != 2 || root[1] != ':')
-            return;
+    LinkedFile(std::string drive, std::vector<std::string> link_list)
+        : names(std::move(link_list)), volume(std::move(drive)) {
         std::error_code ec;
         std::filesystem::create_directories(dir.path, ec);
-        { std::ofstream(dir.path / names[0]) << "x"; }
-        for (std::size_t i = 1; i < names.size() && !ec; ++i)
+        REQUIRE(!ec);
+        {
+            std::ofstream file(dir.path / names[0]);
+            file << "x";
+            file.close();
+            REQUIRE_FALSE(file.fail());
+        }
+        for (std::size_t i = 1; i < names.size(); ++i) {
             std::filesystem::create_hard_link(dir.path / names[0], dir.path / names[i], ec);
-        if (ec)
-            return;
+            INFO("link " << i << ": " << ec.message());
+            REQUIRE(!ec);
+        }
         const HANDLE h = ::CreateFileW((dir.path / names[0]).c_str(), FILE_READ_ATTRIBUTES,
                                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                        nullptr, OPEN_EXISTING, 0, nullptr);
@@ -448,25 +518,27 @@ struct LinkedFile {
         const BOOL ok = ::GetFileInformationByHandle(h, &info);
         ::CloseHandle(h);
         REQUIRE(ok);
-        volume = root;
         id = {(std::uint64_t{info.nFileIndexHigh} << 32) | info.nFileIndexLow, 0};
-        ready = true;
+    }
+
+    /// The full volume-relative path of every link: the canonical directory path, then the name.
+    std::set<std::u16string> expected_paths() const {
+        std::error_code ec;
+        const auto real = std::filesystem::canonical(dir.path, ec);
+        REQUIRE(!ec);
+        std::set<std::u16string> out;
+        for (const std::string& name : names)
+            out.insert(u"\\" + real.relative_path().u16string() + u"\\" +
+                       std::u16string(name.begin(), name.end()));
+        return out;
     }
 };
 
-std::set<std::string> leaf_names(const FileNameEntry& entry) {
-    std::set<std::string> out;
-    for (const std::u16string& path : entry.paths) {
-        REQUIRE(!path.empty());
-        CHECK(path.front() == u'\\'); // volume-relative
-        const auto cut = path.rfind(u'\\');
-        std::string leaf;
-        for (std::size_t i = cut + 1; i < path.size(); ++i)
-            leaf.push_back(static_cast<char>(path[i]));
-        out.insert(leaf);
-    }
-    return out;
+std::set<std::u16string> paths_of(const FileNameEntry& entry) {
+    return {entry.paths.begin(), entry.paths.end()};
 }
+
+const std::vector<std::string> kThreeNames{"first.dat", "second.dat", "third.dat"};
 
 } // namespace
 
@@ -486,13 +558,46 @@ TEST_CASE("read_usn_enum_page from FRN 0 answers with this host's rights",
     CHECK_FALSE(r.parse_error.has_value());
 }
 
+TEST_CASE("read_usn_enum_page resumes from the next_frn of the page before it",
+          "[bounded_os_call][agent]") {
+    const auto first = win::read_usn_enum_page(system_drive(), 0, win::kUsnEnumDeadline);
+    REQUIRE(first.status == BoundedStatus::Completed);
+    if (first.win_error == 5)
+        SKIP(kNeedsAdministrator);
+    REQUIRE(first.win_error == 0);
+    REQUIRE_FALSE(first.parse_error.has_value());
+    REQUIRE_FALSE(first.records.empty());
+
+    // The start id reaches the request: a page from where the first one stopped moves on.
+    const auto second = win::read_usn_enum_page(system_drive(), first.next_frn, win::kUsnEnumDeadline);
+    REQUIRE(second.status == BoundedStatus::Completed);
+    REQUIRE(second.win_error == 0);
+    REQUIRE_FALSE(second.parse_error.has_value());
+    REQUIRE_FALSE(second.end);
+    REQUIRE_FALSE(second.records.empty());
+    CHECK(second.next_frn > first.next_frn);
+    CHECK((second.records.front().frn_lo != first.records.front().frn_lo ||
+           second.records.front().frn_hi != first.records.front().frn_hi));
+}
+
+TEST_CASE("read_usn_enum_page past the last record answers end with no records",
+          "[bounded_os_call][agent]") {
+    const auto r = win::read_usn_enum_page(system_drive(), UINT64_MAX, win::kUsnEnumDeadline);
+    REQUIRE(r.status == BoundedStatus::Completed);
+    if (r.win_error == 5)
+        SKIP(kNeedsAdministrator);
+    // ERROR_HANDLE_EOF is the walk's end, not an error.
+    REQUIRE(r.win_error == 0);
+    CHECK(r.end);
+    CHECK(r.records.empty());
+}
+
 TEST_CASE("read_file_names_by_id returns every hard link of a scratch file",
           "[bounded_os_call][agent]") {
-    LinkedFile file;
-    if (!file.ready) {
-        WARN("the temp directory is not on a lettered NTFS volume; nothing to check");
-        return;
-    }
+    const std::string drive = temp_ntfs_drive();
+    if (drive.empty())
+        SKIP(kNotLetteredNtfs);
+    const LinkedFile file{drive, kThreeNames};
     const auto r = win::read_file_names_by_id(file.volume, {file.id}, win::kFileNamesDeadline);
     REQUIRE(r.status == BoundedStatus::Completed);
     CHECK(r.win_error == 0);
@@ -500,16 +605,16 @@ TEST_CASE("read_file_names_by_id returns every hard link of a scratch file",
     REQUIRE(r.entries.size() == 1);
     CHECK(r.entries[0].win_error == 0);
     CHECK_FALSE(r.entries[0].truncated);
-    CHECK(leaf_names(r.entries[0]) == std::set<std::string>(file.names.begin(), file.names.end()));
+    CHECK(r.entries[0].paths.size() == file.names.size());
+    CHECK(paths_of(r.entries[0]) == file.expected_paths());
 }
 
 TEST_CASE("read_file_names_by_id answers an id with a high half 87 and the ids beside it in order",
           "[bounded_os_call][agent]") {
-    LinkedFile file;
-    if (!file.ready) {
-        WARN("the temp directory is not on a lettered NTFS volume; nothing to check");
-        return;
-    }
+    const std::string drive = temp_ntfs_drive();
+    if (drive.empty())
+        SKIP(kNotLetteredNtfs);
+    const LinkedFile file{drive, kThreeNames};
     const std::vector<NtfsFileId> ids{file.id, NtfsFileId{1, 1}, file.id};
     const auto r = win::read_file_names_by_id(file.volume, ids, win::kFileNamesDeadline);
     REQUIRE(r.status == BoundedStatus::Completed);
@@ -521,6 +626,27 @@ TEST_CASE("read_file_names_by_id answers an id with a high half 87 and the ids b
     CHECK(r.entries[1].paths.empty());
     CHECK(r.entries[2].win_error == 0);
     CHECK(r.entries[2].paths.size() == 3);
+}
+
+TEST_CASE("read_file_names_by_id keeps the first 64 names of a file whose links overflow the buffer",
+          "[bounded_os_call][agent]") {
+    const std::string drive = temp_ntfs_drive();
+    if (drive.empty())
+        SKIP(kNotLetteredNtfs);
+    // 260 links of 120-unit names are about 69 KB of FILE_LINKS_INFORMATION, over the 64 KiB buffer,
+    // and every path stays under MAX_PATH, so the fixture needs no long-path support.
+    const LinkedFile file{drive, link_names(260, 120)};
+    const auto r = win::read_file_names_by_id(file.volume, {file.id}, win::kFileNamesDeadline);
+    REQUIRE(r.status == BoundedStatus::Completed);
+    CHECK(r.win_error == 0);
+    REQUIRE(r.entries.size() == 1);
+    // The overflow answers the links that fit: names and `truncated`, not an error code.
+    CHECK(r.entries[0].win_error == 0);
+    CHECK(r.entries[0].truncated);
+    CHECK(r.entries[0].paths.size() == 64);
+    const auto expected = file.expected_paths();
+    for (const std::u16string& path : r.entries[0].paths)
+        CHECK(expected.contains(path));
 }
 
 #endif

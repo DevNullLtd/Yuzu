@@ -7,6 +7,7 @@
  * win_bounded_run.hpp).
  */
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <utility>
@@ -30,12 +31,17 @@ inline FileNames whole_call_failed(std::size_t id_count, std::uint32_t code) {
     return out;
 }
 
-struct NamesLoopResult {
-    std::uint32_t processed = 0; ///< ids handed to resolve_one
-    std::vector<FileNameEntry> entries;
-};
+/// True once three quarters of `deadline`, counted from `started`, have elapsed: the point after
+/// which the names worker takes no new id, so the partial answer returns inside the caller's wait
+/// instead of being thrown away as TimedOut.
+[[nodiscard]] constexpr bool names_budget_spent(std::chrono::steady_clock::time_point started,
+                                                std::chrono::milliseconds deadline,
+                                                std::chrono::steady_clock::time_point now) noexcept {
+    return now >= started + deadline * 3 / 4;
+}
 
-/// Resolves `ids` one by one. ALWAYS returns ids.size() entries, in input order.
+/// Resolves `ids` one by one into a Completed FileNames. ALWAYS returns ids.size() entries, in
+/// input order.
 ///   - Before each id it asks stop_now(). Once that is true, every remaining id gets an entry with
 ///     win_error 1460 and no paths.
 ///   - After each resolved id it adds the entry's path bytes to a running total. Once the total
@@ -43,9 +49,10 @@ struct NamesLoopResult {
 ///   - An id whose resolve_one fails keeps that entry's own win_error and the loop goes on.
 /// `processed` counts the ids handed to resolve_one, so a caller resumes from ids[processed].
 template <typename StopFn, typename ResolveFn>
-NamesLoopResult resolve_names(const std::vector<NtfsFileId>& ids, StopFn stop_now,
-                              ResolveFn resolve_one, std::size_t max_result_bytes) {
-    NamesLoopResult out;
+FileNames resolve_names(const std::vector<NtfsFileId>& ids, StopFn stop_now, ResolveFn resolve_one,
+                        std::size_t max_result_bytes) {
+    FileNames out;
+    out.status = BoundedStatus::Completed;
     out.entries.reserve(ids.size());
     std::size_t bytes = 0;
     std::uint32_t unattempted = 0; // the code every remaining id gets, once one is set

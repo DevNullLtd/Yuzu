@@ -17,9 +17,9 @@
  * an NTFS name) survives to the caller unchanged.
  *
  * The record layouts are pinned by the Windows TU that reads them (agents/core/src/win_ntfs_enum.cpp
- * mirrors the links layout with static_asserts) and by the real-NTFS cases of
- * tests/unit/test_win_ntfs_enum.cpp. All loads are byte-wise little-endian with a bounds check
- * (binary_header_reader.hpp), so no alignment or host byte order is assumed.
+ * static_asserts the USN record offsets against the SDK and mirrors the links layout) and by the
+ * real-NTFS cases of tests/unit/test_win_ntfs_enum.cpp. All loads are byte-wise little-endian with
+ * a bounds check (binary_header_reader.hpp), so no alignment or host byte order is assumed.
  */
 
 #include <bit>
@@ -36,16 +36,6 @@
 namespace yuzu::shared::ntfs {
 
 enum class UsnParseError { truncated, malformed, unsupported_version, limit_exceeded };
-
-[[nodiscard]] constexpr std::string_view to_token(UsnParseError e) noexcept {
-    switch (e) {
-    case UsnParseError::truncated: return "truncated";
-    case UsnParseError::malformed: return "malformed";
-    case UsnParseError::unsupported_version: return "unsupported_version";
-    case UsnParseError::limit_exceeded: return "limit_exceeded";
-    }
-    return "unknown";
-}
 
 struct Limits {
     std::size_t max_records = 32768;   ///< per page; a 1 MiB page holds at most 16,384 records
@@ -80,11 +70,23 @@ struct FileLinks {
     bool truncated = false; ///< the file has more links than Limits::max_links
 };
 
-// Offsets inside a record or entry. V2 first, then V3 (whose ids are 128-bit).
+// Offsets inside a record or entry. V2 first, then V3 (whose ids are 128-bit, low half first).
+// The Windows TU static_asserts every one of them against the SDK's USN_RECORD and USN_RECORD_V3.
 inline constexpr std::size_t kUsnLengthOffset = 0;
 inline constexpr std::size_t kUsnMajorOffset = 4;
+inline constexpr std::size_t kUsnV2FrnOffset = 8;
+inline constexpr std::size_t kUsnV2ParentOffset = 16;
+inline constexpr std::size_t kUsnV2AttributesOffset = 52;
+inline constexpr std::size_t kUsnV2NameLengthOffset = 56;
+inline constexpr std::size_t kUsnV2NameOffsetOffset = 58;
 inline constexpr std::size_t kUsnV2HeaderSize = 60;
+inline constexpr std::size_t kUsnV3FrnOffset = 8;
+inline constexpr std::size_t kUsnV3ParentOffset = 24;
+inline constexpr std::size_t kUsnV3AttributesOffset = 68;
+inline constexpr std::size_t kUsnV3NameLengthOffset = 72;
+inline constexpr std::size_t kUsnV3NameOffsetOffset = 74;
 inline constexpr std::size_t kUsnV3HeaderSize = 76;
+inline constexpr std::size_t kUsnIdHalf = 8; // the high half of a 128-bit id follows the low half
 // FILE_LINKS_INFORMATION: { u32 BytesNeeded; u32 EntriesReturned; entry... }
 inline constexpr std::size_t kLinksHeaderSize = 8;
 inline constexpr std::size_t kLinkNextOffset = 0;
@@ -152,9 +154,9 @@ parse_usn_enum_output(std::span<const std::byte> bytes, const Limits& limits = {
             return std::unexpected(UsnParseError::limit_exceeded);
 
         // Within `len` bytes of the record from here on, so every load below is in range.
-        const std::size_t attr_at = v3 ? 68 : 52;
-        const std::size_t name_len_at = v3 ? 72 : 56;
-        const std::size_t name_off_at = v3 ? 74 : 58;
+        const std::size_t attr_at = v3 ? kUsnV3AttributesOffset : kUsnV2AttributesOffset;
+        const std::size_t name_len_at = v3 ? kUsnV3NameLengthOffset : kUsnV2NameLengthOffset;
+        const std::size_t name_off_at = v3 ? kUsnV3NameOffsetOffset : kUsnV2NameOffsetOffset;
         const std::size_t name_bytes = *load<std::uint16_t>(b, off + name_len_at, le);
         const std::size_t name_off = *load<std::uint16_t>(b, off + name_off_at, le);
         if (name_bytes % 2 != 0 || name_bytes / 2 > limits.max_name_units ||
@@ -163,14 +165,15 @@ parse_usn_enum_output(std::span<const std::byte> bytes, const Limits& limits = {
 
         UsnRecord rec;
         rec.major = major;
-        rec.frn_lo = *load<std::uint64_t>(b, off + 8, le);
         rec.attributes = *load<std::uint32_t>(b, off + attr_at, le);
         if (v3) {
-            rec.frn_hi = *load<std::uint64_t>(b, off + 16, le);
-            rec.parent_lo = *load<std::uint64_t>(b, off + 24, le);
-            rec.parent_hi = *load<std::uint64_t>(b, off + 32, le);
+            rec.frn_lo = *load<std::uint64_t>(b, off + kUsnV3FrnOffset, le);
+            rec.frn_hi = *load<std::uint64_t>(b, off + kUsnV3FrnOffset + kUsnIdHalf, le);
+            rec.parent_lo = *load<std::uint64_t>(b, off + kUsnV3ParentOffset, le);
+            rec.parent_hi = *load<std::uint64_t>(b, off + kUsnV3ParentOffset + kUsnIdHalf, le);
         } else {
-            rec.parent_lo = *load<std::uint64_t>(b, off + 16, le);
+            rec.frn_lo = *load<std::uint64_t>(b, off + kUsnV2FrnOffset, le);
+            rec.parent_lo = *load<std::uint64_t>(b, off + kUsnV2ParentOffset, le);
         }
         rec.name = detail::load_name(b, off + name_off, name_bytes / 2);
         page.records.push_back(std::move(rec));

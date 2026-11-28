@@ -4831,9 +4831,9 @@ test('plugin bounded OS call lexical gate (ADR-3008)',
   timeout: 30,
 )
 
-# ADR-3008: the NTFS volume reads moved into agent-core, outside the file_search plugin tripwire. This pins
-# the control codes, the two path opens and the rights win_ntfs_enum.cpp may spell. Lexical; the second
-# entry runs its own mutation self-test.
+# ADR-3008: the NTFS volume reads are new agent-core code, outside the file_search plugin tripwire, and no
+# plugin calls them yet. This pins the control codes, the two path opens and the rights win_ntfs_enum.cpp
+# may spell. Lexical; the second entry runs its own mutation self-test.
 test('agent-core NTFS volume read lexical gate (ADR-3008)',
   _python3_test,
   args: [files('test_win_ntfs_enum_lexical.py')],

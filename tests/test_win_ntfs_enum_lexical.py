@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 """Lexical pin: what agents/core/src/win_ntfs_enum.cpp may ask of an NTFS volume.
 
-The volume reads of agent-core sit outside the file_search plugin's source tripwire
-(tests/test_file_search_source_tripwire.py), because the plugin spells no volume open and no
-control code: it calls the three functions of win_ntfs_enum.hpp. That moves the privileged calls
-into this one TU, so this gate keeps its contract reviewable. Over the TU with comments stripped
-(the comment scanner the sibling gates use):
+The NTFS volume reads are new agent-core code. They sit outside the file_search plugin's source
+tripwire (tests/test_file_search_source_tripwire.py), and no plugin calls them yet. The privileged
+calls live in this one TU, so this gate keeps its contract reviewable. Over the TU with comments
+stripped (the comment scanner the sibling gates use):
 
   - the set of FSCTL_ and IOCTL_ names is exactly FSCTL_GET_NTFS_VOLUME_DATA,
     FSCTL_QUERY_USN_JOURNAL, IOCTL_STORAGE_QUERY_PROPERTY and FSCTL_ENUM_USN_DATA;
@@ -14,7 +13,10 @@ into this one TU, so this gate keeps its contract reviewable. Over the TU with c
   - none of ReadFile, WriteFile, SetFilePointer, AdjustTokenPrivileges, SE_BACKUP_NAME,
     SE_RESTORE_NAME, GENERIC_WRITE, GENERIC_ALL, FILE_WRITE_DATA, or DELETE as a right (a name
     that merely contains it, FILE_SHARE_DELETE, is not the right);
-  - OpenFileById( occurs, and every occurrence asks for FILE_READ_ATTRIBUTES as its access.
+  - OpenFileById( occurs, and every occurrence asks for FILE_READ_ATTRIBUTES as its access and
+    carries FILE_FLAG_OPEN_REPARSE_POINT (a link is opened as itself, never followed).
+    FILE_FLAG_BACKUP_SEMANTICS is not pinned: without it a directory open fails, which the
+    hard-link case turns red on Windows.
 
 GREP LIMIT: lexical. A call built at run time, a control code reached by number, a right spelled
 as a numeric mask or an access mask held in a variable is not seen, and a right named in a string
@@ -34,8 +36,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = os.path.dirname(HERE)
 TARGET = os.path.join("agents", "core", "src", "win_ntfs_enum.cpp")
 HINT = (" (this gate pins what win_ntfs_enum.cpp may ask of an NTFS volume, the contract in its docstring; "
-        "if the contract legitimately changes, update ADR-3008, the .claude/routed-concerns.md bounded-OS-call "
-        "row and the header banner of win_ntfs_enum.hpp first, then tests/test_win_ntfs_enum_lexical.py)")
+        "if the contract legitimately changes, update ADR-3008, the .claude/routed-concerns-software-estate.md "
+        "bounded-OS-call row and the header banner of win_ntfs_enum.hpp first, then tests/test_win_ntfs_enum_lexical.py)")
 
 # The comment-free, whitespace-collapsed text the sibling gates already use: one scanner.
 _spec = importlib.util.spec_from_file_location(
@@ -56,6 +58,8 @@ GENERIC_READ = re.compile(_ID + r"GENERIC_READ" + _END)
 OPEN_BY_ID = re.compile(_ID + r"OpenFileById\(")
 # OpenFileById(hint, &descriptor, <access>,: two argument expressions without a comma or a call, then the right.
 OPEN_BY_ID_OK = re.compile(_ID + r"OpenFileById\([^,()]+,[^,()]+,FILE_READ_ATTRIBUTES\b")
+# ... and the same call carries the reparse flag in its flags argument (the call holds no nested parens).
+OPEN_BY_ID_REPARSE = re.compile(_ID + r"OpenFileById\([^;()]*" + _ID + r"FILE_FLAG_OPEN_REPARSE_POINT" + _END)
 
 # (id, pattern, why). A match anywhere in the canonical text is a violation.
 FORBIDDEN: list[tuple[str, str, str]] = [
@@ -97,6 +101,9 @@ def problems(raw: str | None) -> list[tuple[str, str]]:
     elif len(OPEN_BY_ID_OK.findall(text)) != opens:
         found.append(("open-by-id-right", f"{TARGET} holds an OpenFileById( call whose access is not "
                       f"FILE_READ_ATTRIBUTES: a by-id open asks for the attribute-read right only{HINT}"))
+    if opens and len(OPEN_BY_ID_REPARSE.findall(text)) != opens:
+        found.append(("open-by-id-reparse", f"{TARGET} holds an OpenFileById( call without "
+                      f"FILE_FLAG_OPEN_REPARSE_POINT: a by-id open must open a link as itself, never follow it{HINT}"))
     return found
 
 
@@ -153,6 +160,11 @@ def selftest() -> int:
            "a data right on OpenFileById is named")
     expect("open-by-id-right" in ids(planted("::OpenFileById(hint, &d, FILE_READ_DATA, 0, nullptr, 0);")),
            "a different right on OpenFileById is named")
+    expect("open-by-id-reparse" in ids(planted("::OpenFileById(hint, &d, FILE_READ_ATTRIBUTES, 0, nullptr, "
+                                               "FILE_FLAG_BACKUP_SEMANTICS);")),
+           "a by-id open without the reparse flag is named")
+    expect("open-by-id-reparse" in ids(raw.replace("FILE_FLAG_OPEN_REPARSE_POINT", "FILE_FLAG_NO_BUFFERING")),
+           "the reparse flag dropped from the real by-id open is named")
     expect("open-by-id-missing" in ids(raw.replace("OpenFileById(", "OpenFileByName(")),
            "a TU with no OpenFileById is named")
     expect(ids(raw + "\n// ReadFile( WriteFile( GENERIC_WRITE FSCTL_SET_SPARSE CreateFileW( DELETE\n"

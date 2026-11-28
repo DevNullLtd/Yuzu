@@ -23,8 +23,9 @@
  *     it. That open needs an administrator: an unprivileged caller is answered Completed with
  *     win_error 5 and decides for itself what that means.
  *   - read_file_names_by_id never opens the volume device. It opens the volume root directory as
- *     the OpenFileById hint, and each by-id open asks FILE_READ_ATTRIBUTES only. No privilege is
- *     enabled or adjusted, so an ACL refusal stays a refusal (that id's win_error is 5).
+ *     the OpenFileById hint, and each by-id open asks FILE_READ_ATTRIBUTES only and opens a reparse
+ *     point as itself. No privilege is enabled or adjusted, so an ACL refusal stays a refusal (that
+ *     id's win_error is 5).
  *   - Non-Windows builds answer Completed with win_error 120 (ERROR_CALL_NOT_IMPLEMENTED).
  * The worker opens, uses and closes every handle itself; its arguments are copies; the result is
  * plain data.
@@ -61,6 +62,10 @@ struct NtfsFileId {
     std::uint64_t hi = 0;
 };
 
+/// Whether a device pays a seek penalty. `unknown` is a device that did not answer, never `none`
+/// (solid state).
+enum class SeekPenalty { unknown, none, incurs };
+
 /// The facts of one volume. win_error is 0 when every fact was read, else the first failing
 /// control call's code. A volume that is not NTFS (ntfs false, win_error 0), a journal that is
 /// not active and a storage property the device does not answer are answers, not errors.
@@ -73,7 +78,7 @@ struct NtfsVolume {
     std::uint32_t bytes_per_file_record = 0;
     bool journal_active = false;
     std::uint64_t journal_id = 0;     ///< 0 when the journal is not active
-    std::uint32_t seek_penalty = 0;   ///< 0 unknown, 1 none (solid state), 2 incurs
+    SeekPenalty seek_penalty = SeekPenalty::unknown;
     std::uint32_t bus_type = 0;       ///< STORAGE_BUS_TYPE; 0 unknown
 };
 
@@ -90,8 +95,9 @@ struct UsnEnumPage {
 /// What one id resolved to.
 struct FileNameEntry {
     std::uint32_t win_error = 0;      ///< 0 resolved; else the id's own code, or the unattempted code
-    bool truncated = false;           ///< a name is missing: more links than the cap, or a parent
-                                      ///< directory this token cannot open
+    bool truncated = false;           ///< a name is missing: more links than the cap or than the
+                                      ///< read buffer held, or a parent directory this token cannot
+                                      ///< open
     std::vector<std::u16string> paths; ///< one per hard link, volume-relative UTF-16
 };
 

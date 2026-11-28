@@ -6,8 +6,9 @@
 //     IOCTL_STORAGE_QUERY_PROPERTY and FSCTL_ENUM_USN_DATA, all on ONE volume device handle that
 //     is opened with the one read right this file names and is never read from;
 //   - exactly two path opens: that volume device and the volume root directory (the by-id hint);
-//   - every by-id open asks for the attribute-read right and nothing else; no privilege is
-//     enabled or adjusted; no write, delete or data-read call or right is spelled.
+//   - every by-id open asks for the attribute-read right and nothing else, and opens a reparse
+//     point as itself (never follows it); no privilege is enabled or adjusted; no write, delete or
+//     data-read call or right is spelled.
 // The volume device is not opened with the zero-access handle disk_actions uses for its storage
 // queries (disk_actions_win.cpp): a caller refused the read open cannot enumerate either, so a
 // second path would only add a way to answer half a question.
@@ -89,6 +90,28 @@ static_assert(offsetof(LinkEntryMirror, ParentFileId) == ntfs::kLinkParentOffset
 static_assert(offsetof(LinkEntryMirror, FileNameLength) == ntfs::kLinkNameLengthOffset);
 static_assert(offsetof(LinkEntryMirror, FileName) == ntfs::kLinkNameOffset);
 
+// The USN record offsets the decoder reads, pinned against the SDK. USN_RECORD is the V2 layout;
+// mingw does not declare USN_RECORD_V3, so those offsets are proved by the MSVC compile.
+static_assert(offsetof(USN_RECORD, RecordLength) == ntfs::kUsnLengthOffset);
+static_assert(offsetof(USN_RECORD, MajorVersion) == ntfs::kUsnMajorOffset);
+static_assert(offsetof(USN_RECORD, FileReferenceNumber) == ntfs::kUsnV2FrnOffset);
+static_assert(offsetof(USN_RECORD, ParentFileReferenceNumber) == ntfs::kUsnV2ParentOffset);
+static_assert(offsetof(USN_RECORD, FileAttributes) == ntfs::kUsnV2AttributesOffset);
+static_assert(offsetof(USN_RECORD, FileNameLength) == ntfs::kUsnV2NameLengthOffset);
+static_assert(offsetof(USN_RECORD, FileNameOffset) == ntfs::kUsnV2NameOffsetOffset);
+static_assert(offsetof(USN_RECORD, FileName) == ntfs::kUsnV2HeaderSize);
+#ifdef _MSC_VER
+static_assert(sizeof(FILE_ID_128) == 2 * ntfs::kUsnIdHalf);
+static_assert(offsetof(USN_RECORD_V3, RecordLength) == ntfs::kUsnLengthOffset);
+static_assert(offsetof(USN_RECORD_V3, MajorVersion) == ntfs::kUsnMajorOffset);
+static_assert(offsetof(USN_RECORD_V3, FileReferenceNumber) == ntfs::kUsnV3FrnOffset);
+static_assert(offsetof(USN_RECORD_V3, ParentFileReferenceNumber) == ntfs::kUsnV3ParentOffset);
+static_assert(offsetof(USN_RECORD_V3, FileAttributes) == ntfs::kUsnV3AttributesOffset);
+static_assert(offsetof(USN_RECORD_V3, FileNameLength) == ntfs::kUsnV3NameLengthOffset);
+static_assert(offsetof(USN_RECORD_V3, FileNameOffset) == ntfs::kUsnV3NameOffsetOffset);
+static_assert(offsetof(USN_RECORD_V3, FileName) == ntfs::kUsnV3HeaderSize);
+#endif
+
 // MFT_ENUM_DATA_V1, which only newer SDK headers declare.
 struct MftEnumDataV1 {
     ULONGLONG StartFileReferenceNumber;
@@ -100,6 +123,8 @@ struct MftEnumDataV1 {
 static_assert(sizeof(MftEnumDataV1) == 32);
 
 constexpr ULONG kFileHardLinkInformation = 46; // FILE_INFORMATION_CLASS
+// A warning that comes with partial data: the link list did not fit the buffer.
+constexpr NTSTATUS kStatusBufferOverflow = static_cast<NTSTATUS>(0x80000005);
 constexpr DWORD kMaxPathUnits = 32768;         // the longest path any call here returns
 
 std::wstring widen(const std::string& ascii) { // the name has passed valid_volume_name
@@ -218,7 +243,7 @@ NtfsVolume read_volume_raw(const std::string& volume) {
     };
     DEVICE_SEEK_PENALTY_DESCRIPTOR seek{};
     if (query(StorageDeviceSeekPenaltyProperty, &seek, sizeof seek) && got >= sizeof seek)
-        out.seek_penalty = seek.IncursSeekPenalty ? 2 : 1;
+        out.seek_penalty = seek.IncursSeekPenalty ? SeekPenalty::incurs : SeekPenalty::none;
     alignas(STORAGE_DEVICE_DESCRIPTOR) std::array<BYTE, 1024> device{};
     if (query(StorageDeviceProperty, device.data(), static_cast<DWORD>(device.size())) &&
         got >= sizeof(STORAGE_DEVICE_DESCRIPTOR))
@@ -298,7 +323,8 @@ FileNameEntry resolve_one(const NtApi& nt, HANDLE hint, const NtfsFileId& id,
     IO_STATUS_BLOCK io{};
     const NTSTATUS st = nt.query(file.get(), &io, buf.data(), static_cast<ULONG>(buf.size()),
                                  kFileHardLinkInformation);
-    if (st != 0) {
+    // An overflow answers the links that fit, so the entry gets those names and `truncated`.
+    if (st != 0 && st != kStatusBufferOverflow) {
         out.win_error = nt.to_dos(st);
         return out;
     }
@@ -308,7 +334,7 @@ FileNameEntry resolve_one(const NtApi& nt, HANDLE hint, const NtfsFileId& id,
         out.win_error = ERROR_INVALID_DATA;
         return out;
     }
-    out.truncated = links->truncated;
+    out.truncated = links->truncated || st == kStatusBufferOverflow;
     for (const ntfs::FileLink& link : links->links) {
         auto dir = parents.find(link.parent_id);
         if (dir == parents.end())
@@ -335,18 +361,13 @@ FileNames read_names_raw(const std::string& volume, const std::vector<NtfsFileId
         return detail::whole_call_failed(ids.size(), err);
     std::vector<BYTE> buf(kNamesBufferBytes);
     ParentCache parents;
-    // No new id after three quarters of the deadline: the partial answer returns inside the
-    // caller's wait instead of being thrown away as TimedOut.
-    const auto stop_at = started + deadline * 3 / 4;
-    auto loop = detail::resolve_names(
-        ids, [stop_at] { return std::chrono::steady_clock::now() >= stop_at; },
+    return detail::resolve_names(
+        ids,
+        [started, deadline] {
+            return detail::names_budget_spent(started, deadline, std::chrono::steady_clock::now());
+        },
         [&](const NtfsFileId& id) { return resolve_one(*nt, hint.get(), id, buf, parents); },
         kMaxNamesResultBytes);
-    FileNames out;
-    out.status = BoundedStatus::Completed;
-    out.processed = loop.processed;
-    out.entries = std::move(loop.entries);
-    return out;
 }
 
 #else
