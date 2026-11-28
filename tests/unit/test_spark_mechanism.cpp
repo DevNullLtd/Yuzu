@@ -22012,6 +22012,11 @@ struct RegRootShelterRig {
         return base + "_top" + (i == 0 ? std::string{} : std::to_string(i));
     }
     [[nodiscard]] std::string target(std::size_t i) const { return top(i) + "\\X"; }
+    /// The two-level variant (N9r): `<top>\A` is a real shelter one level below the top, and the
+    /// target `<top>\A\X` is absent. Renaming the TOP then moves the held shelter `A` without
+    /// firing its own notify (a rename of the parent of a watched key fires nothing on it).
+    [[nodiscard]] std::string mid(std::size_t i) const { return top(i) + "\\A"; }
+    [[nodiscard]] std::string deep_target(std::size_t i) const { return mid(i) + "\\X"; }
     [[nodiscard]] std::string sibling() const { return base + "_trig"; }
     [[nodiscard]] std::vector<std::string> targets() const {
         std::vector<std::string> out;
@@ -22026,6 +22031,9 @@ struct RegRootShelterRig {
     /// Renames the watched top away (RegRenameKey on HKCU itself): a top the watch sheltered on
     /// is now somewhere else, and the path `top(i)` names nothing until create_top(i) makes it
     /// again. A Win32 error; ERROR_CALL_NOT_IMPLEMENTED when RegRenameKey is not exported.
+    /// A watch that holds the top ITSELF is fired by this rename (its own CHANGE_NAME notify),
+    /// so it re-arms before any verification runs; to lose a shelter silently shelter one level
+    /// below the top (mid(i)) and rename the top (N9r).
     [[nodiscard]] LONG rename_top(std::size_t i) const {
         const RegRenameKeyFn rename_key = resolve_reg_rename_key();
         if (rename_key == nullptr)
@@ -22038,6 +22046,10 @@ struct RegRootShelterRig {
     /// Creates the TARGET (and its top when absent): a name change at the hive root, then the
     /// target's appearance for the watch.
     [[nodiscard]] bool create_x(std::size_t i) const { return create_path(target(i)); }
+    /// Creates `<top>\A` (and its top when absent): the shelter of the two-level variant.
+    [[nodiscard]] bool create_mid(std::size_t i) const { return create_path(mid(i)); }
+    /// Creates the two-level target `<top>\A\X` (and every missing key above it).
+    [[nodiscard]] bool create_deep_x(std::size_t i) const { return create_path(deep_target(i)); }
     /// The unrelated top-level create: one CHANGE_NAME at the HKCU root, nothing any watch
     /// is looking for.
     [[nodiscard]] bool create_sibling() const { return create_path(sibling()); }
@@ -22667,6 +22679,9 @@ void run_ancestor_strike_row(const char* tag, const StrikeRowSetup& row, bool du
     auto f3 = std::make_shared<std::atomic<std::size_t>>(0);
     auto choreo = std::make_shared<SweeperFirst>();
     auto passes = std::make_shared<std::atomic<std::uint64_t>>(0);
+    // The pass counter as the sweeper-first pass saw it (the counting hook runs first in a
+    // pass, so this is that pass's own ordinal). Written by `act` on the sweeper thread.
+    auto act_pass = std::make_shared<std::atomic<std::uint64_t>>(0);
     const std::shared_ptr<std::atomic<int>> parked(gate.st, &gate.st->arrival_parked);
     auto ctl = [&](std::chrono::milliseconds verify, bool park) {
         auto c = strike_controls(verify);
@@ -22683,7 +22698,10 @@ void run_ancestor_strike_row(const char* tag, const StrikeRowSetup& row, bool du
     REQUIRE(await_shelter(h, 0, rig.b));
     const auto recorded0 = h.counters().commit_name_recorded;
 
-    choreo->act = [&] { (void)rig.create_mid(); };
+    choreo->act = [&rig, passes, act_pass] {
+        act_pass->store(passes->load(std::memory_order_relaxed), std::memory_order_release);
+        (void)rig.create_mid();
+    };
     choreo->armed.store(true, std::memory_order_release);
     h.apply(ctl(20ms, true)); // from here the FIRST probe of the target is the verification
     // Red at c3: an Ancestor watch is never verified, so no probe ever arrives to be parked.
@@ -22694,9 +22712,18 @@ void run_ancestor_strike_row(const char* tag, const StrikeRowSetup& row, bool du
         return false; // the ordering was lost to a slow box: nothing is asserted
     CHECK_FALSE(gate.arrival_timed_out());
 
-    // Two further sweeper passes: the pass that took the result has finished.
-    const auto p0 = passes->load(std::memory_order_relaxed);
-    REQUIRE(eventually([&] { return passes->load(std::memory_order_relaxed) >= p0 + 2; },
+    // The pass that took the result has finished (its verdict decided, its staged actions
+    // dispatched and published): a LATER pass has started, and one sweeper thread runs one pass
+    // at a time. The fence is the ordinal of that pass (`act_pass`, fixed inside the pass), not a
+    // count read here: with verification off again the sweeper goes idle until the next due time
+    // (next_wake_locked: up to the 60 s interval), so a wait for "two more passes" after a count
+    // read at this point depends on a pending re-arm still being there and can time out. A later
+    // pass IS guaranteed: apply() above set the nudge after that pass began (it took mu_ only
+    // once the pass released it, and the pass clears the flag at its start), and the nudge makes
+    // the sweeper run again at once.
+    const auto p_act = act_pass->load(std::memory_order_acquire);
+    REQUIRE(p_act >= 1);
+    REQUIRE(eventually([&] { return passes->load(std::memory_order_relaxed) >= p_act + 1; },
                        kDeafBound));
     CHECK(h.counters().verify_ancestor_recommitted == 1); // mutation pinned: A4 as A5f -> a fault
     CHECK(faulted_events(h) == 0);
@@ -23139,34 +23166,43 @@ TEST_CASE("Registry spark (real mechanism): a moved shelter with a refused fresh
 }
 
 // N9r (A2, Lost x FAr, decision C'): a moved shelter whose fresh walk REACHES THE HIVE ROOT
-// faults, and the root outcome opens nothing. The watch shelters on a salted top-level key
-// (`top`) that is then renamed away: the walk finds nothing above `top` but the root itself,
-// which is a predefined pseudo-handle (it has no real handle to commit, and opening or closing
-// it signals every pending notify on it). A verification returns the root outcome WITHOUT
-// opening it; the lost shelter faults; the ordinary retry shelters at the root through the
-// non-opening arm; the watch keeps being verified (each result a decided root outcome, RootHeld
-// x FAr, a forced discard) and stays unfaulted; and a later create of `top` and then of the
-// target is detected. Eventually-positive assertions only: HKCU is shared by every job of the
-// host, so another job's top-level create re-arms a root-sheltered watch at any moment.
+// faults, and the root outcome opens nothing. The watch shelters on `top\A` (a salted top-level
+// key and its child; the target `top\A\X` is absent) and the TOP is then renamed away: the held
+// shelter `A` moves with it, SILENTLY (a rename of the parent of a watched key fires nothing on
+// that key, the same relation as RegShelterRig::rename_a). The held name now differs from the
+// committed one (Held::Readable with KeyMoved), and the fresh walk finds nothing above `top` but
+// the root itself, which is a predefined pseudo-handle (it has no real handle to commit, and
+// opening or closing it signals every pending notify on it): FAr. A verification returns the
+// root outcome WITHOUT opening it; the table row is A2 (Lost x FAr, FaultHeldLost); the lost
+// shelter faults; the ordinary retry shelters at the root through the non-opening arm; the watch
+// keeps being verified (each result a decided root outcome, RootHeld x FAr, a forced discard)
+// and stays unfaulted; and a later create of `top` and then of the target is detected.
+// Why not rename the held top itself: that fires the held key's own notify at once, the ordinary
+// re-arm walks to the root and commits a root-sheltered watch BEFORE the first verification
+// applies, and every later verification is RootHeld x FAr (A6, a discard) and never faults
+// (rig run, c4: notifications_consumed 0 -> 1 on the rename).
+// Eventually-positive assertions only: HKCU is shared by every job of the host, so another
+// job's top-level create re-arms a root-sheltered watch at any moment (the watch here is not
+// root-sheltered until the retry, so only the second half is exposed to that).
 // Mutations pinned (c4): the root outcome committed -> the watch holds a result with no notify
-// and is deaf (create_x never fires). The "verification opens the root" mutation is only
+// and is deaf (create_deep_x never fires). The "verification opens the root" mutation is only
 // visible with guard 2 reverted as well (R item 4), so it is pinned by N15 and the root cases
 // of N9r2 and N14 via their third-result strike, not here.
 TEST_CASE("Registry spark (real mechanism): a moved shelter whose fresh walk reaches the hive "
           "root faults, and the root outcome opens nothing (#7877 item 33, A2, D4)",
           "[spark][mechanism][windows][5719][7877]") {
     RegRootShelterRig rig("n9r", 1);
-    REQUIRE(rig.create_top(0));
+    REQUIRE(rig.create_mid(0)); // `top` and `top\A`; the target `top\A\X` stays absent
     auto ctl = [&](std::chrono::milliseconds verify) {
         auto c = root_shelter_controls();
         c.backend_retry_base = 500ms;
         c.path_verify_interval = verify;
         return c;
     };
-    RegVerifyHarness h(rig.targets(), ctl(60s), nullptr, "HKCU", /*wait_healthy=*/false);
+    RegVerifyHarness h({rig.deep_target(0)}, ctl(60s), nullptr, "HKCU", /*wait_healthy=*/false);
     RootStopGuard stop_on_exit(h);
-    REQUIRE(await_shelter(h, 0, rig.top(0))); // sheltered on the real top-level key
-    REQUIRE(rig.rename_top(0) == ERROR_SUCCESS);
+    REQUIRE(await_shelter(h, 0, rig.mid(0))); // sheltered on `top\A`, one level below the top
+    REQUIRE(rig.rename_top(0) == ERROR_SUCCESS); // `A` moves with it, without a notify of its own
 
     h.apply(ctl(20ms));
     const FaultWait fw = wait_first_fault(h, 0);
@@ -23174,6 +23210,7 @@ TEST_CASE("Registry spark (real mechanism): a moved shelter whose fresh walk rea
     CHECK(fw.coverage_none);
     CHECK(first_fault_reason(h) == kRegReasonMoved);
     CHECK(h.counters().verify_name_lost == 1);
+    CHECK(h.counters().verify_launched >= 1); // the fault is a verification's verdict
 
     // The retry's ORDINARY probe shelters at the root: no key, no name, coverage None.
     REQUIRE(eventually([&] { return recovered_events(h) >= 1; }, kDeafBound * 2));
@@ -23188,7 +23225,7 @@ TEST_CASE("Registry spark (real mechanism): a moved shelter whose fresh walk rea
     REQUIRE(rig.create_top(0));
     REQUIRE(eventually([&] { return committed_names(h, 0, rig.top(0)); }, kDeafBound));
     const auto fired0 = h.fired(0);
-    REQUIRE(rig.create_x(0));
+    REQUIRE(rig.create_deep_x(0));
     CHECK(eventually([&] { return h.fired(0) > fired0; }, kDeafBound));
 }
 
