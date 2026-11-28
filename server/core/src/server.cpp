@@ -3369,10 +3369,12 @@ public:
                           "`disabled` on purpose: this is a fault, not a choice - ALERT on it. "
                           "Absent = no agent of that os reported a failure this cycle", "gauge");
         metrics_.describe("yuzu_fleet_spark_mechanisms",
-                          "Agents (per {`os`,`mechanism`}) whose spark capability includes that "
-                          "event-driven mechanism (file / registry / service). An OS with agents "
-                          "reporting but no {mechanism} series does not support it (e.g. no file "
-                          "on linux)", "gauge");
+                          "Agents (per {`os`,`mechanism`}) whose heartbeat lists that event-driven "
+                          "mechanism (file / registry / service) as registered and not inert. No "
+                          "series while the OS has agents in yuzu_fleet_spark_reporting means none "
+                          "of them lists it: unsupported on that OS or build (e.g. no file on "
+                          "linux), failed to register, failed at start, or (File worker / Registry "
+                          "sweeper) degraded at runtime", "gauge");
         metrics_.describe("yuzu_fleet_spark_armed_faulted",
                           "Fleet sum (per `os`) of armed spark watches a mechanism reported deaf "
                           "(a live gauge, not cumulative). > 0 means detection is silently down "
