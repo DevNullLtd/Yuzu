@@ -2167,7 +2167,7 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
      - **Poll.** One shared reader scopes the stored rows to the device at the
        store, answers only after the device has finished (a stored row with a
        terminal status; partial output without one is discarded and answered
-       `incomplete`, retryable after the poll's 25 second deadline (120 seconds for `processes`, whose run can hash that long), except an
+       `incomplete`, retryable after the poll's 25 second deadline (120 seconds for every kind but `uptime` and `disk`; `processes` can hash that long), except an
        answer already over the size cap, which MCP cuts and flags `truncated`
        at once and REST refuses), joins the output chunks with a newline in stored order,
        lets a failure row win, and is bounded by a 25 second wall-clock
@@ -2252,7 +2252,17 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
        (`output_too_large`); MCP cuts each kind at its own row cap held in the
        table (`mcp_max_rows`: 1000, 256, 128, 64 or 16, mirrored in the output
        schema's `maxItems` and pinned by a test) and sets `truncated`. The retry
-       class of each kind is the table's `slow` flag; only `processes` is slow among the served kinds (`process_tree`, unserved, is marked slow in the table for C2).
+       class of each kind is the table's `slow` flag. Ten kinds are slow: `processes` and
+       `process_tree` (the processes plugin's 120 s action budget; `process_tree` is
+       unserved) and, by owner decision of 2026-11-28, the eight hardware and disk
+       kinds, whose Windows reads can outlive the 25 s poll (WMI up to 60 s;
+       `smart` and `volumes` have no deadline at all). Their 120 s hint is a
+       conservative price, not a measured budget, and no hint is fully honest for
+       Windows `smart` and `volumes`; only `uptime` and `disk` stay quick. Non-data
+       lines past the parser's 20000-line bound are counted into `notes_omitted` and
+       cut the answer like a further data row, for every kind (REST
+       `output_too_large`; MCP `truncated`, except that a flood with no data row at
+       all stays a `device_error` on a kind that needs one).
      - **Gates and audit.** The two scoped gates and the fail-closed `requested`
        row are unchanged and apply to every kind, each under its own
        `device.live.<kind>` verb (eleven). Each of the eleven pairs classifies
