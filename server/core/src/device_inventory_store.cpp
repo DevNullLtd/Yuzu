@@ -69,16 +69,21 @@ constexpr const char* kRemovalsRaiseClaimSql =
 // `now()` and never now - 300; GREATEST keeps the pass's own reading `$1` as a floor if the clock
 // steps back mid-pass), because a claim the repair lowers must not sit below the removed_at of a
 // tombstone a committed pass deleted (decision 15(g) of the review record; the first page then waits
-// until the claim is 300 s old, `ReadError::kClaimWarming`). A valid row is left untouched. The regex CASE (never
-// OR, whose short-circuit Postgres does not guarantee) keeps a non-numeric value from raising a cast
-// error. A repair means the consumers' kept watermarks may predate the claim, so they are refused as
-// too old and run full walks: the honest outcome.
+// until the claim is 300 s old, `ReadError::kClaimWarming`). A valid row is left untouched AND
+// UNLOCKED: this is one MERGE whose MATCHED arm acts only on a damaged value, so a healthy row is
+// never locked and an operator's open transaction on it cannot make every hourly pass fail (an
+// INSERT .. ON CONFLICT DO UPDATE .. WHERE locks the existing row even when the WHERE is false;
+// PostgreSQL 15 and later have MERGE, the documented floor is 16). The command tag counts the rows
+// inserted or updated, which the guard logs. The regex is matched with `!~` on the text, so a
+// non-numeric value cannot raise a cast error. A repair means the consumers' kept watermarks may
+// predate the claim, so they are refused as too old and run full walks: the honest outcome.
 constexpr const char* kRemovalsRepairClaimSql =
-    "INSERT INTO device_inventory_store.retention_meta (key, value) "
-    "VALUES ('removals_complete_since', "
-    "GREATEST($1::bigint, EXTRACT(EPOCH FROM clock_timestamp())::bigint)::text) "
-    "ON CONFLICT (key) DO UPDATE SET value = excluded.value "
-    "WHERE retention_meta.value !~ '^[1-9][0-9]{9,17}$'";
+    "MERGE INTO device_inventory_store.retention_meta AS t "
+    "USING (SELECT 'removals_complete_since'::text AS key, "
+    "GREATEST($1::bigint, EXTRACT(EPOCH FROM clock_timestamp())::bigint)::text AS value) AS src "
+    "ON t.key = src.key "
+    "WHEN MATCHED AND t.value !~ '^[1-9][0-9]{9,17}$' THEN UPDATE SET value = src.value "
+    "WHEN NOT MATCHED THEN INSERT (key, value) VALUES (src.key, src.value)";
 // The database epoch (`DeviceInventoryStore::database_epoch`): a compile-time constant, no
 // parameters. `e1:` + the first 16 hex digits of SHA-256 over "<system_identifier>:<timeline>:<oid>",
 // where the system identifier names the cluster (it changes on a restore into a new cluster), the

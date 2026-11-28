@@ -100,7 +100,7 @@ tombstone, so there is nothing further to redact.
    register). `removed_at` is authored from the database clock in the write statement, so the column and the cutoff share
    one clock domain. **Claim:** the shared helper gained one optional spec field, `after_delete_sql`, a compile-time
    constant statement that runs on the guard's own connection, in the same transaction, immediately after the capped
-   delete succeeded, with `$1` bound to the cutoff the delete used. The removals prune sets it to an upsert that raises
+   delete succeeded, with `$1` bound to the cutoff the delete used. The removals prune sets it to a statement that raises
    `retention_meta.removals_complete_since` to `GREATEST(existing, cutoff)`. If that statement fails, the whole pass
    fails (the delete is undone and the pass reports an error). It does not run on a declined pass, a pass skipped on
    the advisory lock, a pass with nothing expired or a failed one, and its `GREATEST` counts a damaged stored value as 0 (a `CASE` on
@@ -197,8 +197,8 @@ tombstone, so there is nothing further to redact.
     constant command run INSIDE the guard's transaction under the advisory lock, AFTER the anomaly decision (a declined pass never
     repairs; a lock-skipped pass never repairs) and BEFORE the nothing-expired return (a pass with nothing to delete still repairs),
     with `$1` = the pass's `now_unit`; it must return `PGRES_COMMAND_OK` or the whole pass is undone. Order inside a pass: repair, delete,
-    `after_delete_sql`. The removals value is `INSERT INTO device_inventory_store.retention_meta (key, value) VALUES ('removals_complete_since', GREATEST($1::bigint, EXTRACT(EPOCH FROM clock_timestamp())::bigint)::text) ON CONFLICT (key) DO UPDATE SET value = excluded.value WHERE retention_meta.value !~ '^[1-9][0-9]{9,17}$'`:
-    it upserts the claim to the database clock at the moment of the statement (`clock_timestamp()`, floored at the pass's own reading `$1`) only when the stored row is missing or does not match the regex (which also covers every value
+    `after_delete_sql`. The removals value is one `MERGE INTO device_inventory_store.retention_meta AS t USING (SELECT 'removals_complete_since'::text AS key, GREATEST($1::bigint, EXTRACT(EPOCH FROM clock_timestamp())::bigint)::text AS value) AS src ON t.key = src.key WHEN MATCHED AND t.value !~ '^[1-9][0-9]{9,17}$' THEN UPDATE SET value = src.value WHEN NOT MATCHED THEN INSERT (key, value) VALUES (src.key, src.value)`:
+    it sets the claim to the database clock at the moment of the statement (`clock_timestamp()`, floored at the pass's own reading `$1`) only when the stored row is missing or does not match the regex (which also covers every value
     below epoch second 1,000,000,000 (September 2001), zero-padded ones such as `0000000001` included), leaving a usable row untouched; a pass whose
     statement changed a row logs a WARN (`clock_guarded_prune[<store>]: every-pass statement changed N row(s)`) after the commit. (c) The
     reader returns NULL for a damaged value through the same regex (a degrade, never a guess, and no SQL error in the log). A damaged row
@@ -295,7 +295,7 @@ re-run of the fix found, and the fix closed: the operator statement used the tra
 late-commit margin shrank after a repair (now the retryable first-page refusal), stale prose at several sites, no user-manual runbook for the
 operator repair, and a drift between the statement in this record and the unit test (now pinned by `tests/test_removals_repair_statement_pin.py`). A second governance pass over that fix found and closed the review-record table damage, the missing user-manual 503 and audit statements, the stale clamp prose, the horizon wording and the unguarded privilege advice in the runbook.
 Not closed, recorded: a stronger regression test needs a seam to inject the guard's clock so three real passes with a future cutoff can run (follow-up
-issue); an operator transaction left open on the claim row makes every hourly pass fail until the lock timeout (a behaviour of the every-pass statement of decision 15, not of the claim-repair fix; the owner rules on a code fix or a recorded deferral; reads stay up and nothing is served short); the cost of a refused first-page poll (see `DEVREM-REPAIR-WARMING`); the equal-second corner (a deleted tombstone stamped in the same rounded second as the repair) was ruled unreachable by every reviewer who
+issue); an operator transaction left open on the claim row makes every hourly pass fail until the lock timeout (closed by the owner's ruling of 2026-11-28 with a code fix: the every-pass statement is one `MERGE` that acts only on a missing or damaged value, so a healthy claim row is never locked (an `INSERT .. ON CONFLICT DO UPDATE .. WHERE` locks the existing row even when its WHERE is false); reads stay up and nothing is served short); the cost of a refused first-page poll (see `DEVREM-REPAIR-WARMING`); the equal-second corner (a deleted tombstone stamped in the same rounded second as the repair) was ruled unreachable by every reviewer who
 checked it. No live run covers: the clock-repair cascade on a real stepped clock, the herd of consumers after a repair, the repair run on a standby or
 as a role without update rights beyond what the reviewers probed on a throwaway database.
 

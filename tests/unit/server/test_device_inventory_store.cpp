@@ -6044,6 +6044,40 @@ TEST_CASE("a repaired removals claim is never below a tombstone a pass already d
         REQUIRE(claim.has_value());
         CHECK(*claim >= stamp); // with `now()` in the statement this is stamp - 1 or less
     }
+    SECTION("the production text of the automatic repair never locks a healthy claim row") {
+        // An operator transaction left open on the claim row must not make the repair (and so every
+        // hourly pass) wait: an INSERT .. ON CONFLICT DO UPDATE .. WHERE takes the row lock even
+        // when the WHERE is false; the MERGE acts only on a damaged value.
+        set_complete_since(pool, 1'700'000'000); // a valid value
+        auto holder = pool.acquire();
+        REQUIRE(holder);
+        struct RollbackOnExit {
+            explicit RollbackOnExit(PGconn* c) : conn(c) {}
+            RollbackOnExit(const RollbackOnExit&) = delete;
+            RollbackOnExit& operator=(const RollbackOnExit&) = delete;
+            ~RollbackOnExit() {
+                (void)yuzu::server::pg::exec_params(conn, "ROLLBACK", std::vector<std::string>{});
+            }
+            PGconn* conn;
+        } guard{holder.get()};
+        REQUIRE(yuzu::server::pg::exec_params(holder.get(), "BEGIN", std::vector<std::string>{}).status() ==
+                PGRES_COMMAND_OK);
+        REQUIRE(yuzu::server::pg::exec_params(
+                    holder.get(),
+                    "UPDATE device_inventory_store.retention_meta SET value = value WHERE key = 'removals_complete_since'",
+                    std::vector<std::string>{})
+                    .status() == PGRES_COMMAND_OK); // the operator's open transaction holds the row lock
+        auto other = pool.acquire();
+        REQUIRE(other);
+        REQUIRE(yuzu::server::pg::exec_params(other.get(), "SET lock_timeout = '1500ms'", std::vector<std::string>{})
+                    .status() == PGRES_COMMAND_OK);
+        const std::string sql = DeviceInventoryStore::removals_repair_claim_sql();
+        auto res = yuzu::server::pg::exec_params(other.get(), sql.c_str(),
+                                                 std::vector<std::string>{std::to_string(db_now_secs(pool))});
+        // With the old INSERT .. ON CONFLICT .. WHERE this is "canceling statement due to lock timeout".
+        REQUIRE(res.status() == PGRES_COMMAND_OK);
+        CHECK(std::string(PQcmdTuples(res.get())) == "0"); // a valid row: nothing changed
+    }
     SECTION("the production text of the automatic repair writes the clock, floored at the pass reading") {
         // The guard binds `$1` = the pass's own reading. Run the PRODUCTION statement with a chosen
         // `$1` in autocommit: a reading far behind the clock must lose to the clock (the old `$1`

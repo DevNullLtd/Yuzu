@@ -546,9 +546,13 @@ TEST_CASE("the removals claim statements guard every cast with the regex CASE (L
     CHECK(count_occurrences(flat, squeeze("GREATEST(CASE WHEN retention_meta.value ~ '^[1-9][0-9]{9,17}$' THEN "
                                           "retention_meta.value::bigint ELSE 0 END, excluded.value::bigint)::text")) == 1);
     // The every-pass repair: clock_timestamp() floored at the pass's reading (decision 15(g), never now - 300), only when the stored value is missing or does not match the 10 to 18 digit regex with no leading zero (which also covers every value before epoch second 1,000,000,000).
-    CHECK(count_occurrences(flat, squeeze("VALUES ('removals_complete_since', GREATEST($1::bigint, EXTRACT(EPOCH FROM clock_timestamp())::bigint)::text) ON CONFLICT (key) "
-                                          "DO UPDATE SET value = excluded.value WHERE retention_meta.value !~ "
-                                          "'^[1-9][0-9]{9,17}$'")) == 1);
+    // One MERGE: its MATCHED arm acts only on a damaged value, so a healthy row is never locked.
+    CHECK(count_occurrences(flat, squeeze("MERGE INTO device_inventory_store.retention_meta AS t USING (SELECT "
+                                          "'removals_complete_since'::text AS key, GREATEST($1::bigint, "
+                                          "EXTRACT(EPOCH FROM clock_timestamp())::bigint)::text AS value) AS src "
+                                          "ON t.key = src.key WHEN MATCHED AND t.value !~ '^[1-9][0-9]{9,17}$' "
+                                          "THEN UPDATE SET value = src.value WHEN NOT MATCHED THEN INSERT "
+                                          "(key, value) VALUES (src.key, src.value)")) == 1);
     // The reader: the regex decides before any cast, and no raw cast of the stored text remains.
     CHECK(count_occurrences(flat, squeeze("SELECT CASE WHEN value ~ '^[1-9][0-9]{9,17}$' THEN value::bigint END FROM "
                                           "device_inventory_store.retention_meta WHERE key = $1")) == 1);
