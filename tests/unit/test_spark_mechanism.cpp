@@ -20118,13 +20118,17 @@ TEST_CASE("Registry spark (real mechanism): a verification refused by the probe 
 // empty-subkey guards in name_verdict_locked are not exercised by this case.
 // What it does NOT prove, measured on the rig (build 26100, 2026-11-25): a root-key watch is
 // not verified REPEATEDLY, and its verification is never JUDGED. RegOpenKeyExW(HKCU, "")
-// returns the predefined pseudo-handle itself, so a verification's own RegNotifyChangeKeyValue
-// lands on the handle the live notify already uses and signals it; the verification is then
-// converted into the re-arm (resolve_verify_locked was never reached in 4 s), and each re-arm
-// commit closes the shared handle, which keeps the watch re-arming about every 30 ms with a
-// synthetic fire each time. With verification off the same watch stays quiet. That behaviour is
-// older than R1 and unreachable through the engine (it refuses an empty key), so it is recorded
-// here, not asserted. The mechanism is driven directly (the engine refuses an empty subkey at
+// returns the predefined pseudo-handle itself, and (round 1 and 2 rig measurements, build
+// 26100.2605, RESULTS.md) the OPEN of that pseudo-handle completes every notification pending on
+// it, as does its CLOSE; arming a notify signals nothing. So a verification's by-name open
+// signals the live notify, and the verification is then converted into the re-arm
+// (resolve_verify_locked was never reached in 4 s); each re-arm commit then opens the shared
+// handle again (the Target open of an empty subkey), which keeps the watch re-arming about every
+// 30 ms with a synthetic fire each time. With verification off the same watch stays quiet. That
+// behaviour is older than R1 and unreachable through the engine (it refuses an empty key), so it
+// is recorded here, not asserted; the CLOSE leg of that loop is gone since R2 cG2
+// (RegKeyHandle::reset never closes a predefined handle), the OPEN leg of an EMPTY-subkey Target
+// stays (#8846). The mechanism is driven directly (the engine refuses an empty subkey at
 // arm()); if the mechanism refuses it too, the case skips and the skip is review-only.
 TEST_CASE("Registry spark (real mechanism): a root-key watch is never name-judged and is never "
           "counted as name-undecided or as a missing name (#7877 item 31)",
@@ -21924,17 +21928,18 @@ TEST_CASE("Registry spark (real mechanism): a re-pointed link whose new target r
     h.engine.stop();
 }
 
-// ── #7877 Registry R2, commit cG1: root-sheltered watches loop on the shared hive handle (D17) ─
+// ── #7877 Registry R2, cG1 and cG2: root-sheltered watches loop on the shared hive handle (D17) ─
 //
-// RED-FIRST. A watch whose target's top-level key is absent shelters on the hive ROOT, which is
-// a predefined pseudo-handle shared by the whole process (RegOpenKeyExW(HKEY_CURRENT_USER, null)
+// RED-FIRST (red at cG1, green at cG2). A watch whose target's top-level key is absent
+// shelters on the hive ROOT, which is a predefined pseudo-handle shared by the whole process
+// (RegOpenKeyExW(HKEY_CURRENT_USER, null)
 // returns the predefined value itself). The R2 rig record measured, on build 26100: a bare open
 // of that pseudo-handle signals EVERY notify pending on it, closing it signals ALL of them, and
 // arming signals nothing. The mechanism opens the root in the ancestor walk and closes the
 // superseded handle after the commit, so a root-sheltered watch re-arms in a loop after ONE
 // top-level change, and two such watches signal each other with no change at all. The cases
 // below pin the repair (commit cG2: never close a predefined HKEY, and the ordinary walk assigns
-// the root instead of opening it) and are red until it lands.
+// the root instead of opening it); N15 and N15c were red until it landed.
 //
 //   * N15 (exact, rig only): N in {1, 2, 6} root-sheltered watches, verification OFF, ONE
 //     top-level create after all are established: exactly N notifications are consumed (one per
@@ -21947,6 +21952,11 @@ TEST_CASE("Registry spark (real mechanism): a re-pointed link whose new target r
 //     N = 2 catches the open ping-pong (guard 2; a lone watch does not storm without guard 1's
 //     close). Verification is OFF, so it cannot see the verification-only early return that R2
 //     adds at c4: that one surfaces as the third-result strike fault in N9r and N14.
+//   * N15m (rig only, same gate as N15): the cost side of guard 1. A predefined root is never
+//     closed, so the notify a retired root-sheltered watch left pending stays queued against its
+//     closed event until the next change at the root. K = 300 watch/unwatch cycles with no root
+//     change, then ONE top-level change and a fresh watch: no crash, no handle growth, a bounded
+//     consumed count, and the next watch is healthy and fires.
 //
 // Both bound themselves by TIME, never by count: with the loop present the consumed count grows
 // without limit, so a wait for "no more fires" would never end. Cleanup under a storm: the
@@ -22234,6 +22244,111 @@ TEST_CASE("Registry spark (real mechanism): root-sheltered watches stay quiet af
                                                     << kRootQuietWindow.count()
                                                     << " ms of quiet for " << n << " watch(es)");
     CHECK(delta <= kRootQuietBound);
+}
+
+// N15m: the accumulation bound of guard 1 (DELTA M-2, as amended by the round 2 rig result,
+// Probe 1, which PASSED). Because a predefined root is never closed, each superseded
+// root-sheltered handle leaves its notify pending against an event the mechanism has closed.
+// Round 2 rig measurements, build 26100.2605 (RESULTS.md): no growth in handles, working set or
+// nonpaged pool and no crash or fault up to K = 10,000 pending notifies, including under full
+// page heap; one top-level change then completes all of them in about 6 ms. Kernel PAGED pool
+// does grow, about 85-90 B per pending notify (+0.87 MB at K = 10,000), and is released on the
+// next top-level change or at process exit. That growth is NOT asserted here: paged pool is
+// shared with every process on the host, so a delta of a few tens of kilobytes is not reliably
+// attributable on a shared runner. What the case pins is what the process itself owns:
+//   * K = 300 watch/unwatch cycles of a root-sheltered spec with verification ON (20 ms; it
+//     covers Target-mode watches until c4 lands Ancestor verification, and the cycles are the
+//     same either way) and no root change leave the process handle count within a small
+//     constant (<= 8) of its warmed baseline, and the live anchor watch (also root-sheltered)
+//     consumes at most a small allowance (<= 8) while no root change happens;
+//   * ONE top-level create then completes every stale pending notify without a crash and without
+//     the consumed count running away (<= K + 16 for the anchor's own re-arm path);
+//   * the next watch armed afterwards is healthy (committed on the root, coverage None) and
+//     fires when its target is created: the stale notifies left nothing deaf and nothing looping.
+// Mutation (cG2 checkpoint): guard 1 reverted -> the superseded-handle close signals the anchor
+// on every cycle (consumed grows with K), the bound fails. Gated like N15 because the count and
+// the handle figure assume nothing else in the process creates top-level HKCU keys.
+TEST_CASE("Registry spark (real mechanism): repeated root-sheltered watch and unwatch leaves a "
+          "bounded, drained cost and a live mechanism (#7877 Registry R2, D17)",
+          "[spark][mechanism][windows][5719][7877]") {
+    skip_unless_root_serial_host();
+    constexpr int kCycles = 300;
+    constexpr DWORD kHandleSlack = 8;
+    RegRootShelterRig rig("n15m", 3); // top 0: the anchor, 1: the cycled spec, 2: the late watch
+    auto ctl = root_shelter_controls();
+    ctl.path_verify_interval = 20ms; // verification ON at a short interval
+    RegVerifyHarness h({rig.target(0)}, std::move(ctl), nullptr, "HKCU", /*wait_healthy=*/false);
+    RootStopGuard stop_on_exit(h);
+    establish_root_sheltered(h, 1);
+
+    auto consumer = h.engine.register_consumer("n15m", h.got.handler());
+    REQUIRE(consumer.has_value());
+    const auto cycled = registry_spec("HKCU", rig.target(1));
+    auto cycle_once = [&] {
+        auto sub = h.engine.arm(*consumer, cycled);
+        REQUIRE(sub.has_value());
+        h.engine.disarm(*sub);
+        // disarm is asynchronous: the unwatch must have retired the watch before the next arm of
+        // the same key, or the cycles coalesce and fewer than K stale notifies are left pending.
+        REQUIRE(eventually([&] { return h.counters().live_watches == 1; }, kDeafBound));
+    };
+
+    // Every retired watch has been drained (its handles closed) and no probe worker runs.
+    auto settle = [&] {
+        REQUIRE(eventually(
+            [&] {
+                const auto c = h.counters();
+                return c.drains_completed >= c.drains_launched && c.live_watches == 1;
+            },
+            kDeafBound));
+        REQUIRE(quiesced(h));
+    };
+
+    for (int i = 0; i < 4; ++i) // warm-up: lazily created process-wide state is not a leak
+        cycle_once();
+    settle();
+    const DWORD handles_before = process_handle_count();
+    const auto consumed_before = root_consumed(h);
+
+    for (int i = 0; i < kCycles; ++i)
+        cycle_once();
+    settle();
+    const DWORD handles_after = process_handle_count();
+    INFO("process handles before " << handles_before << ", after " << handles_after);
+    CHECK(handles_after <= handles_before + kHandleSlack);
+    // No root change happened, so the anchor consumes nothing during the cycling beyond a small
+    // allowance (a revert of guard 1 makes every cycle's superseded-handle close signal it).
+    const auto consumed_cycled = root_consumed(h) - consumed_before;
+    if (consumed_cycled > 8)
+        WARN("N15m figure: " << consumed_cycled << " notifications consumed over " << kCycles
+                             << " cycles with no root change");
+    CHECK(consumed_cycled <= 8);
+
+    // ONE top-level change: every pending notify the cycles left completes at once.
+    REQUIRE(rig.create_sibling());
+    (void)eventually([&] { return root_consumed(h) > consumed_before; }, kRootStormBound);
+    std::this_thread::sleep_for(kRootQuietWindow);
+    CHECK(root_consumed(h) - consumed_before <= static_cast<std::uint64_t>(kCycles) + 16);
+    CHECK(h.engine.stats().armed_faulted == 0);
+
+    // The next watch armed afterwards is healthy and fires on a top-level create.
+    const auto late = registry_spec("HKCU", rig.target(2));
+    auto sub = h.engine.arm(*consumer, late);
+    REQUIRE(sub.has_value());
+    REQUIRE(eventually([&] { return deaf_coverage(h.engine, *sub) == SparkCoverage::None; },
+                       kDeafBound));
+    REQUIRE(rig.create_top(2));
+    CHECK(eventually(
+        [&] {
+            const auto name = registry_committed_name_for_test(*h.raw, spark_key(late));
+            return name.has_value() && name_names_key(*name, rig.top(2));
+        },
+        kDeafBound));
+    const auto fired0 = count_kind(h.got, spark_key(late), SparkEventKind::Fired);
+    REQUIRE(rig.create_x(2));
+    CHECK(eventually(
+        [&] { return count_kind(h.got, spark_key(late), SparkEventKind::Fired) > fired0; },
+        kDeafBound));
 }
 
 #endif // _WIN32

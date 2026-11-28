@@ -321,9 +321,25 @@ constexpr unsigned kRegVerifyUnverifiableFaultStreak = 3;
 static_assert(spark_deadline_below_guardian_backend_op(kRegCallerWaitBudget),
               "kRegCallerWaitBudget must be strictly below Guardian's backend_op deadline");
 
+/// True for a PREDEFINED registry handle (HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE,
+/// HKEY_USERS and the rest of the 0x80000000 range): one process-wide pseudo-handle, never a
+/// kernel handle that a close releases. The SDK writes them sign-extended on a 64-bit build and a
+/// real handle is a small positive multiple of four, so bit 31 plus a pure sign or zero extension
+/// above it is a test no opened key can pass. Rig measurements, build 26100.2605 (round 1 and 2,
+/// RESULTS.md): closing the pseudo-handle completes EVERY notification pending on it, so closing
+/// it as a retired watch's superseded handle makes each root-sheltered watch consume the fire of
+/// every other (and of itself), the runaway re-arm loop. Used by RegKeyHandle::reset below.
+[[nodiscard]] inline bool is_predefined_hkey(HKEY h) noexcept {
+    const auto v = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(h));
+    const std::uint64_t hi = v >> 32;
+    return (v & 0x80000000u) != 0 && (hi == 0 || hi == 0xFFFFFFFFu);
+}
+
 /// Hand-rolled HKEY owner (the ScopedWinHandle template is HANDLE-typed;
 /// mirrors guard_registry.cpp's RegKeyHandle). Movable since PR-B1 so a probe
 /// result can carry an opened key across threads (by move; nothing releases).
+/// A predefined hive root held here is never closed: it is not owned (it is the process-wide
+/// pseudo-handle) and closing it signals every pending notify on it (is_predefined_hkey).
 class RegKeyHandle {
 public:
     RegKeyHandle() = default;
@@ -340,7 +356,7 @@ public:
         return *this;
     }
     void reset(HKEY h = nullptr) {
-        if (h_ && h_ != h)
+        if (h_ && h_ != h && !is_predefined_hkey(h_))
             ::RegCloseKey(h_);
         h_ = h;
     }
@@ -853,10 +869,10 @@ struct ProbeJob {
             return;
         }
         // Target absent: watch the nearest existing ancestor for its (re)creation.
-        // The hive root opens for every caller that reached this far, so the walk
-        // ends. The elapsed budget bounds the WALK (started here, after the target
-        // open, so a slow-but-healthy hive is not pushed onto the backend ladder by
-        // its target open alone - UP-5); a single blocked OS call is not
+        // The hive root is always reachable (the walk assigns the predefined handle, it does
+        // not open it), so the walk ends. The elapsed budget bounds the WALK (started here,
+        // after the target open, so a slow-but-healthy hive is not pushed onto the backend
+        // ladder by its target open alone - UP-5); a single blocked OS call is not
         // interruptible and holds its lane slot until it returns (UP-3, documented
         // limit; the pre-PR-B1 code held the whole per-type lock for it instead).
         const auto t0 = Clock::now();
@@ -868,9 +884,18 @@ struct ProbeJob {
                 return;
             }
             HKEY a = nullptr;
-            const std::wstring wp = to_wide(p);
-            const LONG rc =
-                ::RegOpenKeyExW(root, p.empty() ? nullptr : wp.c_str(), 0, KEY_NOTIFY, &a);
+            LONG rc = ERROR_SUCCESS;
+            if (p.empty()) {
+                // The hive root. RegOpenKeyExW(root, null) returns the predefined value itself
+                // (rig, build 26100.2605, round 1 and 2, RESULTS.md) but its OPEN completes every
+                // notification pending on that one process-wide pseudo-handle, so opening it here
+                // made each root-sheltered watch consume every other's fire. Assign it instead:
+                // identical handle, no side effect. It always succeeds, so no refusal evidence.
+                a = root;
+            } else {
+                const std::wstring wp = to_wide(p);
+                rc = ::RegOpenKeyExW(root, wp.c_str(), 0, KEY_NOTIFY, &a);
+            }
             if (rc == ERROR_SUCCESS) {
                 r.key.reset(a);
                 const LONG nrc = ::RegNotifyChangeKeyValue(
@@ -894,11 +919,6 @@ struct ProbeJob {
                 if (r.walk_refused < 255)
                     r.walk_refused = static_cast<std::uint8_t>(r.walk_refused + 1);
                 r.walk_refused_err = static_cast<DWORD>(rc);
-            }
-            if (p.empty()) {
-                r.err = static_cast<DWORD>(rc);
-                r.stage = "RegOpenKeyExW(hive root, KEY_NOTIFY)";
-                return;
             }
             p = parent_path(p);
         }
@@ -2005,8 +2025,12 @@ private:
             fail_backend_locked(w, "no TP_WAIT to arm");
             return;
         }
-        // Retire the superseded key/event (closing the old key signals the OLD
-        // event, which is exactly why each probe brings its own) - off-lock.
+        // Retire the superseded key/event (closing a real key signals the OLD event, which is
+        // exactly why each probe brings its own) - off-lock. A superseded predefined root is
+        // never closed (RegKeyHandle::reset): that close would signal every notify pending on
+        // the shared pseudo-handle. Its own pending notify stays queued against the closed old
+        // event, a bounded cost (about 90 B of kernel paged pool each, drained by the next
+        // change at the root or at process exit; round 2 rig, build 26100.2605, RESULTS.md).
         if (w.event)
             work.old_events.push_back(std::move(w.event));
         if (w.open_key)
@@ -2125,7 +2149,8 @@ private:
     ///      probes/unload-run5.local.out, 2026-11-24, author-reported; an unload against
     ///      THIS mechanism is not measured), and normally the TP callback reaches on_fire
     ///      first, clears `armed` and turns this verification into the re-arm (so this row is
-    ///      not reached and the re-arm walks to the HKU root without a fault); this verdict
+    ///      not reached and the re-arm walks to the HKU root without a fault; the shelter
+    ///      there is the predefined handle itself, assigned by the walk, never closed); this verdict
     ///      stands only when the sweeper resolves the probe BEFORE the callback takes mu_.
     ///      Same event, two outcomes, both converge; the absence of this reason is not
     ///      evidence about unloads.
@@ -2333,10 +2358,12 @@ private:
     /// the rig (build 26100, 2026-11-25, #7877 R1): RegOpenKeyExW(HKCU, HKLM, HKCR or HKU,
     /// empty or null subkey) returns the predefined pseudo-handle itself (the same value),
     /// and NtQueryKey on it answers STATUS_INVALID_HANDLE (0xC0000008), so there is no name
-    /// to read. A second RegNotifyChangeKeyValue on that shared handle signalled the first
-    /// notify's event in a standalone probe, so a verification of a root-key watch converts
-    /// to a re-arm instead of being judged (test T11 records the observation; the engine
-    /// refuses an empty key, so only a direct caller of the mechanism can arm one).
+    /// to read. What signals the other notifies pending on that shared handle is the OPEN of
+    /// the pseudo-handle and its CLOSE (it completes every pending notify); ARMING a second
+    /// notify signals nothing (round 1 and 2 rig measurements, build 26100.2605, RESULTS.md).
+    /// A verification of a root-key watch opens the pseudo-handle by its empty subkey, so it
+    /// converts to a re-arm instead of being judged (test T11 records the observation; the
+    /// engine refuses an empty key, so only a direct caller of the mechanism can arm one).
     ///
     /// Why under mu_ and not off-lock: under mu_ the watch is in watches_, so it cannot be
     /// retired or drained, and `open_key` is the handle this watch owns at this instant.
@@ -2373,7 +2400,8 @@ private:
         // Never for a watch that holds a predefined hive root (an empty subkey, or a root-sheltered
         // Ancestor watch): DuplicateHandle on the pseudo-handle fails with ERROR_INVALID_HANDLE
         // (measured, always), which would count verify_dup_failed and stage DupFailed every
-        // interval for a watch with nothing to duplicate.
+        // interval for a watch with nothing to duplicate. Nor is it ever closed or opened by name
+        // here: both signal every pending notify on it.
         if (w.subkey.empty() || held_is_hive_root(w) || !w.open_key ||
             work.probe_launches.empty() || !work.probe_launches.back().job)
             return;
