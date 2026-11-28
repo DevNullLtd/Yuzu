@@ -456,11 +456,25 @@ TEST_CASE("openapi_spec_json(): POST /guaranteed-state/push documents emit_verdi
           std::string::npos);
     CHECK(req_props["acknowledge_empty_rule_set"]["description"].get<std::string>().find(
               "structured spec") != std::string::npos);
+    // #5718: the causes include the members the push SENDS but an agent cannot arm, so the text
+    // must not describe every cause as a member the push drops.
+    {
+        const std::string ack_text =
+            req_props["acknowledge_empty_rule_set"]["description"].get<std::string>();
+        for (const char* cause : {"no rule row", "no deployed Baseline", "malformed Baseline snapshot",
+                                  "every member disabled", "nested too deeply",
+                                  "unrecognised spark type", "arms nothing on an agent", "members"}) {
+            INFO(cause);
+            CHECK(ack_text.find(cause) != std::string::npos);
+        }
+        CHECK(ack_text.find("only members the push drops") == std::string::npos);
+    }
     const std::string r400 = op["responses"]["400"]["description"].get<std::string>();
     CHECK(r400.find("acknowledge_fleet_wide") != std::string::npos);
     CHECK(r400.find("acknowledge_empty_rule_set") != std::string::npos);
     CHECK(r400.find("member of a deployed Baseline") != std::string::npos);
     CHECK(r400.find("structured spec") != std::string::npos);
+    CHECK(r400.find("recognised spark type") != std::string::npos);
 
     const json& data =
         op["responses"]["202"]["content"]["application/json"]["schema"]["properties"]["data"];

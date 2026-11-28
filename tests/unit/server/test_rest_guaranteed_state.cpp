@@ -2812,7 +2812,8 @@ TEST_CASE("REST gs.push: a full_sync push that would send no enabled deployed ru
           "[pg][rest][guaranteed_state][push][5718]") {
     RestGsHarness h;
     h.push_targets = {"agent-a", "agent-b"};
-    const auto refused = [&](const std::string& body, std::size_t rules, std::size_t effective) {
+    const auto refused = [&](const std::string& body, std::size_t rules, std::size_t effective,
+                             std::size_t members) {
         INFO(body);
         h.audit_log.clear();
         h.guardian_push_calls = 0;
@@ -2833,7 +2834,8 @@ TEST_CASE("REST gs.push: a full_sync push that would send no enabled deployed ru
         CHECK(h.audit_log[0].result == "denied");
         CHECK(h.audit_log[0].detail ==
               "empty rule set not acknowledged; rules=" + std::to_string(rules) +
-                  "; effective_rules=" + std::to_string(effective));
+                  "; effective_rules=" + std::to_string(effective) +
+                  "; members=" + std::to_string(members));
     };
     // What the guard reads is the set the fan-out would send: ENABLED rules that are members of a
     // deployed Baseline, not the raw row counts. Each state below leaves rows in the store and
@@ -2857,29 +2859,29 @@ TEST_CASE("REST gs.push: a full_sync push that would send no enabled deployed ru
         CHECK(h.audit_log[1].result == "success");
         CHECK(h.audit_log[1].detail.find("ack_") == std::string::npos);
     };
-    SECTION("nothing stored") { refused(R"({"full_sync":true})", 0, 0); }
+    SECTION("nothing stored") { refused(R"({"full_sync":true})", 0, 0, 0); }
     SECTION("a rule but no deployed Baseline") {
         h.seed_rule("r1", "rule-one");
-        refused(R"({"full_sync":true})", 1, 0);
-        refused(R"({"full_sync":true,"acknowledge_empty_rule_set":false})", 1, 0);
+        refused(R"({"full_sync":true})", 1, 0, 0);
+        refused(R"({"full_sync":true,"acknowledge_empty_rule_set":false})", 1, 0, 0);
         acknowledged_proceeds(1);
     }
     SECTION("a deployed Baseline whose snapshot is empty") {
         h.seed_rule("r1", "rule-one");
         h.seed_deployed_baseline("deployed", {});
-        refused(R"({"full_sync":true})", 1, 0);
+        refused(R"({"full_sync":true})", 1, 0, 0);
         acknowledged_proceeds(1);
     }
     SECTION("a rule that is not a member of the deployed Baseline") {
         h.seed_rule("r1", "rule-one");
         h.seed_deployed_baseline("deployed", {"some-other-rule"});
-        refused(R"({"full_sync":true})", 1, 0);
+        refused(R"({"full_sync":true})", 1, 0, 0);
         acknowledged_proceeds(1);
     }
     SECTION("every member rule of the deployed Baseline is disabled") {
         h.seed_rule("r1", "rule-one", /*enabled=*/false);
         h.seed_deployed_baseline("deployed", {"r1"});
-        refused(R"({"full_sync":true})", 1, 0);
+        refused(R"({"full_sync":true})", 1, 0, 0);
         acknowledged_proceeds(1);
     }
     // The builder drops an enabled member whose rule_id fails the charset check or whose spec_json
@@ -2888,13 +2890,13 @@ TEST_CASE("REST gs.push: a full_sync push that would send no enabled deployed ru
     SECTION("the only enabled member has a rule_id the builder drops") {
         h.seed_rule("legacy bad id", "legacy-one");
         h.seed_deployed_baseline("deployed", {"legacy bad id"});
-        refused(R"({"full_sync":true})", 1, 0);
+        refused(R"({"full_sync":true})", 1, 0, 0);
         acknowledged_proceeds(1);
     }
     SECTION("the only enabled member has a spec_json nested past the depth cap") {
         h.seed_rule("deep", "deep-one", /*enabled=*/true, deep_spec_json());
         h.seed_deployed_baseline("deployed", {"deep"});
-        refused(R"({"full_sync":true})", 1, 0);
+        refused(R"({"full_sync":true})", 1, 0, 0);
         acknowledged_proceeds(1);
     }
     // A member with no structured spec is sent header-only and the agent arms nothing, so the
@@ -2902,13 +2904,13 @@ TEST_CASE("REST gs.push: a full_sync push that would send no enabled deployed ru
     SECTION("the only enabled member has an empty spec_json (header-only)") {
         h.seed_rule("meta", "metadata-only", /*enabled=*/true, "");
         h.seed_deployed_baseline("deployed", {"meta"});
-        refused(R"({"full_sync":true})", 1, 0);
+        refused(R"({"full_sync":true})", 1, 0, 1);
         acknowledged_proceeds(1);
     }
     SECTION("the only enabled member has a non-object spec_json (header-only)") {
         h.seed_rule("arr", "array-spec", /*enabled=*/true, "[1,2,3]");
         h.seed_deployed_baseline("deployed", {"arr"});
-        refused(R"({"full_sync":true})", 1, 0);
+        refused(R"({"full_sync":true})", 1, 0, 1);
         acknowledged_proceeds(1);
     }
     // A spark type the agent does not know arms nothing either (a typo, or a different case).
@@ -2916,8 +2918,19 @@ TEST_CASE("REST gs.push: a full_sync push that would send no enabled deployed ru
         h.seed_rule("bogus", "bogus-spark", /*enabled=*/true,
                     R"({"spark":{"type":"bogus"},"assertion":{"type":"registry-value-equals"}})");
         h.seed_deployed_baseline("deployed", {"bogus"});
-        refused(R"({"full_sync":true})", 1, 0);
+        refused(R"({"full_sync":true})", 1, 0, 1);
         acknowledged_proceeds(1);
+    }
+    // members counts the deliverable members before the armable-spec test, so two header-only
+    // members and a disabled one read members=2, effective_rules=0.
+    SECTION("two header-only members and a disabled one: members counts the sendable two") {
+        h.seed_rule("meta", "metadata-only", /*enabled=*/true, "");
+        h.seed_rule("bogus", "bogus-spark", /*enabled=*/true,
+                    R"({"spark":{"type":"bogus"},"assertion":{"type":"registry-value-equals"}})");
+        h.seed_rule("off", "disabled-one", /*enabled=*/false);
+        h.seed_deployed_baseline("deployed", {"meta", "bogus", "off"});
+        refused(R"({"full_sync":true})", 3, 0, 2);
+        acknowledged_proceeds(3);
     }
     SECTION("an unrecognised spark type beside an armable member: no acknowledgement is needed") {
         h.seed_rule("bogus", "bogus-spark", /*enabled=*/true,
@@ -2972,7 +2985,7 @@ TEST_CASE("REST gs.push: a full_sync push that would send no enabled deployed ru
         CHECK(h.audit_log[0].detail.find("ack_") == std::string::npos);
     }
     SECTION("the fleet-wide acknowledgement does not stand in for this one") {
-        refused(R"({"full_sync":true,"emit_verdicts":true,"acknowledge_fleet_wide":true})", 0, 0);
+        refused(R"({"full_sync":true,"emit_verdicts":true,"acknowledge_fleet_wide":true})", 0, 0, 0);
     }
     SECTION("acknowledged: the push proceeds with its attempted and success rows") {
         auto res = h.sink.Post("/api/v1/guaranteed-state/push",
@@ -3084,7 +3097,7 @@ TEST_CASE("REST gs.push: with neither acknowledgement the fleet-wide guard answe
               yuzu::server::guardian::kPushEmptyRuleSetRefusal);
         REQUIRE(h.audit_log.size() == 1);
         CHECK(h.audit_log[0].detail ==
-              "empty rule set not acknowledged; rules=0; effective_rules=0");
+              "empty rule set not acknowledged; rules=0; effective_rules=0; members=0");
         CHECK(h.guardian_push_calls == 0);
     }
     SECTION("both acknowledged: the push proceeds and the attempted row carries both tokens") {

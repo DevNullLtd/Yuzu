@@ -177,10 +177,15 @@ read_push_effective_set(const RuleRowsSource& list_rules, const DeployedIdsSourc
     // within the depth cap), so a member the builder would drop is not counted, and then only
     // those that carry a structured spec an agent can arm: a header-only member is sent but
     // enforces nothing. The per-agent OS-target and scope filters are deliberately not applied.
-    set.effective_rules = static_cast<std::size_t>(std::count_if(
-        filtered.begin(), filtered.end(), [](const GuaranteedStateRuleRow& row) {
-            return push_row_is_deliverable(row) && push_row_has_armable_spec(row);
-        }));
+    // `members` is counted before the armable-spec test so the denied detail can tell "nothing
+    // deployable is deployed" from "deployed rules that arm nothing".
+    for (const auto& row : filtered) {
+        if (!push_row_is_deliverable(row))
+            continue;
+        ++set.members;
+        if (push_row_has_armable_spec(row))
+            ++set.effective_rules;
+    }
     return set;
 }
 

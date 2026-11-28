@@ -176,8 +176,14 @@ load_reconcile_bundle(const RuleRowsSource& list_rules, const DeployedIdsSource&
 // member is disabled, when every enabled member is one the builder drops for its rule_id or its
 // nesting depth, and when every enabled member is header-only (no structured spec, or a spark type
 // the agent does not know).
+// `members` is the number of rows that are members of a deployed Baseline and pass
+// `push_row_is_deliverable`, counted BEFORE the armable-spec test, so `effective_rules <= members`.
+// It exists for the denied detail: `members > 0 && effective_rules == 0` tells an operator the
+// deployed rules are sent but carry no structured spec or an unrecognised spark type, where
+// `members == 0` means nothing deployable is deployed.
 struct PushEffectiveSet {
     std::size_t rules = 0;
+    std::size_t members = 0;
     std::size_t effective_rules = 0;
 };
 

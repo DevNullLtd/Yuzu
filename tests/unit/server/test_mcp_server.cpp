@@ -8662,7 +8662,8 @@ TEST_CASE("MCP #5718: push_guardian_rules refuses a full_sync push that would se
         return rows;
     };
     int rpc = 400;
-    const auto refused = [&](const std::string& args, std::size_t rules, std::size_t effective) {
+    const auto refused = [&](const std::string& args, std::size_t rules, std::size_t effective,
+                             std::size_t members) {
         INFO(args);
         ts.audit_log.clear();
         ts.audit_details.clear();
@@ -8685,7 +8686,8 @@ TEST_CASE("MCP #5718: push_guardian_rules refuses a full_sync push that would se
         REQUIRE(ts.audit_details.size() == 1);
         CHECK(ts.audit_details[0] ==
               "empty rule set not acknowledged; rules=" + std::to_string(rules) +
-                  "; effective_rules=" + std::to_string(effective));
+                  "; effective_rules=" + std::to_string(effective) +
+                  "; members=" + std::to_string(members));
     };
     // What the guard reads is the set the fan-out would send: ENABLED rules that are members of a
     // deployed Baseline, not the raw row counts. Each state below leaves rows in the store and
@@ -8711,29 +8713,29 @@ TEST_CASE("MCP #5718: push_guardian_rules refuses a full_sync push that would se
         CHECK(ts.audit_details[1].find("ack_") == std::string::npos);
     };
 
-    SECTION("nothing stored") { refused(R"({"full_sync":true})", 0, 0); }
+    SECTION("nothing stored") { refused(R"({"full_sync":true})", 0, 0, 0); }
     SECTION("a rule but no deployed Baseline") {
         mcp_seed_rule(store, "r1", "rule-one");
-        refused(R"({"full_sync":true})", 1, 0);
-        refused(R"({"full_sync":true,"acknowledge_empty_rule_set":false})", 1, 0);
+        refused(R"({"full_sync":true})", 1, 0, 0);
+        refused(R"({"full_sync":true,"acknowledge_empty_rule_set":false})", 1, 0, 0);
         acknowledged_proceeds(1);
     }
     SECTION("a deployed Baseline whose snapshot is empty") {
         mcp_seed_rule(store, "r1", "rule-one");
         mcp_seed_deployed_baseline(baseline_store, "deployed", {});
-        refused(R"({"full_sync":true})", 1, 0);
+        refused(R"({"full_sync":true})", 1, 0, 0);
         acknowledged_proceeds(1);
     }
     SECTION("a rule that is not a member of the deployed Baseline") {
         mcp_seed_rule(store, "r1", "rule-one");
         mcp_seed_deployed_baseline(baseline_store, "deployed", {"some-other-rule"});
-        refused(R"({"full_sync":true})", 1, 0);
+        refused(R"({"full_sync":true})", 1, 0, 0);
         acknowledged_proceeds(1);
     }
     SECTION("every member rule of the deployed Baseline is disabled") {
         mcp_seed_rule(store, "r1", "rule-one", /*enabled=*/false);
         mcp_seed_deployed_baseline(baseline_store, "deployed", {"r1"});
-        refused(R"({"full_sync":true})", 1, 0);
+        refused(R"({"full_sync":true})", 1, 0, 0);
         acknowledged_proceeds(1);
     }
     // The builder drops an enabled member whose rule_id fails the charset check or whose spec_json
@@ -8742,13 +8744,13 @@ TEST_CASE("MCP #5718: push_guardian_rules refuses a full_sync push that would se
     SECTION("the only enabled member has a rule_id the builder drops") {
         mcp_seed_rule(store, "legacy bad id", "legacy-one");
         mcp_seed_deployed_baseline(baseline_store, "deployed", {"legacy bad id"});
-        refused(R"({"full_sync":true})", 1, 0);
+        refused(R"({"full_sync":true})", 1, 0, 0);
         acknowledged_proceeds(1);
     }
     SECTION("the only enabled member has a spec_json nested past the depth cap") {
         mcp_seed_rule(store, "deep", "deep-one", /*enabled=*/true, mcp_deep_spec_json());
         mcp_seed_deployed_baseline(baseline_store, "deployed", {"deep"});
-        refused(R"({"full_sync":true})", 1, 0);
+        refused(R"({"full_sync":true})", 1, 0, 0);
         acknowledged_proceeds(1);
     }
     // A member with no structured spec is sent header-only and the agent arms nothing, so the
@@ -8756,13 +8758,13 @@ TEST_CASE("MCP #5718: push_guardian_rules refuses a full_sync push that would se
     SECTION("the only enabled member has an empty spec_json (header-only)") {
         mcp_seed_rule(store, "meta", "metadata-only", /*enabled=*/true, "");
         mcp_seed_deployed_baseline(baseline_store, "deployed", {"meta"});
-        refused(R"({"full_sync":true})", 1, 0);
+        refused(R"({"full_sync":true})", 1, 0, 1);
         acknowledged_proceeds(1);
     }
     SECTION("the only enabled member has a non-object spec_json (header-only)") {
         mcp_seed_rule(store, "arr", "array-spec", /*enabled=*/true, "[1,2,3]");
         mcp_seed_deployed_baseline(baseline_store, "deployed", {"arr"});
-        refused(R"({"full_sync":true})", 1, 0);
+        refused(R"({"full_sync":true})", 1, 0, 1);
         acknowledged_proceeds(1);
     }
     // A spark type the agent does not know arms nothing either (a typo, or a different case).
@@ -8770,8 +8772,19 @@ TEST_CASE("MCP #5718: push_guardian_rules refuses a full_sync push that would se
         mcp_seed_rule(store, "bogus", "bogus-spark", /*enabled=*/true,
                       R"({"spark":{"type":"bogus"},"assertion":{"type":"registry-value-equals"}})");
         mcp_seed_deployed_baseline(baseline_store, "deployed", {"bogus"});
-        refused(R"({"full_sync":true})", 1, 0);
+        refused(R"({"full_sync":true})", 1, 0, 1);
         acknowledged_proceeds(1);
+    }
+    // members counts the deliverable members before the armable-spec test, so two header-only
+    // members and a disabled one read members=2, effective_rules=0.
+    SECTION("two header-only members and a disabled one: members counts the sendable two") {
+        mcp_seed_rule(store, "meta", "metadata-only", /*enabled=*/true, "");
+        mcp_seed_rule(store, "bogus", "bogus-spark", /*enabled=*/true,
+                      R"({"spark":{"type":"bogus"},"assertion":{"type":"registry-value-equals"}})");
+        mcp_seed_rule(store, "off", "disabled-one", /*enabled=*/false);
+        mcp_seed_deployed_baseline(baseline_store, "deployed", {"meta", "bogus", "off"});
+        refused(R"({"full_sync":true})", 3, 0, 2);
+        acknowledged_proceeds(3);
     }
     SECTION("an unrecognised spark type beside an armable member: no acknowledgement is needed") {
         mcp_seed_rule(store, "bogus", "bogus-spark", /*enabled=*/true,
@@ -8823,7 +8836,7 @@ TEST_CASE("MCP #5718: push_guardian_rules refuses a full_sync push that would se
         CHECK(ts.audit_details[0].find("ack_") == std::string::npos);
     }
     SECTION("the fleet-wide acknowledgement does not stand in for this one") {
-        refused(R"({"full_sync":true,"emit_verdicts":true,"acknowledge_fleet_wide":true})", 0, 0);
+        refused(R"({"full_sync":true,"emit_verdicts":true,"acknowledge_fleet_wide":true})", 0, 0, 0);
     }
     SECTION("acknowledged: the push proceeds with its attempted and success rows") {
         auto res = ts.call(
@@ -8952,7 +8965,7 @@ TEST_CASE("MCP #5718: push_guardian_rules with neither acknowledgement is refuse
         REQUIRE(body.contains("error"));
         CHECK(body["error"]["message"] == yuzu::server::guardian::kPushEmptyRuleSetRefusal);
         REQUIRE(ts.audit_details.size() == 1);
-        CHECK(ts.audit_details[0] == "empty rule set not acknowledged; rules=0; effective_rules=0");
+        CHECK(ts.audit_details[0] == "empty rule set not acknowledged; rules=0; effective_rules=0; members=0");
         CHECK(fan_out_calls == 0);
     }
     SECTION("both acknowledged: the push proceeds and the attempted row carries both tokens") {
@@ -9575,6 +9588,18 @@ TEST_CASE("MCP #5718: push_guardian_rules advertises emit_verdicts in both schem
           std::string::npos);
     CHECK(in_props["acknowledge_empty_rule_set"]["description"].get<std::string>().find(
               "structured spec") != std::string::npos);
+    // #5718: the property text names the causes, including the two that are SENT but arm nothing
+    // (no structured spec, an unrecognised spark type), so an operator can tell them from "nothing
+    // deployed"; the tool description's byte budget is untouched.
+    {
+        const auto ack_text = in_props["acknowledge_empty_rule_set"]["description"].get<std::string>();
+        for (const char* cause : {"no rule row", "no deployed Baseline", "malformed snapshot",
+                                  "every member disabled", "nested too deeply",
+                                  "unrecognised spark type", "arms nothing", "members"}) {
+            INFO(cause);
+            CHECK(ack_text.find(cause) != std::string::npos);
+        }
+    }
 
     const auto& out = (*tool)["outputSchema"];
     REQUIRE(out["properties"].contains("emit_verdicts"));

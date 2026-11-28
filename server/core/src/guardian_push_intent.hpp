@@ -85,11 +85,18 @@ inline constexpr const char* kPushEmptyRuleSetRefusal =
     "push would converge every agent in scope to zero guards; restore or re-deploy the rules, or "
     "resend with acknowledge_empty_rule_set: true if that is intended";
 
-/// Audit detail for that refusal. Every field is a number.
+/// Audit detail for that refusal. Every field is a number. `rules` is every row in the store,
+/// `effective_rules` the members a push would send that an agent can arm, and `members` the
+/// enabled members of deployed Baselines the builder would send (`push_row_is_deliverable`),
+/// counted before the armable-spec test: `members > 0` with `effective_rules == 0` means the
+/// deployed rules carry no structured spec or an unrecognised spark type. `members=` is appended
+/// last so a parser of the earlier fields keeps working.
 [[nodiscard]] inline std::string push_empty_rule_set_denied_detail(std::size_t rules,
-                                                                   std::size_t effective_rules) {
+                                                                   std::size_t effective_rules,
+                                                                   std::size_t members) {
     return "empty rule set not acknowledged; rules=" + std::to_string(rules) +
-           "; effective_rules=" + std::to_string(effective_rules);
+           "; effective_rules=" + std::to_string(effective_rules) +
+           "; members=" + std::to_string(members);
 }
 
 /// Audit detail when the rule rows or the deployed member ids the guard needs cannot be read (the

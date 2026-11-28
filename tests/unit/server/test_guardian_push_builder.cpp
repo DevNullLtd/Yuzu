@@ -9,6 +9,7 @@
  */
 
 #include "guardian_push_builder.hpp"
+#include "guardian_push_intent.hpp"
 
 #include <yuzu/metrics.hpp>
 
@@ -1137,6 +1138,73 @@ TEST_CASE("read_push_effective_set: an enabled member the builder drops for its 
         CHECK(set->effective_rules == 1);
         CHECK_FALSE(guardian::push_effective_set_is_empty(*set));
     }
+}
+
+// #5718 (sre S7-1): `members` is the number of deployed, deliverable members counted BEFORE the
+// armable-spec test, so an operator can tell "nothing deployed" (members=0) from "deployed rules that
+// arm nothing" (members>0, effective_rules=0) in the refusal's detail.
+TEST_CASE("read_push_effective_set: members counts the deployed deliverable members before the "
+          "armable-spec test",
+          "[guardian_push_builder][5718][effective_set][members]") {
+    const auto read = [](std::vector<GuaranteedStateRuleRow> rows,
+                         std::unordered_set<std::string> deployed) {
+        return guardian::read_push_effective_set(rules_source(std::move(rows)),
+                                                 deployed_source(std::move(deployed)));
+    };
+    GuaranteedStateRuleRow header_only = row("meta", "windows", "");
+    header_only.spec_json.clear();
+    GuaranteedStateRuleRow bogus = row("bogus", "windows", "");
+    bogus.spec_json = R"({"spark":{"type":"bogus"},"assertion":{"type":"registry-value-equals"}})";
+
+    SECTION("nothing stored or deployed: members=0") {
+        const auto set = read({}, {});
+        REQUIRE(set.has_value());
+        CHECK(set->members == 0);
+        CHECK(set->effective_rules == 0);
+    }
+    SECTION("rules stored but none deployed: members=0") {
+        const auto set = read({row("r1", "windows", "")}, {});
+        REQUIRE(set.has_value());
+        CHECK(set->rules == 1);
+        CHECK(set->members == 0);
+    }
+    SECTION("a deployed disabled member: members=0") {
+        const auto set = read({row("r1", "windows", "", /*enabled=*/false)}, {"r1"});
+        REQUIRE(set.has_value());
+        CHECK(set->members == 0);
+        CHECK(set->effective_rules == 0);
+    }
+    SECTION("members the builder drops (rule_id, depth) are not members") {
+        const auto set = read({bad_id_row(), deep_row("deep")}, {"legacy bad\nid", "deep"});
+        REQUIRE(set.has_value());
+        CHECK(set->members == 0);
+        CHECK(set->effective_rules == 0);
+    }
+    SECTION("a header-only member: members=1, effective_rules=0") {
+        const auto set = read({header_only}, {"meta"});
+        REQUIRE(set.has_value());
+        CHECK(set->members == 1);
+        CHECK(set->effective_rules == 0);
+    }
+    SECTION("an unrecognised spark type: members=1, effective_rules=0") {
+        const auto set = read({bogus}, {"bogus"});
+        REQUIRE(set.has_value());
+        CHECK(set->members == 1);
+        CHECK(set->effective_rules == 0);
+    }
+    SECTION("an armable member counts in both") {
+        const auto set = read({header_only, bogus, row("ok", "windows", "")},
+                              {"meta", "bogus", "ok"});
+        REQUIRE(set.has_value());
+        CHECK(set->members == 3);
+        CHECK(set->effective_rules == 1);
+    }
+}
+
+TEST_CASE("push_empty_rule_set_denied_detail: members is appended after effective_rules",
+          "[guardian_push_builder][5718][effective_set][members]") {
+    CHECK(guardian::push_empty_rule_set_denied_detail(4, 0, 2) ==
+          "empty rule set not acknowledged; rules=4; effective_rules=0; members=2");
 }
 
 TEST_CASE("push_row_has_armable_spec: a structured spark and assertion, each with a typed block",
