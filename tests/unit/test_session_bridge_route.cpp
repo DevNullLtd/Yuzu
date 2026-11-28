@@ -137,10 +137,14 @@ TEST_CASE("session route: declaration validation", "[session_bridge][route]") {
                "3600"));
     CHECK(refusal([](Tables& t) { t.session_actions[0].deadline_seconds = 3600; }).empty());
     CHECK(says(refusal([](Tables& t) {
-                   t.session_actions.assign(33, t.session_actions[0]);
+                   const auto first = t.session_actions[0];  // not a reference into the vector
+                   t.session_actions.assign(33, first);
                }),
                "32 session actions"));
-    CHECK(says(refusal([](Tables& t) { t.collectors.assign(9, t.collectors[0]); }),
+    CHECK(says(refusal([](Tables& t) {
+                   const auto first = t.collectors[0];  // not a reference into the vector
+                   t.collectors.assign(9, first);
+               }),
                "8 session collectors"));
     CHECK(says(refusal([](Tables& t) {
                    t.keys.assign(17, "pref");
