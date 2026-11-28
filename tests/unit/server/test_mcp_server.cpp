@@ -13250,6 +13250,9 @@ TEST_CASE("MCP get_device_live: a dispatch that reaches no agent is classified, 
         {"kill switched os", [](auto& o) { o.kill_switched_os_count = 1; }, "kill_switched_os", kPerm,
          false},
         {"invalid scope", [](auto& o) { o.scope_parse_error = "bad"; }, "invalid_scope", kInv, false},
+        {"no targets", [](auto& o) { o.intended_count = 0; }, "no_targets", kInv, false},
+        {"target resolution failed", [](auto& o) { o.resolution_failed = true; },
+         "target_resolution_failed", kInt, true},
     };
     for (const auto& row : rows) {
         INFO(row.label);

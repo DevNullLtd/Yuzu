@@ -6357,6 +6357,10 @@ TEST_CASE("REST dex/devices/{id}/live: a zero-reach cause is named in the answer
          [](auto& o) { o.route_unreadable = true; }, 503, "route_unreadable", true},
         {"os_gate_unreadable is a retryable 503",
          [](auto& o) { o.os_gate_unreadable = true; }, 503, "os_gate_unreadable", true},
+        {"no_targets is a permanent 422 (#2673)",
+         [](auto& o) { o.intended_count = 0; }, 422, "no_targets", false},
+        {"target_resolution_failed is a retryable 503 (#2673)",
+         [](auto& o) { o.resolution_failed = true; }, 503, "target_resolution_failed", true},
         {"nothing reached and no cause: the device is offline, a retryable 503",
          [](auto&) {}, 503, "no_agents_reached", true},
     };
