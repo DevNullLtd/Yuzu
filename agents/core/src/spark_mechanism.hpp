@@ -327,6 +327,36 @@ public:
     [[nodiscard]] virtual bool set_established_sink(SparkEstablishedFn /*sink*/) { return false; }
 };
 
+/// The File mechanism's periodic directory-identity verification (#5719 item 5) is ON
+/// by default, every 5 s, and the operator can set the interval at boot with
+/// --spark-file-path-verify-interval SECONDS (#7877 item 48); the value reaches the
+/// factory below through this pure helper. The default does NOT change here: 5 s.
+/// Zero is OFF, with no verification of any kind: a renamed, moved or replaced watched
+/// directory stays healthy and silent, and a directory that cannot be verified is no
+/// longer faulted. A value of 1..4 is raised to the 5 s floor, a value above the ceiling
+/// is lowered to it. A NEGATIVE value maps to the default (verification stays ON): that
+/// is defence for a direct caller of this helper, because the command-line check refuses
+/// a negative value before it can reach here. Unlike the Registry helper below, where a
+/// negative value means off, a mistaken negative here must not silently remove
+/// detection.
+inline constexpr std::chrono::milliseconds kFilePathVerifyDefault{5'000};
+inline constexpr std::chrono::milliseconds kFilePathVerifyFloor{5'000};
+inline constexpr std::int64_t kFilePathVerifyMaxSeconds = 86'400;
+
+[[nodiscard]] constexpr std::chrono::milliseconds
+clamp_file_path_verify(std::int64_t seconds) noexcept {
+    if (seconds == 0)
+        return std::chrono::milliseconds{0};
+    if (seconds < 0)
+        return kFilePathVerifyDefault;
+    if (seconds > kFilePathVerifyMaxSeconds)
+        seconds = kFilePathVerifyMaxSeconds;
+    const std::chrono::milliseconds requested{seconds * 1000};
+    return requested < kFilePathVerifyFloor ? kFilePathVerifyFloor : requested;
+}
+static_assert(clamp_file_path_verify(5) == kFilePathVerifyDefault,
+              "an operator who sets 5 s gets exactly the default, so the default is expressible");
+
 /// Platform factory: a real IOCP + ReadDirectoryChangesW file-change mechanism
 /// on Windows, `nullptr` on every other platform. This zero-argument form
 /// constructs the mechanism with NO shared F3 counter (its detached discovery

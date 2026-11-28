@@ -2525,6 +2525,38 @@ TEST_CASE("clamp_registry_path_verify: 0 is off, 1..4 is raised to the 5 s floor
           milliseconds{0});
 }
 
+// #7877 item 48: the File mechanism's periodic path verification stays ON at 5 s by default and
+// the operator can set it, or turn it off with 0, at boot. The seconds reach the factory through
+// this pure helper. Cross-platform: a constexpr function over plain integers, so the Linux and
+// macOS legs pin the clamp the Windows agent applies. A NEGATIVE value maps to the default
+// (verification stays on), the opposite of the Registry helper above; the CLI refuses a negative
+// first, so this is the defence for a direct caller.
+TEST_CASE("clamp_file_path_verify: 0 is off, 1..4 is raised to the 5 s floor, the rest is n "
+          "seconds up to a ceiling, a negative is the default (#7877 item 48)",
+          "[spark][mechanism][7877]") {
+    using std::chrono::milliseconds;
+    STATIC_REQUIRE(kFilePathVerifyDefault == milliseconds{5'000});
+    STATIC_REQUIRE(kFilePathVerifyFloor == milliseconds{5'000});
+    STATIC_REQUIRE(kFilePathVerifyMaxSeconds == 86'400);
+
+    CHECK(clamp_file_path_verify(0) == milliseconds{0}); // off
+    CHECK(clamp_file_path_verify(1) == milliseconds{5'000});
+    CHECK(clamp_file_path_verify(3) == milliseconds{5'000});
+    CHECK(clamp_file_path_verify(4) == milliseconds{5'000});
+    CHECK(clamp_file_path_verify(5) == milliseconds{5'000});
+    CHECK(clamp_file_path_verify(6) == milliseconds{6'000});
+    CHECK(clamp_file_path_verify(60) == milliseconds{60'000});
+    CHECK(clamp_file_path_verify(86'400) == milliseconds{86'400'000});
+    // Above the ceiling is lowered to it, never overflowed.
+    CHECK(clamp_file_path_verify(86'401) == milliseconds{86'400'000});
+    CHECK(clamp_file_path_verify(std::numeric_limits<std::int64_t>::max()) ==
+          milliseconds{86'400'000});
+    // A negative value is never "off": it reads as the default, so detection stays on.
+    CHECK(clamp_file_path_verify(-1) == kFilePathVerifyDefault);
+    CHECK(clamp_file_path_verify(std::numeric_limits<std::int64_t>::min()) ==
+          kFilePathVerifyDefault);
+}
+
 // #5719 item 5, #7836 (REG-15-I2): the operator-facing default of the Registry opt-in. The Windows
 // default-off case further down proves the FACTORY default (make_registry_mechanism(counter) with
 // no second argument). The value the agent actually passes is
