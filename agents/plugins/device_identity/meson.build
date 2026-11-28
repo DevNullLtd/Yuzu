@@ -2,7 +2,6 @@ device_identity_deps = [yuzu_sdk_dep, yuzu_agent_core_dep, spdlog_dep]
 device_identity_args = []
 
 if host_machine.system() == 'windows'
-  device_identity_deps += cxx.find_library('netapi32')
   device_identity_deps += cxx.find_library('secur32')
 elif host_machine.system() == 'linux'
   # Wave 3 (#2380/ADR-3002 promotion): do_domain's AD-join check tries
@@ -43,3 +42,5 @@ device_identity_plugin_lib = shared_library(
   install: true,
   install_dir: get_option('libdir') / 'yuzu' / 'plugins',
 )
+# deploy_dlls (root meson.build) waits for every library in this list (#8926).
+yuzu_plugin_libs += device_identity_plugin_lib

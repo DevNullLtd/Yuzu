@@ -1,6 +1,6 @@
 /**
  * component_native_scan.hpp -- the `native` action of the component_inventory plugin: versioned shared
- * libraries (ELF .so on Linux, Mach-O .dylib on macOS) shipped inside applications.
+ * libraries (ELF .so on Linux, Mach-O .dylib on macOS, PE .dll on Windows) shipped inside applications.
  *
  * Portable: no OS header. Like scan() it goes through the FsOps seam, so the unit test drives it over
  * an in-memory tree and a fake clock; the adapter over the shared readers (agents/shared/binary_header_*.hpp) is component_native_parsers.hpp.
@@ -10,10 +10,10 @@
  * the same completeness rule (nothing that hides rows reads as complete). What differs:
  *  - the candidate predicate is the leaf name of a shared library (WalkPolicy::is_candidate);
  *  - the section cap is 5,000 rows (native_limits()), every other bound is the scan's;
- *  - a file whose name matches but whose magic does not is not a library and gives no row; a file
- *    with the right magic that cannot be parsed inside its bounds gives a row with what the file name
- *    offers (version_source `unreadable` unless the name carries a version) and the scan stays
- *    complete: an item-level gap, nothing hidden;
+ *  - a file whose name matches but whose magic does not, or whose header states a type that is not
+ *    a library's, gives no row; any other file with the right magic that cannot be parsed inside
+ *    its bounds gives a row with what the file name offers (version_source `unreadable` unless the
+ *    name carries a version) and the scan stays complete: an item-level gap, nothing hidden;
  *  - a file the walk listed that cannot be opened (a link or non-regular file it was swapped for,
  *    refused, or gone) is a file that changed under the scan: Stop::archive_changed, no row;
  *  - package-owned trees (WalkPolicy::skip_dir) are counted and reported on the status row by the
@@ -54,9 +54,48 @@ inline constexpr std::string_view kNativeAction = "native";
 }
 
 /// Describes the file named `leaf` of `size` bytes read through `rd`, or says it is not a shared
-/// library (nullopt: no row). describe_linux_file / describe_macos_file are the two real ones.
+/// library (nullopt: no row). describe_linux_file / describe_macos_file / describe_windows_file are the three real ones.
 using NativeParse =
     std::function<std::optional<NativeDescription>(std::string_view leaf, const ReadAt& rd, std::uint64_t size)>;
+
+namespace native_detail {
+
+/**
+ * Reads one candidate library: one row to `add(Row&&)` when `parse` says it is a library.
+ * `record(Stop)` takes a file that changed while it was read or could not be opened. `fs` is the
+ * caller's deadline_bounded copy, so no read the parse asks for starts after the deadline.
+ */
+template <class Record, class Add>
+inline void read_native(const Candidate& c, const FsOps& fs, const NativeParse& parse, Record&& record,
+                        Add&& add) {
+    const std::string_view leaf = scan_detail::leaf_of(c.path);
+
+    Row row;
+    row.kind = "native";
+    row.path = c.path;
+    row.anchor_app = c.anchor_app;
+
+    std::optional<NativeDescription> desc;
+    if (const auto fv = fs.open_file(c.path)) {
+        row.size = fv->size;
+        row.mtime = fv->mtime;
+        desc = parse(leaf, fv->read_at, fv->size);
+        if (!fv->unchanged())
+            record(Stop::archive_changed);
+    } else {
+        record(Stop::archive_changed); // listed, then not openable: it changed under the scan
+        return;
+    }
+    if (!desc)
+        return; // the name matched, the header did not: not a library
+
+    row.name = std::move(desc->name);
+    row.version = std::move(desc->version);
+    row.version_source = std::string(to_token(desc->version_source));
+    add(std::move(row));
+}
+
+} // namespace native_detail
 
 /**
  * Walk `roots` under `policy`, then read every candidate library through `parse`.
@@ -75,6 +114,9 @@ using NativeParse =
             out.stop = s;
     };
 
+    // The deadline holds inside a parse: a read after it answers nullopt, which the shared readers
+    // report as io (unreadable).
+    const FsOps bounded = deadline_bounded(fs, deadline);
     // One row per candidate at most, and the walk already holds its candidates to the section and
     // per-anchor caps: neither can be exceeded here, so this loop keeps no quota of its own.
     for (const auto& c : walked.candidates) {
@@ -82,41 +124,8 @@ using NativeParse =
             record(Stop::budget_time);
             break;
         }
-        const std::string_view leaf = scan_detail::leaf_of(c.path);
-
-        Row row;
-        row.kind = "native";
-        row.path = c.path;
-        row.anchor_app = c.anchor_app;
-
-        std::optional<NativeDescription> desc;
-        if (const auto fv = fs.open_file(c.path)) {
-            row.size = fv->size;
-            row.mtime = fv->mtime;
-            // The deadline holds inside a parse: a read after it answers nullopt, which the shared
-            // readers report as io (unreadable). A read in flight still is not interrupted.
-            const ReadAt bounded = [&fs, &fv, deadline](std::uint64_t off, std::size_t len) -> std::optional<std::string> {
-                if (fs.now() >= deadline)
-                    return std::nullopt;
-                return fv->read_at(off, len);
-            };
-            desc = parse(leaf, bounded, fv->size);
-            if (!fv->unchanged())
-                record(Stop::archive_changed);
-        } else {
-            record(Stop::archive_changed); // listed, then not openable: it changed under the scan
-            continue;
-        }
-        if (!desc)
-            continue; // the name matched, the magic did not: not a library
-
-        row.name = std::move(desc->name);
-        row.version = std::move(desc->version);
-        row.version_source = std::string(to_token(desc->version_source));
-
-        if (desc->version_source == NativeVersionSource::unreadable)
-            ++out.version_unreadable;
-        out.rows.push_back(std::move(row));
+        native_detail::read_native(c, bounded, parse, record,
+                                   [&out](Row&& row) { scan_detail::keep_row(out, std::move(row)); });
     }
 
     const auto finished = fs.now();

@@ -107,6 +107,16 @@ struct ToolDeps {
     // The collation gate the bulk read consults before the store (device_ci_read_gate.hpp);
     // production wires &collation_gate_, null (tests) serves.
     const std::atomic<pg::CollationGate>* ci_collation_gate{nullptr};
+    // The bulk-read concurrency cap (bulk_read_slots.hpp, store-free), the SAME instance REST's
+    // `Deps::ci_read_slots` points at; production wires hardware_ci_read_slots_.get(), null
+    // (tests) means no cap. `ci_read_busy_fn` counts one refusal as busy (empty = not counted).
+    BulkReadSlots* ci_read_slots{nullptr};
+    std::function<void(hardware_ci_page::Surface)> ci_read_busy_fn;
+    // The `changed_since` watermark the FIRST response of a walk carries (next_changed_since; a
+    // cursor page or an agent_id point read neither calls it nor carries the key): production binds
+    // DeviceInventoryStore::device_ci_watermark, the SAME closure as REST's `Deps::ci_watermark_fn`.
+    // Empty (unwired) fails a first page closed (hardware_ci_page::with_watermark).
+    hardware_ci_page::Watermark ci_watermark_fn;
     DexScoreFn dex_score_fn; // page rows only, never the whole roster (one query per call)
     QuarantineListFn quarantine_list_fn;
     // Records ended by force whose device still owes a release (include=release_owed, #7624);

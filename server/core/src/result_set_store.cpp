@@ -263,6 +263,29 @@ ResultSet read_row(PGresult* res, int i) {
     return r;
 }
 
+// The caller owns the transaction. A failed batch or pending-state guard rolls
+// back every preceding batch together with the header change.
+bool insert_members(PGconn* conn, const std::string& id, const std::vector<std::string_view>& members) {
+    constexpr std::size_t kBatchSize = 1000;
+    std::vector<std::string_view> batch;
+    batch.reserve(std::min(members.size(), kBatchSize));
+    for (std::size_t start = 0; start < members.size();) {
+        const auto count = std::min(kBatchSize, members.size() - start);
+        batch.assign(members.begin() + start, members.begin() + start + count);
+        auto result = pg::exec_params(
+            conn,
+            "INSERT INTO result_set_store.result_set_members (result_set_id, device_id) "
+            "SELECT $1, d FROM unnest($2::text[]) AS d ON CONFLICT DO NOTHING",
+            std::vector<std::string>{id, pg::to_text_array(batch)});
+        if (result.status() != PGRES_COMMAND_OK) {
+            spdlog::error("ResultSetStore: member insert failed: {}", PQerrorMessage(conn));
+            return false;
+        }
+        start += count;
+    }
+    return true;
+}
+
 // Every existing kind, including unknown legacy labels, has the operator cap.
 // A future fleet-sized kind needs its own server-only producer at creation.
 std::size_t member_limit_for(std::string_view /*source_kind*/) {
@@ -402,19 +425,7 @@ std::expected<ResultSet, ResultSetError> ResultSetStore::insert_row_impl(
             return false;
         }
 
-        if (!uniq->empty()) {
-            pg::PgResult r2 = pg::exec_params(
-                conn,
-                "INSERT INTO result_set_store.result_set_members (result_set_id, device_id) "
-                "SELECT $1, d FROM unnest($2::text[]) AS d ON CONFLICT DO NOTHING",
-                std::vector<std::string>{row.id, pg::to_text_array(*uniq)});
-            if (r2.status() != PGRES_COMMAND_OK && r2.status() != PGRES_TUPLES_OK) {
-                spdlog::error("ResultSetStore::insert_row_impl: member insert failed: {}",
-                              PQerrorMessage(conn));
-                return false;
-            }
-        }
-        return true;
+        return insert_members(conn, row.id, *uniq);
     });
 
     if (!ok)
@@ -1078,18 +1089,8 @@ std::expected<void, ResultSetError> ResultSetStore::materialize(
             refusal = uniq.error();
             return mark_failed_on(conn, id, to_string(*refusal));
         }
-        if (!uniq->empty()) {
-            pg::PgResult r = pg::exec_params(
-                conn,
-                "INSERT INTO result_set_store.result_set_members (result_set_id, device_id) "
-                "SELECT $1, d FROM unnest($2::text[]) AS d ON CONFLICT DO NOTHING",
-                std::vector<std::string>{id, pg::to_text_array(*uniq)});
-            if (r.status() != PGRES_COMMAND_OK && r.status() != PGRES_TUPLES_OK) {
-                spdlog::error("ResultSetStore::materialize: member insert failed: {}",
-                              PQerrorMessage(conn));
-                return false;
-            }
-        }
+        if (!insert_members(conn, id, *uniq))
+            return false;
         pg::PgResult upd = pg::exec_params(
             conn,
             // The counters ADD to what the pending row carries: a child inherits its parent's

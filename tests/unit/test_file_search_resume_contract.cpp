@@ -209,9 +209,9 @@ TEST_CASE("resume contract: an unchanged tree cut by entries, rows or the deadli
         expect = Stop::section_rows;
     }
     SECTION("fake-clock deadline") {
-        s.gl.slice = 25ms;
-        s.gl.work_quantum = 10ms; // the pacer naps inside the slice
-        s.visit_step = 10ms;
+        s.gl.slice = 2500ms; // 2.5 s slice: the load durations must fit in it (valid())
+        s.gl.work_quantum = 1000ms; // the pacer naps inside the slice
+        s.visit_step = 1000ms;
         expect = Stop::budget_time;
     }
     s.run();
