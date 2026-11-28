@@ -27,6 +27,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio> // std::fputs - the T6 child process reports its own deadlock detection
+#include <deque>  // ScriptedNameHook (Registry R2): the per-subkey answer FIFO
 #include <functional>
 #include <iterator> // std::istreambuf_iterator - the T6 parent reads its child's captured output
 #include <limits>   // numeric_limits - the clamp helper bounds (#7836)
@@ -592,6 +593,15 @@ TEST_CASE("Registry name-verdict test seams: declared everywhere, default off, a
     CHECK(zero.warns_claimed_undecided == 0);
     CHECK(zero.warns_claimed_dup_failed == 0);
     CHECK(zero.warns_claimed_commit_unconfirmed == 0);
+    // Registry R2 (#7877 items 32 and 33): the eight new fields default to zero everywhere.
+    CHECK(zero.verify_strike_faults == 0);
+    CHECK(zero.verify_deleted_excused == 0);
+    CHECK(zero.verify_ancestor_recommitted == 0);
+    CHECK(zero.verify_ancestor_appeared == 0);
+    CHECK(zero.verify_walk_constrained == 0);
+    CHECK(zero.commit_shelter_constrained == 0);
+    CHECK(zero.warns_claimed_shelter_constrained == 0);
+    CHECK(zero.notifications_consumed == 0);
 
     FakeMechanism fake;
     CHECK_FALSE(registry_committed_name_for_test(fake, "any-key").has_value());
@@ -18111,6 +18121,11 @@ const char* const kRegReasonMoved = "registry watch key moved from its path";
 const char* const kRegReasonRepointed = "registry watch path re-pointed to another key";
 const char* const kRegReasonHiveUnloaded = "registry watch hive unloaded";
 const char* const kRegReasonPathLost = "registry watch key renamed or replaced";
+// Registry R2 (#7877 items 32 and 33): the strike fault's reason (spark_registry.cpp states it
+// as kReasonUnverifiable from commit c2) and the establishment-grace reason (the literal that
+// grace_check_locked already uses).
+const char* const kRegReasonUnverifiable = "registry watch unverifiable";
+const char* const kRegReasonPendingGrace = "registry watch establishment pending past grace";
 
 /// Injects what the next name queries answer, per side. Both empty = run the real query.
 struct NameInject {
@@ -18365,6 +18380,257 @@ struct NameHookGate {
     return ::RegCreateKeyExA(HKEY_CURRENT_USER, path.c_str(), 0, nullptr, 0, KEY_SET_VALUE,
                              nullptr, &k.h, nullptr) == ERROR_SUCCESS;
 }
+
+// ── #7877 item 32 (Registry R2): fixtures for the undecided-strike cases ─────────────────────
+//
+// Every hook state below is owned by a shared_ptr that the hook captures BY VALUE: the hooks run
+// on detached probe workers nothing joins (the rule of NameInject, ProbeGate and NameHookGate
+// above), so a state a worker still holds can never be a destroyed stack local. Declare a
+// fixture BEFORE the harness, so the engine's workers are gone first.
+
+/// A raw NTSTATUS answer for name_hook (a status other than 0 makes the query "unreadable"; the
+/// name is ignored then).
+[[nodiscard]] NameResult nt_status(long status) {
+    return NameResult{std::in_place, status, std::wstring{}};
+}
+
+/// F1: scripted name answers, keyed by subkey and side (`held == false` is the fresh key the probe
+/// armed, `held == true` the duplicate of the watch's held handle; verification probes only). Per
+/// (subkey, side): a FIFO of answers, one consumed per call (an empty `NameResult` entry is a
+/// pass-through to the real query), then a persistent `fallback` once the FIFO is empty (empty =
+/// pass-through). NameInject (above) is persistent and ignores the subkey, so it cannot say "the
+/// first three held reads are blind, every later one is real". `consumed` counts FIFO entries
+/// taken (it excludes fallback answers and calls for a subkey with no script), which is what a
+/// case that must prove "the fault came at exactly the Nth answer" reads; `remaining` is for
+/// diagnostics only (a poll of it is never a resolution fence).
+struct ScriptedNameHook {
+    struct Side {
+        std::deque<NameResult> script;
+        NameResult fallback;
+        std::size_t consumed{0};
+    };
+    struct State {
+        std::mutex mu;
+        std::map<std::string, Side> fresh;
+        std::map<std::string, Side> held;
+    };
+    std::shared_ptr<State> st{std::make_shared<State>()};
+
+    ScriptedNameHook() = default;
+    ScriptedNameHook(const ScriptedNameHook&) = delete;
+    ScriptedNameHook& operator=(const ScriptedNameHook&) = delete;
+
+    /// Appends `times` copies of `answer` to the FIFO of (`sub`, side).
+    void push(const std::string& sub, bool held, const NameResult& answer, std::size_t times = 1) {
+        std::lock_guard lk(st->mu);
+        auto& side = (held ? st->held : st->fresh)[sub];
+        for (std::size_t i = 0; i < times; ++i)
+            side.script.push_back(answer);
+    }
+    /// What (`sub`, side) answers once its FIFO is empty (until replaced or cleared).
+    void set_default(const std::string& sub, bool held, NameResult answer) {
+        std::lock_guard lk(st->mu);
+        (held ? st->held : st->fresh)[sub].fallback = std::move(answer);
+    }
+    /// Drops every queued answer and every fallback (all subkeys, both sides). The `consumed`
+    /// counts are kept, so a case can still read them after it stopped the script.
+    void clear() {
+        std::lock_guard lk(st->mu);
+        for (auto* sides : {&st->fresh, &st->held}) {
+            for (auto& entry : *sides) {
+                entry.second.script.clear();
+                entry.second.fallback.reset();
+            }
+        }
+    }
+    [[nodiscard]] std::size_t consumed(const std::string& sub, bool held) const {
+        std::lock_guard lk(st->mu);
+        const auto& sides = held ? st->held : st->fresh;
+        const auto it = sides.find(sub);
+        return it == sides.end() ? 0 : it->second.consumed;
+    }
+    [[nodiscard]] std::size_t remaining(const std::string& sub, bool held) const {
+        std::lock_guard lk(st->mu);
+        const auto& sides = held ? st->held : st->fresh;
+        const auto it = sides.find(sub);
+        return it == sides.end() ? 0 : it->second.script.size();
+    }
+    [[nodiscard]] NameHookFn hook() const {
+        return [st = this->st](std::string_view sub, bool held) -> NameResult {
+            std::lock_guard lk(st->mu);
+            auto& sides = held ? st->held : st->fresh;
+            const auto it = sides.find(std::string(sub));
+            if (it == sides.end())
+                return std::nullopt;
+            Side& side = it->second;
+            if (!side.script.empty()) {
+                NameResult answer = std::move(side.script.front());
+                side.script.pop_front();
+                ++side.consumed;
+                return answer;
+            }
+            return side.fallback;
+        };
+    }
+};
+
+/// F2: a probe_hook keyed by subkey that throws for exactly the next N calls of that subkey and
+/// then passes (a throw before any OS call is a probe that produced no result: an undecided
+/// verification when the probe is one). `throw_next` ADDS to what is still owed, so a case can
+/// queue a second episode while the first is running. `calls` counts every call of the subkey
+/// (establishment, re-arm and verification probes alike).
+struct ScriptedProbeHook {
+    struct State {
+        std::mutex mu;
+        std::map<std::string, int> throws_left;
+        std::map<std::string, int> calls;
+    };
+    std::shared_ptr<State> st{std::make_shared<State>()};
+
+    ScriptedProbeHook() = default;
+    ScriptedProbeHook(const ScriptedProbeHook&) = delete;
+    ScriptedProbeHook& operator=(const ScriptedProbeHook&) = delete;
+
+    void throw_next(const std::string& sub, int n) {
+        std::lock_guard lk(st->mu);
+        st->throws_left[sub] += n;
+    }
+    [[nodiscard]] int calls(const std::string& sub) const {
+        std::lock_guard lk(st->mu);
+        const auto it = st->calls.find(sub);
+        return it == st->calls.end() ? 0 : it->second;
+    }
+    [[nodiscard]] std::function<void(std::string_view)> hook() const {
+        return [st = this->st](std::string_view sub) {
+            bool throw_now = false;
+            {
+                std::lock_guard lk(st->mu);
+                const std::string key(sub);
+                ++st->calls[key];
+                const auto it = st->throws_left.find(key);
+                if (it != st->throws_left.end() && it->second > 0) {
+                    --it->second;
+                    throw_now = true;
+                }
+            }
+            if (throw_now) // never under the lock: the unwind must not hold it
+                throw std::runtime_error("verification probe failed (scripted test hook)");
+        };
+    }
+};
+
+/// F3: the reason of the `n`th (0-based) Faulted event of watch `i` ("" when there is none).
+/// first_fault_reason() above returns the first event only, so a case that follows a first fault
+/// with a second, different one needs this.
+[[nodiscard]] std::string nth_fault_reason(RegVerifyHarness& h, std::size_t i, std::size_t n) {
+    const std::string key = spark_key(h.specs.at(i));
+    std::lock_guard lk(h.got.mu);
+    std::size_t seen = 0;
+    for (const auto& ev : h.got.events) {
+        if (ev.key != key || ev.kind != SparkEventKind::Faulted)
+            continue;
+        if (seen == n)
+            return ev.detail;
+        ++seen;
+    }
+    return {};
+}
+
+/// rename_controls with a backend retry wide enough that the Faulted state, and the counters a
+/// case reads the moment it sees the Faulted event, hold still while it asserts: the default
+/// 500 ms retry can commit on a loaded runner before the test thread has looked, and the
+/// verifications that then resume would move the very counters that prove "the fault came at
+/// exactly the Nth result". A case that needs the recovery waits for it (kDeafBound is 8 s).
+RegistryMechanismTestControls strike_controls(std::chrono::milliseconds verify) {
+    auto ctl = rename_controls(verify);
+    ctl.backend_retry_base = 2000ms;
+    return ctl;
+}
+
+/// The decided-result fence (Registry R2): called once a script of blind answers has been fully
+/// consumed AND resolved (a resolution counter such as verify_undecided reached the script's
+/// length), it returns when two MORE verifications have launched. A watch launches its next
+/// verification only after the previous one resolved, so the second launch proves that at least
+/// one verification after the script ran dry resolved, and with the script dry that resolution
+/// was decided. Counters are launch-time milestones, never resolution fences, so this is the
+/// only form of "a decided result happened" the cases use.
+[[nodiscard]] bool decided_result_after(RegVerifyHarness& h) {
+    const auto launched = h.counters().verify_launched;
+    return eventually([&] { return h.counters().verify_launched >= launched + 2; }, kDeafBound);
+}
+
+/// F11: the precondition probe of every deny case (the probe T2 of the R1 cases made inline): a
+/// KEY_NOTIFY open of `path` (relative to HKCU) must answer `expected`, else the case cannot make
+/// the claim it was written for. Skips by default and FAILS under
+/// YUZU_REQUIRE_WINDOWS_REGISTRY_TESTS (skip_or_fail_registry), and names the rc it saw.
+void require_notify_open_rc(const std::string& path, LONG expected, const std::string& what) {
+    RegKeyOwner probe;
+    const LONG rc = ::RegOpenKeyExA(HKEY_CURRENT_USER, path.c_str(), 0, KEY_NOTIFY, &probe.h);
+    if (rc != expected)
+        skip_or_fail_registry(what + ": the KEY_NOTIFY open of '" + path + "' returned " +
+                              std::to_string(rc) + ", the case needs " + std::to_string(expected));
+}
+/// The usual form: the open is refused (ERROR_ACCESS_DENIED). For an INHERITED deny, call it on
+/// the key the case CREATED below the denied one: a created target that does not answer 5 means
+/// the deny did not inherit and the case would be asserting the opposite outcome (R item 3).
+void require_deny_refuses_notify(const std::string& path, const std::string& what) {
+    require_notify_open_rc(path, ERROR_ACCESS_DENIED, what);
+}
+/// A deny ACE the token could not set is a missing privilege, not a result (the helper form of
+/// the check the R1 deny cases make inline).
+template <typename Scope> void require_deny_applied(const Scope& deny) {
+    if (!deny.applied)
+        skip_or_fail_registry(
+            "could not set a deny ACE on an HKCU key with this token (no user SID or no WRITE_DAC)");
+}
+
+/// DenyNotifyScope's INHERITING twin (DELTA TP-M6): the deny carries CONTAINER_INHERIT ("CI"), so
+/// a key created below `sub` while it stands inherits the KEY_NOTIFY deny and answers 5, which is
+/// the production shape of a protected ancestor (RESULTS R item 3, `X_inh`). DenyNotifyScope's own
+/// ACE has no inheritance flags (T:11304), so a target created below it carries a permissive
+/// ACL and opens. A key created below must be registered with adopt(): restore() gives each
+/// adopted key an explicit permissive DACL first (an inherited deny would otherwise outlive the
+/// scope on that key), then lifts the deny on `sub`. Declare it AFTER the rig and the harness.
+struct InheritableDenyNotifyScope {
+    std::string sub;
+    std::wstring sid;
+    bool applied{false};
+    std::vector<std::string> adopted;
+
+    explicit InheritableDenyNotifyScope(std::string subkey)
+        : sub(std::move(subkey)), sid(current_user_sid()) {
+        if (sid.empty())
+            return;
+        ScopedKey key(open_for_dac(sub));
+        if (!key)
+            return;
+        applied = apply_sddl(key.h, L"D:(D;CI;0x0010;;;" + sid + L")(A;CI;KA;;;" + sid + L")");
+    }
+    /// Registers a key (relative to HKCU) created below `sub` while the deny stood.
+    void adopt(const std::string& child_sub) { adopted.push_back(child_sub); }
+    void restore() {
+        for (const auto& child : adopted) {
+            if (ScopedKey key{open_for_dac(child)})
+                apply_sddl(key.h, L"D:(A;;KA;;;" + sid + L")");
+        }
+        adopted.clear();
+        if (!applied)
+            return;
+        if (ScopedKey key{open_for_dac(sub)})
+            apply_sddl(key.h, L"D:(A;;KA;;;" + sid + L")");
+        applied = false;
+    }
+    ~InheritableDenyNotifyScope() { restore(); }
+    InheritableDenyNotifyScope(const InheritableDenyNotifyScope&) = delete;
+    InheritableDenyNotifyScope& operator=(const InheritableDenyNotifyScope&) = delete;
+
+private:
+    [[nodiscard]] static HKEY open_for_dac(const std::string& path) {
+        HKEY raw = nullptr;
+        ::RegOpenKeyExA(HKEY_CURRENT_USER, path.c_str(), 0, WRITE_DAC | READ_CONTROL, &raw);
+        return raw; // null on failure; ScopedKey handles null harmlessly
+    }
+};
 
 // ── #7877 item 31 (R1): the process token and the real HKCU hive ─────────────────────────────
 //
@@ -18736,6 +19002,14 @@ struct SweeperFirst {
     // What the OS answered on the held key's object when the worker reached its query.
     CHECK(gate.st->witness_status.load() == kNtKeyDeleted);
     CHECK(c.verify_name_undecided == (sweeper_first ? 1u : 0u));
+    // #7877 item 32 (Registry R2), the positive control of the deleted excuse: the sweeper-first
+    // answer is a held "deleted" on a Target watch whose fresh result is ok, so deletion is the
+    // SOLE indecision and the result is excused once, never a strike. With the delete's own fire
+    // consumed first the verification is converted and never judged, so nothing is excused.
+    // Mutation pinned: the deleted answer striking (no excuse) -> verify_deleted_excused stays 0
+    // here; an excused result that still counted as a strike would show in the fault checks.
+    CHECK(c.verify_deleted_excused == (sweeper_first ? 1u : 0u));
+    CHECK(c.verify_strike_faults == 0);
     if (!sweeper_first) // the fire-converted verification was retried, not committed (C1)
         CHECK(c.commit_capture_retry >= 1u);
     CHECK(c.verify_name_lost == 0);
@@ -19039,46 +19313,66 @@ TEST_CASE("Registry spark (real mechanism): a parent renamed away and its path r
     h.engine.stop();
 }
 
-TEST_CASE("Registry spark (real mechanism): an undecidable verification neither faults the watch "
-          "nor stops verification (#5719 item 5)",
-          "[spark][mechanism][windows][5719]") {
+// #5719 item 5 pinned "an undecidable verification neither faults the watch nor stops
+// verification". #7877 item 32 (Registry R2) INVERTS that: the THIRD consecutive undecided
+// verification result faults the watch with its own reason (it is a visible fault, never a silent
+// "healthy"), and the ordinary retry recovers it. Three thrown probes are three results that
+// decided nothing (no result at all); the script then runs dry, so the retry's probe and every
+// later verification are decided. Red until c2 of #7877 (today the watch stays healthy).
+TEST_CASE("Registry spark (real mechanism): three consecutive undecidable verifications fault the "
+          "watch, the retry recovers it, and verification resumes (#5719 item 5, #7877 item 32)",
+          "[spark][mechanism][windows][5719][7877]") {
     RegRenameRig rig("deaf5719_undecided");
     REQUIRE(rig.ok);
-    struct HookState {
-        std::atomic<bool> fail{false};
-    };
-    auto st = std::make_shared<HookState>(); // captured by value: the worker is detached
+    ScriptedProbeHook probes; // before the harness: the hook runs on detached workers
     auto ctl = [&](std::chrono::milliseconds verify) {
-        auto c = rename_controls(verify);
-        c.probe_hook = [st](std::string_view) {
-            if (st->fail.load(std::memory_order_acquire))
-                throw std::runtime_error("verification probe failed (test hook)");
-        };
+        auto c = strike_controls(verify);
+        c.probe_hook = probes.hook();
         return c;
     };
     RegVerifyHarness h({rig.child}, ctl(60s));
-    st->fail.store(true, std::memory_order_release);
+    probes.throw_next(rig.child, 3);
     h.apply(ctl(20ms));
-    REQUIRE(eventually([&] { return h.counters().verify_undecided >= 3; }, kDeafBound));
-    bool steady = true;
+    REQUIRE(eventually([&] { return faulted_events(h) >= 1; }, kDeafBound));
+    // Mutation pinned: the threshold made huge (or the strike gate removed) -> no Faulted event.
+    CHECK(first_fault_reason(h) == kRegReasonUnverifiable);
+    // The fault is at the THIRD result, not before: exactly three results decided nothing, and
+    // the strike transition is counted once. Mutation pinned: threshold 2 -> verify_undecided == 2.
+    CHECK(h.counters().verify_undecided == 3);
+    CHECK(h.counters().verify_strike_faults == 1);
+    CHECK(h.counters().verify_lost == 0);
+    CHECK(h.counters().verify_name_lost == 0);
+
+    // The old 300 ms steady-state window, inverted: no verification can run while the watch is
+    // Deferred, so it stays visibly faulted until the retry (2 s here) and the counter holds.
+    bool faulted_throughout = true;
     const auto until = std::chrono::steady_clock::now() + 300ms;
     while (std::chrono::steady_clock::now() < until) {
-        if (h.engine.stats().armed_faulted != 0 || !h.all_notification())
-            steady = false;
+        if (h.engine.stats().armed_faulted != 1)
+            faulted_throughout = false;
         std::this_thread::sleep_for(5ms);
     }
-    CHECK(steady); // undecided is not a verdict: no fault, coverage kept
-    CHECK(h.counters().verify_lost == 0);
+    CHECK(faulted_throughout);
+    CHECK(h.counters().verify_undecided == 3);
 
-    // Verification resumes once the hook stops throwing: the counter stops growing and a real
-    // loss is then decided and reported.
-    st->fail.store(false, std::memory_order_release);
-    std::this_thread::sleep_for(100ms); // let a verification already in flight finish
-    const auto undecided = h.counters().verify_undecided;
-    std::this_thread::sleep_for(200ms);
-    CHECK(h.counters().verify_undecided == undecided);
+    // The retry commits (the script ran dry before it) and the watch recovers; the verifications
+    // that resume are decided, so the counter stops at 3 and nothing faults again.
+    REQUIRE(eventually(
+        [&] {
+            return recovered_events(h) >= 1 && h.all_notification() &&
+                   h.engine.stats().armed_faulted == 0;
+        },
+        kDeafBound));
+    CHECK(stays_healthy(h, 300ms));
+    CHECK(h.counters().verify_undecided == 3);
+    CHECK(faulted_events(h) == 1);
+
+    // A real loss is still decided and reported (the path verdict, with its own reason). The
+    // number of Faulted events before it is not asserted; the one after the baseline is.
+    const auto faults0 = faulted_events(h);
     REQUIRE(rig.rename_parent() == ERROR_SUCCESS);
-    CHECK(eventually([&] { return h.engine.stats().armed_faulted == 1; }, kDeafBound));
+    CHECK(eventually([&] { return faulted_events(h) > faults0; }, kDeafBound));
+    CHECK(nth_fault_reason(h, 0, faults0) == kRegReasonPathLost);
     h.engine.stop();
 }
 
@@ -19488,43 +19782,51 @@ TEST_CASE("Registry spark (real mechanism): a watch that recorded no name is cov
     h.engine.stop();
 }
 
-// T8 (b, c, d): a name query that cannot be answered is UNDECIDED by name, on either side:
-// STATUS_KEY_DELETED (the delete's own fire converges it, so it must never fault), a generic
-// failure, access denied. The PATH verdict still decides (the path resolved), so
-// `verify_undecided` stays 0; only `verify_name_undecided` counts. A name past the 64 KiB cap
-// (raw 0x80000005) is NOT in this list since the governance fix: it is a proven mismatch when
-// the other side is readable, and has its own case ("a name past the cap").
-TEST_CASE("Registry spark (real mechanism): a name query that cannot be answered is undecided by "
-          "name, never a fault (#7877 item 31)",
+// T8 (b, c, d) pinned "a name query that cannot be answered is undecided by name, never a
+// fault". #7877 item 32 (Registry R2) INVERTS that: such an answer is a strike, and the third
+// consecutive strike faults the watch with the strike reason. ONE cell is different: a HELD key
+// that answers "deleted" is excused ONCE per installed handle (the delete's own notify is already
+// in flight, so the answer is a race and not yet a verdict; verify_deleted_excused counts it), so
+// it faults at the FOURTH answer. The PATH verdict still decides (the path resolved), so
+// verify_undecided stays 0 and only the name counters move. The script is exactly as long as the
+// fault needs, so a fault at a different result is visible as a different consumed count, and
+// the 2 s retry keeps the counters still while they are read. Red until c2 of #7877.
+TEST_CASE("Registry spark (real mechanism): a name query that cannot be answered strikes and the "
+          "third strike faults the watch, a deleted held key faulting at the fourth "
+          "(#7877 item 31, #7877 item 32)",
           "[spark][mechanism][windows][5719][7877]") {
     const long status = GENERATE(as<long>{}, kNtKeyDeleted, kNtUnsuccessful, kNtAccessDenied);
     const bool on_held = GENERATE(true, false);
+    const bool excused_once = status == kNtKeyDeleted && on_held;
+    const std::size_t answers = excused_once ? 4 : 3;
     INFO("injected NTSTATUS " << static_cast<unsigned long>(static_cast<std::uint32_t>(status))
-                              << " on the " << (on_held ? "held" : "fresh") << " query");
+                              << " on the " << (on_held ? "held" : "fresh") << " query, fault expected at result "
+                              << answers);
     RegRenameRig rig("name_undecided");
     REQUIRE(rig.ok);
-    auto st = std::make_shared<NameInject>();
+    ScriptedNameHook names;
     auto ctl = [&](std::chrono::milliseconds verify) {
-        auto c = rename_controls(verify);
-        c.name_hook = inject_hook(st);
+        auto c = strike_controls(verify);
+        c.name_hook = names.hook();
         return c;
     };
     RegVerifyHarness h({rig.child}, ctl(60s));
-    const NameResult failure{std::in_place, status, std::wstring{}};
-    if (on_held)
-        st->set(std::nullopt, failure);
-    else
-        st->set(failure, std::nullopt);
+    names.push(rig.child, on_held, nt_status(status), answers);
     h.apply(ctl(20ms));
-    REQUIRE(eventually([&] { return h.counters().verify_name_undecided >= 3; }, kDeafBound));
-    CHECK((on_held ? st->held_calls : st->fresh_calls).load() >= 3); // the injection was reached
-    CHECK(stays_healthy(h, 300ms));
+    REQUIRE(eventually([&] { return faulted_events(h) >= 1; }, kDeafBound));
+    CHECK(first_fault_reason(h) == kRegReasonUnverifiable);
+    // The fault came at exactly the answer the rule names (not before, and not at all if the
+    // threshold or the deleted excuse is wrong: the script runs dry and the next result decides).
+    // Mutations pinned: no excuse -> deleted faults at the third; unlimited excuse -> it never
+    // faults; threshold huge -> nothing faults.
+    CHECK(names.consumed(rig.child, on_held) == answers);
+    CHECK(h.counters().verify_strike_faults == 1);
+    CHECK(h.counters().verify_deleted_excused == (excused_once ? 1u : 0u));
     CHECK(h.counters().verify_name_lost == 0);
     CHECK(h.counters().verify_lost == 0);
-    CHECK(h.counters().verify_undecided == 0);
-    CHECK(faulted_events(h) == 0);
-    st->clear();
-    CHECK(write_fires(h, rig, 1));
+    CHECK(h.counters().verify_undecided == 0); // the path decided at every result
+    CHECK(faulted_events(h) == 1);
+    names.clear();
     h.engine.stop();
 }
 
@@ -19597,48 +19899,58 @@ TEST_CASE("Registry spark (real mechanism): a fresh key whose name differs from 
 }
 
 // T12: DuplicateHandle of the held key fails (the seam makes the sweeper treat it as failed
-// for every verification it stages). The PATH check still runs, the name check is undecided
-// (counted, never a fault) and nothing is skipped. When the duplicate works again the name
-// check is back: a rename-plus-recreate is then caught.
+// for every verification it stages). The PATH check still runs and the name check is undecided
+// (counted). R1 left it at that, never a fault; #7877 item 32 (Registry R2) makes it a strike
+// like any other: the THIRD such result faults the watch, with the duplicate's own warn (the
+// generic "could not decide" warn stays suppressed for it, as before). When the duplicate works
+// again the retry recovers the watch and the name check is back: a rename-plus-recreate is
+// then caught, with its own reason. Red until c2 of #7877 (today the watch never faults).
 TEST_CASE("Registry spark (real mechanism): a failed DuplicateHandle leaves the path check "
-          "running and the name check undecided, never a fault (#7877 item 31)",
+          "running, and the third such result faults the watch with the duplicate's own warn "
+          "(#7877 item 31, #7877 item 32)",
           "[spark][mechanism][windows][5719][7877]") {
     RegRenameRig rig("name_dupfail");
     REQUIRE(rig.ok);
     auto ctl = [&](std::chrono::milliseconds verify, bool fail_duplicate) {
-        auto c = rename_controls(verify);
+        auto c = strike_controls(verify);
         c.verify_fail_duplicate = fail_duplicate;
         return c;
     };
     RegVerifyHarness h({rig.child}, ctl(60s, false));
     h.apply(ctl(20ms, true));
-    REQUIRE(eventually(
-        [&] {
-            const auto d = h.counters();
-            return d.verify_launched >= 3 && d.verify_dup_failed >= 3 &&
-                   d.verify_name_undecided >= 3;
-        },
-        kDeafBound));
-    CHECK(stays_healthy(h, 300ms));
-    CHECK(h.counters().verify_name_lost == 0);
-    CHECK(h.counters().verify_lost == 0);
-    CHECK(h.counters().verify_undecided == 0);
-    CHECK(faulted_events(h) == 0);
+    REQUIRE(eventually([&] { return faulted_events(h) >= 1; }, kDeafBound));
+    // Mutation pinned: the strike gate removed -> no fault (the R1 behaviour).
+    CHECK(first_fault_reason(h) == kRegReasonUnverifiable);
+    {
+        // Exactly three verifications were staged, failed their duplicate and resolved blind: the
+        // fault is at the third, and the Deferred watch stages no fourth (the 2 s retry holds).
+        const auto d = h.counters();
+        CHECK(d.verify_dup_failed == 3);
+        CHECK(d.verify_name_undecided == 3);
+        CHECK(d.verify_strike_faults == 1);
+        CHECK(d.verify_name_lost == 0);
+        CHECK(d.verify_lost == 0);
+        CHECK(d.verify_undecided == 0); // the path decided at every result
+    }
     // The failed duplicate warns ONCE with its own text (kind DupFailed), however many
     // verifications failed; the generic "could not decide" warn is SUPPRESSED for it (the
-    // duplicate already reported), though every one of those verifications was name-undecided.
+    // duplicate already reported), the strike fault included.
     CHECK(eventually([&] { return h.counters().warns_claimed_dup_failed >= 1; }, kDeafBound));
     CHECK(h.counters().warns_claimed_dup_failed == 1);
     CHECK(h.counters().warns_claimed_undecided == 0);
 
-    // The duplicate works again: the failure counters stop growing ...
+    // The duplicate works again: the retry recovers the watch, and the failure counters stop
+    // growing once it has.
     h.apply(ctl(20ms, false));
+    REQUIRE(eventually([&] { return h.all_notification() && h.engine.stats().armed_faulted == 0; },
+                       kDeafBound * 2));
     std::this_thread::sleep_for(100ms); // a verification already staged finishes
     const auto failed = h.counters().verify_dup_failed;
     const auto undecided = h.counters().verify_name_undecided;
     std::this_thread::sleep_for(200ms);
     CHECK(h.counters().verify_dup_failed == failed);
     CHECK(h.counters().verify_name_undecided == undecided);
+    CHECK(faulted_events(h) == 1);
     // ... and the name check catches a rename-plus-recreate again. The rename and the
     // re-creation are two calls, so for about 0.4 ms between them the path genuinely names
     // nothing, and a verification whose open lands there is rightly judged by the PATH verdict
@@ -19649,14 +19961,16 @@ TEST_CASE("Registry spark (real mechanism): a failed DuplicateHandle leaves the 
     // 28 of 40 runs with a random delay (rig, 2026-11-25).
     // So verification is held off (60 s) across the two calls and then released, which is the
     // order the other rename cases use; the by-name verdict is what is then decided, and its
-    // reason is asserted exactly.
+    // reason is asserted exactly. The Faulted event is read past the baseline: how many events
+    // came before it is not asserted.
     h.apply(ctl(60s, false));
     std::this_thread::sleep_for(100ms); // a verification already staged finishes
+    const auto faults0 = faulted_events(h);
     REQUIRE(rig.rename_parent() == ERROR_SUCCESS);
     REQUIRE(rig.create_child());
     h.apply(ctl(20ms, false));
-    CHECK(eventually([&] { return faulted_events(h) >= 1; }, kDeafBound));
-    CHECK(first_fault_reason(h) == kRegReasonMoved);
+    CHECK(eventually([&] { return faulted_events(h) > faults0; }, kDeafBound));
+    CHECK(nth_fault_reason(h, 0, faults0) == kRegReasonMoved);
     CHECK(h.counters().verify_name_lost >= 1);
     CHECK(h.counters().verify_lost == 0); // the path resolved at every verification
     h.engine.stop();
@@ -20077,15 +20391,15 @@ TEST_CASE("Registry spark (real mechanism): a key deleted and re-created while i
 }
 
 TEST_CASE("Registry spark (real mechanism): a key deleted while its verification is in flight, "
-          "the sweeper judging first, is a name-undecided answer and never a fault "
-          "(#7877 item 31, delete race)",
+          "the sweeper judging first, is a name-undecided answer, excused once, never a fault "
+          "(#7877 item 31, delete race; #7877 item 32)",
           "[spark][mechanism][windows][5719][7877]") {
     run_sweeper_first_race(/*recreate=*/false);
 }
 
 TEST_CASE("Registry spark (real mechanism): a key deleted and re-created while its "
-          "verification is in flight, the sweeper judging first, is a name-undecided answer "
-          "and never a fault (#7877 item 31, delete race)",
+          "verification is in flight, the sweeper judging first, is a name-undecided answer, "
+          "excused once, never a fault (#7877 item 31, delete race; #7877 item 32)",
           "[spark][mechanism][windows][5719][7877]") {
     run_sweeper_first_race(/*recreate=*/true);
 }
@@ -20253,9 +20567,10 @@ TEST_CASE("Registry spark (real mechanism): a watched key whose canonical name i
 // the fresh side through name_hook. Held side with a recorded commit-time name: that name fit,
 // the held one does not, so they differ (key moved). Fresh side with a readable held name:
 // the path names a different key (re-pointed). Held side with NO recorded name: nothing to
-// compare against, so undecided, never a fault.
+// compare against, so undecided: a strike (#7877 item 32, Registry R2). Two such answers are
+// no fault and a decided result resets the streak; the third consecutive one faults.
 TEST_CASE("Registry spark (real mechanism): a name past the 64 KiB cap is a proven mismatch "
-          "against a readable name and undecided against none (#7877 item 31, cap)",
+          "against a readable name and a strike against none (#7877 item 31, cap; #7877 item 32)",
           "[spark][mechanism][windows][5719][7877]") {
     const int mode = GENERATE(0, 1, 2); // 0: held side, name recorded; 1: fresh side; 2: held, none
     INFO("mode " << mode << (mode == 0   ? " (held overflow, commit-time name recorded)"
@@ -20263,36 +20578,52 @@ TEST_CASE("Registry spark (real mechanism): a name past the 64 KiB cap is a prov
                                          : " (held overflow, no commit-time name)"));
     RegRenameRig rig("name_cap");
     REQUIRE(rig.ok);
-    auto st = std::make_shared<NameInject>();
-    const NameResult overflow{std::in_place, kNtBufferOverflow, std::wstring{}};
+    ScriptedNameHook names;
+    const NameResult overflow = nt_status(kNtBufferOverflow);
     if (mode == 2) // the establishment's fresh read fails, so no name is recorded
-        st->set(NameResult{std::in_place, kNtUnsuccessful, std::wstring{}}, std::nullopt);
+        names.set_default(rig.child, /*held=*/false, nt_status(kNtUnsuccessful));
     auto ctl = [&](std::chrono::milliseconds verify) {
-        auto c = rename_controls(verify);
-        c.name_hook = inject_hook(st);
+        auto c = strike_controls(verify);
+        c.name_hook = names.hook();
         return c;
     };
     RegVerifyHarness h({rig.child}, ctl(60s));
     if (mode == 2)
         REQUIRE(h.counters().commit_name_missing >= 1);
-    if (mode == 1)
-        st->set(overflow, std::nullopt);
-    else
-        st->set(std::nullopt, overflow);
-    h.apply(ctl(20ms));
-    if (mode == 2) {
-        REQUIRE(eventually([&] { return h.counters().verify_name_undecided >= 3; }, kDeafBound));
-        CHECK(stays_healthy(h, 300ms));
-        CHECK(h.counters().verify_name_lost == 0);
-        CHECK(faulted_events(h) == 0);
+    if (mode == 1) {
+        names.set_default(rig.child, /*held=*/false, overflow);
     } else {
+        names.set_default(rig.child, /*held=*/false, NameResult{}); // later fresh reads are real
+        if (mode == 0)
+            names.set_default(rig.child, /*held=*/true, overflow);
+    }
+    if (mode == 2) {
+        // Episode 1: two overflow answers are two strikes and no fault, and the decided result
+        // after them (the script is dry, the names are real, the held compare is off for a watch
+        // with no recorded name) resets the streak. Mutation pinned: threshold 2 -> a fault here.
+        names.push(rig.child, /*held=*/true, overflow, 2);
+        h.apply(ctl(20ms));
+        REQUIRE(eventually([&] { return h.counters().verify_name_undecided >= 2; }, kDeafBound));
+        REQUIRE(decided_result_after(h));
+        CHECK(h.counters().verify_name_undecided == 2);
+        CHECK(h.counters().verify_strike_faults == 0);
+        CHECK(faulted_events(h) == 0);
+        // Episode 2: three in a row fault. The script runs dry at the third, before the retry.
+        names.push(rig.child, /*held=*/true, overflow, 3);
+        REQUIRE(eventually([&] { return faulted_events(h) >= 1; }, kDeafBound));
+        CHECK(first_fault_reason(h) == kRegReasonUnverifiable);
+        CHECK(h.counters().verify_name_undecided == 5);
+        CHECK(h.counters().verify_strike_faults == 1);
+        CHECK(h.counters().verify_name_lost == 0);
+    } else {
+        h.apply(ctl(20ms));
         CHECK(eventually([&] { return faulted_events(h) >= 1; }, kDeafBound));
         CHECK(first_fault_reason(h) == (mode == 0 ? kRegReasonMoved : kRegReasonRepointed));
         CHECK(h.counters().verify_name_lost >= 1);
         CHECK(h.counters().verify_name_undecided == 0);
         CHECK(h.counters().verify_lost == 0);
     }
-    st->clear(); // before any retry commits (500 ms): later captures are real
+    names.clear(); // before any retry commits (2 s): later captures are real
     h.engine.stop();
 }
 
@@ -20483,44 +20814,69 @@ TEST_CASE("Registry spark (real mechanism): the verification's duplicate handle 
 }
 
 // B4, the per-watch warns, observed through the test-only `warns_claimed_*` counters. A blind
-// watch (its held name unreadable, so the check cannot decide) warns ONCE however many
-// verifications run blind; a verification that decides re-arms the warn, so the NEXT blind
-// episode warns again.
-TEST_CASE("Registry spark (real mechanism): a blind watch warns once per blind episode and a "
-          "deciding verification re-arms the warn (#7877 item 31, warns)",
+// watch (its held name unreadable, so the check cannot decide) warns ONCE per blind episode
+// however many verifications run blind; a verification that decides re-arms the warn, so the
+// NEXT blind episode warns again. #7877 item 32 (Registry R2) adds the end of an episode that
+// never decides: the third consecutive blind result faults the watch (the strike stages no
+// second warn: the episode already warned), and a commit re-arms the warn too, so the blind
+// result that follows the retry's commit warns again. Three episodes: two blind results
+// (warn 1), a deciding result, one blind result (warn 2), a deciding result, then three blind
+// results (warn 3 at the first, the fault at the third). The held default then stays blind
+// through the retry's commit, so the first post-commit blind result is warn 4. Red until c2.
+TEST_CASE("Registry spark (real mechanism): a blind watch warns once per blind episode, a "
+          "deciding verification or a commit re-arms the warn, and the third blind result "
+          "faults it (#7877 item 31, warns; #7877 item 32)",
           "[spark][mechanism][windows][5719][7877]") {
     RegRenameRig rig("name_warn_blind");
     REQUIRE(rig.ok);
-    auto st = std::make_shared<NameInject>();
+    ScriptedNameHook names;
     auto ctl = [&](std::chrono::milliseconds verify) {
         auto c = rename_controls(verify);
-        c.name_hook = inject_hook(st);
+        c.backend_retry_base = 1000ms; // the warn counts below are read before the retry commits
+        c.name_hook = names.hook();
         return c;
     };
-    const NameResult unreadable{std::in_place, kNtUnsuccessful, std::wstring{}};
+    const NameResult blind = nt_status(kNtUnsuccessful);
     RegVerifyHarness h({rig.child}, ctl(60s));
-    st->set(std::nullopt, unreadable);
+
+    // Episode 1: two blind results, one warn, no fault; the script then runs dry and the next
+    // results decide (equal names), which re-arms the warn.
+    names.push(rig.child, /*held=*/true, blind, 2);
     h.apply(ctl(20ms));
-    REQUIRE(eventually([&] { return h.counters().verify_name_undecided >= 5; }, kDeafBound));
+    REQUIRE(eventually([&] { return h.counters().verify_name_undecided >= 2; }, kDeafBound));
     REQUIRE(eventually([&] { return h.counters().warns_claimed_undecided >= 1; }, kDeafBound));
-    std::this_thread::sleep_for(150ms);
-    CHECK(h.counters().warns_claimed_undecided == 1); // five blind verifications, one warn
-    CHECK(faulted_events(h) == 0);                   // blind is never a fault in R1
+    REQUIRE(decided_result_after(h));
+    CHECK(h.counters().verify_name_undecided == 2);
+    CHECK(h.counters().warns_claimed_undecided == 1); // two blind verifications, one warn
+    CHECK(faulted_events(h) == 0); // mutation pinned: threshold 2 -> a fault here
 
-    st->clear(); // the next verification decides: equal names, which re-arms the warn
-    const auto launched1 = h.counters().verify_launched;
-    REQUIRE(eventually([&] { return h.counters().verify_launched >= launched1 + 3; }, kDeafBound));
-    const auto undecided1 = h.counters().verify_name_undecided;
-    std::this_thread::sleep_for(100ms);
-    CHECK(h.counters().verify_name_undecided == undecided1); // decided verifications: no growth
-
-    st->set(std::nullopt, unreadable); // a second blind episode
+    // Episode 2: one blind result warns again, and a deciding result follows.
+    names.push(rig.child, /*held=*/true, blind, 1);
     REQUIRE(eventually([&] { return h.counters().warns_claimed_undecided >= 2; }, kDeafBound));
-    std::this_thread::sleep_for(150ms);
+    REQUIRE(decided_result_after(h));
+    CHECK(h.counters().verify_name_undecided == 3);
     CHECK(h.counters().warns_claimed_undecided == 2);
+    CHECK(faulted_events(h) == 0);
+
+    // Episode 3: three blind results (warn 3 at the first, the fault at the third), and the
+    // held default stays blind afterwards.
+    names.push(rig.child, /*held=*/true, blind, 3);
+    names.set_default(rig.child, /*held=*/true, blind);
+    REQUIRE(eventually([&] { return h.counters().warns_claimed_undecided >= 3; }, kDeafBound));
+    REQUIRE(eventually([&] { return faulted_events(h) >= 1; }, kDeafBound));
+    CHECK(first_fault_reason(h) == kRegReasonUnverifiable);
+    CHECK(h.counters().verify_name_undecided == 6);
+    CHECK(h.counters().verify_strike_faults == 1);
+    CHECK(h.counters().warns_claimed_undecided == 3); // the strike staged no warn of its own
+
+    // The retry commits (1 s) and the first blind result after the commit warns again.
+    // Mutation pinned: undecided_warned not reset in commit_locked -> this stays 3.
+    REQUIRE(eventually([&] { return h.counters().warns_claimed_undecided >= 4; }, kDeafBound * 2));
+    names.clear(); // the next verification decides; no further blind episode
+    std::this_thread::sleep_for(150ms);
+    CHECK(h.counters().warns_claimed_undecided == 4);
     CHECK(h.counters().warns_claimed_name_missing == 0);
     CHECK(h.counters().warns_claimed_dup_failed == 0);
-    st->clear();
     h.engine.stop();
 }
 
@@ -20673,37 +21029,52 @@ TEST_CASE("Registry spark (real mechanism): a held name that differs only in cas
     h.engine.stop();
 }
 
-// B7 (iii) and UP-1's family: a held name that cannot be read hides a real rename-and-recreate
-// for as long as it stays unreadable, because neither compare has two readable names to
-// compare. R1 does NOT close this (Dave, no independent adjudicator, 2026-11-26: closed by R2
-// item 32, which turns repeated undecided into a visible fault); it makes it visible (a counter
-// and a warn) and this case pins the behaviour: the rename is NOT reported while the held
-// name is unreadable, and IS reported by the first verification that can read it.
-TEST_CASE("Registry spark (real mechanism): an unreadable held name hides a rename until a "
-          "verification can read it, a documented residual (#7877 item 31)",
+// B7 (iii) and UP-1's family: a held name that cannot be read hid a real rename-and-recreate for
+// as long as it stayed unreadable, because neither compare had two readable names to compare.
+// R1 made that visible (a counter and a warn) and this case pinned the behaviour. #7877 item 32
+// (Registry R2) CLOSES it: the third consecutive undecided result faults the watch, and the
+// ordinary retry re-opens the path onto the NEW key, so the rename is no longer hidden. The
+// held-name script is three blind answers and then real reads, so after the retry the check
+// decides again. Red until c2 of #7877 (today the watch reads healthy while it is deaf).
+TEST_CASE("Registry spark (real mechanism): an unreadable held name no longer hides a rename: the "
+          "third blind result faults the watch and the retry recovers onto the new key "
+          "(#7877 item 31, #7877 item 32)",
           "[spark][mechanism][windows][5719][7877]") {
     RegRenameRig rig("name_hiddenrename");
     REQUIRE(rig.ok);
-    auto st = std::make_shared<NameInject>();
+    ScriptedNameHook names;
     auto ctl = [&](std::chrono::milliseconds verify) {
-        auto c = rename_controls(verify);
-        c.name_hook = inject_hook(st);
+        auto c = strike_controls(verify);
+        c.name_hook = names.hook();
         return c;
     };
     RegVerifyHarness h({rig.child}, ctl(60s));
-    st->set(std::nullopt, NameResult{std::in_place, kNtUnsuccessful, std::wstring{}});
+    names.push(rig.child, /*held=*/true, nt_status(kNtUnsuccessful), 3);
+    const auto fired0 = h.fired();
+    const auto rsyn0 = h.counters().synthetic_fires;
     REQUIRE(rig.rename_parent() == ERROR_SUCCESS);
     REQUIRE(rig.create_child());
     h.apply(ctl(20ms));
-    REQUIRE(eventually([&] { return h.counters().verify_name_undecided >= 3; }, kDeafBound));
-    CHECK(stays_healthy(h, 300ms)); // the watch reads healthy while it is deaf on the renamed tree
+    REQUIRE(eventually([&] { return faulted_events(h) >= 1; }, kDeafBound));
+    // Mutation pinned: the strike gate removed -> no fault, as before R2.
+    CHECK(first_fault_reason(h) == kRegReasonUnverifiable);
+    CHECK(names.consumed(rig.child, /*held=*/true) == 3); // the fault came at the THIRD answer
+    CHECK(h.counters().verify_name_undecided == 3);
     CHECK(h.counters().verify_name_lost == 0);
-    CHECK(faulted_events(h) == 0);
-    CHECK(h.counters().warns_claimed_undecided == 1); // visible, once
+    CHECK(h.counters().verify_strike_faults == 1);
+    CHECK(eventually([&] { return h.counters().warns_claimed_undecided >= 1; }, kDeafBound));
+    CHECK(h.counters().warns_claimed_undecided == 1); // visible, once: the strike adds no second
 
-    st->clear(); // the held name is readable again: the first verification that decides reports it
-    CHECK(eventually([&] { return faulted_events(h) >= 1; }, kDeafBound));
-    CHECK(first_fault_reason(h) == kRegReasonMoved);
+    // Recovery onto the NEW key: the retry opens the path afresh, the held name reads for real
+    // again, and a write there fires.
+    REQUIRE(eventually([&] { return h.settled(fired0, rsyn0); }, kDeafBound));
+    CHECK(eventually([&] { return recovered_events(h) >= 1; }, kDeafBound));
+    const auto recorded = registry_committed_name_for_test(*h.raw, spark_key(h.specs[0]));
+    REQUIRE(recorded.has_value());
+    CHECK(name_names_key(*recorded, rig.child));
+    CHECK(lower_name(*recorded).find(L"_renamed") == std::wstring::npos);
+    CHECK(write_fires(h, rig, 1));
+    CHECK(faulted_events(h) == 1);
     h.engine.stop();
 }
 
@@ -21149,35 +21520,362 @@ TEST_CASE("Registry spark (real mechanism): the blind-watch warn names its cause
           std::wstring::npos);
 }
 
-TEST_CASE("Registry spark (real mechanism): two blind watches each warn once, independently "
-          "(#7877 item 31, warns)",
+// Two blind watches, each with its own streak (#7877 item 32, Registry R2): watch 0 answers two
+// blind results and then decides, watch 1 answers three. Exactly watch 1 faults (the third
+// result), and each watch warns once, independently, whatever the other did. Red until c2.
+TEST_CASE("Registry spark (real mechanism): two blind watches each warn once and only the one "
+          "with three blind results faults (#7877 item 31, warns; #7877 item 32)",
           "[spark][mechanism][windows][5719][7877]") {
     RegRenameRig a("name_warn2_a");
     RegRenameRig b("name_warn2_b");
     REQUIRE(a.ok);
     REQUIRE(b.ok);
-    auto st = std::make_shared<NameInject>(); // answers both watches: both are blind
+    ScriptedNameHook names; // per key: the held answers of watch 0 and watch 1 differ
     auto ctl = [&](std::chrono::milliseconds verify) {
-        auto c = rename_controls(verify);
-        c.name_hook = inject_hook(st);
+        auto c = strike_controls(verify);
+        c.name_hook = names.hook();
         return c;
     };
     RegVerifyHarness h({a.child, b.child}, ctl(60s));
-    st->set(std::nullopt, NameResult{std::in_place, kNtUnsuccessful, std::wstring{}});
+    const NameResult blind = nt_status(kNtUnsuccessful);
+    names.push(a.child, /*held=*/true, blind, 2);
+    names.push(b.child, /*held=*/true, blind, 3);
     h.apply(ctl(20ms));
-    REQUIRE(eventually([&] { return h.counters().verify_name_undecided >= 8; }, kDeafBound));
+    REQUIRE(eventually([&] { return faulted_events(h, 1) >= 1; }, kDeafBound));
+    CHECK(first_fault_reason(h, 1) == kRegReasonUnverifiable);
+    REQUIRE(eventually([&] { return h.counters().verify_name_undecided >= 5; }, kDeafBound));
     CHECK(eventually([&] { return h.counters().warns_claimed_undecided >= 2; }, kDeafBound));
-    std::this_thread::sleep_for(150ms); // negative: eight blind verifications, two warns
+    std::this_thread::sleep_for(150ms); // negative: five blind verifications, two warns
     CHECK(h.counters().warns_claimed_undecided == 2);
+    CHECK(h.counters().verify_name_undecided == 5);
+    CHECK(h.counters().verify_strike_faults == 1);
+    // Watch 0 saw two blind results and then decided: no fault, still covered. Mutation pinned:
+    // a mechanism-wide streak, or threshold 2 -> watch 0 faults too.
     CHECK(faulted_events(h, 0) == 0);
-    CHECK(faulted_events(h, 1) == 0);
-    st->clear();
+    CHECK(deaf_coverage(h.engine, h.subs.at(0)) == SparkCoverage::Notification);
+    names.clear();
     h.engine.stop();
 }
+
 // Not covered, a recorded gap: the claim of a staged warn for a RETIRED watch (the flag of a
 // watch that no longer exists, or of a new watch at a reused address, is never taken: claim_warn
 // compares the pointer AND the watch's serial). Reaching it needs a watch retired between the
 // staging of a line and its log call, inside one sweeper pass; no seam parks the sweeper there.
 // The code is reviewed, not tested.
+
+// ── #7877 item 32 (Registry R2): the strike rule, case by case ───────────────────────────────
+//
+// A verification that cannot decide is a STRIKE; the THIRD consecutive strike faults the watch
+// with kRegReasonUnverifiable. A decided result and a commit both reset the streak. A held key
+// that answers "deleted" is excused ONCE per installed handle where it is the sole indecision
+// (a commit replenishes the excuse). Every case here is red until commit c2 of #7877 (today an
+// undecided verification never faults) and runs the real mechanism on the rig. The mutation each
+// case pins is written beside the assertion that catches it. Hook state is owned by
+// shared_ptr-held fixtures (ScriptedNameHook, ScriptedProbeHook) declared before the harness, so
+// the detached workers never call into a destroyed stack local. The 2 s retry of
+// strike_controls() keeps the Faulted state, and the counters read at it, still.
+//
+// Decided-result fence (N1, N1b, N3c): a counter is a launch-time milestone, never a resolution
+// fence, so "a decided result happened" is proven by decided_result_after(): two further
+// verification launches after the scripted answers were consumed and resolved.
+
+TEST_CASE("Registry spark (real mechanism): two undecided results then a decided one reset the "
+          "strike streak (#7877 item 32)",
+          "[spark][mechanism][windows][5719][7877]") {
+    RegRenameRig rig("strike_reset");
+    REQUIRE(rig.ok);
+    ScriptedProbeHook probes; // before the harness: the hook runs on detached workers
+    auto ctl = [&](std::chrono::milliseconds verify) {
+        auto c = strike_controls(verify);
+        c.probe_hook = probes.hook();
+        return c;
+    };
+    RegVerifyHarness h({rig.child}, ctl(60s));
+
+    // Episode 1: two thrown probes are two undecided results; the next verifications decide.
+    probes.throw_next(rig.child, 2);
+    h.apply(ctl(20ms));
+    REQUIRE(eventually([&] { return h.counters().verify_undecided >= 2; }, kDeafBound));
+    REQUIRE(decided_result_after(h));
+    CHECK(h.counters().verify_undecided == 2);
+    CHECK(h.counters().verify_strike_faults == 0);
+    CHECK(faulted_events(h) == 0); // mutation pinned: threshold 2 -> a fault here
+
+    // Episode 2: three more. Faults at the THIRD of this episode (verify_undecided 5), never at
+    // its first (verify_undecided 3), which is where a streak that the decided result did not
+    // reset would fault. Mutation pinned: the decided-row reset removed.
+    probes.throw_next(rig.child, 3);
+    REQUIRE(eventually([&] { return faulted_events(h) >= 1; }, kDeafBound));
+    CHECK(first_fault_reason(h) == kRegReasonUnverifiable);
+    CHECK(h.counters().verify_undecided == 5);
+    CHECK(h.counters().verify_strike_faults == 1);
+    CHECK(faulted_events(h) == 1);
+    h.engine.stop();
+}
+
+// A commit between two strikes resets the streak (commit_locked), as a decided result does.
+// Setup, deterministic: the held-name hook is blind for every read, and the THIRD verification
+// is parked at its held-name query (NameHookGate; the park is armed from the hook itself, by the
+// second read, so the third cannot start before the park exists). Two results are judged blind
+// (two strikes), then a write fires the watch while the third is parked: that verification
+// becomes the re-arm, which commits. After the commit the held reads are still blind, so the
+// results that follow are strikes of a NEW streak: it faults at the third of them, which is the
+// fifth blind result overall. Mutation pinned: the commit's reset removed -> the first
+// post-commit blind result is the third strike and faults (verify_name_undecided 3, not 5).
+TEST_CASE("Registry spark (real mechanism): a commit between strikes resets the strike streak "
+          "(#7877 item 32)",
+          "[spark][mechanism][windows][5719][7877]") {
+    RegRenameRig rig("strike_commit");
+    REQUIRE(rig.ok);
+    NameHookGate gate; // before the harness: the hook outlives nothing the engine joins
+    ScriptedNameHook names;
+    auto held_reads = std::make_shared<std::atomic<int>>(0);
+    auto ctl = [&](std::chrono::milliseconds verify) {
+        auto c = strike_controls(verify);
+        // The fire below converts the PARKED verification into an overdue re-arm, to which the
+        // ordinary grace applies from the fire: a grace wider than the park keeps a slow runner
+        // from adding a grace fault this case does not assert on.
+        c.health_grace = 2000ms;
+        c.name_hook = [held_reads, state = gate.st, inner = gate.hook(), scripted = names.hook()](
+                          std::string_view sub, bool held) -> NameResult {
+            (void)inner(sub, held); // parks here when the gate is armed for this side
+            NameResult answer = scripted(sub, held);
+            if (held && held_reads->fetch_add(1, std::memory_order_acq_rel) + 1 == 2) {
+                // The second held read has been answered: arm the park for the THIRD (what
+                // NameHookGate::park_next(true) does, from the worker).
+                std::lock_guard lk(state->mu);
+                state->open = false;
+                state->park_on = 1;
+            }
+            return answer;
+        };
+        return c;
+    };
+    names.set_default(rig.child, /*held=*/true, nt_status(kNtUnsuccessful)); // blind until cleared
+    RegVerifyHarness h({rig.child}, ctl(60s));
+    h.apply(ctl(20ms));
+    REQUIRE(eventually([&] { return gate.parked() >= 1; }, kDeafBound));
+    // Verifications one and two resolved blind (a verification launches only after the previous
+    // resolved), and the third is parked: two strikes, no fault.
+    CHECK(h.counters().verify_name_undecided == 2);
+    CHECK(faulted_events(h) == 0);
+
+    const auto fired0 = h.fired();
+    const auto recorded0 = h.counters().commit_name_recorded;
+    REQUIRE(rig.write_child(1)); // the live notify fires: the parked verification becomes the re-arm
+    REQUIRE(eventually([&] { return h.fired() > fired0; }, kDeafBound));
+    gate.release();
+    REQUIRE(eventually([&] { return h.counters().commit_name_recorded > recorded0; }, kDeafBound));
+
+    REQUIRE(eventually([&] { return faulted_events(h) >= 1; }, kDeafBound));
+    CHECK(first_fault_reason(h) == kRegReasonUnverifiable);
+    CHECK(h.counters().verify_name_undecided == 5); // two before the commit, three after it
+    CHECK(h.counters().verify_strike_faults == 1);
+    names.clear();
+    h.engine.stop();
+}
+
+// Path and name both undecided in ONE result are ONE strike. The fresh open is refused (a deny
+// ACE on the watched key: the path is undecided, `!ok`) and the held name is unreadable (the
+// name is undecided too), in the same results. Counted as two strikes per result the watch would
+// fault at the second result; the rule is one strike per RESULT, so it faults at the third.
+// Mutation pinned: the two flags counted separately -> the fault comes at the second result
+// (verify_undecided 2, one answer unconsumed).
+TEST_CASE("Registry spark (real mechanism): path and name both undecided in one result are one "
+          "strike (#7877 item 32)",
+          "[spark][mechanism][windows][5719][7877]") {
+    RegRenameRig rig("strike_both");
+    REQUIRE(rig.ok);
+    ScriptedNameHook names;
+    auto ctl = [&](std::chrono::milliseconds verify) {
+        auto c = strike_controls(verify);
+        c.name_hook = names.hook();
+        return c;
+    };
+    RegVerifyHarness h({rig.child}, ctl(60s));
+    // Declared AFTER the rig and the harness: its destructor lifts the ACE before either goes.
+    DenyNotifyScope deny(rig.child);
+    require_deny_applied(deny);
+    require_deny_refuses_notify(rig.child, "the deny ACE on the watched key");
+    names.push(rig.child, /*held=*/true, nt_status(kNtUnsuccessful), 3);
+    h.apply(ctl(20ms));
+    REQUIRE(eventually([&] { return faulted_events(h) >= 1; }, kDeafBound));
+    CHECK(first_fault_reason(h) == kRegReasonUnverifiable);
+    const auto c = h.counters();
+    CHECK(c.verify_undecided == 3);      // path-level, once per result
+    CHECK(c.verify_name_undecided == 3); // name-level, once per result
+    CHECK(c.verify_strike_faults == 1);
+    CHECK(c.verify_name_lost == 0);
+    CHECK(names.consumed(rig.child, /*held=*/true) == 3);
+    h.engine.stop();
+}
+
+// A held key that answers "deleted" is excused ONCE per installed handle: the delete's own
+// notify is already in flight (measured 20/20), so the first such answer is a race with the
+// callback that repairs it, not a verdict. A second one on the same handle strikes. Four
+// answers: the first excused (verify_deleted_excused 1, streak untouched), the next three
+// strikes, so the fault comes at the FOURTH result and not the third.
+// Mutations pinned: no excuse -> the fault at the third answer (consumed 3); an unlimited
+// excuse -> the script runs dry and the next result decides: no fault at all.
+TEST_CASE("Registry spark (real mechanism): a deleted held key answers excused once and faults the "
+          "watch at the fourth answer, not the third (#7877 item 32)",
+          "[spark][mechanism][windows][5719][7877]") {
+    RegRenameRig rig("strike_deleted");
+    REQUIRE(rig.ok);
+    ScriptedNameHook names;
+    auto ctl = [&](std::chrono::milliseconds verify) {
+        auto c = strike_controls(verify);
+        c.name_hook = names.hook();
+        return c;
+    };
+    RegVerifyHarness h({rig.child}, ctl(60s));
+    names.push(rig.child, /*held=*/true, nt_status(kNtKeyDeleted), 4);
+    h.apply(ctl(20ms));
+    REQUIRE(eventually([&] { return faulted_events(h) >= 1; }, kDeafBound));
+    CHECK(first_fault_reason(h) == kRegReasonUnverifiable);
+    CHECK(names.consumed(rig.child, /*held=*/true) == 4);
+    CHECK(h.counters().verify_deleted_excused == 1);
+    CHECK(h.counters().verify_strike_faults == 1);
+    CHECK(h.counters().verify_name_lost == 0);
+    CHECK(h.counters().verify_lost == 0);
+    CHECK(faulted_events(h) == 1);
+    h.engine.stop();
+}
+
+// The excused result neither increments nor resets the streak. Two strikes, an excused deleted
+// result, then one more undecided result: the streak is 2, still 2 after the excused one, and 3
+// at the fourth answer, which faults. Mutation pinned: the excused result resets the streak ->
+// the fourth answer is only a first strike and nothing faults (the script then runs dry).
+TEST_CASE("Registry spark (real mechanism): an excused deleted result leaves the strike streak "
+          "untouched (#7877 item 32)",
+          "[spark][mechanism][windows][5719][7877]") {
+    RegRenameRig rig("strike_excused");
+    REQUIRE(rig.ok);
+    ScriptedNameHook names;
+    auto ctl = [&](std::chrono::milliseconds verify) {
+        auto c = strike_controls(verify);
+        c.name_hook = names.hook();
+        return c;
+    };
+    RegVerifyHarness h({rig.child}, ctl(60s));
+    names.push(rig.child, /*held=*/true, nt_status(kNtUnsuccessful), 2);
+    names.push(rig.child, /*held=*/true, nt_status(kNtKeyDeleted), 1);
+    names.push(rig.child, /*held=*/true, nt_status(kNtUnsuccessful), 1);
+    h.apply(ctl(20ms));
+    REQUIRE(eventually([&] { return faulted_events(h) >= 1; }, kDeafBound));
+    CHECK(first_fault_reason(h) == kRegReasonUnverifiable);
+    CHECK(names.consumed(rig.child, /*held=*/true) == 4);
+    CHECK(h.counters().verify_deleted_excused == 1);
+    CHECK(h.counters().verify_strike_faults == 1);
+    CHECK(h.counters().verify_name_lost == 0);
+    h.engine.stop();
+}
+
+// A commit replenishes the excuse (commit_locked clears `deleted_excused`): the watch holds a
+// NEW handle after a re-arm, so a deleted answer on it is the first on that handle again. One
+// deleted answer is excused; decided results follow; a write re-arms the watch (a commit); a
+// second deleted answer is excused AGAIN (verify_deleted_excused 2) instead of striking.
+// Without the replenish, repeated delete races over a long-lived watch would walk it to a false
+// fault. Mutation pinned: the commit does not clear the flag -> the second answer is a strike
+// and verify_deleted_excused stays 1.
+TEST_CASE("Registry spark (real mechanism): a commit replenishes the deleted excuse "
+          "(#7877 item 32)",
+          "[spark][mechanism][windows][5719][7877]") {
+    RegRenameRig rig("strike_replenish");
+    REQUIRE(rig.ok);
+    ScriptedNameHook names;
+    auto ctl = [&](std::chrono::milliseconds verify) {
+        auto c = strike_controls(verify);
+        c.name_hook = names.hook();
+        return c;
+    };
+    RegVerifyHarness h({rig.child}, ctl(60s));
+    names.push(rig.child, /*held=*/true, nt_status(kNtKeyDeleted), 1);
+    h.apply(ctl(20ms));
+    REQUIRE(eventually([&] { return h.counters().verify_deleted_excused >= 1; }, kDeafBound));
+    REQUIRE(decided_result_after(h));
+    CHECK(h.counters().verify_deleted_excused == 1);
+
+    // A re-arm commit: a write fires the watch and the commit that follows holds a new handle.
+    const auto recorded0 = h.counters().commit_name_recorded;
+    REQUIRE(rig.write_child(1));
+    REQUIRE(eventually([&] { return rearm_committed(h, recorded0); }, kDeafBound));
+
+    names.push(rig.child, /*held=*/true, nt_status(kNtKeyDeleted), 1);
+    REQUIRE(eventually([&] { return h.counters().verify_deleted_excused >= 2; }, kDeafBound));
+    REQUIRE(decided_result_after(h));
+    CHECK(h.counters().verify_deleted_excused == 2); // excused again, not a strike
+    CHECK(h.counters().verify_strike_faults == 0);
+    CHECK(faulted_events(h) == 0);
+    h.engine.stop();
+}
+
+// UP-1 forced decoy: a registry link re-pointed to a key that refuses KEY_NOTIFY. The fresh open
+// of the path goes through the link to the refusing key, so every verification is path-undecided
+// (the held key, the old target, is unmoved and readable). It used to stay Healthy-and-deaf for
+// as long as the deny stood; now the third result faults it, it stays faulted across the failed
+// retries while the deny holds (the retry's open is refused too), and when the deny is lifted
+// the retry commits onto the new target and the loss owes ONE synthetic fire (the observation
+// gap). Mutations pinned: threshold huge -> no fault; the Target debt not set at the strike ->
+// synthetic_fires does not move on recovery.
+TEST_CASE("Registry spark (real mechanism): a re-pointed link whose new target refuses notify "
+          "faults after three checks, stays faulted while the deny holds, and owes one synthetic "
+          "fire on recovery (#7877 item 32, UP-1)",
+          "[spark][mechanism][windows][5719][7877]") {
+    RegLinkRig rig("strike_decoy");
+    if (!rig.ok)
+        skip_or_fail_registry("could not create a registry link under HKCU with this token "
+                              "(Win32 error " +
+                              std::to_string(rig.err) + ")");
+    RegVerifyHarness h({rig.link}, rename_controls(60s));
+    const auto held = registry_committed_name_for_test(*h.raw, spark_key(h.specs[0]));
+    REQUIRE(held.has_value());
+    CHECK(name_names_key(*held, rig.t1)); // the watch holds the TARGET, not the link key
+    const auto rsyn_pre = h.counters().synthetic_fires;
+
+    REQUIRE(rig.repoint_to_t2());
+    // Declared AFTER the rig and the harness: its destructor lifts the ACE before either goes.
+    DenyNotifyScope deny(rig.t2);
+    require_deny_applied(deny);
+    require_deny_refuses_notify(rig.link, "the deny ACE on the link's new target");
+    h.apply(rename_controls(20ms));
+    REQUIRE(eventually([&] { return faulted_events(h) >= 1; }, kDeafBound));
+    CHECK(first_fault_reason(h) == kRegReasonUnverifiable);
+    CHECK(h.counters().verify_undecided == 3); // the fault is at the third result
+    CHECK(h.counters().verify_strike_faults == 1);
+    CHECK(h.counters().verify_name_lost == 0); // the held key never moved
+    CHECK(h.counters().verify_lost == 0);
+
+    // Stays faulted across two failed retries: the retry's open is refused the same way.
+    const auto failed0 = h.counters().probe_backend_failed;
+    bool stays_faulted = true;
+    const auto retry_deadline = std::chrono::steady_clock::now() + kDeafBound * 2;
+    while (h.counters().probe_backend_failed < failed0 + 2 &&
+           std::chrono::steady_clock::now() < retry_deadline) {
+        if (h.engine.stats().armed_faulted != 1)
+            stays_faulted = false;
+        std::this_thread::sleep_for(5ms);
+    }
+    CHECK(h.counters().probe_backend_failed >= failed0 + 2);
+    CHECK(stays_faulted);
+    CHECK(recovered_events(h) == 0);
+    CHECK(faulted_events(h) == 1);
+
+    // Lift the deny: the next retry commits onto the new target and the debt is paid once.
+    deny.restore();
+    REQUIRE(eventually([&] { return h.all_notification() && h.engine.stats().armed_faulted == 0; },
+                       kDeafBound * 2));
+    CHECK(eventually([&] { return recovered_events(h) >= 1; }, kDeafBound));
+    h.apply(rename_controls(60s)); // no further verification: settles_quietly samples launches too
+    REQUIRE(settles_quietly(h));
+    CHECK(h.counters().synthetic_fires == rsyn_pre + 1); // the debt is paid once
+    const auto recorded = registry_committed_name_for_test(*h.raw, spark_key(h.specs[0]));
+    REQUIRE(recorded.has_value());
+    CHECK(name_names_key(*recorded, rig.t2));
+    const auto before = h.fired();
+    REQUIRE(rig.write("T2", 7));
+    CHECK(eventually([&] { return h.fired() > before; }, kDeafBound));
+    h.engine.stop();
+}
 
 #endif // _WIN32

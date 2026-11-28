@@ -896,6 +896,39 @@ struct RegistryMechanismDebugCounters {
     std::uint64_t warns_claimed_undecided{0};
     std::uint64_t warns_claimed_dup_failed{0};
     std::uint64_t warns_claimed_commit_unconfirmed{0};
+    /// Registry R2 (#7877 items 32 and 33), all test-only like the rest. None of these is a
+    /// resolution fence: several are launch-time or staging-time milestones, so a test that needs
+    /// "exactly this many results were judged" proves it per watch (a Faulted or Recovered event, a
+    /// committed name, a `warns_claimed_*` edge) and not from a mechanism-wide count.
+    /// Threshold-triggered fault transitions: a watch whose third consecutive undecided
+    /// verification result was turned into a fault. Counted when the transition is decided, so a
+    /// fault whose dispatch later fails is still counted (see `fault_failed`).
+    std::uint64_t verify_strike_faults{0};
+    /// Verification results excused because the held key answered "deleted" and that was the only
+    /// indecision, once per installed handle (a second such answer on the same handle is a strike).
+    std::uint64_t verify_deleted_excused{0};
+    /// Ancestor-mode verifications that found a better shelter (the held one moved, or a deeper
+    /// intermediate appeared) and re-committed it through the ordinary commit path.
+    std::uint64_t verify_ancestor_recommitted{0};
+    /// Ancestor-mode verifications that found the target itself present and staged an ordinary
+    /// confirmed re-arm to pick it up. A staging-time milestone, not a resolution; it never
+    /// counts toward `commit_capture_retry`.
+    std::uint64_t verify_ancestor_appeared{0};
+    /// Verification results whose fresh walk was refused at an ancestor (access denied or any
+    /// other open error that is not "absent"): both the steady-state case (the shelter was already
+    /// constrained when it was committed) and the case that counts as a strike.
+    std::uint64_t verify_walk_constrained{0};
+    /// Commits that installed a shelter after the ancestor walk had been refused at a level
+    /// (the shelter is then possibly shallower than the path allows).
+    std::uint64_t commit_shelter_constrained{0};
+    /// The once-per-episode warning for such a constrained shelter, counted when the per-watch
+    /// flag was claimed and the log call returned without throwing (as the other `warns_claimed_*`).
+    std::uint64_t warns_claimed_shelter_constrained{0};
+    /// Change notifications consumed by the mechanism: every fire callback that reached the point
+    /// where the watch is marked disarmed. A fence for "how many times did the notify fire", and
+    /// the primary oracle for a root-sheltered watch looping on a shared hive handle. It misses a
+    /// fire whose handler threw on an allocation failure before that point.
+    std::uint64_t notifications_consumed{0};
     /// The effective verification interval in ms (0 = off). Production default 0.
     std::int64_t path_verify_ms{0};
     std::size_t probe_workers_active{0};
