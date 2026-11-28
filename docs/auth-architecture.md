@@ -4673,8 +4673,7 @@ identity `(campaign_id, principal_type, principal_id, role_name, scope_group_id)
 management-group grant carries its group id) and
 holds the latest decision plus `decision_seq` (0 while pending). The table
 `access_review_attestation_history` holds one row per recorded decision, keyed by the same five parts and
-`seq`, with the decision it replaced (`previous_decision`; empty means "not recorded", for a decision
-backfilled by the schema v3 migration, and is never read as pending). Ordering is by `seq`, never by time.
+`seq`, with the decision it replaced (`previous_decision`; `pending` for the first). Ordering is by `seq`, never by time.
 The store writes the history row in the same transaction as the state change; the database only guards:
 
 - a trigger on the state table refuses an insert that is not `pending` at seq 0, any delete, and any update

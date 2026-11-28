@@ -121,7 +121,7 @@ bool is_rerecord(const AttestationHistoryRow& prev, const AttestationHistoryRow&
            cur.justification == prev.justification && cur.previous_decision == cur.decision;
 }
 
-// "" is a decision backfilled from before the history table: not recorded, never pending.
+// An empty value reads "not recorded", never pending.
 std::string previous_label(const std::string& p) {
     return p.empty() ? std::string("not recorded") : esc(p);
 }

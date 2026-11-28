@@ -5130,12 +5130,11 @@ while it is `pending`, then `1`, `2` and so on. `history[]` lists the grant's
 decisions in `seq` order, oldest first (at most the latest 100), and is empty
 while the grant is pending. Each entry has `seq` (1 for the first decision on the grant; order is by
 `seq`, never by time), `decision`, `previous_decision` (the decision it replaced:
-`pending` for the first one; an empty string means *not recorded*, for a decision
-that predates the history table, and never means pending), `reviewer`,
+`pending` for the first one), `reviewer`,
 `justification`, `justification_truncated` and `decided_at_ms` (authored by the
 database clock, the write transaction's `now()` in epoch milliseconds; it is the transaction START time, so it can precede the
 commit by the lock wait, and a decision queued behind a lock can carry an earlier stamp than the one it follows, so order one
-grant's decisions by `seq`). `created_at_ms` and `closed_at_ms` are authored the same way. A decision stamp later than the campaign's `closed_at_ms` is not a post-close decision: both stamps are the transaction START time, so an attest that begins after a close has begun can take its `FOR SHARE` lock on the campaign row and commit first while the close waits, and that decision then carries a `decided_at_ms` later than `closed_at_ms`. `decision_seq` and commit order, not the stamps, order decisions against each other and against the close. This holds for rows written by this build; rows imported or restored from an earlier build, and legacy rows that predate the history table, keep the replica-clock stamps they were written with. Audit rows are still stamped from the server replica's own system clock (epoch seconds), so comparing a `decided_at_ms` with the audit row's timestamp can differ by the clock skew between the application host and the PostgreSQL host. The grant's own `decision`, `reviewer`,
+grant's decisions by `seq`). `created_at_ms` and `closed_at_ms` are authored the same way. A decision stamp later than the campaign's `closed_at_ms` is not a post-close decision: both stamps are the transaction START time, so an attest that begins after a close has begun can take its `FOR SHARE` lock on the campaign row and commit first while the close waits, and that decision then carries a `decided_at_ms` later than `closed_at_ms`. `decision_seq` and commit order, not the stamps, order decisions against each other and against the close. Audit rows are still stamped from the server replica's own system clock (epoch seconds), so comparing a `decided_at_ms` with the audit row's timestamp can differ by the clock skew between the application host and the PostgreSQL host. The grant's own `decision`, `reviewer`,
 `justification` and `decided_at_ms` are the latest entry. Only the latest entry
 carries its whole `justification`. Every earlier entry carries at most the first
 64 characters of the text it was recorded with (counted in characters, so on a
@@ -5389,13 +5388,11 @@ wrapper row and no `access_review.*` row. Each value is passed through the
 audit token filter, which folds spaces and a few separators, so two grants whose ids
 fold to the same text cannot be told apart in a row, a success row included. A
 success row also carries `seq`, which numbers the decisions of one grant: with the
-campaign id and the grant it identifies one history entry. Rows written before this
-build keep the earlier shape (`target_id=<campaign_id>:<principal_type>:<principal_id>:<role_name>`),
-so an archive holds both:
+campaign id and the grant it identifies one history entry:
 
 | Outcome | `result` | `detail` (then the grant, as above) |
 |---|---|---|
-| Recorded | `success` | `decision=<d> previous=<pending\|attested\|flagged_revoke\|-> seq=<n> sod=pass` (`-` for a previous decision that was not recorded) |
+| Recorded | `success` | `decision=<d> previous=<pending\|attested\|flagged_revoke\|-> seq=<n> sod=pass` (`-` when no previous decision is stored) |
 | Reviewer is the user subject | `denied` | `sod_self_subject` |
 | Reviewer owns the engine now, or owned it when the campaign opened | `denied` | `sod_engine_owner` (covers the live-owner and the frozen-owner refusal; the two cannot be told apart in the audit row) |
 | Reviewer is a group member | `denied` | `sod_group_member` |

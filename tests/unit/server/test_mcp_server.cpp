@@ -2769,7 +2769,7 @@ TEST_CASE("MCP 4752: record_attestation keeps destructiveHint and states the app
     CHECK(hist["items"]["properties"]["justification_truncated"]["type"] == "boolean");
     CHECK(hist["items"]["properties"]["seq"]["type"] == "integer");
     CHECK(hist["items"]["properties"]["previous_decision"]["enum"] ==
-          nlohmann::json::array({"", "pending", "attested", "flagged_revoke"}));
+          nlohmann::json::array({"pending", "attested", "flagged_revoke"}));
     const auto required = items["required"];
     CHECK(std::find(required.begin(), required.end(), "decision_seq") != required.end());
     CHECK(std::find(required.begin(), required.end(), "history") != required.end());

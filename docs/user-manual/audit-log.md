@@ -760,8 +760,7 @@ held a ... decision. Yours is now the current one; the earlier decision stays in
 On an RBAC-off install the sole Administrator cannot decide their own user grant or a group they
 belong to, so those grants stay pending. A grant that has been decided more than once shows its
 latest decision with a marker, "superseded <n> earlier decisions" or "re-recorded", and the
-earlier decisions behind a disclosure; an entry whose previous decision was not recorded
-reads "previous: not recorded", never "pending". An entry whose justification was cut
+earlier decisions behind a disclosure. An entry whose justification was cut
 (an earlier entry shows at most its first 64 characters) is followed by "(truncated)",
 and a pair with a cut entry reads "superseded", never "re-recorded" (so with a 64-character preview a lost-answer
 retry that appended an identical decision reads "superseded" whenever its justification is longer than 64

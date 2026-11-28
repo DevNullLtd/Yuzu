@@ -210,7 +210,7 @@ TEST_CASE("reviews render: the summary card is an out-of-band swap with honest c
                                       "available yet. The decisions are in the JSON from GET "
                                       "/api/v1/access-reviews/{id}.\">Export decisions</button>"));
     CHECK_THAT(out, !ContainsSubstring("no route exports"));
-    // A campaign frozen before the stamp existed says so; it never prints an empty cell.
+    // An empty stamp (the column default) prints "not recorded", never an empty cell.
     auto c = camp("c1", "T");
     c.rbac_enforcement = "";
     out = campaign_html(view(c, five()), false);
@@ -585,8 +585,7 @@ TEST_CASE("reviews render: a cut entry is never a re-record of its successor, on
     }
 }
 
-TEST_CASE("reviews render: a decision backfilled from before the history reads not recorded, never "
-          "pending",
+TEST_CASE("reviews render: an empty previous decision reads not recorded, never pending",
           "[access-reviews][render][4752]") {
     auto a = att("user", "bob", "Operator", "flagged_revoke", "dave");
     a.decision_seq = 2;
