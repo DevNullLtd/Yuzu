@@ -22,6 +22,7 @@
 
 #include <yuzu/log_token.hpp>
 #include <yuzu/metrics.hpp>
+#include "sweep_audit_queue.hpp"
 #include "response_export_metrics.hpp"
 #include <yuzu/secure_zero.hpp>
 #include <yuzu/tls_policy.hpp> // #4722: shared TLS 1.2 cipher allow-list
@@ -161,6 +162,7 @@
 #include "baseline_store.hpp"
 #include "guardian_push_builder.hpp"
 #include "guardian_rule_scope_preflight.hpp"
+#include "guardian_directory_route.hpp" // HA WS-5 (#5685) the route-directory decision for the reconcile send
 #include "guardian_reconcile_flow.hpp" // #5513 the heartbeat reconcile control flow (unit tested)
 #include "guardian_generation_cache.hpp" // #5513 short-TTL generation read
 #include "guardian_reconcile_gate.hpp" // #5513 claim map + admission budget
@@ -190,6 +192,7 @@
 #include "dispatch_confined_arms.hpp" // the ONE per-arm intersection, shared with /api/command
 #include "dispatch_destructive_gate.hpp" // #3685: the Destructive-class targeting verdict
 #include "dispatch_route_fallback.hpp" // WS-4 4.2b Task C: GatewayRouteFallback (fallback-only directory consult)
+#include "dispatch_announcement.hpp"
 #include "dispatch_scope_ladder.hpp" // A-3/QE-2: the shared scope-resolution ladder + caller wiring
 #include "json_extract.hpp" // #2557: shared JSON body-extraction helpers (was 7 ServerImpl statics)
 #include "command_routes.hpp" // #2557: POST /api/command, extracted onto the HttpRouteSink seam
@@ -327,6 +330,7 @@
 #include "integrations_routes.hpp" // System "Integrations" page + its page script
 #include "viz_routes.hpp"
 #include "webhook_routes.hpp"
+#include "live_outcome.hpp" // #2146: kLiveInFlightMetric (the live-read gauge refreshed at the maintenance tick)
 #include "workflow_execute.hpp" // #2146: kWorkflowRun metric names, admit_workflow_run budget
 #include "workflow_routes.hpp"
 #include "runtime_config_store.hpp"
@@ -460,6 +464,18 @@ extern const char* const kYuzuIconsSvg;
 extern const std::string kHtmxJs;
 extern const std::string kSseJs;
 namespace yuzu::server {
+
+namespace {
+/// WP06 F57: true when `req` carries any proxy-evidence header (web_utils.hpp's
+/// `kForwardingEvidenceHeaders`; kept here because web_utils.hpp is httplib-free by design).
+[[nodiscard]] bool request_has_forwarding_evidence(const httplib::Request& req) {
+    for (auto h : kForwardingEvidenceHeaders)
+        if (req.has_header(std::string(h)))
+            return true;
+    return false;
+}
+} // namespace
+
 extern const std::string kYuzuCss; // server/core/static/yuzu.css (build-time embed)
 extern const std::string kYuzuChartsJs;
 extern const std::string kEChartsJs; // server/core/vendor/echarts.min.js (Apache-2.0)
@@ -1098,7 +1114,8 @@ public:
         metrics_.describe("yuzu_http_held_open_responses",
                           "Responses held open right now across ALL surfaces (MCP GET, "
                           "MCP streamed POST, /api/v1/events, dashboard drawer, legacy /events, "
-                          "synchronous workflow runs) - each pins one HTTP worker thread",
+                          "synchronous workflow runs, per-device live reads) - each pins one HTTP "
+                          "worker thread",
                           "gauge");
         metrics_.describe(yuzu::server::kWorkflowRunsInFlightMetric,
                           "Synchronous workflow runs holding an HTTP worker right now (REST v1 "
@@ -1842,7 +1859,7 @@ public:
                           "definition_changed (a step was refused at send time), a zero-reach cause "
                           "(dispatch_denied, containment_unreadable, route_unreadable, "
                           "os_gate_unreadable, no_agents_reached, quarantined, plugin_not_found, "
-                          "kill_switched_os), "
+                          "kill_switched_os, no_targets, target_resolution_failed), "
                           "run_failed (the engine ended the run before any dispatch), "
                           "dispatch_exception (the run threw after its requested audit row; steps "
                           "may have been sent), or none. A run killed with the process never "
@@ -2047,6 +2064,17 @@ public:
         for (const auto reason :
              {"store_not_open", "pool_acquire_timeout", "query_error", "read_concurrency_cap"})
             metrics_.counter("yuzu_server_quarantine_read_degrade_total", {{"reason", reason}});
+
+        // #7949: bulk device-CI reads refused because every read slot was taken. The surface
+        // label is the closed pair below, set only by hw_ci_read_busy_fn (never caller text).
+        // Seeded so the first refusal reads as an increase from 0.
+        metrics_.describe("yuzu_hardware_ci_read_busy_total",
+                          "Bulk device-CI reads (GET /api/v1/hardware-ci and MCP "
+                          "list_hardware_ci_records) refused with a retryable 503 because every "
+                          "read slot on this replica was taken, by surface (rest/mcp)",
+                          "counter");
+        for (const char* surface : {"rest", "mcp"})
+            metrics_.counter("yuzu_hardware_ci_read_busy_total", {{"surface", surface}});
 
         // #3402: the internal pushes that deliberately BYPASS that gate, seeded
         // across the full capability x result product. Every combination is
@@ -2921,17 +2949,56 @@ public:
                           "/auto VERIFY cohort reads that hit the row cap and were TRUNCATED (the "
                           "comparison is incomplete and may mis-pair machines)",
                           "counter");
+        // Echo corruption audit gate signals (#7486, #5066, #7475, #7429). The counters are
+        // pre-seeded to 0 so the first quarantine / degrade reads as an increase from 0 (the
+        // alert on the quarantine counter depends on that sample).
+        metrics_.describe("yuzu_server_echo_db_quarantines_total",
+                          "New Echo database quarantines recorded: one per echo.db corruption "
+                          "audit row this server wrote (a duplicate or a durable lookup hit does "
+                          "not count). Alerts watch the increase, not a population",
+                          "counter");
+        metrics_.counter("yuzu_server_echo_db_quarantines_total");
+        metrics_.describe("yuzu_server_echo_corruption_audit_degraded_total",
+                          "Failed echo.db corruption audit lookups and writes, by reason "
+                          "(lookup_degraded, lookup_threw, write_failed). Each opens a 60 s window "
+                          "in which no agent is audited, except a repeat failure by the same "
+                          "agent, which only that agent waits out; quarantines not audited are "
+                          "retried afterwards",
+                          "counter");
+        for (const char* reason : {"lookup_degraded", "lookup_threw", "write_failed"})
+            metrics_.counter("yuzu_server_echo_corruption_audit_degraded_total",
+                             {{"reason", reason}});
+        metrics_.describe("yuzu_server_echo_corruption_audit_store_closed_total",
+                          "Heartbeats that carried an echo.db quarantine candidate while the audit "
+                          "store was closed: nothing can be audited or counted as a quarantine "
+                          "then, so a rise here means the quarantine counter is blind, not that "
+                          "no agent is corrupt",
+                          "counter");
+        metrics_.counter("yuzu_server_echo_corruption_audit_store_closed_total");
+        metrics_.describe("yuzu_server_health_upsert_exceptions_total",
+                          "Heartbeat health-store upserts that threw out of the store (caught in "
+                          "the heartbeat handler, logged and counted; the rest of ingestion "
+                          "continues)",
+                          "counter");
+        metrics_.counter("yuzu_server_health_upsert_exceptions_total");
+        metrics_.describe("yuzu_fleet_retired_tar_plugin_agents",
+                          "Agents connected to this server that report the retired plugin name "
+                          "tar and no echo (not Echo agents; upgrade them). Published every sweep, "
+                          "0 included",
+                          "gauge");
         // Fleet health metrics (aggregated from agent heartbeat status_tags)
         metrics_.describe("yuzu_fleet_agents_healthy",
                           "Number of agents reporting healthy via heartbeat", "gauge");
         metrics_.describe("yuzu_fleet_echo_db_corruption_agents",
                           "Agents whose Echo database has ever been quarantined as corrupt "
-                          "(cumulative per agent since install; a rising value is the signal)",
+                          "(cumulative per agent since install: a population that only falls when "
+                          "agents leave, not a rate; see yuzu_server_echo_db_quarantines_total)",
                           "gauge");
         metrics_.describe("yuzu_fleet_echo_storage_offline",
-                          "Agents whose Echo database is offline and being retried, by reason "
-                          "(free_space, migration_failed, open_failed; anything else sums under "
-                          "unknown). Published for every reason each sweep, 0 included",
+                          "Agents whose Echo database is offline, by reason (free_space, "
+                          "migration_failed, open_failed are retried; rollback_wedged is not and "
+                          "needs an agent restart; anything else sums under unknown). Published "
+                          "for every reason each sweep, 0 included",
                           "gauge");
         metrics_.describe("yuzu_fleet_plugin_init_failed",
                           "Agents reporting a plugin that failed init, by plugin name (absent "
@@ -4343,7 +4410,8 @@ public:
                           "ExecutionTracker::set_agents_targeted / ::mark_cancelled calls that "
                           "failed (pool exhaustion or a failed statement) at a dispatch call "
                           "site, by op (set_agents_targeted|mark_cancelled) and surface "
-                          "(rest|mcp|workflow|schedule|outbox). No retry is attempted inline - "
+                          "(rest|mcp|workflow|schedule|outbox), and failed target-list records "
+                          "(op=record_targets, surface=dispatch). No retry is attempted inline - "
                           "retrying in an already-degraded-store request handler/background "
                           "worker risks doubling request latency or delaying the next tick for "
                           "no reliability gain.",
@@ -4352,6 +4420,26 @@ public:
             for (auto surface : {"rest", "mcp", "workflow", "schedule", "outbox"})
                 metrics_.counter("yuzu_exec_tracker_bookkeeping_failed_total",
                                  {{"op", op}, {"surface", surface}});
+        // #2673: per-target coverage. A failed target record leaves that run on the count-only
+        // rules; the sweep outcomes are a closed set, pre-seeded so absent() stays meaningful.
+        metrics_.counter("yuzu_exec_tracker_bookkeeping_failed_total",
+                         {{"op", "record_targets"}, {"surface", "dispatch"}});
+        metrics_.describe("yuzu_exec_tracker_conflicting_final_total",
+                          "Agent results ignored because a different final result for the same "
+                          "run and agent was already recorded (#2673)",
+                          "counter");
+        metrics_.counter("yuzu_exec_tracker_conflicting_final_total");
+        metrics_.describe("yuzu_exec_tracker_deadline_sweep_total",
+                          "sweep_response_deadlines() results (#2673), by outcome: timed_out "
+                          "and unknown (count targets marked), run_failed (counts runs), "
+                          "audit_dropped (counts audit rows given up), audit_failed (counts "
+                          "failed audit writes, retried next pass), capped, skipped, held, "
+                          "clock_anomaly and degraded (count passes)",
+                          "counter");
+        for (auto outcome : {"timed_out", "unknown", "run_failed", "audit_failed",
+                             "audit_dropped", "capped", "skipped", "held", "clock_anomaly",
+                             "degraded"})
+            metrics_.counter("yuzu_exec_tracker_deadline_sweep_total", {{"outcome", outcome}});
         // #4982 Part B — the recovery side of the counter above:
         // reap_stuck_running_executions() (execution_tracker.cpp) cancels an
         // execution row permanently wedged at status='running',
@@ -5864,6 +5952,44 @@ public:
         // plugin="unknown" and can neither displace a real plugin nor collide with one. Set once,
         // before the health recompute thread's first sweep (started in run()).
         health_store_.set_known_plugins(yuzu::server::catalogue_plugin_names(capability_registry_));
+        // WP06 F31: the served plugin catalogue (discover_plugins, dashboard help) is bounded to
+        // what the same capability catalogue recognises. `classify` is const and the registry is
+        // fixed after construction, so the filter is safe to run under the registry's lock.
+        registry_.set_catalogue_filter([this](std::string_view plugin, std::string_view action) {
+            return capability_registry_.classify(std::string(plugin), std::string(action)).has_value();
+        });
+        for (const char* field : {"name", "version", "description", "actions", "action", "plugins", "duplicate"})
+            metrics_.counter("yuzu_server_agent_registry_plugin_meta_dropped_total",
+                             {{"field", field}});
+        metrics_.describe("yuzu_server_agent_registry_plugin_meta_dropped_total",
+                          "Agent-reported plugin metadata fields dropped at registration because "
+                          "they fell outside their bound (a plugin entry beyond the per-agent "
+                          "cap counts under field=plugins). Zero means every report was within bounds.",
+                          "counter");
+
+        // The bulk device-CI read's concurrency cap (#7949/#7951, bulk_read_slots.hpp), resolved
+        // against the EFFECTIVE pool size (the same fallback the pool construction below uses).
+        // Always constructed, so the routes and the MCP tools are never handed a null: an invalid
+        // explicit value refuses boot and, defensively, leaves the tightest cap (1).
+        {
+            // Config::hardware_ci_read_concurrency's default and kBulkReadCapUnset are two
+            // spellings of one value (Config is not a literal type, so a unit test pins it:
+            // test_bulk_read_slots.cpp).
+            const int effective_pool =
+                cfg_.postgres_pool_size > 0 ? cfg_.postgres_pool_size : 16;
+            const auto cap =
+                yuzu::server::resolve_bulk_read_cap(cfg_.hardware_ci_read_concurrency, effective_pool);
+            if (!cap) {
+                spdlog::error("[HardwareCI] Refusing to start: {}", cap.error());
+                startup_failed_ = true;
+                hardware_ci_read_slots_ = std::make_unique<yuzu::server::BulkReadSlots>(1);
+            } else {
+                spdlog::info("[HardwareCI] bulk read concurrency cap {} (postgres pool size {}, {})",
+                             cap->cap, effective_pool,
+                             cap->defaulted ? "defaulted" : "set by --hardware-ci-read-concurrency");
+                hardware_ci_read_slots_ = std::make_unique<yuzu::server::BulkReadSlots>(cap->cap);
+            }
+        }
 
         // PostgreSQL substrate (ADR-0006/0007): one shared pool, constructed
         // BEFORE any Postgres-backed store and validated by a probe checkout so
@@ -7004,32 +7130,55 @@ public:
                         return std::optional<std::string>{};
                     return detail::decode_echo_quarantine_from_detail(rows->front().detail);
                 };
-                auto gate = std::make_shared<detail::EchoCorruptionAuditGate>(std::move(latest));
+                // #5066: every lookup or write failure is counted by reason and logged once (the
+                // reason token is a closed set, safe to log verbatim). A repeat failure by the
+                // same agent opens no gate-wide window; the observer still hears it.
+                auto on_degraded = [this](detail::DegradedCause cause) {
+                    const char* reason = detail::echo_corruption_degraded_cause_token(cause);
+                    metrics_.counter("yuzu_server_echo_corruption_audit_degraded_total",
+                                     {{"reason", reason}})
+                        .increment();
+                    spdlog::warn("echo.db corruption audit failed ({}): new quarantines are not "
+                                 "audited until the retry wait ends (every agent, or only the "
+                                 "failing one when it fails again)",
+                                 reason);
+                };
+                auto gate = std::make_shared<detail::EchoCorruptionAuditGate>(
+                    std::move(latest), &detail::EchoCorruptionAuditGate::steady_seconds,
+                    std::move(on_degraded));
                 health_store_.set_corruption_sink([this, gate](const std::string& agent_id,
                                                                int64_t total,
                                                                const std::string& quarantine) {
-                    if (!audit_store_ || !audit_store_->is_open())
+                    if (!audit_store_ || !audit_store_->is_open()) {
+                        // No row can be written, so the quarantine counter cannot move: say so, or
+                        // the corruption signal would be silent exactly when the store is down.
+                        metrics_
+                            .counter("yuzu_server_echo_corruption_audit_store_closed_total")
+                            .increment();
                         return;
-                    if (!gate->should_log(agent_id, quarantine))
-                        return;
-                    // Reservation completes that agent's slot even if AuditEvent construction
-                    // or audit_store_->log() throws (log() is not noexcept).
-                    detail::EchoCorruptionAuditGate::Reservation res(*gate, agent_id);
-                    AuditEvent ev;
-                    ev.timestamp = std::chrono::duration_cast<std::chrono::seconds>(
-                                       std::chrono::system_clock::now().time_since_epoch())
-                                       .count();
-                    ev.principal = "system";
-                    ev.principal_role = "system";
-                    ev.action = detail::kEchoCorruptionAuditAction;
-                    ev.target_type = detail::kEchoCorruptionAuditTargetType;
-                    ev.target_id = agent_id;
-                    ev.detail = detail::encode_echo_corruption_detail(total, quarantine);
-                    ev.result = "success";
-                    if (audit_store_->log(ev))
-                        res.logged(quarantine);
-                    else
-                        res.failed();
+                    }
+                    // log_echo_corruption_once admits via the gate and completes the reservation
+                    // even if AuditEvent construction or audit_store_->log() throws (log() is
+                    // not noexcept). It returns true only for a row this call wrote, so the
+                    // counter moves once per new quarantine and not for a durable lookup hit
+                    // (an agent back from offline, a failover) or a refused or failed write.
+                    const bool wrote = detail::log_echo_corruption_once(
+                        *gate, agent_id, quarantine, [&] {
+                            AuditEvent ev;
+                            ev.timestamp = std::chrono::duration_cast<std::chrono::seconds>(
+                                               std::chrono::system_clock::now().time_since_epoch())
+                                               .count();
+                            ev.principal = "system";
+                            ev.principal_role = "system";
+                            ev.action = detail::kEchoCorruptionAuditAction;
+                            ev.target_type = detail::kEchoCorruptionAuditTargetType;
+                            ev.target_id = agent_id;
+                            ev.detail = detail::encode_echo_corruption_detail(total, quarantine);
+                            ev.result = "success";
+                            return audit_store_->log(ev);
+                        });
+                    if (wrote)
+                        metrics_.counter("yuzu_server_echo_db_quarantines_total").increment();
                 });
             }
 
@@ -7200,9 +7349,13 @@ public:
                               "dispatched), rate_limited (per-agent 25 s slot), shed (admission "
                               "budget or per-second ceiling exhausted, or in-flight cap reached, "
                               "nothing sent, no audit row), degraded "
-                              "(a store read failed, re-push aborted), no_session",
+                              "(a store read failed, re-push aborted, incl. the route directory), "
+                              "no_session, sent_remote (queued through the route directory "
+                              "for the cluster owning the agent's session), undelivered "
+                              "(no delivery path, nothing queued)",
                               "counter");
-            for (auto result : {"sent", "rate_limited", "shed", "degraded", "no_session"})
+            for (auto result : {"sent", "rate_limited", "shed", "degraded", "no_session",
+                                "sent_remote", "undelivered"})
                 metrics_.counter("yuzu_server_guardian_reconciles_total", {{"result", result}});
             metrics_.describe("yuzu_server_guardian_reconcile_invalidated_total",
                               "Guardian heartbeat reconciles withheld because a rule or policy "
@@ -7309,18 +7462,13 @@ public:
                 // not operator instruction dispatch - deliberately NOT
                 // quarantine-gated (see dispatch_confined_arms.hpp).
                 .send_push = [this](const std::string& agent_id, const std::string& command_id,
-                                    const std::string& push_bytes) -> bool {
+                                    const std::string& push_bytes) -> GuardianPushOutcome {
                     auto classified = build_classified_command(
                         yuzu::server::DispatchCaller{.system = true}, "__guard__", "push_rules",
                         command_id, /*parameters=*/{}, push_bytes);
-                    if (classified &&
-                        send_system_reserved(
-                            agent_id, *classified,
-                            yuzu::server::SystemReservedPush::guardian_push_rules)) {
-                        forward_gateway_pending();
-                        return true;
-                    }
-                    return false;
+                    if (!classified)
+                        return GuardianPushOutcome::undelivered;
+                    return send_guardian_push(agent_id, *classified);
                 },
                 .audit = [this](const AuditEvent& ev) {
                     if (audit_store_ && audit_store_->is_open())
@@ -10796,6 +10944,11 @@ public:
                 // visible.
                 const auto sweep_start = std::chrono::steady_clock::now();
                 health_store_.recompute_metrics(metrics_, detail::kAgentHealthStaleness);
+                // #7429: agents on the retired `tar` plugin name. The flag lives on the sessions
+                // this replica holds (AgentRegistry, not the health store), so it is read here
+                // and set per replica; a count over server-held sessions has a true zero.
+                metrics_.gauge("yuzu_fleet_retired_tar_plugin_agents")
+                    .set(static_cast<double>(registry_.retired_tar_only_count()));
                 // PostgreSQL pool gauges (#1368): sampled on the same cadence as
                 // the fleet families. Counters/histogram are fed live by the
                 // pool's observer hooks, so only the level gauges are polled here.
@@ -10811,6 +10964,13 @@ public:
                     metrics_.gauge(yuzu::server::kWorkflowRunsInFlightMetric)
                         .set(static_cast<double>(stream_budget_->active_for_surface(
                             yuzu::server::detail::SseSurface::kWorkflowRun)));
+                    // The live-read share (REST route, MCP tool, quarantine release wait). The
+                    // handlers also publish it at every acquire and release; this refresh keeps a
+                    // racing publish from leaving the gauge stale (it is set outside the budget's
+                    // lock).
+                    metrics_.gauge(yuzu::server::live::kLiveInFlightMetric)
+                        .set(static_cast<double>(stream_budget_->active_for_surface(
+                            yuzu::server::detail::SseSurface::kLiveRead)));
                 }
                 // #6079: two atomic flag reads. The flags flip only when a request-driven
                 // validation observes the fault (AuthDB::mfa_status, SessionStore::find).
@@ -12021,6 +12181,7 @@ public:
             .offline_endpoint = offline_endpoint_store_.get(),
             .certificate_inventory = certificate_inventory_store_.get(),
             .guaranteed_state = guaranteed_state_store_.get(),
+            .management_group_memberships = mgmt_group_store_.get(),
         }};
         return cascade.decommission(agent_id);
     }
@@ -12116,13 +12277,22 @@ public:
                     stream_budget_ ? stream_budget_->active_for_surface(
                                          yuzu::server::detail::SseSurface::kWorkflowRun)
                                    : 0);
+                // Per-device live reads (REST, MCP, the quarantine release wait) hold a worker
+                // for about 20 s typical, never past the 25 s poll deadline plus one interval
+                // and one read, and the same cap bounds the wait: a lease that leaked would
+                // cost at most kExecutionDrainCap, never wedge the shutdown. New
+                // reads are refused once draining_ is set, so this count only falls.
+                const std::size_t live_reads =
+                    stream_budget_ ? stream_budget_->active_for_surface(
+                                         yuzu::server::detail::SseSurface::kLiveRead)
+                                   : 0;
                 if (!shutdown_drain::keep_draining_for_work(elapsed, min_grace, running,
-                                                            workflow_runs))
+                                                            workflow_runs, live_reads))
                     break;
-                if (running > 0 || workflow_runs > 0) {
-                    spdlog::info("Draining: {} executions and {} workflow runs in flight, "
-                                 "waiting...",
-                                 running, workflow_runs);
+                if (running > 0 || workflow_runs > 0 || live_reads > 0) {
+                    spdlog::info("Draining: {} executions, {} workflow runs and {} live reads in "
+                                 "flight, waiting...",
+                                 running, workflow_runs, live_reads);
                 } else if (steady_clock::now() - last_log >= seconds(10)) {
                     // A countdown, so a long grace does not read as a hang and invite
                     // the second signal that hard-exits (UP-11).
@@ -14664,6 +14834,28 @@ private:
     /// store error, or no auth store at all — yields an EMPTY-principal,
     /// deny-all caller, which `build_classified_command` refuses as
     /// `AnonymousOperator` before any permission check runs.
+    /// The ONE arming check, used by BOTH the schedule runner and the outbox delivery loop (a
+    /// second hand-copied lambda is how the two would drift). Tri-state: permitted / denied /
+    /// UNAVAILABLE (a transient auth-store fault while resolving the creator's role): the caller
+    /// holds, it never records "authority denied" for an infrastructure fault. The creator's
+    /// legacy admin role is read LAZILY and fresh (never cached); JIT elevation does not count (a
+    /// background fire has no session). No auth store wired, or no creator = denied (fail closed).
+    [[nodiscard]] yuzu::server::ArmingResult schedule_arming(const std::string& principal,
+                                                             const std::string& plugin,
+                                                             const std::string& action,
+                                                             const std::unordered_map<std::string, std::string>& parameters) {
+        return yuzu::server::schedule_arming_permitted(
+            capability_registry_, rbac_store_.get(), principal, plugin, action, parameters,
+            [this, &principal]() -> yuzu::server::ArmingResult {
+                if (!auth_db_ || principal.empty())
+                    return false;
+                auto user = auth_db_->get_user(principal);
+                if (user)
+                    return user->role == auth::Role::admin;
+                return yuzu::server::legacy_admin_lookup_failure(user.error());
+            });
+    }
+
     yuzu::server::DispatchCaller derive_dispatch_caller_for_username(const std::string& username) {
         bool principal_resolves = false;
         std::string role_label;
@@ -14789,6 +14981,67 @@ private:
         return ok;
     }
 
+    /// HA WS-5 (#5685): the Guardian reconcile's send, with the route-directory consult
+    /// `send_system_reserved` deliberately lacks (see its KNOWN LIMITATION above).
+    ///
+    /// A local session with no delivery path of its own (`needs_directory_consult`: empty
+    /// `gateway_node` and no stream, the shape a replay-adopted session has until its
+    /// re-announced CONNECTED lands on THIS replica) cannot take a push through `send_to`.
+    /// For that shape, and only that shape, read the agent's durable route once and queue the
+    /// push for the cluster that owns it. Every guard fails CLOSED:
+    ///  - a degraded directory read sends nothing (`route_unreadable`);
+    ///  - the row must be `routable` (session present, lease live, cluster set);
+    ///  - the row's `session_id` must equal this replica's session id for the agent, or the
+    ///    push would go to a superseded registration's cluster. The session id is read
+    ///    before the directory read and re-checked after it (a change during the read is
+    ///    `no_route`), and the flow withholds the push if the session changed since it
+    ///    started. A re-registration after that, before the send, can still queue rules built
+    ///    for the old session for the old cluster; they carry the same generation, so no
+    ///    later heartbeat repairs it until the generation moves (accepted). If a
+    ///    CONNECTED lands in that gap `send_via_directory` hands the push to `send_to`, and
+    ///    the outcome is still labelled `sent_remote`.
+    /// A direct-connected agent never has a route row, so it stays `undelivered` here exactly
+    /// as before. This path does not repeat `send_to`'s gateway-capability check (the session
+    /// has no advertised capabilities yet). `send_via_directory` also applies the per-OS kill
+    /// switch, but `__guard__.push_rules` is a protective action (`is_protective_action`), so it
+    /// is exempt and nothing is ever withheld here: do not count on a kill switch to stop this
+    /// push. Both replicas may push one agent: the claim and budget are per replica.
+    [[nodiscard]] GuardianPushOutcome send_guardian_push(const std::string& agent_id,
+                                                         const detail::ClassifiedCommand& cmd) {
+        constexpr auto kPush = yuzu::server::SystemReservedPush::guardian_push_rules;
+        auto count = [&](const char* result) {
+            metrics_
+                .counter("yuzu_server_system_reserved_push_total",
+                         {{"capability", std::string(yuzu::server::system_reserved_push_label(kPush))},
+                          {"result", result}})
+                .increment();
+        };
+        const auto route =
+            yuzu::server::resolve_guardian_directory_route(registry_, gateway_route_store_.get(),
+                                                           agent_id);
+        switch (route.kind) {
+        case yuzu::server::GuardianDirectoryRoute::Kind::not_needed:
+            if (send_system_reserved(agent_id, cmd, kPush)) {
+                forward_gateway_pending();
+                return GuardianPushOutcome::sent;
+            }
+            return GuardianPushOutcome::undelivered;
+        case yuzu::server::GuardianDirectoryRoute::Kind::unreadable:
+            return GuardianPushOutcome::route_unreadable;
+        case yuzu::server::GuardianDirectoryRoute::Kind::routed:
+            if (registry_.send_via_directory(agent_id, cmd, route.cluster_id)) {
+                count("sent");
+                forward_gateway_pending();
+                return GuardianPushOutcome::sent_remote;
+            }
+            break;
+        case yuzu::server::GuardianDirectoryRoute::Kind::no_route:
+            break;
+        }
+        count("undelivered");
+        return GuardianPushOutcome::undelivered;
+    }
+
     [[nodiscard]] static std::string mint_sync_now_command_id() {
         const auto now_s = std::chrono::duration_cast<std::chrono::seconds>(
                                std::chrono::system_clock::now().time_since_epoch())
@@ -14842,7 +15095,8 @@ private:
     software_sync_resolve(const auth::Session& sess, const yuzu::server::software_sync::Selector& sel) {
         namespace software_sync = yuzu::server::software_sync;
         software_sync::Expansion ex;
-        ex.all_ids = [this] { return registry_.all_ids(); };
+        bool partial = false; // #2673: set by the same read that lists the fleet
+        ex.all_ids = [this, &partial] { return registry_.all_ids(&partial); };
         ex.group_members =
             [this](const std::string& group_id)
             -> std::optional<std::vector<std::string>> {
@@ -14892,8 +15146,9 @@ private:
                                        : "unknown";
             return out;
         };
-        return software_sync::resolve_targets(sel, derive_exec_visible(sess),
-                                               ex);
+        auto resolved = software_sync::resolve_targets(sel, derive_exec_visible(sess), ex);
+        resolved.partial_list = partial;
+        return resolved;
     }
 
     /// ManagementGroup:Write as a GLOBAL grant, decided from a session alone (the sync Runner has no
@@ -14924,12 +15179,25 @@ private:
         return yuzu::server::software_sync::fleet_admin_answer(facts);
     }
 
+    /// #2673: sweep audit rows awaiting a write. Touched only by the maintenance thread.
+    static constexpr std::size_t kMaxPendingSweepAudits = 1000;
+    std::deque<AuditEvent> pending_sweep_audits_;
+    std::size_t announced_sweep_audits_{0}; ///< front rows already logged as unwritten
+
+    void count_target_record_failure() {
+        metrics_
+            .counter("yuzu_exec_tracker_bookkeeping_failed_total",
+                     {{"op", "record_targets"}, {"surface", "dispatch"}})
+            .increment();
+    }
+
     /// The tracker row of one dispatch, created BEFORE it is sent so a fast reply cannot beat it. The
     /// ONE place this file writes an execution row's dispatcher (the v1 command routes' creator and
     /// the sync Runner's both go through it). `definition_id` is empty for a plain operator command.
     [[nodiscard]] std::expected<std::string, std::string>
     create_execution_row(const std::string& definition_id, const std::string& by,
-                         const std::string& scope, const std::string& parameter_values_json) {
+                         const std::string& scope, const std::string& parameter_values_json,
+                         std::int64_t response_window_s = 0) {
         if (!execution_tracker_)
             return std::unexpected(std::string("no execution tracker"));
         Execution exec;
@@ -14938,6 +15206,10 @@ private:
         exec.scope_expression = scope;
         exec.parameter_values = parameter_values_json;
         exec.dispatched_by = by;
+        exec.response_window_s = response_window_s;
+        // #2673: every caller of this seam sends through a dispatch that records the run's
+        // targets.
+        exec.expects_targets = true;
         return execution_tracker_->create_execution(exec);
     }
 
@@ -14952,9 +15224,10 @@ private:
                 return software_sync_resolve(sess, sel);
             };
             env.dispatch = [this](const auth::Session& sess, const std::vector<std::string>& ids,
-                                  std::int64_t delay_max_s, const std::string& execution_id) {
+                                  std::int64_t delay_max_s, const std::string& execution_id,
+                                  const software_sync::RunTargets& run) {
                 return push_sync_now_confined(sess, ids, std::string(software_sync::kSource),
-                                              delay_max_s, execution_id);
+                                              delay_max_s, execution_id, &run);
             };
             env.caller_unfiltered = [this](const auth::Session& sess) {
                 return !derive_exec_visible(sess).has_value();
@@ -14992,8 +15265,11 @@ private:
                 nlohmann::json params = {{"source", std::string(software_sync::kSource)}};
                 if (delay_max_s > 0)
                     params["delay_max_s"] = delay_max_s;
+                // #2673: the agents report at an offset inside `delay_max_s`, so the
+                // response window starts counting after it.
                 auto created = create_execution_row(std::string(software_sync::kSyncDefinitionId),
-                                                    sess.username, sel.expr, params.dump());
+                                                    sess.username, sel.expr, params.dump(),
+                                                    kDefaultResponseWindowSecs + delay_max_s);
                 if (!created) {
                     spdlog::warn("software sync: execution record not created ({}); the run goes on "
                                  "untracked",
@@ -15045,7 +15321,8 @@ private:
     [[nodiscard]] yuzu::server::software_sync::DispatchResult
     push_sync_now_confined(const auth::Session& sess, const std::vector<std::string>& ids,
                            const std::string& source, std::int64_t delay_max_s = 0,
-                           const std::string& execution_id = {}) {
+                           const std::string& execution_id = {},
+                           const yuzu::server::software_sync::RunTargets* run = nullptr) {
         yuzu::server::software_sync::DispatchResult out;
         if (ids.empty())
             return out;
@@ -15054,8 +15331,13 @@ private:
         if (!cmd)
             return out; // a command that cannot be classified sends nothing and reports no id
         out.command_id = command_id;
+        // #2673: said BEFORE the send, so a run whose list is never recorded cannot read
+        // `succeeded`.
+        yuzu::server::DispatchAnnouncement announcement(execution_tracker_.get(), execution_id,
+                                                        "software sync");
+        const auto visible = derive_exec_visible(sess);
         const auto result = yuzu::server::dispatch_system_reserved_ids(
-            ids, derive_exec_visible(sess),
+            ids, visible,
             [this, &cmd](const std::string& id) {
                 // One failing stream does not abandon the rest of the run: a send that throws is a
                 // frame that was not accepted, and `sent` stays exact.
@@ -15066,8 +15348,34 @@ private:
                     spdlog::warn("software sync: a send threw and counts as not accepted: {}", e.what());
                     return false;
                 }
-            });
+            },
+            /*collect_targets=*/!execution_id.empty());
         out.sent = static_cast<std::size_t>(result.sent);
+        announcement.close_if_empty(result.intended.empty() && result.sent == 0);
+        // #2673: this fan-out bypasses `wire_and_dispatch_confined`, so it records its own
+        // targets, before the gateway flush so a reply finds them.
+        if (announcement.tracked() && !result.intended.empty()) {
+            ConfinedDispatchOutcome recorded;
+            recorded.intended = result.intended;
+            recorded.contacted = result.contacted;
+            recorded.not_sent = result.not_sent;
+            std::unordered_set<std::string> known;
+            if (!recorded.not_sent.empty()) {
+                const auto all = registry_.all_ids();
+                known.insert(all.begin(), all.end());
+            }
+            auto targets = yuzu::server::build_dispatch_targets(recorded, known);
+            // Selected devices the run did not ask: intended, and not reached.
+            if (run) {
+                for (const auto& id : yuzu::server::authz::filter_to_scope(run->offline, visible))
+                    targets.push_back({id, yuzu::server::TargetDisposition::Offline});
+                for (const auto& id : yuzu::server::authz::filter_to_scope(run->too_old, visible))
+                    targets.push_back({id, yuzu::server::TargetDisposition::Withheld});
+            }
+            if (!announcement.record(targets, run && run->connected_only,
+                                     run && run->partial_list))
+                count_target_record_failure();
+        }
         if (out.sent > 0)
             forward_gateway_pending(); // gateway agents are only QUEUED
         return out;
@@ -15233,6 +15541,8 @@ private:
         // (per dispatch), never a ServerImpl member.
         auto route_fallback = std::make_shared<yuzu::server::GatewayRouteFallback>(
             registry_, gateway_route_store_.get());
+        // #2673: set by the SAME call that builds the broadcast list.
+        auto membership_degraded = std::make_shared<bool>(false);
         return yuzu::server::ConfinedDispatchSink{
             [this, &cmd, route_fallback](const std::string& aid) {
                 if (auto cluster = route_fallback->cluster_for(aid))
@@ -15240,20 +15550,21 @@ private:
                 return registry_.send_to(aid, cmd);
             },
             [this, &cmd] { return registry_.send_to_all(cmd); },
-            [this] {
+            [this, membership_degraded] {
                 // all_ids() copies only the ids under the registry lock — NOT
                 // to_json_obj()'s full 5-field-per-agent JSON serialisation under
                 // the heartbeat/dispatch hot-path mutex (gov perf-S2, the same
                 // rationale recorded at the inventory site ~12706). A confined
                 // operator broadcasting `__all__` is the enterprise-normal case.
-                return registry_.all_ids();
+                return registry_.all_ids(membership_degraded.get());
             },
             [route_fallback](const std::vector<std::string>& candidates) {
                 return route_fallback->prepare(candidates);
             },
             [this](const std::vector<std::string>& candidates) {
                 return registry_.has_remote_presence(candidates);
-            }};
+            },
+            [membership_degraded] { return *membership_degraded; }};
     }
 
     /// #881: the ONE place a `ContainmentGate` is built. Called once per
@@ -15588,6 +15899,8 @@ private:
             // consult. Null when the store failed to open at boot — a
             // GatewayRouteFallback with a null store is a pure no-op.
             gateway_route_store_.get());
+        if (outcome.targets_record_failed)
+            count_target_record_failure();
 
         // #881: this seam serves the MAJORITY of dispatch (MCP, workflows,
         // schedules, REST v1) — without this, quarantine enforcement here
@@ -17811,28 +18124,36 @@ private:
                 return httplib::Server::HandlerResponse::Unhandled;
             }
 
-            // /metrics: localhost always unauthenticated; remote depends on config
+            // /metrics (WP06 F57): authenticated unless `--metrics-no-auth`, or the operator
+            // opted in to trusting a direct loopback peer (`--metrics-trust-loopback`, default
+            // OFF: a same-host proxy/sidecar makes remote callers look loopback). The loopback
+            // decision is web_utils.hpp `metrics_loopback_peer_exempt` (one copy).
             if (req.path == "/metrics") {
-                if (req.remote_addr == "127.0.0.1" || req.remote_addr == "::1") {
+                if (cfg_.metrics_trust_loopback &&
+                    metrics_loopback_peer_exempt(req.remote_addr,
+                                                 request_has_forwarding_evidence(req))) {
                     return httplib::Server::HandlerResponse::Unhandled;
                 }
                 if (!cfg_.metrics_require_auth) {
                     return httplib::Server::HandlerResponse::Unhandled;
                 }
-                // Remote callers fall through to normal auth check below
+                // Everyone else falls through to the normal auth check below
             }
 
             auto session = auth_routes_->resolve_session(req);
 
             if (!session) {
-                // API calls and MCP endpoint get 401 JSON, pages get redirect
-                if (req.path.starts_with("/api/") || req.path == "/events" ||
-                    req.path.starts_with("/mcp/")) {
+                // The answer is decided by web_utils.hpp `unauthenticated_answer` (one copy):
+                // machine paths (`/api/`, `/events`, `/mcp/`, the `/metrics` scrape) get 401
+                // JSON, an htmx panel gets 401 + HX-Redirect, pages get the sign-in redirect.
+                const auto answer =
+                    unauthenticated_answer(req.path, !req.get_header_value("HX-Request").empty());
+                if (answer == UnauthenticatedAnswer::Json401) {
                     res.status = 401;
                     res.set_content(
                         R"({"error":{"code":401,"message":"unauthorized"},"meta":{"api_version":"v1"}})",
                         "application/json");
-                } else if (!req.get_header_value("HX-Request").empty()) {
+                } else if (answer == UnauthenticatedAnswer::HtmxRedirect401) {
                     // An htmx panel request: a 302 would be followed silently and the
                     // whole sign-in page swapped (script tags included) into the panel.
                     // 401 plus HX-Redirect makes htmx leave the page instead.
@@ -19278,6 +19599,8 @@ private:
         yuzu::server::legacy_events::register_legacy_events_routes(
             inline_sink, yuzu::server::legacy_events::Deps{
                              .deny_service_scoped_fn = deny_service_scoped_fn,
+                             .fleet_read_fn = fleet_read_fn, // WP06 F11
+                             .audit_fn = audit_fn,
                              .resolve_session_fn = resolve_session_fn,
                              .event_bus = &event_bus_,
                              .stream_budget = stream_budget_.get(),
@@ -19742,6 +20065,15 @@ private:
             // flips — same field and wiring as the other three background
             // engines' Deps.
             .should_stop = [this] { return stop_requested_.load(std::memory_order_acquire); },
+            // G01: the capability registry policy evaluation classifies a pair against before it
+            // dispatches (execute gate, Destructive class, reserved rows). Without it the
+            // evaluator refuses every dispatch (`unwired`), so this wiring is what lets a policy
+            // run at all. `capability_registry_` is declared before `policy_evaluator_`, so it
+            // outlives the evaluator.
+            .capability_registry = &capability_registry_,
+            // The `policy.dispatch` / `denied` audit rows; same store the other background
+            // engines write to.
+            .audit_store = audit_store_.get(),
         });
         policy_eval_thread_ = std::thread([this]() {
             spdlog::info("Policy evaluation thread started (cadence=10s, grace=15s)");
@@ -20130,6 +20462,32 @@ private:
                           "which denies fail-closed). Zero means the check ran and passed.",
                           "counter");
         metrics_.counter("yuzu_schedule_arming_denied_total");
+        // The arming answer could not be determined (a transient auth-store fault): the occurrence
+        // is HELD (schedule not advanced / outbox rescheduled), never counted as a denial.
+        metrics_.describe("yuzu_schedule_arming_unavailable_total",
+                          "Scheduled occurrences held because the arming principal's authority "
+                          "could not be determined (auth-store fault). Not a denial; retried.",
+                          "counter");
+        metrics_.counter("yuzu_schedule_arming_unavailable_total");
+        // Starvation signal: a held schedule is skipped without being asked, so without these two
+        // series nothing says how much scheduled work is not running during an auth-store outage.
+        metrics_.describe("yuzu_schedule_arming_deferred_total",
+                          "Due scheduled occurrences skipped this tick because an earlier arming "
+                          "check for them was unavailable and their hold has not lapsed. Not a "
+                          "denial; asked again when the hold lapses.",
+                          "counter");
+        metrics_.counter("yuzu_schedule_arming_deferred_total");
+        metrics_.describe("yuzu_schedule_due_held",
+                          "Scheduled occurrences currently held because their arming check was "
+                          "unavailable (auth-store fault), as of the last scheduler tick. 0 = none.",
+                          "gauge");
+        metrics_.gauge("yuzu_schedule_due_held").set(0.0);
+        metrics_.describe("yuzu_server_command_outbox_deliver_arming_unavailable_total",
+                          "Outbox occurrences rescheduled because the arming principal's "
+                          "authority could not be determined at send time (auth-store fault). "
+                          "Not a denial; retried with back-off.",
+                          "counter");
+        metrics_.counter("yuzu_server_command_outbox_deliver_arming_unavailable_total");
         // ADR-1007: absent-vs-zero carries the same meaning as the arming
         // counter above — zero means the second definition read always
         // succeeded and per-device enforcement applied to every fire;
@@ -20201,10 +20559,8 @@ private:
             // cases and the legacy-open posture are documented there.
             .arming_check = [this](const std::string& principal, const std::string& plugin,
                                    const std::string& action,
-                const std::unordered_map<std::string, std::string>& parameters) -> bool {
-                return yuzu::server::schedule_arming_permitted(capability_registry_,
-                                                               rbac_store_.get(), principal,
-                                                               plugin, action, parameters);
+                const std::unordered_map<std::string, std::string>& parameters) -> yuzu::server::ArmingResult {
+                return schedule_arming(principal, plugin, action, parameters);
             },
             // #6096: the outbox as the spent-ticket ledger (clock-free). A missing store
             // is an error, not an empty answer, so the runner holds rather than fires.
@@ -20247,12 +20603,10 @@ private:
                 // re-verified AGAIN here at send time (authority may have changed
                 // between enqueue and delivery), the load-bearing re-authorization.
                 .arming_check = [this](const std::string& principal, const std::string& plugin,
-                                       const std::string& action,
-                const std::unordered_map<std::string, std::string>& parameters) -> bool {
-                    return yuzu::server::schedule_arming_permitted(capability_registry_,
-                                                                   rbac_store_.get(), principal,
-                                                                   plugin, action, parameters);
-                },
+                                   const std::string& action,
+                const std::unordered_map<std::string, std::string>& parameters) -> yuzu::server::ArmingResult {
+                return schedule_arming(principal, plugin, action, parameters);
+            },
                 .should_stop = [this] { return stop_requested_.load(std::memory_order_acquire); },
                 // #3678 (R4): the dispatch counts (DispatchPosition) the retry limit is
                 // measured on. An unwired tracker reads as unreadable, which HOLDS every
@@ -20308,6 +20662,8 @@ private:
                         if (leader_gate_permits<background_job_class("schedule_runner.tick")>(
                                 leader_elector_.get()))
                             schedule_runner_->tick();
+                        else
+                            schedule_runner_->on_demoted();
                     } catch (const std::exception& e) {
                         metrics_.counter("yuzu_schedule_tick_errors_total").increment();
                         spdlog::error("schedule_runner: tick threw ({}) — thread continuing",
@@ -20385,6 +20741,9 @@ private:
                 // execution_tracker.cpp's kStuckExecWindowSecs/kStuckExecMax-
                 // PlausibleSkewSecs for how this cadence sizes those constants.
                 constexpr int kStuckExecReapEveryNTicks = 450; // ~15 minutes at 2s/tick
+                // #2673: the response-deadline sweep. Frequent, because a silent device holds its
+                // run at `running` until this pass marks it.
+                constexpr int kDeadlineSweepEveryNTicks = 15; // ~30 seconds at 2s/tick
                 // ADR-1007: per-device concurrency claim stale-claim reconciler
                 // cadence — see the call site's own comment for the rationale.
                 constexpr int kConcurrencyClaimReconcileEveryNTicks = 150; // ~5 minutes at 2s/tick
@@ -20806,6 +21165,91 @@ private:
                             }
                         }
 
+                        // 2e3) #2673: time out dispatched agents that stayed silent past
+                        // their run's response deadline, then finish those runs.
+                        if (execution_tracker_ && execution_tracker_->is_open() &&
+                            tick % kDeadlineSweepEveryNTicks == 0 &&
+                            !stop_requested_.load(std::memory_order_acquire)) {
+                            YUZU_ASSERT_BACKGROUND_JOB( // WS-10 ReplicaSafe
+                                "execution_tracker.sweep_response_deadlines");
+                            const auto count = [this](const char* outcome, double n) {
+                                metrics_
+                                    .counter("yuzu_exec_tracker_deadline_sweep_total",
+                                             {{"outcome", outcome}})
+                                    .increment(n);
+                            };
+                            if (auto swept = execution_tracker_->sweep_response_deadlines([this] {
+                                    return stop_requested_.load(std::memory_order_acquire);
+                                })) {
+                                if (swept->timed_out_targets > 0)
+                                    count("timed_out",
+                                          static_cast<double>(swept->timed_out_targets));
+                                if (swept->unknown_targets > 0)
+                                    count("unknown",
+                                          static_cast<double>(swept->unknown_targets));
+                                if (swept->failed_runs > 0)
+                                    count("run_failed", static_cast<double>(swept->failed_runs));
+                                if (swept->held)
+                                    count("held", 1);
+                                if (swept->capped)
+                                    count("capped", 1);
+                                if (swept->skipped)
+                                    count("skipped", 1);
+                                if (swept->clock_anomaly)
+                                    count("clock_anomaly", 1);
+                                // A background writer changing run results is audited. The
+                                // rows are queued and written below, so a failed write costs
+                                // this shared thread one attempt and is retried next pass.
+                                for (const auto& run : swept->runs) {
+                                    AuditEvent ev;
+                                    ev.timestamp =
+                                        std::chrono::duration_cast<std::chrono::seconds>(
+                                            std::chrono::system_clock::now().time_since_epoch())
+                                            .count();
+                                    ev.principal = "system";
+                                    ev.action = "execution.deadline_sweep";
+                                    ev.target_type = "execution";
+                                    ev.target_id = run.execution_id;
+                                    ev.detail =
+                                        "timed_out=" + std::to_string(run.timed_out) +
+                                        " unknown=" + std::to_string(run.unknown) + " finished=" +
+                                        (run.finished_status.empty() ? std::string("no")
+                                                                     : run.finished_status);
+                                    ev.result = "success";
+                                    pending_sweep_audits_.push_back(std::move(ev));
+                                }
+                            } else {
+                                spdlog::warn("response deadline sweep failed: {}", swept.error());
+                                count("degraded", 1);
+                            }
+                            const auto flushed = yuzu::server::flush_audit_queue(
+                                pending_sweep_audits_, announced_sweep_audits_,
+                                [this](const AuditEvent& ev) {
+                                    return audit_store_ && audit_store_->is_open() &&
+                                           audit_store_->log(ev);
+                                },
+                                [this] { return stop_requested_.load(std::memory_order_acquire); },
+                                kMaxPendingSweepAudits,
+                                [](const AuditEvent& ev) {
+                                    spdlog::error("deadline sweep: audit row not yet written for "
+                                                  "execution_id={} ({})",
+                                                  ev.target_id, ev.detail);
+                                },
+                                [](const AuditEvent& ev) {
+                                    spdlog::error("deadline sweep: audit row dropped for "
+                                                  "execution_id={} ({})",
+                                                  ev.target_id, ev.detail);
+                                });
+                            if (flushed.dropped > 0)
+                                count("audit_dropped", static_cast<double>(flushed.dropped));
+                            if (flushed.write_failed) {
+                                count("audit_failed", 1);
+                                spdlog::warn("deadline sweep: audit write failed; {} row(s) "
+                                             "will be retried",
+                                             pending_sweep_audits_.size());
+                            }
+                        }
+
                         // 2f) Per-device concurrency claim stale-claim reconciler
                         // (ADR-1007) — piggybacks this thread's tick counter like
                         // the reaps above. A ~5m cadence: frequent enough that a
@@ -20992,6 +21436,11 @@ private:
                         spdlog::error("result_set_maint: tick threw unknown — thread continuing");
                     }
                 }
+                // #2673: the queue is in memory, so say what is lost with it.
+                for (const auto& ev : pending_sweep_audits_)
+                    spdlog::error("deadline sweep: audit row not written before shutdown for "
+                                  "execution_id={} ({})",
+                                  ev.target_id, ev.detail);
             });
         }
 
@@ -21903,6 +22352,23 @@ private:
                 return std::nullopt;
             return device_inventory_store_->list_device_ci_after(q);
         };
+        // The `changed_since` watermark both bulk-read transports stamp on the FIRST response of a
+        // walk only (no cursor, no agent_id; hardware_ci_page::with_watermark). An unwired store
+        // reads as a failure (nullopt), never a guessed value, and the transports answer that as a
+        // 503 / internal error.
+        auto hw_ci_watermark_fn = [this]() -> std::optional<std::int64_t> {
+            if (!device_inventory_store_)
+                return std::nullopt;
+            return device_inventory_store_->device_ci_watermark();
+        };
+        // Counts a bulk read refused as busy. The label is chosen here from the closed Surface
+        // enum, never from request text.
+        auto hw_ci_read_busy_fn = [this](hardware_ci_page::Surface surface) {
+            metrics_
+                .counter("yuzu_hardware_ci_read_busy_total",
+                         {{"surface", surface == hardware_ci_page::Surface::kMcp ? "mcp" : "rest"}})
+                .increment();
+        };
         // agent_id -> hostname, one bulk read of the 30-day roster. Shared by the Software
         // devices tables and the Quarantined devices panel.
         auto hw_hostnames_fn = [this]() -> std::unordered_map<std::string, std::string> {
@@ -22145,7 +22611,21 @@ private:
             -> std::expected<std::optional<Execution>, std::string> {
             if (!execution_tracker_)
                 return std::unexpected(std::string("no execution tracker"));
-            return execution_tracker_->get_execution_checked(execution_id);
+            auto read = execution_tracker_->get_execution_checked(execution_id);
+            if (!read || !*read)
+                return read;
+            // #2673: keep "answered with a failure" apart from devices that never answered.
+            const auto coverage = execution_tracker_->get_coverage_checked(execution_id);
+            if (!coverage)
+                return std::unexpected(std::string("coverage read degraded"));
+            if (coverage->recorded)
+                // All from the one coverage read, so a sweep between the two reads cannot
+                // hide a device's failure.
+                (*read)->unanswered = Execution::Unanswered{
+                    coverage->failed, coverage->timed_out, coverage->not_delivered,
+                    coverage->unknown,
+                    coverage->offline + coverage->not_sent + coverage->withheld};
+            return read;
         };
         const software_sync::UnfilteredFn sync_unfiltered_fn = [this](const auth::Session& sess) {
             return !derive_exec_visible(sess).has_value();
@@ -22161,6 +22641,9 @@ private:
                              .ci_detail_fn = hw_ci_detail_fn,
                              .ci_page_reader = hw_ci_page_reader,
                              .ci_collation_gate = &collation_gate_,
+                             .ci_read_slots = hardware_ci_read_slots_.get(),
+                             .ci_read_busy_fn = hw_ci_read_busy_fn,
+                             .ci_watermark_fn = hw_ci_watermark_fn,
                              // Actions lens (generic action runner): the connected
                              // agent's advertised plugins/actions, copied into the
                              // gRPC-free HwPluginActions shape.
@@ -22467,8 +22950,11 @@ private:
                     auto fc = compliance_api->fleet_compliance();
                     if (!fc)
                         return std::nullopt;
-                    return home::ComplianceFigure{fc->total_checks, fc->compliant, fc->non_compliant,
-                                                  fc->unknown, fc->compliance_pct};
+                    // `error` and `blocked` count as failing, like `non_compliant`: the tile,
+                    // the compliance page's readout and its row pills are defined to agree.
+                    return home::ComplianceFigure{fc->total_checks, fc->compliant,
+                                                  fc->non_compliant, fc->unknown,
+                                                  fc->compliance_pct, fc->error, fc->blocked};
                 },
                 .failed_fn = [this]() -> std::optional<std::vector<home::FailedRow>> {
                     if (!execution_tracker_)
@@ -24342,6 +24828,15 @@ private:
         // it stamps the principal, the effective role the route captured per binding, the
         // engine class and the session correlator. MUST run BEFORE register_routes().
         rest_api_v1_->set_audit_as_session_fn(auth_routes_->audit_as_session_fn());
+        // #2146: the per-device live read (POST /dex/devices/{id}/live) and the quarantine
+        // release-confirm wait refuse a NEW wait once the server is draining or stopping, the
+        // same predicate MCP's set_draining_fn reads below. The poll's abort is NOT this
+        // predicate: draining flips at drain start and would abort reads the drain is waiting
+        // for; the poll watches StreamBudget::closing(), which flips when the drain ends.
+        rest_api_v1_->set_draining_fn([this] {
+            return draining_.load(std::memory_order_acquire) ||
+                   stop_requested_.load(std::memory_order_acquire);
+        });
         // #6086: GET/PUT/DELETE /api/v1/dex/score-policy. The reader and the two conditional
         // writes borrow runtime_config_store_ by reference. stop() waits for and joins the
         // listener thread(s) before it resets the store, so no handler is running when the
@@ -25141,6 +25636,9 @@ private:
             tool_deps.ci_detail_fn = hw_ci_detail_fn;
             tool_deps.ci_page_reader = hw_ci_page_reader;
             tool_deps.ci_collation_gate = &collation_gate_;
+            tool_deps.ci_read_slots = hardware_ci_read_slots_.get();
+            tool_deps.ci_read_busy_fn = hw_ci_read_busy_fn;
+            tool_deps.ci_watermark_fn = hw_ci_watermark_fn;
             tool_deps.dex_score_fn = hw_dex_score_fn;
             tool_deps.quarantine_list_fn = hw_quarantine_list_fn;
             // #7624: records an operator ended by force whose device still owes a release, for
@@ -25361,6 +25859,9 @@ private:
                 return draining_.load(std::memory_order_acquire) ||
                        stop_requested_.load(std::memory_order_acquire);
             });
+            // get_device_live's #7110 re-decision tells a withdrawn permission from an
+            // unreadable gate: the SAME typed gate the REST purge and live routes hold.
+            mcp_server_->set_scoped_gate_fn(scoped_gate_fn);
             // ADR-0031 WS-A4 (ninth family): the SAME Guardian-read API seam
             // instance the REST GET /api/v1/guaranteed-state/* handlers use
             // (constructed unconditionally above), so the 8 seamed MCP Guardian
@@ -25912,6 +26413,7 @@ private:
         // which this route previously had no branch for and now needs one.
         auto legacy_route_fallback = std::make_shared<yuzu::server::GatewayRouteFallback>(
             registry_, gateway_route_store_.get());
+        bool legacy_membership_degraded = false; // #2673: set by the list read below
         const yuzu::server::ConfinedDispatchSink sink{
             [&](const std::string& aid) {
                 if (auto cluster = legacy_route_fallback->cluster_for(aid))
@@ -25919,13 +26421,14 @@ private:
                 return registry_.send_to(aid, *classified);
             },
             [&] { return registry_.send_to_all(*classified); },
-            [&] { return registry_.all_ids(); },
+            [&] { return registry_.all_ids(&legacy_membership_degraded); },
             [legacy_route_fallback](const std::vector<std::string>& candidates) {
                 return legacy_route_fallback->prepare(candidates);
             },
             [&](const std::vector<std::string>& candidates) {
                 return registry_.has_remote_presence(candidates);
-            }};
+            },
+            [&] { return legacy_membership_degraded; }};
         // #881: one of the two production sites that hits the unfiltered
         // `send_to_all_unfiltered` fast path in practice — a default install
         // with RBAC disabled (or a legacy-admin superuser) resolves
@@ -26002,7 +26505,11 @@ private:
             // fact, and must not fall through to the generic catch-all
             // below — mirrors command_routes.cpp's identical branch.
             res.status = 503;
-            if (containment_gate.fail_closed) {
+            if (result.membership_partial && !result.intended_count) {
+                res.set_content(
+                    R"({"error":{"code":503,"message":"the target list could not be read, so nobody was resolved","reason":"target_resolution_failed","retry_after_ms":5000},"meta":{"api_version":"v1"}})",
+                    "application/json");
+            } else if (containment_gate.fail_closed) {
                 res.set_content(
                     R"({"error":{"code":503,"message":"containment state is unreadable — dispatch is failing closed and reaching no agent; check the quarantine store","reason":"containment_unreadable","retry_after_ms":5000},"meta":{"api_version":"v1"}})",
                     "application/json");
@@ -26021,6 +26528,11 @@ private:
             } else if (result.kill_switched_os_count > 0) {
                 res.set_content(
                     R"({"error":{"code":503,"message":"every target runs an OS for which this plugin action is switched off — dispatch was withheld, not attempted","reason":"kill_switched_os","retry_after_ms":null},"meta":{"api_version":"v1"}})",
+                    "application/json");
+            } else if (result.intended_count == 0) {
+                res.status = 422;
+                res.set_content(
+                    R"({"error":{"code":422,"message":"no targets: nothing you can dispatch to matched this request. Broadcast targeting considers only connected agents.","reason":"no_targets","retry_after_ms":null},"meta":{"api_version":"v1"}})",
                     "application/json");
             } else {
                 res.set_content(
@@ -26090,6 +26602,14 @@ private:
     /// plus the same closures). The initialiser is `kInitialCollationGate` (Unproven), never
     /// Trusted. tests/test_pg_collation_check_wiring_lexical.py pins the order and the initialiser.
     std::atomic<pg::CollationGate> collation_gate_{pg::kInitialCollationGate};
+    /// The bulk device-CI read's concurrency cap (#7949/#7951, bulk_read_slots.hpp): ONE instance
+    /// shared by `hardware_routes_` (`Deps::ci_read_slots`) and `mcp_server_`
+    /// (`ToolDeps::ci_read_slots`), so REST and MCP draw on the same slots. It holds no store
+    /// pointer; it is declared BEFORE both borrowers so it is destroyed after them. Built in the
+    /// constructor (always, never null) once the effective pool size is known, because the
+    /// semaphore's capacity is fixed at construction.
+    /// tests/test_pg_collation_check_wiring_lexical.py pins the order and both wiring sites.
+    std::unique_ptr<yuzu::server::BulkReadSlots> hardware_ci_read_slots_;
     detail::EventBus event_bus_;
     detail::AgentRegistry registry_;
     /// Fleet health aggregation (heartbeat status_tags -> yuzu_fleet_* gauges, and the per-device

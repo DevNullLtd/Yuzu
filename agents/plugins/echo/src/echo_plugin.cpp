@@ -1226,6 +1226,22 @@ public:
         return 1;
     }
 
+    // The database closed at run time (a failed rollback, #8099) while the plugin stays online:
+    // answer the actions that would otherwise report a healthy empty store with the offline error
+    // and tell the caller not to run them. Which actions, and why the others are left alone, is
+    // refused_on_closed_store's contract. Only reads the lock-free liveness probes, so a long
+    // `echo sql` or a rollup holding the database mutex cannot stall a tick here.
+    bool refuse_on_closed_store(yuzu::CommandContext& ctx, std::string_view action) {
+        if (!db_)
+            return false;
+        const auto line = yuzu::echo::format_closed_store_refusal(action, db_->is_open(),
+                                                                 db_->query_engine_available());
+        if (!line)
+            return false;
+        ctx.write_output(*line);
+        return true;
+    }
+
     int execute_dispatch(yuzu::CommandContext& ctx, std::string_view action, yuzu::Params params) {
         if (!online_.load(std::memory_order_acquire)) {
             OfflineState offline;
@@ -1256,10 +1272,14 @@ public:
             return 1;
         }
 
-        if (action == "collect_fast")
-            return do_collect_fast(ctx);
+        // collect_slow first: it reconciles the storage-offline tag, which a closed store still
+        // needs published, and then applies the same closed-store refusal itself.
         if (action == "collect_slow")
             return do_collect_slow(ctx);
+        if (refuse_on_closed_store(ctx, action))
+            return 1;
+        if (action == "collect_fast")
+            return do_collect_fast(ctx);
         if (action == "collect_perf")
             return do_collect_perf(ctx);
         if (action == "collect_software")
@@ -2255,7 +2275,7 @@ private:
         // partial ARP table must never be diffed against the last COMPLETE
         // snapshot (it would manufacture false appeared/removed forensic
         // events) or replace it as the new baseline -- same
-        // collect-or-retain contract as the service/mapdrive legs below.
+        // collect-or-retain contract as the service/user/mapdrive legs below.
         // arp_pre, when supplied, carries the OUTCOME of a precollection
         // attempt (nullopt if that threw -- do_collect_fast), not just the
         // entries.
@@ -2673,8 +2693,8 @@ private:
 
     // ── collect_slow: services + users ────────────────────────────────────────
     // Unlocked implementation -- caller must hold collect_mu_
-    // skipped_sources: see collect_fast_impl's parameter doc above -- service
-    // and mapdrive are BOTH collected entirely inside this function (no
+    // skipped_sources: see collect_fast_impl's parameter doc above -- service,
+    // user and mapdrive are ALL collected entirely inside this function (no
     // outer precollection stage like arp/dns/netqual has), so this is the
     // only place their collect_or_retain skip can be recorded for do_snapshot.
     int collect_slow_impl(yuzu::CommandContext& ctx,
@@ -2736,29 +2756,43 @@ private:
         // User diff
         const auto user_state = yuzu::echo::source_enabled_state(*db_, "user");
         if (user_state.value_or(false)) {
-            const std::string usr_key{yuzu::echo::diff_state_key("user")}; // #538
-            auto current = yuzu::echo::enumerate_users();
-            yuzu::echo::scrub_wire_strings(current); // baseline round-trips losslessly
-            auto prev_json = db_->get_state(usr_key);
-            auto previous = json_to_users(prev_json);
-
-            auto typed = yuzu::echo::compute_user_events(previous, current, ts, snap_id);
-            // Events + baseline in ONE transaction (#1654).
-            const std::string state_json = users_to_json(current).dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
-            const bool ok = typed.empty()
-                                ? db_->set_state(usr_key, state_json)
-                                : db_->fold_user_events(
-                                      typed, yuzu::echo::StateWrite{usr_key, state_json});
-            if (!ok) {
-                const char* tok = typed.empty() ? "state_save_failed" : "insert_failed";
-                spdlog::error("ECHO: user {} — nothing persisted, next tick re-diffs", tok);
-                ctx.write_output(typed.empty() ? "error|user state_save_failed"
-                                               : "error|user insert failed");
-                note_health("user", tok);
-                return 1;
+            // enumerate_users() throws when the Windows session read did not answer, failed or
+            // was cut at the cap: same collect-or-retain contract as mapdrive below, so an
+            // unanswered read is never diffed as "everyone logged off".
+            auto res = yuzu::echo::collect_or_retain([] { return yuzu::echo::enumerate_users(); });
+            auto current = std::move(res.current);
+            if (!current) {
+                spdlog::warn("ECHO: user snapshot incomplete ({}) -- retaining baseline",
+                             res.skip_reason);
+                if (skipped_sources)
+                    skipped_sources->push_back("user");
+                note_health("user", "capture_incomplete");
             }
-            total_events += static_cast<int>(typed.size());
-            note_health("user", "events_recorded");
+            if (current) {
+                yuzu::echo::scrub_wire_strings(*current); // baseline round-trips losslessly
+                const std::string usr_key{yuzu::echo::diff_state_key("user")}; // #538
+                auto prev_json = db_->get_state(usr_key);
+                auto previous = json_to_users(prev_json);
+
+                auto typed = yuzu::echo::compute_user_events(previous, *current, ts, snap_id);
+                // Events + baseline in ONE transaction (#1654).
+                const std::string state_json = users_to_json(*current).dump(
+                    -1, ' ', false, nlohmann::json::error_handler_t::replace);
+                const bool ok =
+                    typed.empty()
+                        ? db_->set_state(usr_key, state_json)
+                        : db_->fold_user_events(typed, yuzu::echo::StateWrite{usr_key, state_json});
+                if (!ok) {
+                    const char* tok = typed.empty() ? "state_save_failed" : "insert_failed";
+                    spdlog::error("ECHO: user {} — nothing persisted, next tick re-diffs", tok);
+                    ctx.write_output(typed.empty() ? "error|user state_save_failed"
+                                                   : "error|user insert failed");
+                    note_health("user", tok);
+                    return 1;
+                }
+                total_events += static_cast<int>(typed.size());
+                note_health("user", "events_recorded");
+            }
         } else {
             note_health("user", skip_token(user_state));
         }
@@ -2976,7 +3010,7 @@ private:
                 // persisted anything on this path, so the cursor stays
                 // exactly as last written -- skip this tick's status/persist
                 // entirely, same collect_or_retain skip-and-retain contract
-                // as service/mapdrive above (echo_capture_status.hpp:187).
+                // as service/user/mapdrive above (echo_capture_status.hpp:187).
                 spdlog::warn("ECHO: {} cursor collect incomplete ({}) -- retaining cursor",
                             src_name, e.what());
                 note_health(src_name, yuzu::echo::kCollectStatusCaptureIncomplete);
@@ -3178,17 +3212,51 @@ private:
     }
 
     int do_collect_slow(yuzu::CommandContext& ctx) {
+        // Return, never fall through to a reconcile that would read a missing store as closed: a
+        // null db_ (the plugin's EchoDatabase, which a wedge leaves in place) would publish
+        // rollback_wedged. The online_ gate makes this unreachable in a running agent (teardown
+        // stops the triggers before it resets db_); the check is parity with
+        // reconcile_db_health_publish.
+        if (!db_) {
+            ctx.write_output("error|Echo database not initialized");
+            return 1;
+        }
         {
             yuzu::PluginContext pctx{plugin_ctx_};
             reconcile_db_health_publish(pctx);
-            // Replay a storage-offline tag delete that failed when the open recovered. Stateless
-            // and safe: this tick runs only past the online_ gate, where nothing legitimately
-            // sets the key (go_offline runs only while offline).
-            if (pctx.storage_exists(yuzu::echo::kStorageOfflineKey) &&
-                !pctx.storage_delete(yuzu::echo::kStorageOfflineKey))
-                spdlog::warn("ECHO: the storage-offline heartbeat tag is still set after "
-                             "recovery and could not be cleared; retried on the next slow collect");
+            // Reconcile the storage-offline tag with the store, stateless. This tick runs only
+            // past the online_ gate, where go_offline never runs, so the only legitimate value
+            // here is rollback_wedged: the store was closed at run time by a failed rollback and
+            // nothing collects until the agent restarts. Anything else is stale (a previous
+            // run's tag, or a delete that failed when the open recovered) and is cleared.
+            const bool key_present = pctx.storage_exists(yuzu::echo::kStorageOfflineKey);
+            const bool store_open = db_->is_open();
+            switch (yuzu::echo::online_offline_tag_action(
+                store_open, key_present,
+                key_present ? pctx.storage_get(yuzu::echo::kStorageOfflineKey) : std::string{})) {
+            case yuzu::echo::OfflineTagAction::publish_wedged:
+                if (pctx.storage_set(yuzu::echo::kStorageOfflineKey, yuzu::echo::kRollbackWedgedToken))
+                    spdlog::error("ECHO: storage offline (rollback_wedged): the database was closed "
+                                  "after a transaction could not be rolled back; collection and "
+                                  "retention are stopped until the agent restarts");
+                else
+                    spdlog::warn("ECHO: failed to publish the storage-offline heartbeat tag; "
+                                 "retried on the next slow collect");
+                break;
+            case yuzu::echo::OfflineTagAction::clear:
+                if (!pctx.storage_delete(yuzu::echo::kStorageOfflineKey))
+                    spdlog::warn("ECHO: the storage-offline heartbeat tag is still set after "
+                                 "recovery and could not be cleared; retried on the next slow "
+                                 "collect");
+                break;
+            case yuzu::echo::OfflineTagAction::leave:
+                break;
+            }
         }
+        // After the reconcile, so a closed store still publishes its tag; nothing below may run on
+        // it (the mapdrive retry and the collect read every source as unreadable).
+        if (refuse_on_closed_store(ctx, "collect_slow"))
+            return 1;
         // §3.8 bounded mapdrive-backfill retry (related issue #5291): above collect_mu_, same as
         // init()'s call site, so hive I/O never runs under the shared lock. Cheap when nothing is
         // due (phase A's own short lock-and-check) — see retry_pending_mapdrive_backfill's banner.
@@ -3906,8 +3974,8 @@ private:
         const bool dns_on = source_enabled(*db_, "dns");
         const bool netqual_on = source_enabled(*db_, "netqual");
         // round 3 (B3-002): names of every enabled source classified
-        // incomplete this pass (arp/service/mapdrive) -- accumulated across
-        // the arp precollection below AND collect_slow_impl's service/
+        // incomplete this pass (arp/service/user/mapdrive) -- accumulated across
+        // the arp precollection below AND collect_slow_impl's service/user/
         // mapdrive legs (collect_fast_impl's arp leg never adds to this: arp
         // is always precollected here, so its own internal else-branch is
         // unreachable for this caller). snapshot_result_line
@@ -3919,7 +3987,7 @@ private:
         // action wrote "echo|snapshot|complete" unconditionally.
         //
         // round 4 (BR4-001): that fix covered only the collect_or_retain /
-        // IncompleteCaptureError skip path (arp/service/mapdrive). An
+        // IncompleteCaptureError skip path (arp/service/user/mapdrive). An
         // ordinary persistence failure inside collect_fast_impl,
         // collect_slow_impl, or do_collect_software (each already writes
         // its own "error|... insert failed" line and returns 1) was still
@@ -3980,7 +4048,7 @@ private:
         // honesty response -- see the comment above skipped_sources.
         //
         // round 5 (adversarial-review finding): by this point skipped_sources
-        // already holds every arp/service/mapdrive name collect_fast_impl /
+        // already holds every arp/service/user/mapdrive name collect_fast_impl /
         // collect_slow_impl pushed for a collect_or_retain skip (each phase
         // rc above stays 0 for that kind of skip -- it's not a persistence
         // failure). Fold that into the honesty decision too, so a snapshot

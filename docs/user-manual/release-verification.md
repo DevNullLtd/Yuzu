@@ -67,7 +67,7 @@ certificate at build time and cannot be restamped.
 | CycloneDX SBOMs | One per binary archive, package and installer (the Compose Wizard zip, first-party HTML and JavaScript, has none), named after the file without its extension (`yuzu-linux-x64.cdx.json`, `yuzu-agent_X.Y.Z_amd64.cdx.json`, `YuzuAgentSetup-X.Y.Z.cdx.json`, ...), and one per image: `yuzu-{server,gateway,postgres}-image.cdx.json` and `yuzu-{server,gateway,agent}-chisel-image.cdx.json` | `cyclonedx validate` |
 | SPDX SBOMs | `*.spdx.json`, the same set | `spdx-tools validate` |
 | SLSA provenance | `<artifact>.intoto.jsonl` where present: the platform archives and native installers of v0.11.0-rc2 and later (the Docker images' provenance is in GitHub's attestation registry only; which releases the registry holds is in section 4) | `gh attestation verify` |
-| Docker images | `ghcr.io/${OWNER}/yuzu-{server,gateway,postgres}:<tag>` and `ghcr.io/${OWNER}/yuzu-{server,gateway,agent}-chisel:<tag>` (the `-chisel` variants' operating-system packages are not vulnerability-scanned: [below](#image-vulnerability-scan-before-publishing)) | `cosign verify` |
+| Docker images | `ghcr.io/${OWNER}/yuzu-{server,gateway,postgres}:<tag>` and `ghcr.io/${OWNER}/yuzu-{server,gateway,agent}-chisel:<tag>` (the `-chisel` variants record their operating-system packages as dpkg `status.d` files, one per package: [below](#image-vulnerability-scan-before-publishing)) | `cosign verify` |
 | Image vulnerability scan reports | `trivy-yuzu-{server,gateway,postgres}.attempt-<N>.{json,txt,gate.txt}` and `trivy-yuzu-{server,gateway,agent}-chisel.attempt-<N>.{json,txt,gate.txt}`, and the same names with `grype-` for the second scanner, `<N>` being the workflow run attempt, and each passing attempt's publish journal `publish-<image>.attempt-<N>.txt` (none on v0.15.0 or any earlier release: the scan postdates them) | `sha256sum -c SHA256SUMS`; see [below](#image-vulnerability-scan-before-publishing) |
 | Agent-bundle image scan report | `trivy-yuzu-agent-bundle-chisel.attempt-<N>.{json,txt,gate.txt}`, `grype-yuzu-agent-bundle-chisel.attempt-<N>.{json,txt,gate.txt}` and `publish-yuzu-agent-bundle-chisel.attempt-<N>.txt`, attached after the release with its own checksum list `yuzu-agent-bundle-chisel-image-vuln-gate.attempt-<N>.SHA256SUMS` and `.sigstore` (none on v0.15.0 or any earlier release) | `cosign verify-blob` with the same identity as `SHA256SUMS`, then `sha256sum -c` that list ([commands below](#image-vulnerability-scan-before-publishing)) |
 
@@ -140,7 +140,7 @@ acceptance, follow its pull-request reference and check who approved it there.
 The release scan also refuses to push, rather than report a clean scan, when:
 
 - the scanner sees no operating-system package in an image that is not on the reviewed not-covered
-  list (the chiselled images are on it, below);
+  list (no image is on it; the chiselled images are covered, below);
 - the scanner cannot show its database holds advisories for the image's operating-system release,
   as the scanner identifies that release from the image's files: the scanner marks the release end
   of life; the distribution is not Debian, Ubuntu or Alpine; the version is a pre-release (`_alpha`,
@@ -152,6 +152,9 @@ The release scan also refuses to push, rather than report a clean scan, when:
   does not report the imported database as that one);
 - grype does not detect the operating-system release whose packages Trivy scanned (it would then
   match none of them);
+- grype read no operating-system package from a package database in an image whose operating-system packages Trivy
+  scanned, or its package list could not be read (it would then match none of them). The check is
+  for at least one such package, not a comparison with Trivy's count;
 - one of the grype database's providers that the image needs (NVD for every image, and the Alpine,
   Debian or Ubuntu feed for an image on that release) is missing, or was last captured more than 72
   hours ago, unless a provider waiver for it is in force (next paragraph).
@@ -171,19 +174,38 @@ the capture, so a fix published upstream since then may be missing from the verd
 <time>, <N> hours old (over the 72-hour limit), admitted by the provider waiver at
 .grypeignore.yaml:<line>: expires ..., approved_by ..., approval_ref ..., approved_on ...` line and a
 `DEGRADED: provider waiver in force (<name>)` line; a scan that used none says `provider waiver:
-none used`. To see whether any image of a release was scanned degraded (in the directory of its
-verified assets):
+none used`. `DEGRADED:` appears only for an image that passed under a waiver. The release notes
+of such a release carry an "Image scan: DEGRADED" section, written from the published
+attempt's own reports. To see it yourself (in the directory of its verified assets):
 
 ```bash
-grep -H -e '^provider waiver:' -e '^DEGRADED:' grype-*.attempt-*.gate.txt
+grep -H -e '^gate:' -e '^provider waiver:' -e '^DEGRADED:' grype-*.attempt-*.gate.txt
 ```
 
-A grype `.gate.txt` with no `provider waiver:` line at all records nothing either way. A
-`gate: pass` line alone therefore does not say whether a pass was degraded; read the
-`DEGRADED:` line too. The waiver bounds how long it is in force (14 days), not how old the
-capture it admits may be: the capture's age is on the `provider waiver:` line. The project's
-release procedure requires the release notes of a release scanned degraded to say so; the
-reports are the record either way. Follow the waiver's `approval_ref` to audit it,
+Only the highest attempt of each image whose publish journal ends `publish: tagged` counts: the
+release also attaches the reports of refused earlier attempts. A grype `.gate.txt` with no
+`provider waiver:` line at all records nothing either way. A `gate: pass` line alone therefore
+does not say whether a pass was degraded; read the `DEGRADED:` line too. A report that is not a
+pass can carry one of these `provider waiver:` lines instead, and none of them is a degraded
+pass:
+
+- `stale and not waived: the <name> waiver lapsed during this run ...`: the waiver's date passed
+  while the release was being scanned, so the stale provider was not admitted for that image and
+  its `gate:` line is a `FAIL`.
+- `not admitted: the waivers file could not be read again ...` or `not admitted: re-checking the
+  run's provider waiver failed ...`: the gate could not confirm the waiver for that image and
+  refused it (a `FAIL`); this is not a lapse.
+- `in force (<name>), but the image did not pass, so nothing was admitted by it`: the image failed
+  for another reason.
+- `in force for this run (<name>), but the image was not judged`, or `stale and not waived ...
+  and the image was not judged`: the gate stopped (or was cancelled) before this image.
+
+The waiver bounds how long it is in force (14 days), not how old the capture it admits may be:
+the capture's age is on the `provider waiver:` line. The release workflow writes the "Image
+scan: DEGRADED" section into the release notes from the published attempt's reports (the
+attempt found as described above); the agent-bundle image is scanned after the notes are
+written and is NOT covered by it, so audit its reports with the same `grep`. The reports are the
+record either way. Follow the waiver's `approval_ref` to audit it,
 as for an accepted finding, and read its `statement` (the evidence of the stall) in the tag's own
 file: `git show vX.Y.Z:.grypeignore.yaml`.
 
@@ -194,10 +216,22 @@ What this does **not** gate:
 
 - HIGH and lower findings, and CRITICAL findings with no fix released: they are in the report, not
   refused.
-- The operating-system packages of the chiselled images (`yuzu-*-chisel`, and the agent-bundle delivery
-  image): they are built from Ubuntu package slices with no package database Trivy can read, so Trivy
-  does not scan their OS packages; grype matches some of them, but the release scan does not prove
-  that coverage. Each Trivy `.gate.txt` says `coverage: not-covered` for them. Choose the non-chisel image if you need its OS packages covered by this scan.
+- Unfixed findings in the operating-system packages of the chiselled images (`yuzu-*-chisel` and the
+  agent-bundle delivery image). They are built from Ubuntu package slices and carry no package
+  database of their own; the build writes one dpkg `status.d` record per cut package, so Trivy and
+  grype read those packages and the gate refuses a fixable CRITICAL in them like in any other
+  image. The records are per package: a slice is recorded as its whole package, so a finding in a
+  file the slice does not ship can be reported. No image is on the not-covered list: an image in
+  which Trivy sees no OS package fails the gate as unscanned, but one that lost only some of its
+  records is not detected. Trivy reading these records was checked by hand on one image, and the
+  gate does not check what grype matched in them. The agent-bundle image has three OS packages
+  (`base-files`, `base-passwd`, `busybox-static`); the release archives it delivers are not OS
+  packages and carry their own SBOMs. Scanning a chisel image with your own Trivy or grype lists those packages
+  and their unfixed MEDIUM and lower findings; the gate does not refuse those. If a release
+  refuses a chisel image for a fixable CRITICAL, rebuild so the chisel archive resolves the fixed
+  package version, or accept the finding in `.trivyignore.yaml` or `.grypeignore.yaml` scoped to
+  that package and its exact version (a record covers a whole package, so scope it to the version
+  and say in the statement which shipped file is affected).
 - PostgreSQL itself in `yuzu-postgres`: its packages come from the PostgreSQL project's repository,
   which publishes no advisories the scanner matches, and the image holds them at the pinned minor.
 - Anything statically linked into the server and agent binaries. The gateway's bundled Erlang/OTP
@@ -218,7 +252,7 @@ every package), `trivy-<image>.attempt-<N>.txt` (the same as a table) and
 date, the OS, the OS package count, the coverage, the advisory-data check, the accepted-findings
 file's hash and the result), and grype's `grype-<image>.attempt-<N>.json`, `.txt` and `.gate.txt`
 (the grype version, the database's archive, checksum and build time, the image ID, the detected
-distribution, the matches not accepted and the accepted ones with the fixable CRITICALs among each,
+distribution, the number of operating-system packages grype catalogued, the matches not accepted and the accepted ones with the fixable CRITICALs among each,
 the components grype was required to find, the provider waivers it used (`provider waiver: none used`
 when none), the accepted-findings file's hash and grype's result). `<N>` is the
 release workflow's run attempt; every attempt's reports are
@@ -785,7 +819,8 @@ assets: `yuzu-server`, `yuzu-gateway` and `yuzu-postgres`
 same version as the file SBOMs) of the image by its digest
 (`ghcr.io/<owner>/<image>@sha256:...`), the digest the release signs and
 attests, so the SBOM describes that exact image, not whatever a tag points at
-later. It lists the operating-system packages and what syft recognises in the
+later. It lists the operating-system packages (for a chiselled image, the cut packages from
+its `status.d` records, at package granularity) and what syft recognises in the
 image's files, so it does not list the C++ libraries linked statically into
 `yuzu-server` or `yuzu-agent` (the `yuzu-linux-x64` archive and the
 `yuzu-server` and `yuzu-agent` package SBOMs list those), nor what the gateway

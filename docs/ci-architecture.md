@@ -972,8 +972,9 @@ fixed by reviewing the edit, not by re-running the job.
 PR-scoped libFuzzer fuzzing of the untrusted-input parsers (target
 inventory: `.clusterfuzzlite/README.md`). Not a required status check, and
 deliberately path-gated to the fuzzed compile closure — the parser families under
-`server/core/src/` and `agents/shared/`, and the component_inventory ZIP reader and native-library adapter under
-`agents/plugins/component_inventory/src/`, plus `tests/fuzz/` and `.clusterfuzzlite/` — so
+`server/core/src/` and `agents/shared/`, the component_inventory ZIP reader, ordered walker and native-library adapter under
+`agents/plugins/component_inventory/src/`, and the file_search sources under
+`agents/plugins/file_search/src/`, plus `tests/fuzz/` and `.clusterfuzzlite/` — so
 "why did the fuzz check not run on my PR" is almost always "the PR touches
 nothing a harness compiles". The two workflows share one paths list;
 KEEP-IN-SYNC banners in both plus `.clusterfuzzlite/build.sh` bind them.
@@ -1225,13 +1226,37 @@ that could not mean anything:
   is listed, in force, in `scripts/ci/image-vuln-gate-not-covered.txt` (exact name match). Each
   listing carries the reason, `approved_by`, `approved_on`, `approval_ref` (the approving pull
   request) and an expiry at most 92 days out; an expired listing is not in force, and one whose
-  `approval_ref` is `pending` is not in force in a release (`--release`). A listed image is
-  printed as `NOT COVERED` (and a step warning) on every run. Today four images are listed: the
-  three chisel images and the agent bundle. They are assembled FROM scratch from chisel slices,
-  which leave no dpkg database (and no chisel manifest, because they do not cut
-  `base-files_chisel`), so Trivy 0.70.0 reports "No OS package is detected". **Their libc6,
-  libssl3t64, zlib1g and other slices ship unscanned by Trivy** (grype matches some of them, best
-  effort: "What it does not see" below). The gate learns an image's name from
+  `approval_ref` is `pending` is not in force in a release (`--release`). A listing applies only
+  while Trivy sees no OS package in the image: it is then printed as `NOT COVERED` (and a step
+  warning) on every run. When Trivy sees OS packages in a listed image, the gate treats the image
+  as covered (`verdict=covered`), prints a `warning:` that the listing is stale, runs the OS-family,
+  end-of-life and advisory-canary checks, and refuses on a fixable CRITICAL from Trivy or grype like
+  any other image; the listing's expiry is not consulted in that case (the release skill's
+  `pending` pre-flight does report an expired listing). No image is listed. The three chisel
+  images and the agent bundle are assembled FROM scratch from chisel slices: all four
+  Dockerfiles cut `base-files_{base,etc,var,tmp,release-info,chisel}`, run
+  `deploy/docker/chisel-emit-status.py` on the same slice list, then `COPY --from=chisel /rootfs /`.
+  The scanners read a dpkg package database, including `/var/lib/dpkg/status.d` (the distroless
+  format). Chisel writes none; it writes a manifest (`base-files_chisel`), and a string check of
+  the Trivy 0.70.0, grype 0.122.0 and syft 1.57.2 binaries found `dpkg/status.d` in all three and
+  neither `manifest.wall` nor `var/lib/chisel` in any (string evidence, not a scan, and on grype
+  0.122.0 rather than the pinned 0.121.3). The script converts the manifest into one `status.d`
+  stanza per package (`Package`, `Status`, `Architecture`, `Version`, and the archive's `Source`,
+  which the Ubuntu advisories are keyed on: a stanza without it makes Trivy and grype report
+  nothing for a package built from a differently named source) and fails the build if a slice's
+  package is missing from the manifest, a package has no archive record at its version, the
+  manifest or an archive record is malformed, or the written set differs from the manifest. The
+  cut, the index refresh and the script run in one retried step, so a transient archive failure
+  retries all three. The records are per package: a slice is recorded as its whole package, so a
+  finding in a file the slice does not ship can be reported; no finding is hidden by that.
+  Reading these records with Trivy was checked by hand on one image (not reproducible from the
+  repository, and not a CI check); the gate behaviour above is covered by
+  `tests/test_image_vuln_gate.py` and the script's behaviour and call sites by
+  `tests/test_chisel_emit_status.py`. None of the four is listed, so if the records regress to
+  zero OS packages the gate refuses the image as unscanned (`tests/test_image_vuln_gate.py`
+  pins that for each of the four names). The gate does not compare the packages Trivy reads
+  with the Dockerfile's `SLICES`: it refuses zero packages, not a missing one.
+  The gate learns an image's name from
   `NAME=IMAGE` (release.yml) or the tag (pre-release.yml); a bare image ID can never match the list.
 - an ignore file that `scripts/ci/image-vuln-gate-checks.py` does not accept (below).
 
@@ -1267,7 +1292,7 @@ after Trivy:
   fixable CRITICAL no acceptance covers (`grype's record and gate scans disagree`), so a pass is
   never published beside a report that contradicts it. grype's `.gate.txt` records the grype
   version, the DB (below), the image ID (as the gate resolved it and as grype read it), the distro
-  grype detected, the matches not accepted and the accepted ones (`ignoredMatches`, as the record
+  grype detected, the OS packages grype catalogued (a count), the matches not accepted and the accepted ones (`ignoredMatches`, as the record
   scan applies the acceptances) with the fixable CRITICALs among each, the required components
   (below), the provider waivers it used (or `provider waiver: none used`), the acceptance file's
   hash and what was in force, and the result. The two IDs are recorded, not
@@ -1277,9 +1302,16 @@ after Trivy:
   multi-platform image succeeds, and grype reads it).
 - **OS cross-check.** When Trivy scanned the image's OS packages (`coverage: covered`), grype must
   have detected the same OS family; otherwise it matched none of those packages and the image
-  fails (`grype did not detect the OS (<family>)`). An image listed as not covered has no OS
-  packages Trivy could see, so there is nothing to cross-check. This check can only refuse an
+  fails (`grype did not detect the OS (<family>)`). An image listed as not covered (no image is listed)
+  has no OS packages Trivy could see, so there is nothing to cross-check. This check can only refuse an
   image; Trivy's report stays the only coverage reader.
+- **OS packages catalogued.** A distro match alone does not show grype read any package. For an
+  image whose OS packages Trivy scanned, the image fails when grype's CycloneDX holds no component
+  that grype read from an OS package database (`syft:package:foundBy` of `dpkg-db-cataloger`,
+  `apk-db-cataloger` or `rpm-db-cataloger`), or cannot be read. Packages found another way, such as
+  the `pkg:deb/` components syft builds from ELF `.note.package` sections, are not counted. The count is reported as
+  `os packages catalogued (grype)`. The check is for at least one; it does not compare the count
+  with Trivy's, because the two scanners count packages differently and no ratio has been measured.
 - **Required components.** grype's JSON lists matches only, so a runtime grype did not recognise
   would read as clean. For `yuzu-gateway` and `yuzu-gateway-chisel`, whose Erlang/OTP runtime is
   the reason grype runs, the image fails unless grype itself identified `erlang` (purl
@@ -1303,9 +1335,8 @@ after Trivy:
   on its OS. A missing provider, or a capture time that is unreadable or more than an hour in the
   future, always fails; a capture that is only older than 72 hours fails unless a reviewed provider
   waiver for that provider is in force ("Provider waivers" below), and then the image passes
-  DEGRADED.
-  Every scan runs with DB updates and the
-  update check off and grype's own 72-hour age check on, so grype never fetches a DB of its own.
+  DEGRADED. Every scan runs with DB updates and the update check off and grype's own 72-hour age
+  check on, so grype never fetches a DB of its own.
   **The listing is not signed upstream:** TLS to its host and the recorded URL and checksum are
   the only evidence of which DB was used, exactly as for Trivy's DB.
 - grype reads only a config the checker generates from `.grypeignore.yaml` (`-c`, holding nothing
@@ -1698,7 +1729,8 @@ journal stays at `push-started`, and the release job does not run.
 **Current packages.** The Debian and Alpine images upgrade their packages in the final stage
 (`apt-get upgrade`, `apk upgrade`; `yuzu-postgres` holds the PGDG server packages so the
 PostgreSQL minor stays the pinned one), and the chisel images cut their slices from the live
-Ubuntu archive. A package index that cannot be fetched fails the build: the Debian runtime
+Ubuntu archive (a fact about build time, not a scan; the chisel images' OS packages reach the
+scanners as `status.d` records, see "Release image vulnerability gate"). A package index that cannot be fetched fails the build: the Debian runtime
 stages run `apt-get update --error-on=any` (plain `apt-get update` exits 0 when, say, the
 security pocket is unreachable, and the upgrade then ships without it; checked 2026-11-18 on
 bookworm's apt 2.6 and trixie's apt 3.0, both exit 100 with the option), and Alpine's
@@ -1758,7 +1790,7 @@ decoy line cannot satisfy it), the gate refuses a file that breaks any rule, and
 the checker's canonical copy of the entries in force. It warns 21 days before an entry expires. An
 expired entry is not in force, so the next release fails on that finding again. Today there is one
 entry: the Go standard library CVE-2025-68121 in the upstream postgres image's `gosu` (gosu does not
-link `crypto/tls`); it and the four not-covered listings record their approval as `"#8315"`. An
+link `crypto/tls`); it records its approval as `"#8315"`. An
 entry is a commit, so it is in the tag a release builds: it can only help a release cut after it.
 
 A grype finding is accepted in `.grypeignore.yaml`, which the same checker parses with the same
@@ -1810,15 +1842,16 @@ provider_waivers:
 - Nothing else enables one: no workflow input, environment variable or option of the gate does
   (`YUZU_GRYPEIGNORE` is limited to the repository's file on GitHub Actions, above). A waiver is a
   commit, so it is in the tag a release builds.
-- An image judged with a waiver passes DEGRADED, and says so: its grype `.gate.txt` keeps
+- An image that PASSES under a waiver is DEGRADED, and says so: its grype `.gate.txt` keeps
   `gate: pass` (so the publish journal opens) and adds `provider waiver: provider <name> captured
   <time>, <N> hours old (over the 72-hour limit), admitted by the provider waiver at
   .grypeignore.yaml:<line>: expires ..., approved_by ..., approval_ref ..., approved_on ...` and
-  `DEGRADED: provider waiver in force (<name>)`; the step summary opens with **DEGRADED: provider
-  waiver in force** (an `nvd` waiver, which every image judged while it is in force uses) and marks
-  each degraded row; the log
-  prints a `::warning::` per waiver used. A report that used none says `provider waiver: none used`.
-  A waiver in force for a provider that is current is not used and changes nothing.
+  `DEGRADED: provider waiver in force (<name>)`; its step-summary row says so, the log prints a
+  `::warning::` per image-level waiver used, and the end-of-run line (log and summary) counts the
+  images that passed under a waiver. The word DEGRADED appears nowhere else: an image that did not
+  pass is never DEGRADED, whatever the waiver, and the start of the run announces a waiver in force
+  without the word. A report that used none says `provider waiver: none used`. A waiver in force
+  for a provider that is current is not used and changes nothing.
 - **Decision record (2026-11-21).** The project owner decided that a release must be able to
   ship through a stalled upstream grype provider, under the bounds above (one named provider, at
   most 14 days, the committed file only, every use reported DEGRADED), and fixed that design for
@@ -1843,12 +1876,19 @@ provider_waivers:
   turns that scan red while the provider is still stale.
 - A run that starts on an `nvd` waiver re-checks it for each image, before the image's own
   provider check, so an image judged after the waiver lapsed (a run crossing UTC midnight on its
-  expiry day) fails (`provider waiver lapsed during the run`; its report names only the lapsed
-  waiver as lapsed and says nothing DEGRADED), and a waivers file that cannot be read again fails
-  it as `provider waivers unreadable`. An image the gate never judged (a stop or a cancel) records
-  `provider waiver: in force for this run (...), but the image was not judged` (or `lapsed during
-  this run (...), and the image was not judged`) instead of DEGRADED, and the `ignore file:` line
-  counts the waivers in force and those pending approval (and how many of them were not honoured).
+  expiry day) fails (`provider waiver lapsed during the run`). A lapse is reported only on the
+  checker's positive answer that the provider is stale and no waiver admits it, with an explicit
+  `provider waiver: stale and not waived: the <name> waiver lapsed during this run ...` line. A
+  waivers file that cannot be read again fails the image as `provider waivers unreadable`
+  (`provider waiver: not admitted: the waivers file could not be read again`), and any other
+  re-check failure as `provider waiver re-check failed` (`provider waiver: not admitted:
+  re-checking ...`); neither is called a lapse. An image that failed for any other reason with a
+  waiver in force says `provider waiver: in force (...), but the image did not pass, so nothing was
+  admitted by it`. An image the gate never judged (a stop or a cancel) records `provider waiver: in
+  force for this run (...), but the image was not judged` (or `stale and not waived: ... lapsed
+  during this run, and the image was not judged`). None of these is DEGRADED, and the `ignore file:`
+  line counts the waivers in force and those pending approval (and how many of them were not
+  honoured).
 
 **What the approval fields are, and what the control is.** `approved_by`, `approved_on` and
 `approval_ref` are a RECORDED REFERENCE: the gate checks that they are present and well formed (a
@@ -1858,7 +1898,7 @@ with a date passes it exactly like a real approval. They are not a verified appr
 document may present them as one. The control is human review of every change to
 `.trivyignore.yaml`, `.grypeignore.yaml`, `scripts/ci/image-vuln-gate-not-covered.txt`, the gate scripts
 (`scripts/ci/image-vuln-gate.sh`, `scripts/ci/image-vuln-gate-checks.py`,
-`scripts/ci/image-identity.sh`, `scripts/ci/image-publish.sh`, `scripts/check-release-artifacts.sh`) and the workflows that run them
+`scripts/ci/image-identity.sh`, `scripts/ci/image-publish.sh`, `scripts/ci/release-degraded.sh`, `scripts/check-release-artifacts.sh`) and the workflows that run them
 (`release.yml`, `pre-release.yml`): the approval is the review of the pull request that adds or
 changes the entry, and the fields record where to find it. That review is as strong as the branch
 protection that requires it.
@@ -1916,9 +1956,11 @@ except the agent bundle:
   the mirror normally lags by under a day, so wait and "Re-run failed jobs"; if it stays stale,
   check whether the mirror or Trivy's DB publishing is broken before anything else.
 - **OS packages not scanned** (an image newly showing 0 OS packages): something removed the
-  package database from an image that used to have one. Fix the image; listing it in
-  `image-vuln-gate-not-covered.txt` is a reviewed decision that its OS packages ship unscanned by
-  Trivy.
+  package database from an image that used to have one. For a chisel image, check that
+  `deploy/docker/chisel-emit-status.py` ran in its Dockerfile and that `/var/lib/dpkg/status.d`
+  holds records; after a Trivy version bump, scan one chisel image and confirm it reports more than
+  zero OS packages. Fix the image; listing it in `image-vuln-gate-not-covered.txt` is a reviewed
+  decision that its OS packages ship unscanned by Trivy, and it needs its own reviewed pull request.
   Either is a commit, so re-tag. On a listed image the log says why the listing is not in force:
   it expired (re-review it), or its `approval_ref` is `pending` (record the approval, above).
 - **An acceptance `NOT IN FORCE`**: its `approval_ref` is `pending`. Record the approval as
@@ -1957,6 +1999,16 @@ except the agent bundle:
 - **The image could not be exported for grype** (`could not export ... for grype`, `not an image in
   the local Docker daemon`): `docker save` failed, usually a full disk under `RUNNER_TEMP` or a
   daemon fault. "Re-run failed jobs"; if it recurs, check the runner's free disk.
+- **grype catalogued no OS package** (`grype catalogued no OS package`): grype's CycloneDX holds no
+  package-database component for an image whose OS packages Trivy scanned, so grype matched none.
+  The report directory keeps `grype-<image>.attempt-<N>.json` and `.txt`, which list matches only and
+  cannot show what was catalogued. Reproduce with the pinned grype
+  (`grype <image> -o cyclonedx-json`) and read each component's `syft:package:foundBy`: ELF-note
+  entries only means the package database was not read. Find the grype or package-database change
+  that did it; a fix is a commit, so re-tag.
+- **grype OS packages unreadable** (`FAIL: grype OS packages unreadable`): grype's CycloneDX output
+  was missing, malformed or had a components entry that was not a list. The log shows the reason. Re-run the failed
+  jobs once; a repeat is a grype or export fault to find before re-tagging.
 - **grype did not detect the OS** (`grype did not detect the OS`): the image's OS release is one
   the pinned grype does not recognise; a newer grype or a supported OS release is a commit, so re-tag.
 - **grype did not catalogue erlang** (`grype did not catalogue erlang`, or `erlang <version>
@@ -1985,18 +2037,25 @@ except the agent bundle:
      a re-run after it expires refuses the whole file), and the approval recorded as
      "Recording an approval" above describes. A pending waiver is not honoured by the release.
   3. Merge, run the pre-tag `pending` check, and re-tag (the waiver is a commit). Every image that
-     needed the provider passes DEGRADED; check that each grype `.gate.txt` names the waiver, and
-     say in the release notes that the release was scanned degraded (which provider, its capture
-     age, the waiver's expiry and `approval_ref`), linking
-     `docs/user-manual/release-verification.md` "A degraded pass". After the publish legs,
-     `grep -H '^DEGRADED:' grype-*.attempt-*.gate.txt` over the run's reports shows which images
-     were scanned degraded; nothing enforces the release-notes statement but this procedure.
+     needed the provider passes DEGRADED; check that each grype `.gate.txt` names the waiver. The
+     release workflow writes the release notes' statement itself, an "Image scan: DEGRADED"
+     section (the provider, its capture age, the waiver's expiry and `approval_ref`, taken from
+     the published attempt's own `.gate.txt` by `scripts/ci/release-degraded.sh`, linking
+     `docs/user-manual/release-verification.md` "A degraded pass"), and
+     `scripts/check-release-artifacts.sh` prints a non-fatal `::warning::` and the same lines (to its
+     output and the step summary). The agent-bundle image is scanned after the notes are written, so
+     the statement does not cover it. A
+     report whose marker cannot be read is stated as undetermined, never omitted. Neither changes
+     `gate: pass` or what the publish journal accepts. After the publish legs,
+     `grep -H -e '^gate:' -e '^provider waiver:' -e '^DEGRADED:' grype-*.attempt-*.gate.txt` over the run's reports lists
+     every attempt's verdict and any DEGRADED line; only the highest attempt whose publish journal
+     ends `publish: tagged` counts, because a refused attempt's report is attached too.
   4. Remove the waiver in a follow-up pull request as soon as the provider is current again (on
      the default branch too, which the post-release scan reads); once it expires the gate refuses
      the whole file until it is removed. Then dispatch `pre-release.yml` for the degraded release
      (`gh workflow run pre-release.yml --repo DevNullLtd/Yuzu -f tag=vX.Y.Z`), so its images are
-     scanned again with the
-     provider current: a fixable CRITICAL the stale capture hid surfaces there, and is then handled
+     scanned again with the provider current: a fixable CRITICAL the stale capture hid surfaces
+     there, and is then handled
      as a CRITICAL in a published release (a patch release; the security policy's advisory path
      if it is exploitable).
 
@@ -2025,13 +2084,14 @@ published images (a tracked gap).
 
 **What it does not see.**
 
-- **The chisel images' and the agent bundle's OS packages, to Trivy** (above): listed as not
-  covered, so Trivy matches none of their CVEs in libc6, libssl3t64, zlib1g and the other slices.
-  grype does match some of them (on `yuzu-gateway-chisel` it matched Ubuntu 26.04 advisories to
-  `deb` packages such as busybox and openssl, checked 2026-11-20), and a fixable CRITICAL it reports
-  there fails the image like any other; but the gate proves nothing about that coverage for these
-  images (no canary, no OS cross-check, and the `ubuntu` provider's freshness is checked only for
-  images Trivy covers), so treat it as best effort.
+- **The chisel images' and the agent bundle's OS packages, at package granularity.** The scanners
+  read one `status.d` record per cut package (above), not a file list: a slice is recorded as its
+  whole package, so a finding in a file the slice does not ship can be reported, and no finding is
+  hidden by that. Unfixed MEDIUM and lower findings in these Ubuntu packages are reported and not
+  gated, as everywhere else. The records exist only if the build ran the script. The gate
+  refuses an image with no OS package at all, but not one that lost some of them. The gate
+  does not check what grype matched in these images beyond the gateway images' `erlang`
+  component.
 - **PostgreSQL itself.** In `yuzu-postgres` Trivy lists `postgresql-18`, `libpq5` and
   `postgresql-common` as packages but matches no vulnerability to them: they come from the PGDG
   repository, and Trivy's Debian advisories cover Debian's own packages only. And the image holds
@@ -2071,7 +2131,7 @@ same holds for a not-covered listing. A grype provider waiver admits ONE named p
 GitHub Actions from the committed `.grypeignore.yaml` only, on the same approval terms; it waives no
 finding, no missing provider or unreadable capture time, no DB age, checksum, status or schema check, no coverage or
 component check, and an image judged with one says DEGRADED in its grype `.gate.txt` and the step
-summary. Those fields are a recorded reference, checked for format only;
+summary only when the image passed. Those fields are a recorded reference, checked for format only;
 the review of the change is the control. Trivy reads only the checker's canonical copy of the ignore
 file, and the DB only from this run's fresh cache, pinned by digest. A grype acceptance is in force on
 the same terms with a package name AND version as its scope; grype reads only the generated `ignore:`
@@ -2191,6 +2251,8 @@ of reading as NOT TESTED.
 - The gateway stays red on fedora:42 until #5171 is fixed: its bundled OTP
   crypto NIF needs OpenSSL SM4 symbols that Red Hat's OpenSSL lacks. The
   same defect is waiting behind #5143 on rockylinux:9.
+
+**Known environment-dependent test.** In `tests/unit/test_echo_local_dispatcher.cpp`, the case "echo plugin: a rollup pass on an over-budget legacy database evicts to the byte target, converts it to incremental auto_vacuum and publishes the result" (one of the `[budget]`-tagged cases) fails intermittently on one Linux workstation, not always on the same check, while the Linux and macOS CI legs pass it. Its cause is unknown and it is tracked as #7039. It is not in `tests/known-flaky.json`, so a red on it is not retried.
 
 **Gateway-upstream peer authorization and the rigs.** The server refuses to start with
 `--gateway-upstream` unless gateway peer authorization is configured or acknowledged as disabled
@@ -2638,7 +2700,10 @@ label still fails loud.
 
 `Test (non-pg suites)` also carries the registry plugin's real-registry cases (#6488). It sets
 `YUZU_REQUIRE_WINDOWS_REGISTRY_TESTS=1`, so a case that would skip (no `registry.dll`, or a process that
-cannot write `HKLM`) fails instead. The one exception is the Echo bam live case (#6898): a runner account can be refused
+cannot write `HKLM`) fails instead. The flag is honoured by `test_registry_win_internals.cpp` and, for the Spark
+Registry `[7877]` cases (the HKCR pair, the link case, the deny-ACE cases, the deep-name case, the log-capture cases and the
+root-key case), by `test_spark_mechanism.cpp` through its `skip_or_fail_registry` helper; a leg whose token cannot write
+`HKLM\SOFTWARE\Classes`, create a registry link or set a DACL therefore FAILS those cases rather than skipping them. The one exception is the Echo bam live case (#6898): a runner account can be refused
 (error 5) creating its scratch keys under `HKLM\SYSTEM\CurrentControlSet\Services\bam` (measured on one test host as an elevated non-SYSTEM
 user: a key directly under `bam` was allowed, `bam\State\UserSettings` was refused; LOCAL SYSTEM could write both on that host; the Windows CI leg's own account is not LOCAL SYSTEM and was refused at `bam\State\UserSettings` in CI run 43294719354, #7637), and then
 the case SKIPs even with the flag set. The exclusion is proven live only where the account may write (e.g. a LOCAL SYSTEM
@@ -4403,7 +4468,7 @@ yet establish a complete per-case execution inventory.
 
 The Instructions gate requires terminal SUCCESS from every agent counted in an
 untargeted dispatch's `agents_reached`, reads response pages, validates command
-and agent identities, and rejects any failure or malformed/incomplete evidence.
+and agent identities, and rejects any failure or malformed/incomplete evidence. Rows the runner skips by name (`agent.http_client.get`/`head`, `crossplatform.echo.configure` and `windows.rdp.set_state` always; `network_actions.ping`/`flush_dns` when `YUZU_INSTRUCTIONS_SKIP_PRIVILEGED=1`) are never dispatched by this gate: they are skips, not passes, and the reasons are printed at the start and kept in each row's note.
 Earlier RUNNING chunks are allowed when that agent has terminal success. The
 opt-in destructive/forensic path retains its separate stricter grading. These
 checks establish reported execution success, not action-specific postconditions.
@@ -5102,7 +5167,9 @@ the 2026-10-04 re-balance; A's did not).
 Every CI leg selects the shards by `--suite agent` (ci.yml Linux step and Windows step,
 nightly.yml windows-asan) or runs `meson test` unfiltered (macOS, nightly and
 sanitizer legs); none selects the old entry name. `agent tsan-heavy checkpoints`
-is unsharded and unchanged.
+is unsharded and unchanged. `component_inventory windows host walk` (Windows only, suite `agent`,
+240 s) is a separate entry too: it runs the one hidden `[.][component_inventory_host_walk]` case, which
+walks the host's real Program Files twice (one walk per action, 45 s each at most) and has no room in a shard.
 
 Partition rule and measured balance live in the comment above the entries in
 `tests/meson.build`: a case runs in the lowest-numbered shard holding any of its
@@ -5253,6 +5320,12 @@ compilation, so no self-hosted dependency — builds the image without pushing,
 runs the release image vulnerability gate on it, pushes it, and cosign-signs +
 SBOMs + attests the pushed `yuzu-agent-bundle-chisel` image like the other
 publish jobs.
+
+Each chiselled rootfs is cut with `base-files_chisel` and then given a dpkg `status.d` record per
+package by `deploy/docker/chisel-emit-status.py` (see "Release image vulnerability gate"), so the
+scanners and the published SBOMs list the cut OS packages at package granularity. The script and
+the cut run in one retried step, and the bundle's build context carries the script
+(`scripts/build-agent-bundle.sh` stages it).
 
 ## vcpkg state corruption — recovery path
 

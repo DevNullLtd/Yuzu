@@ -3,7 +3,7 @@
 /// @file test_fake_ci_keyset_store.hpp
 /// An in-memory stand-in for `DeviceInventoryStore::list_device_ci_after`, shared by the model,
 /// route and MCP tests of the bulk CI page. Same keyset semantics as the SQL: `agent_id > after`,
-/// the optional `agent_id` / `agent_ids` narrowing, then up to `limit` rows, ordered by `agent_id`.
+/// the optional `agent_id` / `agent_ids` / `changed_since` (`changed_at >= n`) narrowing, then up to `limit` rows, ordered by `agent_id`.
 /// The order is BYTE order (`std::string`'s comparison is unsigned-byte lexicographic), which is
 /// the SAME contract as the store's `agent_id COLLATE "C"`, not a stand-in for locale order: a
 /// test that adds ids the two orders would arrange differently (upper and lower case, `-` and `_`,
@@ -41,6 +41,34 @@ inline DeviceCiRecord make_ci_record(std::string id) {
     r.last_seen = 200;
     r.blob_version = 2;
     r.content_hash = "hash-" + r.agent_id;
+    return r;
+}
+
+/// The widest row the wire can carry: every free-text field at the 1024-byte ingest clamp and made
+/// of 0x01 bytes, which JSON escapes to the six-byte `\u0001` (the longest form per byte), so one
+/// row serves at roughly 180 KB. `fill` picks another byte (a `"` doubles in the row's own JSON and
+/// doubles again in the MCP text copy, the worst case for that copy). The numeric fields stay plain
+/// decimals. `id` is the agent_id; the byte-bound tests walk and measure rows made with it.
+inline DeviceCiRecord make_worst_case_ci_record(std::string id, char fill = '\x01') {
+    DeviceCiRecord r;
+    const std::string wide(1024, fill);
+    r.agent_id = std::move(id);
+    for (std::string* f :
+         {&r.manufacturer, &r.model, &r.serial, &r.system_uuid, &r.hostname, &r.domain, &r.ou,
+          &r.bios_vendor, &r.bios_version, &r.bios_date, &r.cpu_model, &r.disks_summary,
+          &r.primary_mac, &r.macs_summary, &r.os_name, &r.os_version, &r.os_build, &r.arch,
+          &r.chassis_type, &r.chassis_serial, &r.chassis_asset_tag, &r.chassis_source,
+          &r.board_vendor, &r.board_product, &r.board_serial, &r.board_source, &r.machine_id_hash,
+          &r.machine_id_algorithm, &r.machine_id_source})
+        *f = wide;
+    r.cpu_cores = "64";
+    r.cpu_threads = "128";
+    r.ram_bytes = "17179869184";
+    r.nic_count = "8";
+    r.first_seen = 1700000000;
+    r.last_seen = 1700000999;
+    r.blob_version = 2;
+    r.content_hash = std::string(64, 'f');
     return r;
 }
 
@@ -83,6 +111,10 @@ struct FakeCiKeysetStore {
             if (q.agent_id && r.agent_id != *q.agent_id)
                 continue;
             if (q.agent_ids && !ids.contains(r.agent_id))
+                continue;
+            // The delta filter, the SAME rule as the SQL (`changed_at >= $n`, inclusive: a row stamped
+            // exactly at the watermark is delivered again).
+            if (q.changed_since && r.changed_at < *q.changed_since)
                 continue;
             if (static_cast<int>(out.size()) >= eff)
                 break;
