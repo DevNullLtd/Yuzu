@@ -235,7 +235,7 @@
     {
       "grant": "None: no new privilege. Folders protected by the system's privacy controls (TCC, Full Disk Access) are refused to a daemon without that access; how to grant it to the agent is not settled here (`deploy/packaging/macos/README.md`, Privacy permissions, describes a profile that names the agent binary, written for another plugin and not verified for this one)",
       "if_refused": "A directory that cannot be listed is a `permission_denied` gap row; a file that cannot be opened for its facts is a match row with size and time `-` and extents `failed`; the verdict reads `partial`",
-      "measured": "2026-11-21, one macOS 26.6.2 arm64 bare-metal host, as an unprivileged account (euid 501), over a scratch tree only (the sample was recaptured on 2026-11-23 on the same host). Not measured as the root LaunchDaemon; the behaviour of a daemon with no Full Disk Access over protected folders is not measured",
+      "measured": "2026-11-21, one macOS 26.6.2 arm64 bare-metal host, as an unprivileged account (euid 501), over a scratch tree only (the sample was recaptured on 2026-11-28 on one macOS 27.2.1 arm64 bare-metal host, as the same kind of account). Not measured as the root LaunchDaemon; the behaviour of a daemon with no Full Disk Access over protected folders is not measured",
       "os": "macOS",
       "runs_as": "agent daemon: a root LaunchDaemon today (`docs/agent-privilege-model.md`)"
     },
@@ -339,21 +339,21 @@
           },
           "row_count": 8,
           "rows": [
-            "match|/private/tmp/yuzu_test_file_search_sample/n1/n2/n3/n4/n5/n6/n7/n8/n9/n10/n11/yuzu-fs-control-d12.bin|file|0000000001000011:000000003ae32248|8|1795462358|system",
-            "extents|0000000001000011:000000003ae32248|ok|1|0:407407009792:8:-",
-            "match|/private/tmp/yuzu_test_file_search_sample/yuzu-fs-control-d1.bin|file|0000000001000011:000000003ae32239|8|1795462358|system",
-            "extents|0000000001000011:000000003ae32239|ok|1|0:407406866432:8:-",
-            "match|/private/tmp/yuzu_test_file_search_sample/yuzu-fs-control-dir|directory|0000000001000011:000000003ae3223a|-|-|system"
+            "match|/private/tmp/yuzu_test_file_search_sample/n1/n2/n3/n4/n5/n6/n7/n8/n9/n10/n11/yuzu-fs-control-d12.bin|file|0000000001000011:000000003bdca86a|2|1795869671|system",
+            "extents|0000000001000011:000000003bdca86a|ok|1|0:8080384000:2:-",
+            "match|/private/tmp/yuzu_test_file_search_sample/yuzu-fs-control-d1.bin|file|0000000001000011:000000003bdca86b|2|1795869671|system",
+            "extents|0000000001000011:000000003bdca86b|ok|1|0:8080957440:2:-",
+            "match|/private/tmp/yuzu_test_file_search_sample/yuzu-fs-control-dir|directory|0000000001000011:000000003bdca86c|-|-|system"
           ],
           "truncated": false
         }
       ],
       "stamp": {
-        "date": "2026-11-23",
+        "date": "2026-11-28",
         "host_class": "bare-metal",
         "leg_hash": "d2997fe1071a",
         "os": "macos",
-        "os_version": "macOS 26.6.2 arm64",
+        "os_version": "macOS 27.2.1 arm64",
         "privilege": "euid 501"
       }
     },
