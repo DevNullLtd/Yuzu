@@ -5020,8 +5020,7 @@ was completed: read a campaign with `GET /api/v1/access-reviews/{id}` to see
 created_at_ms, closed_by, closed_at_ms, rbac_enforcement}], meta}`.
 `rbac_enforcement` (`"enabled"` | `"disabled"` | `"degraded"` — see
 `GET .../export` above) is the fleet's RBAC state **at open**, frozen with
-the rest of the campaign; `""` for a campaign opened before this field
-existed. `403` without
+the rest of the campaign. `403` without
 `AccessReview:Read` (or an engine-classed caller). `503` — the access-review
 store is unavailable, or a genuine read failure.
 
@@ -5259,7 +5258,7 @@ decision. `400`, one cause each:
   change: a request that omits `scope` is refused (see "Breaking: an access-review attestation must name the
   scope of the grant" in `docs/user-manual/upgrading.md`). It is refused before the gate, like the other
   grant-field refusals below, and writes no audit row. The message is one of three, and each ends
-  `reload the page so it sends the scope (a page opened before this field existed sends none); API callers must send scope`.
+  with the action: send `scope` (and `scope_group_id`) as listed on the grant's row in the campaign.
   The first is `scope is required and must be "fleet" or "management_group"` (a missing, non-string or unknown
   `scope`), the second is `scope_group_id must be absent or empty when scope is "fleet"`, and the third is
   `scope_group_id is required when scope is "management_group" and must be a nonempty string of at most 256 bytes without NUL`.

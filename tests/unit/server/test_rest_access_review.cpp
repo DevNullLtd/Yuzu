@@ -4294,11 +4294,12 @@ TEST_CASE("attest scope request: a missing or contradictory scope is refused on 
     CHECK(row.history.empty());
     CHECK(h.audit_log.empty());
 
-    // Every message says what to do (a stale page is reloaded, an API caller sends scope) and
-    // none promises the caller can read the campaign.
+    // Every message says what to do (send the scope as listed on the grant's row), names no page
+    // or earlier state, and none promises the caller can read the campaign.
     for (const auto& msg : {invalid, fleet_id, group_id}) {
-        CHECK(msg.find("reload the page so it sends the scope") != std::string::npos);
-        CHECK(msg.find("API callers must send scope") != std::string::npos);
+        CHECK(msg.find("as listed on the grant's row in the campaign") != std::string::npos);
+        CHECK(msg.find("reload") == std::string::npos);
+        CHECK(msg.find("before this field existed") == std::string::npos);
         CHECK(msg.find("read access") == std::string::npos);
     }
 }

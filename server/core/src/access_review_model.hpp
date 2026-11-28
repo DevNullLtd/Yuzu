@@ -390,20 +390,20 @@ static_assert(kScopeGroupIdMaxLen == 256,
 }
 
 /// The refusal texts of `parse_attest_scope`, shared by REST (400) and MCP (invalid-params) so the
-/// two transports cannot drift. Each ends with the same action: a dashboard page opened before the
-/// scope field existed sends none, so the fix there is to reload it, and an API caller must send
-/// `scope` itself. None promises the caller can read the campaign: Attest without Read is a
-/// separate, known gap (#7183). 256 is spelled out and pinned to `kScopeGroupIdMaxLen`.
+/// two transports cannot drift. Each ends with the same action: send `scope` (and `scope_group_id`)
+/// exactly as listed on the grant's row in the campaign. None promises the caller can read the
+/// campaign: Attest without Read is a separate, known gap (#7183). 256 is spelled out and pinned
+/// to `kScopeGroupIdMaxLen`.
 inline constexpr std::string_view kAttestScopeInvalidMessage =
-    "scope is required and must be \"fleet\" or \"management_group\"; reload the page so it sends "
-    "the scope (a page opened before this field existed sends none); API callers must send scope";
+    "scope is required and must be \"fleet\" or \"management_group\"; send scope as listed on the "
+    "grant's row in the campaign";
 inline constexpr std::string_view kAttestScopeFleetIdMessage =
-    "scope_group_id must be absent or empty when scope is \"fleet\"; reload the page so it sends "
-    "the scope (a page opened before this field existed sends none); API callers must send scope";
+    "scope_group_id must be absent or empty when scope is \"fleet\"; send scope and scope_group_id "
+    "as listed on the grant's row in the campaign";
 inline constexpr std::string_view kAttestScopeGroupIdMessage =
     "scope_group_id is required when scope is \"management_group\" and must be a nonempty string "
-    "of at most 256 bytes without NUL; reload the page so it sends the scope (a page opened before "
-    "this field existed sends none); API callers must send scope";
+    "of at most 256 bytes without NUL; send scope and scope_group_id as listed on the grant's row "
+    "in the campaign";
 static_assert(kScopeGroupIdMaxLen == 256,
               "kAttestScopeGroupIdMessage spells out 256: update the text with the constant");
 
