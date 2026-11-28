@@ -2205,6 +2205,71 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
        `docs/user-manual/rest-api.md`; audit rows: `docs/user-manual/audit-log.md`.
      - Recorded by the change author; ADR-owner acceptance pending.
 
+   - **2026-11-28 - the per-device live read serves eleven of the 22 kinds on REST
+     and MCP (nine more), with a typed `result_status` and bounded `notes` on
+     every answer.** This is the third change of the per-device live read ladder
+     (#2146), after the 2026-11-23 entry above. The newly served kinds are
+     `disk`, `hw_disks`, `hw_memory`, `hw_processors`, `hw_drivers`, `battery`,
+     `thermal`, `smart` and `volumes`, next to `uptime` and `processes`. The row
+     `get.fragments-device-live-run` stays `planned:#2146`: it covers 22 kinds
+     and 11 are served, so it flips in the change that serves the other 11 (C2),
+     not here. `BASELINE_UNTWINNED` (196), `BASELINE_GENERIC_PLANNED` (69), the
+     strict exception pins and `GATE_PARITY_NO_GATE_MAX` (16) do not move.
+     - **One table, one builder.** Which kinds are served is the `rest_v1` flag
+       of the one kind table in `live_model.cpp`; the REST route and the MCP
+       tool resolve through it and the MCP `kind` enum is pinned to it by a test
+       in both directions. The `kind` label of
+       `yuzu_server_live_requests_total` widens to the 22 names plus `unknown`
+       (1472 pre-seeded series instead of 192); a not-yet-served kind of the 22
+       is counted `bad_kind` under its own name. Both surfaces render through
+       the one `live_result_json` builder, so their bodies cannot drift.
+     - **`result_status` on every answer.** The worst typed status the plugin
+       reported over the stored rows read (`undeclared`, `ok`, `constrained`,
+       `unavailable`, `permission_denied`, least to most severe), declared in
+       the OpenAPI `DexLiveResult` and in the MCP output schema (required). It
+       grades the plugin's answer and is not an outcome: a read that answered
+       stays a `200`. It is additive on the existing `uptime` and `processes`
+       answers, as are `notes`, `notes_omitted` and (for `processes`) `count`,
+       so the versioning basis of the 2026-11-23 entry is unchanged for them.
+     - **Bounded `notes`.** The device lines that are not data rows (an `error|`
+       line, a status row such as `thermal|unavailable|...`, a battery that is
+       not present, an OS placeholder) are returned as at most 16 notes of 256
+       bytes, cut at a character boundary, with `notes_omitted` for the rest. A
+       status row is a note and is not in `rows` or `count`.
+     - **Per-kind empty rule.** `empty_is_normal` is decided per kind from the
+       producing plugin. For `hw_drivers`, `battery`, `thermal`, `smart` and
+       `volumes`, a device that wrote at least one output line and no data row
+       answers `200` with `count` 0, and a device that wrote no line at all
+       answers `device_error` (REST `502`, MCP `-32603`). Every other kind
+       answers `device_error` whenever it has no data row, and a status line is
+       not a data row. A failed read can still be a `200` for the five kinds
+       above (a failed Windows WMI query on `hw_drivers` writes the same line as
+       a device with no drivers and declares no status; an unreadable Linux
+       `/sys/class/power_supply` answers `count` 0 with `constrained`), so a
+       caller must read `result_status` and `notes`. An error answer carries
+       neither field.
+     - **Bounds.** REST refuses an answer with more than 20000 data rows
+       (`output_too_large`); MCP cuts each kind at its own row cap held in the
+       table (`mcp_max_rows`: 1000, 256, 128, 64 or 16, mirrored in the output
+       schema's `maxItems` and pinned by a test) and sets `truncated`. The retry
+       class of each kind is the table's `slow` flag; only `processes` is slow.
+     - **Gates and audit.** The two scoped gates and the fail-closed `requested`
+       row are unchanged and apply to every kind, each under its own
+       `device.live.<kind>` verb (eleven). Each of the eleven pairs classifies
+       `Inventory:Read` with no execute gate, so the dispatch chokepoint also
+       requires that global per-pair grant: a custom role without it now gets
+       the dispatch denial (REST `403`, MCP `-32003`) for the nine new kinds,
+       where it used to get `400` or `-32602` for an unserved kind. No new
+       securable, ledger exception or `DispatchCaller` construction site is
+       added. A `volumes` row can carry a mount path that names an account or
+       a personal label and the live read returns it unredacted; that is
+       recorded in the user manual and the SOC 2 notes.
+     - Wire reference: `docs/user-manual/mcp.md` (row 246) and
+       `docs/user-manual/rest-api.md`; audit rows:
+       `docs/user-manual/audit-log.md`; upgrade note:
+       `docs/user-manual/upgrading.md`.
+     - Recorded by the change author; ADR-owner acceptance pending.
+
 ## Interim rules (until the named follow-ups ship)
 
 - **No engine principal class exists** until the auth-architecture follow-up lands. Until then, integrations authenticate as themselves via existing API tokens, and the server accepts **no** on-behalf-of assertion on any surface — any such header/field is rejected, not ignored.
