@@ -5588,6 +5588,22 @@ if (_bash_test.found() and meson.can_run_host_binaries() and build_agent
   )
 endif
 
+# #2181: boot-window SIGTERM fuzz - Agent::stop() on the watcher thread vs run()'s boot block.
+# The race is only VISIBLE to ThreadSanitizer (the sanitizer legs run this entry with their
+# TSAN_OPTIONS; raise YUZU_BOOT_SIGTERM_FUZZ_ITERS there or for a soak); on a plain build it
+# asserts the bounded, exit-code-0 shutdown that must hold wherever the signal lands. Linux-only
+# (/proc/<pid>/status). Default 4 iterations per mode (2 modes, ~4 s each: the agent's uninterruptible cloud-identity probes dominate) keeps it far under half the timeout.
+if (_bash_test.found() and meson.can_run_host_binaries() and build_agent
+    and host_machine.system() == 'linux')
+  test('agent boot-window SIGTERM fuzz (#2181)',
+    _bash_test,
+    args: [files('shell/test_agent_boot_window_sigterm.sh'), meson.project_build_root()],
+    suite: 'agent',
+    timeout: 300,
+    depends: [yuzu_agent_exe],
+  )
+endif
+
 # WP13/F52 EXECUTED refusal: the real yuzu-agent with a missing/empty/junk --plugin-allowlist must
 # log the refusal and exit non-zero without loading a plugin (the lexical test cannot see a lost
 # async log line or an exit code).
