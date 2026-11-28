@@ -362,7 +362,7 @@
         {
           "action": "search",
           "not_captured": null,
-          "params": "root=C:\\yuzu-dev\\snr-fs-pr4-win\\fixture pattern=yuzu-fs-control-* kinds=both",
+          "params": "root=C:\\yuzu-dev\\snr-8786\\fixture pattern=yuzu-fs-control-* kinds=both",
           "rc": 0,
           "result_status": {
             "completeness": "FULL",
@@ -371,17 +371,17 @@
           },
           "row_count": 8,
           "rows": [
-            "match|/C:/yuzu-dev/snr-fs-pr4-win/fixture/level01/level02/level03/level04/level05/level06/level07/level08/level09/level10/level11/yuzu-fs-control-depth12.dat|file|342805ea2805abc4:0036000000077a85|262144|1795471224|system",
-            "extents|342805ea2805abc4:0036000000077a85|ok|1|0:259646955520:262144:-",
-            "match|/C:/yuzu-dev/snr-fs-pr4-win/fixture/yuzu-fs-control-depth1.dat|file|342805ea2805abc4:00b1000000077a76|262144|1795471224|system",
-            "extents|342805ea2805abc4:00b1000000077a76|ok|1|0:61662572544:262144:-",
-            "match|/C:/yuzu-dev/snr-fs-pr4-win/fixture/yuzu-fs-control-dir|directory|342805ea2805abc4:0038000000077a86|-|-|system"
+            "match|/C:/yuzu-dev/snr-8786/fixture/level01/level02/level03/level04/level05/level06/level07/level08/level09/level10/level11/yuzu-fs-control-depth12.dat|file|342805ea2805abc4:001f000000065632|262144|1795881335|system",
+            "extents|342805ea2805abc4:001f000000065632|ok|1|0:635335651328:262144:-",
+            "match|/C:/yuzu-dev/snr-8786/fixture/yuzu-fs-control-depth1.dat|file|342805ea2805abc4:0028000000065626|262144|1795881335|system",
+            "extents|342805ea2805abc4:0028000000065626|ok|1|0:624997658624:262144:-",
+            "match|/C:/yuzu-dev/snr-8786/fixture/yuzu-fs-control-dir|directory|342805ea2805abc4:0045000000065633|-|-|system"
           ],
           "truncated": false
         }
       ],
       "stamp": {
-        "date": "2026-11-23",
+        "date": "2026-11-28",
         "host_class": "bare-metal",
         "leg_hash": "d2997fe1071a",
         "os": "windows",
