@@ -14,9 +14,11 @@
  *   - read_host_packages answers, by the shared rpm container loop, are unchanged for every capture.
  *
  * Fixtures: the rpm databases are the real captures of tests/unit/fixtures/software-estate/pkgdb
- * (provenance.txt has the commands); the dpkg status file is the real debian12 one. The dpkg .list
- * files and the second dpkg architecture are hand-built or edited in a yuzu_test_ scratch root and
- * say so. No test spawns a process, sleeps or touches the network; sqlite fixtures are copied
+ * (provenance.txt has the commands); the dpkg status file is the real debian12 one, and so is each
+ * capture's libacl1 .list (stored as lists/libacl1_arm64.list, since NTFS cannot hold the ':' of the
+ * on-host name, and copied to var/lib/dpkg/info/libacl1:arm64.list in the scratch root). Every other
+ * dpkg .list and the second dpkg architecture are hand-built or edited in a yuzu_test_ scratch root
+ * and say so. No test spawns a process, sleeps or touches the network; sqlite fixtures are copied
  * into the scratch root first so no sidecar is created in the source tree.
  *
  * POSIX only: the reader compiles out on Windows, where this file is a no-op translation unit.
@@ -326,9 +328,10 @@ TEST_CASE("file list, dpkg: the real libacl1 list of each capture is returned li
         CAPTURE(capture);
         Root root;
         root.put("var/lib/dpkg/status", fixture(capture, "status"));
-        root.put("var/lib/dpkg/info/libacl1:arm64.list", fixture(capture, "lists/libacl1:arm64.list"));
+        // Stored without the ':' (NTFS cannot hold one); on a host the file is info/libacl1:arm64.list.
+        root.put("var/lib/dpkg/info/libacl1:arm64.list", fixture(capture, "lists/libacl1_arm64.list"));
         std::vector<std::string> want;
-        std::istringstream ss(read_text(fixture(capture, "lists/libacl1:arm64.list")));
+        std::istringstream ss(read_text(fixture(capture, "lists/libacl1_arm64.list")));
         for (std::string line; std::getline(ss, line);)
             if (line != "/.")
                 want.push_back(line);

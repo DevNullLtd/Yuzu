@@ -116,12 +116,15 @@ rpm file lists: files.tsv beside each rpm capture (loaded by test_rpmdb_parsers.
   leap156, tumbleweed, alma8, alma8-s390x). alma8-s390x: the big-endian Berkeley DB was read by the
   arm64 alma8 image (rpm 4.14.3 handles the foreign byte order), so no s390x image was run.
 
-dpkg file lists: lists/libacl1:arm64.list under debian12 and ubuntu2404 (loaded by test_pkgdb_file_list.cpp)
+dpkg file lists: lists/libacl1_arm64.list under debian12 and ubuntu2404 (loaded by test_pkgdb_file_list.cpp)
+  Stored name vs on-host name: the file is info/libacl1:arm64.list on the host, but NTFS cannot hold a ':'
+  in a file name, so it is committed as libacl1_arm64.list (same bytes); the test copies it to
+  var/lib/dpkg/info/libacl1:arm64.list in its scratch root (a POSIX-only test).
   REAL, byte for byte, captured 2026-11-28 on braga (Docker 29.7.2) without starting a container, from the
   pinned arm64 platform manifests above (debian@sha256:268fb24c..., ubuntu@sha256:73b99939...):
     docker pull <image>@<digest>
     docker create <image>@<digest> /nonexistent          -> prints the container id
-    docker cp "<container id>:/var/lib/dpkg/info/libacl1:arm64.list" <scratch>/
+    docker cp "<container id>:/var/lib/dpkg/info/libacl1:arm64.list" <scratch>/libacl1_arm64.list
     docker cp <container id>:/var/lib/dpkg/status <scratch>/   (the ten committed stanzas were checked
                                                                  to appear verbatim in it)
     docker rm <container id>; docker rmi <image>@<digest>

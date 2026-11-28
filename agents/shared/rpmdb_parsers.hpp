@@ -8,7 +8,8 @@
  * installed package (sqlite `Packages(hnum, blob)`, ndb `Packages.db` slots, Berkeley DB
  * hash records), so ONE header parser serves all three and each container needs only a small
  * reader that hands over one blob at a time. The sqlite container is read through the sqlite
- * API in the plugin shell (it needs a connection, not a byte source); this header holds
+ * API in the agent-core reader (agents/core/include/yuzu/agent/pkgdb_read.hpp; it needs a
+ * connection, not a byte source); this header holds
  * the two containers that are plain bytes:
  *
  *   read_rpm_ndb  -- the SUSE `Packages.db` slot file (little-endian)

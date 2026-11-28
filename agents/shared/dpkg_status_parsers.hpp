@@ -6,8 +6,8 @@
  *
  * Header-only, no I/O: the caller hands over the file's text, so every case is
  * fixture-fed on any host (docs/testing/unit-test-conventions.md "pure core,
- * thin shell"). The directory walk and the no-follow opens live in the plugin's
- * shell (installed_apps_pkgdb_read.hpp).
+ * thin shell"). The directory walk and the no-follow opens live in the agent-core
+ * reader (agents/core/include/yuzu/agent/pkgdb_read.hpp).
  *
  * Grammar (deb-control(5), the subset this reader needs):
  *   - a stanza is a run of lines ended by an empty line or the end of the text;

@@ -8,7 +8,9 @@
  * Moved from agents/plugins/installed_apps/src/installed_apps_macos_receipts.hpp so a second plugin
  * can read a receipt without depending on installed_apps; that header keeps the receipt directories
  * and the file read and maps ReceiptInfo back to its PkgutilInfo. Pure over its input: no file I/O,
- * so a unit test feeds it a real captured receipt. Returns nullopt on ANY decode failure
+ * so a unit test feeds it a real captured receipt. It lives in agent-core, not agents/shared,
+ * because it uses ScopedCFRef and CoreFoundation (agents/shared holds zero-dependency header-only
+ * leaves only, docs/cpp-conventions.md). Returns nullopt on ANY decode failure
  * (undecodable plist, wrong root type, missing or wrong-typed required key), never a partial result.
  *
  * Required keys: PackageVersion (string, at most 511 bytes: a longer one is a miss, never truncated)

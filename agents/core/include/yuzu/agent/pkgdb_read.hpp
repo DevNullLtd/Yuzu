@@ -1117,10 +1117,11 @@ dpkg_package_files(const std::string& root, const DpkgQuery& query, const std::v
 
 /// The installed instances of package `name` with their file lists, under `root` ("/" in production).
 /// Detection is read_host_packages's (dpkg first, only when a stanza is installed, then rpm). A name
-/// that is empty or holds '/' or NUL answers no instances and opens nothing; so does, on a dpkg host, a
-/// name that is not a dpkg package name (`name` may carry a ":<arch>" suffix there to select one
-/// architecture). `read_list` reads one dpkg list leaf under the info directory descriptor and is
-/// overridable only for tests (the consistency bracket is exercised by acting between two of its calls).
+/// that is empty or holds '/' or NUL answers no instances and opens nothing. On a dpkg host a name that
+/// is not a dpkg package name (`name` may carry a ":<arch>" suffix there to select one architecture)
+/// also answers no instances and no list file is opened; the status read has already happened by then.
+/// `read_list` reads one dpkg list leaf under the info directory descriptor and is overridable only for
+/// tests (the consistency bracket is exercised by acting between two of its calls).
 template <typename ReadList = decltype(&yuzu::shared::read_file_no_follow_at)>
 [[nodiscard]] inline PackageFiles
 read_package_files(const std::string& root, std::string_view name, const Limits& lim,
