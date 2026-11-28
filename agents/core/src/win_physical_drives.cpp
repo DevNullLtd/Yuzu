@@ -12,6 +12,8 @@
 
 #endif
 
+#include <cstddef>
+#include <functional>
 #include <utility>
 
 namespace yuzu::agent::win {

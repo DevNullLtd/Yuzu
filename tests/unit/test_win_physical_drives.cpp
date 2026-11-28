@@ -37,6 +37,15 @@ using yuzu::agent::win::read_physical_drives_for_test;
 namespace {
 using Read = std::function<std::optional<DriveIdentity>(std::uint32_t)>;
 constexpr auto kNeverHit = 60s;
+
+/// True once the process-wide slot answers a read again (an abandoned worker has returned).
+bool slot_recovered() {
+    return yuzu::test::spin_until([] {
+        return read_physical_drives_for_test(kNeverHit, {0u}, [](std::uint32_t) {
+                   return std::optional<DriveIdentity>{DriveIdentity{17, false}};
+               }).status == BoundedStatus::Completed;
+    });
+}
 } // namespace
 
 TEST_CASE("read_physical_drives reads each present index below the limit, in order",
@@ -91,7 +100,10 @@ TEST_CASE("a never-returning drive read times out, then Abandoned, then recovers
         }
     };
     // A failing REQUIRE must not leave a worker wedged: it holds the process-wide slot.
-    yuzu::test::ScopeExit opener{release};
+    yuzu::test::ScopeExit opener{[&] {
+        release();
+        slot_recovered(); // a failing case must not leave the slot to the next one
+    }};
     auto entered = std::make_shared<std::promise<void>>();
     auto entered_f = entered->get_future();
     auto calls = std::make_shared<std::atomic<int>>(0);
@@ -123,11 +135,7 @@ TEST_CASE("a never-returning drive read times out, then Abandoned, then recovers
     CHECK(calls->load() == 1);
 
     release();
-    CHECK(yuzu::test::spin_until([] {
-        return read_physical_drives_for_test(kNeverHit, {0u}, [](std::uint32_t) {
-                   return std::optional<DriveIdentity>{DriveIdentity{17, false}};
-               }).status == BoundedStatus::Completed;
-    }));
+    REQUIRE(slot_recovered());
 }
 
 TEST_CASE("a drive read waits for a healthy one inside its deadline, then reads for itself",
@@ -140,7 +148,13 @@ TEST_CASE("a drive read waits for a healthy one inside its deadline, then reads 
             gate.set_value();
         }
     };
-    yuzu::test::ScopeExit opener{release}; // a failing REQUIRE must not leave the slot held
+    // Declared BEFORE the guard: locals die in reverse order, so the guard opens the gate before an
+    // async future's destructor waits for its call, and a failing REQUIRE fails at once.
+    std::future<PhysicalDrives> first, second;
+    yuzu::test::ScopeExit opener{[&] {
+        release();
+        slot_recovered();
+    }};
     auto entered = std::make_shared<std::promise<void>>();
     auto entered_f = entered->get_future();
     auto active = std::make_shared<std::atomic<int>>(0);
@@ -167,8 +181,8 @@ TEST_CASE("a drive read waits for a healthy one inside its deadline, then reads 
         return DriveIdentity{index, true};
     };
 
-    auto first = std::async(std::launch::async,
-                            [&] { return read_physical_drives_for_test(kNeverHit, {1u}, healthy); });
+    first = std::async(std::launch::async,
+                       [&] { return read_physical_drives_for_test(kNeverHit, {1u}, healthy); });
     REQUIRE(entered_f.wait_for(5s) == std::future_status::ready);
 
     // A caller whose budget ends while the healthy read is still running is told Busy and its
@@ -183,8 +197,8 @@ TEST_CASE("a drive read waits for a healthy one inside its deadline, then reads 
     CHECK(fast_calls->load() == 0);
 
     // One with budget waits for it and then reads for itself.
-    auto second = std::async(std::launch::async,
-                             [&] { return read_physical_drives_for_test(kNeverHit, {3u}, fast); });
+    second = std::async(std::launch::async,
+                        [&] { return read_physical_drives_for_test(kNeverHit, {3u}, fast); });
     CHECK(second.wait_for(300ms) == std::future_status::timeout); // parked, not answered Busy
     release();
     const auto a = first.get();
