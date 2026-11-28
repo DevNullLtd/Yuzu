@@ -318,7 +318,7 @@ public:
     /// as 0; a declined, lock-skipped, nothing-due or failed pass raises nothing, and a failing raise
     /// rolls the delete back. The guard's `every_pass_sql` statement runs first on every pass that
     /// holds the lock and was not declined (also a pass with nothing expired) and repairs a missing,
-    /// garbled or sub-floor claim to the database clock minus 300 s, leaving a valid row untouched.
+    /// garbled or sub-floor claim to the database clock at that pass, leaving a valid row untouched.
     /// Returns rows deleted, 0 on a decline, a lost lock race or nothing due, -1 when the store is not
     /// open or the pass failed. A pass that hit the cap may have more: the caller re-arms.
     int run_retention_prune_removals();

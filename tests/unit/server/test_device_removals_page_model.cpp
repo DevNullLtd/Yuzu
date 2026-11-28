@@ -1126,4 +1126,3 @@ TEST_CASE("removals page model: an epoch mismatch is a terminal argument refusal
         CHECK(f.audit_detail.find("e1:") == std::string::npos); // no epoch value in an audit row
     }
 }
-

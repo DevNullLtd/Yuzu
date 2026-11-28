@@ -5806,14 +5806,16 @@ TEST_CASE("run_retention_prune_removals: with a garbled claim the pass still del
         const auto claim = store.removals_complete_since();
         REQUIRE(claim.has_value());
         CHECK(*claim >= b - 90 * kDay - 30);
-        // The repair value is now - 300: the larger term, never beyond the clock.
-        CHECK(*claim <= a - 300 + 5);
+        // The repair value is now (not now - 300, decision 15(g)): never beyond the clock, and not below
+        // the clock the pass started at.
+        CHECK(*claim >= b - 5);
+        CHECK(*claim <= a + 5);
     }
     CHECK(tombstone_count(pool, "fresh") == 1);
 }
 
 // The hand-edit defence, repair half: a missing, garbled or sub-floor claim is restored to the database
-// clock minus 300 s by the first pass that holds the lock and is not declined, EVEN WHEN NOTHING IS
+// clock by the first pass that holds the lock and is not declined, EVEN WHEN NOTHING IS
 // EXPIRED, and a valid row is left exactly as it was.
 TEST_CASE("run_retention_prune_removals: the every-pass repair restores a missing, garbled or sub-floor claim "
           "and leaves a valid one",
@@ -5834,8 +5836,8 @@ TEST_CASE("run_retention_prune_removals: the every-pass repair restores a missin
         const long long a = db_now_secs(pool);
         const auto claim = store.removals_complete_since();
         REQUIRE(claim.has_value()); // reads work again
-        CHECK(*claim >= b - 300 - 5);
-        CHECK(*claim <= a - 300 + 5);
+        CHECK(*claim >= b - 5);
+        CHECK(*claim <= a + 5);
     };
 
     SECTION("a garbled value") {
@@ -5924,6 +5926,56 @@ TEST_CASE("run_retention_prune_removals: a declined or lock-skipped pass does no
     // A pass that proceeds repairs and deletes.
     CHECK(store.run_retention_prune_removals() == 1);
     CHECK(store.removals_complete_since().has_value());
+}
+
+// Adversarial review 2026-11-28, CDX-P1-01 (blocking): a claim that is LOWERED (the operator repair of
+// DEVREM-CLOCK-STEP, or the automatic repair of a hand-deleted row) must never sit below the
+// `removed_at` of a tombstone a committed pass deleted. After a pass with a future cutoff, a tombstone
+// written seconds before the repair can already be gone, so a repair at `now - 300` would let a consumer
+// whose `removed_since` is in that gap be served a short `200`. The repair value is the clock itself.
+TEST_CASE("a repaired removals claim is never below a tombstone a pass already deleted (CDX-P1-01)",
+          "[pg][device_ci][removals][retention][defensive][every-pass][clock-repair]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, device_ci_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 3}};
+    REQUIRE(pool.valid());
+    DeviceInventoryStore store{pool};
+    REQUIRE(store.is_open());
+    constexpr long long kDay = 86400;
+    // The statement the design record prescribes (decision 15(g), DEVREM-CLOCK-STEP): keep this text
+    // identical to the one printed there and in the store comment.
+    const std::string kDocumentedRepair =
+        "UPDATE device_inventory_store.retention_meta SET value = (EXTRACT(EPOCH FROM now()))::bigint::text "
+        "WHERE key = 'removals_complete_since'";
+
+    // A tombstone written 60 s ago that a future-cutoff pass has already deleted; the claim is the
+    // future cutoff that pass raised it to (the state after DEVREM-CLOCK-STEP band iii).
+    seed_tombstone(pool, "victim", 60);
+    const long long victim_at =
+        count_rows(pool, "SELECT removed_at FROM device_inventory_store.device_removal WHERE agent_id = 'victim'");
+    REQUIRE(victim_at > 0);
+    exec_stmt(pool, "DELETE FROM device_inventory_store.device_removal WHERE agent_id = 'victim'");
+    seed_tombstone(pool, "fresh", kDay); // data, so the guard has something to settle on
+    CHECK(store.run_retention_prune_removals() == 0); // settles the bootstrap marker (nothing expired)
+
+    SECTION("the documented operator repair") {
+        set_complete_since(pool, db_now_secs(pool) + 10 * kDay);
+        exec_stmt(pool, kDocumentedRepair);
+        const auto claim = store.removals_complete_since();
+        REQUIRE(claim.has_value());
+        CHECK(*claim >= victim_at);             // a consumer at victim_at - 60 is refused as too old
+        CHECK(victim_at - 60 < *claim);
+        CHECK(*claim <= db_now_secs(pool) + 5); // and it is not left in the future
+    }
+    SECTION("the automatic repair of a deleted claim row") {
+        exec_stmt(pool, "DELETE FROM device_inventory_store.retention_meta WHERE key = 'removals_complete_since'");
+        CHECK_FALSE(store.removals_complete_since().has_value());
+        CHECK(store.run_retention_prune_removals() == 0); // nothing deleted; the repair ran
+        const auto claim = store.removals_complete_since();
+        REQUIRE(claim.has_value());
+        CHECK(*claim >= victim_at);
+        CHECK(victim_at - 60 < *claim);
+        CHECK(*claim <= db_now_secs(pool) + 5);
+    }
 }
 
 // A clock-anomaly decline (a large forward step of the pass reading) leaves the claim exactly as it
