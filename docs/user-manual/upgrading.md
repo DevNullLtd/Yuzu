@@ -17,7 +17,7 @@ This describes the build in a fresh deployment (see "Deployment contract (hard c
 
 **What changed.** Additive: `docs/prometheus/yuzu-alerts.yml` gains the group `yuzu-fleet-spark-mechanism` with the alerts `YuzuSparkFileMechanismInert` and `YuzuSparkRegistryMechanismInert`, both severity warning. No metric, agent or server behaviour changes.
 
-**What to do.** To get the alerts, load `docs/prometheus/yuzu-alerts.yml` into your Prometheus and route `severity=warning` in Alertmanager; no compose file the project ships loads it. Loading the file enables every active rule in it, not only these two.
+**What to do.** To get the alerts, load `docs/prometheus/yuzu-alerts.yml` into your Prometheus and route `severity=warning` in Alertmanager; no compose file the project ships loads it. Loading the file enables every active rule in it, not only these two. Each Yuzu deployment needs its own scrape job, because these two rules add up everything under one `job`.
 
 **What you may see.** A Windows agent that already reports the engine running without one of these mechanisms when you load the rules can raise the matching warning once the 10 minute hold has passed. What the alerts mean, what to do about them, and their limits are in [guaranteed-state.md](guaranteed-state.md#diagnosing-an-inert-file-worker-or-registry-sweeper-windows).
 

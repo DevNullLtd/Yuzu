@@ -8560,6 +8560,8 @@ tests:
   # NOT caught, and not expected to be: removing os="windows" from only ONE of the three selectors
   # (reporting left side, mechanisms, or fallback) leaves every case green, because the other
   # windows-only selectors drop the extra operating systems again through vector matching.
+  # Also NOT caught: changing the subquery from [5m:1m] to [5m:] (no step) in both rules leaves
+  # every case green.
   # Must-fail-before: against the rules file as it stood before these rules (origin/dev
   # 23c175e505) every case that expects a firing alert is RED (28); SM2, SM4a, SM13, SM14b, SM16
   # and SM19 expect silence only and pass vacuously there.

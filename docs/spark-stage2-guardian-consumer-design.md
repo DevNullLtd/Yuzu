@@ -99,7 +99,8 @@ history:
   - 2026-11-28 - #2084 status notes (no design change): the Windows File and Registry
     mechanism alerts ship (R5.7 (g)(5), with how they fall short of the recorded requirement);
     the deferral notes record that `mech_unsupported_total` is a gauge and not an arm-rejection
-    counter, and that liveness is partial.
+    counter, and that liveness is partial; (g)(2) says what a failing Registry sweeper can still
+    report.
 ---
 
 # Spark Stage 2 — Guardian as the first SparkEngine consumer
@@ -1775,7 +1776,9 @@ consumer of `inert` needs and two further recorded limits.
    nothing announces a flip or a clear, and a heartbeat only sees an episode it happens to sample.
    `SparkMechanismStats` now DOES tell a boot-time inert (`start()` could not bind its OS facility,
    so every `watch()` is refused) apart from a runtime one (watches are accepted but cannot be
-   served until a pass succeeds) - told apart via the additive `boot_inert` field (#4685), which is
+   served properly until a pass succeeds; while the Registry sweeper is failing, each already armed
+   watch can report at most one further change until a sweep pass re-arms it) - told apart via the
+   additive `boot_inert` field (#4685), which is
    TRUE only for the boot-time case. `inert` itself is unchanged: still the polled union both
    `emit_spark_heartbeat_tags` (the CSV) and `subscription_establishment()`'s coverage overlay read,
    since either kind of gap means "not currently serviceable" for their purposes; only Guardian's
