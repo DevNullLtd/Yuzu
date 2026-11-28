@@ -86,10 +86,7 @@
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "oleaut32.lib")
 
-#include <win_storage_identity.hpp>  // zero-access PhysicalDrive open + storage property read
-#include <win_thread_error_mode.hpp> // thread-scoped error mode for that read
-
-#include "hardware_disks_win.hpp" // the disks rows, the bounded drive probe and the written answer
+#include "hardware_disks_win.hpp" // the disks rows and the written answer
 #endif
 
 namespace {
@@ -652,23 +649,9 @@ static_assert(windisk::bus_token(BusTypeVirtual) == "virtual");
 static_assert(windisk::bus_token(BusTypeFileBackedVirtual) == "virtual");
 static_assert(windisk::bus_token(BusTypeSpaces) == "spaces");
 static_assert(windisk::bus_token(BusTypeNvme) == "nvme");
-static_assert(yuzu::win::kMaxPhysicalDrives == 64,
+static_assert(yuzu::agent::win::kMaxPhysicalDrives == 64,
               "agents/plugins/hardware/README.md and content/definitions/hardware.yaml state this "
               "limit; change them with it");
-
-// Bus and seek penalty of \\.\PhysicalDrive<index>; nullopt when it cannot be opened or queried.
-// Runs on probe_drives' worker thread, so the error mode is set here, and owns the handle it opens.
-std::optional<windisk::DiskIdentity> read_drive_identity(std::uint32_t index) {
-    const yuzu::win::ThreadErrorModeGuard errors(SEM_FAILCRITICALERRORS);
-    DWORD err = 0;
-    const auto h = yuzu::win::open_physical_drive(static_cast<int>(index), err);
-    if (!h.valid())
-        return std::nullopt;
-    const auto id = yuzu::win::query_storage_identity(h.get(), err);
-    if (!id)
-        return std::nullopt;
-    return windisk::DiskIdentity{static_cast<std::uint32_t>(id->bus_type), id->seek_penalty};
-}
 
 // The Win32_DiskDrive rows `wql` selects (a property it leaves out reads empty), or what the failed
 // query left behind.
@@ -690,26 +673,6 @@ std::expected<std::vector<windisk::WmiDisk>, WmiFailure> read_wmi_disks(const wc
     if (!failure.error.empty())
         return std::unexpected(std::move(failure));
     return disks;
-}
-
-// Pins this module for the life of the process, once, and answers whether it holds (the echo
-// plugin's pin). The drive probe's worker is detached and runs this module's code: a wedged one can
-// return after the teardown FreeLibrary, and a finished one still destroys its closure after
-// answering. So do_disks calls this before the first probe, and false means no probe starts.
-bool pin_plugin_module() noexcept {
-    static const bool pinned = [] {
-        HMODULE module = nullptr;
-        // With FROM_ADDRESS the "name" argument is an address inside the module, never read as text.
-        if (::GetModuleHandleExW(
-                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
-                reinterpret_cast<LPCWSTR>(&pin_plugin_module), &module))
-            return true;
-        spdlog::error("hardware: could not pin the plugin module (GetLastError {}); disk bus and "
-                      "media are not read until the agent restarts",
-                      ::GetLastError());
-        return false;
-    }();
-    return pinned;
 }
 #endif
 
@@ -786,11 +749,12 @@ int do_disks(yuzu::CommandContext& ctx) {
     // A failed first query keeps no row and falls through to the sentinel row, with its status.
     const auto first =
         read_wmi_disks(L"SELECT Index, Model, Size, MediaType, PNPDeviceID FROM Win32_DiskDrive");
-    static std::atomic<bool> probe_in_flight{false};
     windisk::emit_disks(
-        ctx, first.value_or(std::vector<windisk::WmiDisk>{}), probe_in_flight, pin_plugin_module(),
-        static_cast<std::uint32_t>(yuzu::win::kMaxPhysicalDrives), std::chrono::seconds{5},
-        read_drive_identity,
+        ctx, first.value_or(std::vector<windisk::WmiDisk>{}),
+        [](const auto& indices) {
+            return yuzu::agent::win::read_physical_drives(yuzu::agent::win::kPhysicalDrivesDeadline,
+                                                          indices);
+        },
         [] { return read_wmi_disks(L"SELECT Index, PNPDeviceID FROM Win32_DiskDrive"); },
         first ? WmiFailure{} : first.error());
 

@@ -1,32 +1,29 @@
 /**
  * hardware_disks_win.hpp -- the portable half of the Windows `disks` leg.
  *
- * The bus and the media type come from the storage device (agents/shared/win_storage_identity.hpp),
- * never from the WMI storage-stack label, which reads SCSI for an NVMe drive. This header turns the
- * raw facts into row tokens, runs the bounded drive probe with the device read injected, and writes
- * the answer (rows and typed status) to the command context; it takes integers, so every host's
- * unit suite compiles and tests it. hardware_plugin.cpp supplies the WMI rows (twice), what a
- * failed first query left behind, the read and the module pin, and static_asserts the integers
- * against the SDK's STORAGE_BUS_TYPE.
+ * The bus and the media type come from the storage device, read by agent-core's bounded
+ * read_physical_drives (agents/core/include/yuzu/agent/win_physical_drives.hpp), never from the WMI
+ * storage-stack label, which reads SCSI for an NVMe drive. This header turns the raw facts into row
+ * tokens and writes the answer (rows and typed status) to the command context, with the drive read
+ * injected; it takes integers, so every host's unit suite compiles and tests it.
+ * hardware_plugin.cpp supplies the WMI rows (twice), what a failed first query left behind and the
+ * read, and static_asserts the integers against the SDK's STORAGE_BUS_TYPE.
  */
 #pragma once
 
 #include "hardware_estate_emit.hpp" // WmiFailure, report_wmi_failure
 
-#include <bounded_wait.hpp>
-
+#include <yuzu/agent/bounded_status.hpp> // forward_bounded_failure
+#include <yuzu/agent/win_physical_drives.hpp>
 #include <yuzu/plugin.hpp>
 #include <yuzu/string_utils.hpp> // yuzu::util::safe_output_field
 
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
-#include <atomic>
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <format>
-#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -36,10 +33,7 @@
 namespace yuzu::hardware::windisk {
 
 /// What one drive answered: the STORAGE_BUS_TYPE value, and the seek penalty if it said.
-struct DiskIdentity {
-    std::uint32_t bus_type{0};
-    std::optional<bool> seek_penalty;
-};
+using DiskIdentity = yuzu::agent::win::DriveIdentity;
 
 /// Equal to disk_actions.smart's token for every bus that action names.
 constexpr std::string_view bus_token(std::uint32_t bus_type) noexcept {
@@ -82,65 +76,6 @@ inline std::string format_disk_row(std::uint32_t index, std::string_view model,
                        id ? bus_token(id->bus_type) : "unknown");
 }
 
-/// Clears an in-flight flag when its owner is destroyed.
-struct ClearFlag {
-    void operator()(std::atomic<bool>* flag) const noexcept { flag->store(false); }
-};
-using InFlightToken = std::unique_ptr<std::atomic<bool>, ClearFlag>;
-
-/// Null when `flag` is already held. The holder is whoever owns the token, so a closure that owns
-/// it releases the flag when it is destroyed, whether or not it ever ran.
-[[nodiscard]] inline InFlightToken try_acquire_in_flight(std::atomic<bool>& flag) noexcept {
-    return InFlightToken{flag.exchange(true) ? nullptr : &flag};
-}
-
-/// One probe's answer. `identities` has one entry per index asked; nullopt means no answer is kept
-/// for that drive. `gap` is empty when the probe completed. When it is set no answer is kept at all
-/// (a timed-out worker may have read some drives; those answers are discarded), and it is the
-/// reason token for the result status. emit_disks also sets it when it cannot re-check the answers.
-struct ProbeResult {
-    std::vector<std::optional<DiskIdentity>> identities;
-    std::string_view gap;
-};
-
-/// Calls `read_drive(index)` for every index that is present and below `limit`.
-///
-/// The device read has no deadline and the daily sync thread calls this action, so the WHOLE probe
-/// is one bounded call. The worker's closure owns the token, the indices and the reader (which
-/// opens and closes its own handles) and captures nothing by reference. A refused call releases the
-/// in-flight token when the unrun closure is destroyed, and a wedged worker keeps it, so no second
-/// thread joins it in the same storage stack. The worker is detached and runs this plugin's code,
-/// so `can_start` is true only when the module is pinned against unload (pin_plugin_module,
-/// hardware_plugin.cpp); false starts nothing and answers as a refused call.
-template <class ReadDrive>
-ProbeResult probe_drives(std::atomic<bool>& in_flight, bool can_start,
-                         std::vector<std::optional<std::uint32_t>> indices, std::uint32_t limit,
-                         std::chrono::milliseconds timeout, ReadDrive read_drive) {
-    const std::vector<std::optional<DiskIdentity>> unread(indices.size());
-    if (!can_start)
-        return {unread, "windows:disks:probe_rejected"};
-    auto token = try_acquire_in_flight(in_flight);
-    if (!token)
-        return {unread, "windows:disks:probe_busy"};
-    auto probed = yuzu::shared::bounded_call_ex(
-        timeout, [token = std::move(token), indices = std::move(indices), limit,
-                  read_drive = std::move(read_drive)]() mutable {
-            // Taken by the body so the flag clears before the result is published, not when the
-            // closure is destroyed afterwards.
-            const auto held = std::move(token);
-            std::vector<std::optional<DiskIdentity>> out(indices.size());
-            for (std::size_t i = 0; i < indices.size(); ++i)
-                if (indices[i] && *indices[i] < limit)
-                    out[i] = read_drive(*indices[i]);
-            return out;
-        });
-    if (probed.value)
-        return {std::move(*probed.value), {}};
-    return {unread, probed.status == yuzu::shared::BoundedCallStatus::Rejected
-                        ? "windows:disks:probe_rejected"
-                        : "windows:disks:probe_timeout"}; // also a read that threw
-}
-
 /// One Win32_DiskDrive row. A row with no Index prints 0 and is not read (drive 0 is not it).
 struct WmiDisk {
     std::optional<std::uint32_t> index;
@@ -153,19 +88,18 @@ struct WmiDisk {
 };
 
 /// The whole answer of one `disks` call: the sentinel row when WMI gave none, otherwise the bounded
-/// drive probe, the re-check of its answers, the typed status when either did not complete, and one
+/// drive read, the re-check of its answers, the typed status when either did not complete, and one
 /// row per disk. With the sentinel row, a first query that failed (`query_failure`) has its typed
 /// status declared; for one that succeeded with no row, `query_failure` is empty and nothing is.
 ///
-/// The probe opens a drive by number, and a number can pass to another drive after the WMI row was
-/// read. So when the probe kept any answer, `reread()` reads index and PNPDeviceID again, and an
-/// answer is kept only while its number still holds the same, non-empty id. No value from
-/// `reread()` means that read failed.
-template <class ReadDrive, class Reread>
-void emit_disks(yuzu::CommandContext& ctx, const std::vector<WmiDisk>& disks,
-                std::atomic<bool>& in_flight, bool can_start, std::uint32_t limit,
-                std::chrono::milliseconds timeout, ReadDrive read_drive, Reread reread,
-                const estate::WmiFailure& query_failure) {
+/// `probe(indices)` is agent-core's read_physical_drives (one entry per index asked; a status that
+/// is not Completed keeps no answer). It opens a drive by number, and a number can pass to another
+/// drive after the WMI row was read. So when it kept any answer, `reread()` reads index and
+/// PNPDeviceID again, and an answer is kept only while its number still holds the same, non-empty
+/// id. No value from `reread()` means that read failed.
+template <class Probe, class Reread>
+void emit_disks(yuzu::CommandContext& ctx, const std::vector<WmiDisk>& disks, Probe probe,
+                Reread reread, const estate::WmiFailure& query_failure) {
     // Deliberate #3404 divergence from silent-gap-on-empty -- see wmi_query() in
     // hardware_plugin.cpp.
     if (disks.empty()) {
@@ -176,9 +110,9 @@ void emit_disks(yuzu::CommandContext& ctx, const std::vector<WmiDisk>& disks,
     std::vector<std::optional<std::uint32_t>> indices;
     for (const auto& d : disks)
         indices.push_back(d.index);
-    auto probe = probe_drives(in_flight, can_start, std::move(indices), limit, timeout,
-                              std::move(read_drive));
-    if (std::ranges::any_of(probe.identities, [](const auto& id) { return id.has_value(); })) {
+    auto drives = probe(indices);
+    bool unverified = false;
+    if (std::ranges::any_of(drives.identities, [](const auto& id) { return id.has_value(); })) {
         if (const auto now = reread()) {
             for (std::size_t i = 0; i < disks.size(); ++i) {
                 const auto& d = disks[i];
@@ -186,24 +120,28 @@ void emit_disks(yuzu::CommandContext& ctx, const std::vector<WmiDisk>& disks,
                     return n.index == d.index && n.pnp_device_id == d.pnp_device_id;
                 };
                 if (d.pnp_device_id.empty() || std::ranges::none_of(*now, same))
-                    probe.identities[i].reset();
+                    drives.identities[i].reset();
             }
         } else {
-            probe = {std::vector<std::optional<DiskIdentity>>(disks.size()),
-                     "windows:disks:probe_unverified"};
+            drives.identities.assign(disks.size(), std::nullopt);
+            unverified = true;
         }
     }
-    if (!probe.gap.empty()) {
-        // The rows are still written and rc stays 0: a failing rc skips the whole device record
-        // cycle (sync_source_device_ci.cpp).
-        spdlog::warn("hardware: disk bus and media unread ({})", probe.gap);
+    // The rows are still written and rc stays 0 on a gap: a failing rc skips the whole device
+    // record cycle (sync_source_device_ci.cpp).
+    if (drives.status != yuzu::agent::BoundedStatus::Completed) {
+        spdlog::warn("hardware: disk bus and media unread ({})",
+                     yuzu::agent::bounded_cause(drives.status));
+        yuzu::agent::forward_bounded_failure(ctx, drives.status, "windows:disks");
+    } else if (unverified) {
+        spdlog::warn("hardware: disk bus and media unread (probe_unverified)");
         ctx.set_result_status(YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL,
-                              probe.gap);
+                              "windows:disks:probe_unverified");
     }
     for (std::size_t i = 0; i < disks.size(); ++i) {
         const auto& d = disks[i];
         ctx.write_output(format_disk_row(d.index.value_or(0), d.model, d.size_gb, d.media_type,
-                                         probe.identities[i]));
+                                         drives.identities[i]));
     }
 }
 
