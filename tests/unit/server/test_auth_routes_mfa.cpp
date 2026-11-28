@@ -3423,6 +3423,19 @@ TEST_CASE("live pool of 10: a flood of one unknown name cannot pin the workers",
     std::thread server_thread([&] { svr.listen_after_bind(); });
     svr.wait_until_ready();
 
+    // Warm libstdc++'s lazily filled std::ctype<char>::narrow cache with ONE sequential request
+    // before the flood. cpp-httplib's parse_status_line builds a thread_local std::regex, so each
+    // of the 80 client threads below compiles one when they all start together, and every compile
+    // fills that cache: a harmless but TSan-visible race (GCC PR 77704, #8945). The first compile
+    // on this thread fills the entries the (identical) pattern uses; thread creation orders those
+    // writes before the flood's reads.
+    {
+        httplib::Client warm("127.0.0.1", port);
+        warm.set_read_timeout(10, 0);
+        auto r = warm.Get("/healthz");
+        REQUIRE(r);
+        REQUIRE(r->status == 200);
+    }
     // A same-name request that holds the stripe for seconds (a slow hash, a stalled lockout read)
     // is modelled by holding it here. The flood below is the K same-unknown-name logins behind it.
     auto& stripe = h.auth_routes->login_lock_for_test("flood-ghost");
