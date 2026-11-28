@@ -10,6 +10,8 @@
  * case, an OS service): the deadline on a detached worker is the property under test (one 200 ms
  * wait, as in test_win_wts_sessions.cpp). The real case is one bounded call of a task that does not
  * exist; on Windows it is the only check that the shipped runner reaches Task Scheduler at all.
+ * Off Windows one more case makes two bounded register calls that reach no OS service (the request
+ * passes validation and the stub answers).
  */
 
 #include <catch2/catch_test_macros.hpp>
@@ -119,6 +121,21 @@ TEST_CASE("a request that cannot be valid is refused before any call", "[bounded
         CHECK(refused(register_session_task(exe, "S-1-5-80-1;", 5000ms))); // text a descriptor must not carry
     }
 }
+
+#ifndef _WIN32
+// Off Windows only: there, a request that passes validation registers the real production task.
+// The validation is common code above the OS split, so this proves it for every OS.
+TEST_CASE("register passes a valid service SID and refuses a descriptor in its place",
+          "[bounded_os_call][agent]") {
+    const std::string exe = "C:\\Program Files\\Yuzu\\h.exe";
+    const auto passed = register_session_task(exe, "S-1-5-80-1-2-3-4-5", 5000ms);
+    REQUIRE(passed.status == BoundedStatus::Completed);
+    CHECK(passed.hresult == kHresultNotImpl); // past validation, at the OS stub
+    const auto descriptor = register_session_task(exe, "D:P(A;;GA;;;WD)", 5000ms);
+    REQUIRE(descriptor.status == BoundedStatus::Completed);
+    CHECK(descriptor.hresult == kHresultInvalidArg); // text a SID must not carry
+}
+#endif
 
 TEST_CASE("run_named_session_task_for_test with a task nobody registered starts nothing",
           "[bounded_os_call][agent]") {

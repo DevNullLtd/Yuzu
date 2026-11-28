@@ -27,7 +27,7 @@ struct HelperTimes {
 };
 
 enum class HelperEnd {
-    idle,           ///< Bye(idle) sent
+    idle,           ///< HelperBye sent after the idle time
     channel_closed, ///< the daemon closed the channel or said Bye
     protocol_error, ///< a frame that may not come, or one that does not decode: channel closed
     wedged,         ///< a call outlived its deadline by call_grace
