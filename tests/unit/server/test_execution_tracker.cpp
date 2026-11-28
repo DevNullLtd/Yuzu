@@ -3355,6 +3355,152 @@ TEST_CASE("ExecutionTracker: #3844 a recount whose commit was reported failed pu
     CHECK(bus.snapshot(*id).back().event_type == "execution-completed");
 }
 
+TEST_CASE("ExecutionTracker: #3844 a device's final result whose commits were reported "
+          "failed is published late while the run is unfinished",
+          "[pg][execution_tracker][outbox]") {
+    yuzu::test::ExecutionTrackerPg tracker_bundle;
+    ExecutionTracker& tracker = *tracker_bundle;
+    ExecutionEventBus bus;
+    yuzu::MetricsRegistry metrics;
+    tracker.set_event_bus(&bus);
+    tracker.set_metrics(&metrics);
+
+    auto id = tracker.create_execution(make_execution());
+    REQUIRE(id.has_value());
+    REQUIRE(tracker.set_agents_targeted(*id, 2)); // one answer does not finish the run
+
+    AgentExecStatus as;
+    as.agent_id = "agent-1";
+    as.status = "success";
+    as.completed_at = 1002;
+    as.plugin_result_status = 3; // compared with the stored row when non-zero
+    tracker.report_commits_as_failed_for_test(2); // the write and its one retry
+    CHECK_FALSE(tracker.update_agent_status(*id, as));
+    CHECK(bus.snapshot(*id).empty()); // the writer believes nothing happened
+    wait_until_settled(tracker_bundle.pool(), *id);
+
+    // Both attempts committed, so the poll holds two copies: a duplicate, never a loss.
+    auto got = tracker.poll_event_outbox_once();
+    REQUIRE(got.has_value());
+    CHECK(*got == 2);
+    const auto snap = bus.snapshot(*id);
+    REQUIRE(snap.size() == 2);
+    for (const auto& ev : snap) {
+        CHECK(ev.event_type == "agent-transition");
+        CHECK(ev.data.find("\"success\"") != std::string::npos);
+    }
+    CHECK(metrics.counter("yuzu_exec_outbox_poll_published_total").value() == 2.0);
+}
+
+TEST_CASE("ExecutionTracker: #3844 a device result that has since been replaced is not "
+          "published late",
+          "[pg][execution_tracker][outbox]") {
+    yuzu::test::ExecutionTrackerPg tracker_bundle;
+    ExecutionTracker& tracker = *tracker_bundle;
+    ExecutionEventBus bus;
+    tracker.set_event_bus(&bus);
+
+    auto id = tracker.create_execution(make_execution());
+    REQUIRE(id.has_value());
+    REQUIRE(tracker.set_agents_targeted(*id, 2));
+
+    AgentExecStatus made_up;
+    made_up.agent_id = "agent-1";
+    made_up.status = "failure";
+    made_up.server_outcome = "not_delivered";
+    made_up.completed_at = 1001;
+    tracker.report_commits_as_failed_for_test(2);
+    CHECK_FALSE(tracker.update_agent_status(*id, made_up));
+
+    AgentExecStatus answer; // the device's own answer replaces the made-up one
+    answer.agent_id = "agent-1";
+    answer.status = "success";
+    answer.completed_at = 1002;
+    REQUIRE(tracker.update_agent_status(*id, answer));
+    const auto before = bus.snapshot(*id);
+    wait_until_settled(tracker_bundle.pool(), *id);
+
+    auto got = tracker.poll_event_outbox_once();
+    REQUIRE(got.has_value());
+    CHECK(*got == 0);
+    CHECK(bus.snapshot(*id).size() == before.size());
+    for (const auto& ev : bus.snapshot(*id))
+        CHECK(ev.data.find("\"failure\"") == std::string::npos);
+}
+
+TEST_CASE("ExecutionTracker: #3844 a device result is not published late once the run "
+          "has finished",
+          "[pg][execution_tracker][outbox]") {
+    yuzu::test::ExecutionTrackerPg tracker_bundle;
+    ExecutionTracker& tracker = *tracker_bundle;
+    ExecutionEventBus bus;
+    tracker.set_event_bus(&bus);
+
+    auto id = tracker.create_execution(make_execution());
+    REQUIRE(id.has_value());
+    REQUIRE(tracker.set_agents_targeted(*id, 2));
+
+    AgentExecStatus as;
+    as.agent_id = "agent-1";
+    as.status = "success";
+    as.completed_at = 1002;
+    tracker.report_commits_as_failed_for_test(2);
+    CHECK_FALSE(tracker.update_agent_status(*id, as));
+    REQUIRE(tracker.mark_cancelled_checked(*id, "admin") ==
+            ExecutionTracker::MarkCancelledOutcome::kCancelled);
+    wait_until_settled(tracker_bundle.pool(), *id);
+
+    auto got = tracker.poll_event_outbox_once();
+    REQUIRE(got.has_value());
+    CHECK(*got == 0);
+    const auto snap = bus.snapshot(*id);
+    REQUIRE(snap.size() == 1);
+    CHECK(snap[0].event_type == "execution-completed");
+}
+
+TEST_CASE("ExecutionTracker: #3844 a late finish event carries the counts stored when it "
+          "is sent",
+          "[pg][execution_tracker][outbox]") {
+    yuzu::test::ExecutionTrackerPg tracker_bundle;
+    ExecutionTracker& tracker = *tracker_bundle;
+    ExecutionEventBus bus;
+    tracker.set_event_bus(&bus);
+
+    auto id = tracker.create_execution(make_execution());
+    REQUIRE(id.has_value());
+    AgentExecStatus as;
+    as.agent_id = "agent-1";
+    as.status = "success";
+    as.completed_at = 1002;
+    REQUIRE(tracker.update_agent_status(*id, as)); // no target count yet: not finished
+    REQUIRE(tracker.set_agents_targeted(*id, 1));
+    tracker.report_commits_as_failed_for_test(1);
+    tracker.refresh_counts(*id); // finishes the run with 1 success, 0 failures
+
+    AgentExecStatus extra = as; // an extra reply after the finish moves the counts
+    extra.agent_id = "agent-2";
+    extra.status = "failure";
+    REQUIRE(tracker.update_agent_status(*id, extra));
+    wait_until_settled(tracker_bundle.pool(), *id);
+
+    const auto before = bus.snapshot(*id).size();
+    auto got = tracker.poll_event_outbox_once();
+    REQUIRE(got.has_value());
+    CHECK(*got == 2); // the terminal progress and the completion
+    const auto snap = bus.snapshot(*id);
+    REQUIRE(snap.size() == before + 2);
+
+    const auto progress = nlohmann::json::parse(snap[before].data);
+    CHECK(snap[before].event_type == "execution-progress");
+    CHECK(progress.at("agents_responded") == 2);
+    CHECK(progress.at("agents_failure") == 1);
+    const auto completed = nlohmann::json::parse(snap[before + 1].data);
+    CHECK(snap[before + 1].event_type == "execution-completed");
+    CHECK(completed.at("agents_success") == 1);
+    CHECK(completed.at("agents_failure") == 1);
+    CHECK_FALSE(completed.contains("agents_responded")); // no field is added
+}
+
 TEST_CASE("ExecutionTracker: #3844 a failed poll leaves the cursor where it was",
           "[pg][execution_tracker][outbox]") {
     yuzu::test::ExecutionTrackerPg tracker_bundle;
@@ -3461,8 +3607,16 @@ TEST_CASE("ExecutionTracker: #3844 writers with unconfirmed commits race the pol
                 ++unexpected_outcomes;
         --writers_left;
     };
-    std::thread first(writer, 0);
-    std::thread second(writer, kPerWriter);
+    std::thread first;
+    std::thread second;
+    yuzu::test::ScopeExit join_writers{[&] { // also on a throw before the joins below
+        if (first.joinable())
+            first.join();
+        if (second.joinable())
+            second.join();
+    }};
+    first = std::thread(writer, 0);
+    second = std::thread(writer, kPerWriter);
     int poll_failures = 0; // this thread is the only poller
     double published = 0;
     for (int attempt = 0;
@@ -3676,9 +3830,19 @@ TEST_CASE("ExecutionTracker: #3844 a changed timeline rewinds over recent rows o
                               "extract(epoch FROM now())::bigint - 3600, 'other')")
                                  .c_str());
     }
-    insert_other_replica_event(tracker_bundle.pool(), "exec-new", "other", "agent-transition",
-                               "new");
     {
+        // Outside the margin but near it, with a LOWER xid than the recent rows: a margin
+        // widened to take it in would re-deliver it.
+        auto lease = tracker_bundle.pool().acquire();
+        REQUIRE(lease);
+        exec_ok(lease.get(), (std::string(kForeignInsert) +
+                              "('exec-far', 'agent-transition', 'far', false, "
+                              "extract(epoch FROM now())::bigint - 600, 'other')")
+                                 .c_str());
+    }
+    {
+        // Inside the margin, with a lower xid than 'exec-new': it is re-delivered only if the
+        // margin reaches it.
         auto lease = tracker_bundle.pool().acquire();
         REQUIRE(lease);
         exec_ok(lease.get(), (std::string(kForeignInsert) +
@@ -3686,10 +3850,14 @@ TEST_CASE("ExecutionTracker: #3844 a changed timeline rewinds over recent rows o
                               "extract(epoch FROM now())::bigint - 120, 'other')")
                                  .c_str());
     }
+    insert_other_replica_event(tracker_bundle.pool(), "exec-new", "other", "agent-transition",
+                               "new");
     poll_until(tracker, bus, "exec-mid", 1);
     poll_until(tracker, bus, "exec-old", 1);
+    poll_until(tracker, bus, "exec-far", 1);
     poll_until(tracker, bus, "exec-new", 1);
     REQUIRE(bus.snapshot("exec-old").size() == 1);
+    REQUIRE(bus.snapshot("exec-far").size() == 1);
     REQUIRE(bus.snapshot("exec-new").size() == 1);
 
     // The horizon is now past both rows. A promotion changes the timeline; its reused
@@ -3701,7 +3869,8 @@ TEST_CASE("ExecutionTracker: #3844 a changed timeline rewinds over recent rows o
     poll_until(tracker, bus, "exec-new", 2);
     CHECK(bus.snapshot("exec-new").size() == 2); // re-delivered: a duplicate, never a gap
     CHECK(bus.snapshot("exec-mid").size() == 2); // inside the margin
-    CHECK(bus.snapshot("exec-old").size() == 1); // older than the margin
+    CHECK(bus.snapshot("exec-far").size() == 1); // older than the margin
+    CHECK(bus.snapshot("exec-old").size() == 1);
     CHECK(metrics.counter("yuzu_exec_outbox_poll_horizon_rewind_total").value() == 1.0);
 }
 
@@ -3805,6 +3974,8 @@ TEST_CASE("ExecutionTracker: #3844 a failed rewind query changes nothing and is 
     poll_until(tracker, bus, "exec-retry", 2);
     CHECK(bus.snapshot("exec-retry").size() == 2);
     CHECK(metrics.counter("yuzu_exec_outbox_poll_horizon_rewind_total").value() == 1.0);
+    // Both deliveries came through the window, and each was counted by the poll itself.
+    CHECK(metrics.counter("yuzu_exec_outbox_poll_published_total").value() == 2.0);
 }
 
 TEST_CASE("ExecutionTracker: #3844 two replicas deliver to each other without "

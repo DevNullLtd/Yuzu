@@ -360,12 +360,15 @@ shared across replicas) is unchanged.
 target above and the target stands. The live bus `id` is still a per-channel counter, not the durable
 `event_id`. Cross-replica delivery is a ~2s poll over a Postgres commit-settle horizon
 (`w_xid < pg_snapshot_xmin(...)`); there is no `LISTEN`. A bare `event_id` resume is **not** safe: a
-lower id can commit after a higher one. The poll also publishes a process's own **finish** events from a
-transaction whose COMMIT was reported failed (remembered in memory only), and moves its cursor back over
-rows created since 300 s before its last good pass when the WAL timeline changes or `xmin` goes below the
-cursor. Not covered: a same-timeline rewind that `xmin` has already passed, a new primary whose clock is
-more than 300 s behind, a restart (remembered transactions are lost), events past the 24 h retention, and
-loss-free reconnect to a different replica. Detail: `docs/executions-history-ladder.md`.
+lower id can commit after a higher one. The poll also publishes some of a process's own events from a
+transaction whose COMMIT was reported failed (remembered in memory only): the **finish** events, with the
+run's stored counts, and a device's final result while it still stands and the run is unfinished. It moves
+its cursor back over rows created since 300 s before its last good pass when the WAL timeline changes or
+`xmin` goes below the cursor (this redelivers other processes' rows only). Not covered: that transaction's
+other events, more than 1024 outstanding such transactions, a same-timeline rewind that `xmin` has already
+passed, a new primary whose clock is more than 300 s behind, a restart (remembered transactions are lost),
+rows that settled before the first pass when the boot cursor read failed, events past the 24 h retention,
+and loss-free reconnect to a different replica. Detail: `docs/executions-history-ladder.md`.
 
 ### 6. Background workers — fenced leader + transactional outbox (Q6)
 A single **core** instance holds the **fenced** leader lock and runs the singleton loops. The correctness

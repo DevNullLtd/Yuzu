@@ -1116,8 +1116,9 @@ public:
     /// replicas and re-publishes each event onto THIS replica's in-memory
     /// `ExecutionEventBus` (which assigns its own per-channel id) — so a live SSE
     /// subscriber on this replica sees events produced on any replica. It also
-    /// publishes this replica's OWN finish events from a transaction whose COMMIT
-    /// was reported failed (see `with_outbox_txn`). It counts each event it
+    /// publishes this replica's OWN finish events and still-standing device results
+    /// from a transaction whose COMMIT was reported failed (see
+    /// `publish_unconfirmed_commits`). It counts each event it
     /// publishes in `yuzu_exec_outbox_poll_published_total`. Meant to be called on a tight
     /// cadence (~2s) from the maint thread; it is the SOLE caller, so the
     /// in-memory cursor below needs no lock.
@@ -1354,13 +1355,14 @@ private:
     // keeps the libpq `PGconn` type out of this header). Its contract and the
     // ID-ORDERING note for future consumers live at its definition.
 
-    /// The ONE way to run a transaction that appends to `event_outbox`. `body` hands its
-    /// outbox_xid argument to every append. If the body succeeded but the transaction is
-    /// reported failed, the COMMIT may still have landed and the writer will not publish:
-    /// the xid is remembered and `poll_event_outbox_once` publishes its rows once settled.
+    /// How every transaction that appends to `event_outbox` is meant to run (by convention;
+    /// nothing enforces it). `body` hands its outbox_xid argument to every append. If the body
+    /// succeeded but the transaction is reported failed, the COMMIT may still have landed and
+    /// the writer will not publish: the xid is remembered for `publish_unconfirmed_commits`.
     bool with_outbox_txn(const std::function<bool(pg_conn*, std::string& outbox_xid)>& body);
-    /// Publishes the finish events of remembered xids that have settled (committed or rolled
-    /// back) and forgets those xids.
+    /// For remembered xids that have settled (committed or rolled back): publishes their
+    /// finish events, with the run's stored counts, and any device final result the database
+    /// still stores for an unfinished run, then forgets those xids.
     std::expected<int, std::string> publish_unconfirmed_commits(pg_conn* conn);
     /// Counts one event published by the poll.
     void note_published();
@@ -1378,7 +1380,7 @@ private:
     /// HA WS-2a-2: this process's outbox instance identity (a boot-time random
     /// hex string). Stamped as `origin_replica` on every durable append so the
     /// cross-replica poll loop can SKIP this replica's own rows (already
-    /// published in-process) and re-publish only other replicas' events. A
+    /// published in-process; the exception is `publish_unconfirmed_commits`). A
     /// LOCAL per-process id, deliberately NOT the cluster/node identity WS-3/WS-4
     /// will introduce (fenced leader epoch, gateway routing) — those are a
     /// broader concern and this may fold into them later. Empty only if secure

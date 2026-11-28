@@ -803,11 +803,12 @@ bool ExecutionTracker::with_outbox_txn(
     }
     // The body succeeded and the transaction did not: the COMMIT may have reached the server.
     // Skip-own would then hide these rows from this replica for good, so remember the xid; the
-    // poll publishes the finish events it finds under it. A rolled-back transaction leaves no
-    // rows.
+    // poll publishes what publish_unconfirmed_commits selects under it. A rolled-back
+    // transaction leaves no rows.
     if (!committed && body_ok && !outbox_xid.empty()) {
         spdlog::warn("ExecutionTracker: outbox transaction {} was reported failed after its writes "
-                     "succeeded; any finish event it committed will be published by the poll",
+                     "succeeded; the poll will try to publish any finish event or device result "
+                     "it committed",
                      outbox_xid);
         bool forgot_oldest = false;
         {
@@ -820,7 +821,7 @@ bool ExecutionTracker::with_outbox_txn(
         }
         if (forgot_oldest) // logged outside the lock
             spdlog::error("ExecutionTracker: too many unconfirmed outbox commits; forgetting the "
-                          "oldest (its finish event may be lost on this replica)");
+                          "oldest (its live events may be lost on this replica)");
     }
     return committed;
 }
@@ -4223,6 +4224,72 @@ ExecutionTracker::reap_stuck_running_executions() {
     return out;
 }
 
+namespace {
+
+/// #3844: whether the device result carried by a LATE "agent-transition" payload is still what
+/// the database stores. False for a status that is not a device's final one, for a result that
+/// has since been replaced, and for a payload that cannot be read (never an error: one bad row
+/// must not stop the poll). Only a failed query is an error. The error text is not compared:
+/// the stored payload may hold a reduced form of it.
+std::expected<bool, std::string> late_result_is_current(PGconn* conn,
+                                                        const std::string& execution_id,
+                                                        const std::string& data) {
+    const auto payload = nlohmann::json::parse(data, nullptr, false);
+    if (!payload.is_object())
+        return false;
+    const auto agent = payload.find("agent_id");
+    const auto status = payload.find("status");
+    const auto exit_code = payload.find("exit_code");
+    const auto completed_at = payload.find("completed_at");
+    if (agent == payload.end() || !agent->is_string() || status == payload.end() ||
+        !status->is_string() || !is_agent_final(status->get_ref<const std::string&>()) ||
+        exit_code == payload.end() || !exit_code->is_number_integer() ||
+        completed_at == payload.end() || !completed_at->is_number_integer())
+        return false;
+    // Written into the payload only when non-zero.
+    std::int64_t plugin_status = 0;
+    if (const auto it = payload.find("plugin_result_status"); it != payload.end()) {
+        if (!it->is_number_integer())
+            return false;
+        plugin_status = it->get<std::int64_t>();
+    }
+    pg::PgResult res = pg::exec_params(
+        conn,
+        "SELECT 1 FROM execution_tracker.agent_exec_status "
+        "WHERE execution_id = $1 AND agent_id = $2 AND status = $3 AND exit_code = $4::bigint "
+        "  AND completed_at = $5::bigint AND plugin_result_status = $6::bigint",
+        std::vector<std::string>{execution_id, agent->get<std::string>(),
+                                 status->get<std::string>(),
+                                 std::to_string(exit_code->get<std::int64_t>()),
+                                 std::to_string(completed_at->get<std::int64_t>()),
+                                 std::to_string(plugin_status)});
+    if (res.status() != PGRES_TUPLES_OK)
+        return std::unexpected(std::string("event_outbox unconfirmed device result: ") +
+                               PQerrorMessage(conn));
+    return PQntuples(res.get()) > 0;
+}
+
+/// #3844: `data` (a LATE finish payload) with every run count it carries replaced by the value
+/// in columns `first_column`.. of `row`, in the order of `kCounts`. A payload that carries no
+/// count (cancel, reap) or cannot be read is returned as written.
+std::string with_stored_counts(std::string data, PGresult* res, int row, int first_column) {
+    static constexpr std::array<const char*, 4> kCounts{"agents_targeted", "agents_responded",
+                                                        "agents_success", "agents_failure"};
+    auto payload = nlohmann::json::parse(data, nullptr, false);
+    if (!payload.is_object())
+        return data;
+    bool replaced = false;
+    for (std::size_t i = 0; i < kCounts.size(); ++i) {
+        if (!payload.contains(kCounts[i]))
+            continue;
+        payload[kCounts[i]] = to_i64(col(res, row, first_column + static_cast<int>(i)));
+        replaced = true;
+    }
+    return replaced ? payload.dump() : data;
+}
+
+} // namespace
+
 // HA WS-2a-2 (ADR-2002 §5): the cross-replica delivery poll. Reference: the
 // enterprise-architect design review 2026-09-02 (verdict ENDORSE/SOUND) + the
 // ID-ORDERING CONTRACT on append_event_outbox above.
@@ -4277,9 +4344,9 @@ ExecutionTracker::reap_stuck_running_executions() {
 // OWN events onto its own bus, a tolerated dup (§5), never a miss. The one own row
 // that was NOT published at append time is from a transaction whose COMMIT was
 // reported failed but landed: with_outbox_txn remembers its xid and
-// publish_unconfirmed_commits delivers its FINISH events once that xid is below
-// xmin, whether or not the horizon has passed it. Its in-progress events are not
-// re-sent (they could overwrite newer ones).
+// publish_unconfirmed_commits delivers, once that xid is below xmin and whether
+// or not the horizon has passed it, its finish events and any device final
+// result that still stands. Nothing else of it is re-sent.
 //
 // FAILOVER / RESTORE. xmin only rises on ONE primary history. A promotion starts a
 // new WAL timeline, and if it was lossy (or the data was restored) transaction ids
@@ -4295,11 +4362,12 @@ ExecutionTracker::reap_stuck_running_executions() {
 //
 // OPERATIONAL (head-of-line, architect review): the horizon is the server's
 // GLOBAL all-committed xmin, so one long-running transaction anywhere on that
-// PostgreSQL pins it and DELAYS — never drops — cross-replica delivery until
-// that txn commits. Fine here (outbox txns are tiny/short and the server owns
-// its PG); a long analytic query or a stuck 2PC sharing the substrate would
-// spike cross-replica SSE latency to that txn's lifetime. This is inherent to a
-// loss-free forward drain over an outbox (the id-gap-pending alternative stalls
+// PostgreSQL pins it and DELAYS cross-replica delivery until that txn commits
+// (a delay past the outbox's 24 h retention does lose rows: the reap does not
+// wait for the horizon). Fine here (outbox txns are tiny/short and the server
+// owns its PG); a long analytic query or a stuck 2PC sharing the substrate would
+// spike cross-replica SSE latency to that txn's lifetime. The delay is inherent
+// to a forward drain that skips no row (the id-gap-pending alternative stalls
 // the same way); a NOTIFY hint does not change it.
 //
 // The re-publish is bus-LOCAL — nothing is written back to the outbox — so no
@@ -4322,33 +4390,68 @@ std::expected<int, std::string> ExecutionTracker::publish_unconfirmed_commits(PG
     // xid, so one that cannot settle yet (e.g. above a promoted primary's counter) never holds
     // back the others. The origin filter keeps a reused xid on another history to our own rows.
     //
-    // FINISH EVENTS ONLY (`e.is_terminal`). This publish is LATE: newer events of the same run
-    // may already be on the bus, and a subscriber applies what arrives last. A late progress or
-    // agent-transition row would put old counts or an old agent status back, so it is not
-    // re-sent. The filter stays in ON: a settled xid with no matching row must still come back,
-    // or it is never forgotten. A finished run's status does not change, but a device answer
-    // arriving after the finish can move its counts before the late finish events are sent.
+    // WHAT IS SENT, AND WHY NOT EVERYTHING. This publish is LATE: newer events of the same run
+    // may already be on the bus, and a subscriber applies what arrives last. So:
+    //   - FINISH events (`is_terminal`) are sent, with the run's counts as stored NOW: a device
+    //     answer after the finish can have moved them. A finished run's status does not change.
+    //   - a DEVICE FINAL RESULT ("agent-transition") is sent only while the database still
+    //     stores that result and the run is unfinished. After a finish it is skipped: a
+    //     non-terminal publish would recreate a collected bus channel that nothing collects.
+    //   - progress and 'running' updates are not re-sent.
+    // Both checks are reads before the publish, so a write that commits and publishes between
+    // them and the publish can still be overtaken. The row filters stay in ON: a settled xid
+    // with no matching row must still come back, or it is never forgotten.
     pg::PgResult res = pg::exec_params(
         conn,
         "WITH settled AS (SELECT u.x FROM unnest($1::text[]::xid8[]) AS u(x) "
         "  WHERE u.x < pg_snapshot_xmin(pg_current_snapshot()) ORDER BY u.x LIMIT $3::int) "
-        "SELECT s.x::text, e.execution_id, e.event_type, e.data, e.is_terminal "
+        "SELECT s.x::text, e.execution_id, e.event_type, e.data, e.is_terminal, "
+        "  r.status IN ('succeeded','completed','cancelled'), "
+        "  r.agents_targeted, r.agents_responded, r.agents_success, r.agents_failure "
         "FROM settled s LEFT JOIN execution_tracker.event_outbox e "
-        "  ON e.w_xid = s.x AND e.origin_replica = $2 AND e.is_terminal "
+        "  ON e.w_xid = s.x AND e.origin_replica = $2 "
+        "  AND (e.is_terminal OR e.event_type = 'agent-transition') "
+        "LEFT JOIN execution_tracker.executions r ON r.id = e.execution_id "
         "ORDER BY s.x, e.event_id",
         std::vector<std::string>{pg::to_text_array(views), replica_id_,
                                  std::to_string(kUnconfirmedXidsPerPass)});
     if (res.status() != PGRES_TUPLES_OK)
         return std::unexpected(std::string("event_outbox unconfirmed commits: ") +
                                PQerrorMessage(conn));
-    int published = 0;
+    // Everything is read before anything is published, so a failed read leaves the pass to be
+    // retried whole.
+    struct LateEvent {
+        std::string execution_id;
+        std::string type;
+        std::string data;
+        bool terminal;
+    };
+    std::vector<LateEvent> late;
     std::unordered_set<std::string> settled;
     for (int i = 0; i < PQntuples(res.get()); ++i) {
         settled.insert(col_str(res.get(), i, 0));
         if (PQgetisnull(res.get(), i, 1))
             continue;
-        event_bus_->publish(col_str(res.get(), i, 1), col_str(res.get(), i, 2),
-                            col_str(res.get(), i, 3), std::string(col(res.get(), i, 4)) == "t");
+        LateEvent ev{col_str(res.get(), i, 1), col_str(res.get(), i, 2),
+                     col_str(res.get(), i, 3), std::string_view(col(res.get(), i, 4)) == "t"};
+        const bool has_run = !PQgetisnull(res.get(), i, 5);
+        if (ev.terminal) {
+            if (has_run)
+                ev.data = with_stored_counts(std::move(ev.data), res.get(), i, 6);
+        } else {
+            if (!has_run || std::string_view(col(res.get(), i, 5)) == "t")
+                continue;
+            auto current = late_result_is_current(conn, ev.execution_id, ev.data);
+            if (!current)
+                return std::unexpected(current.error());
+            if (!*current)
+                continue;
+        }
+        late.push_back(std::move(ev));
+    }
+    int published = 0;
+    for (const auto& ev : late) {
+        event_bus_->publish(ev.execution_id, ev.type, ev.data, ev.terminal);
         note_published();
         ++published;
     }
@@ -4358,7 +4461,7 @@ std::expected<int, std::string> ExecutionTracker::publish_unconfirmed_commits(PG
                       [&](const std::string& x) { return settled.contains(x); });
     }
     if (published > 0)
-        spdlog::info("ExecutionTracker: published {} finish event(s) from transactions whose "
+        spdlog::info("ExecutionTracker: published {} late event(s) from transactions whose "
                      "commit was reported failed",
                      published);
     return published;

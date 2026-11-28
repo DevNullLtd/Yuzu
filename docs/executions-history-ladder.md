@@ -647,20 +647,29 @@ than letting them go silent.
   long-running transaction anywhere on the substrate pins the horizon and
   DELAYS cross-replica delivery until it commits (a delay past the 24 h
   outbox retention loses the reaped rows).
-  A single-replica deployment has nothing foreign to deliver.
-- **Own finish events after a failed COMMIT report (#3844).** A COMMIT can
-  land while the writer is told it failed (a lost acknowledgement), and
-  skip-own would then hide the rows for good. Every appending transaction runs
-  through `with_outbox_txn`, which remembers the transaction id in that case;
-  once the id has settled the poll publishes the **terminal** rows stored under
-  it (terminal-flagged `execution-progress` and `execution-completed`). The
-  in-progress rows are deliberately NOT re-sent: this publish is late, a
-  subscriber applies what arrives last, and an old count or agent status would
-  overwrite a newer one. A run's final status does not change after it
-  finishes, but a device answer arriving after the finish can move its counts
-  before the late events are sent. The memory is per process and bounded (1024
-  ids, oldest forgotten with an error log), so a restart forgets it, and rows
-  past the 24 h retention are forgotten without a message.
+  On a single replica the only rows written by another process are an earlier
+  server process's. One more exception: if the boot cursor read failed, the
+  first pass only sets the cursor, and rows that settled before it are skipped.
+- **Own events after a failed COMMIT report (#3844).** A COMMIT can land while
+  the writer is told it failed (a lost acknowledgement), and skip-own would
+  then hide the rows for good. Every appending transaction runs through
+  `with_outbox_txn`, which remembers the transaction id in that case. Once the
+  id has settled the poll publishes, from the rows stored under it:
+  - the **terminal** rows (terminal-flagged `execution-progress` and
+    `execution-completed`), with every run count they carry replaced by the
+    count stored at the time of sending, because a device answer after the
+    finish can move the counts (the final status does not change);
+  - a device's final **`agent-transition`**, only while `agent_exec_status`
+    still stores that status, exit code, completion time and plugin result
+    status, and the run is unfinished. After a finish it is not sent: a
+    non-terminal publish would recreate a collected bus channel that nothing
+    collects. A subscriber learns of the finish and reads the run.
+  Nothing else is re-sent (progress and `running` updates): this publish is
+  late and a subscriber applies what arrives last. Both checks are reads made
+  just before the publish, so a write that commits and publishes in between can
+  still be overtaken. The memory is per process and bounded (1024 ids, oldest
+  forgotten with an error log), so a restart forgets it, and rows past the
+  24 h retention are forgotten without a message.
 - **Failover and restore (#3844).** The poll also reads the WAL timeline. If it
   changed, or the database's xmin is below the cursor, the cursor moves back to
   cover rows created since 300 s before the last good pass, and those written by

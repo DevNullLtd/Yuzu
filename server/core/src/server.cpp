@@ -4281,13 +4281,13 @@ public:
         metrics_.counter("yuzu_exec_outbox_store_degrade_total");
         // HA WS-2a-2 (ADR-2002 §5): events re-published onto this replica's
         // in-memory bus by the delivery poll — events that ORIGINATED on another
-        // process, plus this process's own finish events after a COMMIT reported
-        // failed. A single replica also sees an earlier process's rows after a
-        // restart or a rewind.
+        // process, plus some of this process's own (finish events and device
+        // results) after a COMMIT reported failed. A single replica also sees an
+        // earlier process's rows after a restart or a rewind.
         metrics_.describe("yuzu_exec_outbox_poll_published_total",
                           "Durable event_outbox rows re-published onto this replica's in-memory "
                           "SSE bus by the delivery poll: other server processes' rows, and own "
-                          "finish events after a commit reported failed",
+                          "finish events and device results after a commit reported failed",
                           "counter");
         metrics_.counter("yuzu_exec_outbox_poll_published_total");
         metrics_.describe("yuzu_exec_outbox_poll_horizon_rewind_total",
