@@ -69,6 +69,8 @@ covers the wait for the slot and the call together.
   This is kept because a real hang started by a queued caller must be marked.
 - `read_proc_snapshot_bounded` (macOS, its own slot, `kProcSnapshotDeadline` 5000 ms) keeps the
   immediate `Busy`: its documented `call_in_progress` answer does not change.
+- Update (2026-11-28, #8071): the same function also serves the Windows leg (one process handle),
+  with the same slot, the same constant and the same immediate `Busy`.
 
 ### D3. The worker owns every resource
 

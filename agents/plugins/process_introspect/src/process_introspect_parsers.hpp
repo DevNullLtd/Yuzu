@@ -1,7 +1,8 @@
 /**
  * process_introspect_parsers.hpp -- the pure core of the process_introspect plugin.
  *
- * No OS call and no SDK include. Every function takes text (or a number) and returns a value;
+ * No OS call; the one SDK-side include is the types-only proc_snapshot_read.hpp, for the mirrored
+ * Win32 constants. Every function takes text (or a number) and returns a value;
  * nothing throws on malformed input, every failure is an empty optional or an `invalid` /
  * `absent` field state. The wire rows are built here too, so the "no free text on the wire"
  * contract is one place: every emitted field is a validated number, a validated 16-digit hex
@@ -15,9 +16,12 @@
  *   cap|<inheritable|permitted|effective|bounding|ambient>|<hex16>
  *   seccomp|<disabled|strict|filter|->|<filters|->|<no_new_privs 0|1|->
  *   oom|<score|->|<score_adj|->
- *   sched|<policy token|->|<nice>|<rt_priority|->|<cpus list|->   (macOS: sched|-|<nice>|-|-)
+ *   sched|<policy token|->|<nice>|<rt_priority|->|<cpus list|->   (macOS: sched|-|<nice>|-|-;
+ *                                                       Windows: sched|<win_ token>|-|-|<cpus|->)
  */
 #pragma once
+
+#include <yuzu/agent/proc_snapshot_read.hpp> // kWin* constants
 
 #include <array>
 #include <charconv>
@@ -174,6 +178,87 @@ mac_identity_number(std::uint64_t sec, std::uint64_t usec, std::uint64_t abstime
     if (nice < -20 || nice > 20)
         return std::nullopt;
     return static_cast<int>(nice);
+}
+
+// ---------------------------------------------------------------------------
+// Windows answers (one limited-rights process handle; the pure core of the Windows leg)
+// ---------------------------------------------------------------------------
+
+/// What the Windows leg answers for a facet. All three are PERMANENT answers, not a degraded read.
+enum class WinFacetAnswer {
+    class_and_affinity,
+    no_os_equivalent,
+    not_exposed_for_another_process
+};
+
+// As for macOS above: a new facet must be ruled for Windows.
+static_assert(kFacetNames.size() == 6, "rule every new facet for Windows in win_facet_answer");
+
+[[nodiscard]] constexpr WinFacetAnswer win_facet_answer(Facet f) noexcept {
+    switch (f) {
+    case Facet::sched:
+        return WinFacetAnswer::class_and_affinity;
+    case Facet::sigmasks:
+    case Facet::caps:
+    case Facet::seccomp:
+    case Facet::oom:
+        return WinFacetAnswer::no_os_equivalent;
+    case Facet::resource_limits:
+        return WinFacetAnswer::not_exposed_for_another_process;
+    }
+    // Reached only for a facet with no arm above (a -Wswitch warning); fails closed.
+    return WinFacetAnswer::not_exposed_for_another_process;
+}
+
+/// The boot part of a Windows token: Windows documents no per-boot identifier.
+inline constexpr std::string_view kWinBootPart = "00000000";
+
+/// The creation FILETIME as the token's number; 0 (GetProcessTimes failed) is refused.
+[[nodiscard]] constexpr std::optional<std::uint64_t>
+win_start_number(std::uint64_t creation_filetime) noexcept {
+    if (creation_filetime == 0)
+        return std::nullopt;
+    return creation_filetime;
+}
+
+/// Priority class to the policy token; prefixed so Linux `idle` is never confused with it.
+[[nodiscard]] constexpr std::optional<std::string_view>
+win_priority_token(std::uint32_t priority_class) noexcept {
+    switch (priority_class) {
+    case yuzu::agent::kWinIdlePriorityClass:
+        return "win_idle";
+    case yuzu::agent::kWinBelowNormalPriorityClass:
+        return "win_below_normal";
+    case yuzu::agent::kWinNormalPriorityClass:
+        return "win_normal";
+    case yuzu::agent::kWinAboveNormalPriorityClass:
+        return "win_above_normal";
+    case yuzu::agent::kWinHighPriorityClass:
+        return "win_high";
+    case yuzu::agent::kWinRealtimePriorityClass:
+        return "win_realtime";
+    default:
+        return std::nullopt;
+    }
+}
+
+/// An affinity mask as a CPU list in the Linux shape (`0-7`, `0,2,4`); empty for a zero mask.
+[[nodiscard]] inline std::string win_cpu_list(std::uint64_t mask) {
+    std::string out;
+    for (int first = 0; first < 64; ++first) {
+        if (((mask >> first) & 1U) == 0)
+            continue;
+        int last = first;
+        while (last < 63 && ((mask >> (last + 1)) & 1U) != 0)
+            ++last;
+        if (!out.empty())
+            out += ',';
+        out += std::to_string(first);
+        if (last > first)
+            out += '-' + std::to_string(last);
+        first = last;
+    }
+    return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -621,6 +706,11 @@ inline constexpr std::array<LimitName, 16> kLimitNames{{
 /// macOS: only the nice value is exposed; policy, realtime priority and the cpu list read as dashes.
 [[nodiscard]] inline std::string format_sched_nice_only(int nice) {
     return "sched|-|" + std::to_string(nice) + "|-|-";
+}
+
+/// Windows: priority class and cpu list; nice and realtime priority have no equivalent.
+[[nodiscard]] inline std::string format_sched_win(std::string_view token, std::string_view cpus) {
+    return "sched|" + std::string{token} + "|-|-|" + std::string{cpus};
 }
 
 } // namespace yuzu::process_introspect

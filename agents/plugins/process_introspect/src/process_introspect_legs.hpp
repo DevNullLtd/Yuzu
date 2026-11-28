@@ -1,10 +1,11 @@
 /**
  * process_introspect_legs.hpp -- the seam between the plugin TU and the per-OS shell TUs
- * (process_introspect_linux.cpp, process_introspect_macos.cpp).
+ * (process_introspect_linux.cpp, process_introspect_macos.cpp, process_introspect_windows.cpp).
  *
  * Holds the request grammar check (parse_request), the pure errno classification (the ONLY place
- * an errno is interpreted), the injected /proc and libproc boundaries (ProcSource, MacSource),
- * the OS-free decisions (inspect_linux, inspect_macos), report (the SINGLE writer of the
+ * an errno is interpreted; classify_win_open_error is its Win32 counterpart), the injected /proc,
+ * libproc and agent-core boundaries (ProcSource, MacSource, WinSource), the OS-free decisions
+ * (inspect_linux, inspect_macos, inspect_windows), report (the SINGLE writer of the
  * `status|inspect|...` row) and execute_inspect (the plugin's whole execute() body and its ONE
  * try/catch). Everything here compiles on every OS so the decisions are unit-tested on every OS
  * over an in-memory fake source; the shells only bind syscalls.
@@ -23,6 +24,11 @@
  * the boot identity is the kern.bootsessionuuid sysctl; of the six facets only sched
  * (nice value only) is read, the rest answer one permanent `unsupported` row and read nothing.
  *
+ * Windows (inspect_windows): ONE bounded agent-core read through one limited-rights process
+ * handle carries the identity (creation FILETIME), the exit checks, the priority class and the
+ * affinity masks; a process that exits during the read is torn_read. Of the six facets only sched
+ * is read, the rest answer one permanent `unsupported` row and read nothing.
+ *
  * Invalid parameters return 1; every process-state outcome returns 0 with a typed status.
  */
 #pragma once
@@ -31,7 +37,8 @@
 
 #include <constraint_accumulator.hpp>
 #include <wire_utf8.hpp>
-#include <yuzu/agent/proc_snapshot_read.hpp> // ProcSnapshotStatus (header-only types)
+#include <yuzu/agent/bounded_status.hpp>     // bounded_cause
+#include <yuzu/agent/proc_snapshot_read.hpp> // ProcSnapshotResult (header-only types)
 #include <yuzu/plugin.hpp>
 #include <yuzu/string_utils.hpp>
 
@@ -194,6 +201,7 @@ namespace detail {
 
 inline constexpr std::string_view kTok = "linux:process_introspect:";
 inline constexpr std::string_view kMacTok = "macos:process_introspect:";
+inline constexpr std::string_view kWinTok = "windows:process_introspect:";
 
 [[nodiscard]] inline Inspection refuse(StatusState s, std::string_view cause,
                                        std::string_view tok = kTok) {
@@ -541,6 +549,98 @@ struct MacSource {
 }
 
 // ---------------------------------------------------------------------------
+// The Windows decision (OS-free)
+// ---------------------------------------------------------------------------
+
+/// The injected agent-core boundary. `snapshot` is called at most ONCE per decision and is
+/// bounded by a deadline in agent-core, never here.
+struct WinSource {
+    std::function<yuzu::agent::ProcSnapshotResult()> snapshot;
+};
+
+/// The ONLY place a Win32 error is interpreted. 87 is OpenProcess's answer for a pid no process
+/// has.
+[[nodiscard]] constexpr ReadState classify_win_open_error(std::uint32_t err) noexcept {
+    if (err == 0)
+        return ReadState::ok;
+    if (err == yuzu::agent::kWinErrorInvalidParameter)
+        return ReadState::not_found;
+    if (err == yuzu::agent::kWinErrorAccessDenied)
+        return ReadState::denied;
+    return ReadState::io;
+}
+
+/// Order: the facet's answer (an unsupported facet reads nothing, so it is no existence oracle),
+/// ONE bounded read, the open error, the identity through the handle, the caller's start_time
+/// guard, the exit check after the reads, state. This leg never answers `supported`.
+[[nodiscard]] inline Inspection inspect_windows(const Request& req, const WinSource& src) {
+    using detail::kWinTok;
+    using detail::refuse;
+    const Facet f = req.facet;
+    const WinFacetAnswer a = win_facet_answer(f);
+    // Anything but the one read facet answers unsupported, so an unlisted enumerator fails closed.
+    if (a != WinFacetAnswer::class_and_affinity)
+        return Inspection{StatusState::unsupported,
+                          detail::facet_token(f,
+                                              a == WinFacetAnswer::no_os_equivalent
+                                                  ? "no_os_equivalent"
+                                                  : "not_exposed_for_another_process",
+                                              kWinTok),
+                          {}};
+
+    const yuzu::agent::ProcSnapshotResult r = src.snapshot();
+    if (r.status != yuzu::agent::ProcSnapshotStatus::Completed)
+        return refuse(StatusState::unavailable, yuzu::agent::bounded_cause(r.status), kWinTok);
+    const yuzu::agent::ProcSnapshot& s = r.snap;
+    switch (classify_win_open_error(s.win_open_err)) {
+    case ReadState::ok:
+        break;
+    case ReadState::not_found:
+        return refuse(StatusState::unavailable, "no_such_process", kWinTok);
+    case ReadState::denied:
+        return refuse(StatusState::permission_denied, "permission_denied", kWinTok);
+    case ReadState::oversized:
+    case ReadState::io:
+        return refuse(StatusState::unavailable, "identity_unreadable", kWinTok);
+    }
+    if (s.win_opened_pid != req.pid)
+        return refuse(StatusState::unavailable, "no_such_process", kWinTok);
+    if (s.win_wait_failed)
+        return refuse(StatusState::unavailable, "identity_unreadable", kWinTok);
+    if (s.win_exited_before)
+        return refuse(StatusState::unavailable, "no_such_process", kWinTok);
+    const auto start = win_start_number(s.win_creation_filetime);
+    if (!start)
+        return refuse(StatusState::unavailable, "identity_unreadable", kWinTok);
+    const std::string token = start_time_token(kWinBootPart, *start);
+
+    if (!req.start_time.empty() && req.start_time != token)
+        return refuse(StatusState::unavailable, "pid_reused", kWinTok);
+    if (s.win_exited_after)
+        return refuse(StatusState::unavailable, "torn_read", kWinTok);
+
+    Inspection out;
+    out.status = StatusState::constrained;
+    out.rows.push_back(format_target(req.pid, token, f));
+    const auto cls = win_priority_token(s.win_priority_class);
+    const bool no_cpus = s.win_process_affinity == 0;
+    std::string_view cause = "class_and_affinity";
+    if (s.win_priority_class == 0 || !s.win_affinity_ok) {
+        cause = "unreadable";
+    } else if (!cls || (no_cpus && s.win_system_affinity != 0)) {
+        cause = "malformed";
+    } else {
+        // Both masks zero: threads were placed outside the primary processor group.
+        if (no_cpus)
+            cause = "affinity_outside_primary_group";
+        out.rows.push_back(
+            format_sched_win(*cls, no_cpus ? "-" : win_cpu_list(s.win_process_affinity)));
+    }
+    out.reason = detail::facet_token(f, cause, kWinTok);
+    return out;
+}
+
+// ---------------------------------------------------------------------------
 // The plugin's execute() body
 // ---------------------------------------------------------------------------
 
@@ -552,11 +652,14 @@ int run_linux(yuzu::CommandContext& ctx, const Request& req);
 /// macOS shell (process_introspect_macos.cpp).
 int run_macos(yuzu::CommandContext& ctx, const Request& req);
 
+/// Windows shell (process_introspect_windows.cpp).
+int run_windows(yuzu::CommandContext& ctx, const Request& req);
+
 /// Dispatch, validation and the single ABI containment. An unknown action writes one non-status
 /// line and returns 1; an invalid parameter writes one `unavailable` status row and returns 1;
 /// a leg that throws gets one `unsupported` row carrying `leg_exception_token` and returns 0
 /// (1 if that recovery throws too, rather than unwind across the ABI). Validation runs before
-/// the leg on every OS, planned legs included.
+/// the leg on every OS.
 inline int execute_inspect(yuzu::CommandContext& ctx, std::string_view action, std::string_view pid,
                            std::string_view facet, std::string_view start_time, LegFn leg,
                            std::string_view leg_exception_token) {

@@ -32,6 +32,7 @@
 #include <optional>
 #include <regex>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace yuzu::process_introspect;
@@ -728,4 +729,72 @@ TEST_CASE("process_introspect: format_sched_nice_only emits dashes for what libp
     CHECK(format_sched_nice_only(0) == "sched|-|0|-|-");
     CHECK(format_sched_nice_only(7) == "sched|-|7|-|-");
     CHECK(format_sched_nice_only(-5) == "sched|-|-5|-|-");
+}
+
+// ---- Windows pure core ---------------------------------------------------------------------
+
+TEST_CASE("process_introspect: win_facet_answer rules every facet", "[process_introspect]") {
+    struct Expect {
+        std::string_view facet;
+        WinFacetAnswer answer;
+    };
+    const Expect expected[] = {
+        {"resource_limits", WinFacetAnswer::not_exposed_for_another_process},
+        {"sigmasks", WinFacetAnswer::no_os_equivalent},
+        {"caps", WinFacetAnswer::no_os_equivalent},
+        {"seccomp", WinFacetAnswer::no_os_equivalent},
+        {"oom", WinFacetAnswer::no_os_equivalent},
+        {"sched", WinFacetAnswer::class_and_affinity},
+    };
+    REQUIRE(std::size(expected) == kFacetNames.size());
+    for (const auto& e : expected) {
+        const auto f = parse_facet(e.facet);
+        REQUIRE(f.has_value());
+        INFO(e.facet);
+        CHECK(win_facet_answer(*f) == e.answer);
+    }
+}
+
+TEST_CASE("process_introspect: win_priority_token maps the six classes only",
+          "[process_introspect]") {
+    // The Win32 values as numbers, so a wrong mirrored constant fails here on every OS.
+    const std::pair<std::uint32_t, std::string_view> known[] = {
+        {0x40, "win_idle"},           {0x4000, "win_below_normal"}, {0x20, "win_normal"},
+        {0x8000, "win_above_normal"}, {0x80, "win_high"},           {0x100, "win_realtime"},
+    };
+    for (const auto& [cls, token] : known) {
+        INFO(token);
+        CHECK(win_priority_token(cls) == std::optional<std::string_view>{token});
+    }
+    for (const std::uint32_t bad : {0U, 1U, 0x60U, 0x00100000U})
+        CHECK_FALSE(win_priority_token(bad).has_value());
+}
+
+TEST_CASE("process_introspect: win_cpu_list writes the Linux list shape", "[process_introspect]") {
+    CHECK(win_cpu_list(0x1) == "0");
+    CHECK(win_cpu_list(0x3) == "0-1");
+    CHECK(win_cpu_list(0xFF) == "0-7");
+    CHECK(win_cpu_list(0x15) == "0,2,4");
+    CHECK(win_cpu_list(0xF2) == "1,4-7");
+    CHECK(win_cpu_list(std::uint64_t{1} << 63) == "63");
+    CHECK(win_cpu_list(~std::uint64_t{0}) == "0-63");
+    CHECK(win_cpu_list(0).empty());
+}
+
+TEST_CASE("process_introspect: win_start_number refuses 0 and fits the token",
+          "[process_introspect]") {
+    CHECK_FALSE(win_start_number(0).has_value());
+    for (const std::uint64_t ft : {std::uint64_t{1}, std::uint64_t{133000000000000001ULL},
+                                   ~std::uint64_t{0}}) {
+        const auto n = win_start_number(ft);
+        REQUIRE(n == std::optional<std::uint64_t>{ft});
+        CHECK(valid_start_time_token(start_time_token(kWinBootPart, *n)));
+    }
+    CHECK(start_time_token(kWinBootPart, 133000000000000001ULL) == "00000000.133000000000000001");
+}
+
+TEST_CASE("process_introspect: format_sched_win emits dashes for what Windows lacks",
+          "[process_introspect]") {
+    CHECK(format_sched_win("win_normal", "0-7") == "sched|win_normal|-|-|0-7");
+    CHECK(format_sched_win("win_idle", "-") == "sched|win_idle|-|-|-");
 }

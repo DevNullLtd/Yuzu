@@ -335,7 +335,7 @@ inline constexpr auto kUnitOs = std::to_array<UnitOsRow>({
     {"services", "set_start_mode", kWin | kLin | kMac},
     // remote_access_audit: Linux is constrained, macOS supported, Windows `planned` (applicable).
     {"remote_access_audit", "list", kWin | kLin | kMac},
-    // process_introspect: Linux and macOS are constrained, Windows `planned` (applicable).
+    // process_introspect: constrained on Linux, macOS and Windows (applicable on all three).
     {"process_introspect", "inspect", kWin | kLin | kMac},
     // file_search: constrained on Linux, macOS and Windows (applicable on all three).
     {"file_search", "search", kWin | kLin | kMac},
