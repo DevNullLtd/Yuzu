@@ -4,8 +4,11 @@
 /// render pins live in test_device_routes.cpp; these pin the pure functions directly.
 
 #include "live_model.hpp"
+#include "live_outcome.hpp"
+#include "openapi_spec_access.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+#include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <functional>
@@ -710,4 +713,93 @@ TEST_CASE("live parsers: skipped lines are reported in order and bounded", "[liv
     CHECK(skipped.size() == live::kMaxLiveRows);
     // No sink: the parsers behave as before.
     CHECK(live::parse_processes("proc|1|x\n").size() == 1);
+}
+
+// ── The published REST contract is pinned to the kind table ──────────────────────────────────
+//
+// The OpenAPI document is a hand-kept literal, so its `kind` enums and the sentence that names the
+// kinds where no data row is normal are checked against the table in both directions: serving
+// another kind, or flipping `empty_is_normal`, fails here until the document follows.
+
+namespace {
+
+// Names in "a, b, c and d" (the prose list the published descriptions use), in order.
+std::vector<std::string> split_name_list(std::string text) {
+    std::vector<std::string> out;
+    std::size_t pos = 0;
+    while (pos < text.size()) {
+        const auto comma = text.find(", ", pos);
+        const auto and_ = text.find(" and ", pos);
+        const auto cut = std::min(comma, and_);
+        if (cut == std::string::npos) {
+            out.push_back(text.substr(pos));
+            break;
+        }
+        out.push_back(text.substr(pos, cut - pos));
+        pos = cut + (cut == comma ? 2 : 5);
+    }
+    return out;
+}
+
+std::vector<std::string> empty_is_normal_tokens_in_table_order() {
+    std::vector<std::string> out;
+    for (const auto& k : live::rest_kind_tokens())
+        if (live::resolve_rest_kind(k)->empty_is_normal)
+            out.push_back(k);
+    return out;
+}
+
+std::vector<std::string> enum_of(const nlohmann::json& schema) {
+    std::vector<std::string> out;
+    for (const auto& v : schema.at("enum"))
+        out.push_back(v.get<std::string>());
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("live kind table: the OpenAPI kind enums and the empty-answer sentence follow the table",
+          "[live][model][openapi]") {
+    const auto spec = nlohmann::json::parse(openapi_spec_json());
+    const auto& post = spec.at("paths").at("/dex/devices/{id}/live").at("post");
+    // The `kind` query parameter.
+    std::vector<std::string> param_enum;
+    for (const auto& prm : post.at("parameters"))
+        if (prm.at("name") == "kind") {
+            CHECK(prm.at("in") == "query");
+            CHECK(prm.at("required") == true);
+            param_enum = enum_of(prm.at("schema"));
+        }
+    CHECK(param_enum == live::rest_kind_tokens());
+    // The `kind` of the response object.
+    const auto& result = spec.at("components").at("schemas").at("DexLiveResult");
+    CHECK(enum_of(result.at("properties").at("kind")) == live::rest_kind_tokens());
+    // result_status: the closed vocabulary, in severity order, and always present.
+    std::vector<std::string> statuses;
+    for (const auto s : live::kAllLiveResultStatuses)
+        statuses.emplace_back(live::to_token(s));
+    CHECK(enum_of(result.at("properties").at("result_status")) == statuses);
+    CHECK(result.at("required") == nlohmann::json::array({"kind", "result_status"}));
+    // The operation says which kinds answer 200 with no data row: exactly the table's set.
+    const std::string description = post.at("description").get<std::string>();
+    const std::string lead = "For ";
+    const std::string tail = " an answer with no data row is a 200 with count 0";
+    const auto end = description.find(tail);
+    REQUIRE(end != std::string::npos);
+    const auto start = description.rfind(lead, end);
+    REQUIRE(start != std::string::npos);
+    CHECK(split_name_list(description.substr(start + lead.size(), end - start - lead.size())) ==
+          empty_is_normal_tokens_in_table_order());
+    // The 400 text the route answers lists the same kinds.
+    CHECK(live::rest_kind_list("|") ==
+          "uptime|processes|disk|hw_disks|hw_memory|hw_processors|hw_drivers|battery|thermal|smart|volumes");
+}
+
+TEST_CASE("kAllKindLabels: unknown is the last entry and every other entry is a table token",
+          "[live][model][outcome]") {
+    // Mirrors the static_assert in live_outcome.hpp (kind_label stops one short of the last entry).
+    CHECK(live::kAllKindLabels.back() == "unknown");
+    CHECK(live::kAllKindLabels.size() == all_kinds().size() + 1);
+    for (std::size_t i = 0; i + 1 < live::kAllKindLabels.size(); ++i)
+        CHECK(live::kAllKindLabels[i] != "unknown");
 }

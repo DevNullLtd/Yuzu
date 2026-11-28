@@ -55,6 +55,10 @@ inline constexpr std::array<std::string_view, 23> kAllKindLabels = {
     "arp",        "dns_cache", "listening",     "connections", "capture_sources", "disk",
     "hw_disks",   "hw_memory", "hw_processors", "hw_drivers", "battery",         "thermal",
     "smart",      "volumes",   "adapters",      "wifi",       "unknown"};
+/// `kind_label` reads every entry but the last as a kind name and returns the last (`unknown`) for
+/// anything else, so `unknown` must stay last; a kind appended after it would never be a label.
+static_assert(kAllKindLabels.back() == std::string_view("unknown"),
+              "`unknown` must be the last entry of kAllKindLabels: kind_label() stops one short of it");
 /// Every `LiveSurface`, for the same walk.
 inline constexpr std::array<LiveSurface, 2> kAllLiveSurfaces = {LiveSurface::kRest, LiveSurface::kMcp};
 

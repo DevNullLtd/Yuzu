@@ -12234,6 +12234,37 @@ TEST_CASE("MCP get_device_live: the served description states the lease limits t
     CHECK(description.find("they come from the newest stored output") == std::string::npos); // the old wording
     CHECK(description.find("they are the newest ones") == std::string::npos); // the ambiguous wording
     CHECK(description.size() < 4096);
+    // A2/CA-5: the sentence that names the kinds where no data row is a normal answer is exactly the
+    // table's `empty_is_normal` set, in table order, and the number of reads is the table's.
+    {
+        const std::string lead = "No data row is count 0 for ";
+        const std::string tail = " (device_error if no line at all)";
+        const auto start = description.find(lead);
+        const auto end = description.find(tail);
+        REQUIRE(start != std::string::npos);
+        REQUIRE(end != std::string::npos);
+        std::string list = description.substr(start + lead.size(), end - start - lead.size());
+        std::vector<std::string> named;
+        for (std::size_t pos = 0; pos < list.size();) {
+            const auto comma = list.find(", ", pos);
+            const auto and_ = list.find(" and ", pos);
+            const auto cut = std::min(comma, and_);
+            if (cut == std::string::npos) {
+                named.push_back(list.substr(pos));
+                break;
+            }
+            named.push_back(list.substr(pos, cut - pos));
+            pos = cut + (cut == comma ? 2 : 5);
+        }
+        std::vector<std::string> expected_named;
+        for (const auto& k : yuzu::server::live::rest_kind_tokens())
+            if (yuzu::server::live::resolve_rest_kind(k)->empty_is_normal)
+                expected_named.push_back(k);
+        CHECK(named == expected_named);
+        CHECK(description.find("kind picks one of " +
+                               std::to_string(yuzu::server::live::rest_kind_tokens().size()) +
+                               " reads") != std::string::npos);
+    }
     // F2: the reason and retry statements are the ones the handler makes. MCP stamps the denial
     // TOKEN, never `dispatch_denied`, and says which refusals carry no reason; a quick kind's
     // `incomplete` waits the poll deadline (25 s) rather than the timeout's 3 s (processes: 120 s).
@@ -12305,6 +12336,11 @@ TEST_CASE("MCP get_device_live: the served schemas pin the kind enum to the REST
     for (const auto& k : in["properties"]["kind"]["enum"])
         enum_in_order.push_back(k.get<std::string>());
     CHECK(enum_in_order == yuzu::server::live::rest_kind_tokens());
+    // The output schema's `kind` enum is the same table list (it was typed a second time).
+    std::vector<std::string> out_enum;
+    for (const auto& k : (*tool)["outputSchema"]["properties"]["kind"]["enum"])
+        out_enum.push_back(k.get<std::string>());
+    CHECK(out_enum == yuzu::server::live::rest_kind_tokens());
     CHECK(served.size() == 11);
     for (const auto& k : served)
         CHECK(yuzu::server::live::resolve_rest_kind(k).has_value());
