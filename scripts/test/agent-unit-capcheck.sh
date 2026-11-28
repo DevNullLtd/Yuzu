@@ -36,6 +36,11 @@
 #       ESRCH, 0 and EBADF (ENOSYS before Linux 5.6) and the capabilities are unchanged; the
 #       capability-only one drops both capabilities and still publishes the snapshot; the
 #       capability-and-snapshot one drops both capabilities and removes the snapshot
+#     * an operator drop-in that sets only an allow list (SystemCallFilter=@system-service) merges
+#       with the shipped deny list instead of replacing it: one WARN line for each of the three
+#       calls that stops answering EPERM (a warning, never a failure: what the merge leaves blocked
+#       is the host's systemd to define); the reset recipe printed in the upgrading guide, taken
+#       verbatim, leaves Seccomp = 2 and all three calls answering EPERM
 #     * the snapshot helper, run directly: no arguments, a state dir the account cannot write,
 #       and a non-regular source each exit 0 with a stderr diagnostic and publish nothing
 #   agent unit (the real binary):
@@ -456,7 +461,10 @@ absent "partial source: dmi.tmp removed" "$ctl_state/dmi.tmp"
 # filter alone. The capability-only block (AmbientCapabilities= alone) keeps the snapshot; the
 # capability-and-snapshot block (the one with the rm -rf line) removes it.
 optout_ptrace=$(ini_block 'CapabilityBoundingSet=CAP_DAC_READ_SEARCH' '')
-optout_filter=$(ini_block 'SystemCallFilter=' '')
+# The recipe block (the allow-list reset, printed before the opt-outs) also contains
+# 'SystemCallFilter=', so the block-removal lookup excludes it by its '~ptrace' line.
+optout_filter=$(ini_block 'SystemCallFilter=' '~ptrace')
+optout_recipe=$(ini_block '~ptrace' '')
 optout_cap=$(ini_block 'AmbientCapabilities=' 'rm -rf|CapabilityBoundingSet=')
 optout_both=$(ini_block 'rm -rf' '')
 if [[ $optout_cap == *'AmbientCapabilities='* ]]; then
@@ -479,6 +487,11 @@ if [[ $optout_filter == *'SystemCallFilter=' ]]; then   # $() drops the final ne
     pass "block-removal opt-out text found in upgrading guide"
 else
     fail "block-removal opt-out text found in upgrading guide"
+fi
+if [[ $optout_recipe == *$'SystemCallFilter=\nSystemCallFilter=@system-service\nSystemCallFilter=~ptrace process_vm_writev pidfd_getfd' ]]; then
+    pass "allow-list recipe text found in upgrading guide"
+else
+    fail "allow-list recipe text found in upgrading guide"
 fi
 
 apply_optout "$optout_ptrace"
@@ -509,6 +522,26 @@ if [[ $getfd == EBADF || $getfd == ENOSYS ]]; then
 else
     fail "block-removal opt-out: pidfd_getfd (got '$getfd', want EBADF or ENOSYS)"
 fi
+remove_optout
+
+# An operator's own allow list merges with the shipped deny list. Measured on systemd 259 the filter
+# became `~pidfd_getfd ptrace`, so process_vm_writev stopped being blocked. What a merge leaves
+# blocked belongs to the host's systemd, so this drop-in only WARNS, once per call that stops
+# answering EPERM. The guide's recipe (reset, the allow list, the shipped line again) is asserted.
+apply_optout $'[Service]\nSystemCallFilter=@system-service'
+start_ctl
+for call in ptrace process_vm_writev pidfd_getfd; do
+    got=$(ctl_probe "$call")
+    [[ $got == EPERM ]] ||
+        echo "WARN: allow-list drop-in alone: $call answers '$got', not EPERM: the merged filter does not block it" \
+             "on this host's systemd (docs/user-manual/upgrading.md, 'If you already have a SystemCallFilter= drop-in')"
+done
+remove_optout
+
+apply_optout "$optout_recipe"
+start_ctl
+eq "allow-list recipe: Seccomp" "$(ctl_field Seccomp)" "2"
+check_blocked "allow-list recipe"
 remove_optout
 
 apply_optout "$optout_cap"

@@ -1374,8 +1374,12 @@ class BrokerUnits(unittest.TestCase):
 
     # What `systemd-analyze verify` prints about a directive systemd does not know or cannot parse. The bare
     # `Invalid` is safe to keep because findings() looks only at the lines that name the unit under test.
+    # `is not known` is systemd 259's line for a system call name its libseccomp does not know
+    # (`<unit file>:99: System call <name> is not known, ignoring.`): the unit still starts without that name,
+    # so a host that drops one of the three blocked calls fails here by the unit's name. Other systemd
+    # versions' wording was not measured.
     VERIFY_BAD = re.compile(r"Unknown (?:key|section|lvalue)|Failed to parse|Invalid argument|Unknown assignment|"
-                            r"Invalid|unsupported|not a valid")
+                            r"Invalid|unsupported|not a valid|is not known")
 
     @classmethod
     def findings(cls, output, path):
@@ -1393,10 +1397,13 @@ class BrokerUnits(unittest.TestCase):
             f"{path}:12: Unknown key name 'Bogus' in section 'Service', ignoring.",
             f"{path.name}: Failed to parse the thing",
             "other.socket: Invalid argument",
+            f"{path}:99: System call pr131a_no_such_call is not known, ignoring.",
+            "/usr/lib/systemd/system/other.service:3: System call other_call is not known, ignoring.",
         ])
         self.assertEqual(self.findings(output, path),
                          [f"{path}:12: Unknown key name 'Bogus' in section 'Service', ignoring.",
-                          f"{path.name}: Failed to parse the thing"])
+                          f"{path.name}: Failed to parse the thing",
+                          f"{path}:99: System call pr131a_no_such_call is not known, ignoring."])
         self.assertEqual(self.findings("other.service:1: Invalid\n", path), [])
 
     @unittest.skipUnless(shutil.which("systemd-analyze"), "systemd-analyze is not installed")

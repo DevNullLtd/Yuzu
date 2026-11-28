@@ -235,6 +235,46 @@ TEST_CASE("is_proc_secret_path: the agent's own /proc entries and any pid's secr
     CHECK_FALSE(rsv::is_proc_secret_path("/home/u/proc/77/environ", 4242));
 }
 
+TEST_CASE("is_proc_secret_spelling: the caller's spelling is judged before any resolution",
+          "[agent][filesystem_plugin][reserved]") {
+    const std::string cwd = "/home/u/work";
+    // Literal, `//`, `.` and `..` spellings of the kernel links and of the fd and map_files entries.
+    for (const char* p : {"/proc/77/exe", "/proc/77/cwd", "/proc/77/root", "/proc/77/fd/3",
+                          "/proc/77/map_files/7f00-7f10", "/proc//77//exe", "//proc/77/cwd",
+                          "/proc/./77/./root", "/proc/77/fd//3", "/tmp/../proc/77/cwd",
+                          "/home/u/../../proc/77/exe", "/proc/77/task/78/../../root",
+                          "/proc/77/status/../cwd", "/proc/77/cwd/..", "/proc/77/cwd/../x",
+                          "/proc/77/fd/3/../../exe"}) {
+        INFO(p);
+        CHECK(rsv::is_proc_secret_spelling(p, cwd, 4242));
+    }
+    // Beneath a link: the walk would continue in another process's directory tree.
+    CHECK(rsv::is_proc_secret_spelling("/proc/77/cwd/etc/passwd", cwd, 4242));
+    CHECK(rsv::is_proc_secret_spelling("/proc/77/root/etc/shadow", cwd, 4242));
+    CHECK(rsv::is_proc_secret_spelling("/proc/77/fd/3/x", cwd, 4242));
+    // A relative spelling is read against the working directory.
+    CHECK(rsv::is_proc_secret_spelling("../../../proc/77/cwd", cwd, 4242));
+    CHECK(rsv::is_proc_secret_spelling("proc/77/exe", "/", 4242));
+    CHECK(rsv::is_proc_secret_spelling("cwd", "/proc/77", 4242));
+    CHECK(rsv::is_proc_secret_spelling("fd/3", "/proc/77", 4242));
+    CHECK(rsv::is_proc_secret_spelling("./root/etc", "/proc/77", 4242));
+    // The agent's own entries are refused for every name, a link or not.
+    CHECK(rsv::is_proc_secret_spelling("/proc/4242/status", cwd, 4242));
+    CHECK(rsv::is_proc_secret_spelling("/proc//self/status", cwd, 4242));
+    // Ordinary introspection stays allowed, however it is spelled.
+    for (const char* p : {"/proc/77/status", "/proc//77/./status", "/proc/77/../77/status",
+                          "/proc/cpuinfo", "/home/u/proc/77/exe", "/tmp/../etc/passwd", "/proc/77/stat"}) {
+        INFO(p);
+        CHECK_FALSE(rsv::is_proc_secret_spelling(p, cwd, 4242));
+    }
+    CHECK_FALSE(rsv::is_proc_secret_spelling("status", "/proc/77", 4242));
+    // A relative spelling with no working directory cannot be judged: refused. An absolute one
+    // needs none, and an empty path is the caller's error to report.
+    CHECK(rsv::is_proc_secret_spelling("x", "", 4242));
+    CHECK_FALSE(rsv::is_proc_secret_spelling("/etc/passwd", "", 4242));
+    CHECK_FALSE(rsv::is_proc_secret_spelling("", cwd, 4242));
+}
+
 TEST_CASE("filesystem plugin: read/search/file_hash/get_acl refuse the agent's own paths",
           "[agent][filesystem_plugin][reserved]") {
     const auto plugin_path = sup::find_plugin();
@@ -549,6 +589,55 @@ TEST_CASE("filesystem plugin: /dev/fd and /dev/stdin and friends are refused on 
         auto r = run("read", {{"path", p}});
         CHECK(r.rc != 0);
     }
+    handle->descriptor()->shutdown(ctx.get());
+}
+
+// A kernel link under /proc answers as its target once resolved, so the plugin judges the caller's
+// spelling first and refuses a route that crosses a magic link. Nothing here starts a process: the
+// target is the test's own parent, an account the agent already reads. Only procfs has the link.
+TEST_CASE("filesystem plugin: another process's /proc exe, cwd, root and fd links are refused, "
+          "spelled or reached through a symlink",
+          "[agent][filesystem_plugin][reserved][proc]") {
+    const std::string pid = std::to_string(::getppid());
+    const std::string proc = "/proc/" + pid;
+    std::error_code pec;
+    if (!fs::exists(proc + "/cwd", pec))
+        SKIP("no /proc/<ppid>/cwd on this host: no procfs link to cross");
+    auto handle = load_fs_plugin();
+    REQUIRE(handle);
+    yuzu::test::TempDir root{"yuzu_test_fs_proclink_"};
+    std::error_code ec;
+    fs::create_directories(root.path / "data", ec);
+    fs::create_directories(root.path / "ok", ec);
+    { std::ofstream(root.path / "ok" / "a.txt") << "x"; }
+    yuzu::agent::StandalonePluginContext ctx{"filesystem", {{"agent.data_dir", (root.path / "data").string()}}};
+    REQUIRE(handle->descriptor()->init(ctx.get()) == 0);
+    auto run = make_runner(*handle);
+
+    // Control: an ordinary directory lists, so the refusals below are not a blanket failure.
+    CHECK(run("list_dir", {{"path", (root.path / "ok").string()}}).captured.find("entry|a.txt|file|") !=
+          std::string::npos);
+
+    // The spelled links: literal, `..` and `//`.
+    for (const std::string& p : {proc + "/cwd", proc + "/root", "/proc/../proc/" + pid + "//cwd",
+                                 "/tmp/../proc/" + pid + "/root"}) {
+        INFO(p);
+        const auto ex = run("exists", {{"path", p}});
+        CHECK(ex.rc != 0);
+        CHECK(ex.captured.find("exists|true") == std::string::npos);
+        const auto ls = run("list_dir", {{"path", p}});
+        CHECK(ls.rc != 0);
+        CHECK(ls.captured.find("entry|") == std::string::npos);
+    }
+    // A route that spells no /proc name: a symlink elsewhere to the link. Needs openat2 (Linux 5.6,
+    // not refused by seccomp); where that is missing the plugin README names this route as open.
+    const auto via = root.path / "via";
+    std::error_code lec;
+    fs::create_symlink(proc + "/cwd", via, lec);
+    REQUIRE_FALSE(lec);
+    const auto ls = run("list_dir", {{"path", via.string()}});
+    CHECK(ls.rc != 0);
+    CHECK(ls.captured.find("entry|") == std::string::npos);
     handle->descriptor()->shutdown(ctx.get());
 }
 

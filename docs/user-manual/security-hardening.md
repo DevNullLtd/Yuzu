@@ -1238,3 +1238,4 @@ After a token re-enrolment issued a fresh leaf, revoking the agent's OLDER leave
 ### YuzuAgentReregistrationModeMixed
 
 Server replicas run different `--agent-reregistration-proof` values for more than 10 minutes. The flag is per process, so the fleet is only as enforced as its weakest replica: set the same value on every replica. A throwaway `enforce` replica used for the soak test raises this alert by design; stop it when the test is done.
+

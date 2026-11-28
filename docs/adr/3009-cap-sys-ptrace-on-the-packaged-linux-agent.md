@@ -1,11 +1,11 @@
 ---
 status: accepted
 date: 2026-11-28
-owner: platform (agent privilege model)
+owner: "@Doomgoose (Alex Young)"
 deciders: >-
-  The product owner (rulings on #8072, 2026-11-27 and 2026-11-28). Ratified by PR approval from
-  the engineering colleagues under the dev-branch protection rule (at least one non-author
-  approval).
+  @Doomgoose (author and product owner for this decision; rulings on #8072, 2026-11-27 and
+  2026-11-28). Ratified by PR approval from the engineering colleagues under the dev-branch
+  protection rule (at least one non-author approval).
 effective: >-
   Binding on merge for the packaged Linux agent unit (`deploy/systemd/yuzu-agent.service`): the
   two capabilities, the system call block and the settings D3 lists. No further capability is
@@ -16,7 +16,7 @@ scope: >-
 builds-on: >-
   ADR-3007 (OS-activated read helpers; the narrower pattern considered here)
 related: ["3007-os-activated-read-helpers", "3002-acquisition-ladder"]
-context-refs: ["deploy/systemd/yuzu-agent.service", "scripts/test/agent-unit-capcheck.sh", "tests/test_firewall_read_wiring_lexical.py", "agents/core/src/main.cpp", "agents/shared/proc_access.hpp", "docs/agent-privilege-model.md", "docs/user-manual/upgrading.md"]
+context-refs: ["deploy/systemd/yuzu-agent.service", "scripts/test/agent-unit-capcheck.sh", "tests/test_firewall_read_wiring_lexical.py", "agents/core/src/main.cpp", "agents/shared/proc_access.hpp", "agents/shared/local_path_policy.hpp", "agents/plugins/filesystem/src/filesystem_reserved_paths.hpp", "docs/agent-privilege-model.md", "docs/user-manual/upgrading.md"]
 ---
 
 # ADR-3009: `CAP_SYS_PTRACE` on the packaged Linux agent
@@ -108,11 +108,12 @@ only, no approval; `role-gated` = approval gate).
 
 | Reader | Gate | Of another account's process |
 |---|---|---|
-| `filesystem` `read`, `search`, `exists`, `list_dir`, `search_dir`, `get_acl`, `get_signature`, `get_version_info`, on a `/proc/<pid>/` path | `auto` | `environ`, `mem`, `maps`, `smaps`, `smaps_rollup`, `numa_maps`, `cmdline`, `fd`, `fdinfo`, `map_files`, `auxv`, `stack`, `syscall`, `mountinfo`, `cwd`, `root`, `exe` are refused when the **resolved** path has that name (`is_proc_secret_path`) |
-| The same actions, on a path ending at a kernel link (`exe`, `cwd`, `root`, `fd/<n>`, `map_files/<range>`) | `auto` | The link resolves before that check, so the path is judged and answered as its target: a descriptor target or mapped file's type, size, permissions or content, or a target directory's entries (`search_dir` rows carry the resolved path). Read from the code; the kernel resolving these links for another account only with `CAP_SYS_PTRACE` was measured; the plugin was not run |
+| `filesystem` `read`, `search`, `exists`, `list_dir`, `search_dir`, `get_acl`, `get_signature`, `get_version_info`, on a `/proc/<pid>/` path | `auto` | `environ`, `mem`, `maps`, `smaps`, `smaps_rollup`, `numa_maps`, `cmdline`, `fd`, `fdinfo`, `map_files`, `auxv`, `stack`, `syscall`, `mountinfo`, `cwd`, `root`, `exe` are refused when the caller's spelling or the resolved path has that name (`is_proc_secret_spelling`, `is_proc_secret_path`) |
+| The same actions, on `exe`, `cwd`, `root`, `fd/<n>` or `map_files/<range>` of any pid, in any spelling (literal, relative, with `..` or `//`), or a path beneath one | `auto` | Refused **for every pid** before the path is resolved: the caller's spelling is made absolute and judged with `..` kept and with `..` folded. Measured before this check: another account's `exe`, `cwd`, `root` and `fd/<n>` stat and resolved to their targets for the agent with the grant (a descriptor target's type, size and content, a directory's entries), and `map_files/<range>` answered `EPERM` to `stat` and open, so the plugin never returned it. Pids that resolved before this change (same-account processes, any process on a root or dev agent) are refused now. The pure decision has unit rows |
+| The same actions, on a route that spells no `/proc` name (a symlink elsewhere to one of those links) | `auto` | Refused by one `openat2(O_PATH, RESOLVE_NO_MAGICLINKS)` call, only on `ELOOP` (`crosses_procfs_magic_link`), after the existing existence check. **Read from the code; the probe was not measured on a Linux host** (owed: `ELOOP` for `exe`, `cwd`, `root` and `fd/<n>`, success for an ordinary path). It needs Linux 5.6 and no seccomp refusal of `openat2`; where either is missing this route is not refused and only the spelling check holds |
 | `filesystem` `file_hash` | `auto` | Hashes through a child that holds no capability |
 | `filesystem` `find_by_hash`, `replace` (`dry_run`); `content_dist` `upload_file`; `file_search` | `role-gated` | Whatever the caller-named path resolves to |
-| `ioc` `check` | `auto` | A path resolving under `/proc`, `/sys` or `/dev` is refused; a kernel link resolves to its target, answered as existence, size and hash match |
+| `ioc` `check` | `auto` | A path whose spelling (both forms above) or resolved target is under `/proc`, `/sys` or `/dev` is refused (`pseudo_filesystem`); a symlink elsewhere to a `/proc` link is refused by the same probe, after the mount judge (read from the code; the measurement is owed) |
 | `processes` `list`, `query` | `auto` | Name, or the command line where `argv[0]` is an absolute path. World-readable before and after on a default `/proc`; **new** for other accounts where `hidepid` hid them (the `echo` process source reads the same command lines) |
 | `processes` `list_hashed`, `list_tree`; `procfetch` `fetch` | `auto` | **New:** executable path and the hash of the running image (the intent of the grant) |
 | `netstat` `netstat_list`, `attribution` | `auto` | **New:** which process owns a socket, and for `attribution` its executable path. Descriptor targets are read to match sockets and are not returned |
@@ -160,12 +161,15 @@ warning, and `systemctl show -p SystemCallFilter` printed
 `SystemCallFilter=~pidfd_getfd process_vm_writev ptrace`. systemd drops a name its libseccomp does
 not know and still starts the unit: a made-up fourth name logged
 `<unit file>:<line>: System call <name> is not known, ignoring.` (the same line from
-`systemd-analyze verify`), and the unit ran with the other three. An operator checks with
-`systemctl show -p SystemCallFilter yuzu-agent` that all three names are listed.
+`systemd-analyze verify`), and the unit ran with the other three. With the shipped unit alone an
+operator checks with `systemctl show -p SystemCallFilter yuzu-agent` that the `~` list names all three. An
+operator who applied the allow-list recipe (see Cost) sees an allow list with no `~` in which none of the
+three appears.
 
-**Not measured:** a host with SELinux enforcing; systemd 239 (the oldest the unit names, itself
-untested) and any other systemd or kernel version, including a kernel without `pidfd_getfd`;
-aarch64; the x32 entry; an AppArmor profile; the packaged agent binary itself.
+**Not measured:** the `openat2` probe of the `filesystem` and `ioc` plugins on any Linux host; a host
+with SELinux enforcing; systemd 239 (the oldest the unit names, itself untested) and any other systemd
+or kernel version, including a kernel without `pidfd_getfd`; aarch64; the x32 entry; an AppArmor
+profile; the packaged agent binary itself.
 
 ## Cost
 
@@ -185,20 +189,45 @@ aarch64; the x32 entry; an AppArmor profile; the packaged agent binary itself.
 
 ## Risk acceptance
 
-The product owner ruled on #8072 on 2026-11-27 to grant `CAP_SYS_PTRACE` to the packaged agent, on
-by default, after the root-equivalence consequence and the helper alternative were stated. The
-blocked calls are the owner's rulings of 2026-11-27 (`ptrace`, `process_vm_writev`) and 2026-11-28
-(`pidfd_getfd`). The residuals above, the descriptor route and the same-account `mem` write among
-them, are accepted with the grant.
+The rulings of the product owner on #8072, with their dates:
+
+- 2026-11-27: grant `CAP_SYS_PTRACE` to the packaged agent, on by default, after the root-equivalence
+  consequence and the helper alternative were stated.
+- 2026-11-27: block `ptrace` and `process_vm_writev`. 2026-11-28: block `pidfd_getfd` as well.
+- 2026-11-28, given after the measurements above, in the owner's words:
+  - "Accept and record" for the same-account `/proc/<pid>/mem` write, the file-capability exception
+    of D3, and the host families not measured (systemd 239, SELinux enforcing and aarch64 are
+    named).
+  - "Accept" for other accounts' command lines in `processes.list`, `processes.query` and the `echo`
+    process capture on a host that hides other accounts' processes.
+  - "Add a check" for an operator's `SystemCallFilter=` drop-in merging with the shipped list (see
+    Verification).
+
+The acceptance goes no further than those answers. The packaged agent binary itself was not
+measured and is not an accepted gap: it is owed on a Linux host before the change is pushed. No
+ruling is recorded for the descriptor route (another account's open descriptors re-opened through
+`/proc/<pid>/fd`: a pipe read takes the data from its owner, an unsealed memfd is writable). It is
+stated above as measured; this record does not call it accepted, and it is put to the owner.
 
 ## Verification
 
 - `scripts/test/agent-unit-capcheck.sh` (CI) asserts, on a live unit, the two-capability mask,
   `NoNewPrivs`, `Seccomp` 2, a cross-account `readlink`, `EPERM` from each of the three calls, the
   agent process's sets, and each opt-out as the upgrading guide prints it. The per-call probes are
-  what catch a dropped filter name.
+  what catch a dropped filter name. It also applies two operator drop-ins that set an allow list
+  and prints one `WARN` per call that no longer answers `EPERM` for the first (an allow list that
+  merges with the shipped list is the host's systemd to define, so it is not a failure), and asserts
+  `Seccomp` 2 and `EPERM` from all three calls for the second, the reset recipe printed in the
+  upgrading guide.
 - `tests/test_firewall_read_wiring_lexical.py` pins the two capability lines, the filter line, the
-  errno line and `NoNewPrivileges=true`. Its `systemd-analyze verify` case does not match the
-  unknown-name line quoted above.
+  errno line and `NoNewPrivileges=true`. Its `systemd-analyze verify` case matches systemd 259's
+  wording for a name the unit's libseccomp does not know, `System call <name> is not known,
+  ignoring.`, and so flags a host that drops one of the three names, by the unit's file name,
+  before any agent is built. The wording of other systemd versions was not measured.
+- `tests/test_filesystem_reserved_wiring_lexical.py` pins the `/proc` spelling test and the
+  `openat2` probe at their call sites in the `filesystem` and `ioc` plugins, and
+  `tests/unit/test_filesystem_reserved_paths.cpp` and `tests/unit/test_local_path_policy.cpp` hold
+  the pure rows and the Linux-only rows for them. The Linux-only rows were not run when this record
+  was written.
 - The file-capability rows in D3 and the tables above are a recorded measurement, not a CI
   assertion.
