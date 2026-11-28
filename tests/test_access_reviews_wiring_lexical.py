@@ -654,6 +654,12 @@ class GrantOwnerWiring(unittest.TestCase):
                                               rest, mcp, settings, model)),
             ("a REST caller forgets the owner", (server, rest.replace("directory_sync,\n                                          access_review_grants);",
                                                                       "directory_sync);", 1), mcp, settings, model)),
+            ("stop() resets the owner AFTER the store", (server.replace(
+                "access_review_grant_owner_.reset(); // #6969: borrows pg_pool_, drop before the pool\n"
+                "        access_review_store_.reset();",
+                "access_review_store_.reset();\n"
+                "        access_review_grant_owner_.reset(); // #6969: borrows pg_pool_, drop before the pool",
+                1), rest, mcp, settings, model)),
             ("the model stops using the owner", (server, rest, mcp, settings,
                                                  model.replace("grants->read_all_checked()", "grants_x()"))),
         ]

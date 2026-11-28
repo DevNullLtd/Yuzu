@@ -302,3 +302,27 @@ TEST_CASE("reviews authz: RBAC on; AccessReview held only on a management group 
     }
     CHECK(r.reads == 0);
 }
+
+// B13 positive control: the SAME role with the SAME permissions, held fleet-wide, is admitted on
+// all three fragments. Without it the refusal above could be a mis-built persona (wrong role,
+// missing permission) instead of the scope rule.
+TEST_CASE("reviews authz: RBAC on; the same AccessReview role held fleet-wide is admitted "
+          "(#6969 B13 positive control)",
+          "[pg][access-reviews][authz][6969]") {
+    YUZU_REQUIRE_PG_DB_TPL(db_, reviews_page_tpl);
+    Rig r{db_.dsn()};
+    r.rbac.set_rbac_enabled(true);
+    REQUIRE(r.rbac.create_role({.name = "GroupReviewer", .description = "review perms, fleet scope"})
+                .has_value());
+    REQUIRE(r.rbac.set_permission({"GroupReviewer", "AccessReview", "Read", "allow"}).has_value());
+    REQUIRE(r.rbac.set_permission({"GroupReviewer", "AccessReview", "Attest", "allow"}).has_value());
+    REQUIRE(r.rbac.assign_role({"user", "bob", "GroupReviewer"}).has_value());
+    const auto cookie = r.session("bob", auth::Role::user);
+    for (const std::string& p : {std::string(kCampaigns), r.campaign_path(), std::string(kGrants)}) {
+        INFO(p);
+        const auto res = r.get(p, cookie);
+        REQUIRE(res);
+        CHECK(res->status == 200);
+    }
+    CHECK(r.denied_rows() == 0);
+}

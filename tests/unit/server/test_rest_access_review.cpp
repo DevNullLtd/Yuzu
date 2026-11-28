@@ -4751,6 +4751,30 @@ TEST_CASE("PR-B: group_scoped_rows counts export rows and group_scoped_grants co
     a = last_audit(h, "access_review.campaign_opened");
     REQUIRE(a != nullptr);
     CHECK(a->detail == "grants=3 rbac_enforcement=disabled group_scoped_grants=2");
+    // The result body carries the same unit: grants frozen (3), not export rows (2).
+    const auto mbody = nlohmann::json::parse(mopen->body);
+    CHECK(mbody["result"]["structuredContent"]["grant_count"].get<std::int64_t>() == 3);
+}
+
+// REST CSV end to end with a group-scoped row: the scope columns sit right after principal_id,
+// and a group name that needs CSV quoting survives the route.
+TEST_CASE("PR-B: the REST CSV export carries the scope columns for a group-scoped row (#6969)",
+          "[pg][access_review][rest][6969]") {
+    AccessReviewHarness h;
+    REQUIRE(h.rbac->create_role({.name = "GrpRole", .description = "d"}).has_value());
+    REQUIRE(h.auth_db->upsert_user("gina", "hash", "salt", auth::Role::user).has_value());
+    REQUIRE(h.rbac->assign_role({"user", "gina", "GrpRole"}).has_value());
+    const auto gid = pb_group(h, "grp-csv", "Branch, North");
+    REQUIRE(h.groups->assign_role({gid, "user", "gina", "GrpRole"}).has_value());
+
+    auto res = h.sink.Get("/api/v1/access-reviews/export?format=csv");
+    REQUIRE(res);
+    REQUIRE(res->status == 200);
+    CHECK(res->body.find("principal_type,principal_id,scope,scope_group_id,scope_group_name,"
+                         "display_name,") != std::string::npos);
+    CHECK(res->body.find("user,gina,fleet,,,") != std::string::npos);
+    CHECK(res->body.find("user,gina,management_group,grp-csv,\"Branch, North\",") !=
+          std::string::npos);
 }
 
 // B14: no grant owner wired is a retryable failure on both transports for both reads, never a

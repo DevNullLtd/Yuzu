@@ -22,6 +22,7 @@
 #include "pg/pg_raii.hpp"
 
 #include "../test_helpers.hpp"
+#include "../test_log_capture.hpp"
 
 #include <libpq-fe.h>
 #include <catch2/catch_test_macros.hpp>
@@ -171,11 +172,29 @@ TEST_CASE("AccessReviewGrantOwner: a query error and a pool timeout are unexpect
         REQUIRE(pool.valid());
         AccessReviewGrantOwner owner{pool, &metrics};
         exec_ok(pool, "DROP TABLE management_group_store.management_group_roles");
+        yuzu::test::LogCapture capture;
         auto r = owner.read_all_checked();
+        capture.stop();
         REQUIRE_FALSE(r.has_value());
         CHECK(r.error() == "query failed");
+        // The caller's text is fixed; the cause (SQLSTATE 42P01, undefined table) is in the log.
+        CHECK(capture.text().find("sqlstate=42P01") != std::string::npos);
         CHECK(metrics.counter("yuzu_access_review_grant_read_degrade_total",
                               {{"reason", "query_error"}})
+                  .value() == 1);
+    }
+
+    SECTION("a pool that cannot hand out a connection: the same typed failure and counter") {
+        // Port 1 refuses the connection, so every acquire is an empty lease: the fresh-connection
+        // failure branch, distinct from the deadline branch the next section drives.
+        PgPool pool{{.conninfo = "host=127.0.0.1 port=1 dbname=yuzu_test connect_timeout=1",
+                     .size = 1}};
+        AccessReviewGrantOwner owner{pool, &metrics};
+        auto r = owner.read_all_checked();
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error() == "pool acquire timed out");
+        CHECK(metrics.counter("yuzu_access_review_grant_read_degrade_total",
+                              {{"reason", "pool_acquire_timeout"}})
                   .value() == 1);
     }
 

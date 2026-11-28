@@ -82,8 +82,19 @@ AccessReviewGrantOwner::read_all_checked() const {
         return fault(kReasonPoolTimeout, "pool acquire timed out");
 
     pg::PgResult r = pg::exec_params(lease.get(), kReadSql, std::vector<std::string>{});
-    if (r.status() != PGRES_TUPLES_OK)
+    if (r.status() != PGRES_TUPLES_OK) {
+        // The caller gets the fixed text; the cause stays in the server log, where an operator can
+        // tell a missing table (42P01) from a dead connection (08xxx) or a cancelled statement
+        // (57014). Its own throttle key, so the shared transient breadcrumb in fault() is not
+        // starved. The libpq text is bounded and neutralised by log_key_token (CWE-117).
+        if (log_throttle_.should_warn("query_error_detail")) {
+            const char* sqlstate = PQresultErrorField(r.get(), PG_DIAG_SQLSTATE);
+            spdlog::warn("AccessReviewGrantOwner: grant read failed (sqlstate={}): {}",
+                         sqlstate ? sqlstate : "?",
+                         yuzu::log_key_token(PQerrorMessage(lease.get())));
+        }
         return fault(kReasonQueryError, "query failed");
+    }
 
     std::vector<ScopedGrant> out;
     const int n = PQntuples(r.get());
