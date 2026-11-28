@@ -1079,9 +1079,12 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
          "leaf-name pattern: names, types, sizes, times and the extents of every matched file; "
          "matched files are opened and never read and no file content is read or hashed. One call is one slice: "
          "repeat with the cursor row until a slice answers without one, and read the coverage row "
-         "(an empty result is never confusable with a partial or failed one). Linux, macOS and "
+         "(an empty result is never confusable with a partial or failed one); a busy answer has "
+         "neither and does not end the search. Linux, macOS and "
          "Windows (fixed volumes, walk and extents only); read-only, on by default, AdminOrApproval; stored results are "
-         "readable only with Forensics:Read; busy, timed_out, rejected, no_progress retryable "
+         "readable only with Forensics:Read; busy, device_busy (the device is under load: retry "
+         "after a pause with the same cursor, or with the new one when the answer carries one), "
+         "timed_out, rejected, no_progress retryable "
          "on the same cursor; bad_cursor, max_slices, mount_table_changed terminal; each slice "
          "is its own dispatch, and a non-admin on the supervised MCP tier needs ONE approval "
          "for the whole search (the first slice spends it, later slices that carry the cursor "
@@ -1331,6 +1334,10 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
          "path, size and anchor application, at most 20,000 rows (Linux and macOS; Windows "
          "planned; read-only, no subprocess, nothing is run; per-user installs are not read; "
          "enabled by default)"},
+        {"component_inventory.sweep",
+         "One bounded walk for all component kinds (Java archives, Python distributions, Node "
+         "packages, native libraries), for the agent's daily software sync; the server refuses "
+         "an operator dispatch (read-only, no subprocess, machine roots only)"},
         // runtimes
         {"runtimes.dotnet",
          "List installed .NET (Core/5+) shared frameworks and SDKs by flavour, version and "

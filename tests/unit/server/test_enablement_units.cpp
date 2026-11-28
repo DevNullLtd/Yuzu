@@ -183,7 +183,7 @@ TEST_CASE("enablement units: firewall is a plugin unit whose action units are st
 TEST_CASE("enablement units: system_reserved rows with D3 work are ordinary units",
           "[enablement][catalogue]") {
     const auto ov = real_overlay();
-    for (const auto* name : {"echo.fleet_snapshot", "asset_tags.sync"}) {
+    for (const auto* name : {"echo.fleet_snapshot", "asset_tags.sync", "component_inventory.sweep"}) {
         INFO(name);
         const auto* u = ov.find(name);
         REQUIRE(u != nullptr);
@@ -191,6 +191,7 @@ TEST_CASE("enablement units: system_reserved rows with D3 work are ordinary unit
     }
     CHECK(ov.find("echo") != nullptr);
     CHECK(ov.find("asset_tags") != nullptr);
+    CHECK(ov.find("component_inventory") != nullptr);
     // No unit and no non-unit is named for the removed plugin.
     CHECK(ov.find("quarantine") == nullptr);
     CHECK(ov.find_non_unit("quarantine") == nullptr);
@@ -207,6 +208,7 @@ TEST_CASE("enablement units: system_reserved rows with D3 work are ordinary unit
 
     CHECK(contains(off_names(resolve_all_for(ov, "echo")), "echo.fleet_snapshot"));
     CHECK(contains(off_names(resolve_all_for(ov, "asset_tags")), "asset_tags.sync"));
+    CHECK(contains(off_names(resolve_all_for(ov, "component_inventory")), "component_inventory.sweep"));
 }
 
 TEST_CASE("enablement units: structural invariants", "[enablement][catalogue]") {
