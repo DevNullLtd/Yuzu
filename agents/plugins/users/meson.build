@@ -2,8 +2,6 @@ users_deps = [yuzu_sdk_dep, yuzu_agent_core_dep, spdlog_dep]
 users_cpp_args = []
 
 if host_machine.system() == 'windows'
-  users_deps += cxx.find_library('wtsapi32')
-  users_deps += cxx.find_library('netapi32')
   users_deps += cxx.find_library('wevtapi')
 elif host_machine.system() == 'darwin'
   # Console/GUI-login user (agents/shared/macos_console_user.hpp) via
@@ -31,3 +29,5 @@ users_plugin_lib = shared_library(
   install: true,
   install_dir: get_option('libdir') / 'yuzu' / 'plugins',
 )
+# deploy_dlls (root meson.build) waits for every library in this list (#8926).
+yuzu_plugin_libs += users_plugin_lib
