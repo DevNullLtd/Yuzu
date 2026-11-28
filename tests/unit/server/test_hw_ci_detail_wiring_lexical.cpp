@@ -552,7 +552,8 @@ TEST_CASE("the removals claim statements guard every cast with the regex CASE (L
     // The reader: the regex decides before any cast, and no raw cast of the stored text remains.
     CHECK(count_occurrences(flat, squeeze("SELECT CASE WHEN value ~ '^[0-9]{10,18}$' THEN value::bigint END FROM "
                                           "device_inventory_store.retention_meta WHERE key = $1")) == 1);
-    CHECK(count_occurrences(flat, "retention_meta.value::bigint") == 2); // one in the hook, one in the repair
+    // The only cast of the stored claim is the hook's, inside the regex CASE; the repair tests the regex alone.
+    CHECK(count_occurrences(flat, "retention_meta.value::bigint") == 1);
     CHECK(count_occurrences(flat, squeeze("SELECT value::bigint FROM")) == 0);
     // No OR in place of the CASE (the evaluation order of OR is not guaranteed).
     CHECK(count_occurrences(flat, "ORretention_meta.value") == 0);
