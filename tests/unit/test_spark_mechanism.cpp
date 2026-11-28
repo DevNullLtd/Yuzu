@@ -2558,6 +2558,24 @@ TEST_CASE("clamp_file_path_verify: 0 is off, 1..4 is raised to the 5 s floor, th
           kFilePathVerifyDefault);
 }
 
+// #7877 item 48: the operator-facing default of the File check is ON at 5 s (the opposite of the
+// Registry opt-in below). The Windows factory case proves the FACTORY default; the value the agent
+// passes is clamp_file_path_verify(cfg_.spark_file_path_verify_interval_s), so this pins the other
+// two links this process CAN see: the Config field's own default and the clamp of that default. The
+// links it cannot see (main.cpp's CLI default and range check, agent.cpp's call into the factory)
+// are pinned LEXICALLY by tests/test_file_verify_wiring_lexical.py; no test here runs the CLI
+// parser or boots the agent.
+TEST_CASE("File path verification: the operator-facing default is ON at 5 s (Config field and "
+          "clamp, #7877 item 48)",
+          "[spark][mechanism][7877]") {
+    const yuzu::agent::Config defaults{};
+    CHECK(defaults.spark_file_path_verify_interval_s == 5);
+    CHECK(clamp_file_path_verify(defaults.spark_file_path_verify_interval_s) ==
+          kFilePathVerifyDefault);
+    CHECK(clamp_file_path_verify(defaults.spark_file_path_verify_interval_s) ==
+          std::chrono::milliseconds{5'000});
+}
+
 // #5719 item 5, #7836 (REG-15-I2): the operator-facing default of the Registry opt-in. The Windows
 // default-off case further down proves the FACTORY default (make_registry_mechanism(counter) with
 // no second argument). The value the agent actually passes is

@@ -1669,7 +1669,49 @@ public:
                 // forms. Service's Linux mechanism accepts and ignores the
                 // counter (it launches no detached workers - only the
                 // Windows SCM half restructures off mech_ops_mu_by_type_).
-                try_register(SparkType::File, make_file_mechanism(spark_detached_workers_));
+                // File path verification is ON at 5 s unless the operator set it at boot
+                // (--spark-file-path-verify-interval, #7877 item 48); 0 is OFF. The clamped
+                // value is what the factory receives. Its default argument is the same 5 s,
+                // never zero, so passing the clamped value is the only place the operator's
+                // setting enters.
+                const auto file_path_verify =
+                    clamp_file_path_verify(cfg_.spark_file_path_verify_interval_s);
+                // ONE effective-state line per boot in which SparkEngine is instantiated,
+                // whether or not the setting applies on this OS (numeric value only: a plain
+                // integer cannot tell an omitted flag from an explicit 5).
+                {
+                    if (file_path_verify.count() == 0) {
+#ifdef _WIN32
+                        spdlog::warn("SparkEngine: File path verification: OFF (interval 0); "
+                                     "a renamed, moved or replaced watched directory is not "
+                                     "detected and an unverifiable one is not faulted");
+#else
+                        spdlog::info("SparkEngine: File path verification: off "
+                                     "(Windows only; ignored)");
+#endif
+                    } else {
+#ifdef _WIN32
+                        const auto configured_s = cfg_.spark_file_path_verify_interval_s;
+                        // 1..4 s was configured and raised to the floor.
+                        const char* note = (configured_s >= 1 &&
+                                            file_path_verify.count() > configured_s * 1000)
+                                               ? "; the configured value was raised to the floor"
+                                               : "";
+                        spdlog::info("SparkEngine: File path verification: every {} ms "
+                                     "(floor {} ms; 0 = off){}; each check re-opens every idle "
+                                     "watched directory by path (see docs/user-manual/"
+                                     "guaranteed-state.md)",
+                                     file_path_verify.count(), kFilePathVerifyFloor.count(),
+                                     note);
+#else
+                        spdlog::info("SparkEngine: File path verification: every {} ms "
+                                     "(Windows only; ignored)",
+                                     file_path_verify.count());
+#endif
+                    }
+                }
+                try_register(SparkType::File,
+                             make_file_mechanism(spark_detached_workers_, file_path_verify));
                 // Registry path verification is OFF unless the operator opted in at boot
                 // (--spark-registry-path-verify-interval, REG-15-I2): the factory's own
                 // default is zero, so passing the clamped config value (0 -> 0) is the
