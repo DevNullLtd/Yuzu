@@ -53,6 +53,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <regex>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -4590,6 +4591,18 @@ TEST_CASE("mcp list_device_removals: a malformed epoch argument is -32602 and th
     const std::string pattern =
         tool_entry(json::parse(res->body), "list_device_removals")["inputSchema"]["properties"]["epoch"]["pattern"];
     CHECK(pattern == "^e1:[0-9a-f]{16}$");
+    // Differential: the schema's own pattern string, compiled, agrees with the parser's `is_epoch_token`
+    // on every token of a table, so the two cannot drift apart. (std::regex_match anchors the whole
+    // string; the pattern's own anchors are redundant under it and harmless.)
+    const std::regex schema_re(pattern);
+    for (const std::string tok : {"e1:0123456789abcdef", "e1:0000000000000000", "e1:ffffffffffffffff",
+                                  "", "e1:", "e1:0123456789abcde", "e1:0123456789abcdef0", "e1:0123456789ABCDEF",
+                                  "e2:0123456789abcdef", "E1:0123456789abcdef", "0123456789abcdef",
+                                  "e1:0123456789abcdeg", " e1:0123456789abcdef", "e1:0123456789abcdef ",
+                                  "e1:0123456789abcdef\n", "e1:0123456789abcdé"}) {
+        INFO("token: '" << tok << "'");
+        CHECK(std::regex_match(tok, schema_re) == drp::is_epoch_token(tok));
+    }
 }
 
 TEST_CASE("mcp list_device_removals: a failed or unwired epoch provider is a retryable error, nothing is read",

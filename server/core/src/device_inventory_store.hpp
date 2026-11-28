@@ -273,7 +273,7 @@ public:
     /// below it) moved forward, never back, by each prune pass that deleted, to the cutoff that pass's
     /// delete used. A consumer whose `removed_since` is older than this has missed removals the feed
     /// may no longer hold. `std::nullopt` on a closed store, a lease timeout, a query error or a
-    /// missing or garbled row (not 10 to 18 decimal digits), NEVER a guess: the prune's every-pass
+    /// missing or garbled row (not 10 to 18 decimal digits, no leading zero), NEVER a guess: the prune's every-pass
     /// repair restores such a row to the database clock minus `kChangedSinceMarginSecs` within one
     /// pass, so the reads degrade only until the next hourly pass.
     [[nodiscard]] std::optional<std::int64_t> removals_complete_since();
@@ -283,10 +283,16 @@ public:
     /// name, as the leader elector reads it) and the identity (oid) of the `device_removal` table. It
     /// changes after a point-in-time or base-backup restore that is promoted (new timeline), a dump
     /// restored into a new cluster (new system identifier) or into the same cluster (new table), a
-    /// failover or a logical-replica promotion (new timeline: a lossless failover is a false
-    /// positive, which costs the consumer one re-baseline). It CANNOT see a filesystem or VM snapshot
-    /// reverted under a stopped primary, a base backup restored without recovery (crash recovery
-    /// keeps the timeline), or `pg_restore --data-only` into the existing table. Computed on every
+    /// failover (new timeline: a lossless failover is a false positive, which costs the consumer one
+    /// re-baseline) or a logical replica (a different system identifier, not the timeline). It CANNOT
+    /// see (1) a filesystem or VM snapshot reverted under a stopped primary, (2) a base backup
+    /// restored without recovery (crash recovery keeps the timeline), (3) `pg_restore --data-only`
+    /// into the same table, (4) two promotions that land on the SAME timeline number from the same
+    /// base backup (a restore re-run from the same backup, an archive that lacks the earlier history
+    /// file, diverged clones or a split-brain promotion: the system identifier, timeline and table
+    /// OID are equal, so the epoch repeats while the data differs), or (5) `TRUNCATE ... RESTART
+    /// IDENTITY` on the removal table (the epoch is unchanged and `seq` rewinds). Those are covered
+    /// only by the consumers' generic "full walk after any restore" backstop. Computed on every
     /// call and stored nowhere. `std::nullopt` on a closed store, a lease timeout, a query error, a
     /// standby (the WAL function raises there) or a missing table, NEVER a guess.
     [[nodiscard]] std::optional<std::string> database_epoch();
@@ -306,7 +312,7 @@ public:
     /// as 0; a declined, lock-skipped, nothing-due or failed pass raises nothing, and a failing raise
     /// rolls the delete back. The guard's `every_pass_sql` statement runs first on every pass that
     /// holds the lock and was not declined (also a pass with nothing expired) and repairs a missing,
-    /// garbled or pre-2000 claim to the database clock minus 300 s, leaving a valid row untouched.
+    /// garbled or sub-floor claim to the database clock minus 300 s, leaving a valid row untouched.
     /// Returns rows deleted, 0 on a decline, a lost lock race or nothing due, -1 when the store is not
     /// open or the pass failed. A pass that hit the cap may have more: the caller re-arms.
     int run_retention_prune_removals();

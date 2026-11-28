@@ -108,13 +108,13 @@ inline constexpr std::string_view kRemovedSinceTooOldRemediation =
 /// watermark no longer describes this feed and the sequence numbers inside a cursor may have been
 /// rewound. TERMINAL; the same text on REST and MCP, in the OpenAPI document and in the docs.
 inline constexpr std::string_view kEpochMismatchMessage =
-    "database epoch changed (restore or failover): keep next_removed_since and epoch from a first "
-    "page requested with removed_since set to the current time, then run the full walks of GET "
-    "/api/v1/hardware-ci and of the installed-software inventory, reconcile, and continue from the "
-    "kept values";
+    "database epoch changed (restore or failover): request a first page with removed_since set to "
+    "the current time and no epoch parameter, keep its next_removed_since and epoch, then run the "
+    "full walks of GET /api/v1/hardware-ci and of the installed-software inventory, reconcile, and "
+    "continue from the kept values";
 inline constexpr std::string_view kEpochMismatchRemediation =
-    "request a first page with removed_since set to the current time and keep its "
-    "next_removed_since and epoch, then run full walks of the hardware CI and the installed "
+    "request a first page with removed_since set to the current time and no epoch parameter, keep "
+    "its next_removed_since and epoch, then run full walks of the hardware CI and the installed "
     "software, reconcile your copy, and continue pulling removals from the kept values";
 /// A supplied `epoch` that is not a token this feed issues (`e1:` and 16 lowercase hex digits).
 inline constexpr std::string_view kEpochInvalidMessage =

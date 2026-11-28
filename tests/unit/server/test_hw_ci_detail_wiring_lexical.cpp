@@ -543,14 +543,14 @@ TEST_CASE("the removals claim statements guard every cast with the regex CASE (L
     std::string flat = squeeze(comment_free_source("device_inventory_store.cpp"));
     flat.erase(std::remove(flat.begin(), flat.end(), '"'), flat.end()); // join adjacent string literals
     // The hook: a garbled stored value counts as 0.
-    CHECK(count_occurrences(flat, squeeze("GREATEST(CASE WHEN retention_meta.value ~ '^[0-9]{10,18}$' THEN "
+    CHECK(count_occurrences(flat, squeeze("GREATEST(CASE WHEN retention_meta.value ~ '^[1-9][0-9]{9,17}$' THEN "
                                           "retention_meta.value::bigint ELSE 0 END, excluded.value::bigint)::text")) == 1);
-    // The every-pass repair: now - 300, only when the stored value is missing or does not match the 10 to 18 digit regex (which also covers every value before epoch second 1,000,000,000).
+    // The every-pass repair: now - 300, only when the stored value is missing or does not match the 10 to 18 digit regex with no leading zero (which also covers every value before epoch second 1,000,000,000).
     CHECK(count_occurrences(flat, squeeze("VALUES ('removals_complete_since', ($1::bigint - 300)::text) ON CONFLICT (key) "
                                           "DO UPDATE SET value = excluded.value WHERE retention_meta.value !~ "
-                                          "'^[0-9]{10,18}$'")) == 1);
+                                          "'^[1-9][0-9]{9,17}$'")) == 1);
     // The reader: the regex decides before any cast, and no raw cast of the stored text remains.
-    CHECK(count_occurrences(flat, squeeze("SELECT CASE WHEN value ~ '^[0-9]{10,18}$' THEN value::bigint END FROM "
+    CHECK(count_occurrences(flat, squeeze("SELECT CASE WHEN value ~ '^[1-9][0-9]{9,17}$' THEN value::bigint END FROM "
                                           "device_inventory_store.retention_meta WHERE key = $1")) == 1);
     // The only cast of the stored claim is the hook's, inside the regex CASE; the repair tests the regex alone.
     CHECK(count_occurrences(flat, "retention_meta.value::bigint") == 1);

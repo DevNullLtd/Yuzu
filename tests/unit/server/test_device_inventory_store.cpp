@@ -5415,7 +5415,9 @@ TEST_CASE("removals_watermark is the CI delta's watermark and removals_complete_
     // A deleted or garbled row degrades the read (never a guessed bound), without a SQL error: the
     // statement itself decides a value is not 10 to 18 decimal digits and answers no value.
     for (const char* garbled : {"not-a-number", "", " 1700000000", "1700000000 ", "-1700000000", "1.7e9",
-                                "123456789", "1234567890123456789", "0x6553f100"}) {
+                                "123456789", "1234567890123456789", "0x6553f100",
+                                // zero-padded: 10 digits but below 1,000,000,000 (the regex forbids a leading zero)
+                                "0000000000", "0000000001", "0123456789", "000000000000000001"}) {
         INFO("stored value: '" << garbled << "'");
         exec_stmt(pool, std::string("UPDATE device_inventory_store.retention_meta SET value = '") + garbled +
                             "' WHERE key = 'removals_complete_since'");
@@ -5423,6 +5425,31 @@ TEST_CASE("removals_watermark is the CI delta's watermark and removals_complete_
     }
     exec_stmt(pool, "DELETE FROM device_inventory_store.retention_meta WHERE key = 'removals_complete_since'");
     CHECK_FALSE(store.removals_complete_since().has_value());
+}
+
+// The claim regex `^[1-9][0-9]{9,17}$` (10 to 18 digits, no leading zero) at its edges: the smallest and
+// largest accepted spellings are served as written, a 19-digit value and every zero-padded value are not.
+TEST_CASE("removals_complete_since: the claim regex accepts 10 to 18 digits with no leading zero and nothing else",
+          "[pg][device_ci][removals][claim-regex]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, device_ci_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 3}};
+    REQUIRE(pool.valid());
+    DeviceInventoryStore store{pool};
+    REQUIRE(store.is_open());
+    const auto put = [&](const char* v) {
+        exec_stmt(pool, std::string("UPDATE device_inventory_store.retention_meta SET value = '") + v +
+                            "' WHERE key = 'removals_complete_since'");
+    };
+    put("1000000000");
+    CHECK(store.removals_complete_since() == std::optional<std::int64_t>{1'000'000'000LL});
+    put("999999999999999999");
+    CHECK(store.removals_complete_since() == std::optional<std::int64_t>{999'999'999'999'999'999LL});
+    for (const char* bad : {"0000000000", "0000000001", "0999999999", "1000000000000000000" /* 19 digits */,
+                            "999999999", "9223372036854775807" /* 19 digits */}) {
+        INFO("stored value: '" << bad << "'");
+        put(bad);
+        CHECK_FALSE(store.removals_complete_since().has_value());
+    }
 }
 
 // The database epoch: a token that names the cluster, its WAL timeline and the removal table, so a
@@ -5626,11 +5653,14 @@ TEST_CASE("run_retention_prune_removals: a pass whose claim raise fails rolls ba
     CHECK(*store.removals_complete_since() > kOldClaim);
 }
 
-// The hand-edit defence, hook half: a garbled stored claim no longer fails the pass. The hook's GREATEST
-// counts a value that is not 10 to 18 decimal digits as 0, so the delete commits and the claim is raised
-// to the cutoff. (Within one pass the every-pass repair also ran first and replaced the value, so the
-// final claim is the larger of the repaired value and the cutoff.)
-TEST_CASE("run_retention_prune_removals: a garbled claim and expired rows still delete, and the claim is raised",
+// A garbled stored claim does not fail the pass: the delete commits and the claim is raised to the cutoff.
+// WHAT THIS DOES AND DOES NOT PROVE: the every-pass repair runs FIRST in the same transaction and
+// replaces the garbled value, so this test passes whether or not the hook's own regex CASE exists. That
+// CASE (`kRemovalsRaiseClaimSql`, a garbled stored value counts as 0 in the GREATEST) is DEFENCE IN DEPTH
+// behind the repair and is pinned by the LEXICAL test only (test_hw_ci_detail_wiring_lexical.cpp); it is
+// not behaviourally covered. The final claim here is the larger of the repaired value and the cutoff.
+TEST_CASE("run_retention_prune_removals: with a garbled claim the pass still deletes and raises the claim "
+          "(the repair acts first; the hook CASE is lexically pinned only)",
           "[pg][device_ci][removals][retention][defensive]") {
     YUZU_REQUIRE_PG_DB_TPL(db, device_ci_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 3}};
@@ -5642,7 +5672,8 @@ TEST_CASE("run_retention_prune_removals: a garbled claim and expired rows still 
     seed_tombstone(pool, "fresh", 1 * kDay);
     CHECK(store.run_retention_prune_removals() == 0); // the part-6 decline settles the bootstrap marker
 
-    for (const char* garbled : {"garbled", "", "12345", "-1700000000", "1.7e9"}) {
+    for (const char* garbled : {"garbled", "", "12345", "-1700000000", "1.7e9", "0000000000", "0000000001",
+                                "1234567890123456789"}) {
         INFO("stored value: '" << garbled << "'");
         seed_tombstone(pool, "old-again", 91 * kDay);
         exec_stmt(pool, std::string("UPDATE device_inventory_store.retention_meta SET value = '") + garbled +
@@ -5700,9 +5731,25 @@ TEST_CASE("run_retention_prune_removals: the every-pass repair restores a missin
             repaired(v);
         }
     }
-    SECTION("a value below the year 2000, with and without 10 digits") {
-        for (const char* v : {"0", "1000", "946684799", "5"}) {
+    SECTION("a value below epoch second 1,000,000,000, with and without 10 digits") {
+        for (const char* v : {"0", "1000", "946684799", "5", "999999999"}) {
             set_complete_since(pool, std::stoll(v));
+            repaired(v);
+        }
+    }
+    SECTION("a zero-padded 10-digit value (below the floor) is garbled") {
+        for (const char* v : {"0000000000", "0000000001", "0999999999", "000000000000000001"}) {
+            exec_stmt(pool, std::string("UPDATE device_inventory_store.retention_meta SET value = '") + v +
+                                "' WHERE key = 'removals_complete_since'");
+            CHECK_FALSE(store.removals_complete_since().has_value()); // degraded until the pass
+            repaired(v);
+        }
+    }
+    SECTION("a 19-digit value is garbled and repaired") {
+        for (const char* v : {"1234567890123456789", "9223372036854775807"}) {
+            exec_stmt(pool, std::string("UPDATE device_inventory_store.retention_meta SET value = '") + v +
+                                "' WHERE key = 'removals_complete_since'");
+            CHECK_FALSE(store.removals_complete_since().has_value());
             repaired(v);
         }
     }
@@ -5713,7 +5760,8 @@ TEST_CASE("run_retention_prune_removals: the every-pass repair restores a missin
     }
     SECTION("a valid row is left exactly as it was, whatever its value") {
         const long long future = db_now_secs(pool) + 400 * 86400;
-        for (const long long v : {kOldClaim, 1'000'000'001LL, db_now_secs(pool) - 80 * 86400, future}) {
+        for (const long long v : {kOldClaim, 1'000'000'000LL, 1'000'000'001LL, 999'999'999'999'999'999LL,
+                                  db_now_secs(pool) - 80 * 86400, future}) {
             set_complete_since(pool, v);
             CHECK(store.run_retention_prune_removals() == 0);
             CHECK(meta_text(pool, "removals_complete_since") == std::optional<std::string>{std::to_string(v)});

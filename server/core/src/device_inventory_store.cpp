@@ -59,11 +59,12 @@ constexpr const char* kRemovalsRaiseClaimSql =
     "INSERT INTO device_inventory_store.retention_meta (key, value) "
     "VALUES ('removals_complete_since', $1::bigint::text) "
     "ON CONFLICT (key) DO UPDATE SET value = "
-    "GREATEST(CASE WHEN retention_meta.value ~ '^[0-9]{10,18}$' THEN retention_meta.value::bigint "
+    "GREATEST(CASE WHEN retention_meta.value ~ '^[1-9][0-9]{9,17}$' THEN retention_meta.value::bigint "
     "ELSE 0 END, excluded.value::bigint)::text";
 // The prune's EVERY-PASS repair (`ClockGuardedPruneSpec::every_pass_sql`): a compile-time constant,
 // `$1` = the pass's `now_unit` (database epoch seconds). It restores a missing, garbled (not 10 to 18
-// decimal digits, which also covers every value below the year 2000) or otherwise unusable claim to
+// decimal digits with no leading zero, which also covers every value below epoch second
+// 1,000,000,000, September 2001) or otherwise unusable claim to
 // now - 300 (the same margin as the seed), and leaves a valid row untouched. The regex CASE (never
 // OR, whose short-circuit Postgres does not guarantee) keeps a non-numeric value from raising a cast
 // error. A repair means the consumers' kept watermarks may predate the claim, so they are refused as
@@ -72,14 +73,17 @@ constexpr const char* kRemovalsRepairClaimSql =
     "INSERT INTO device_inventory_store.retention_meta (key, value) "
     "VALUES ('removals_complete_since', ($1::bigint - 300)::text) "
     "ON CONFLICT (key) DO UPDATE SET value = excluded.value "
-    "WHERE retention_meta.value !~ '^[0-9]{10,18}$'";
+    "WHERE retention_meta.value !~ '^[1-9][0-9]{9,17}$'";
 // The database epoch (`DeviceInventoryStore::database_epoch`): a compile-time constant, no
 // parameters. `e1:` + the first 16 hex digits of SHA-256 over "<system_identifier>:<timeline>:<oid>",
 // where the system identifier names the cluster (it changes on a restore into a new cluster), the
 // timeline is the first 8 hex digits of the current WAL file name (the leader elector's expression;
-// it changes on a promotion after a point-in-time restore or a failover; on a standby the WAL
+// it changes on a promotion after a point-in-time restore or a failover; a logical replica differs
+// through its own system_identifier, not the timeline; on a standby the WAL
 // function raises, which is a degrade), and the oid names the removal table (it changes when the
 // table is dropped and recreated, as a dump restore does). A missing table yields NULL, a degrade.
+// What it cannot see (two promotions on the same timeline number, TRUNCATE RESTART IDENTITY, ...) is
+// listed at the declaration in device_inventory_store.hpp.
 constexpr const char* kDatabaseEpochSql =
     "SELECT 'e1:' || substr(encode(sha256(convert_to("
     "(SELECT system_identifier FROM pg_control_system())::text || ':' || "
@@ -1413,11 +1417,11 @@ std::optional<std::int64_t> DeviceInventoryStore::removals_watermark() {
 }
 
 std::optional<std::int64_t> DeviceInventoryStore::removals_complete_since() {
-    // The stored claim, as is. The `::bigint` cast fails the statement on a non-numeric value (a
-    // hand-edited row), which is a degrade like any other query error, never a guessed bound; a
-    // missing row degrades the same way.
+    // The stored claim, as is. A value that is not 10 to 18 decimal digits with no leading zero, or
+    // a missing row, selects NULL and reads as no value: a degrade (503), never a guessed bound. The
+    // prune's every-pass repair restores such a row on the next pass that is not declined.
     return read_scalar_i64(
-        "SELECT CASE WHEN value ~ '^[0-9]{10,18}$' THEN value::bigint END "
+        "SELECT CASE WHEN value ~ '^[1-9][0-9]{9,17}$' THEN value::bigint END "
         "FROM device_inventory_store.retention_meta WHERE key = $1",
         std::vector<std::string>{kRemovalsCompleteSinceKey}, "removals complete_since");
 }
@@ -1526,7 +1530,8 @@ DeviceInventoryStore::list_device_removals(const DeviceRemovalQuery& q) {
 //        clock minus 300 s; consumers then run full walks.
 // REPAIR: the guard's `every_pass_sql` statement runs on every pass that holds the lock and was not
 // declined (a pass with nothing expired included), BEFORE the delete, and restores a missing, garbled
-// (not 10 to 18 decimal digits, so also any value below the year 2000) claim row to the database
+// (not 10 to 18 decimal digits with no leading zero, so also every value below epoch second
+// 1,000,000,000, September 2001) claim row to the database
 // clock minus 300 s, leaving a valid row untouched. A declined or lock-skipped pass repairs nothing,
 // and the repair is logged at WARN by the guard. Until the next hourly pass reads degrade (503): the
 // reader never guesses. The prune takes no lease beyond the guard's own.

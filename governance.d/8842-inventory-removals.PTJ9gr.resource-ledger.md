@@ -1,14 +1,19 @@
 # Resource Ledger: the device removals feed (migration v7, tombstone write, read, prune, REST route and MCP twin)
 
 Range reviewed: `origin/dev..HEAD` of `feat/inventory-removals-feed` (store and v7, docs, route and MCP twin, the PR 1 test flake fix, and
-governance fix rounds 1, 2 and 3, and the owner-ordered round 4: the restore epoch and the defensive claim row). Companion to the
+governance fix rounds 1, 2 and 3, the owner-ordered round 4 (the restore epoch and the defensive claim row) and the final fix round 5 (the claim regex, the epoch recovery text, the documented cannot-detect list). Companion to the
 `8842-inventory-removals.*.jsonl` fragment. This file is the corrected ledger: it lists the callback closures, the route handler lambda,
 the function-local samplers and the guard's two in-transaction statements.
 
-**Gate record, round 4.** The chaos-injection gate was SKIPPED for round 4 by the owner's decision (2026-11-28); no chaos run covers the
-epoch read or the every-pass statement. The adversarial design review of both was done by the architect before implementation and is
-recorded in `docs/security-reviews/device-removals-feed-2026-11.md` (decisions 14 and 15). No `8842-inventory-removals.*.jsonl` fragment
-was in this tree when round 4 was written, so this note and the review record are the only record of the skip.
+**Gate record, rounds 4 and 5.** The chaos-injection gate was SKIPPED for rounds 4 and 5 by the owner's decision (2026-11-28); no chaos run
+covers the epoch read, the every-pass statement or the claim regex. The adversarial design review of the epoch and the claim row was done by
+the architect before implementation and is recorded in `docs/security-reviews/device-removals-feed-2026-11.md` (decisions 14 and 15, "Gate
+record"). No `8842-inventory-removals.*.jsonl` fragment was in this tree when rounds 4 and 5 were written, so this note and the review record
+are the only record of the skip. What a live chaos run would have verified, and was therefore NOT verified: a real promotion of a standby and
+a second promotion from the same base backup (whether the epoch changes on a real cluster in each case); a failover while a consumer is
+part-way through a walk (a cursor minted before the failover, presented after it); a damaged claim row together with a failing delete in one
+pass (the whole pass undone, the next pass repairs); a `REVOKE` of the three epoch functions and a standby read (the `503`, the degrade
+counter, the sampled WARN); and every consumer re-baselining at once after a failover.
 
 ## Production code
 
@@ -17,7 +22,7 @@ was in this tree when round 4 was written, so this note and the review record ar
 | Pooled connection, `delete_agent` (one CTE statement: delete the `device_ci` row and append the tombstone) | `pool_.try_acquire_for(kIngestAcquireTimeout)` lease (RAII) | start of the method, after the write-gate and empty-id checks | end of the method | a lease timeout, a closed store, a paused write gate, an empty id or a SQL error returns `false` and nothing commits (one statement, one transaction), so the delete and the tombstone commit or fail together |
 | `PgResult` of that statement | `pg::PgResult` (RAII) | after `exec_params` | end of scope | checked for `PGRES_COMMAND_OK` |
 | Pooled connection, `list_device_removals` | `with_txn` style lease (RAII), one transaction per call | start of the call | end of the call | `std::nullopt` plus a degrade reason (`pool_acquire_timeout`, `query_error`, closed) |
-| Pooled connection, `removals_complete_since` (through `read_scalar_i64`, which wraps `read_scalar_text`) | lease (RAII) | start of the call | end of the call | `std::nullopt` on a closed store, a lease timeout, a SQL error or a garbled or missing stored value (the SELECT returns NULL for a value that does not match `^[0-9]{10,18}$`, never a cast error) |
+| Pooled connection, `removals_complete_since` (through `read_scalar_i64`, which wraps `read_scalar_text`) | lease (RAII) | start of the call | end of the call | `std::nullopt` on a closed store, a lease timeout, a SQL error or a garbled or missing stored value (the SELECT returns NULL for a value that does not match `^[1-9][0-9]{9,17}$`, never a cast error) |
 | Pooled connection, `database_epoch` (through `read_scalar_text`; ONE MORE lease per removals request, taken after the bulk-read slot and released before the rows are read, so it never overlaps the page lease) | lease (RAII), one read-only statement, no parameters | start of the call | end of the call | `std::nullopt` on a closed store, a lease timeout, a SQL error (a standby in recovery included), a NULL answer (the removal table is missing) or an answer that is not exactly `e1:` plus 16 hex digits: all are the degraded `503`, never a page without an epoch |
 | ONE lease for the whole prune: `pg::run_clock_guarded_prune` (called by `run_retention_prune_removals`) | the helper's own lease and one transaction, taken inside `pg::run_clock_guarded_prune` with the advisory lock | inside the helper, when `run_retention_prune_removals` calls it | by the helper at the end of the transaction | the helper's error, decline and lock-skip outcomes map to -1 / 0 / 0 as in the software change-ledger prune; `run_retention_prune_removals` takes NO lease of its own |
 | The guard's optional every-pass statement (`ClockGuardedPruneSpec::every_pass_sql`, the removals claim repair `kRemovalsRepairClaimSql`) | no resource: one command run on the guard's own connection, in the guard's own transaction, under the advisory lock, after the anomaly decision and before the nothing-expired return (`$1` = the pass's `now_unit`) | inside the guard's transaction, on a pass that holds the lock and was not declined | with that transaction (commit or failure) | a result other than `PGRES_COMMAND_OK` returns false from the transaction body, so the whole pass is undone and reports `error`; the WARN for a changed row is logged after the commit; the statement text is a compile-time constant, no extra lease, no extra connection, no extra thread |

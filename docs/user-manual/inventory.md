@@ -2416,14 +2416,16 @@ sync, defeating the hash-skip protocol.
   hardware CI and of the installed software and reconcile; then continue pulling from the kept values.
   The watermark comes first so that a removal landing during the walks is still delivered. A database
   restore or failover changes the epoch: a pull that sends `epoch` (or carries a cursor issued under the
-  old one) is then refused with a terminal `400` (`database epoch changed (restore or failover): keep next_removed_since and epoch from a first page requested with removed_since set to the current time, then run the full walks of GET /api/v1/hardware-ci and of the installed-software inventory, reconcile, and continue from the kept values`), and the
+  old one) is then refused with a terminal `400` (`database epoch changed (restore or failover): request a first page with removed_since set to the current time and no epoch parameter, keep its next_removed_since and epoch, then run the full walks of GET /api/v1/hardware-ci and of the installed-software inventory, reconcile, and continue from the kept values`), and the
   consumer discards its kept pair and saved cursor and repeats the start sequence, sending the first page
-  without the stale `epoch`. The epoch detects a point-in-time or base-backup restore promoted onto a new
+  without the stale `epoch` (a first page that carries it is refused again). The epoch detects a point-in-time or base-backup restore promoted onto a new
   timeline, a dump restored into a new cluster or as a new table, a failover (also when nothing was lost,
   which costs each consumer one re-baseline) and the promotion of a logical replica. It cannot detect a
   reverted file-system or virtual-machine snapshot of a stopped primary, a base backup restored without a
-  recovery signal file, or a data-only restore into the same table: after one of those the operator must
-  tell every consumer to repeat the start sequence. A consumer that sends no `epoch` is not protected
+  recovery signal file, a data-only restore into the same table, two promotions that land on the same
+  timeline number from the same base backup, or `TRUNCATE ... RESTART IDENTITY` on the removal table: after
+  one of those the operator must tell every consumer to repeat the start sequence (the periodic full walk
+  is the only other cover). A consumer that sends no `epoch` is not protected
   against a restore at all (its cursors still are). Yuzu gives no per-consumer acknowledgement; a consumer past the 90
   day horizon keeps its copy until its own full walk, and erasing the CMDB copy is the consumer's duty
   as controller. A tombstone holds the `agent_id`, which is operator-set and can embed a hostname, so

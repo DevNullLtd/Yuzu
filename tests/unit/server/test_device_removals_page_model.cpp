@@ -856,14 +856,15 @@ TEST_CASE("removals page model: the epoch token shape, the exact messages and th
     }
     SECTION("the shared message constants are the exact texts") {
         CHECK(drp::kEpochMismatchMessage ==
-              "database epoch changed (restore or failover): keep next_removed_since and epoch from a "
-              "first page requested with removed_since set to the current time, then run the full walks "
-              "of GET /api/v1/hardware-ci and of the installed-software inventory, reconcile, and "
-              "continue from the kept values");
+              "database epoch changed (restore or failover): request a first page with removed_since set "
+              "to the current time and no epoch parameter, keep its next_removed_since and epoch, then "
+              "run the full walks of GET /api/v1/hardware-ci and of the installed-software inventory, "
+              "reconcile, and continue from the kept values");
         CHECK(drp::kEpochMismatchRemediation ==
-              "request a first page with removed_since set to the current time and keep its "
-              "next_removed_since and epoch, then run full walks of the hardware CI and the installed "
-              "software, reconcile your copy, and continue pulling removals from the kept values");
+              "request a first page with removed_since set to the current time and no epoch parameter, "
+              "keep its next_removed_since and epoch, then run full walks of the hardware CI and the "
+              "installed software, reconcile your copy, and continue pulling removals from the kept "
+              "values");
     }
     SECTION("REST: an absent epoch is none, a well-formed one is kept") {
         const auto none = drp::parse_params(params({{"removed_since", "5"}}), kNow);
@@ -929,6 +930,37 @@ TEST_CASE("removals page model: the cursor carries the epoch and a foreign epoch
     tampered.back() = tampered.back() == 'A' ? 'B' : 'A';
     const auto r = drp::decode_cursor(tampered, fp);
     CHECK_FALSE((r && r->epoch == kEpoch && r->after_seq == 9));
+}
+
+// A payload whose length is not a multiple of 3 ends in a base64url character that carries unused tail
+// bits: two spellings of the same bytes. The canonical re-encode check must refuse the second spelling.
+// Kills: a decoder that accepts a flipped tail bit (a second spelling of one position, which would defeat
+// the one-spelling-per-position rule and the cursor's bound to its first page).
+TEST_CASE("removals page model: a cursor whose payload is not a multiple of 3 bytes refuses a flipped tail bit",
+          "[removals][page_model][epoch][cursor]") {
+    const auto fp = drp::filter_fingerprint(request(1000));
+    const std::string alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    // A 2-digit seq gives a 28-byte payload (28 % 3 == 1: four spare bits), a 3-digit seq a 29-byte one
+    // (29 % 3 == 2: two spare bits). The payload is "<len>:<seq>\x1f<len>:<epoch>\x1f".
+    for (const long long seq : {12LL, 123LL}) {
+        INFO("seq " << seq);
+        const std::string good = drp::encode_cursor({seq, kEpoch}, fp);
+        const std::string payload_b64 = good.substr(good.rfind(':') + 1);
+        const auto raw = keyset::b64url_decode(payload_b64);
+        REQUIRE(raw);
+        REQUIRE(raw->size() % 3 != 0); // so tail bits exist
+        REQUIRE(drp::decode_cursor(good, fp));
+        // Flip the lowest bit of the last character: a spare (padding) bit, so the same bytes result
+        // if a decoder ignores it.
+        const auto pos = alphabet.find(good.back());
+        REQUIRE(pos != std::string::npos);
+        std::string tampered = good;
+        tampered.back() = alphabet[pos ^ 1u];
+        REQUIRE(tampered != good);
+        const auto r = drp::decode_cursor(tampered, fp);
+        REQUIRE_FALSE(r);
+        CHECK(r.error() == drp::CursorError::kMalformed);
+    }
 }
 
 TEST_CASE("removals page model: read_page checks the epoch before any row, on every page",
