@@ -1,17 +1,37 @@
 // session_bridge.cpp -- see session_bridge.hpp. One absolute deadline covers every phase of a call;
-// one reader thread per channel; one bridge thread for the daemon's own deadlines.
+// one reader thread per channel; one bridge thread for everything the daemon itself must do on a
+// timer: the stop grace, starting collectors for pending surveys, retrying writes and claims, and the
+// purge. The pure rules of surveys are in session_stream_state.hpp.
+//
+// Locks: `mu` (channels), `smu` (the stream tables), then a Channel's `mu`; `smu` is never taken while
+// `mu` is held, and a store write under `smu` is one short local call.
 
 #include "session_bridge.hpp"
+
+#include "command_frames.hpp"
+#include "session_stream_state.hpp"
 
 #include <session_bridge_wire.hpp>
 
 #include <spdlog/spdlog.h>
+
+#ifdef _WIN32
+// clang-format off
+#include <windows.h> // must precede bcrypt.h (defines NTSTATUS)
+// clang-format on
+#include <bcrypt.h>
+#pragma comment(lib, "bcrypt.lib")
+#else
+#include <openssl/rand.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <map>
 #include <mutex>
+#include <set>
+#include <stdexcept>
 #include <thread>
 #include <utility>
 
@@ -27,10 +47,33 @@ namespace {
 namespace wire = yuzu::shared::session_wire;
 using SteadyTime = std::chrono::steady_clock::time_point;
 
+constexpr std::string_view kStreamPrefix = "stream/";
+constexpr std::string_view kRetentionKey = "retention";
+
 std::atomic<SessionRouter*> g_session_router{nullptr};
 
 std::span<const std::byte> bytes_of(std::string_view s) {
     return std::as_bytes(std::span{s.data(), s.size()});
+}
+
+void crypto_random_bytes(std::uint8_t* out, std::size_t n) {
+#ifdef _WIN32
+    const auto status =
+        BCryptGenRandom(nullptr, out, static_cast<ULONG>(n), BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+    if (!BCRYPT_SUCCESS(status))
+        throw std::runtime_error("BCryptGenRandom failed");
+#else
+    if (RAND_bytes(out, static_cast<int>(n)) != 1)
+        throw std::runtime_error("RAND_bytes failed");
+#endif
+}
+
+SteadyTime system_steady() { return std::chrono::steady_clock::now(); }
+
+std::int64_t system_wall() {
+    return std::chrono::duration_cast<std::chrono::seconds>(
+               std::chrono::system_clock::now().time_since_epoch())
+        .count();
 }
 
 /// A call a helper was asked to run, until its Result arrives or the channel ends.
@@ -88,6 +131,79 @@ void failed_target(TargetReport& report, std::string error, std::string provenan
     report.provenance = std::move(provenance);
 }
 
+// ── What the bridge holds about surveys ──────────────────────────────────────
+
+/// What is running for one member of an open survey, and what waits for the store.
+struct MemberRun {
+    std::weak_ptr<Channel> channel; // never an owner: the reader thread must not own its channel
+    std::uint32_t run_id{0};
+    bool live{false};
+    bool cancel_sent{false};
+    std::optional<SteadyTime> stop_by; // told to stop: the channel is closed when this passes
+    std::optional<stream::StagedRun> staged;
+    struct Commit {
+        stream::Outcome outcome;
+        stream::StagedRun run;
+    };
+    std::optional<Commit> commit; // a final outcome the store has not yet taken
+    std::uint32_t commit_attempts{0};
+    std::int64_t commit_retry_at{0};
+};
+
+struct OpenRecord {
+    stream::Record rec;
+    std::vector<MemberRun> runs;
+    bool dirty{false}; // memory has what the store does not (a failed run's gap and backoff)
+};
+
+struct RunRef {
+    std::string stream_id;
+    std::size_t member{0};
+    std::uint32_t generation{0};
+};
+
+struct ClaimRetry {
+    std::string action;
+    std::uint32_t attempts{1};
+    SteadyTime retry_at{};
+};
+
+OpenRecord make_open(stream::Record rec) {
+    OpenRecord o;
+    o.runs.resize(rec.members.size());
+    o.rec = std::move(rec);
+    return o;
+}
+
+bool live_or_staged(const OpenRecord& o) {
+    return std::ranges::any_of(o.runs, [](const MemberRun& r) { return r.live || r.commit; });
+}
+
+std::vector<stream::MemberRuntime> runtime_of(const OpenRecord& o) {
+    std::vector<stream::MemberRuntime> out;
+    for (const auto& r : o.runs)
+        out.push_back({r.live, r.cancel_sent, r.commit.has_value()});
+    return out;
+}
+
+RouteReply store_unavailable_reply() {
+    return error_reply("stream store unavailable", YUZU_RESULT_STATUS_UNAVAILABLE,
+                       YUZU_RESULT_COMPLETENESS_PARTIAL, "bridge:store_unavailable");
+}
+
+RouteReply bad_request_reply(std::string_view message) {
+    return error_reply(message, YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL,
+                       "bridge:bad_request");
+}
+
+RouteReply ok_reply(std::vector<std::string> lines) {
+    return {0, std::move(lines), YUZU_RESULT_STATUS_OK, YUZU_RESULT_COMPLETENESS_FULL, {}};
+}
+
+SteadyTime after_seconds(SteadyTime from, std::int64_t seconds) {
+    return from + std::chrono::seconds{seconds};
+}
+
 } // namespace
 
 void set_session_router(SessionRouter* router) noexcept { g_session_router.store(router); }
@@ -95,6 +211,10 @@ void set_session_router(SessionRouter* router) noexcept { g_session_router.store
 SessionRouter* session_router() noexcept { return g_session_router.load(); }
 
 std::unique_ptr<SessionBackend> make_platform_session_backend() { return nullptr; }
+
+BridgeEnv system_bridge_env(ClaimRecorder record_claim) {
+    return {&system_steady, &system_wall, &crypto_random_bytes, std::move(record_claim)};
+}
 
 std::expected<std::string, FrameReadError> read_frame(HelperChannel& channel, SteadyTime until) {
     std::string frame(wire::kLengthBytes, '\0');
@@ -123,22 +243,45 @@ std::expected<std::string, FrameReadError> read_frame(HelperChannel& channel, St
 }
 
 struct SessionBridge::Impl {
-    Impl(std::unique_ptr<SessionBackend> b, IJournalStore& s, yuzu::MetricsRegistry& m, SteadyNow n)
-        : backend{std::move(b)}, store{s}, metrics{m}, now{n} {}
+    Impl(std::unique_ptr<SessionBackend> b, IJournalStore& s, yuzu::MetricsRegistry& m,
+         BridgeEnv e)
+        : backend{std::move(b)}, store{s}, metrics{m}, env{std::move(e)} {}
 
     const std::unique_ptr<SessionBackend> backend;
     IJournalStore& store;
     yuzu::MetricsRegistry& metrics;
-    const SteadyNow now;
+    const BridgeEnv env;
     std::string hello; // encoded once; empty when the plugin list cannot be sent
+    std::map<std::string, const YuzuPluginDescriptor*, std::less<>> descriptors;
 
-    std::mutex mu; // guards the four members below; taken before any Channel::mu
+    std::mutex mu; // guards the members below; taken before any Channel::mu
     std::condition_variable wake;
     std::map<std::uint32_t, std::shared_ptr<Channel>> channels; // by session id
     std::map<std::uint32_t, std::shared_ptr<std::timed_mutex>> session_locks;
     bool stopping{false};
     bool poked{false};
+    bool relist{false}; // the sessions may have changed: look at them again
     std::thread timer;
+    std::atomic<bool> halted{false}; // stop() has begun: stream actions fail at once
+
+    // Surveys: everything below is guarded by smu.
+    std::mutex smu;
+    std::condition_variable loaded_cv;
+    bool loaded{false};         // the stored surveys have been read
+    bool load_attempted{false}; // at least one try has ended
+    std::uint32_t load_attempts{0}; // failed tries in a row, for the backoff
+    std::uint64_t load_tries{0};    // tries that have ended
+    SteadyTime load_retry_at{};
+    stream::Index index;
+    std::map<std::string, OpenRecord> open;
+    std::set<std::string> deferred;
+    std::map<std::pair<const Channel*, std::uint32_t>, RunRef> by_run;
+    std::map<std::string, ClaimRetry> unresolved_claims;
+    SteadyTime next_purge{};
+    SteadyTime last_list{};
+    bool listed_once{false};
+
+    SteadyTime now() const { return env.steady(); }
 
     void count(BridgeEvent event, std::size_t n = 1) {
         const auto name = kBridgeEventNames[static_cast<std::size_t>(event)];
@@ -146,14 +289,16 @@ struct SessionBridge::Impl {
             .increment(static_cast<double>(n));
     }
 
-    void wake_timer() {
+    void wake_timer(bool sessions_may_have_changed = true) {
         {
             const std::lock_guard lock(mu);
             poked = true;
+            relist = relist || sessions_may_have_changed;
         }
         wake.notify_all();
     }
 
+    // ── Calls ──
     RouteReply call(const RouteRequest& request);
     TargetReport run_target(const SessionTarget& target, const CallContext& ctx) noexcept;
     std::shared_ptr<Channel> acquire(const SessionTarget& target, SteadyTime until,
@@ -162,9 +307,45 @@ struct SessionBridge::Impl {
     bool send_call(Channel& channel, std::uint32_t id, const CallContext& ctx,
                    TargetReport& report);
     void send_bounded(Channel& channel, std::uint32_t id, wire::Body body, SteadyTime until);
+    bool read_kv(std::string_view plugin, std::span<const char* const> keys,
+                 std::vector<wire::KeyValue>& out);
     void read_loop(Channel& channel) noexcept;
     void timer_loop();
+    void close_overdue_calls(SteadyTime& next);
+
+    // ── Surveys ──
+    RouteReply defer(const RouteRequest& request);
+    RouteReply result(const RouteRequest& request);
+    RouteReply cancel(const RouteRequest& request);
+    std::vector<std::string> replay_rows(std::string_view command_id, bool is_replay_stored);
+
+    bool await_loaded(std::unique_lock<std::mutex>& lock, SteadyTime until);
+    bool write_record_locked(const stream::Record& rec);
+    std::optional<stream::Record> read_record_locked(const std::string& id);
+    const stream::IndexEntry* find_entry_locked(const stream::Selector& sel) const;
+    stream::OpenSet refresh_open_locked(std::int64_t now_w);
+    bool try_load_locked(std::int64_t now_w, SteadyTime now_s);
+    void resolve_claim_locked(const std::string& command_id, const std::string& action,
+                              std::int64_t now_w, SteadyTime now_s);
+    void retry_claims_locked(std::int64_t now_w, SteadyTime now_s, SteadyTime& next);
+    void run_purge_locked(std::int64_t now_w);
+    void retry_commits_locked(std::int64_t now_w, SteadyTime& next);
+    void step_streams(bool relist_now, SteadyTime& next);
+    void start_member(const std::string& stream_id, const stream::Action& action);
+    void fail_start_locked(const std::string& stream_id, std::size_t member, std::string reason,
+                           std::int64_t now_w);
+    void close_overdue_runs(SteadyTime& next);
+    bool stream_row(const Channel& channel, std::uint32_t id, std::string_view text);
+    bool stream_end(const Channel& channel, std::uint32_t id, std::int32_t rc);
+    void stream_channel_closed(const Channel& channel);
+    void end_member_run_locked(OpenRecord& o, std::size_t member, std::int32_t rc, bool disconnect,
+                               std::int64_t now_w);
+    bool try_commit_locked(OpenRecord& o, std::size_t member, std::int64_t now_w);
+    void send_cancels(const std::vector<std::pair<std::shared_ptr<Channel>, std::uint32_t>>& to);
+    std::uint32_t allocate_id(Channel& channel);
 };
+
+// ── Calls ────────────────────────────────────────────────────────────────────
 
 RouteReply SessionBridge::Impl::call(const RouteRequest& request) {
     const SessionDeclarations decl = session_declarations(request.descriptor);
@@ -376,7 +557,7 @@ bool SessionBridge::Impl::exchange(Channel& channel, const CallContext& ctx, Tar
         lock.unlock();
         count(BridgeEvent::call_timeout);
         send_bounded(channel, id, wire::Cancel{}, now() + kHelperSendBound);
-        wake_timer();
+        wake_timer(false);
         report.outcome = TargetOutcome::timeout;
         report.provenance = "bridge:call_timeout";
         return true;
@@ -405,6 +586,23 @@ bool SessionBridge::Impl::exchange(Channel& channel, const CallContext& ctx, Tar
     return true;
 }
 
+/// The current values of a plugin's session storage keys, for a frame about to be sent. False when
+/// any read failed or a value is over its limit: a setting such as do-not-disturb must never be
+/// left out of a snapshot because it could not be read.
+bool SessionBridge::Impl::read_kv(std::string_view plugin, std::span<const char* const> keys,
+                                  std::vector<wire::KeyValue>& out) {
+    for (const char* key : keys) {
+        auto value = store.get_entry(plugin, key);
+        if (!value || (*value && (*value)->size() > wire::kMaxStorageValueBytes)) {
+            count(BridgeEvent::store_failed);
+            return false;
+        }
+        if (*value)
+            out.push_back({key, std::move(**value)});
+    }
+    return true;
+}
+
 /// Send the Call frame. True: an answer, or the end of the channel, will settle the call. False:
 /// nothing more will come and `report` says why.
 bool SessionBridge::Impl::send_call(Channel& channel, std::uint32_t id, const CallContext& ctx,
@@ -416,16 +614,9 @@ bool SessionBridge::Impl::send_call(Channel& channel, std::uint32_t id, const Ca
     }
     wire::Call call{ctx.plugin, ctx.action, 0, ctx.params, {}};
     // Read under the send mutex, so frames reach a helper in the order their values were read.
-    for (const char* key : ctx.storage_keys) {
-        auto value = store.get_entry(ctx.plugin, key);
-        if (!value || (*value && (*value)->size() > wire::kMaxStorageValueBytes)) {
-            // Never left out: a setting such as do-not-disturb must not be lost to a read error.
-            count(BridgeEvent::store_failed);
-            failed_target(report, "agent store unavailable", "bridge:store_unavailable");
-            return false;
-        }
-        if (*value)
-            call.kv.push_back({key, std::move(**value)});
+    if (!read_kv(ctx.plugin, ctx.storage_keys, call.kv)) {
+        failed_target(report, "agent store unavailable", "bridge:store_unavailable");
+        return false;
     }
     const SteadyTime at = now();
     if (at >= ctx.until) {
@@ -471,6 +662,21 @@ void SessionBridge::Impl::read_loop(Channel& channel) noexcept {
                 break;
             }
             auto frame = wire::decode_frame(bytes_of(*bytes));
+            if (frame) {
+                // A collector's rows and its end belong to the survey tables, not to a call.
+                if (const auto* row = std::get_if<wire::Row>(&frame->body)) {
+                    if (!stream_row(channel, frame->id, row->text))
+                        ++rejected;
+                    continue;
+                }
+                if (const auto* end = std::get_if<wire::StreamEnd>(&frame->body)) {
+                    if (!stream_end(channel, frame->id, end->rc)) {
+                        ++rejected;
+                        count(BridgeEvent::frame_rejected);
+                    }
+                    continue;
+                }
+            }
             const std::lock_guard lock(channel.mu);
             if (frame && std::holds_alternative<wire::HelperBye>(frame->body)) {
                 channel.idle_bye = true;
@@ -495,22 +701,25 @@ void SessionBridge::Impl::read_loop(Channel& channel) noexcept {
         spdlog::error("session bridge: reading from a helper failed");
     }
     channel.io->close();
-    const std::lock_guard lock(channel.mu);
-    channel.dead = true;
-    for (auto& [id, call] : channel.pending)
-        call->done = true;
-    channel.pending.clear();
-    channel.changed.notify_all();
+    {
+        const std::lock_guard lock(channel.mu);
+        channel.dead = true;
+        for (auto& [id, call] : channel.pending)
+            call->done = true;
+        channel.pending.clear();
+        channel.changed.notify_all();
+    }
+    try {
+        stream_channel_closed(channel); // not under channel.mu: it takes smu
+    } catch (...) { // NOLINT(bugprone-empty-catch) -- the stop grace and the window still end the runs
+    }
 }
 
-/// The bridge thread: closes the channel of a helper that ignored a stop for kStopGrace. It sleeps
-/// until the earliest such deadline, and without one until it is woken.
-void SessionBridge::Impl::timer_loop() {
-    std::unique_lock lock(mu);
-    while (!stopping) {
-        poked = false;
-        SteadyTime next = (SteadyTime::max)();
-        std::vector<std::shared_ptr<Channel>> overdue;
+/// Close the channel of a call that was told to stop and has not ended kStopGrace later.
+void SessionBridge::Impl::close_overdue_calls(SteadyTime& next) {
+    std::vector<std::shared_ptr<Channel>> overdue;
+    {
+        const std::lock_guard lock(mu);
         for (const auto& [session_id, channel] : channels) {
             const std::lock_guard channel_lock(channel->mu);
             bool late = false;
@@ -528,35 +737,905 @@ void SessionBridge::Impl::timer_loop() {
                 call->stop_by.reset(); // counted and closed once
             overdue.push_back(channel);
         }
-        if (!overdue.empty()) {
-            lock.unlock();
-            for (const auto& channel : overdue) {
-                // The daemon never relies on a helper to end itself.
-                count(BridgeEvent::stop_ignored);
-                channel->io->close();
-            }
-            overdue.clear();
-            lock.lock();
-            continue;
+    }
+    for (const auto& channel : overdue) {
+        // The daemon never relies on a helper to end itself.
+        count(BridgeEvent::stop_ignored);
+        channel->io->close();
+    }
+}
+
+/// The bridge thread. It sleeps until the earliest deadline of anything it must do (a stop grace, a
+/// backoff, a window's end, a retried write or claim, the next purge), or until it is woken, and has
+/// nothing to do when no survey is open and none of those is pending.
+void SessionBridge::Impl::timer_loop() {
+    std::unique_lock lock(mu);
+    while (!stopping) {
+        poked = false;
+        const bool relist_now = std::exchange(relist, false);
+        lock.unlock();
+        SteadyTime next = (SteadyTime::max)();
+        try {
+            close_overdue_calls(next);
+            close_overdue_runs(next);
+            step_streams(relist_now, next);
+        } catch (const std::exception& e) {
+            spdlog::error("session bridge: {}", e.what());
+            next = (std::min)(next, now() + std::chrono::seconds{stream::kBackoffBaseSeconds});
+        } catch (...) {
+            spdlog::error("session bridge: unexpected error");
+            next = (std::min)(next, now() + std::chrono::seconds{stream::kBackoffBaseSeconds});
         }
+        lock.lock();
+        if (stopping)
+            break;
         const auto woken = [this] { return stopping || poked; };
         if (next == (SteadyTime::max)())
             wake.wait(lock, woken);
         else
-            wake.wait_for(lock, next - now(), woken);
+            wake.wait_until(lock, next, woken);
     }
 }
 
-SessionBridge::SessionBridge(std::vector<ListedPlugin> plugins,
+// ── Surveys: the store ───────────────────────────────────────────────────────
+
+/// Wait, inside `until`, for the stored surveys to have been read. A stream action is a trigger: when
+/// they have not been, a new try is asked for and waited for (a try already running is waited for), so
+/// a store that is down answers at once instead of using up the action's time.
+bool SessionBridge::Impl::await_loaded(std::unique_lock<std::mutex>& lock, SteadyTime until) {
+    if (!loaded) {
+        const auto seen = load_tries;
+        load_retry_at = {};
+        lock.unlock();
+        wake_timer(false);
+        lock.lock();
+        const auto limit = std::chrono::steady_clock::now() + (until - now());
+        loaded_cv.wait_until(lock, limit, [this, seen] {
+            return loaded || halted.load() || load_tries != seen;
+        });
+    }
+    return loaded && !halted.load();
+}
+
+/// Write a record's stored form with ONE set(), and make the index follow. False: nothing changed.
+bool SessionBridge::Impl::write_record_locked(const stream::Record& rec) {
+    const std::string json = stream::record_to_json(rec);
+    if (!store.set(kBridgeKvNamespace, std::string{kStreamPrefix} + rec.id, json)) {
+        count(BridgeEvent::store_failed);
+        return false;
+    }
+    auto entry = stream::index_entry(rec, json.size());
+    if (const auto it = index.find(rec.id); it != index.end())
+        entry.loaded_at_start = it->second.loaded_at_start;
+    index.insert_or_assign(rec.id, std::move(entry));
+    return true;
+}
+
+/// The record as stored or as held open: the open copy has what the store has not been given yet.
+std::optional<stream::Record> SessionBridge::Impl::read_record_locked(const std::string& id) {
+    if (const auto it = open.find(id); it != open.end())
+        return it->second.rec;
+    const auto body = store.get_entry(kBridgeKvNamespace, std::string{kStreamPrefix} + id);
+    if (!body || !*body) {
+        count(BridgeEvent::store_failed);
+        return std::nullopt;
+    }
+    auto rec = stream::record_from_json(**body);
+    if (!rec) {
+        count(BridgeEvent::store_failed);
+        return std::nullopt;
+    }
+    return std::move(*rec);
+}
+
+const stream::IndexEntry* SessionBridge::Impl::find_entry_locked(const stream::Selector& sel) const {
+    if (!sel.stream_id.empty()) {
+        const auto it = index.find(sel.stream_id);
+        return it == index.end() ? nullptr : &it->second;
+    }
+    for (const auto& [id, entry] : index)
+        if (entry.command_id == sel.command_id)
+            return &entry;
+    return nullptr;
+}
+
+/// Apply the ONE open-set rule: bodies of records that left it are dropped, bodies of those that
+/// joined it are read, and a record that now has to wait for room is counted once.
+stream::OpenSet SessionBridge::Impl::refresh_open_locked(std::int64_t now_w) {
+    std::map<std::string, bool> open_now;
+    for (const auto& [id, o] : open)
+        open_now[id] = live_or_staged(o);
+    auto selected = stream::select_open(index, open_now, now_w);
+    const std::set<std::string> keep(selected.open.begin(), selected.open.end());
+    for (auto it = open.begin(); it != open.end();) {
+        if (keep.contains(it->first)) {
+            ++it;
+            continue;
+        }
+        if (it->second.dirty) // what only memory has is written once more, as the record is let go
+            (void)write_record_locked(it->second.rec);
+        it = open.erase(it);
+    }
+    std::erase_if(selected.open, [this](const std::string& id) {
+        if (open.contains(id))
+            return false;
+        auto rec = read_record_locked(id);
+        if (!rec)
+            return true; // not readable now: not open, and tried again at the next trigger
+        open.emplace(id, make_open(std::move(*rec)));
+        return false;
+    });
+    std::set<std::string> waiting;
+    for (const auto& d : selected.deferred)
+        waiting.insert(d.id);
+    for (const auto& id : waiting)
+        if (!deferred.contains(id))
+            count(BridgeEvent::reopen_deferred);
+    deferred = std::move(waiting);
+    return selected;
+}
+
+bool SessionBridge::Impl::try_load_locked(std::int64_t now_w, SteadyTime now_s) {
+    const auto keys = store.list_keys_sized(kBridgeKvNamespace, kStreamPrefix);
+    if (!keys) {
+        count(BridgeEvent::store_failed);
+        return false;
+    }
+    stream::Index fresh;
+    std::map<std::string, stream::Record> parsed;
+    for (const auto& k : *keys) {
+        const auto body = store.get_entry(kBridgeKvNamespace, k.key);
+        if (!body) {
+            count(BridgeEvent::store_failed);
+            return false;
+        }
+        if (!*body)
+            continue;
+        const std::string id = k.key.substr(kStreamPrefix.size());
+        auto rec = stream::record_from_json(**body);
+        stream::IndexEntry entry;
+        if (rec && rec->id == id) {
+            entry = stream::index_entry(*rec, static_cast<std::size_t>(k.bytes));
+            parsed.emplace(id, std::move(*rec));
+        } else {
+            // Kept, and never opened: only the purge deletes it.
+            count(BridgeEvent::store_failed);
+            entry.id = id;
+            entry.unreadable = true;
+            entry.stored_bytes = static_cast<std::size_t>(k.bytes);
+            entry.expires_at = stream::salvage_expires_at(**body).value_or(now_w);
+        }
+        entry.loaded_at_start = true;
+        fresh.insert_or_assign(id, std::move(entry));
+    }
+    index = std::move(fresh);
+    open.clear();
+    deferred.clear();
+    // Claims first, while every body is at hand: a crash may have left one in flight.
+    for (const auto& [id, rec] : parsed)
+        if (!rec.command_id.empty())
+            resolve_claim_locked(rec.command_id, rec.action, now_w, now_s);
+    const auto selected = stream::select_open(index, {}, now_w);
+    for (const auto& id : selected.open)
+        open.emplace(id, make_open(std::move(parsed.at(id))));
+    for (const auto& d : selected.deferred) {
+        deferred.insert(d.id);
+        count(BridgeEvent::reopen_deferred);
+    }
+    return true;
+}
+
+/// Record the answer a stream-owning command gave (handle rows, success) as its terminal outcome
+/// when a crash left its claim in flight. First write wins in the dedup store, so a claim that is
+/// already terminal is a Miss and stays as it is.
+void SessionBridge::Impl::resolve_claim_locked(const std::string& command_id,
+                                               const std::string& action, std::int64_t now_w,
+                                               SteadyTime now_s) {
+    if (!env.record_claim)
+        return;
+    auto frame = make_final_frame(command_id, action, 0);
+    frame.set_plugin_result_status(::yuzu::agent::v1::CommandResponse::PLUGIN_RESULT_OK);
+    frame.mutable_sent_at()->set_millis_epoch(now_w * 1000);
+    switch (env.record_claim(command_id, frame.SerializeAsString())) {
+    case RecordOutcome::Recorded:
+        count(BridgeEvent::claim_resolved);
+        unresolved_claims.erase(command_id);
+        break;
+    case RecordOutcome::Miss:
+        unresolved_claims.erase(command_id);
+        break;
+    case RecordOutcome::Error: {
+        // Not final: tried again on the backoff schedule, and a restart runs the whole pass again.
+        count(BridgeEvent::store_failed);
+        auto& retry = unresolved_claims[command_id];
+        retry.action = action;
+        retry.retry_at = after_seconds(now_s, stream::backoff_seconds(retry.attempts));
+        break;
+    }
+    }
+}
+
+void SessionBridge::Impl::retry_claims_locked(std::int64_t now_w, SteadyTime now_s,
+                                              SteadyTime& next) {
+    std::vector<std::pair<std::string, ClaimRetry>> due;
+    for (const auto& [command_id, retry] : unresolved_claims)
+        if (retry.retry_at <= now_s)
+            due.emplace_back(command_id, retry);
+    for (auto& [command_id, retry] : due) {
+        unresolved_claims[command_id].attempts = retry.attempts + 1;
+        resolve_claim_locked(command_id, retry.action, now_w, now_s);
+    }
+    for (const auto& [command_id, retry] : unresolved_claims)
+        next = (std::min)(next, retry.retry_at);
+}
+
+/// One clock-guarded purge pass (docs/clock-guarded-retention.md): nothing is deleted before the
+/// pass's clock reading has been stored, and any anomaly deletes nothing at all.
+void SessionBridge::Impl::run_purge_locked(std::int64_t now_w) {
+    stream::RetentionMeta meta;
+    const auto stored = store.get_entry(kBridgeKvNamespace, kRetentionKey);
+    if (!stored) {
+        count(BridgeEvent::store_failed);
+        return; // an unknown reading is never taken for "no reading"
+    }
+    if (*stored)
+        meta = stream::meta_from_json(**stored);
+    const auto plan = stream::plan_purge(now_w, meta, index);
+    if (!store.set(kBridgeKvNamespace, kRetentionKey, stream::meta_to_json(plan.meta))) {
+        count(BridgeEvent::store_failed);
+        return; // the reading must be stored before anything is deleted
+    }
+    if (plan.kind == stream::PurgePlan::Kind::decline) {
+        count(BridgeEvent::purge_declined);
+        spdlog::warn("session bridge: the purge of old surveys is held back (has_expired={} "
+                     "would_wipe={} big_step={} prev_unusable={} no_anchor={}); it goes ahead if "
+                     "the next pass finds the same",
+                     plan.facts.has_expired, plan.facts.would_wipe, plan.facts.big_step,
+                     plan.facts.prev_unusable, plan.facts.no_anchor);
+        return;
+    }
+    if (plan.ids.empty())
+        return;
+    std::vector<std::string> keys;
+    for (const auto& id : plan.ids)
+        keys.push_back(std::string{kStreamPrefix} + id);
+    if (store.del_keys(kBridgeKvNamespace, keys) != static_cast<int>(keys.size())) {
+        count(BridgeEvent::store_failed); // some stay; the next pass finds them again
+        return;
+    }
+    for (const auto& id : plan.ids) {
+        index.erase(id);
+        open.erase(id);
+        deferred.erase(id);
+    }
+}
+
+/// A final outcome the store has not taken is written again on the backoff schedule; the collector
+/// is not started again meanwhile and the result action reads pending.
+void SessionBridge::Impl::retry_commits_locked(std::int64_t now_w, SteadyTime& next) {
+    for (auto& [id, o] : open)
+        for (std::size_t i = 0; i < o.runs.size(); ++i) {
+            auto& run = o.runs[i];
+            if (!run.commit)
+                continue;
+            if (run.commit_retry_at <= now_w)
+                (void)try_commit_locked(o, i, now_w);
+            if (run.commit) // still waiting
+                next = (std::min)(next, after_seconds(now(), (std::max)(std::int64_t{1},
+                                                                         run.commit_retry_at - now_w)));
+        }
+}
+
+/// Write the member's final outcome with its rows and state in ONE set(). Else it stays staged.
+bool SessionBridge::Impl::try_commit_locked(OpenRecord& o, std::size_t member,
+                                            std::int64_t now_w) {
+    auto& run = o.runs[member];
+    stream::Record candidate = o.rec;
+    stream::StagedRun staged = run.commit->run;
+    if (!stream::commit_final(candidate.members[member], run.commit->outcome, std::move(staged),
+                              now_w)) {
+        // The member is no longer pending (cancelled meanwhile): the rows are dropped and counted.
+        count(BridgeEvent::row_dropped, run.commit->run.rows.size());
+        run.commit.reset();
+        return false;
+    }
+    if (write_record_locked(candidate)) {
+        o.rec = std::move(candidate);
+        o.dirty = false;
+        run.commit.reset();
+        run.commit_attempts = 0;
+        return true;
+    }
+    run.commit_retry_at = now_w + stream::backoff_seconds(++run.commit_attempts);
+    return false;
+}
+
+// ── Surveys: the frames of a running collector ───────────────────────────────
+
+bool SessionBridge::Impl::stream_row(const Channel& channel, std::uint32_t id,
+                                     std::string_view text) {
+    const std::lock_guard lock(smu);
+    const auto ref = by_run.find({&channel, id});
+    if (ref != by_run.end()) {
+        if (const auto it = open.find(ref->second.stream_id); it != open.end()) {
+            auto& run = it->second.runs[ref->second.member];
+            const auto& member = it->second.rec.members[ref->second.member];
+            if (run.live && run.staged && run.staged->generation == ref->second.generation &&
+                member.state == stream::MemberState::pending) {
+                if (const auto dropped = stream::accept_row(*run.staged, text); dropped != 0)
+                    count(BridgeEvent::row_dropped, dropped);
+                return true;
+            }
+        }
+    }
+    count(BridgeEvent::row_dropped); // no live collector, another generation, or after its end
+    return false;
+}
+
+bool SessionBridge::Impl::stream_end(const Channel& channel, std::uint32_t id, std::int32_t rc) {
+    {
+        const std::lock_guard lock(smu);
+        const auto ref = by_run.find({&channel, id});
+        if (ref == by_run.end())
+            return false;
+        const RunRef run_ref = ref->second;
+        by_run.erase(ref);
+        const auto it = open.find(run_ref.stream_id);
+        if (it == open.end() || !it->second.runs[run_ref.member].live ||
+            it->second.rec.members[run_ref.member].generation != run_ref.generation)
+            return false;
+        end_member_run_locked(it->second, run_ref.member, rc, false, env.wall());
+    }
+    wake_timer(true);
+    return true;
+}
+
+void SessionBridge::Impl::stream_channel_closed(const Channel& channel) {
+    {
+        const std::lock_guard lock(smu);
+        for (auto it = by_run.begin(); it != by_run.end();) {
+            if (it->first.first != &channel) {
+                ++it;
+                continue;
+            }
+            const RunRef ref = it->second;
+            it = by_run.erase(it);
+            if (const auto o = open.find(ref.stream_id); o != open.end() &&
+                                                         o->second.runs[ref.member].live)
+                end_member_run_locked(o->second, ref.member, 0, true, env.wall());
+        }
+    }
+    wake_timer(true);
+}
+
+/// A collector ended with `rc`, or its channel closed under it (`disconnect`).
+void SessionBridge::Impl::end_member_run_locked(OpenRecord& o, std::size_t member, std::int32_t rc,
+                                                bool disconnect, std::int64_t now_w) {
+    auto& run = o.runs[member];
+    stream::StagedRun staged = run.staged.value_or(stream::StagedRun{});
+    run.live = false;
+    run.cancel_sent = false;
+    run.stop_by.reset();
+    run.staged.reset();
+    run.channel.reset();
+    stream::Member& m = o.rec.members[member];
+    if (m.state != stream::MemberState::pending) {
+        // Not waiting for an answer any more (cancelled): ignored, and what it staged is dropped.
+        count(BridgeEvent::row_dropped, staged.rows.size());
+        return;
+    }
+    const stream::Outcome outcome =
+        disconnect ? stream::Outcome::retry : stream::outcome_of(wire::clamp_collect_rc(rc));
+    if (outcome == stream::Outcome::retry) {
+        stream::fail_run(m, staged, disconnect ? "disconnect" : "retry", now_w);
+        o.dirty = true;
+        return;
+    }
+    run.commit = MemberRun::Commit{outcome, std::move(staged)};
+    run.commit_attempts = 0;
+    (void)try_commit_locked(o, member, now_w);
+}
+
+/// Tell collectors to stop, and give each kStopGrace to end; the bridge thread closes the channel of
+/// one that does not. The Cancel is sent outside smu: it may wait on a pipe.
+void SessionBridge::Impl::send_cancels(
+    const std::vector<std::pair<std::shared_ptr<Channel>, std::uint32_t>>& to) {
+    for (const auto& [channel, run_id] : to)
+        send_bounded(*channel, run_id, wire::Cancel{}, now() + kHelperSendBound);
+}
+
+/// Close the channel of a collector that was told to stop and has not ended kStopGrace later.
+void SessionBridge::Impl::close_overdue_runs(SteadyTime& next) {
+    std::vector<std::shared_ptr<Channel>> overdue;
+    {
+        const std::lock_guard lock(smu);
+        const SteadyTime at = now();
+        for (auto& [id, o] : open)
+            for (auto& run : o.runs) {
+                if (!run.live || !run.stop_by)
+                    continue;
+                if (*run.stop_by > at) {
+                    next = (std::min)(next, *run.stop_by);
+                    continue;
+                }
+                run.stop_by.reset(); // counted and closed once
+                if (auto channel = run.channel.lock())
+                    overdue.push_back(std::move(channel));
+            }
+    }
+    count(BridgeEvent::stop_ignored, overdue.size()); // one per run that would not stop
+    for (const auto& channel : overdue)
+        channel->io->close(); // its reader ends every run on it as a disconnect
+}
+
+std::uint32_t SessionBridge::Impl::allocate_id(Channel& channel) {
+    const std::lock_guard lock(channel.mu);
+    return ++channel.last_id;
+}
+
+// ── Surveys: starting collectors ─────────────────────────────────────────────
+
+/// A start that did not get a form on its way: the gap, the backoff, nothing else.
+void SessionBridge::Impl::fail_start_locked(const std::string& stream_id, std::size_t member,
+                                            std::string reason, std::int64_t now_w) {
+    const auto it = open.find(stream_id);
+    if (it == open.end())
+        return;
+    stream::StagedRun none;
+    none.started_at = now_w;
+    stream::fail_run(it->second.rec.members[member], none, std::move(reason), now_w);
+    it->second.dirty = true;
+}
+
+/// Start the collector of one pending member. The delivery trail is written BEFORE anything is
+/// sent: when it cannot be, no form is shown and the start is tried again on the backoff schedule.
+void SessionBridge::Impl::start_member(const std::string& stream_id, const stream::Action& action) {
+    const std::int64_t now_w = env.wall();
+    std::string plugin, collector;
+    std::vector<wire::KeyValue> params;
+    std::int64_t expires_at = 0;
+    std::uint32_t generation = 0;
+    SessionTarget target;
+    const YuzuPluginDescriptor* descriptor = nullptr;
+    {
+        const std::lock_guard lock(smu);
+        const auto it = open.find(stream_id);
+        if (it == open.end() || halted.load())
+            return;
+        OpenRecord& o = it->second;
+        stream::Member& m = o.rec.members[action.member];
+        if (o.runs[action.member].live || o.runs[action.member].commit ||
+            m.state != stream::MemberState::pending || !stream::is_open_for_start(o.rec, now_w))
+            return; // it changed since the reducer looked
+        const auto known = descriptors.find(o.rec.plugin);
+        if (known == descriptors.end()) {
+            // The plugin is gone (or no longer has this collector): it stays pending, not spinning.
+            ++m.attempts;
+            m.next_attempt_at = now_w + stream::backoff_seconds(m.attempts);
+            return;
+        }
+        descriptor = known->second;
+        stream::Record candidate = o.rec;
+        stream::Member& cm = candidate.members[action.member];
+        if (!action.bind_sid.empty())
+            cm.user_sid = action.bind_sid; // bound at the first session seen for the account
+        stream::add_shown(cm, now_w);
+        if (!write_record_locked(candidate)) {
+            ++m.attempts; // fail closed: no form without its trail
+            m.next_attempt_at = now_w + stream::backoff_seconds(m.attempts);
+            return;
+        }
+        o.rec = std::move(candidate);
+        o.dirty = false;
+        target = {action.session_id, o.rec.members[action.member].account,
+                  o.rec.members[action.member].user_sid};
+        plugin = o.rec.plugin;
+        collector = o.rec.collector;
+        params = o.rec.params;
+        expires_at = o.rec.expires_at;
+        generation = o.rec.members[action.member].generation;
+    }
+
+    const SteadyTime until = now() + kStartBound;
+    TargetReport report;
+    const auto channel = acquire(target, until, report);
+    std::uint32_t run_id = 0;
+    bool sent = false;
+    if (channel) {
+        run_id = allocate_id(*channel);
+        {
+            // Registered BEFORE the frame goes out: the helper's first row may beat us back.
+            const std::lock_guard lock(smu);
+            const auto it = open.find(stream_id);
+            bool alive = false;
+            if (it != open.end()) {
+                const std::lock_guard channel_lock(channel->mu);
+                alive = !channel->dead && !channel->idle_bye;
+            }
+            if (it == open.end() ||
+                it->second.rec.members[action.member].state != stream::MemberState::pending ||
+                !stream::is_open_for_start(it->second.rec, env.wall()) || !alive) {
+                if (it != open.end() && !alive)
+                    fail_start_locked(stream_id, action.member, "start_failed", env.wall());
+                return; // cancelled, or the helper went, meanwhile
+            }
+            MemberRun& run = it->second.runs[action.member];
+            run.channel = channel;
+            run.run_id = run_id;
+            run.live = true;
+            run.cancel_sent = false;
+            run.stop_by.reset();
+            run.staged = stream::StagedRun{};
+            run.staged->generation = generation;
+            run.staged->started_at = env.wall();
+            by_run[{channel.get(), run_id}] = {stream_id, action.member, generation};
+        }
+        const std::unique_lock held(channel->send_mu, until - now());
+        if (held) {
+            // The snapshot is read and the frame sent under one hold of the send mutex.
+            wire::StreamStart start{plugin, collector, expires_at, params, {}};
+            const auto keys = session_declarations(descriptor).storage_keys;
+            // A read that fails starts nothing: do-not-disturb must never be skipped on an error.
+            if (read_kv(plugin, keys, start.kv))
+                if (const auto frame = wire::encode_frame({run_id, std::move(start)})) {
+                    const ChannelStatus status = channel->io->send(bytes_of(*frame), until);
+                    if (status == ChannelStatus::timeout)
+                        channel->io->close(); // a partly written frame leaves the pipe unusable
+                    sent = status == ChannelStatus::ok;
+                }
+        }
+    }
+    if (sent)
+        return;
+    // Not started: undo the registration, record the gap, wait out the backoff.
+    const std::lock_guard lock(smu);
+    if (channel)
+        by_run.erase({channel.get(), run_id});
+    if (const auto it = open.find(stream_id); it != open.end()) {
+        MemberRun& run = it->second.runs[action.member];
+        if (channel && run.live && run.run_id == run_id) {
+            run.live = false;
+            run.staged.reset();
+            run.channel.reset();
+        }
+        if (it->second.rec.members[action.member].state == stream::MemberState::pending &&
+            it->second.rec.members[action.member].generation == generation)
+            fail_start_locked(stream_id, action.member, "start_failed", env.wall());
+    }
+}
+
+/// One pass over everything the daemon itself has to do for surveys.
+void SessionBridge::Impl::step_streams(bool relist_now, SteadyTime& next) {
+    std::unique_lock sl(smu);
+    SteadyTime now_s = now();
+    std::int64_t now_w = env.wall();
+    if (halted.load())
+        return;
+    if (!loaded) {
+        if (now_s >= load_retry_at) {
+            if (try_load_locked(now_w, now_s)) {
+                loaded = true;
+                load_attempts = 0;
+            } else {
+                ++load_attempts;
+                load_retry_at = after_seconds(now_s, stream::backoff_seconds(load_attempts));
+            }
+            load_attempted = true;
+            ++load_tries;
+            loaded_cv.notify_all();
+        }
+        if (!loaded) {
+            next = (std::min)(next, load_retry_at);
+            return;
+        }
+    }
+
+    retry_claims_locked(now_w, now_s, next);
+    retry_commits_locked(now_w, next);
+    if (!index.empty() && now_s >= next_purge) {
+        run_purge_locked(now_w);
+        next_purge = now_s + kPurgeEvery;
+    }
+    if (!index.empty())
+        next = (std::min)(next, next_purge);
+    refresh_open_locked(now_w);
+
+    // The sessions: looked at when a trigger says they may have changed, and at least every five
+    // minutes while a member is waiting for one (a missed or absent session notification).
+    const auto waiting = [&] {
+        return std::ranges::any_of(open, [&](const auto& entry) {
+            return stream::wants_session(entry.second.rec, runtime_of(entry.second), now_w);
+        });
+    };
+    std::vector<stream::ActiveSession> sessions;
+    bool have_sessions = false;
+    if (waiting() && (relist_now || !listed_once ||
+                      now_s >= last_list + std::chrono::seconds{stream::kRelistSeconds})) {
+        sl.unlock();
+        const SessionListing listing = backend->list_sessions(now() + kStartBound);
+        sl.lock();
+        if (halted.load())
+            return;
+        listed_once = true;
+        last_list = now();
+        if (listing.state == ListingState::usable) {
+            have_sessions = true;
+            for (const auto& t : listing.targets)
+                sessions.push_back({t.session_id, t.account, t.user_sid});
+        }
+        now_s = now();
+        now_w = env.wall();
+        refresh_open_locked(now_w); // a call may have created or ended a survey meanwhile
+    }
+
+    std::vector<std::pair<std::string, stream::Action>> starts;
+    std::vector<std::pair<std::shared_ptr<Channel>, std::uint32_t>> cancels;
+    for (auto& [id, o] : open) {
+        for (auto& action : stream::reconcile(o.rec, runtime_of(o), have_sessions ? &sessions : nullptr,
+                                              now_w)) {
+            if (action.kind == stream::Action::Kind::start) {
+                starts.emplace_back(id, std::move(action));
+                continue;
+            }
+            MemberRun& run = o.runs[action.member];
+            run.cancel_sent = true;
+            run.stop_by = now_s + kStopGrace;
+            if (o.rec.cancelled_at == 0 && now_w >= o.rec.expires_at) {
+                stream::close_at_window_end(o.rec.members[action.member], now_w);
+                o.dirty = true;
+            }
+            if (auto channel = run.channel.lock())
+                cancels.emplace_back(std::move(channel), run.run_id);
+        }
+    }
+    sl.unlock();
+    send_cancels(cancels);
+    for (const auto& [id, action] : starts) {
+        if (halted.load())
+            return;
+        start_member(id, action);
+    }
+
+    sl.lock();
+    now_s = now();
+    now_w = env.wall();
+    for (const auto& [id, o] : open) {
+        if (const auto at = stream::next_wake(o.rec, runtime_of(o), now_w))
+            next = (std::min)(next, after_seconds(now_s, (std::max)(std::int64_t{1}, *at - now_w)));
+        for (const auto& run : o.runs)
+            if (run.live && run.stop_by)
+                next = (std::min)(next, *run.stop_by);
+    }
+    if (waiting())
+        next = (std::min)(next, last_list + std::chrono::seconds{stream::kRelistSeconds});
+    // A start that did not get a form on its way leaves a backoff in the record; and a body that
+    // could not be read is tried again soon.
+    for (const auto& [id, entry] : index)
+        if (!entry.unreadable && !open.contains(id) && stream::is_candidate(entry, false, now_w) &&
+            !deferred.contains(id))
+            next = (std::min)(next, after_seconds(now_s, stream::kBackoffBaseSeconds));
+}
+
+// ── Surveys: the actions ─────────────────────────────────────────────────────
+
+RouteReply SessionBridge::Impl::defer(const RouteRequest& request) {
+    const SessionDeclarations decl = session_declarations(request.descriptor);
+    const YuzuSessionAction* flagged = find_session_action(decl, request.action, kHostSessionOs);
+    const YuzuSessionCollector* collector = nullptr;
+    if (flagged != nullptr && flagged->deferred_collector != nullptr)
+        for (const auto& c : decl.collectors)
+            if ((c.os_mask & kHostSessionOs) != 0 &&
+                std::string_view{c.name} == flagged->deferred_collector)
+                collector = &c;
+    if (collector == nullptr)
+        return bad_request_reply("answer_window_minutes is not accepted by this action");
+
+    std::string_view session_user, window;
+    std::vector<wire::KeyValue> params;
+    std::size_t param_bytes = 0;
+    for (const YuzuParam& p : request.params) {
+        if (p.key == nullptr)
+            continue;
+        const std::string_view key{p.key};
+        const std::string_view value{p.value ? p.value : ""};
+        if (key == kParamSessionUser) {
+            session_user = value;
+        } else if (key == kParamAnswerWindow) {
+            window = value;
+        } else {
+            params.push_back({std::string{key}, std::string{value}});
+            param_bytes += key.size() + value.size();
+        }
+    }
+    const auto minutes = stream::parse_window_minutes(window);
+    if (!minutes)
+        return bad_request_reply("answer_window_minutes must be a whole number of minutes from 1 "
+                                 "to 1440");
+    if (param_bytes > stream::kMaxParamsBytes || params.size() > wire::kMaxParams)
+        return bad_request_reply("the parameters are over the 16 KiB limit");
+
+    const SteadyTime until = now() + kDeferBound;
+    const std::string command_id{request.origin_command_id};
+    // Under smu. A record with this command id: its handle again, and nothing new.
+    const auto existing = [&]() -> std::optional<RouteReply> {
+        if (command_id.empty())
+            return std::nullopt;
+        const auto* entry = find_entry_locked({"", command_id});
+        if (entry == nullptr)
+            return std::nullopt;
+        const auto rec = read_record_locked(entry->id);
+        return rec ? ok_reply(stream::handle_rows(*rec)) : store_unavailable_reply();
+    };
+    {
+        std::unique_lock lock(smu);
+        if (!await_loaded(lock, until))
+            return store_unavailable_reply();
+        if (const auto again = existing())
+            return *again;
+    }
+
+    const SessionListing listing = backend->list_sessions(until);
+    if (listing.state == ListingState::unavailable)
+        return not_reachable_reply(now() >= until ? "bridge:list_timeout"
+                                                  : "bridge:sessions_unavailable");
+    if (listing.state == ListingState::too_many)
+        return error_reply("too many sessions (limit 32)", YUZU_RESULT_STATUS_CONSTRAINED,
+                           YUZU_RESULT_COMPLETENESS_PARTIAL, "bridge:too_many_sessions");
+    auto members = stream::plan_audience(listing.targets, session_user);
+    if (!members)
+        return error_reply(members.error(), YUZU_RESULT_STATUS_CONSTRAINED,
+                           YUZU_RESULT_COMPLETENESS_PARTIAL, "bridge:too_many_sessions");
+    if (members->empty())
+        return not_reachable_reply("bridge:no_session");
+
+    std::uint8_t random[16];
+    try {
+        env.random(random, sizeof random);
+    } catch (const std::exception& e) {
+        spdlog::error("session bridge: no random bytes for a stream id: {}", e.what());
+        return error_reply("could not create a stream id", YUZU_RESULT_STATUS_UNAVAILABLE,
+                           YUZU_RESULT_COMPLETENESS_PARTIAL, "bridge:error");
+    }
+    const std::int64_t now_w = env.wall();
+    auto rec = stream::make_record(stream::stream_id_from(random), command_id, request.descriptor->name,
+                                   request.action, collector->name, std::move(params),
+                                   std::move(*members), now_w, *minutes);
+    const std::string json = stream::record_to_json(rec);
+    if (json.size() > stream::kFirstRecordMax)
+        return bad_request_reply("the survey is over the 64 KiB limit");
+
+    std::unique_lock lock(smu);
+    if (!await_loaded(lock, until))
+        return store_unavailable_reply();
+    if (const auto again = existing())
+        return *again;
+    const auto open_set = refresh_open_locked(now_w);
+    if (const auto refusal = stream::admit(index, open_set, json.size(), rec.members.size())) {
+        count(BridgeEvent::admission_refused);
+        return error_reply(*refusal, YUZU_RESULT_STATUS_CONSTRAINED,
+                           YUZU_RESULT_COMPLETENESS_PARTIAL, "bridge:store_full");
+    }
+    // ONE set(): nothing is kept, and no collector started, unless it lands.
+    if (!write_record_locked(rec))
+        return store_unavailable_reply();
+    auto lines = stream::handle_rows(rec);
+    open.emplace(rec.id, make_open(std::move(rec)));
+    lock.unlock();
+    wake_timer(true); // collectors start only after the answer is in hand
+    return ok_reply(std::move(lines));
+}
+
+RouteReply SessionBridge::Impl::result(const RouteRequest& request) {
+    const auto sel = stream::parse_selector(request.params);
+    if (!sel)
+        return bad_request_reply("give stream_id or survey_command_id");
+    std::unique_lock lock(smu);
+    if (!await_loaded(lock, now() + kStoreWait))
+        return store_unavailable_reply();
+    const auto* entry = find_entry_locked(*sel);
+    if (entry == nullptr) {
+        std::vector<std::string> lines;
+        if (!sel->stream_id.empty())
+            lines.push_back("stream_id|" + sel->stream_id);
+        lines.emplace_back("state|not_found");
+        return ok_reply(std::move(lines));
+    }
+    const std::string id = entry->id;
+    const auto rec = read_record_locked(id);
+    if (!rec)
+        return store_unavailable_reply();
+    return stream::render_result(*rec, deferred.contains(id) && !open.contains(id), env.wall());
+}
+
+RouteReply SessionBridge::Impl::cancel(const RouteRequest& request) {
+    const auto sel = stream::parse_selector(request.params);
+    if (!sel)
+        return bad_request_reply("give stream_id or survey_command_id");
+    std::vector<std::pair<std::shared_ptr<Channel>, std::uint32_t>> to_stop;
+    RouteReply reply;
+    {
+        std::unique_lock lock(smu);
+        if (!await_loaded(lock, now() + kStoreWait))
+            return store_unavailable_reply();
+        const auto* entry = find_entry_locked(*sel);
+        if (entry == nullptr) {
+            std::vector<std::string> lines;
+            if (!sel->stream_id.empty())
+                lines.push_back("stream_id|" + sel->stream_id);
+            lines.emplace_back("state|not_found");
+            return ok_reply(std::move(lines));
+        }
+        const std::string id = entry->id;
+        const auto rec = read_record_locked(id);
+        if (!rec)
+            return store_unavailable_reply();
+        const std::int64_t now_w = env.wall();
+        stream::Record candidate = *rec;
+        const std::size_t cancelled = stream::cancel_record(candidate, now_w);
+        if (cancelled == 0) { // complete, expired or already cancelled: nothing changes
+            return ok_reply({"stream_id|" + id,
+                             "state|" + std::string{stream::name_of(stream::state_of(*rec, now_w))},
+                             "cancelled_members|0"});
+        }
+        // ONE set(): on a failure memory is unchanged and the collectors keep running.
+        if (!write_record_locked(candidate))
+            return store_unavailable_reply();
+        if (const auto it = open.find(id); it != open.end()) {
+            OpenRecord& o = it->second;
+            o.rec = std::move(candidate);
+            o.dirty = false;
+            for (std::size_t i = 0; i < o.runs.size(); ++i) {
+                MemberRun& run = o.runs[i];
+                if (run.commit) { // its outcome is never to be stored now: the rows are dropped
+                    count(BridgeEvent::row_dropped, run.commit->run.rows.size());
+                    run.commit.reset();
+                }
+                if (run.live && !run.cancel_sent) {
+                    run.cancel_sent = true;
+                    run.stop_by = now() + kStopGrace;
+                    if (auto channel = run.channel.lock())
+                        to_stop.emplace_back(std::move(channel), run.run_id);
+                }
+            }
+        }
+        count(BridgeEvent::stream_cancelled);
+        reply = ok_reply({"stream_id|" + id, "state|cancelled",
+                          "cancelled_members|" + std::to_string(cancelled)});
+    }
+    send_cancels(to_stop);
+    wake_timer(false);
+    return reply;
+}
+
+std::vector<std::string> SessionBridge::Impl::replay_rows(std::string_view command_id,
+                                                          bool is_replay_stored) {
+    if (command_id.empty())
+        return {};
+    const std::lock_guard lock(smu);
+    if (!loaded)
+        return {};
+    const auto* entry = find_entry_locked({"", std::string{command_id}});
+    // A duplicate still in flight, of a stream made in this process, is answered by the original.
+    if (entry == nullptr || (!is_replay_stored && !entry->loaded_at_start))
+        return {};
+    const auto rec = read_record_locked(entry->id);
+    return rec ? stream::handle_rows(*rec) : std::vector<std::string>{};
+}
+
+// ── The bridge ───────────────────────────────────────────────────────────────
+
+SessionBridge::SessionBridge(std::vector<BridgePlugin> plugins,
                              std::unique_ptr<SessionBackend> backend, IJournalStore& store,
-                             yuzu::MetricsRegistry& metrics, SteadyNow now)
-    : impl_{std::make_unique<Impl>(std::move(backend), store, metrics, now)} {
+                             yuzu::MetricsRegistry& metrics, BridgeEnv env)
+    : impl_{std::make_unique<Impl>(std::move(backend), store, metrics, std::move(env))} {
     for (const auto name : kBridgeEventNames) // every series exists from the start, at zero
         metrics.counter(std::string{kBridgeEventsMetric}, {{"event", std::string{name}}});
     wire::Hello hello{wire::kProtocolVersion, static_cast<std::uint32_t>(kHelperIdle.count()), {}};
     for (const auto& plugin : plugins) {
-        const std::u8string path = plugin.path.u8string();
-        hello.plugins.push_back({std::string{path.begin(), path.end()}, plugin.sha256});
+        const std::u8string path = plugin.file.path.u8string();
+        hello.plugins.push_back({std::string{path.begin(), path.end()}, plugin.file.sha256});
+        if (plugin.descriptor != nullptr)
+            impl_->descriptors.emplace(plugin.descriptor->name, plugin.descriptor);
     }
     if (auto frame = wire::encode_frame({0, std::move(hello)}))
         impl_->hello = std::move(*frame);
@@ -565,14 +1644,45 @@ SessionBridge::SessionBridge(std::vector<ListedPlugin> plugins,
                       "actions will not be reachable",
                       plugins.size());
     impl_->timer = std::thread([impl = impl_.get()] { impl->timer_loop(); });
+    // The stored surveys are read on the bridge thread; the command stream is not opened before
+    // their claims have been looked at (bounded: a slow store does not hold the agent back).
+    std::unique_lock lock(impl_->smu);
+    impl_->loaded_cv.wait_for(lock, kStoreWait, [this] { return impl_->load_attempted; });
 }
 
 SessionBridge::~SessionBridge() { stop(); }
 
 RouteReply SessionBridge::route(const RouteRequest& request) {
-    if (request.kind != RouteKind::session_call)
-        return not_reachable_reply("bridge:streams_unavailable");
-    return impl_->call(request);
+    try {
+        if (impl_->halted.load() && request.kind != RouteKind::session_call)
+            return not_reachable_reply("bridge:stopped");
+        switch (request.kind) {
+        case RouteKind::session_call:
+            return impl_->call(request);
+        case RouteKind::session_defer:
+            return impl_->defer(request);
+        case RouteKind::stream_result:
+            return impl_->result(request);
+        case RouteKind::stream_cancel:
+            return impl_->cancel(request);
+        default:
+            return not_reachable_reply("bridge:bad_route");
+        }
+    } catch (const std::exception& e) {
+        spdlog::error("session bridge: {}", e.what());
+        return error_reply("bridge error", YUZU_RESULT_STATUS_UNAVAILABLE,
+                           YUZU_RESULT_COMPLETENESS_PARTIAL, "bridge:error");
+    }
+}
+
+std::vector<std::string> SessionBridge::replay_rows(std::string_view command_id,
+                                                    bool is_replay_stored) {
+    try {
+        return impl_->replay_rows(command_id, is_replay_stored);
+    } catch (const std::exception& e) {
+        spdlog::error("session bridge: {}", e.what());
+        return {};
+    }
 }
 
 void SessionBridge::stop() noexcept {
@@ -586,6 +1696,11 @@ void SessionBridge::stop() noexcept {
         impl_->stopping = true;
         open.swap(impl_->channels);
     }
+    impl_->halted = true;
+    {
+        const std::lock_guard lock(impl_->smu); // a stream action waiting for the store
+    }
+    impl_->loaded_cv.notify_all();
     impl_->wake.notify_all();
     if (impl_->timer.joinable())
         impl_->timer.join();
@@ -608,7 +1723,7 @@ void SessionBridge::poke() noexcept {
             channel->changed.notify_all();
         }
     }
-    impl_->wake_timer();
+    impl_->wake_timer(true);
 }
 
 } // namespace yuzu::agent

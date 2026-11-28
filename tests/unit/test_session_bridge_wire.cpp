@@ -71,7 +71,7 @@ std::string raw_frame(std::uint8_t type, const std::string& fields) {
 const std::string kSha(64, 'a');
 
 const std::vector<std::string> kReserved{"user",  "session",    "stream_id",
-                                         "state", "expires_at", "gap"};
+                                         "state", "expires_at", "gap", "trail"};
 
 /// Every key the SERVER would read from `rows`, under both of its row splits.
 std::vector<std::string> server_keys(const std::vector<std::string>& rows) {
@@ -244,9 +244,10 @@ TEST_CASE("session wire: helper codes are clamped", "[session_bridge][wire]") {
 
 TEST_CASE("session wire: a helper cannot write a daemon-only row", "[session_bridge][wire]") {
     const auto out = wire::sanitize_output(
-        "user|x\nsession|1\nstream_id|a\nstate|done\nexpires_at|1\ngap|x\nresponse|ok\n\n");
+        "user|x\nsession|1\nstream_id|a\nstate|done\nexpires_at|1\ngap|x\ntrail|x\n"
+        "response|ok\n\n");
     CHECK(out.lines == std::vector<std::string>{"response|ok"});
-    CHECK(out.dropped == 6);
+    CHECK(out.dropped == 7);
 }
 
 TEST_CASE("session wire: rows are reduced to the server's form before the key check",

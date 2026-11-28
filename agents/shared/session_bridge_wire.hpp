@@ -70,6 +70,7 @@ struct PluginFile {
 struct KeyValue {
     std::string key;
     std::string value;
+    friend bool operator==(const KeyValue&, const KeyValue&) = default;
 };
 
 // Daemon to helper.
@@ -421,7 +422,7 @@ struct SanitizedRows {
         key.push_back(u >= 'A' && u <= 'Z' ? static_cast<char>(u - 'A' + 'a') : raw[i]);
     }
     return !key.empty() && key != "user" && key != "session" && key != "stream_id" &&
-           key != "state" && key != "expires_at" && key != "gap";
+           key != "state" && key != "expires_at" && key != "gap" && key != "trail";
 }
 
 /// Reduce a helper's output to rows in the server's own row form, and only then check each key: a

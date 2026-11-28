@@ -86,8 +86,23 @@ public:
         return sz;
     }
 
-    [[nodiscard]] std::expected<std::vector<yuzu::agent::KvKeySize>, yuzu::agent::KvStoreError>
-    list_keys_sized(std::string_view plugin, std::string_view prefix) override {
+    using ListResult = std::expected<std::vector<yuzu::agent::KvKeySize>, yuzu::agent::KvStoreError>;
+
+    /// Test knobs, off by default; set them before the store is shared between threads. Each is
+    /// asked first, outside the store's lock; an engaged answer is returned in place of the real
+    /// one and, for a write, nothing is stored.
+    std::function<std::optional<ListResult>(std::string_view plugin, std::string_view prefix)>
+        on_list_keys;
+    std::function<std::optional<bool>(std::string_view plugin, std::string_view key)> on_set;
+    /// Called after a write that landed, outside the store's lock, so a test can wait for it.
+    std::function<void(std::string_view plugin, std::string_view key)> after_set;
+    std::function<std::optional<int>(std::string_view plugin)> on_del_keys;
+
+    [[nodiscard]] ListResult list_keys_sized(std::string_view plugin,
+                                             std::string_view prefix) override {
+        if (on_list_keys)
+            if (auto answer = on_list_keys(plugin, prefix))
+                return std::move(*answer);
         auto lock = acquire();
         std::vector<yuzu::agent::KvKeySize> out;
         const auto it = plugins_.find(std::string(plugin));
@@ -163,6 +178,9 @@ public:
 
     [[nodiscard]] int del_keys(std::string_view plugin,
                                const std::vector<std::string>& keys) override {
+        if (on_del_keys)
+            if (const auto answer = on_del_keys(plugin))
+                return *answer;
         auto lock = acquire();
         const auto it = plugins_.find(std::string(plugin));
         if (it == plugins_.end())
@@ -174,8 +192,16 @@ public:
     }
 
     bool set(std::string_view plugin, std::string_view key, std::string_view value) override {
-        auto lock = acquire();
-        plugins_[std::string(plugin)][std::string(key)] = std::string(value);
+        if (on_set)
+            if (const auto answer = on_set(plugin, key))
+                if (!*answer)
+                    return false;
+        {
+            auto lock = acquire();
+            plugins_[std::string(plugin)][std::string(key)] = std::string(value);
+        }
+        if (after_set)
+            after_set(plugin, key);
         return true;
     }
 

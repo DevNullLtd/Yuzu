@@ -6,6 +6,7 @@
 
 #include "session_bridge_route.hpp"
 
+#include <yuzu/agent/command_dedup_store.hpp> // RecordOutcome
 #include <yuzu/agent/kv_store.hpp>
 #include <yuzu/agent/plugin_loader.hpp>
 #include <yuzu/metrics.hpp>
@@ -15,6 +16,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -30,6 +32,10 @@ inline constexpr std::chrono::seconds kHelperIdle{60};   ///< an idle helper exi
 inline constexpr std::chrono::seconds kHelloTimeout{10}; ///< for the HelloAck, inside the deadline
 inline constexpr std::chrono::seconds kStopGrace{10};    ///< a run told to stop must end within it
 inline constexpr std::chrono::seconds kHelperSendBound{1}; ///< for a Cancel, or all the Byes
+inline constexpr std::chrono::seconds kStartBound{15};     ///< to start a helper for a collector
+inline constexpr std::chrono::seconds kStoreWait{10};      ///< a stream action waits this for the store
+inline constexpr std::chrono::seconds kDeferBound{30};     ///< to set up a survey
+inline constexpr std::chrono::seconds kPurgeEvery{3600};   ///< steady time between purge passes
 inline constexpr std::size_t kMaxCallsPerHelper = 4;
 inline constexpr std::size_t kMaxRejectedFrames = 256; ///< one more closes the channel
 
@@ -126,18 +132,48 @@ YUZU_EXPORT void set_session_router(SessionRouter* router) noexcept;
 /// This platform's backend, or null when it has none.
 [[nodiscard]] std::unique_ptr<SessionBackend> make_platform_session_backend();
 
+/// Resolves the durable claim of a command in the agent's command dedup store, with the serialised
+/// terminal frame it should replay. Empty when there is no dedup store.
+using ClaimRecorder =
+    std::function<RecordOutcome(std::string_view command_id, std::string_view response)>;
+
+/// The clocks and the random source of the bridge, and its one reach into the dedup store, all
+/// injected so a test can move time and script a store.
+struct BridgeEnv {
+    std::chrono::steady_clock::time_point (*steady)();
+    std::int64_t (*wall)();                           ///< seconds since the Unix epoch
+    void (*random)(std::uint8_t* out, std::size_t n); ///< the OS CSPRNG; throws when it cannot
+    ClaimRecorder record_claim;
+};
+
+/// The real clocks and the OS CSPRNG.
+[[nodiscard]] YUZU_EXPORT BridgeEnv system_bridge_env(ClaimRecorder record_claim);
+
+/// A plugin file a helper may load, and the descriptor of the copy the daemon has loaded (kept to
+/// find a collector's storage keys when a stored survey is started again after a restart).
+struct BridgePlugin {
+    ListedPlugin file;
+    const YuzuPluginDescriptor* descriptor{nullptr};
+};
+
 class YUZU_EXPORT SessionBridge final : public SessionRouter {
 public:
-    using SteadyNow = std::chrono::steady_clock::time_point (*)();
-
-    /// `plugins` are the files a helper may load. `store` and `metrics` must outlive the bridge.
-    SessionBridge(std::vector<ListedPlugin> plugins, std::unique_ptr<SessionBackend> backend,
-                  IJournalStore& store, yuzu::MetricsRegistry& metrics, SteadyNow now);
+    /// `store` and `metrics` must outlive the bridge, and so must the descriptors in `plugins`.
+    /// Returns once the stored surveys have been read (or after kStoreWait): a command redelivered
+    /// after a crash finds its claim already resolved.
+    SessionBridge(std::vector<BridgePlugin> plugins, std::unique_ptr<SessionBackend> backend,
+                  IJournalStore& store, yuzu::MetricsRegistry& metrics, BridgeEnv env);
     ~SessionBridge() override;
     SessionBridge(const SessionBridge&) = delete;
     SessionBridge& operator=(const SessionBridge&) = delete;
 
     [[nodiscard]] RouteReply route(const RouteRequest& request) override;
+
+    /// The answer a survey command gave when it created its stream, for a delivery of the same
+    /// command id that has no answer of its own: the stored terminal replay (`is_replay_stored`),
+    /// or a claim a crash left in flight on a record loaded at start. Empty otherwise.
+    [[nodiscard]] std::vector<std::string> replay_rows(std::string_view command_id,
+                                                       bool is_replay_stored);
 
     /// Say goodbye to every helper, close the channels, fail the pending calls and join the
     /// bridge's threads; clears the process router if it is this bridge. Safe to call again. A

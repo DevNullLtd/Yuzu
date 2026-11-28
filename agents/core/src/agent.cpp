@@ -4076,7 +4076,21 @@ public:
                                                  "answering RUNNING",
                                                  cmd.command_id());
                             }
+                            // A command that created a stream answered with handle rows that never
+                            // reach the dedup store: say them again, in ONE frame, before the
+                            // terminal answer.
+                            std::string handle_rows;
+                            if (session_bridge_)
+                                for (const auto& row : session_bridge_->replay_rows(
+                                         cmd.command_id(),
+                                         decision.action == DedupAction::ReplayStored))
+                                    handle_rows += (handle_rows.empty() ? "" : "\n") + row;
                             std::lock_guard lock(stream_write_mu_);
+                            if (!handle_rows.empty())
+                                stream->Write(yuzu::agent::make_output_frame(
+                                                  cmd.command_id(), cmd.action(),
+                                                  std::move(handle_rows)),
+                                              grpc::WriteOptions());
                             stream->Write(dup_resp, grpc::WriteOptions());
                             continue;
                         }
@@ -5171,13 +5185,23 @@ private:
                 spdlog::warn("session bridge not started: the agent KV store is unavailable");
                 return;
             }
-            std::vector<ListedPlugin> listed;
+            std::vector<BridgePlugin> listed;
             for (const auto& handle : plugins_)
                 if (!handle.sha256().empty()) // declares a session entry for this OS
-                    listed.push_back({handle.source_path(), std::string{handle.sha256()}});
+                    listed.push_back({{handle.source_path(), std::string{handle.sha256()}},
+                                      handle.descriptor()});
+            // The bridge's one reach into the dedup store: it resolves the claim a crash left on a
+            // stream-owning command. It runs only on the bridge thread, which stop() joins before
+            // the store is destroyed (stop_session_bridge() is called on every exit path).
+            ClaimRecorder recorder;
+            if (command_dedup_)
+                recorder = [store = command_dedup_.get()](std::string_view command_id,
+                                                          std::string_view response) {
+                    return store->record_terminal(command_id, response);
+                };
             session_bridge_ = std::make_unique<SessionBridge>(
                 std::move(listed), std::move(backend), *kv_store_, metrics_,
-                +[] { return std::chrono::steady_clock::now(); });
+                system_bridge_env(std::move(recorder)));
             set_session_router(session_bridge_.get());
         } catch (const std::exception& e) {
             spdlog::error("session bridge not started: {}", e.what());

@@ -172,6 +172,15 @@ session_fixture_plugin = shared_library(
   dependencies: [yuzu_sdk_dep, yuzu_agent_core_dep],
   install: false,
 )
+# A second session plugin the helper tests stage beside the first and never list: its static
+# initialiser sets an environment variable, so a load shows.
+unlisted_fixture_plugin = shared_library(
+  'unlisted_fixture_plugin',
+  files('fixtures/abi5/unlisted_fixture_plugin.cpp'),
+  name_prefix: '',
+  dependencies: [yuzu_sdk_dep, yuzu_agent_core_dep],
+  install: false,
+)
 session_invalid_fixture_plugin = shared_library(
   'session_invalid_fixture_plugin',
   files('fixtures/abi5/session_fixture_plugin.cpp'),
@@ -445,6 +454,8 @@ agent_test_exe = executable(
     'unit/test_session_bridge_wire.cpp',   # user-session bridge: frame codec, helper-row checks against the server's parser, payload budgets
     'unit/test_session_bridge_route.cpp',  # user-session bridge: pure declaration, routing, targeting and aggregation decisions
     'unit/test_session_bridge.cpp',        # user-session bridge: the daemon side over a scripted backend and pipe (no process, pipe or file)
+    'unit/test_session_stream_state.cpp',  # user-session bridge: surveys, the pure reducer, budgets, admission, purge and rendering
+    'unit/test_session_helper.cpp',        # user-session bridge: the helper loop over an in-memory channel with the real fixture plugins
     'unit/test_hardware_disks_macos.cpp',
     'unit/test_certificates_macos.cpp',  # A-1.11 (INT-2 handoff): existed unregistered on the branch;
                                           # macos_console_user.hpp already reachable via the agents/shared
@@ -1002,6 +1013,7 @@ agent_test_exe = executable(
                 session_fixture_plugin,
                 session_invalid_fixture_plugin,
                 software_actions_plugin_lib,
+                unlisted_fixture_plugin,
                 users_plugin_lib,
                 wifi_plugin_lib,
                 power_health_plugin_lib,
@@ -1336,7 +1348,7 @@ agent_shard_specs = {
 # firewall_plugin_lib (agents/plugins/firewall/meson.build): the [firewall_quarantine]
 # action-boundary cases load the real plugin by path and FAIL when it is missing under
 # `meson test`, so the shards must build it first.
-agent_shard_deps = [reserved_name_fixture_plugin, invalid_name_fixture_plugin, retired_name_fixture_plugin, abi3_fixture_plugin, abi4_declared_fixture_plugin, abi4_frozen_fixture_plugin, session_fixture_plugin, session_invalid_fixture_plugin, firewall_plugin_lib]
+agent_shard_deps = [reserved_name_fixture_plugin, invalid_name_fixture_plugin, retired_name_fixture_plugin, abi3_fixture_plugin, abi4_declared_fixture_plugin, abi4_frozen_fixture_plugin, session_fixture_plugin, session_invalid_fixture_plugin, unlisted_fixture_plugin, firewall_plugin_lib]
 # Per-shard meson timeouts. Only shard C is raised (#7135); A and B keep the old single
 # entry's 240s, because only C was measured to need more.
 #
