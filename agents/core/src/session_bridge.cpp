@@ -52,7 +52,7 @@ using SteadyTime = std::chrono::steady_clock::time_point;
 constexpr std::string_view kStreamPrefix = "stream/";
 constexpr std::string_view kRetentionKey = "retention";
 
-std::atomic<SessionRouter*> g_session_router{nullptr};
+std::atomic<SessionBridge*> g_session_router{nullptr};
 
 std::span<const std::byte> bytes_of(std::string_view s) {
     return std::as_bytes(std::span{s.data(), s.size()});
@@ -202,19 +202,53 @@ RouteReply ok_reply(std::vector<std::string> lines) {
     return {0, std::move(lines), YUZU_RESULT_STATUS_OK, YUZU_RESULT_COMPLETENESS_FULL, {}};
 }
 
+/// A device that holds no such survey: answered, not failed, so a fleet read is not a wall of errors.
+RouteReply not_found_reply(const stream::Selector& sel) {
+    std::vector<std::string> lines;
+    if (!sel.stream_id.empty())
+        lines.push_back("stream_id|" + sel.stream_id);
+    lines.emplace_back("state|not_found");
+    return ok_reply(std::move(lines));
+}
+
+/// The parameters of a session action, split once: the two names the bridge reserves, and the rest,
+/// which go on to the plugin.
+struct SplitParams {
+    std::string_view session_user;
+    std::string_view window;
+    std::vector<wire::KeyValue> params;
+};
+
+SplitParams split_params(std::span<const YuzuParam> in) {
+    SplitParams out;
+    for (const YuzuParam& p : in) {
+        if (p.key == nullptr)
+            continue;
+        const std::string_view key{p.key};
+        const std::string_view value{p.value ? p.value : ""};
+        if (key == kParamSessionUser)
+            out.session_user = value;
+        else if (key == kParamAnswerWindow)
+            out.window = value;
+        else
+            out.params.push_back({std::string{key}, std::string{value}});
+    }
+    return out;
+}
+
 SteadyTime after_seconds(SteadyTime from, std::int64_t seconds) {
     return from + std::chrono::seconds{seconds};
 }
 
 } // namespace
 
-void set_session_router(SessionRouter* router) noexcept { g_session_router.store(router); }
+void set_session_router(SessionBridge* bridge) noexcept { g_session_router.store(bridge); }
 
-SessionRouter* session_router() noexcept { return g_session_router.load(); }
+SessionBridge* session_router() noexcept { return g_session_router.load(); }
 
 void poke_session_bridge() noexcept {
-    if (SessionRouter* router = g_session_router.load())
-        router->poke();
+    if (SessionBridge* bridge = g_session_router.load())
+        bridge->poke();
 }
 
 #ifndef _WIN32
@@ -306,7 +340,6 @@ struct SessionBridge::Impl {
     std::mutex smu;
     std::condition_variable loaded_cv;
     bool loaded{false};         // the stored surveys have been read
-    bool load_attempted{false}; // at least one try has ended
     std::uint32_t load_attempts{0}; // failed tries in a row, for the backoff
     std::uint64_t load_tries{0};    // tries that have ended
     SteadyTime load_retry_at{};
@@ -393,20 +426,10 @@ RouteReply SessionBridge::Impl::call(const RouteRequest& request) {
     // One absolute deadline over every phase.
     const std::chrono::seconds deadline{
         action->deadline_seconds != 0 ? action->deadline_seconds : kDefaultSessionDeadlineSeconds};
-    CallContext ctx{request.descriptor->name, std::string{request.action}, decl.storage_keys, {},
-                    now() + deadline};
-
-    std::string_view session_user;
-    for (const YuzuParam& p : request.params) {
-        if (p.key == nullptr)
-            continue;
-        const std::string_view key{p.key};
-        const std::string_view value{p.value ? p.value : ""};
-        if (key == kParamSessionUser)
-            session_user = value;
-        else if (key != kParamAnswerWindow)
-            ctx.params.push_back({std::string{key}, std::string{value}});
-    }
+    auto split = split_params(request.params);
+    const std::string_view session_user = split.session_user;
+    CallContext ctx{request.descriptor->name, std::string{request.action}, decl.storage_keys,
+                    std::move(split.params), now() + deadline};
 
     const SessionListing listing = backend->list_sessions(ctx.until);
     if (listing.state == ListingState::unavailable)
@@ -508,7 +531,7 @@ std::shared_ptr<Channel> SessionBridge::Impl::acquire(const SessionTarget& targe
             return it->second;
     }
 
-    auto started = backend->start_helper(target, kHelperIdle, until);
+    auto started = backend->start_helper(target, until);
     if (!started) {
         count(BridgeEvent::start_failed);
         unreachable_target(report, now() >= until ? "bridge:start_timeout"
@@ -544,7 +567,7 @@ std::shared_ptr<Channel> SessionBridge::Impl::acquire(const SessionTarget& targe
     }
     const auto frame = wire::decode_frame(bytes_of(*answer));
     const auto* ack = frame ? std::get_if<wire::HelloAck>(&frame->body) : nullptr;
-    if (ack == nullptr || ack->version != wire::kProtocolVersion) {
+    if (ack == nullptr) {
         count(BridgeEvent::frame_rejected);
         return refuse(BridgeEvent::start_failed, "bridge:hello_refused");
     }
@@ -1350,7 +1373,6 @@ void SessionBridge::Impl::step_streams(bool relist_now, SteadyTime& next) {
                 ++load_attempts;
                 load_retry_at = after_seconds(now_s, stream::backoff_seconds(load_attempts));
             }
-            load_attempted = true;
             ++load_tries;
             loaded_cv.notify_all();
         }
@@ -1460,24 +1482,13 @@ RouteReply SessionBridge::Impl::defer(const RouteRequest& request) {
     if (collector == nullptr)
         return bad_request_reply("answer_window_minutes is not accepted by this action");
 
-    std::string_view session_user, window;
-    std::vector<wire::KeyValue> params;
+    auto split = split_params(request.params);
+    const std::string_view session_user = split.session_user;
+    auto& params = split.params;
     std::size_t param_bytes = 0;
-    for (const YuzuParam& p : request.params) {
-        if (p.key == nullptr)
-            continue;
-        const std::string_view key{p.key};
-        const std::string_view value{p.value ? p.value : ""};
-        if (key == kParamSessionUser) {
-            session_user = value;
-        } else if (key == kParamAnswerWindow) {
-            window = value;
-        } else {
-            params.push_back({std::string{key}, std::string{value}});
-            param_bytes += key.size() + value.size();
-        }
-    }
-    const auto minutes = stream::parse_window_minutes(window);
+    for (const auto& p : params)
+        param_bytes += p.key.size() + p.value.size();
+    const auto minutes = stream::parse_window_minutes(split.window);
     if (!minutes)
         return bad_request_reply("answer_window_minutes must be a whole number of minutes from 1 "
                                  "to 1440");
@@ -1563,13 +1574,8 @@ RouteReply SessionBridge::Impl::result(const RouteRequest& request) {
     if (!await_loaded(lock, now() + kStoreWait))
         return store_unavailable_reply();
     const auto* entry = find_entry_locked(*sel);
-    if (entry == nullptr) {
-        std::vector<std::string> lines;
-        if (!sel->stream_id.empty())
-            lines.push_back("stream_id|" + sel->stream_id);
-        lines.emplace_back("state|not_found");
-        return ok_reply(std::move(lines));
-    }
+    if (entry == nullptr)
+        return not_found_reply(*sel);
     const std::string id = entry->id;
     const auto rec = read_record_locked(id);
     if (!rec)
@@ -1588,13 +1594,8 @@ RouteReply SessionBridge::Impl::cancel(const RouteRequest& request) {
         if (!await_loaded(lock, now() + kStoreWait))
             return store_unavailable_reply();
         const auto* entry = find_entry_locked(*sel);
-        if (entry == nullptr) {
-            std::vector<std::string> lines;
-            if (!sel->stream_id.empty())
-                lines.push_back("stream_id|" + sel->stream_id);
-            lines.emplace_back("state|not_found");
-            return ok_reply(std::move(lines));
-        }
+        if (entry == nullptr)
+            return not_found_reply(*sel);
         const std::string id = entry->id;
         const auto rec = read_record_locked(id);
         if (!rec)
@@ -1660,7 +1661,7 @@ SessionBridge::SessionBridge(std::vector<BridgePlugin> plugins,
     : impl_{std::make_unique<Impl>(std::move(backend), store, metrics, std::move(env))} {
     for (const auto name : kBridgeEventNames) // every series exists from the start, at zero
         metrics.counter(std::string{kBridgeEventsMetric}, {{"event", std::string{name}}});
-    wire::Hello hello{wire::kProtocolVersion, static_cast<std::uint32_t>(kHelperIdle.count()), {}};
+    wire::Hello hello;
     for (const auto& plugin : plugins) {
         const std::u8string path = plugin.file.path.u8string();
         hello.plugins.push_back({std::string{path.begin(), path.end()}, plugin.file.sha256});
@@ -1677,7 +1678,7 @@ SessionBridge::SessionBridge(std::vector<BridgePlugin> plugins,
     // The stored surveys are read on the bridge thread; the command stream is not opened before
     // their claims have been looked at (bounded: a slow store does not hold the agent back).
     std::unique_lock lock(impl_->smu);
-    impl_->loaded_cv.wait_for(lock, kStoreWait, [this] { return impl_->load_attempted; });
+    impl_->loaded_cv.wait_for(lock, kStoreWait, [this] { return impl_->load_tries != 0; });
 }
 
 SessionBridge::~SessionBridge() { stop(); }
@@ -1716,7 +1717,7 @@ std::vector<std::string> SessionBridge::replay_rows(std::string_view command_id,
 }
 
 void SessionBridge::stop() noexcept {
-    SessionRouter* self = this;
+    SessionBridge* self = this;
     g_session_router.compare_exchange_strong(self, nullptr);
     std::map<std::uint32_t, std::shared_ptr<Channel>> open;
     {

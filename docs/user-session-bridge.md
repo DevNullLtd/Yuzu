@@ -86,7 +86,7 @@ provenance `bridge:no_backend`.
 |---|---|
 | Principal | group `Users` (`S-1-5-32-545`), group logon, least privilege |
 | Triggers | none; started on demand only; hidden; parallel instances; no time limit |
-| Action | `"<install dir>\bin\yuzu-session-helper.exe" $(Arg0) $(Arg1)` |
+| Action | `"<install dir>\bin\yuzu-session-helper.exe" $(Arg0)` |
 | Security descriptor | `D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GRGX;;;<service SID>)`: SYSTEM and Administrators full control, the agent service's own SID read and execute, nobody else |
 
 The service SID is derived from the service name by the operating system's naming rule for service
@@ -98,17 +98,18 @@ SIDs; it is a name derivation, not a protection. Registration and removal are bo
    clients refused; the daemon is the owner;
 2. sets the pipe's access list to the daemon (full control) and the target user's SID, with the access
    mask `0x12008b` (`FILE_GENERIC_READ` plus `FILE_WRITE_DATA`) and no right to create an instance;
-3. runs the task for the target session id with the pipe suffix and the idle time as its two
-   arguments (`RunEx`, a bounded call, 10 s);
+3. runs the task for the target session id with the pipe suffix as its one argument (`RunEx`, a
+   bounded call, 10 s);
 4. waits for the connection (10 s), then reads the connecting client's **session id from the pipe**
    and accepts it only if it equals the target session id; any other session id is refused (provenance
    `windows:wrong_session`). The bridge checks the same fact again on the channel it is handed and
    counts it as `wrong_session`;
 5. sends `Hello` (the plugin files the helper may load, each with its SHA-256) and requires a
-   `HelloAck` of protocol version 1 within 10 s.
+   `HelloAck` within 10 s. There is no protocol version on the wire: the daemon and the helper are one
+   library, and the installer ends a live helper before it replaces files.
 
-**The helper's checks.** `yuzu-session-helper.exe` takes the suffix and the idle time as its only
-arguments, refuses anything else, and opens the pipe at **anonymous impersonation level**, so the
+**The helper's checks.** `yuzu-session-helper.exe` takes the suffix as its only
+argument, refuses anything else, and opens the pipe at **anonymous impersonation level**, so the
 daemon can never act as the user through it. It proceeds only if the pipe's owner is LocalSystem or the
 agent service's own SID and the server end of the pipe is in session 0.
 
@@ -262,6 +263,12 @@ gap|<from>/<to> <reason>           (a row the agent could not keep: row_limit, r
 trail|shown 2026-11-28T09:00:00Z
 trail|closed answered 2026-11-28T09:04:12Z
 ```
+
+The first `status|` row after a `user|` row is the agent's own statement of that member's outcome.
+The rows after it are the collector's, and may include the plugin's own `status|` rows (for example
+`status|suppressed|do not disturb is active`): `status` is not a reserved key, because the plugin
+uses it for its own output. A helper cannot open a member block or name another user, since `user`
+and `session` are reserved, so it can only speak about its own member.
 
 A device that holds no such survey answers `state|not_found` with `rc` 0, so a fleet read is not a
 wall of failures. A survey waiting for room (section 9) reads `pending` with `CONSTRAINED` +
@@ -600,7 +607,7 @@ the run is cancelled. `fn` is called at most once, **from another thread**, when
 or at once if it already was. Passing `NULL` clears it and does not return while a call of `fn` is in
 progress. `fn` must not block and must not call any `yuzu_stream_*` function. `yuzu_stream_emit`
 returns non-zero when the run is cancelled, a budget would be passed or the host is gone;
-`yuzu_stream_cancelled` and `yuzu_stream_expires_at` (epoch seconds) are the other two reads. A
+`yuzu_stream_expires_at` (epoch seconds) is the one other read. A
 collector must end within seconds of a cancel: after a 10 s grace the daemon closes the helper's
 channel, which also ends every other run in that helper.
 

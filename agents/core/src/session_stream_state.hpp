@@ -19,10 +19,11 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
-#include <cstdio>
+#include <format>
 #include <map>
 #include <optional>
 #include <span>
@@ -131,20 +132,12 @@ struct Record {
 };
 
 [[nodiscard]] inline bool is_stream_id(std::string_view s) noexcept {
-    return s.size() == 32 && std::ranges::all_of(s, [](char c) {
-               return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
-           });
+    return wire::is_lower_hex(s, 32);
 }
 
 /// 16 random bytes as 32 lower-hex characters.
 [[nodiscard]] inline std::string stream_id_from(std::span<const std::uint8_t, 16> bytes) {
-    static constexpr char kHex[] = "0123456789abcdef";
-    std::string id;
-    for (const auto b : bytes) {
-        id.push_back(kHex[b >> 4]);
-        id.push_back(kHex[b & 0xF]);
-    }
-    return id;
+    return wire::hex_lower(bytes);
 }
 
 /// A command id the server may have sent: at most 256 printable ASCII bytes.
@@ -531,25 +524,18 @@ enum class RecordState { pending, complete, expired, cancelled };
     return lines;
 }
 
+/// "YYYY-MM-DDThh:mm:ssZ". t comes from a stored record with no range check, and
+/// std::chrono::days::rep is a 32-bit int on two of the three toolchains, so it is clamped to
+/// 1970-01-01 .. 9999-12-31T23:59:59Z before it is converted.
 [[nodiscard]] inline std::string utc_text(std::int64_t t) {
-    // Civil-from-days (Howard Hinnant), no locale and no time zone.
-    const std::int64_t days = (t >= 0 ? t : t - 86399) / 86400;
-    const std::int64_t secs = t - days * 86400;
-    const std::int64_t z = days + 719468;
-    const std::int64_t era = (z >= 0 ? z : z - 146096) / 146097;
-    const std::int64_t doe = z - era * 146097;
-    const std::int64_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    const std::int64_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    const std::int64_t mp = (5 * doy + 2) / 153;
-    const std::int64_t d = doy - (153 * mp + 2) / 5 + 1;
-    const std::int64_t m = mp < 10 ? mp + 3 : mp - 9;
-    const std::int64_t y = yoe + era * 400 + (m <= 2);
-    char buf[32];
-    std::snprintf(buf, sizeof buf, "%04lld-%02lld-%02lldT%02lld:%02lld:%02lldZ",
-                  static_cast<long long>(y), static_cast<long long>(m), static_cast<long long>(d),
-                  static_cast<long long>(secs / 3600), static_cast<long long>(secs % 3600 / 60),
-                  static_cast<long long>(secs % 60));
-    return buf;
+    using namespace std::chrono;
+    const sys_seconds at{seconds{std::clamp<std::int64_t>(t, 0, 253402300799)}};
+    const sys_days day = floor<days>(at);
+    const year_month_day ymd{day};
+    const hh_mm_ss tod{at - day};
+    return std::format("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", static_cast<int>(ymd.year()),
+                       static_cast<unsigned>(ymd.month()), static_cast<unsigned>(ymd.day()),
+                       tod.hours().count(), tod.minutes().count(), tod.seconds().count());
 }
 
 [[nodiscard]] inline bool has_row_gap(const Record& r) {

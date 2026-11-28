@@ -16,15 +16,20 @@
  * reused across plugins.
  */
 
+#include "local_dispatcher.hpp"
+#include "session_bridge_route.hpp"
+
 #include <yuzu/plugin.h>
 
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <initializer_list>
+#include <iterator>
 #include <regex>
 #include <string>
 #include <string_view>
@@ -329,6 +334,97 @@ bool test_is_valid_wmi_namespace(std::string_view ns) {
 DESCRIPTOR_TEST("http_client", "http_client", 3, "download", "get", "head")
 DESCRIPTOR_TEST("content_dist", "content_dist", 5, "stage", "execute_staged", "list_staged", "cleanup", "upload_file")
 DESCRIPTOR_TEST("interaction", "interaction", 7, "notify", "message_box", "input", "survey", "set_dnd", "survey_result", "survey_cancel")
+
+// The interaction plugin's session tables decide whether a dialog runs in the agent daemon or in
+// the user's session: a slip here silently breaks the rule that the daemon never runs a flagged
+// action. DESCRIPTOR_TEST above reads names and counts only, so this reads the tables themselves.
+// (Qualified names throughout: this file has its own PluginHandle.)
+TEST_CASE("descriptor: interaction declares the session tables the bridge routes by",
+          "[plugins][descriptor][interaction][session_bridge]") {
+    auto ph = load_plugin("interaction");
+    if (!ph) {
+        WARN("interaction plugin DLL/SO not found in build tree — skipping session table test "
+             "(build with -Dbuild_agent=true)");
+        SUCCEED();
+        return;
+    }
+    const auto* d = ph.desc;
+    REQUIRE(d != nullptr);
+    CHECK_FALSE(yuzu::agent::validate_session_declarations(d).has_value());
+
+    const auto decl = yuzu::agent::session_declarations(d);
+    struct Dialog {
+        const char* name;
+        std::uint32_t deadline_seconds;
+        const char* collector;
+    };
+    const Dialog dialogs[] = {{"notify", 30, nullptr},
+                              {"message_box", 300, nullptr},
+                              {"input", 150, nullptr},
+                              {"survey", 630, "survey"}};
+    REQUIRE(decl.actions.size() == std::size(dialogs));
+    for (const auto& want : dialogs) {
+        INFO(want.name);
+        const auto it = std::ranges::find_if(decl.actions, [&](const YuzuSessionAction& a) {
+            return std::string_view{a.action} == want.name;
+        });
+        REQUIRE(it != decl.actions.end());
+        CHECK(it->os_mask == YUZU_SESSION_OS_WINDOWS);
+        CHECK(it->deadline_seconds == want.deadline_seconds);
+        if (want.collector != nullptr) {
+            REQUIRE(it->deferred_collector != nullptr);
+            CHECK(std::string_view{it->deferred_collector} == want.collector);
+        } else {
+            CHECK(it->deferred_collector == nullptr);
+        }
+    }
+
+    REQUIRE(decl.collectors.size() == 1);
+    const auto& collector = decl.collectors[0];
+    CHECK(std::string_view{collector.name} == "survey");
+    CHECK(collector.os_mask == YUZU_SESSION_OS_WINDOWS);
+    CHECK(collector.run != nullptr);
+    REQUIRE(collector.result_action != nullptr);
+    CHECK(std::string_view{collector.result_action} == "survey_result");
+    REQUIRE(collector.cancel_action != nullptr);
+    CHECK(std::string_view{collector.cancel_action} == "survey_cancel");
+
+    REQUIRE(decl.storage_keys.size() == 2);
+    for (const char* key : {"dnd_enabled", "dnd_expires_at"})
+        CHECK(std::ranges::any_of(decl.storage_keys, [&](const char* k) {
+            return std::string_view{k} == key;
+        }));
+
+    // The route the daemon takes for each action, on each OS.
+    using yuzu::agent::RouteKind;
+    const auto route = [&](std::string_view action, bool with_window, std::uint32_t os) {
+        return yuzu::agent::decide_route(d, action, with_window, os, yuzu::agent::RouteMode::daemon);
+    };
+    constexpr std::uint32_t kWindows = YUZU_SESSION_OS_WINDOWS;
+    for (const auto& dialog : dialogs)
+        CHECK(route(dialog.name, false, kWindows) == RouteKind::session_call);
+    CHECK(route("survey", true, kWindows) == RouteKind::session_defer);
+    CHECK(route("notify", true, kWindows) == RouteKind::bad_request); // no collector to wait on
+    CHECK(route("survey_result", false, kWindows) == RouteKind::stream_result);
+    CHECK(route("survey_cancel", false, kWindows) == RouteKind::stream_cancel);
+    CHECK(route("set_dnd", false, kWindows) == RouteKind::in_process);
+    constexpr const char* kAllActions[] = {"notify",  "message_box",   "input",         "survey",
+                                           "set_dnd", "survey_result", "survey_cancel"};
+    for (const std::uint32_t os : {YUZU_SESSION_OS_LINUX, YUZU_SESSION_OS_MACOS})
+        for (const char* name : kAllActions)
+            CHECK(route(name, false, os) == RouteKind::in_process);
+
+#ifndef _WIN32
+    // Where the bridge has no answer-later survey, the plugin itself refuses the two actions.
+    yuzu::agent::LocalDispatcher dispatcher;
+    for (const char* name : {"survey_result", "survey_cancel"}) {
+        INFO(name);
+        const auto out = dispatcher.run(d, name);
+        CHECK(out.rc == 1);
+        CHECK(out.captured.find("not available on this OS") != std::string::npos);
+    }
+#endif
+}
 DESCRIPTOR_TEST("agent_logging", "agent_logging", 2, "get_log", "get_key_files")
 DESCRIPTOR_TEST("storage", "storage", 5, "set", "get", "delete", "list", "clear")
 DESCRIPTOR_TEST("registry", "registry", 12, "get_value", "set_value", "delete_value", "delete_key", "key_exists", "enumerate_keys", "enumerate_values", "get_user_value", "list_profiles", "set_user_value", "delete_user_value", "apply")

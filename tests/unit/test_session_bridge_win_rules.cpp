@@ -135,12 +135,7 @@ TEST_CASE("task_sddl grants SYSTEM and Administrators full control and the servi
     const auto sddl = task_sddl(kSidC);
     REQUIRE(sddl.has_value());
     CHECK(*sddl == std::string{"D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GRGX;;;"} + kSidC + ")");
-    CHECK(valid_task_sddl(*sddl));
     CHECK_FALSE(task_sddl("S-1-5-80-1;").has_value());
-    CHECK_FALSE(valid_task_sddl(""));
-    CHECK_FALSE(valid_task_sddl("D:P(A;;FA;;;SY) "));
-    CHECK_FALSE(valid_task_sddl("D:P(A;;FA;;;\"SY)"));
-    CHECK_FALSE(valid_task_sddl("O:SYD:P(A;;FA;;;SY)")); // not a descriptor that starts with a DACL
 }
 
 TEST_CASE("valid_pipe_suffix takes exactly 32 lower-case hex characters",

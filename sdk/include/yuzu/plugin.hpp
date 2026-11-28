@@ -107,8 +107,6 @@ public:
         return yuzu_stream_emit(raw_, std::string{row}.c_str()) == 0;
     }
 
-    [[nodiscard]] bool cancelled() const noexcept { return yuzu_stream_cancelled(raw_) != 0; }
-
     /** Seconds since the Unix epoch. */
     [[nodiscard]] int64_t expires_at() const noexcept { return yuzu_stream_expires_at(raw_); }
 

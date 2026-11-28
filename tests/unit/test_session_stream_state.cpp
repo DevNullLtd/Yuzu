@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <initializer_list>
+#include <limits>
 #include <map>
 #include <string>
 #include <tuple>
@@ -539,6 +540,20 @@ TEST_CASE("survey state: the delivery trail is bounded and never loses its first
         CHECK(has_line(stream::render_result(rec, false, kNow),
                        "trail|closed declined 2023-11-14T22:13:20Z"));
     }
+}
+
+TEST_CASE("survey state: utc_text spells a time and clamps one outside 1970..9999",
+          "[session_bridge][stream_state][trail]") {
+    CHECK(stream::utc_text(0) == "1970-01-01T00:00:00Z");
+    CHECK(stream::utc_text(1'700'000'000) == "2023-11-14T22:13:20Z");
+    CHECK(stream::utc_text(1'709'164'800) == "2024-02-29T00:00:00Z"); // a leap day
+    CHECK(stream::utc_text(253'402'300'799) == "9999-12-31T23:59:59Z");
+    // A stored record has no range check: a value past the last second of year 9999, or before the
+    // epoch, is held at the edge instead of overflowing the conversion.
+    CHECK(stream::utc_text(253'402'300'800) == "9999-12-31T23:59:59Z");
+    CHECK(stream::utc_text(std::numeric_limits<std::int64_t>::max()) == "9999-12-31T23:59:59Z");
+    CHECK(stream::utc_text(-1) == "1970-01-01T00:00:00Z");
+    CHECK(stream::utc_text(std::numeric_limits<std::int64_t>::min()) == "1970-01-01T00:00:00Z");
 }
 
 TEST_CASE("survey state: a collector stopped at the window end is closed in the trail, nothing else",

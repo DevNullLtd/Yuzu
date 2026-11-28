@@ -35,7 +35,7 @@ __declspec(allocate(".CRT$XCB")) [[maybe_unused]] static void(__cdecl* p_diag_in
 #ifdef _WIN32
 #include <win_sc_handle.hpp> // shared yuzu::win SC_HANDLE RAII owner (#1822)
 #include <win_str.hpp>       // yuzu::win::from_wide (the session task's helper path)
-#include "session_bridge_win_rules.hpp" // service_sid, task_sddl
+#include "session_bridge_win_rules.hpp" // service_sid
 #include "win_session_task.hpp"         // register_session_task / unregister_session_task
 #else
 #include <fcntl.h>  // O_CLOEXEC / O_NONBLOCK / FD_CLOEXEC on the shutdown self-pipe
@@ -683,14 +683,14 @@ int main(int argc, char* argv[]) {
                 std::cerr << "yuzu-session-helper.exe not found next to the agent\n";
                 return EXIT_FAILURE;
             }
-            const auto sddl = yuzu::agent::task_sddl(yuzu::agent::service_sid(
-                yuzu::win::from_wide(yuzu::agent::win::kServiceName)));
-            if (!sddl) {
+            const std::string sid = yuzu::agent::service_sid(
+                yuzu::win::from_wide(yuzu::agent::win::kServiceName));
+            if (sid.empty()) {
                 std::cerr << "Failed to derive the service's security identifier\n";
                 return EXIT_FAILURE;
             }
             result = session_task::register_session_task(
-                yuzu::win::from_wide(helper.c_str()), *sddl,
+                yuzu::win::from_wide(helper.c_str()), sid,
                 session_task::kSessionTaskRegisterDeadline);
         } else {
             result = session_task::unregister_session_task(

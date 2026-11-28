@@ -132,7 +132,7 @@ struct Pipe {
 /// The well-behaved helper: greets, and answers every call.
 void answer_ok(Pipe& pipe, const wire::Frame& frame) {
     if (std::holds_alternative<wire::Hello>(frame.body))
-        pipe.push(0, wire::HelloAck{1, {"fake_plugin"}});
+        pipe.push(0, wire::HelloAck{{"fake_plugin"}});
     else if (std::holds_alternative<wire::Call>(frame.body))
         pipe.push(frame.id, wire::Result{0, YUZU_RESULT_STATUS_OK, YUZU_RESULT_COMPLETENESS_FULL, 0,
                                          "fake:ok", "response|ok"});
@@ -227,15 +227,12 @@ struct FakeBackend final : SessionBackend {
         return listing;
     }
     std::expected<std::unique_ptr<HelperChannel>, StartError>
-    start_helper(const SessionTarget& target, std::chrono::seconds idle,
-                 SteadyTime until) override {
+    start_helper(const SessionTarget& target, SteadyTime until) override {
         {
             const std::lock_guard lock(mu);
             started.push_back(target);
             start_until.push_back(until);
         }
-        if (idle != kHelperIdle)
-            return std::unexpected(StartError{"fake:wrong_idle"});
         if (on_start)
             on_start(target);
         if (start_error)
@@ -452,7 +449,6 @@ TEST_CASE("session bridge: a call reaches every session", "[session_bridge][call
         auto pipe = h.backend->pipe(i);
         const auto hellos = pipe->sent_of<wire::Hello>();
         REQUIRE(hellos.size() == 1);
-        CHECK(hellos[0].second.idle_s == 60);
         REQUIRE(hellos[0].second.plugins.size() == 2); // the harness's two plugins, in order
         CHECK(hellos[0].second.plugins[0].path == "/opt/yuzu/plugins/fake_plugin.so");
         CHECK(hellos[0].second.plugins[0].sha256 == kSha);
@@ -718,14 +714,23 @@ TEST_CASE("session bridge: storage values reach a helper in the order they were 
     std::condition_variable changed;
     std::vector<std::string> log;
     int reads = 0;
+    int lists = 0;
     Harness h;
     CHECK(h.call().rc == 0); // the channel exists before the two racing calls
+    h.backend->on_list = [&] { // no call is running: the script may change
+        const std::lock_guard lock(mu);
+        ++lists;
+        changed.notify_all();
+    };
     h.store.on_get_entry = [&](std::string_view, std::string_view) {
         std::unique_lock lock(mu);
         const int n = ++reads;
         log.push_back("read " + std::to_string(n));
         changed.notify_all();
         if (n == 1) {
+            // The second call is on its way to its own read once it has listed the sessions, so
+            // starting it late (a loaded host) cannot shorten the window below.
+            changed.wait_for(lock, kHang, [&] { return lists >= 2; });
             // Give a second read every chance to overtake. The send mutex makes this wait run
             // out (100 ms, the one deliberate pause here); without it the log shows the overtake.
             changed.wait_for(lock, 100ms, [&] { return reads >= 2; });
@@ -850,11 +855,11 @@ TEST_CASE("session bridge: every phase ends at the one deadline", "[session_brid
         CHECK(h.backend->pipe(0)->wait_closed());
         CHECK(h.backend->pipe(0)->recv_until.at(0) <= h.backend->list_until.at(0));
     }
-    SECTION("a greeting that is not one") {
+    SECTION("a greeting that is not a HelloAck") {
         Harness h;
         h.backend->setup = [](Pipe& p, std::size_t) {
             p.helper = [](Pipe& pipe, const wire::Frame&) {
-                pipe.push(0, wire::HelloAck{2, {}});
+                pipe.push(0, wire::HelperBye{}); // a frame, but not the HelloAck
             };
         };
         CHECK(h.call().provenance == "bridge:hello_refused");
@@ -1002,17 +1007,6 @@ bool wait_stream_starts(const std::shared_ptr<Pipe>& pipe, std::size_t n) {
 std::size_t count_sent(const std::shared_ptr<Pipe>& pipe, auto holds) {
     const std::lock_guard lock(pipe->mu);
     return static_cast<std::size_t>(std::ranges::count_if(pipe->sent, holds));
-}
-
-/// For a state the bridge reaches on its own thread with no write and no frame to wait on.
-template <class Pred> bool spin_until(Pred pred) {
-    const auto limit = std::chrono::steady_clock::now() + kHang;
-    while (std::chrono::steady_clock::now() < limit) {
-        if (pred())
-            return true;
-        std::this_thread::yield();
-    }
-    return false;
 }
 
 std::size_t stored_streams(yuzu::test::FakeJournalStore& store) {
@@ -1294,11 +1288,11 @@ TEST_CASE("session bridge: a collector, one greeting per helper, and the reads i
         h.store.set("survey_plugin", "pref", "two");
         pipe->hang_up(); // the helper's end goes
         // The loss is in the survey once its reader has settled the runs on the channel.
-        REQUIRE(spin_until([&] {
+        REQUIRE(yuzu::test::spin_until([&] {
             const auto lines = h.result_of(a).lines;
             return std::ranges::any_of(
                 lines, [](const auto& l) { return l.starts_with("trail|closed disconnect"); });
-        }));
+        }, kHang));
         advance(5s);
         h.bridge->poke();
         const auto second = h.backend->pipe(1);
@@ -1329,11 +1323,11 @@ TEST_CASE("session bridge: a collector whose storage read fails starts nothing u
     const std::string id = stream_id_in(h.defer());
     REQUIRE_FALSE(id.empty());
     // The failure is in the survey before anything else can be asked of the bridge.
-    REQUIRE(spin_until([&] {
+    REQUIRE(yuzu::test::spin_until([&] {
         const auto lines = h.result_of(id).lines;
         return std::ranges::any_of(lines,
                                    [](const auto& l) { return l.find(" start_failed") != std::string::npos; });
-    }));
+    }, kHang));
     CHECK(failed_reads >= 1);
     CHECK(h.events("store_failed") >= 1);
     CHECK(count_sent(h.backend->pipe(0), [](const auto& f) {
@@ -1376,7 +1370,7 @@ TEST_CASE("session bridge: a store that cannot be written keeps nothing and show
         fail_on_write = 2; // the survey is stored; the entry that says it is about to be shown is not
         const std::string id = stream_id_in(h.defer());
         REQUIRE_FALSE(id.empty());
-        REQUIRE(spin_until([&] { return h.events("store_failed") >= 1; }));
+        REQUIRE(yuzu::test::spin_until([&] { return h.events("store_failed") >= 1; }, kHang));
         (void)h.result_of(id); // after the bridge's critical section for it
         CHECK(h.backend->starts() == 0); // nothing was shown, nothing was even started
         advance(5s);
@@ -1392,7 +1386,7 @@ TEST_CASE("session bridge: a store that cannot be written keeps nothing and show
         fail_streams = true;
         pipe->push(run, wire::Row{"answer|yes"});
         pipe->push(run, wire::StreamEnd{YUZU_COLLECT_DONE});
-        REQUIRE(spin_until([&] { return h.events("store_failed") >= 1; }));
+        REQUIRE(yuzu::test::spin_until([&] { return h.events("store_failed") >= 1; }, kHang));
         const auto held = h.result_of(id); // after the write failed, under the same lock
         CHECK(held.lines[1] == "state|pending");
         CHECK_FALSE(has_line(held, "answer|yes")); // given to no one until it is stored
@@ -1490,10 +1484,10 @@ TEST_CASE("session bridge: a survey ends with its window, and a collector that w
     REQUIRE(pipe->wait_closed());
     CHECK(h.events("stop_ignored") == 16); // each of the runs that would not stop
     // The runs ended as disconnects once the channel's reader had settled them.
-    REQUIRE(spin_until([&] {
+    REQUIRE(yuzu::test::spin_until([&] {
         const auto lines = h.result_of(ids[15]).lines;
         return std::ranges::any_of(lines, [](const auto& l) { return l.starts_with("trail|closed disconnect"); });
-    }));
+    }, kHang));
     CHECK(h.defer({}, "cmd-17", "1").rc == 0); // the slots are free
     const auto lines = h.result_of(ids[0]).lines;
     CHECK(std::ranges::any_of(lines, [](const auto& l) { return l.starts_with("trail|closed window_end"); }));
@@ -1515,9 +1509,9 @@ TEST_CASE("session bridge: a member waiting for a sign-in is looked for every fi
     // Two surveys for users who are not signed in. Each creation looks at the sessions once itself
     // and once on the bridge thread; after both of the second's, nothing is left to be woken for.
     const auto other = stream_id_in(h.defer({{"session_user", "CORP\\other"}}, "cmd-other"));
-    REQUIRE(spin_until([&] { return lists >= 2; }));
+    REQUIRE(yuzu::test::spin_until([&] { return lists >= 2; }, kHang));
     REQUIRE_FALSE(stream_id_in(h.defer({{"session_user", "CORP\\late"}}, "cmd-late")).empty());
-    REQUIRE(spin_until([&] { return lists >= 4; }));
+    REQUIRE(yuzu::test::spin_until([&] { return lists >= 4; }, kHang));
     CHECK(h.backend->starts() == 0);
 
     // The user signs in, and no session notification arrives. Five minutes later any wake of the
@@ -1526,7 +1520,7 @@ TEST_CASE("session bridge: a member waiting for a sign-in is looked for every fi
     signed_in = true;
     advance(301s);
     CHECK(h.cancel_of(other).lines[1] == "state|cancelled");
-    REQUIRE(spin_until([&] { return h.backend->starts() == 1; }));
+    REQUIRE(yuzu::test::spin_until([&] { return h.backend->starts() == 1; }, kHang));
     REQUIRE(wait_stream_starts(h.backend->pipe(0), 1));
     CHECK(h.backend->started.at(0).account == "CORP\\late");
     CHECK(h.backend->started.at(0).session_id == 2);
@@ -1892,6 +1886,7 @@ struct LoopBackend final : SessionBackend {
     };
     SessionListing listing;
     std::mutex mu;
+    std::condition_variable opened;
     std::vector<std::unique_ptr<Helper>> helpers;
 
     ~LoopBackend() override {
@@ -1908,7 +1903,7 @@ struct LoopBackend final : SessionBackend {
     }
     SessionListing list_sessions(SteadyTime) override { return listing; }
     std::expected<std::unique_ptr<HelperChannel>, StartError>
-    start_helper(const SessionTarget& target, std::chrono::seconds, SteadyTime) override {
+    start_helper(const SessionTarget& target, SteadyTime) override {
         auto helper = std::make_unique<Helper>();
         helper->side = std::make_unique<LoopEnd>(helper->duplex, false, std::nullopt);
         helper->done = std::async(std::launch::async,
@@ -1916,10 +1911,14 @@ struct LoopBackend final : SessionBackend {
         auto daemon_end = std::make_unique<LoopEnd>(helper->duplex, true, target.session_id);
         const std::lock_guard lock(mu);
         helpers.push_back(std::move(helper));
+        opened.notify_all();
         return daemon_end;
     }
+    /// The i-th helper's pipe, waiting for the bridge thread to start it. Throws out_of_range when
+    /// none was started within kHang.
     std::shared_ptr<Duplex> duplex(std::size_t i) {
-        const std::lock_guard lock(mu);
+        std::unique_lock lock(mu);
+        opened.wait_for(lock, kHang, [&] { return helpers.size() > i; });
         return helpers.at(i)->duplex;
     }
 };
@@ -2059,18 +2058,8 @@ TEST_CASE("session bridge: a cancel reaches a live collector, whose callback fir
     const std::string id = stream_id_in(defer("cmd-1"));
     REQUIRE_FALSE(id.empty());
     // The collector says it is ready after it registered its callback.
-    const auto duplex = [&] {
-        std::shared_ptr<Duplex> d;
-        for (;;) { // the helper is started by the bridge thread, once the survey has been stored
-            try {
-                d = loop->duplex(0);
-                break;
-            } catch (const std::out_of_range&) {
-                std::this_thread::yield();
-            }
-        }
-        return d;
-    }();
+    // The helper is started by the bridge thread, once the survey has been stored.
+    const auto duplex = loop->duplex(0);
     REQUIRE(duplex->wait([](Duplex& d) {
         return std::ranges::any_of(d.from_helper, [](const auto& f) { return is_row(f, "ready|1"); });
     }));
@@ -2134,9 +2123,4 @@ TEST_CASE("session bridge: the daemon never runs a session action itself",
     CHECK(g_executed == 1);
     h.bridge.reset(); // the router never outlives its bridge
     CHECK(session_router() == nullptr);
-}
-
-TEST_CASE("session bridge: the terminal frame carries no output", "[session_bridge][dispatch]") {
-    // What is stored for a replay is this frame: an answer sent as output never reaches it.
-    CHECK(make_final_frame("cmd-1", "ask", 0).output().empty());
 }

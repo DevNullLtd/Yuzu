@@ -48,12 +48,11 @@ struct SessionTaskResult {
     std::int32_t hresult = 0; ///< the HRESULT of the failing step, or S_OK
 };
 
-/// Run the helper task in `session_id`, with `pipe_suffix` and `idle_seconds` as its two arguments.
-/// A suffix that is not 32 lower-case hex characters, or an idle time of 0, is refused (E_INVALIDARG)
-/// before any call. Out-of-line (agent-core only).
+/// Run the helper task in `session_id`, with `pipe_suffix` as its one argument. A suffix that is not
+/// 32 lower-case hex characters is refused (E_INVALIDARG) before any call. Out-of-line (agent-core
+/// only).
 YUZU_EXPORT SessionTaskResult run_session_task(std::uint32_t session_id,
                                                const std::string& pipe_suffix,
-                                               std::uint32_t idle_seconds,
                                                std::chrono::milliseconds deadline);
 
 /// Test seam: same driver and process-wide slot, injected runner. The runner must own everything it
@@ -67,16 +66,16 @@ YUZU_EXPORT SessionTaskResult run_session_task_for_test(
 YUZU_EXPORT SessionTaskResult run_named_session_task_for_test(const std::string& task_name,
                                                               std::uint32_t session_id,
                                                               const std::string& pipe_suffix,
-                                                              std::uint32_t idle_seconds,
                                                               std::chrono::milliseconds deadline);
 
 /// Register (or replace) the helper task: principal group Users with a group logon at the least
 /// privilege level, no triggers, started on demand only, hidden, parallel instances, no time limit,
-/// the action `"<helper path>" $(Arg0) $(Arg1)`, and `task_sddl` as its security descriptor. An empty
-/// or unquotable helper path, or a descriptor that is not the text session_bridge_win_rules.hpp's
-/// task_sddl() makes, is refused (E_INVALIDARG) before any call.
+/// the action `"<helper path>" $(Arg0)`, and the descriptor session_bridge_win_rules.hpp's
+/// task_sddl() builds from `service_sid_text` as its security descriptor. An empty or unquotable
+/// helper path, or a SID text that is not a valid SID string, is refused (E_INVALIDARG) before any
+/// call.
 YUZU_EXPORT SessionTaskResult register_session_task(const std::string& helper_exe_utf8,
-                                                    const std::string& task_sddl,
+                                                    const std::string& service_sid_text,
                                                     std::chrono::milliseconds deadline);
 
 /// Remove the helper task. A task that is not registered is already removed: S_OK.

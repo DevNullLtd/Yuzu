@@ -1,8 +1,8 @@
 // session_helper_win_main.cpp -- yuzu-session-helper.exe: the program the installer-registered task
 // starts in a signed-in user's session. It is a stub over yuzu_agent_core.dll: everything it does
 // is run_windows_session_helper() (session_bridge_win.cpp). GUI subsystem, so no console window;
-// no log file. Its two arguments are the pipe name suffix and the idle time in seconds, both put
-// there by the daemon through the task ($(Arg0) $(Arg1)); anything else is refused.
+// no log file. Its one argument is the pipe name suffix, put there by the daemon through the task
+// ($(Arg0)); anything else is refused.
 
 #ifdef _WIN32
 
@@ -19,14 +19,11 @@
 
 #include <win_str.hpp> // yuzu::win::from_wide (agents/shared)
 
-#include <chrono>
-#include <cstdlib>
 #include <memory>
 
 namespace {
 
 constexpr int kExitBadArguments = 2; // as run_windows_session_helper()'s own
-constexpr unsigned long kMaxIdleSeconds = 24 * 60 * 60;
 
 struct LocalFreeDeleter {
     void operator()(void* p) const noexcept { ::LocalFree(p); }
@@ -42,14 +39,9 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
 
     int argc = 0;
     const std::unique_ptr<LPWSTR, LocalFreeDeleter> argv{::CommandLineToArgvW(::GetCommandLineW(), &argc)};
-    if (argv == nullptr || argc != 3)
+    if (argv == nullptr || argc != 2)
         return kExitBadArguments;
-    wchar_t* end = nullptr;
-    const unsigned long idle = std::wcstoul(argv.get()[2], &end, 10);
-    if (end == argv.get()[2] || *end != L'\0' || idle == 0 || idle > kMaxIdleSeconds)
-        return kExitBadArguments;
-    return yuzu::agent::run_windows_session_helper(yuzu::win::from_wide(argv.get()[1]),
-                                                   std::chrono::seconds{idle});
+    return yuzu::agent::run_windows_session_helper(yuzu::win::from_wide(argv.get()[1]));
 }
 
 #endif // _WIN32

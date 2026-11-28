@@ -18,8 +18,8 @@
 namespace yuzu::agent {
 
 struct HelperTimes {
-    /// With no active work for this long (or the Hello's idle_s, when that is shorter) the helper
-    /// says Bye(idle) and leaves.
+    /// With no active work for this long the helper says Bye and leaves. Daemon and helper are one
+    /// library, so the default is the one idle time; a test shortens it.
     std::chrono::steady_clock::duration idle{kHelperIdle};
     /// A call still running this long past its deadline makes the helper leave (a wedged plugin
     /// cannot be stopped from outside its own thread).
@@ -52,8 +52,7 @@ struct HelperExit {
 /// until the loop ends. Returns the process exit code. When workers are still running at the end (a
 /// form on screen, a wedged plugin call) it ends the process itself and does not return. Defined in
 /// session_bridge_win.cpp.
-[[nodiscard]] YUZU_EXPORT int run_windows_session_helper(std::string_view pipe_suffix,
-                                                         std::chrono::seconds idle);
+[[nodiscard]] YUZU_EXPORT int run_windows_session_helper(std::string_view pipe_suffix);
 #endif
 
 } // namespace yuzu::agent

@@ -14,7 +14,6 @@
 
 #include <catch2/catch_test_macros.hpp>
 
-#include "session_bridge_win_rules.hpp"
 #include "win_session_task.hpp"
 
 #include "test_helpers.hpp"
@@ -105,20 +104,19 @@ TEST_CASE("a request that cannot be valid is refused before any call", "[bounded
     const auto refused = [](const SessionTaskResult& r) {
         return r.status == BoundedStatus::Completed && r.hresult == kHresultInvalidArg;
     };
-    SECTION("run: a bad suffix or an idle time of 0") {
-        CHECK(refused(run_session_task(1, "not-a-suffix", 60, 5000ms)));
-        CHECK(refused(run_session_task(1, "0123456789ABCDEF0123456789ABCDEF", 60, 5000ms)));
-        CHECK(refused(run_session_task(1, "", 60, 5000ms)));
-        CHECK(refused(run_session_task(1, kSuffix, 0, 5000ms)));
-        CHECK(refused(run_named_session_task_for_test("", 1, kSuffix, 60, 5000ms)));
+    SECTION("run: a bad suffix or an empty task name") {
+        CHECK(refused(run_session_task(1, "not-a-suffix", 5000ms)));
+        CHECK(refused(run_session_task(1, "0123456789ABCDEF0123456789ABCDEF", 5000ms)));
+        CHECK(refused(run_session_task(1, "", 5000ms)));
+        CHECK(refused(run_named_session_task_for_test("", 1, kSuffix, 5000ms)));
     }
-    SECTION("register: no helper path, a quote in it, or a descriptor that is not the task's") {
-        const auto sddl = yuzu::agent::task_sddl("S-1-5-80-1-2-3-4-5");
-        REQUIRE(sddl.has_value());
-        CHECK(refused(register_session_task("", *sddl, 5000ms)));
-        CHECK(refused(register_session_task("C:\\Program Files\\Yuzu\" /c calc\\h.exe", *sddl, 5000ms)));
-        CHECK(refused(register_session_task("C:\\Program Files\\Yuzu\\h.exe", "", 5000ms)));
-        CHECK(refused(register_session_task("C:\\Program Files\\Yuzu\\h.exe", "D:P(A;;GA;;;WD) x", 5000ms)));
+    SECTION("register: no helper path, a quote in it, or a service SID that is not one") {
+        const std::string exe = "C:\\Program Files\\Yuzu\\h.exe";
+        const std::string sid = "S-1-5-80-1-2-3-4-5";
+        CHECK(refused(register_session_task("", sid, 5000ms)));
+        CHECK(refused(register_session_task("C:\\Program Files\\Yuzu\" /c calc\\h.exe", sid, 5000ms)));
+        CHECK(refused(register_session_task(exe, "", 5000ms)));
+        CHECK(refused(register_session_task(exe, "S-1-5-80-1;", 5000ms))); // text a descriptor must not carry
     }
 }
 
@@ -126,7 +124,7 @@ TEST_CASE("run_named_session_task_for_test with a task nobody registered starts 
           "[bounded_os_call][agent]") {
     // V2-P11: never the production task name, which an installed host has.
     const auto r = run_named_session_task_for_test("YuzuSessionHelperTest-" + random_hex16(), 1,
-                                                   kSuffix, 60, 10000ms);
+                                                   kSuffix, 10000ms);
     REQUIRE(r.status == BoundedStatus::Completed);
 #ifdef _WIN32
     CHECK(r.hresult < 0); // a failing HRESULT: the task does not exist (or Task Scheduler is off)

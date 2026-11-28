@@ -21,6 +21,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <format>
 #include <optional>
 #include <span>
 #include <string>
@@ -32,7 +33,6 @@
 
 namespace yuzu::shared::session_wire {
 
-inline constexpr std::uint16_t kProtocolVersion = 1;
 inline constexpr std::size_t kLengthBytes = 4;
 inline constexpr std::size_t kHeaderBytes = 5; // type + id
 inline constexpr std::size_t kMaxFrameBody = 1024 * 1024;
@@ -59,7 +59,20 @@ static_assert(kStreamRowsPerRun == YUZU_STREAM_MAX_ROWS);
 static_assert(kStreamRowMax == YUZU_STREAM_MAX_ROW_BYTES);
 static_assert(kStreamRowBytesPerRun == YUZU_STREAM_MAX_BYTES);
 
-inline constexpr std::uint8_t kByeReasonIdle = 1;
+/// True when s is exactly n lower-case hexadecimal characters.
+[[nodiscard]] inline bool is_lower_hex(std::string_view s, std::size_t n) noexcept {
+    return s.size() == n && std::ranges::all_of(s, [](char c) {
+               return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+           });
+}
+
+/// The bytes as lower-case hexadecimal, two characters each.
+[[nodiscard]] inline std::string hex_lower(std::span<const std::uint8_t> bytes) {
+    std::string out;
+    for (const auto b : bytes)
+        out += std::format("{:02x}", b);
+    return out;
+}
 
 // ── Messages ─────────────────────────────────────────────────────────────────
 
@@ -75,8 +88,6 @@ struct KeyValue {
 
 // Daemon to helper.
 struct Hello {
-    std::uint16_t version{kProtocolVersion};
-    std::uint32_t idle_s{0};
     std::vector<PluginFile> plugins;
 };
 struct Call {
@@ -98,7 +109,6 @@ struct Bye {};
 
 // Helper to daemon.
 struct HelloAck {
-    std::uint16_t version{kProtocolVersion};
     std::vector<std::string> names;
 };
 struct Result {
@@ -115,9 +125,7 @@ struct Row {
 struct StreamEnd {
     std::int32_t rc{0};
 };
-struct HelperBye {
-    std::uint8_t reason{kByeReasonIdle};
-};
+struct HelperBye {};
 
 using Body = std::variant<Hello, Call, StreamStart, Cancel, Bye, HelloAck, Result, Row, StreamEnd,
                           HelperBye>;
@@ -156,7 +164,6 @@ enum class Text {
         return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
                c == '_';
     };
-    const auto hex_byte = [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); };
     switch (rule) {
     case Text::any:
         return true;
@@ -167,7 +174,7 @@ enum class Text {
     case Text::path:
         return !s.empty() && s.find('\0') == std::string_view::npos;
     case Text::sha256:
-        return s.size() == kSha256HexBytes && std::ranges::all_of(s, hex_byte);
+        return is_lower_hex(s, kSha256HexBytes);
     }
     return false;
 }
@@ -275,11 +282,10 @@ template <class C, class M> bool layout(C& c, M& m) {
                c.text(p.value, kMaxStorageValueBytes, Text::any);
     };
     if constexpr (std::is_same_v<T, Hello>) {
-        return c.num(m.version) && c.num(m.idle_s) &&
-               c.list(m.plugins, kMaxPlugins, [&c](auto& p) {
-                   return c.text(p.path, kMaxPathBytes, Text::path) &&
-                          c.text(p.sha256, kSha256HexBytes, Text::sha256);
-               });
+        return c.list(m.plugins, kMaxPlugins, [&c](auto& p) {
+            return c.text(p.path, kMaxPathBytes, Text::path) &&
+                   c.text(p.sha256, kSha256HexBytes, Text::sha256);
+        });
     } else if constexpr (std::is_same_v<T, Call>) {
         return c.text(m.plugin, kMaxNameBytes, Text::name) &&
                c.text(m.action, kMaxNameBytes, Text::name) && c.num(m.deadline_s) &&
@@ -289,9 +295,8 @@ template <class C, class M> bool layout(C& c, M& m) {
                c.text(m.collector, kMaxNameBytes, Text::name) && c.num(m.expires_at) &&
                c.list(m.params, kMaxParams, params) && c.list(m.kv, kMaxStorageValues, storage);
     } else if constexpr (std::is_same_v<T, HelloAck>) {
-        return c.num(m.version) && c.list(m.names, kMaxPlugins, [&c](auto& n) {
-            return c.text(n, kMaxNameBytes, Text::name);
-        });
+        return c.list(m.names, kMaxPlugins,
+                      [&c](auto& n) { return c.text(n, kMaxNameBytes, Text::name); });
     } else if constexpr (std::is_same_v<T, Result>) {
         return c.num(m.rc) && c.num(m.status) && c.num(m.completeness) && c.num(m.truncated) &&
                c.text(m.provenance, kMaxProvenanceBytes, Text::any) &&
@@ -300,12 +305,9 @@ template <class C, class M> bool layout(C& c, M& m) {
         return c.text(m.text, kStreamRowMax, Text::any);
     } else if constexpr (std::is_same_v<T, StreamEnd>) {
         return c.num(m.rc);
-    } else if constexpr (std::is_same_v<T, HelperBye>) {
-        if (!c.num(m.reason))
-            return false;
-        return m.reason == kByeReasonIdle || c.fail(WireError::bad_field);
     } else {
-        static_assert(std::is_same_v<T, Cancel> || std::is_same_v<T, Bye>);
+        static_assert(std::is_same_v<T, Cancel> || std::is_same_v<T, Bye> ||
+                      std::is_same_v<T, HelperBye>);
         return true;
     }
 }

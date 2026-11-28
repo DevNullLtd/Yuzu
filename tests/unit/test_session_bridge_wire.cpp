@@ -104,10 +104,8 @@ int overflowing_execute(YuzuCommandContext* ctx, const char*, const YuzuParam*, 
 
 TEST_CASE("session wire: every frame type survives a round trip", "[session_bridge][wire]") {
     {
-        const auto f = round_trip({0, wire::Hello{1, 60, {{"/opt/yuzu/plugins/a.so", kSha}}}});
+        const auto f = round_trip({0, wire::Hello{{{"/opt/yuzu/plugins/a.so", kSha}}}});
         const auto& m = std::get<wire::Hello>(f.body);
-        CHECK(m.version == 1);
-        CHECK(m.idle_s == 60);
         REQUIRE(m.plugins.size() == 1);
         CHECK(m.plugins[0].path == "/opt/yuzu/plugins/a.so");
         CHECK(m.plugins[0].sha256 == kSha);
@@ -138,7 +136,7 @@ TEST_CASE("session wire: every frame type survives a round trip", "[session_brid
     round_trip({6, wire::Cancel{}});
     round_trip({0, wire::Bye{}});
     {
-        const auto f = round_trip({0, wire::HelloAck{1, {"interaction", "other"}}});
+        const auto f = round_trip({0, wire::HelloAck{{"interaction", "other"}}});
         CHECK(std::get<wire::HelloAck>(f.body).names ==
               std::vector<std::string>{"interaction", "other"});
     }
@@ -155,8 +153,7 @@ TEST_CASE("session wire: every frame type survives a round trip", "[session_brid
     CHECK(std::get<wire::Row>(round_trip({9, wire::Row{"response|ok"}}).body).text ==
           "response|ok");
     CHECK(std::get<wire::StreamEnd>(round_trip({9, wire::StreamEnd{3}}).body).rc == 3);
-    CHECK(std::get<wire::HelperBye>(round_trip({0, wire::HelperBye{}}).body).reason ==
-          wire::kByeReasonIdle);
+    round_trip({0, wire::HelperBye{}});
 }
 
 TEST_CASE("session wire: malformed frames are refused", "[session_bridge][wire]") {
@@ -179,14 +176,14 @@ TEST_CASE("session wire: malformed frames are refused", "[session_bridge][wire]"
     CHECK(decode_error(raw_frame(4, field(le(0, 4)))) == trailing_bytes);
     CHECK(decode_error(raw_frame(19, field(le(0, 4)) + "x")) == trailing_bytes);
     CHECK(decode_error(raw_frame(18, le(100, 4) + "short")) == bad_field);
-    CHECK(decode_error(raw_frame(20, field(le(2, 1)))) == bad_field); // not a known reason
+    CHECK(decode_error(raw_frame(20, field(le(1, 1)))) == trailing_bytes); // a HelperBye has no field
 
     // Identifiers: a NUL or a byte outside [A-Za-z0-9_] is refused in both directions.
     for (const std::string& bad : {std::string{"a\0b", 3}, std::string{"a b"}, std::string{"a-b"},
                                    std::string{}}) {
         CHECK(encode_error({1, wire::Call{bad, "act", 1, {}, {}}}) == bad_identifier);
         CHECK(encode_error({1, wire::Call{"p", bad, 1, {}, {}}}) == bad_identifier);
-        CHECK(decode_error(raw_frame(16, field(le(1, 2)) + field(le(1, 2)) + field(bad))) ==
+        CHECK(decode_error(raw_frame(16, field(le(1, 2)) + field(bad))) ==
               bad_identifier);
     }
     CHECK(encode_error({1, wire::Call{std::string(65, 'a'), "act", 1, {}, {}}}) == bad_field);
@@ -194,8 +191,8 @@ TEST_CASE("session wire: malformed frames are refused", "[session_bridge][wire]"
           bad_identifier);
     CHECK(encode_error({1, wire::Call{"p", "a", 1, {{std::string{"\0", 1}, "v"}}, {}}}) ==
           bad_identifier);
-    CHECK(encode_error({0, wire::Hello{1, 1, {{"/p", std::string(64, 'A')}}}}) == bad_identifier);
-    CHECK(encode_error({0, wire::Hello{1, 1, {{"", kSha}}}}) == bad_identifier);
+    CHECK(encode_error({0, wire::Hello{{{"/p", std::string(64, 'A')}}}}) == bad_identifier);
+    CHECK(encode_error({0, wire::Hello{{{"", kSha}}}}) == bad_identifier);
     CHECK(encode_error({1, wire::Call{"p", "a", 1, {}, {{"k", std::string(4097, 'v')}}}}) ==
           bad_field);
     CHECK(encode_error({1, wire::Result{0, 0, 0, 0, std::string(257, 'p'), ""}}) == bad_field);
@@ -214,17 +211,27 @@ TEST_CASE("session wire: list limits", "[session_bridge][wire]") {
     const std::vector<wire::KeyValue> many(65, {"k", "v"});
     CHECK(encode_error({1, wire::Call{"p", "a", 1, many, {}}}) == too_many);
     CHECK(encode_error({1, wire::Call{"p", "a", 1, {}, {17, {"k", "v"}}}}) == too_many);
-    CHECK(encode_error({0, wire::Hello{1, 1, {65, {"/p", kSha}}}}) == too_many);
-    CHECK(encode_error({0, wire::HelloAck{1, {65, "n"}}}) == too_many);
+    CHECK(encode_error({0, wire::Hello{{65, {"/p", kSha}}}}) == too_many);
+    CHECK(encode_error({0, wire::HelloAck{{65, "n"}}}) == too_many);
     round_trip({1, wire::Call{"p", "a", 1, {64, {"k", "v"}}, {16, {"k", "v"}}}});
 
     // The decoder checks the announced count before it reads or reserves a single entry.
     const std::string call_head = field("p") + field("a") + field(le(1, 4));
     CHECK(decode_error(raw_frame(2, call_head + field(le(65, 2)))) == too_many);
     CHECK(decode_error(raw_frame(2, call_head + field(le(0, 2)) + field(le(17, 2)))) == too_many);
-    CHECK(decode_error(raw_frame(1, field(le(1, 2)) + field(le(1, 4)) + field(le(65, 2)))) ==
-          too_many);
-    CHECK(decode_error(raw_frame(16, field(le(1, 2)) + field(le(65535, 2)))) == too_many);
+    CHECK(decode_error(raw_frame(1, field(le(65, 2)))) == too_many);
+    CHECK(decode_error(raw_frame(16, field(le(65535, 2)))) == too_many);
+}
+
+TEST_CASE("session wire: lower-case hex helpers", "[session_bridge][wire]") {
+    const std::uint8_t bytes[] = {0x00, 0x0f, 0xa5, 0xff};
+    CHECK(wire::hex_lower(bytes) == "000fa5ff");
+    CHECK(wire::hex_lower({}).empty());
+    CHECK(wire::is_lower_hex("000fa5ff", 8));
+    CHECK_FALSE(wire::is_lower_hex("000fa5ff", 7)); // the length is exact
+    CHECK_FALSE(wire::is_lower_hex("000FA5FF", 8)); // lower case only
+    CHECK_FALSE(wire::is_lower_hex("000fa5fg", 8));
+    CHECK(wire::is_lower_hex("", 0));
 }
 
 TEST_CASE("session wire: helper codes are clamped", "[session_bridge][wire]") {

@@ -96,7 +96,7 @@ struct Worker {
 class HelperLoop : public std::enable_shared_from_this<HelperLoop> {
 public:
     HelperLoop(HelperChannel& channel, const HelperTimes& times)
-        : channel_{channel}, times_{times}, idle_{times.idle} {}
+        : channel_{channel}, times_{times} {}
 
     HelperExit run();
 
@@ -149,7 +149,6 @@ private:
 
     HelperChannel& channel_;
     const HelperTimes times_;
-    std::chrono::steady_clock::duration idle_;
     std::mutex send_mu_;
     std::unique_ptr<KvStore> memory_;
     std::map<std::string, LoadedPlugin, std::less<>> plugins_;
@@ -222,13 +221,11 @@ HelperExit HelperLoop::run() {
         if (auto decoded = wire::decode_frame(bytes_of(*first)))
             frame = std::move(*decoded);
     const auto* hello = frame ? std::get_if<wire::Hello>(&frame->body) : nullptr;
-    if (hello == nullptr || hello->version != wire::kProtocolVersion) {
+    if (hello == nullptr) {
         channel_.close();
         out.end = HelperEnd::protocol_error;
         return out;
     }
-    if (hello->idle_s != 0)
-        idle_ = (std::min)(idle_, std::chrono::steady_clock::duration{std::chrono::seconds{hello->idle_s}});
     load_plugins(*hello);
 
     wire::HelloAck ack;
@@ -252,7 +249,7 @@ HelperExit HelperLoop::run() {
         // deadline there is nothing to wait for but a frame or a worker's end.
         SteadyTime until = (SteadyTime::max)();
         if (active_ == 0)
-            until = last_activity_ + idle_;
+            until = last_activity_ + times_.idle;
         for (const auto& [id, deadline] : calls_)
             until = (std::min)(until, deadline + times_.call_grace);
         if (until == (SteadyTime::max)())
@@ -264,7 +261,7 @@ HelperExit HelperLoop::run() {
         const SteadyTime t = now();
         const bool wedged = std::ranges::any_of(
             calls_, [&](const auto& call) { return t >= call.second + times_.call_grace; });
-        if (wedged || (active_ == 0 && t >= last_activity_ + idle_)) {
+        if (wedged || (active_ == 0 && t >= last_activity_ + times_.idle)) {
             stop_ = true;
             end_ = wedged ? HelperEnd::wedged : HelperEnd::idle;
         }
@@ -559,13 +556,6 @@ YUZU_EXPORT int yuzu_stream_emit(YuzuStreamContext* stream, const char* row) {
     }
     // The daemon enforces the same budgets again; these only tell the plugin first.
     return stream->loop->send_row(stream->id, text) ? 0 : 1;
-}
-
-YUZU_EXPORT int yuzu_stream_cancelled(YuzuStreamContext* stream) {
-    if (stream == nullptr)
-        return 1;
-    const std::lock_guard lock(stream->mu);
-    return stream->cancelled ? 1 : 0;
 }
 
 YUZU_EXPORT int64_t yuzu_stream_expires_at(YuzuStreamContext* stream) {

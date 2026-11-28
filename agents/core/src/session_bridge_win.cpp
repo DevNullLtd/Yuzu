@@ -294,8 +294,7 @@ public:
     }
 
     std::expected<std::unique_ptr<HelperChannel>, StartError>
-    start_helper(const SessionTarget& target, std::chrono::seconds idle,
-                 SteadyTime until) override {
+    start_helper(const SessionTarget& target, SteadyTime until) override {
         const std::string daemon_sid = own_user_sid();
         const auto sddl = pipe_sddl(daemon_sid, target.user_sid);
         if (!sddl)
@@ -305,8 +304,7 @@ public:
         std::string suffix;
         try {
             system_bridge_env({}).random(random, sizeof(random));
-            for (const std::uint8_t byte : random)
-                suffix += std::format("{:02x}", byte);
+            suffix = yuzu::shared::session_wire::hex_lower(random);
         } catch (const std::exception& e) {
             spdlog::error("session bridge: no random pipe name: {}", e.what());
             return start_error("windows:pipe_setup_failed");
@@ -355,8 +353,7 @@ public:
         if (run_bound.count() <= 0)
             return start_error("windows:start_timeout");
         const win::SessionTaskResult run =
-            win::run_session_task(target.session_id, suffix,
-                                  static_cast<std::uint32_t>(idle.count()), run_bound);
+            win::run_session_task(target.session_id, suffix, run_bound);
         if (run.status != BoundedStatus::Completed)
             return start_error("windows:session_task:" +
                                std::string{bounded_cause(run.status)});
@@ -393,8 +390,8 @@ std::unique_ptr<SessionBackend> make_platform_session_backend() {
 
 // ── The helper's side ────────────────────────────────────────────────────────
 
-int run_windows_session_helper(std::string_view pipe_suffix, std::chrono::seconds idle) {
-    if (!valid_pipe_suffix(pipe_suffix) || idle.count() <= 0)
+int run_windows_session_helper(std::string_view pipe_suffix) {
+    if (!valid_pipe_suffix(pipe_suffix))
         return kExitBadArguments;
 
     // SECURITY_ANONYMOUS: the daemon cannot act as this user through the pipe.
@@ -420,9 +417,7 @@ int run_windows_session_helper(std::string_view pipe_suffix, std::chrono::second
         return kExitPipeRefused;
 
     PipeChannel channel{std::move(pipe), /*server_end=*/false};
-    HelperTimes times;
-    times.idle = idle;
-    HelperExit ended = run_session_helper(channel, times);
+    HelperExit ended = run_session_helper(channel, HelperTimes{});
     int code = 0;
     switch (ended.end) {
     case HelperEnd::idle:

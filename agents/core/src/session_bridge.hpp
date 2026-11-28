@@ -1,8 +1,8 @@
 #pragma once
 
 // session_bridge.hpp -- the agent daemon's side of the user-session bridge: the seams to the
-// operating system (SessionBackend, HelperChannel), the router agent.cpp hands session actions to,
-// and the bridge that runs them in one helper process per user session.
+// operating system (SessionBackend, HelperChannel), the process-wide bridge agent.cpp hands session
+// actions to, and the bridge that runs them in one helper process per user session.
 
 #include "session_bridge_route.hpp"
 
@@ -100,8 +100,7 @@ public:
     list_sessions(std::chrono::steady_clock::time_point until) = 0;
     /// Start a helper in the target's session and return the connected pipe to it.
     [[nodiscard]] virtual std::expected<std::unique_ptr<HelperChannel>, StartError>
-    start_helper(const SessionTarget& target, std::chrono::seconds idle,
-                 std::chrono::steady_clock::time_point until) = 0;
+    start_helper(const SessionTarget& target, std::chrono::steady_clock::time_point until) = 0;
 };
 
 enum class FrameReadError { closed, timeout, bad_length };
@@ -119,20 +118,13 @@ struct RouteRequest {
     std::string_view origin_command_id; ///< empty when no server command asked
 };
 
-class YUZU_EXPORT SessionRouter {
-public:
-    virtual ~SessionRouter() = default;
-    [[nodiscard]] virtual RouteReply route(const RouteRequest& request) = 0;
-    /// The operating system says a session changed (a sign-in, a sign-out, an unlock): look at the
-    /// deadlines again. Safe from any thread; the default does nothing.
-    virtual void poke() noexcept {}
-};
+class YUZU_EXPORT SessionBridge;
 
-/// The process-wide router the daemon hands session actions to. Null: they answer not_reachable.
-YUZU_EXPORT void set_session_router(SessionRouter* router) noexcept;
-[[nodiscard]] YUZU_EXPORT SessionRouter* session_router() noexcept;
+/// The process-wide bridge the daemon hands session actions to. Null: they answer not_reachable.
+YUZU_EXPORT void set_session_router(SessionBridge* bridge) noexcept;
+[[nodiscard]] YUZU_EXPORT SessionBridge* session_router() noexcept;
 
-/// Poke the process-wide router, if there is one. For the service control handler, which calls it
+/// Poke the process-wide bridge, if there is one. For the service control handler, which calls it
 /// from the SCM's thread while the agent is alive (service_win.cpp holds the agent's lock).
 YUZU_EXPORT void poke_session_bridge() noexcept;
 
@@ -163,18 +155,18 @@ struct BridgePlugin {
     const YuzuPluginDescriptor* descriptor{nullptr};
 };
 
-class YUZU_EXPORT SessionBridge final : public SessionRouter {
+class YUZU_EXPORT SessionBridge final {
 public:
     /// `store` and `metrics` must outlive the bridge, and so must the descriptors in `plugins`.
     /// Returns once the stored surveys have been read (or after kStoreWait): a command redelivered
     /// after a crash finds its claim already resolved.
     SessionBridge(std::vector<BridgePlugin> plugins, std::unique_ptr<SessionBackend> backend,
                   IJournalStore& store, yuzu::MetricsRegistry& metrics, BridgeEnv env);
-    ~SessionBridge() override;
+    ~SessionBridge();
     SessionBridge(const SessionBridge&) = delete;
     SessionBridge& operator=(const SessionBridge&) = delete;
 
-    [[nodiscard]] RouteReply route(const RouteRequest& request) override;
+    [[nodiscard]] RouteReply route(const RouteRequest& request);
 
     /// The answer a survey command gave when it created its stream, for a delivery of the same
     /// command id that has no answer of its own: the stored terminal replay (`is_replay_stored`),
@@ -187,8 +179,9 @@ public:
     /// route() still running returns not_reachable, so the object must outlive it.
     void stop() noexcept;
 
-    /// Look at the deadlines again now: the clock has moved, or a session has changed.
-    void poke() noexcept override;
+    /// Look at the deadlines again now: the clock has moved, or a session has changed (a sign-in, a
+    /// sign-out, an unlock). Safe from any thread.
+    void poke() noexcept;
 
 private:
     struct Impl;

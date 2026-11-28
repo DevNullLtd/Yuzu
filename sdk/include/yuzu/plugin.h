@@ -408,9 +408,6 @@ YUZU_EXPORT int64_t yuzu_ctx_time_left_ms(YuzuCommandContext* ctx);
  */
 YUZU_EXPORT int yuzu_stream_emit(YuzuStreamContext* stream, const char* row);
 
-/** Non-zero once this run has been cancelled. */
-YUZU_EXPORT int yuzu_stream_cancelled(YuzuStreamContext* stream);
-
 /** When the answer window ends, in seconds since the Unix epoch. */
 YUZU_EXPORT int64_t yuzu_stream_expires_at(YuzuStreamContext* stream);
 

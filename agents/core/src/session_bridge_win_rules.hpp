@@ -12,6 +12,8 @@
 #include <yuzu/agent/win_registry_read.hpp>
 #include <yuzu/agent/win_wts_sessions.hpp>
 
+#include <session_bridge_wire.hpp> // is_lower_hex
+
 #include <algorithm>
 #include <charconv>
 #include <cstddef>
@@ -62,9 +64,7 @@ inline constexpr std::string_view kLocalSystemSid = "S-1-5-18";
 /// A pipe name suffix the daemon generated: 32 lower-case hexadecimal characters. The helper
 /// checks its argument against this before it opens anything.
 [[nodiscard]] inline bool valid_pipe_suffix(std::string_view s) {
-    return s.size() == 32 && std::ranges::all_of(s, [](char c) {
-               return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
-           });
+    return yuzu::shared::session_wire::is_lower_hex(s, 32);
 }
 
 /// What the helper's user may do to the pipe: FILE_GENERIC_READ (0x120089) and FILE_WRITE_DATA
@@ -89,16 +89,6 @@ static_assert((kPipeUserAccess & 0x00000004u) == 0);
     if (!valid_sid_string(service_sid_text))
         return std::nullopt;
     return std::format("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GRGX;;;{})", service_sid_text);
-}
-
-/// Descriptor text a caller hands to the task registration: only the characters task_sddl() and the
-/// well-known SDDL aliases use, so nothing else can reach the Task Scheduler as security text.
-[[nodiscard]] inline bool valid_task_sddl(std::string_view s) {
-    return !s.empty() && s.size() <= 512 && s.starts_with("D:") &&
-           std::ranges::all_of(s, [](char c) {
-               return (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == ':' || c == '(' ||
-                      c == ')' || c == ';' || c == '-';
-           });
 }
 
 /// Whether the owner of the pipe a helper opened is the daemon: LocalSystem, or the service's own

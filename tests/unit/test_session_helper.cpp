@@ -187,11 +187,10 @@ struct Run {
     }
 
     /// Hello, and the names the helper answers with.
-    std::vector<std::string> hello(std::vector<wire::PluginFile> plugins, std::uint32_t idle_s = 60) {
-        send(0, wire::Hello{wire::kProtocolVersion, idle_s, std::move(plugins)});
+    std::vector<std::string> hello(std::vector<wire::PluginFile> plugins) {
+        send(0, wire::Hello{std::move(plugins)});
         const auto ack = take_any<wire::HelloAck>();
         REQUIRE(ack);
-        CHECK(ack->second.version == wire::kProtocolVersion);
         return ack->second.names;
     }
     wire::Result call(std::uint32_t id, std::string action, std::vector<wire::KeyValue> params = {},
@@ -440,18 +439,16 @@ TEST_CASE("session helper: a collector's rows, budgets and cancellation", "[sess
 
 TEST_CASE("session helper: it leaves when idle, when told, or when the channel closes",
           "[session_helper][exit]") {
-    SECTION("with nothing to do it says Bye(idle) and returns") {
+    SECTION("with nothing to do it says Bye and returns") {
         Run run{HelperTimes{20ms, 5s}};
         run.hello({listed("session_fixture_plugin")});
-        const auto bye = run.take_any<wire::HelperBye>();
-        REQUIRE(bye);
-        CHECK(bye->second.reason == wire::kByeReasonIdle);
+        REQUIRE(run.take_any<wire::HelperBye>());
         CHECK(run.finish().end == HelperEnd::idle);
     }
     SECTION("a helper with work does not idle out") {
         Run run{HelperTimes{250ms, 5s}};
         // Hello and the run are queued together, so the helper has work before its idle time can pass.
-        run.send(0, wire::Hello{wire::kProtocolVersion, 60, {listed("session_fixture_plugin")}});
+        run.send(0, wire::Hello{{listed("session_fixture_plugin")}});
         run.start(1, "hold_pref", kPrefOne);
         REQUIRE(run.take_any<wire::HelloAck>());
         REQUIRE(run.take<wire::Row>([](std::uint32_t id, const wire::Row& r) {
@@ -500,15 +497,10 @@ TEST_CASE("session helper: the first frame is Hello, once", "[session_helper][pr
         CHECK(run.finish().end == HelperEnd::protocol_error);
         CHECK(run.pipe->closed);
     }
-    SECTION("a Hello of another version closes the channel") {
-        Run run;
-        run.send(0, wire::Hello{2, 60, {}});
-        CHECK(run.finish().end == HelperEnd::protocol_error);
-    }
     SECTION("a second Hello closes the channel") {
         Run run;
         run.hello({listed("session_fixture_plugin")});
-        run.send(0, wire::Hello{wire::kProtocolVersion, 60, {}});
+        run.send(0, wire::Hello{});
         CHECK(run.finish().end == HelperEnd::protocol_error);
         CHECK(run.pipe->closed);
     }
