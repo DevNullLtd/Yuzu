@@ -1158,7 +1158,8 @@ std::expected<void, std::string> GuardianEngine::start_local() {
     };
 
     // #5605: mark the boot re-arm walk so reconcile_rule_locked's shared seed block counts a
-    // rule whose boot seed lookup found no persisted baseline (boot_rebaselined_). The flag is
+    // rule whose boot seed lookup found no persisted baseline (boot_rebaselined_), a malformed
+    // one (boot_malformed_, #8019) or could not read it (boot_unreadable_, #5718). The flag is
     // mtx_-guarded (start_local and apply_rules both hold it), so apply_rules can never see it
     // set. The scope guard is function-scoped, so it clears the flag when start_local returns
     // (including on the catch arms below and an un-firewalled throw; the journal_flush pattern
@@ -1166,6 +1167,8 @@ std::expected<void, std::string> GuardianEngine::start_local() {
     // stays set through the summary logging after the loop, which never reaches
     // reconcile_rule_locked. The handler is assigned BEFORE the flag is set: a throwing
     // std::function assignment would otherwise leave the flag set with no guard to clear it.
+    // A store-wide fault is not counted: kv_->list() below returns an empty list on an error, so
+    // the walk then sees no rules and runs no seed lookup.
     GuardianRollback boot_walk_clear;
     boot_walk_clear.fn = [this] { boot_rearm_walk_ = false; };
     boot_rearm_walk_ = true;
@@ -1203,7 +1206,8 @@ std::expected<void, std::string> GuardianEngine::start_local() {
             // returned-false stays Inert, #2797) or a throw below marks the boot re-arm
             // unresolved; Accepted alone does not (the late variant is handled in the
             // maintenance tick).
-            switch (reconcile_rule_locked(rule)) { // either backend
+            // #5718: the walk replays cached rules, so it never asks for a forced verdict
+            switch (reconcile_rule_locked(rule, /*emit_verdicts=*/false)) { // either backend
             case ReconcileOutcome::Armed:
                 ++rearmed;
                 break;
@@ -2127,6 +2131,14 @@ std::uint64_t GuardianEngine::baseline_rebaselined_at_boot() const noexcept {
     return boot_rebaselined_.load(std::memory_order_relaxed);
 }
 
+std::uint64_t GuardianEngine::baseline_malformed_at_boot() const noexcept {
+    return boot_malformed_.load(std::memory_order_relaxed);
+}
+
+std::uint64_t GuardianEngine::baseline_unreadable_at_boot() const noexcept {
+    return boot_unreadable_.load(std::memory_order_relaxed);
+}
+
 std::uint64_t GuardianEngine::baseline_persist_refusals() const {
     const auto* p = baseline_persister_published_.load(std::memory_order_acquire);
     return p ? p->persist_refusals() : 0;
@@ -2328,7 +2340,26 @@ GuardianEngine::apply_rules(const gpb::GuaranteedStatePush& push) {
         content_id.clear();
         ack_maint_exceptions_.fetch_add(1, std::memory_order_relaxed);
     }
-    if (spark_runtime_ &&
+    // #5718: a push that carries emit_verdicts (a census resync request, set only by the operator
+    // push twins) is NEVER Suppressed. The flag is not part of guardian_push_content_id (it hashes
+    // full_sync and the rules only), so an identical flagged push is indistinguishable from the
+    // 25s heartbeat retry to the ledger; without this bypass it would be swallowed whenever
+    // pending is non-empty (a Committed receipt the maintenance tick has not drained) or a wedge
+    // is outstanding, and the request would be lost without a word. The bypass applies to every
+    // flagged push that passed the gates above (stopped, no kv, #5611, invalid and duplicate id)
+    // and to nothing else: the reconcile re-push, a Baseline deploy or delete and an unflagged
+    // operator push keep suppression exactly as before.
+    // Consequence (read from begin_full_application / begin_delta_application in
+    // guardian_arm_ack.cpp, each of which builds a fresh Application): a flagged push is ALWAYS a
+    // Reapply, so it starts a new application and wedge_suppress_count restarts at 0 (a delta also
+    // carries the unresolved outcome of every rule it does not name, a full_sync only the
+    // unattributed legacy debt). That is the same effect as the safety valve's own forced Reapply
+    // (decide_retry), not a new state. A flagged push during a hold therefore runs one full
+    // reconcile, in which a healthy unchanged rule and an identical in-flight arm are left alone
+    // and a rule that is not healthy is rebuilt (#4415, described in the comment above this
+    // check). Storm cases S1 to S7 in test_guardian_spark_reapply_skip_engine.cpp pin this for
+    // three flagged pushes in a row.
+    if (!push.emit_verdicts() && spark_runtime_ &&
         ack_ledger_->decide_retry(push.policy_generation(), content_id, push.full_sync(),
                                   *spark_runtime_) == GuardianArmAckLedger::RetryDecision::Suppress)
         return ack_ledger_->applied_count();
@@ -2650,6 +2681,7 @@ GuardianEngine::apply_rules(const gpb::GuaranteedStatePush& push) {
     }
 
     preserved_tally_.reset(); // #4415: this push's skipped-rule record starts empty
+    verdict_resync_marked_ = 0; // #5718: this push's forced-verdict marks start at zero
     rebuild_tally_.reset();   // #5719: this push's rebuilt-rule record starts empty
     for (const auto& rule : push.rules()) {
         // #4665: an empty rule_id is one shape of an invalid rule_id, already
@@ -2675,7 +2707,7 @@ GuardianEngine::apply_rules(const gpb::GuaranteedStatePush& push) {
         // that triggered this). (rung 7.7b PR-1 item 3 / Sol B1 + Fable.)
         ReconcileOutcome outcome = ReconcileOutcome::Inert;
         try {
-            outcome = reconcile_rule_locked(rule); // step 4: arm/withdraw (rung 7)
+            outcome = reconcile_rule_locked(rule, push.emit_verdicts()); // step 4: arm/withdraw (rung 7)
         } catch (...) {
             ++reconcile_failures;
             arm_failures_.fetch_add(1, std::memory_order_relaxed);
@@ -2717,6 +2749,31 @@ GuardianEngine::apply_rules(const gpb::GuaranteedStatePush& push) {
         if (outcome == ReconcileOutcome::Accepted)
             ++pending_arms;
         ++applied;
+    }
+
+    if (push.emit_verdicts()) {
+        // #5718: one count-only line per FLAGGED push that reaches the end of the rule loop, full
+        // AND delta (unlike the full_sync-only preserved and rebuild lines below), so an operator
+        // can tell that a census resync request was applied and on which path. `marked` is how many
+        // rules were marked for a forced verdict: healthy, unchanged, committed rules on the Spark
+        // path. It is NOT the number of verdicts that will be emitted (a marked rule's verdict is
+        // owed until its next evaluation commits) and it never names a rule id. The path uses the
+        // SAME expression as the rebuild line below and reconcile_rule_locked's try_spark, so
+        // `path=legacy` covers a legacy-path agent AND a Spark-preferring one whose Spark is
+        // Unwired or SparkFailed, where marked is always 0. In its OWN try, best-effort like the
+        // neighbouring lines; the count is read-only here, the marks were set under mtx_ above.
+        try {
+            const bool spark_path =
+                prefer_spark_ && spark_availability_ == SparkAvailability::Available;
+            auto line = "Guardian: census resync requested (marked=" +
+                        std::to_string(verdict_resync_marked_) +
+                        ", full_sync=" + (push.full_sync() ? "true" : "false") +
+                        ", path=" + (spark_path ? "spark" : "legacy") + ")";
+            spdlog::info("{}", line);
+            last_census_resync_line_for_test_ = std::move(line);
+            ++census_resync_line_count_for_test_;
+        } catch (...) {
+        }
     }
 
     if (push.full_sync()) {
@@ -3065,6 +3122,21 @@ std::string GuardianEngine::last_full_sync_preserved_line_for_test() const {
 std::string GuardianEngine::last_full_sync_rebuild_line_for_test() const {
     std::lock_guard lock(mtx_);
     return last_full_sync_rebuild_line_for_test_;
+}
+
+std::size_t GuardianEngine::last_verdict_resync_marked_for_test() const {
+    std::lock_guard lock(mtx_);
+    return verdict_resync_marked_;
+}
+
+std::string GuardianEngine::last_census_resync_line_for_test() const {
+    std::lock_guard lock(mtx_);
+    return last_census_resync_line_for_test_;
+}
+
+std::uint64_t GuardianEngine::census_resync_line_count_for_test() const {
+    std::lock_guard lock(mtx_);
+    return census_resync_line_count_for_test_;
 }
 
 GuardianEngine::UnsupportedLogRecord GuardianEngine::last_unsupported_log_for_test() const {
@@ -3688,7 +3760,7 @@ bool GuardianEngine::start_guard_for_rule_locked(const gpb::GuaranteedStateRule&
 }
 
 GuardianEngine::ReconcileOutcome
-GuardianEngine::reconcile_rule_locked(const gpb::GuaranteedStateRule& rule) {
+GuardianEngine::reconcile_rule_locked(const gpb::GuaranteedStateRule& rule, bool emit_verdicts) {
     if (!rule.enabled()) {
         if (spark_runtime_)
             spark_runtime_->detach_rule(rule.rule_id());
@@ -3769,15 +3841,22 @@ GuardianEngine::reconcile_rule_locked(const gpb::GuaranteedStateRule& rule) {
         // before the backend fork, so it runs once per rule on BOTH backends (the legacy branch
         // seeds a second time inside start_guard_for_rule_locked, which is deliberately NOT
         // instrumented: counting there would double-count) and before the Unwired/SparkFailed
-        // return below. Only a genuinely Absent record counts. A read error and a malformed
-        // record already log, and a fingerprint mismatch (a retarget) reads as Ok here and is
-        // not counted; a retarget whose new capture was never persisted before a crash reads
-        // the same way, so a lost capture of that kind moves no signal (documented gap).
+        // return below. A genuinely Absent record counts in boot_rebaselined_, a PRESENT but
+        // malformed one counts in boot_malformed_ (#8019) and a read error from the KV store
+        // counts in boot_unreadable_ (#5718): disjoint, at most one per rule, all only while the
+        // boot walk runs. A read error and a malformed record already log. A fingerprint
+        // mismatch (a retarget) reads as Ok here and is not counted; a retarget whose new
+        // capture was never persisted before a crash reads the same way, so a lost capture of
+        // that kind moves no signal (documented gap).
         BaselineReadOutcome seed_outcome = BaselineReadOutcome::Ok;
         if (auto seeded = guardian_seed_baseline(*kv_, rule.rule_id(), fingerprint, &seed_outcome))
             assertion->expected_hash = *seeded;
         else if (boot_rearm_walk_ && seed_outcome == BaselineReadOutcome::Absent)
             boot_rebaselined_.fetch_add(1, std::memory_order_relaxed);
+        else if (boot_rearm_walk_ && seed_outcome == BaselineReadOutcome::Malformed)
+            boot_malformed_.fetch_add(1, std::memory_order_relaxed);
+        else if (boot_rearm_walk_ && seed_outcome == BaselineReadOutcome::ReadError)
+            boot_unreadable_.fetch_add(1, std::memory_order_relaxed);
         if (seed_read_hook_for_test_)
             seed_read_hook_for_test_(rule.rule_id());
     }
@@ -3837,10 +3916,18 @@ GuardianEngine::reconcile_rule_locked(const gpb::GuaranteedStateRule& rule) {
             // (#4221 up-2) - re-observing an already-Wedged head via an identical retry,
             // whose receipt is in that case already terminal) before ever throwing a
             // synchronous error.
-            auto res = spark_runtime_->attach_rule(GuardianSparkRuntime::NonWaiting{},
-                                                   rule.rule_id(), std::move(*spec),
-                                                   std::move(*assertion),
-                                                   /*emit_compliant_edge=*/true);
+            // #5718: a flagged push asks the runtime to mark this rule for a forced verdict IF the
+            // attach turns out to be an Armed skip (healthy, unchanged, committed). Any other
+            // outcome (a first attach, a rebuild, an in-flight or wedged re-observation) is
+            // unaffected: a rebuilt rule emits its own first verdict, and a re-observed arm emits one
+            // when it commits. Production always passes emit_compliant_edge true, so a marked rule
+            // can produce a compliant verdict (a generation built without the edge could not).
+            auto res = spark_runtime_->attach_rule(
+                GuardianSparkRuntime::NonWaiting{}, rule.rule_id(), std::move(*spec),
+                std::move(*assertion),
+                /*emit_compliant_edge=*/true,
+                emit_verdicts ? GuardianSparkRuntime::VerdictResync::Yes
+                              : GuardianSparkRuntime::VerdictResync::No);
             // TEST-ONLY: the fence (baseline_fence) is still held here, after attach_core's
             // staged read; pins that it spans the whole attach, not just the seed read.
             if (post_attach_hook_for_test_)
@@ -3876,6 +3963,8 @@ GuardianEngine::reconcile_rule_locked(const gpb::GuaranteedStateRule& rule) {
             // the runtime's mechanism path; apply_rules logs the aggregate after the rule loop.
             // A skip that is still Pending (Accepted) is NOT a confirmed arm: it is reported
             // separately so the reader keeps waiting for its outcome (R5.7 completeness).
+            if (res->verdict_forced)
+                ++verdict_resync_marked_; // #5718: mtx_ held; reset at the top of apply_rules' loop
             if (res->skipped) {
                 if (res->kind == GuardianSparkRuntime::ArmOutcomeKind::Armed)
                     preserved_tally_.note(rule.rule_id());
@@ -4065,6 +4154,8 @@ void GuardianEngine::wire_spark_engine(SparkEngine* engine, bool spark_disabled_
         GuardianSparkRuntime::Config spark_runtime_cfg{};
         if (test_spark_backend_op_deadline_)
             spark_runtime_cfg.backend_op_deadline = *test_spark_backend_op_deadline_;
+        if (test_spark_outbox_capacity_)
+            spark_runtime_cfg.outbox_capacity = *test_spark_outbox_capacity_;
         // UP-14: the runtime co-owns the engine's emit-order source (shared_ptr, per the
         // own-everything-borrow-nothing rule below) so Spark lifecycle entries and legacy
         // events draw from ONE sequence. The source lives in the engine, not here, because

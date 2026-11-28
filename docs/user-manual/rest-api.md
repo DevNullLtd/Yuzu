@@ -928,7 +928,7 @@ List all management groups.
       "description": "Dynamic group for all Windows endpoints",
       "parent_id": "",
       "membership_type": "dynamic",
-      "scope_expression": "os = 'windows'",
+      "scope_expression": "ostype == 'windows'",
       "created_by": "admin",
       "created_at": 1710850000,
       "updated_at": 1710850000
@@ -1042,7 +1042,7 @@ Update a management group. Only the fields provided in the request body are chan
   "description": "Updated description",
   "parent_id": "f6e5d4c3b2a1",
   "membership_type": "dynamic",
-  "scope_expression": "os = 'linux' AND tag:environment = 'production'"
+  "scope_expression": "ostype == 'linux' AND tag:environment == 'production'"
 }
 ```
 
@@ -5692,7 +5692,7 @@ List all policies.
       "id": "pol-xyz789",
       "name": "baseline-security",
       "fragment_id": "frag-abc123",
-      "scope_expression": "tag:environment = 'production'",
+      "scope_expression": "tag:environment == 'production'",
       "enabled": true,
       "management_groups": ["eu-production"],
       "triggers": [{"type": "interval", "config": {"interval_seconds": 300}}],
@@ -5750,7 +5750,7 @@ Get policy detail including compliance summary.
     "id": "pol-xyz789",
     "name": "baseline-security",
     "fragment_id": "frag-abc123",
-    "scope_expression": "tag:environment = 'production'",
+    "scope_expression": "tag:environment == 'production'",
     "enabled": true,
     "remediation_available": true,
     "management_groups": ["eu-production"],
@@ -6027,7 +6027,7 @@ top-level fields (not nested under a `"policy"` key), A4-enveloped. MCP twin:
     "description": "",
     "yaml_source": "apiVersion: yuzu.io/v1alpha1\nkind: Policy\n...",
     "fragment_id": "frag-abc123",
-    "scope_expression": "tag:environment = 'production'",
+    "scope_expression": "tag:environment == 'production'",
     "enabled": true,
     "remediation_available": true,
     "inputs": { "severity": "high" },
@@ -12532,14 +12532,44 @@ Queue a push of the active rule set to scoped agents. Returns `202 Accepted` —
 
 | Field | Type | Required | Description |
 |---|---|---|---|
-| `scope` | string | No | Scope DSL selector. Empty = all agents. |
+| `scope` | string | No | Scope DSL selector. Empty = all agents. A value that is present and not a JSON string (a number, `null`, an array) is refused with `400`. |
 | `full_sync` | boolean | No | If `true`, agents replace their rule set; otherwise (the default, so a request that omits it) they merge. A merge push does not retry a rule it omits that is still unresolved on the agent (the agent holds its policy generation instead); only a full push, or a push that names the rule, does. See [Guaranteed State](guaranteed-state.md). |
+| `emit_verdicts` | boolean | No | Default `false`. If `true`, each agent that receives the push sends a fresh verdict (`guard.compliant` or `drift.detected`) for every healthy, unchanged rule the push would otherwise leave untouched, so census rows lost with the server's state are written again (the census resync). Effective only on agents that run the Spark detection path, which no released agent does today; other agents ignore it. It costs about one event per healthy rule per in-scope agent, is meant to be sent once and never automated. The server does not pace the burst; send about 1,000 agents per push (an estimate; scope by tag) and watch the ingest signals in the Guaranteed State manual, section Cost and pacing. Per push and never stored; the heartbeat reconcile and a Baseline deploy or delete never set it. A value that is present and not a JSON boolean (a string, a number, `null`, an array) is refused with `400`, never read as `false`. Read the result with `GET /api/v1/guaranteed-state/rules/{rule_id}/status`, not the fleet status counts. See "Resyncing the compliance census" in [Guaranteed State](guaranteed-state.md). With an empty or omitted `scope` (the whole fleet) it is refused with `400` unless `acknowledge_fleet_wide` is `true`. |
+| `acknowledge_fleet_wide` | boolean | No | Default `false`. Must be `true` to send `emit_verdicts: true` with an empty or omitted `scope`, which asks every connected agent for a verdict burst; ignored otherwise. A value that is present and not a JSON boolean is refused with `400`. |
+| `acknowledge_empty_rule_set` | boolean | No | Default `false`. Must be `true` to send `full_sync: true` when no enabled rule with a structured spec is a member of a deployed Baseline (no rules, no deployed Baseline, a deployed Baseline whose snapshot is empty or malformed, no rule that is a member of one, only disabled members, only members the builder drops for an invalid `rule_id` or a `spec_json` nested past the depth cap, only members with no structured spec, or only members whose spark `type` is not one the server publishes (`registry-change`, `file-change` or `service-status-change`, exact match), whose assertion `type` is not one the server publishes (`registry-value-equals`, `file-exists`, `file-hash-equals`, `service-running` or `service-stopped`, exact match) or whose assertion does not fit its spark; a member with no structured spec, an unrecognised spark or assertion type or an assertion that does not fit its spark is sent, arms nothing and is not counted in the effective set), which converges every agent in scope to zero guards; ignored otherwise (a delta push reads neither the rules nor the deployed set for this check). The count is the deliverable rules that carry a structured spec (a spark and an assertion, each with a `type` that is one of the recognised tokens above, the assertion fitting its spark). Authoring rejects an unknown assertion `type` only inside the `service-` family and does not check that the assertion fits its spark, so a mistyped one outside that family, or a spark and assertion that do not fit, is caught here, at push time. It does not test the assertion's parameters (authoring validates them for the published assertion types) or the agent's OS support for a recognised pair (it tests the two `type` tokens and their fit only and does not know the agent's platform), it does not apply the per-agent OS-target and scope filters, and it is read separately from the fan-out's own read. A Baseline deploy or delete fires its own fleet-wide `full_sync` without this acknowledgement. The field is the one `POST /api/v1/guaranteed-state/policy-generation/raise` takes, but the test is wider here: that route still refuses only when there is no rule row or no deployed Baseline. A value that is present and not a JSON boolean is refused with `400`. |
 
-- **Response:** `202` with `data.queued = true`, `data.rules` (server-side rule count), `data.agents` (number of agents the push was dispatched to), `data.scope`.
-- **4xx:** `400` if the JSON body is present but not an object, or if `scope` fails to parse as a Scope DSL expression; `403` `cross-site request refused` for a cross-site or header-less cookie-session call (see above); `403` if a service-scoped API token calls this route — the single most severe instance of this confinement-gap class on this branch, since a `full_sync` push mutates what every OTHER service's agents enforce, not merely reads it. An invalid `scope` is refused with `400` before the fan-out reads the policy generation, the rule list or the deployed set, so it wins over a degraded-store `503` and does not disturb the heartbeat reconcile; a `group:` scope is not parsed here when a management-group store is wired (it names a group, and its members are looked up later).
-- **5xx:** `503` (A4 envelope, `retry_after_ms: 5000`) when a store read the push depends on could not be answered: the policy generation, the rule store, the Baseline deployed set, the tag store or custom-property store (read while resolving the push scope or the scope of a rule), or, for a `group:` scope, the management-group membership. Nothing was sent to any agent: the push is refused rather than fanned out with an empty or narrowed rule set (ADR-0038). Retry once the store recovers. The error message reads `guaranteed-state store degraded: a store the push depends on is degraded (guaranteed-state, Baseline, tag, custom-property or management-group)`, naming every store the push reads, not only the rule store. The audit row is `result=denied` with detail `store degraded scope="<sanitised-expr>"`. The heartbeat reconcile applies the same fail-closed rule (it declines to re-push rather than push an empty set).
-- **Audit:** `guaranteed_state.push` (`success` / `denied`). A server-initiated re-push to a lagging agent on heartbeat reconnect is audited separately under `guaranteed_state.reconcile` (principal `system`).
-- **MCP twin:** `push_guardian_rules` (#2146 Batch B1) — same gate, same scope-string push mechanism (not the shared `command_dispatch_fn`/`check_targeting_shape` chokepoint). Genuinely non-idempotent, annotated `idempotentHint:false`.
+- **Response:** `202` with `data.queued = true`, `data.rules` (server-side rule count), `data.agents` (Agents the push was dispatched to, not a delivery receipt and not a count of agents that honoured the request; `0` when nothing was dispatched), `data.scope`, `data.full_sync` and `data.emit_verdicts` (the values the push used) and `data.push_id` (always present: an opaque id for this push, also written to its audit rows as `push_id=`; see Audit below). When `emit_verdicts` was `true` the body also carries `data.note`, a fixed string that says `agents` counts dispatches, not honoured requests: an agent that does not run the Spark detection path (every released agent today) ignores `emit_verdicts`, so verify per rule with the rule-status route. The field is absent when `emit_verdicts` is `false`.
+- **4xx:** `400` if the JSON body is present but not an object, if `scope` is present and not a string, if `full_sync` or `emit_verdicts` is present and not a boolean (each a `denied` audit row with detail `invalid scope type`, `invalid full_sync` or `invalid emit_verdicts`, and nothing is sent; before #5718 a wrong-typed `scope` or `full_sync` threw out of the handler instead of answering a typed `400`), or if `scope` fails to parse as a Scope DSL expression, or if `acknowledge_fleet_wide` or `acknowledge_empty_rule_set` is present and not a boolean (detail `invalid acknowledge_fleet_wide` or `invalid acknowledge_empty_rule_set`); `400` `emit_verdicts with no scope asks every agent in the fleet for a verdict burst; name a scope, or resend with acknowledge_fleet_wide: true if the whole fleet is intended` when `emit_verdicts` is `true`, `scope` is empty or omitted and `acknowledge_fleet_wide` is not `true` (a `denied` row with detail `fleet-wide emit_verdicts not acknowledged`); `400` `no enabled rule with a structured spec is a member of a deployed Baseline, so a full_sync push would converge every agent in scope to zero guards; restore or re-deploy the rules, or resend with acknowledge_empty_rule_set: true if that is intended` when `full_sync` is `true`, the effective set (the enabled rules with a structured spec, a recognised spark type and a recognised assertion type that fits it, that are members of a deployed Baseline, read through the filter the fan-out uses) is empty and `acknowledge_empty_rule_set` is not `true` (a `denied` row with detail `empty rule set not acknowledged; rules=<N>; effective_rules=<K>; members=<M>`, where `members` counts the enabled members of deployed Baselines the push would send, before the structured-spec test; read the three numbers by name). The `remediation` says to restore or re-deploy the rules, give them a structured spec (a spark and an assertion, each with a type; both types must be ones the server publishes, which `GET /api/v1/guaranteed-state/schemas` lists, and the assertion must belong to its spark: `registry-change` takes `registry-value-equals`, `file-change` takes `file-exists` or `file-hash-equals`, `service-status-change` takes `service-running` or `service-stopped`), or resend with `acknowledge_empty_rule_set: true` if a push to an empty rule set is intended. If `members` is above zero and `effective_rules` is `0`, the deployed rules are sent but have no structured spec, an unrecognised spark or assertion type or an assertion that does not fit its spark: author or correct them, then push; acknowledge only if zero guards is intended. If both are `0`, nothing deployable is deployed, and the count cannot say whether the Baseline is not deployed, every member is disabled, or every enabled member is dropped: check the Baseline's deploy state, each member rule's `enabled` flag, and each member rule's `rule_id` and `spec_json` nesting depth; re-deploying the Baseline cures only the first. Both refusals carry a `remediation` in the error envelope, are decided before the push id is minted, and are refusals to correct, not retryable faults: nothing is sent, no `attempted` row is written and no `push_id` exists. `403` `cross-site request refused` for a cross-site or header-less cookie-session call (see above); `403` if a service-scoped API token calls this route, the single most severe instance of this confinement-gap class on this branch, since a `full_sync` push mutates what every OTHER service's agents enforce, not merely reads it. For a delta push, an invalid `scope` is refused with `400` before the fan-out reads the policy generation, the rule list or the deployed set, so it wins over a degraded-store `503` and does not disturb the heartbeat reconcile. A `full_sync` push takes the empty-rule-set read first, so there a degraded rule or deployed read answers `503`, and an empty effective set answers `400` for the missing acknowledgement, before the scope is parsed; a `group:` scope is not parsed here when a management-group store is wired (it names a group, and its members are looked up later).
+- **5xx:** `503` `audit log unavailable; the change was not made` (A4 envelope, `retry_after_ms: 5000`, header `Sec-Audit-Failed: true`) when the `attempted` audit row described under Audit cannot be stored. Nothing was sent to any agent; retry once the audit log is available. Before #5718 this route ignored an audit failure and sent the push anyway. `503` `push id unavailable; nothing was sent` or `target digest unavailable; nothing was sent` (A4 envelope, `retry_after_ms: 5000`) when the push id or the target digest could not be produced (a failed random source or digest provider); nothing was sent and a `denied` audit row records it. `503` `Guardian store degraded; nothing was sent` (A4 envelope, `retry_after_ms: 5000`, audit detail `store degraded: rule or deployed Baseline read unreadable`) when a `full_sync` push could not read the rule rows or the deployed Baseline members its empty-rule-set check needs (the push is refused, never read as empty, and the acknowledgement does not waive it); `503` `Guardian store degraded; nothing was sent` (same envelope, detail and retry advice) also answers when the Baseline store is closed. `503` `Baseline store unavailable; nothing was sent` (A4 envelope with no `retry_after_ms`, same audit detail) when the server has no Baseline store wired at all: that is a configuration fault, and repeating the call cannot cure it. The check is one more read of the rule rows and the deployed members on the request thread, taken before anything is sent. `503` (A4 envelope, `retry_after_ms: 5000`) when a store read the push depends on could not be answered: the policy generation, the rule store, the Baseline deployed set, the tag store or custom-property store (read while resolving the push scope or the scope of a rule), or, for a `group:` scope, the management-group membership. Nothing was sent to any agent: the push is refused rather than fanned out with an empty or narrowed rule set (ADR-0038). Retry once the store recovers. The error message reads `guaranteed-state store degraded: a store the push depends on is degraded (guaranteed-state, Baseline, tag, custom-property or management-group)`, naming every store the push reads, not only the rule store. The audit row is `result=denied` with detail `store degraded scope="<sanitised-expr>" push_id=<id>`. The heartbeat reconcile applies the same fail-closed rule (it declines to re-push rather than push an empty set).
+- **Audit:** `guaranteed_state.push` (`attempted` / `success` / `denied`). A push that passes the scope and store checks writes an `attempted` row immediately before its first send, with its targets already resolved; a push refused for a bad scope or a degraded store writes only a `denied` row. The `attempted` detail is `rules=<N> full_sync=<bool> scope="<expr>" emit_verdicts=<bool>[ ack_fleet_wide=true][ ack_empty_rule_set=true] push_id=<id> targets=<N> targets_sha256=<hex>`; the bracketed fixed tokens, in that order, appear on the `attempted` row only and only when that acknowledgement was what admitted the push (it would have been refused without it), so a deliberate fleet-wide census resync or a push to an empty rule set is distinguishable from an ordinary one. On a `full_sync` push `rules` here and `data.rules` in the response are the rule total the empty-rule-set check read. `targets` is how many agents the push resolved to and `targets_sha256` is the SHA-256 of their ids sorted ascending, each followed by one newline; both are computed once from the list the send loop uses. The `attempted` row records the INTENDED target set (a count and a digest) and the push id, not a delivery: the digest lets an operator who holds a candidate id list prove it is exactly the set the push resolved, it names no agent, and it is not a delivery receipt. A success row follows with detail `rules=<N> full_sync=<bool> scope="<expr>" agents=<N> emit_verdicts=<bool> push_id=<id> reached=<N>`; `reached` is the same number as `agents` (and as `data.agents`), the dispatches handed to the send path, not the agents that received or honoured the push. If an `attempted` row exists with no `success` or `denied` row for the same `push_id`, the server stopped before the outcome was written: treat every agent in the intended set as possibly reached and send the push again (an agent that already holds the pushed rule set is left in the same state, but a push with `emit_verdicts` sends a fresh verdict burst every time). A push whose scope is unparseable or whose stores are degraded is refused before the `attempted` row is written, so it writes only a `denied` row (detail `invalid scope="<expr>" push_id=<id>` or `store degraded scope="<expr>" push_id=<id>`) and no `attempted` row. To find an orphaned push after a server crash (the answer carrying the `push_id` was never sent), query the audit log for `action=guaranteed_state.push` by `principal` and a `since` / `until` window (`GET /api/v1/audit`; there is no filter on `result` or on `detail`) and look for a `push_id` with an `attempted` row and no `success` or `denied` row: treat its intended set as possibly reached and send the push again (a re-send of an `emit_verdicts` push is not idempotent and re-sends the burst); the dispatch records and per-agent command ids do not carry the `push_id`, so they join to a push only by time and principal. See the runbook in [Guaranteed State](guaranteed-state.md). A body refused before the fan-out (non-object JSON, a `scope`, `full_sync`, `emit_verdicts`, `acknowledge_fleet_wide` or `acknowledge_empty_rule_set` of the wrong type, or one of the two unacknowledged pushes above) writes only its `denied` row, with no push id, and a service-scoped token is denied with only a `denied` row. See `guaranteed_state.push` in [Audit Log](audit-log.md). When the `denied` row of any refusal decided from the request body onward cannot be stored (invalid JSON, a field of the wrong type, an invalid scope, the store-degraded `503`, a push id or target digest failure, the unwired, closed or unreadable Baseline store `503`s, and both acknowledgement `400`s), the refusal stands unchanged, with the same status and body, and the response carries `Sec-Audit-Failed: true`; the `attempted` row is different, its failure is the `503` described above and nothing is sent. The service-scoped-token and cross-site refusals are decided earlier and are not part of this. The MCP twin reports `audit_persisted: false` in the error data on the same refusals that write a `denied` row there (a wrong-typed argument writes none). A server-initiated re-push to a lagging agent on heartbeat reconnect is audited separately under `guaranteed_state.reconcile` (principal `system`).
+- **MCP twin:** `push_guardian_rules` (#2146 Batch B1) — same gate, same scope-string push mechanism (not the shared `command_dispatch_fn`/`check_targeting_shape` chokepoint). Genuinely non-idempotent, annotated `idempotentHint:false`. Takes the same `emit_verdicts` argument (a non-boolean value is `-32602`), echoes it in its payload, and carries the same `note` when it is `true`. Like this route it refuses a `scope` that is present and not a string (`-32602`, `scope must be a JSON string`) rather than reading it as the empty, fleet-wide scope, and it writes the same `attempted` row (with the same `push_id`, `targets` and `targets_sha256` keys) before the first send (when that row cannot be stored it answers an internal error carrying `audit_persisted: false` and sends nothing). Its payload carries the same `push_id`. It applies no MFA step-up and writes no `denied` row for an argument of the wrong type. It takes the same two acknowledgements and refuses the same two pushes with `-32602` (a refusal to correct, with the same `denied` rows and a `remediation`), writes the same `ack_*` tokens on its `attempted` row, and answers an internal error with `retry_after_ms` 5000 and a `denied` row when the rule rows or deployed members are unreadable. When the Baseline store is not wired it answers an internal error with no `retry_after_ms` (a configuration fault that repeating the call cannot cure) and the same `denied` row.
+
+**Example.** The census resync of a restored server (Route A in "Resyncing the compliance census" in [Guaranteed State](guaranteed-state.md)): one full push, limited by tag, with `emit_verdicts`:
+
+```bash
+curl -sS -X POST "$YUZU_URL/api/v1/guaranteed-state/push" \
+  -H "Authorization: Bearer $YUZU_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"scope":"tag:env == \"prod\"","full_sync":true,"emit_verdicts":true}'
+```
+
+```json
+{
+  "data": {
+    "queued": true,
+    "rules": 42,
+    "agents": 180,
+    "scope": "tag:env == \"prod\"",
+    "full_sync": true,
+    "emit_verdicts": true,
+    "push_id": "push-3f9a0c4e7b1d4a5e8c21f6d0b9a37e42",
+    "note": "agents counts dispatches, not honoured requests: an agent that does not run the Spark detection path (every released agent today) ignores emit_verdicts. Verify per rule with the rule-status route."
+  },
+  "meta": {"api_version": "v1"}
+}
+```
+
+`agents` is the number of agents the push was dispatched to and `rules` is the number of rules the server holds, not the number deployed to an agent. Neither says that any agent wrote a census row. `push_id` finds the push's audit rows (search the audit log for `push_id=<id>` on `guaranteed_state.push`).
 
 #### `GET /api/v1/guaranteed-state/policy-generation`
 
@@ -14788,7 +14818,7 @@ Validate a scope expression without executing it.
 
 ```json
 {
-  "expression": "os = 'windows' AND tag:environment = 'production'"
+  "expression": "ostype == 'windows' AND tag:environment == 'production'"
 }
 ```
 
@@ -14869,7 +14899,7 @@ let a service token probe or own-check a result set it never minted.
 ```json
 {
   "data": {
-    "expression": "os = 'windows'",
+    "expression": "ostype == 'windows'",
     "matched_count": 42,
     "matched_agents": ["agent-001", "agent-002"],
     "warning": "scope matches 63 agents (>50). Phase 2 write operations targeting this scope will require approval."
@@ -14897,7 +14927,7 @@ Estimate how many agents match a scope expression.
 
 ```json
 {
-  "expression": "os = 'windows' AND tag:environment = 'production'"
+  "expression": "ostype == 'windows' AND tag:environment == 'production'"
 }
 ```
 
