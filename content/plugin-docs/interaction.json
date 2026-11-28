@@ -1227,14 +1227,46 @@
             "status|ok"
           ],
           "truncated": false
+        },
+        {
+          "action": "survey_result",
+          "not_captured": null,
+          "params": "",
+          "rc": 1,
+          "result_status": {
+            "completeness": "UNKNOWN",
+            "provenance": "",
+            "status": "UNDECLARED"
+          },
+          "row_count": 1,
+          "rows": [
+            "status|error|answer-later surveys are not available on this OS"
+          ],
+          "truncated": false
+        },
+        {
+          "action": "survey_cancel",
+          "not_captured": null,
+          "params": "",
+          "rc": 1,
+          "result_status": {
+            "completeness": "UNKNOWN",
+            "provenance": "",
+            "status": "UNDECLARED"
+          },
+          "row_count": 1,
+          "rows": [
+            "status|error|answer-later surveys are not available on this OS"
+          ],
+          "truncated": false
         }
       ],
       "stamp": {
-        "date": "2026-09-06",
-        "host_class": "container",
-        "leg_hash": "dc6c8e5f72d5",
+        "date": "2026-11-28",
+        "host_class": "vm",
+        "leg_hash": "78ede327808b",
         "os": "linux",
-        "os_version": "Debian GNU/Linux 13 (trixie) aarch64",
+        "os_version": "Ubuntu 26.04.1 LTS x86_64",
         "privilege": "euid 0"
       }
     },
@@ -1320,15 +1352,47 @@
             "status|ok"
           ],
           "truncated": false
+        },
+        {
+          "action": "survey_result",
+          "not_captured": null,
+          "params": "",
+          "rc": 1,
+          "result_status": {
+            "completeness": "UNKNOWN",
+            "provenance": "",
+            "status": "UNDECLARED"
+          },
+          "row_count": 1,
+          "rows": [
+            "status|error|answer-later surveys are not available on this OS"
+          ],
+          "truncated": false
+        },
+        {
+          "action": "survey_cancel",
+          "not_captured": null,
+          "params": "",
+          "rc": 1,
+          "result_status": {
+            "completeness": "UNKNOWN",
+            "provenance": "",
+            "status": "UNDECLARED"
+          },
+          "row_count": 1,
+          "rows": [
+            "status|error|answer-later surveys are not available on this OS"
+          ],
+          "truncated": false
         }
       ],
       "stamp": {
         "date": "2026-11-28",
         "host_class": "bare-metal",
-        "leg_hash": "pending",
+        "leg_hash": "78ede327808b",
         "os": "macos",
         "os_version": "macOS 27.2.1 arm64",
-        "privilege": "interactive user (euid 501)"
+        "privilege": "euid 501"
       }
     },
     "windows": {
@@ -1339,13 +1403,13 @@
           "params": "",
           "rc": 1,
           "result_status": {
-            "completeness": "UNKNOWN",
-            "provenance": "",
-            "status": "UNDECLARED"
+            "completeness": "PARTIAL",
+            "provenance": "bridge:no_backend",
+            "status": "UNAVAILABLE"
           },
           "row_count": 1,
           "rows": [
-            "status|error|missing required parameter: title"
+            "status|not_reachable"
           ],
           "truncated": false
         },
@@ -1355,13 +1419,13 @@
           "params": "",
           "rc": 1,
           "result_status": {
-            "completeness": "UNKNOWN",
-            "provenance": "",
-            "status": "UNDECLARED"
+            "completeness": "PARTIAL",
+            "provenance": "bridge:no_backend",
+            "status": "UNAVAILABLE"
           },
           "row_count": 1,
           "rows": [
-            "status|error|missing required parameter: title"
+            "status|not_reachable"
           ],
           "truncated": false
         },
@@ -1371,13 +1435,13 @@
           "params": "",
           "rc": 1,
           "result_status": {
-            "completeness": "UNKNOWN",
-            "provenance": "",
-            "status": "UNDECLARED"
+            "completeness": "PARTIAL",
+            "provenance": "bridge:no_backend",
+            "status": "UNAVAILABLE"
           },
           "row_count": 1,
           "rows": [
-            "status|error|missing required parameter: title"
+            "status|not_reachable"
           ],
           "truncated": false
         },
@@ -1387,13 +1451,13 @@
           "params": "",
           "rc": 1,
           "result_status": {
-            "completeness": "UNKNOWN",
-            "provenance": "",
-            "status": "UNDECLARED"
+            "completeness": "PARTIAL",
+            "provenance": "bridge:no_backend",
+            "status": "UNAVAILABLE"
           },
           "row_count": 1,
           "rows": [
-            "status|error|missing required parameter: title"
+            "status|not_reachable"
           ],
           "truncated": false
         },
@@ -1413,15 +1477,47 @@
             "status|ok"
           ],
           "truncated": false
+        },
+        {
+          "action": "survey_result",
+          "not_captured": null,
+          "params": "",
+          "rc": 1,
+          "result_status": {
+            "completeness": "PARTIAL",
+            "provenance": "bridge:no_backend",
+            "status": "UNAVAILABLE"
+          },
+          "row_count": 1,
+          "rows": [
+            "status|not_reachable"
+          ],
+          "truncated": false
+        },
+        {
+          "action": "survey_cancel",
+          "not_captured": null,
+          "params": "",
+          "rc": 1,
+          "result_status": {
+            "completeness": "PARTIAL",
+            "provenance": "bridge:no_backend",
+            "status": "UNAVAILABLE"
+          },
+          "row_count": 1,
+          "rows": [
+            "status|not_reachable"
+          ],
+          "truncated": false
         }
       ],
       "stamp": {
-        "date": "2026-09-07",
+        "date": "2026-11-28",
         "host_class": "bare-metal",
-        "leg_hash": "dc6c8e5f72d5",
+        "leg_hash": "78ede327808b",
         "os": "windows",
-        "os_version": "Microsoft Windows NT 10.0.26200.0 x64",
-        "privilege": "SYSTEM"
+        "os_version": "Windows 10.0.26200 x86_64",
+        "privilege": "interactive user (elevated)"
       }
     }
   },

@@ -209,7 +209,46 @@ Each action writes one or more `key|value` lines via `write_output()`. The dashb
 ## Sample output
 
 <!-- BEGIN GENERATED: plugin-doc-gen samples -->
-**Windows** — captured: windows Microsoft Windows NT 10.0.26200.0 x64 · bare-metal · 2026-09-07 · SYSTEM · leg-hash dc6c8e5f72d5
+**Windows** — captured: windows Windows 10.0.26200 x86_64 · bare-metal · 2026-11-28 · interactive user (elevated) · leg-hash 78ede327808b
+
+```
+== action=notify
+status|not_reachable
+[result_status] UNAVAILABLE / PARTIAL / bridge:no_backend
+[rc] 1
+
+== action=message_box
+status|not_reachable
+[result_status] UNAVAILABLE / PARTIAL / bridge:no_backend
+[rc] 1
+
+== action=input
+status|not_reachable
+[result_status] UNAVAILABLE / PARTIAL / bridge:no_backend
+[rc] 1
+
+== action=survey
+status|not_reachable
+[result_status] UNAVAILABLE / PARTIAL / bridge:no_backend
+[rc] 1
+
+== action=set_dnd
+dnd_enabled|true
+status|ok
+[result_status] UNDECLARED / UNKNOWN
+
+== action=survey_result
+status|not_reachable
+[result_status] UNAVAILABLE / PARTIAL / bridge:no_backend
+[rc] 1
+
+== action=survey_cancel
+status|not_reachable
+[result_status] UNAVAILABLE / PARTIAL / bridge:no_backend
+[rc] 1
+```
+
+**macOS** — captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-11-28 · euid 501 · leg-hash 78ede327808b
 
 ```
 == action=notify
@@ -236,38 +275,19 @@ status|error|missing required parameter: title
 dnd_enabled|true
 status|ok
 [result_status] UNDECLARED / UNKNOWN
+
+== action=survey_result
+status|error|answer-later surveys are not available on this OS
+[result_status] UNDECLARED / UNKNOWN
+[rc] 1
+
+== action=survey_cancel
+status|error|answer-later surveys are not available on this OS
+[result_status] UNDECLARED / UNKNOWN
+[rc] 1
 ```
 
-**macOS** — captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-11-28 · interactive user (euid 501) · leg-hash pending
-
-```
-== action=notify
-status|error|missing required parameter: title
-[result_status] UNDECLARED / UNKNOWN
-[rc] 1
-
-== action=message_box
-status|error|missing required parameter: title
-[result_status] UNDECLARED / UNKNOWN
-[rc] 1
-
-== action=input
-status|error|missing required parameter: title
-[result_status] UNDECLARED / UNKNOWN
-[rc] 1
-
-== action=survey
-status|error|missing required parameter: title
-[result_status] UNDECLARED / UNKNOWN
-[rc] 1
-
-== action=set_dnd
-dnd_enabled|true
-status|ok
-[result_status] UNDECLARED / UNKNOWN
-```
-
-**Linux** — captured: linux Debian GNU/Linux 13 (trixie) aarch64 · container · 2026-09-06 · euid 0 · leg-hash dc6c8e5f72d5
+**Linux** — captured: linux Ubuntu 26.04.1 LTS x86_64 · vm · 2026-11-28 · euid 0 · leg-hash 78ede327808b
 
 ```
 == action=notify
@@ -294,6 +314,16 @@ status|error|missing required parameter: title
 dnd_enabled|true
 status|ok
 [result_status] UNDECLARED / UNKNOWN
+
+== action=survey_result
+status|error|answer-later surveys are not available on this OS
+[result_status] UNDECLARED / UNKNOWN
+[rc] 1
+
+== action=survey_cancel
+status|error|answer-later surveys are not available on this OS
+[result_status] UNDECLARED / UNKNOWN
+[rc] 1
 ```
 <!-- END GENERATED -->
 

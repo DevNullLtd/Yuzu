@@ -1,4 +1,4 @@
-captured: linux Debian GNU/Linux 13 (trixie) aarch64 · container · 2026-09-06 · euid 0 · leg-hash dc6c8e5f72d5
+captured: linux Ubuntu 26.04.1 LTS x86_64 · vm · 2026-11-28 · euid 0 · leg-hash 78ede327808b
 == action=notify
 status|error|missing required parameter: title
 [result_status] UNDECLARED / UNKNOWN / 
@@ -23,4 +23,14 @@ status|error|missing required parameter: title
 dnd_enabled|true
 status|ok
 [result_status] UNDECLARED / UNKNOWN / 
+
+== action=survey_result
+status|error|answer-later surveys are not available on this OS
+[result_status] UNDECLARED / UNKNOWN / 
+[rc] 1
+
+== action=survey_cancel
+status|error|answer-later surveys are not available on this OS
+[result_status] UNDECLARED / UNKNOWN / 
+[rc] 1
 
