@@ -522,11 +522,12 @@ TEST_CASE_METHOD(StepUpFixture,
                  "[pg][mfa][stepup]") {
     // The comparison is inclusive: a proof exactly `window` old passes, one millisecond more
     // fails. The boundary is pinned on the DURABLE row, whose age `db_now_ms - mfa_verified_ms`
-    // is on a fixed synthetic database clock and so is exact. The session's cached monotonic
-    // anchor is also checked (`proof.age_ms <= window_ms`), but against the real steady clock:
-    // anchoring it exactly at the window made the case fail whenever a millisecond or more
-    // passed before the check, which is common under TSan (#8095). Here it sits well inside the
-    // window, so the durable row alone decides each case.
+    // is on a fixed synthetic database clock and so is exact. The fixture's shared `durable`
+    // provider derives that age from the live steady clock, so anchoring the session exactly at
+    // the window let the row read a millisecond or more past it by the time the gate ran, common
+    // under TSan (#8095). decide_step_up also ages the cached monotonic anchor, in whole seconds;
+    // here it sits well inside the window, so the durable row alone decides each case. The cached
+    // anchor's own inclusive boundary is pinned in test_step_up_gate.cpp.
     httplib::Request req;
     const auto now = std::chrono::system_clock::now();
     constexpr std::int64_t kDbNowMs = 4'000'000'000'000;
