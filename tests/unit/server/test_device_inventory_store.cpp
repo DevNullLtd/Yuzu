@@ -5976,12 +5976,15 @@ TEST_CASE("a repaired removals claim is never below a tombstone a pass already d
         set_complete_since(pool, db_now_secs(pool) + 10 * kDay);
         // A failed REQUIRE below must not leave the pooled connection inside an open transaction.
         struct RollbackOnExit {
-            PGconn* conn;
-            bool done = false;
+            explicit RollbackOnExit(PGconn* c) : conn(c) {}
+            RollbackOnExit(const RollbackOnExit&) = delete;
+            RollbackOnExit& operator=(const RollbackOnExit&) = delete;
             ~RollbackOnExit() {
                 if (!done)
                     (void)yuzu::server::pg::exec_params(conn, "ROLLBACK", std::vector<std::string>{});
             }
+            PGconn* conn;
+            bool done = false;
         } guard{lease.get()};
         REQUIRE(yuzu::server::pg::exec_params(lease.get(), "BEGIN", std::vector<std::string>{}).status() ==
                 PGRES_COMMAND_OK);
@@ -6002,11 +6005,50 @@ TEST_CASE("a repaired removals claim is never below a tombstone a pass already d
         REQUIRE(claim.has_value());
         CHECK(*claim >= late_at); // with `now()` this is late_at - 1 or less
     }
+    SECTION("the production text of the automatic repair, run inside a transaction opened before the stamp") {
+        // The guard runs `every_pass_sql` INSIDE the pass transaction, the one place `now()` and
+        // `clock_timestamp()` differ: with `now()` the value is the transaction start and lands below a
+        // tombstone stamped later (the autocommit section below cannot tell the two apart).
+        auto lease = pool.acquire();
+        REQUIRE(lease);
+        exec_stmt(pool, "DELETE FROM device_inventory_store.retention_meta WHERE key = 'removals_complete_since'");
+        struct RollbackOnExit {
+            explicit RollbackOnExit(PGconn* c) : conn(c) {}
+            RollbackOnExit(const RollbackOnExit&) = delete;
+            RollbackOnExit& operator=(const RollbackOnExit&) = delete;
+            ~RollbackOnExit() {
+                if (!done)
+                    (void)yuzu::server::pg::exec_params(conn, "ROLLBACK", std::vector<std::string>{});
+            }
+            PGconn* conn;
+            bool done = false;
+        } guard{lease.get()};
+        REQUIRE(yuzu::server::pg::exec_params(lease.get(), "BEGIN", std::vector<std::string>{}).status() ==
+                PGRES_COMMAND_OK);
+        REQUIRE(yuzu::server::pg::exec_params(lease.get(), "SELECT now(), pg_sleep(1.3)", std::vector<std::string>{})
+                    .status() == PGRES_TUPLES_OK);
+        seed_tombstone(pool, "txn-victim", 0);
+        const long long stamp = count_rows(
+            pool, "SELECT removed_at FROM device_inventory_store.device_removal WHERE agent_id = 'txn-victim'");
+        REQUIRE(stamp > 0);
+        exec_stmt(pool, "DELETE FROM device_inventory_store.device_removal WHERE agent_id = 'txn-victim'");
+        const std::string pass_sql = DeviceInventoryStore::removals_repair_claim_sql();
+        // `$1` is the pass's own reading: here a stale one, as a transaction held open would give.
+        REQUIRE(yuzu::server::pg::exec_params(lease.get(), pass_sql.c_str(),
+                                              std::vector<std::string>{std::to_string(stamp - 1000)})
+                    .status() == PGRES_COMMAND_OK);
+        REQUIRE(yuzu::server::pg::exec_params(lease.get(), "COMMIT", std::vector<std::string>{}).status() ==
+                PGRES_COMMAND_OK);
+        guard.done = true;
+        const auto claim = store.removals_complete_since();
+        REQUIRE(claim.has_value());
+        CHECK(*claim >= stamp); // with `now()` in the statement this is stamp - 1 or less
+    }
     SECTION("the production text of the automatic repair writes the clock, floored at the pass reading") {
         // The guard binds `$1` = the pass's own reading. Run the PRODUCTION statement with a chosen
-        // `$1`: a reading far behind the clock must lose to `clock_timestamp()` (the old `$1` text
-        // would write the stale reading), a reading ahead of the clock is the floor, and a valid row
-        // is left alone.
+        // `$1` in autocommit: a reading far behind the clock must lose to the clock (the old `$1`
+        // text would write the stale reading), a reading ahead of the clock is the floor, and a valid
+        // row is left alone. The transaction section above covers `clock_timestamp()` vs `now()`.
         const std::string sql = DeviceInventoryStore::removals_repair_claim_sql();
         const auto run = [&](long long reading) {
             auto lease = pool.acquire();

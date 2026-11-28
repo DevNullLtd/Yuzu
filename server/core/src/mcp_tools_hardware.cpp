@@ -366,8 +366,9 @@ void handle_list_device_removals(const ToolCallContext& ctx) {
         if (read.error().kind == drp::ReadError::kClaimWarming) {
             // The completeness record was repaired within the last 300 s: nothing is wrong with the
             // store and nothing was served. A retryable error with the hint, NOT the busy counter (the
-            // cap was not hit). Unlike a busy refusal it held a slot and read rows, so it writes the
-            // generic call row (every MCP call is logged); no domain row, REST writes none.
+            // cap was not hit). Every MCP call is logged, so it writes the generic call row (the page
+            // rows were read before the refusal; the slot is already released); no domain row, and
+            // REST writes none.
             const bool generic_ok = ctx.audit(std::string(f.audit_outcome), f.audit_detail);
             answer(ctx, ctx.a4_error(kInternalError, std::string(f.message), std::string(f.remediation),
                                      f.retry_after_ms, {}, generic_ok));
@@ -684,7 +685,7 @@ constexpr ToolRecord kToolRecords[] = {
      "page. Read one page at a time: the tool shares the per-replica bulk-read slots with "
      "list_hardware_ci_records, and when every slot is taken the call is refused with a retryable "
      "error (retry_after_ms 2000: retry the same cursor after the hint with some jitter and back off on "
-     "repeats; give up after about 10 minutes of continuous refusals) and nothing is read. A first page right after a repair of the completeness record is a retryable error too (retry_after_ms, up to 300 seconds): wait the hint and repeat the same call. Read-only. A "
+     "repeats; give up after about 10 minutes of continuous refusals) and nothing is read. A first page right after a repair of the completeness record is a retryable error too (retry_after_ms, 301000 right after a repair and never above 600000): wait the hint and repeat the same call. Read-only. A "
      "tombstone ties a device identifier to a decommission, so every served page is audited as "
      "inventory.devices.removals and, unlike most MCP reads, fails CLOSED (no data, retryable error) "
      "when that audit row cannot be persisted.",

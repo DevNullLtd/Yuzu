@@ -65,8 +65,8 @@ def main() -> int:
     defined = set(re.findall(r"^\| (DEVREM-[A-Z0-9-]+) \|", doc, re.M))
     cited = set()
     for m in re.finditer(r"DEVREM-[A-Z0-9]+(?:-[A-Z0-9]+)*", doc):
-        if doc[m.end():m.end() + 1] == "*":
-            continue  # a wildcard such as DEVREM-*
+        if doc[m.end():m.end() + 1] == "*" or doc[m.end():m.end() + 2] == "-*":
+            continue  # a wildcard such as DEVREM-* or DEVREM-CLOCK-*
         cited.add(m.group(0))
     for c in sorted(cited - defined):
         print(f"{c} is cited in the review record but is not a defined table row")

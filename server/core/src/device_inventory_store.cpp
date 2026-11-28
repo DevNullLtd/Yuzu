@@ -1513,6 +1513,8 @@ DeviceInventoryStore::list_device_removals(const DeviceRemovalQuery& q) {
     return std::nullopt;
 }
 
+const char* DeviceInventoryStore::removals_repair_claim_sql() noexcept { return kRemovalsRepairClaimSql; }
+
 // Clock-guarded retention of the removal feed (docs/clock-guarded-retention.md, all seven parts
 // through the shared helper), modelled on SoftwareInventoryStore::run_retention_prune_changes.
 // Recorded decisions, per store:
@@ -1551,8 +1553,6 @@ DeviceInventoryStore::list_device_removals(const DeviceRemovalQuery& q) {
 // pass repairs nothing,
 // and the repair is logged at WARN by the guard. Until the next hourly pass reads degrade (503): the
 // reader never guesses. The prune takes no lease beyond the guard's own.
-const char* DeviceInventoryStore::removals_repair_claim_sql() noexcept { return kRemovalsRepairClaimSql; }
-
 int DeviceInventoryStore::run_retention_prune_removals() {
     if (!open_)
         return -1;

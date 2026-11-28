@@ -3837,7 +3837,11 @@ TEST_CASE("removals REST: a first page whose watermark is below complete_since i
     CHECK(t.busy_seen.empty());
     // Once the watermark has caught up with the claim the first page is served.
     t.removals_store.watermark = claim;
-    CHECK(t.sink.Get(std::string(kRemovalsPath) + since_query(claim))->status == 200);
+    const auto ok = t.sink.Get(std::string(kRemovalsPath) + since_query(claim));
+    REQUIRE(ok);
+    CHECK(ok->status == 200);
+    // Positive control for the nothing-served check above: a served body spells the key this way.
+    CHECK(ok->body.find("\"removals\":") != std::string::npos);
 }
 
 TEST_CASE("removals REST: a scope-confined caller is refused with a remediation and nothing is read",
@@ -4245,6 +4249,14 @@ TEST_CASE("mcp list_device_removals: a first page whose watermark is below compl
     REQUIRE(t.generic_rows.size() == 1);
     CHECK(t.generic_rows[0] == "mcp.list_device_removals|failure");
     CHECK(t.busy_seen.empty());
+    CHECK_FALSE(r["error"]["data"].contains("audit_persisted")); // the row persisted: the envelope omits the flag
+    // A generic row that cannot be written is said so on the error, and nothing is served.
+    t.generic_audit_ok = false;
+    const json dropped = t.call("list_device_removals", {{"removed_since", claim}});
+    REQUIRE(dropped.contains("error"));
+    CHECK(dropped["error"]["data"]["audit_persisted"] == false);
+    CHECK(dropped.dump().find("\"removals\"") == std::string::npos);
+    t.generic_audit_ok = true;
     t.removals_store.watermark = claim;
     CHECK_FALSE(t.call("list_device_removals", {{"removed_since", claim}}).contains("error"));
 }

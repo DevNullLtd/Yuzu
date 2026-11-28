@@ -690,6 +690,10 @@ TEST_CASE("removals page model: a cursor page is never refused as warming",
     const auto next = page_of(s, request(1000, first->next_cursor, 1));
     REQUIRE(next);
     CHECK_FALSE(next->next_removed_since.has_value());
+    // Control: the same state refuses a FIRST page.
+    const auto fresh = page_of(s, request(1000));
+    REQUIRE_FALSE(fresh);
+    CHECK(fresh.error() == drp::ReadError::kClaimWarming);
 }
 
 TEST_CASE("removals page model: a refused warming page frees its slot",
