@@ -4842,6 +4842,19 @@ test('HKEY_USERS listing callers refuse a failed listing lexical gate (#7035)',
   timeout: 30,
 )
 
+# #7877 Registry R2 (D17): the two hive pseudo-handle guards of the Registry mechanism -- the
+# ancestor walk (`probe_once`) never opens the hive root with a null subkey, and RegKeyHandle::reset
+# never closes a predefined HKEY (opening or closing the shared root handle signals every pending
+# notify on it, so a root-sheltered watch re-arms in a loop). Windows-only text the Linux and macOS
+# unit suites cannot execute, so lexical; carries its own in-memory mutation self-test. RED at
+# commit cG1 by design (the unfixed mechanism); green at cG2, which lands both guards.
+test('Registry hive pseudo-handle guards lexical gate (#7877 R2, D17)',
+  _python3_test,
+  args: [files('test_registry_root_guard_lexical.py')],
+  suite: 'agent',
+  timeout: 30,
+)
+
 # Pins kLiveReadProcessesTimeoutRetryMs (mcp_retry.hpp) to the processes plugin's kActionBudget,
 # which no static_assert can link (the plugin is a separate DSO). Carries its own in-memory self-test.
 # No build required; one process, well under a second.

@@ -18095,9 +18095,12 @@ namespace {
 /// YUZU_REQUIRE_WINDOWS_REGISTRY_TESTS is set to a non-empty value other than "0": the same
 /// semantics as skip_or_fail() in test_registry_win_internals.cpp and ci.yml's Windows leg, so a
 /// runner meant to run these cases cannot report them green without having run them. Every
-/// [7877] precondition skip that is about a missing privilege goes through here. The one
-/// deliberate bare SKIP() is skip_hkcr_case_under_local_system() below: a LocalSystem token
-/// has no per-user class view, which is a premise mismatch, not a privilege to require.
+/// [7877] precondition skip that is about a missing privilege goes through here. The TWO
+/// deliberate bare SKIP()s are skip_hkcr_case_under_local_system() below (a LocalSystem token
+/// has no per-user class view, which is a premise mismatch, not a privilege to require) and
+/// skip_unless_root_serial_host() near the end of this file (an exact root-notify count only
+/// means something on a host that runs one job at a time, so YUZU_REGISTRY_ROOT_SERIAL=1 is a
+/// property of the host, not a privilege a CI leg is required to hold).
 void skip_or_fail_registry(const std::string& why) {
     const char* req = std::getenv("YUZU_REQUIRE_WINDOWS_REGISTRY_TESTS");
     if (req != nullptr && req[0] != '\0' && std::string_view{req} != "0")
@@ -21919,6 +21922,318 @@ TEST_CASE("Registry spark (real mechanism): a re-pointed link whose new target r
     REQUIRE(rig.write("T2", 7));
     CHECK(eventually([&] { return h.fired() > before; }, kDeafBound));
     h.engine.stop();
+}
+
+// ── #7877 Registry R2, commit cG1: root-sheltered watches loop on the shared hive handle (D17) ─
+//
+// RED-FIRST. A watch whose target's top-level key is absent shelters on the hive ROOT, which is
+// a predefined pseudo-handle shared by the whole process (RegOpenKeyExW(HKEY_CURRENT_USER, null)
+// returns the predefined value itself). The R2 rig record measured, on build 26100: a bare open
+// of that pseudo-handle signals EVERY notify pending on it, closing it signals ALL of them, and
+// arming signals nothing. The mechanism opens the root in the ancestor walk and closes the
+// superseded handle after the commit, so a root-sheltered watch re-arms in a loop after ONE
+// top-level change, and two such watches signal each other with no change at all. The cases
+// below pin the repair (commit cG2: never close a predefined HKEY, and the ordinary walk assigns
+// the root instead of opening it) and are red until it lands.
+//
+//   * N15 (exact, rig only): N in {1, 2, 6} root-sheltered watches, verification OFF, ONE
+//     top-level create after all are established: exactly N notifications are consumed (one per
+//     watch) and then nothing for a 2 s quiet window, and every watch is still live afterwards.
+//     Gated by YUZU_REGISTRY_ROOT_SERIAL=1 because the four CI runner agents share one OS identity
+//     and so one HKCU: a top-level create by ANY other job fires every root-sheltered watch of
+//     every concurrent job, so an exact count is only true on a host that runs one job at a time.
+//   * N15c (bounded, CI-safe, ungated): N in {1, 2}, the same set-up; the quiet-window delta of
+//     the consumed count stays under a small bound. N = 1 catches the close self-loop (guard 1);
+//     N = 2 catches the open ping-pong (guard 2; a lone watch does not storm without guard 1's
+//     close). Verification is OFF, so it cannot see the verification-only early return that R2
+//     adds at c4: that one surfaces as the third-result strike fault in N9r and N14.
+//
+// Both bound themselves by TIME, never by count: with the loop present the consumed count grows
+// without limit, so a wait for "no more fires" would never end. Cleanup under a storm: the
+// RootStopGuard stops the engine (the mechanism stops consuming and re-arming), then the
+// harness is destroyed, then the rig removes its keys. RAII on every path, a failed assertion
+// included.
+namespace {
+
+/// The second deliberate bare SKIP() of the Registry cases (the first is
+/// skip_hkcr_case_under_local_system(); see skip_or_fail_registry). A property of the HOST, not
+/// a privilege: it never goes through skip_or_fail_registry, so a CI leg that sets
+/// YUZU_REQUIRE_WINDOWS_REGISTRY_TESTS does not fail on it.
+void skip_unless_root_serial_host() {
+    const char* v = std::getenv("YUZU_REGISTRY_ROOT_SERIAL");
+    if (v == nullptr || std::string_view{v} != "1")
+        SKIP("an exact HKCU-root notify count needs a serialised host: set "
+             "YUZU_REGISTRY_ROOT_SERIAL=1 on a host that runs one job at a time (a top-level "
+             "create by any other job fires every root-sheltered watch of this hive)");
+}
+
+/// F6: salted TOP-LEVEL keys under HKCU (not under Software\, so a key left behind by a crashed
+/// run is not under any tree another rig removes). Per rig: `count` watched tops
+/// `<base>_top`, `<base>_top1`, ... whose targets are `<top>\X`, and one sibling `<base>_trig`
+/// whose creation is the unrelated top-level change that fires a root-sheltered watch. A top
+/// that does not exist makes the target's walk shelter on the HKCU root; `create_top()` /
+/// `create_x()` are the variants "top present" and "target present". Every name starts with
+/// kPrefix and the owner's process id.
+///
+/// Stale-key sweep: the FIRST rig of a process removes top-level keys with kPrefix whose
+/// embedded pid names a process that no longer exists (a crashed earlier run). It never removes
+/// a key of a live process: the four CI runner agents share one HKCU, so a blanket
+/// `HKCU\yuzu_test_*` sweep would delete another job's live keys. A reused pid keeps its key
+/// (a leak, never a wrong delete).
+///
+/// Declare a rig BEFORE the harness, so the mechanism's handles close first.
+struct RegRootShelterRig {
+    static constexpr const char* kPrefix = "yuzu_test_roottop_";
+    std::string base;
+    std::size_t count;
+
+    explicit RegRootShelterRig(const char* tag, std::size_t n = 1)
+        : base(make_base(tag)), count(n) {
+        sweep_stale_once();
+    }
+    ~RegRootShelterRig() {
+        for (std::size_t i = 0; i < count; ++i)
+            ::RegDeleteTreeA(HKEY_CURRENT_USER, top(i).c_str());
+        ::RegDeleteTreeA(HKEY_CURRENT_USER, sibling().c_str());
+    }
+    RegRootShelterRig(const RegRootShelterRig&) = delete;
+    RegRootShelterRig& operator=(const RegRootShelterRig&) = delete;
+
+    [[nodiscard]] std::string top(std::size_t i) const {
+        return base + "_top" + (i == 0 ? std::string{} : std::to_string(i));
+    }
+    [[nodiscard]] std::string target(std::size_t i) const { return top(i) + "\\X"; }
+    [[nodiscard]] std::string sibling() const { return base + "_trig"; }
+    [[nodiscard]] std::vector<std::string> targets() const {
+        std::vector<std::string> out;
+        for (std::size_t i = 0; i < count; ++i)
+            out.push_back(target(i));
+        return out;
+    }
+    [[nodiscard]] bool create_top(std::size_t i) const { return create_path(top(i)); }
+    /// Creates the TARGET (and its top when absent): a name change at the hive root, then the
+    /// target's appearance for the watch.
+    [[nodiscard]] bool create_x(std::size_t i) const { return create_path(target(i)); }
+    /// The unrelated top-level create: one CHANGE_NAME at the HKCU root, nothing any watch
+    /// is looking for.
+    [[nodiscard]] bool create_sibling() const { return create_path(sibling()); }
+
+private:
+    [[nodiscard]] static std::string make_base(const char* tag) {
+        static std::atomic<int> n{0};
+        return std::string(kPrefix) + std::to_string(::GetCurrentProcessId()) + "_" +
+               std::to_string(yuzu::test::process_random_salt() % 1000000000) + "_" +
+               std::to_string(n.fetch_add(1)) + "_" + tag;
+    }
+    [[nodiscard]] static bool create_path(const std::string& path) {
+        RegKeyOwner k;
+        return ::RegCreateKeyExA(HKEY_CURRENT_USER, path.c_str(), 0, nullptr, 0, KEY_SET_VALUE,
+                                 nullptr, &k.h, nullptr) == ERROR_SUCCESS;
+    }
+    /// True when `name` (a top-level key name with kPrefix) was made by a process that is gone.
+    /// Anything it cannot parse or prove gone is "not ours to remove".
+    [[nodiscard]] static bool owner_is_gone(std::string_view name) {
+        name.remove_prefix(std::string_view{kPrefix}.size());
+        DWORD pid = 0;
+        std::size_t digits = 0; // at most nine digits: cannot overflow a DWORD
+        while (digits < name.size() && digits < 9 && name[digits] >= '0' && name[digits] <= '9') {
+            pid = pid * 10 + static_cast<DWORD>(name[digits] - '0');
+            ++digits;
+        }
+        if (digits == 0 || digits >= name.size() || name[digits] != '_')
+            return false;
+        if (pid == ::GetCurrentProcessId())
+            return false;
+        HANDLE raw = ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if (raw == nullptr) // no such process: gone; any other refusal: assume it lives
+            return ::GetLastError() == ERROR_INVALID_PARAMETER;
+        UniqueHandle proc(raw);
+        DWORD code = 0;
+        return ::GetExitCodeProcess(proc.h, &code) != FALSE && code != STILL_ACTIVE;
+    }
+    static void sweep_stale_once() {
+        static std::once_flag once;
+        std::call_once(once, [] {
+            std::vector<std::string> stale;
+            for (DWORD i = 0; i < 100000; ++i) { // bounded: a registry fault cannot spin us
+                char name[256];
+                DWORD len = static_cast<DWORD>(sizeof(name));
+                const LONG rc = ::RegEnumKeyExA(HKEY_CURRENT_USER, i, name, &len, nullptr, nullptr,
+                                                nullptr, nullptr);
+                if (rc == ERROR_NO_MORE_ITEMS)
+                    break;
+                if (rc != ERROR_SUCCESS) // ERROR_MORE_DATA: a name this long is not ours
+                    continue;
+                const std::string_view sv(name, len);
+                if (sv.starts_with(kPrefix) && owner_is_gone(sv))
+                    stale.emplace_back(sv);
+            }
+            for (const auto& key : stale)
+                ::RegDeleteTreeA(HKEY_CURRENT_USER, key.c_str());
+        });
+    }
+};
+
+/// How long N15 and N15c wait for the Nth consumed notification after the trigger; a time
+/// bound because a looping watch has no count to wait for.
+constexpr auto kRootStormBound = 2000ms;
+/// The "silence" the exact count and the bounded form measure over.
+constexpr auto kRootQuietWindow = 2000ms;
+/// N15c lets the trigger's own N fires land and the watches re-arm before it starts measuring.
+constexpr auto kRootSettle = 500ms;
+/// N15c's ceiling on notifications consumed over kRootQuietWindow with no trigger of our own.
+/// PLACEHOLDER (cG1): the rig checkpoint sets the final value to
+/// min(8, observed unfixed storm count over this window / 4). It has to clear what a foreign
+/// top-level create on a shared HKCU adds (one fire per create per watch, INFERRED) and stay
+/// far below the storm (about 85,000 per second in the probe model, about 30 per second in the
+/// production mechanism per #8846, both INFERRED until the rig run).
+constexpr std::uint64_t kRootQuietBound = 8;
+
+/// The root-sheltered cases' controls: verification stays OFF (the production default; a zero
+/// path_verify_interval leaves it unchanged), arm() returns with the watch committed
+/// (F13r's caller_wait_budget), and the health grace is long so the grace fault cannot add
+/// Faulted edges to a case that counts fires.
+[[nodiscard]] RegistryMechanismTestControls root_shelter_controls() {
+    RegistryMechanismTestControls ctl;
+    ctl.caller_wait_budget = 5000ms;
+    ctl.health_grace = 60000ms;
+    ctl.sweep_cadence = 20ms;
+    return ctl;
+}
+
+/// F14: the fire-consumption fence. `notifications_consumed` counts every notify callback that
+/// reached the point where the mechanism marks the watch disarmed (spark_registry.cpp's on_fire,
+/// wired at R2 c2). It misses a fire whose handler threw on an allocation failure before that
+/// point, so an exact comparison is exact only without a bad_alloc.
+[[nodiscard]] std::uint64_t root_consumed(RegVerifyHarness& h) {
+    return h.counters().notifications_consumed;
+}
+
+/// F13r: every watch of `h` is root-sheltered and established: counted live with no probe
+/// worker running, no faulted watch, coverage None (an Ancestor commit never reports
+/// Notification) and a committed name that is EMPTY (the canonical-name query of the
+/// pseudo-handle answers 0xC0000008, so no name is recorded). The settle and the coverage are
+/// CHECKs, not REQUIREs: with the loop present the counters may never go quiet and the case must
+/// still reach the count it exists to record. Tolerates notifications_consumed growing.
+void establish_root_sheltered(RegVerifyHarness& h, std::size_t n) {
+    REQUIRE(h.subs.size() == n);
+    CHECK(eventually(
+        [&] {
+            const auto c = h.counters();
+            return c.live_watches == n && c.probe_workers_active == 0;
+        },
+        kDeafBound));
+    for (std::size_t i = 0; i < n; ++i) {
+        INFO("watch " << i);
+        const auto name = registry_committed_name_for_test(*h.raw, spark_key(h.specs[i]));
+        REQUIRE(name.has_value());
+        CHECK(name->empty());
+        CHECK(eventually([&] { return deaf_coverage(h.engine, h.subs[i]) == SparkCoverage::None; },
+                         kDeafBound));
+    }
+    CHECK(h.engine.stats().armed_faulted == 0);
+}
+
+/// Stops the engine on every exit path, before the harness (declared first) is destroyed: a
+/// looping mechanism stops consuming and re-arming, then its handles close.
+struct RootStopGuard {
+    RegVerifyHarness& h;
+    explicit RootStopGuard(RegVerifyHarness& harness) : h(harness) {}
+    ~RootStopGuard() { h.engine.stop(); }
+    RootStopGuard(const RootStopGuard&) = delete;
+    RootStopGuard& operator=(const RootStopGuard&) = delete;
+};
+} // namespace
+
+// N15: exact count, host-gated. Red until cG2: the production code storms (each watch's close
+// of the shared pseudo-handle signals every pending notify, so the count runs far past N), and
+// with N >= 2 the establishment of a later watch already signals an earlier one (the count
+// is not zero before the trigger). The liveness half then pins that every watch still works
+// after the storm bound: creating its top re-arms it onto that key, creating its target
+// fires it.
+// Mutations (cG2 checkpoint): guard 1 reverted -> runaway (count far past N); guard 2 reverted,
+// N >= 2 -> notifications_consumed >= 1 before the trigger.
+TEST_CASE("Registry spark (real mechanism): root-sheltered watches do not loop on the shared hive "
+          "pseudo-handle: one top-level create consumes exactly one notification per watch "
+          "(#7877 Registry R2, D17)",
+          "[spark][mechanism][windows][5719][7877]") {
+    skip_unless_root_serial_host();
+    const int watches = GENERATE(1, 2, 6);
+    const auto n = static_cast<std::size_t>(watches);
+    const auto want = static_cast<std::uint64_t>(n);
+    INFO("root-sheltered watches: " << n);
+
+    RegRootShelterRig rig("n15", n);
+    RegVerifyHarness h(rig.targets(), root_shelter_controls(), nullptr, "HKCU",
+                       /*wait_healthy=*/false);
+    RootStopGuard stop_on_exit(h);
+    establish_root_sheltered(h, n);
+
+    // Establishing a watch signals no other one (guard 2), so nothing has been consumed yet.
+    CHECK(root_consumed(h) == 0);
+
+    REQUIRE(rig.create_sibling());
+    // Bounded by time, never by count: stop waiting for the Nth fire after kRootStormBound.
+    (void)eventually([&] { return root_consumed(h) >= want; }, kRootStormBound);
+    std::this_thread::sleep_for(kRootQuietWindow);
+    const auto consumed = root_consumed(h);
+    if (consumed != want)
+        WARN("N15 figure (for the follow-up issue): " << consumed << " notifications consumed for "
+                                                      << n << " watch(es), expected " << want);
+    CHECK(consumed == want);
+
+    // Liveness: every watch still works. Its top appearing re-arms it onto that key; its target
+    // appearing fires it.
+    for (std::size_t i = 0; i < n; ++i) {
+        INFO("watch " << i);
+        REQUIRE(rig.create_top(i));
+        CHECK(eventually(
+            [&] {
+                const auto name = registry_committed_name_for_test(*h.raw, spark_key(h.specs[i]));
+                return name.has_value() && name_names_key(*name, rig.top(i));
+            },
+            kDeafBound));
+    }
+    for (std::size_t i = 0; i < n; ++i) {
+        INFO("watch " << i);
+        const auto fired0 = h.fired(i);
+        REQUIRE(rig.create_x(i));
+        CHECK(eventually([&] { return h.fired(i) > fired0; }, kDeafBound));
+    }
+}
+
+// N15c: the CI-safe twin of N15 (DELTA M-1), ungated. After the trigger and a settling pause,
+// the consumed count over the next quiet window, with no trigger of our own, stays at or below
+// kRootQuietBound. Red until cG2: the production storm runs well past it (N = 1: the close
+// self-loop; N = 2: the open ping-pong as well). Verification is OFF, so this case cannot see
+// the c4 early return that keeps a verification off the pseudo-handle.
+// Mutations (cG2 checkpoint): guard 1 reverted, N = 1 -> over the bound; guard 2 reverted,
+// N = 2 -> over the bound (guard 2 reverted with N = 1 does NOT storm).
+TEST_CASE("Registry spark (real mechanism): root-sheltered watches stay quiet after one top-level "
+          "change, a bounded check that needs no serialised host (#7877 Registry R2, D17)",
+          "[spark][mechanism][windows][5719][7877]") {
+    const int watches = GENERATE(1, 2);
+    const auto n = static_cast<std::size_t>(watches);
+    INFO("root-sheltered watches: " << n);
+
+    RegRootShelterRig rig("n15c", n);
+    RegVerifyHarness h(rig.targets(), root_shelter_controls(), nullptr, "HKCU",
+                       /*wait_healthy=*/false);
+    RootStopGuard stop_on_exit(h);
+    establish_root_sheltered(h, n);
+
+    REQUIRE(rig.create_sibling());
+    // The trigger reached the mechanism (a watch that never fired would pass the bound vacuously).
+    REQUIRE(eventually([&] { return root_consumed(h) >= 1; }, kDeafBound));
+    std::this_thread::sleep_for(kRootSettle);
+    const auto before = root_consumed(h);
+    std::this_thread::sleep_for(kRootQuietWindow);
+    const auto delta = root_consumed(h) - before;
+    if (delta > kRootQuietBound)
+        WARN("N15c figure (sets the final bound): " << delta << " notifications consumed in "
+                                                    << kRootQuietWindow.count()
+                                                    << " ms of quiet for " << n << " watch(es)");
+    CHECK(delta <= kRootQuietBound);
 }
 
 #endif // _WIN32
