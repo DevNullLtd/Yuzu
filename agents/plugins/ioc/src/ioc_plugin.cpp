@@ -582,13 +582,12 @@ Examined examine_path_impl(const yuzu::shared::local_path::LocalPathGuard& guard
         std::error_code cec;
         const std::string cwd =
             path.front() == '/' ? std::string{} : std::filesystem::current_path(cec).string();
-        const std::string kept = lp::posix_spelling(path, cwd, /*resolve_dotdot=*/false);
-        if (kept.empty()) { // relative, and no working directory to read it against
+        const auto spells_pseudo = lp::posix_spelling_matches(path, cwd, lp::posix_pseudo_fs_path);
+        if (!spells_pseudo) { // relative, and no working directory to read it against
             ex.cause = "unresolvable";
             return ex;
         }
-        if (lp::posix_pseudo_fs_path(kept) ||
-            lp::posix_pseudo_fs_path(lp::posix_spelling(path, cwd, /*resolve_dotdot=*/true))) {
+        if (*spells_pseudo) {
             ex.cause = "pseudo_filesystem";
             return ex;
         }

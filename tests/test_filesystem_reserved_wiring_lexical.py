@@ -164,7 +164,7 @@ def check_proc_link_legs(code: str, flat: str, flat_code: str, problems: list) -
 def check_ioc_proc_link_legs(code: str, problems: list) -> None:
     """ioc.check has no execute gate: it judges the same spelling, and probes only after its mount judge."""
     b = re.sub(r"\s+", " ", body(code, "Examined examine_path_impl("))
-    spelled = "lp::posix_pseudo_fs_path(kept) || lp::posix_pseudo_fs_path(lp::posix_spelling(path, cwd, true))"
+    spelled = "lp::posix_spelling_matches(path, cwd, lp::posix_pseudo_fs_path)"
     if spelled not in b:
         problems.append("ioc examine_path_impl must refuse a /proc, /sys or /dev caller spelling (both `..` forms)")
     if not in_order(b, spelled, "guard.judge(path)"):

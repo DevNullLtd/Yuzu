@@ -1333,6 +1333,7 @@ BROKER_MUTATIONS = [
     (_set("agent", "\nSystemCallFilter=~ptrace process_vm_writev pidfd_getfd\n", "\n"), "SystemCall lines"),
     (_set("agent", "\nSystemCallFilter=~ptrace process_vm_writev pidfd_getfd\n",
           "\nSystemCallFilter=~ptrace process_vm_writev\n"), "SystemCall lines"),
+    (_set("agent", "\nSystemCallErrorNumber=EPERM\n", "\nSystemCallErrorNumber=ENOSYS\n"), "SystemCall lines"),
     (_set("agent", "NoNewPrivileges=true", "NoNewPrivileges=false"), "NoNewPrivileges"),
     (_set("agent", "Wants=yuzu-fw-snapshot.socket\n", ""), "Wants="),
     (_set("agent", "After=yuzu-fw-snapshot.socket\n", ""), "After="),

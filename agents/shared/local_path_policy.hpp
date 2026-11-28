@@ -33,10 +33,11 @@
 //     checked (network, FUSE and pseudo filesystems are refused whatever the path text said).
 //   /proc magic links -- the walk above resolves `/proc/<pid>/exe`, `cwd`, `root` and `fd/<n>` to
 //     their targets, so the resolved path no longer names /proc. A caller that refuses them judges
-//     the caller's own spelling first (`posix_spelling`: absolute, `//` and `.` collapsed, `..` kept
-//     and folded), and, once the judge has passed the path, asks `crosses_procfs_magic_link` about a
-//     route that spells no /proc name (a symlink elsewhere). The second is one `openat2` call and
-//     needs Linux 5.6 and no seccomp refusal of it; without that only the spelling test holds.
+//     the caller's own spelling first (`posix_spelling_matches`: absolute, `//` and `.` collapsed,
+//     `..` kept and folded), and, once the judge has passed the path, asks
+//     `crosses_procfs_magic_link` about a route that spells no /proc name (a symlink elsewhere). The
+//     second is one `openat2` call and needs Linux 5.6 and no seccomp refusal of it; without that
+//     only the spelling test holds.
 //
 // WHAT IT DOES NOT DECIDE (residuals, stated so no caller or document claims more):
 //   * Windows link traversal (follow-up: #8208). A junction or directory symlink to a share is FOLLOWED by a path-
@@ -66,6 +67,7 @@
 #include <cstdint>
 #include <deque>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -368,6 +370,20 @@ template <class DriveTypeFn>
         out += seg;
     }
     return out.empty() ? "/" : out;
+}
+
+/// `pred` over both spellings `posix_spelling` gives `path` (`..` kept, then folded): true when either
+/// satisfies it, false when neither does, and no value when no spelling can be made (`path` relative,
+/// `cwd` not absolute). A caller reads "no value" as refused, never as "no match". The one home of the
+/// kept-and-folded rule: a test of one spelling misses `/proc/77/cwd/..` or `/tmp/../proc/77/cwd`.
+/// `path` is non-empty (an empty one has no spelling to judge; the caller answers it). Pure.
+template <typename Pred>
+[[nodiscard]] std::optional<bool> posix_spelling_matches(std::string_view path, std::string_view cwd,
+                                                         Pred pred) {
+    const std::string kept = posix_spelling(path, cwd, /*resolve_dotdot=*/false);
+    if (kept.empty())
+        return std::nullopt;
+    return pred(kept) || pred(posix_spelling(path, cwd, /*resolve_dotdot=*/true));
 }
 
 /// Linux: true when resolving `path` crosses a procfs magic link (`/proc/<pid>/exe`, `cwd`, `root`,

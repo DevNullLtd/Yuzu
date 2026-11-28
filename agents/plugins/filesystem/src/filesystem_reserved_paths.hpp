@@ -15,7 +15,7 @@
 /// must not be described as such. Matching is segment-boundary, never a bare prefix; for a
 /// not-yet-existing leaf it is ASCII-case-insensitive on Windows and macOS.
 
-#include <local_path_policy.hpp> // yuzu::shared::local_path::posix_spelling (pure)
+#include <local_path_policy.hpp> // yuzu::shared::local_path::posix_spelling_matches (pure)
 
 #include <cstddef>
 #include <string>
@@ -191,11 +191,9 @@ struct Set {
     namespace lp = yuzu::shared::local_path;
     if (raw.empty())
         return false;
-    const std::string kept = lp::posix_spelling(raw, cwd, /*resolve_dotdot=*/false);
-    if (kept.empty())
-        return true;
-    return is_proc_secret_path(kept, own_pid) ||
-           is_proc_secret_path(lp::posix_spelling(raw, cwd, /*resolve_dotdot=*/true), own_pid);
+    const auto spells_secret = lp::posix_spelling_matches(
+        raw, cwd, [own_pid](std::string_view s) { return is_proc_secret_path(s, own_pid); });
+    return !spells_secret || *spells_secret;
 }
 
 /// POSIX (macOS in particular): `/dev/fd/N`, `/dev/stdin`, `/dev/stdout`, `/dev/stderr` name the

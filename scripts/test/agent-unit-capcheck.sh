@@ -6,11 +6,12 @@
 # WHY THIS EXISTS
 # ---------------
 # The unit grants the agent CAP_DAC_READ_SEARCH and CAP_SYS_PTRACE as ambient capabilities and
-# blocks ptrace, process_vm_writev and pidfd_getfd (ADR-3009), the agent clears its inheritable and
-# ambient sets at start so exec'd children do not inherit them, and a root ExecStartPre helper copies
-# the DMI tables into the agent's state directory. None of that can be seen from a unit test: a
-# typo in a directive name, a missing NoNewPrivileges, or a removed clear_child_capabilities()
-# call all leave every compile and unit suite green. This script installs the shipped unit file under unique runtime names and reads the kernel's view
+# blocks ptrace, process_vm_writev and pidfd_getfd (ADR-3009), the agent clears its inheritable
+# and ambient sets at start so exec'd children do not inherit them, and a root ExecStartPre
+# helper copies the DMI tables into the agent's state directory. None of that can be seen from a
+# unit test: a typo in a directive name, a missing NoNewPrivileges, or a removed
+# clear_child_capabilities() call all leave every compile and unit suite green. This script
+# installs the shipped unit file under unique runtime names and reads the kernel's view
 # (/proc/<pid>/status) of what a process really holds. The shipped file is compared byte for byte
 # to a verbatim copy; the unit that runs differs from it in its Wants= and After= lines only,
 # which name the salted broker socket instead of the real yuzu-fw-snapshot.socket.

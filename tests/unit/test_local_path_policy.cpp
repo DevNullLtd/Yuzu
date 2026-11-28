@@ -22,6 +22,7 @@
 #include <helper_budget.hpp>
 #include <ioc_examined.hpp>
 #include <windows_updates_parsers.hpp>
+#include <optional>
 #include <stdexcept>
 #ifndef _WIN32
 #include <image_hash_cache.hpp>
@@ -315,6 +316,27 @@ TEST_CASE("local_path: posix_spelling is the absolute spelling for a name test, 
     CHECK(lp::posix_spelling("x", "", true).empty());
     CHECK(lp::posix_spelling("x", "rel", true).empty());
     CHECK(lp::posix_spelling("/x", "", true) == "/x");
+}
+
+TEST_CASE("local_path: posix_spelling_matches judges the kept and the folded spelling, and says when it cannot",
+          "[shared][local_path]") {
+    const auto names_cwd = [](std::string_view s) { return s.starts_with("/proc/77/cwd"); };
+    constexpr auto hit = std::optional<bool>{true};
+    constexpr auto miss = std::optional<bool>{false};
+    // Only the `..`-kept spelling names it: the folded one is /proc/77/x.
+    CHECK(lp::posix_spelling_matches("/proc/77/cwd/../x", "/w", names_cwd) == hit);
+    // Only the `..`-folded spelling names it: the kept one starts /tmp.
+    CHECK(lp::posix_spelling_matches("/tmp/../proc/77/cwd", "/w", names_cwd) == hit);
+    // A relative path is read against the working directory.
+    CHECK(lp::posix_spelling_matches("cwd", "/proc/77", names_cwd) == hit);
+    // Neither spelling names it.
+    CHECK(lp::posix_spelling_matches("/etc/passwd", "/w", names_cwd) == miss);
+    CHECK(lp::posix_spelling_matches("/proc/78/exe", "/w", names_cwd) == miss);
+    // No spelling can be made: the answer is "no value" even for a test that matches everything.
+    const auto anything = [](std::string_view) { return true; };
+    CHECK_FALSE(lp::posix_spelling_matches("x", "", anything).has_value());
+    CHECK_FALSE(lp::posix_spelling_matches("x", "rel", anything).has_value());
+    CHECK(lp::posix_spelling_matches("/x", "", anything) == hit);
 }
 
 TEST_CASE("local_path: a network root filesystem refuses everything", "[shared][local_path]") {

@@ -166,10 +166,10 @@ operator checks with `systemctl show -p SystemCallFilter yuzu-agent` that the `~
 operator who applied the allow-list recipe (see Cost) sees an allow list with no `~` in which none of the
 three appears.
 
-**Not measured:** the `openat2` probe on another kernel, or for another account's link under the unit's account; a host
-with SELinux enforcing; systemd 239 (the oldest the unit names, itself untested) and any other systemd
-or kernel version, including a kernel without `pidfd_getfd`; aarch64; the x32 entry; an AppArmor
-profile; the packaged agent binary itself.
+**Not measured:** the `openat2` probe on another kernel, or for another account's link under the
+unit's account; a host with SELinux enforcing; systemd 239 (the oldest the unit names, itself
+untested) and any other systemd or kernel version, including a kernel without `pidfd_getfd`;
+aarch64; the x32 entry; an AppArmor profile; a `.deb` or `.rpm` install of the agent.
 
 ## Cost
 
@@ -210,7 +210,7 @@ The rulings of the product owner on #8072, with their dates:
   `/proc/<pid>/{exe,cwd,root,fd/<n>,map_files}` spellings for every pid, including pids where they
   resolved before this change.
 
-The acceptance goes no further than those answers. The agent binary built from this branch was run under a verbatim copy of the unit (the capability check ran in full: 101 PASS, one WARN by design); a `.deb` or `.rpm` install was not run.
+The acceptance goes no further than those answers.
 
 ## Verification
 
@@ -230,6 +230,6 @@ The acceptance goes no further than those answers. The agent binary built from t
 - `tests/test_filesystem_reserved_wiring_lexical.py` pins the `/proc` spelling test and the
   `openat2` probe at their call sites in the `filesystem` and `ioc` plugins, and
   `tests/unit/test_filesystem_reserved_paths.cpp` and `tests/unit/test_local_path_policy.cpp` hold
-  the pure rows and the Linux-only rows for them. The agent unit-test shards A, B and C pass on one Linux host (kernel 6.18.58.1, WSL2); the capability check ran in full with the agent binary built from this branch under a verbatim copy of the unit (101 PASS, one WARN by design); a `.deb` or `.rpm` install was not run.
+  the pure rows and the Linux-only rows for them.
 - The file-capability rows in D3 and the tables above are a recorded measurement, not a CI
   assertion.
