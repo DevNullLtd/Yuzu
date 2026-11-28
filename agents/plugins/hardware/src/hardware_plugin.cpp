@@ -81,6 +81,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <winioctl.h> // STORAGE_BUS_TYPE, for the bus-token static_asserts below
 #include <wmi_bounded.hpp> // shared bounded WMI query helper (#3404 -- kills the old unbounded Next() enumerator wait; pulls in comdef.h/wbemidl.h)
 #pragma comment(lib, "wbemuuid.lib")
 #pragma comment(lib, "ole32.lib")
