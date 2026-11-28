@@ -426,6 +426,12 @@ jobs:
         id: test
         env:
           LD_PRELOAD: ${{ runner.temp }}/libgai_sync_shim.so
+          # #2181: the boot-window SIGTERM fuzz entry (tests/meson.build) is #2181
+          # evidence only under TSan. About 1% of launches land in the race window
+          # (measured 5/480), so 30 iterations x 2 modes = 60 launches gives ~45%
+          # detection per run (~84% over three nights). ~265 s against the entry's
+          # 300 s x --timeout-multiplier 2 = 600 s budget; keep it under that.
+          YUZU_BOOT_SIGTERM_FUZZ_ITERS: "30"
         # --timeout-multiplier 2: see the asan Test step (#2092 shard budgets).
         # YUZU_TEST_PROGRESS (governance follow-up, #4153 round 4): see the asan Test
         # step's comment - same rationale, same absolute-path requirement.
