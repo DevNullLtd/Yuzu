@@ -1100,6 +1100,10 @@ struct SweepWork {
         /// stick (UP-1). run_off_lock() re-validates identity under mu_ right
         /// before the call and skips a stale edge.
         RegWatch* watch{nullptr};
+        /// Fault actions only: RegWatch::serial of that watch at staging. Compared with the
+        /// pointer, because a watch retired and re-created at the SAME address under the same
+        /// key passes the pointer compare alone (#8849; the twin of StagedWarn::serial).
+        std::uint64_t serial{0};
     };
     /// A staged establishment-signal report (rung 9c PR-6 item 1). Mirrors
     /// spark_service.cpp's PendingEstablished, minus `key_epoch`: Registry's
@@ -1625,6 +1629,7 @@ public:
         else
             name_hook_.reset();
         verify_fail_duplicate_ = c.verify_fail_duplicate; // under mu_, like the hooks
+        fault_serial_skew_ = c.staged_fault_serial_skew;  // under mu_, read at staging
         nudge_locked();
     }
 
@@ -2850,8 +2855,10 @@ private:
                 // faulted_reported untouched, so the NEXT pass simply
                 // re-attempts this same edge instead of believing (wrongly)
                 // that it was already reported.
+                // `fault_serial_skew_` is 0 outside a test: a seam that stages the edge for a
+                // different incarnation at this watch's own address (#8849).
                 work.actions.push_back({SweepWork::Action::Kind::Fault, w.spark_key, w.faulted_now,
-                                        w.fault_reason, 0, &w});
+                                        w.fault_reason, 0, &w, w.serial + fault_serial_skew_});
                 w.faulted_reported = w.faulted_now;
                 health_edges_.fetch_add(1, std::memory_order_relaxed);
             }
@@ -2975,13 +2982,14 @@ private:
     }
 
     /// A staged health edge is dispatched only if the key still maps to the very
-    /// watch it was recorded for and that watch still wants that state reported
+    /// watch it was recorded for (pointer AND serial: a reused address is a different watch,
+    /// #8849) and that watch still wants that state reported
     /// (a same-key re-arm in between would otherwise inherit W1's edge - UP-1).
     /// A short mu_ acquisition off the sweeper's own lock; never blocks.
     [[nodiscard]] bool fault_action_still_current(const SweepWork::Action& a) {
         std::lock_guard lk(mu_);
         auto it = watches_.find(a.key);
-        if (it == watches_.end() || it->second.get() != a.watch)
+        if (it == watches_.end() || it->second.get() != a.watch || it->second->serial != a.serial)
             return false;
         const RegWatch& w = *it->second;
         return w.active && w.faulted_reported == a.faulted && w.faulted_now == a.faulted;
@@ -3406,6 +3414,7 @@ private:
     std::shared_ptr<const ProbeHook> probe_hook_;                ///< test seam
     std::shared_ptr<const NameHook> name_hook_;                  ///< test seam (#7877 item 31, R1)
     bool verify_fail_duplicate_{false}; ///< test seam, under mu_: DuplicateHandle treated as failed
+    std::uint64_t fault_serial_skew_{0}; ///< test seam, under mu_: added to a staged edge's serial
     std::shared_ptr<const std::function<void()>> sweep_hook_; ///< test seam (sre6-1 coverage)
     std::shared_ptr<const std::function<void()>> emit_bookkeeping_hook_; ///< test seam (PR #4225 review)
     SparkDetachedLane probe_lane_;

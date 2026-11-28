@@ -582,6 +582,7 @@ TEST_CASE("Registry name-verdict test seams: declared everywhere, default off, a
     RegistryMechanismTestControls ctl;
     CHECK_FALSE(static_cast<bool>(ctl.name_hook));
     CHECK_FALSE(ctl.verify_fail_duplicate);
+    CHECK(ctl.staged_fault_serial_skew == 0); // #8849
     const RegistryMechanismDebugCounters zero;
     CHECK(zero.verify_name_lost == 0);
     CHECK(zero.verify_name_undecided == 0);
@@ -21807,6 +21808,48 @@ TEST_CASE("Registry spark (real mechanism): a commit replenishes the deleted exc
     CHECK(h.counters().verify_deleted_excused == 2); // excused again, not a strike
     CHECK(h.counters().verify_strike_faults == 0);
     CHECK(faulted_events(h) == 0);
+    h.engine.stop();
+}
+
+// #8849: a staged health edge is dispatched only if the key still maps to the very watch it
+// was recorded for, by pointer AND by the watch serial (a watch retired and re-created at the
+// same address under the same key passes the pointer compare alone). No seam lets a test force
+// the allocator to reuse an address, so staged_fault_serial_skew stages the strike fault's edge
+// for "another incarnation of this key at this watch's own address": the pointer matches and
+// only the serial differs. Three blind verifications fault the watch (the decision is counted,
+// verify_strike_faults == 1) and the edge is staged (health_edges), but it is never dispatched:
+// no Faulted event reaches the engine and the watch still reads as covered. The negative is
+// fenced by two further sweeper passes (sweep_hook runs at the top of every pass, so the pass
+// that staged and dispatched the edge has finished before a later one starts). The unskewed
+// dispatch of the same edge is every other strike case in this group (faulted_events >= 1).
+// Mutation pinned: the serial compare removed from fault_action_still_current -> the edge is
+// dispatched and faulted_events(h) is 1.
+TEST_CASE("Registry spark (real mechanism): a staged fault edge whose watch serial no longer "
+          "matches is not dispatched although the pointer does (#8849)",
+          "[spark][mechanism][windows][5719][7877]") {
+    RegRenameRig rig("fault_serial");
+    REQUIRE(rig.ok);
+    ScriptedNameHook names;
+    auto passes = std::make_shared<std::atomic<std::size_t>>(0);
+    auto ctl = [&](std::chrono::milliseconds verify) {
+        auto c = strike_controls(verify);
+        c.name_hook = names.hook();
+        c.sweep_hook = [passes] { passes->fetch_add(1, std::memory_order_relaxed); };
+        c.staged_fault_serial_skew = 1;
+        return c;
+    };
+    RegVerifyHarness h({rig.child}, ctl(60s));
+    names.push(rig.child, /*held=*/true, nt_status(kNtUnsuccessful), 3);
+    h.apply(ctl(20ms));
+    REQUIRE(eventually([&] { return h.counters().verify_strike_faults >= 1; }, kDeafBound));
+    REQUIRE(eventually([&] { return h.counters().health_edges >= 1; }, kDeafBound));
+    const auto staged_at = passes->load(std::memory_order_relaxed);
+    REQUIRE(eventually([&] { return passes->load(std::memory_order_relaxed) >= staged_at + 2; },
+                       kDeafBound));
+    CHECK(h.counters().verify_strike_faults == 1);
+    CHECK(h.counters().fault_failed == 0);
+    CHECK(faulted_events(h) == 0); // mutation pinned: no serial compare -> 1
+    names.clear();
     h.engine.stop();
 }
 

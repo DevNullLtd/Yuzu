@@ -822,6 +822,12 @@ struct RegistryMechanismTestControls {
     /// (#7877 item 32: the third consecutive undecided result faults the watch). Assigned
     /// (not "leave unchanged") on every control call, so a later call clears it.
     bool verify_fail_duplicate{false};
+    /// Added to the watch serial recorded in every staged health edge (a Fault action), so a
+    /// test can stage an edge for "another incarnation of the same key at the SAME address"
+    /// without depending on the allocator reusing one (#8849). Nonzero makes the dispatch-time
+    /// check in fault_action_still_current judge the edge stale although the pointer matches.
+    /// Assigned (not "leave unchanged") on every control call, so a later call clears it.
+    std::uint64_t staged_fault_serial_skew{0};
 };
 
 /// Mechanism-internal counters the public SparkMechanismStats does not carry
