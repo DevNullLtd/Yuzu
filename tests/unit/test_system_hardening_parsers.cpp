@@ -692,13 +692,16 @@ TEST_CASE("system_hardening: each new key's refusal, I/O error and absence class
             CHECK(any_denied(rows));
             const auto s = select_status(acc, any_denied(rows));
             CHECK(s.status == YUZU_RESULT_STATUS_PERMISSION_DENIED);
+            CHECK(s.completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
         }
         {
             ConstraintAccumulator acc;
             const auto rows = collect_linux_posture(reader_failing_only(key, EIO), acc);
             CHECK(state_of(rows, key) == PostureState::unreadable);
             CHECK(acc.reason() == std::string{key} + ":errno_" + std::to_string(EIO));
-            CHECK(select_status(acc, any_denied(rows)).status == YUZU_RESULT_STATUS_CONSTRAINED);
+            const auto s = select_status(acc, any_denied(rows));
+            CHECK(s.status == YUZU_RESULT_STATUS_CONSTRAINED);
+            CHECK(s.completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
         }
         {
             ConstraintAccumulator acc;
@@ -706,7 +709,9 @@ TEST_CASE("system_hardening: each new key's refusal, I/O error and absence class
             CHECK(state_of(rows, key) == PostureState::absent);
             CHECK(raw_of(rows, key) == "-");
             CHECK_FALSE(acc.any_failure());
-            CHECK(select_status(acc, any_denied(rows)).status == YUZU_RESULT_STATUS_OK);
+            const auto s = select_status(acc, any_denied(rows));
+            CHECK(s.status == YUZU_RESULT_STATUS_OK);
+            CHECK(s.completeness == YUZU_RESULT_COMPLETENESS_FULL);
         }
     }
 }
@@ -722,7 +727,9 @@ TEST_CASE("system_hardening: a kernel.bpf_stats_enabled value reads unmodelled w
     CHECK(state_of(rows, "kernel.bpf_stats_enabled") == PostureState::unmodelled);
     CHECK(raw_of(rows, "kernel.bpf_stats_enabled") == "1");
     CHECK_FALSE(has_token_for(acc, "kernel.bpf_stats_enabled"));
-    CHECK(select_status(acc, any_denied(rows)).status == YUZU_RESULT_STATUS_OK);
+    const auto s = select_status(acc, any_denied(rows));
+    CHECK(s.status == YUZU_RESULT_STATUS_OK);
+    CHECK(s.completeness == YUZU_RESULT_COMPLETENESS_FULL);
 }
 
 // Fails under: the net.core key's directory chain being wrong, or a hidden net subtree reading

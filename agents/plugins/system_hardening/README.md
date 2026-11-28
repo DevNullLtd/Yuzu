@@ -59,7 +59,7 @@ Absence is not a failure: an `absent` row adds no reason token and does not lowe
 | `kernel.sysrq` | Keyboard-triggered kernel functions | `0` all off | `2` to `511` a function bitmask | `1` all on |
 | `kernel.perf_event_paranoid` | Performance-monitoring events for users without `CAP_PERFMON` | `2` or higher | `0` or `1` | `-1` all events allowed |
 | `net.core.bpf_jit_harden` | Constant blinding of BPF JIT output | `2` all users | `1` unprivileged users only | `0` off |
-| `kernel.bpf_stats_enabled` | Not a protection: an accounting switch, `0` off and `1` collecting per-program run statistics | - | - | - |
+| `kernel.bpf_stats_enabled` | Not a protection: an accounting switch, `0` off and `1` collecting per-program run statistics; always `unmodelled`, read the raw column | - | - | - |
 | `fs.protected_hardlinks` | Hard-link abuse in world-writable sticky directories | `1` | - | `0` |
 | `fs.protected_symlinks` | Symlink-following abuse in world-writable sticky directories | `1` | - | `0` |
 | `fs.protected_fifos` | Opening other users' FIFOs in sticky directories | `2` (also group-writable) | `1` (world-writable) | `0` |
@@ -167,7 +167,7 @@ Pipe-delimited rows, one per allowlisted key, in allowlist order, written via `w
 | `OK` | `FULL` | — | No key was `unreadable`: every key was either read or `absent`, except that every Linux key `absent` on a confirmed procfs is the `proc_sys:not_visible` backstop (`CONSTRAINED`, next row). An absent key adds no reason token, so a host that lacks an optional key (Yama not exposed by the Linux kernel, `MitigationOptions` never written on a default Windows install) still reports `OK`. |
 | `CONSTRAINED` | `PARTIAL` | `<key>:errno_<n>`, `<key>:not_regular`, `<name>:win32_<n>`, `<name>:key_missing`, `<name>:type_<n>`, `<name>:oversized`, `proc_sys:not_visible` | At least one key was `unreadable`, or the Linux backstop fired, and none was refused. The reason lists one `<key>:<cause>` token per unreadable key, whose row reads `unreadable`; `proc_sys:not_visible` alone means every Linux key read `absent` on a confirmed procfs, with no `unreadable` row. Windows decoder failures (`empty_blob`, `odd_length`, `not_qword_aligned`, `oversized`) appear as `<name>:<token>`. |
 | `CONSTRAINED` | `PARTIAL` | `internal_error` | Any leg: an unexpected exception escaped a leg and was contained in `execute()`; the action returns 1 with the row `constrained\|<os>\|internal_error\|-\|unreadable`. |
-| `PERMISSION_DENIED` | `PARTIAL` | `<key>:eacces`, `<name>:access_denied` | Any leg: a read was refused — `EACCES`/`EPERM` on Linux and macOS (token `<key>:eacces`) or `ERROR_ACCESS_DENIED` on Windows (token `<name>:access_denied`). A refusal outranks every other unreadable cause in the same run; the reason still lists every unreadable key's token. |
+| `PERMISSION_DENIED` | `PARTIAL` | `<key>:eacces`, `<name>:access_denied` | Any leg: a read was refused — `EACCES`/`EPERM` on Linux and macOS (token `<key>:eacces`) or `ERROR_ACCESS_DENIED` on Windows (token `<name>:access_denied`). The Linux case is `net.core.bpf_jit_harden` where the kernel exposes it in the agent's network namespace and refuses the read (measured on kernel 7.0.12, 2026-11-28; token `net.core.bpf_jit_harden:eacces`). A refusal outranks every other unreadable cause in the same run; the reason still lists every unreadable key's token. |
 
 ### Where the data goes
 
