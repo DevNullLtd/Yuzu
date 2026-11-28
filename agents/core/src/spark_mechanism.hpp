@@ -818,7 +818,8 @@ struct RegistryMechanismTestControls {
     std::function<std::optional<std::pair<long, std::wstring>>(std::string_view subkey, bool held)>
         name_hook;
     /// The sweeper treats DuplicateHandle of the held key as failed for every verification
-    /// it stages: the path check still runs, the name check is undecided, no fault. Assigned
+    /// it stages: the path check still runs and the name check is undecided, which is a strike
+    /// (#7877 item 32: the third consecutive undecided result faults the watch). Assigned
     /// (not "leave unchanged") on every control call, so a later call clears it.
     bool verify_fail_duplicate{false};
 };
