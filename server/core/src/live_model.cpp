@@ -78,11 +78,15 @@ const std::vector<KindEntry>& kind_table() {
                                  {3, "unknown", true}, {4, "unknown", true}}};
         hw_disks.rest_v1 = true;
         add("hw_disks", std::move(hw_disks));
-        // The hardware plugin's cpu and dimm rows write a literal pipe in firmware text as `\|`
-        // and fold a backslash to `/` (#7040), so exactly these two kinds declare `escaped_rows`.
-        // Every other kind keeps the raw split: its action writes raw text (the hardware disk and
-        // driver rows, a Windows mount point ending in a backslash) and an escape-aware split
-        // would let a trailing backslash swallow the next separator.
+        // These kinds' actions write every free-text field of a row through safe_output_field (a
+        // literal pipe becomes `\|`, a backslash is folded to `/`), so they declare `escaped_rows`
+        // and are split on an UNESCAPED pipe: hw_memory and hw_processors (the hardware plugin's
+        // dimm and cpu rows, #7040), and smart, volumes and thermal (disk_actions' format_smart_row
+        // and format_volume_row, power_health's format_thermal_line). Battery has no free text, so
+        // it needs no escape. hw_disks and hw_drivers keep the raw split: the hardware plugin writes
+        // their model, name and provider text unescaped (hardware_plugin.cpp, disk and driver rows),
+        // so a pipe inside such a field still shifts the cells after it, and an escape-aware split
+        // would let a field that ends in a backslash swallow the next separator.
         LiveKind hw_memory{"hardware", "memory", "Memory", "device.live.hw_memory", "", "",
                            "dimm", {"slot", "size_mb", "type", "speed_mhz"}};
         hw_memory.escaped_rows = true;
@@ -129,6 +133,7 @@ const std::vector<KindEntry>& kind_table() {
         // the normal case on a desktop or a VM) and `unavailable` rows are notes.
         LiveKind thermal{"power_health", "thermal", "Thermal", "device.live.thermal", "", "",
                          "thermal", {"status", "zone_or_detail", "celsius"}};
+        thermal.escaped_rows = true; // the zone name is written through safe_output_field
         thermal.empty_is_normal = true;
         thermal.mcp_max_rows = 256;
         thermal.status_rows = {{{0, "ok", false}}};
@@ -140,6 +145,7 @@ const std::vector<KindEntry>& kind_table() {
                        "smart",
                        {"device", "model", "bus", "media", "health", "pct_used", "spare_pct",
                         "detail"}};
+        smart.escaped_rows = true; // device, model and detail go through safe_output_field
         smart.empty_is_normal = true;
         smart.mcp_max_rows = 128; // the Windows probe walks at most 64 physical drives
         smart.status_rows = {{{0, "-", true}}};
@@ -148,6 +154,7 @@ const std::vector<KindEntry>& kind_table() {
         // Volumes: Windows and macOS only; the Linux placeholder row has volume `-`.
         LiveKind volumes{"disk_actions", "volumes", "Volumes", "device.live.volumes", "", "",
                          "volume", {"volume", "mount_points", "device", "fstype", "total_bytes", "detail"}};
+        volumes.escaped_rows = true; // volume, mount points, device, fstype and detail likewise
         volumes.empty_is_normal = true;
         volumes.mcp_max_rows = 256;
         volumes.status_rows = {{{0, "-", true}}};

@@ -116,10 +116,15 @@ TEST_CASE("live kind table: the 22 pinned tokens resolve and listed neighbours d
     }
 }
 
-TEST_CASE("live kind table: escaped_rows is exactly hw_memory + hw_processors", "[live][model]") {
-    // #7040: only the hardware cpu and dimm rows are written with `\|` escapes at the source.
-    // Any other kind on the escape-aware split would let a trailing backslash swallow the next
-    // separator, so the set is pinned exactly, in both directions.
+TEST_CASE("live kind table: escaped_rows is exactly the five kinds whose writers escape",
+          "[live][model]") {
+    // hw_memory and hw_processors (#7040: the hardware cpu and dimm rows), smart and volumes
+    // (disk_actions' format_*_row) and thermal (power_health's format_thermal_line) write every
+    // free-text field through safe_output_field, which escapes a pipe as `\|`. hw_disks and
+    // hw_drivers write raw text (a Windows model or driver name is not escaped) and battery has
+    // no free text. Any kind on the escape-aware split whose writer does not escape would let a
+    // trailing backslash swallow the next separator, so the set is pinned exactly, in both
+    // directions.
     std::set<std::string> escaped;
     for (const auto& k : all_kinds()) {
         const auto d = live::resolve_dashboard_kind(k);
@@ -127,10 +132,11 @@ TEST_CASE("live kind table: escaped_rows is exactly hw_memory + hw_processors", 
         if (d->escaped_rows)
             escaped.insert(k);
     }
-    CHECK(escaped == std::set<std::string>{"hw_memory", "hw_processors"});
-    // The escape flag is independent of REST eligibility: the two kinds that carry it are served
+    CHECK(escaped == std::set<std::string>{"hw_memory", "hw_processors", "thermal", "smart",
+                                           "volumes"});
+    // The escape flag is independent of REST eligibility: the kinds that carry it are served
     // and their rows are split on an unescaped pipe by the shared parser.
-    for (const char* k : {"hw_memory", "hw_processors"})
+    for (const char* k : {"hw_memory", "hw_processors", "thermal", "smart", "volumes"})
         CHECK(live::resolve_dashboard_kind(k)->rest_v1);
 }
 
@@ -475,6 +481,56 @@ TEST_CASE("parse_generic_rows: escaped_rows kinds split on an unescaped pipe, ot
     REQUIRE(d.rows.size() == 1);
     CHECK(d.rows[0][1] == "Mod\\");
     CHECK(d.rows[0][2] == "120");
+}
+
+// A pipe in a field the plugin escaped must stay inside its cell for the three kinds whose writer
+// is safe_output_field. Before these kinds declared escaped_rows the raw split shifted every cell
+// after the pipe and dropped the tail with no note.
+TEST_CASE("parse_generic_rows: smart, volumes and thermal keep an escaped pipe inside its cell",
+          "[live][model][generic]") {
+    const auto smart = live::resolve_dashboard_kind("smart");
+    REQUIRE(smart);
+    // A model name with a pipe: eight columns, the tail (health, pct_used, detail) not shifted.
+    const auto s = live::parse_generic_rows(
+        *smart, "smart|disk0|Vendor\\|Model X|nvme|ssd|ok|5|100|-\n");
+    REQUIRE(s.rows.size() == 1);
+    REQUIRE(s.rows[0].size() == 8);
+    CHECK(s.rows[0][0] == "disk0");
+    CHECK(s.rows[0][1] == "Vendor|Model X");
+    CHECK(s.rows[0][4] == "ok");
+    CHECK(s.rows[0][5] == "5");
+    CHECK(s.rows[0][7] == "-");
+    // The detail column is last and carries two escaped pipes: no extra cell is created.
+    const auto s2 = live::parse_generic_rows(
+        *smart, "smart|disk1|M|sata|hdd|unknown|-|-|a\\|b\\|c\n");
+    REQUIRE(s2.rows.size() == 1);
+    CHECK(s2.rows[0][7] == "a|b|c");
+
+    const auto vol = live::resolve_dashboard_kind("volumes");
+    REQUIRE(vol);
+    const auto v = live::parse_generic_rows(
+        *vol, "volume|Back\\|up|/Volumes/Back\\|up,/mnt/x|disk2s1|apfs|1000204886016|-\n");
+    REQUIRE(v.rows.size() == 1);
+    REQUIRE(v.rows[0].size() == 6);
+    CHECK(v.rows[0][0] == "Back|up");
+    CHECK(v.rows[0][1] == "/Volumes/Back|up,/mnt/x");
+    CHECK(v.rows[0][2] == "disk2s1");
+    CHECK(v.rows[0][4] == "1000204886016");
+    CHECK(v.rows[0][5] == "-");
+
+    const auto th = live::resolve_dashboard_kind("thermal");
+    REQUIRE(th);
+    const auto t = live::parse_generic_rows(*th, "thermal|ok|zone\\|0|45.5\n");
+    REQUIRE(t.rows.size() == 1);
+    REQUIRE(t.rows[0].size() == 3);
+    CHECK(t.rows[0][1] == "zone|0");
+    CHECK(t.rows[0][2] == "45.5");
+
+    // Extra UNESCAPED pipes (a writer that did not escape, or a forged row) are trimmed to the
+    // declared width exactly as before, never an out-of-range access.
+    const auto extra = live::parse_generic_rows(*th, "thermal|ok|z|1.0|x|y|z\n");
+    REQUIRE(extra.rows.size() == 1);
+    CHECK(extra.rows[0].size() == 3);
 }
 
 // What parse_generic_rows ACTUALLY does with its two bounds (the code applies two checks, not
