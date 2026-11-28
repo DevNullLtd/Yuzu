@@ -145,8 +145,10 @@ struct LivePollLimits {
 };
 
 // The quick-kind `incomplete` retry hint is the poll's own wall deadline (see mcp_retry.hpp): a
-// caller told to retry sooner could land inside a first run that is still hashing. `processes` has
-// its own, longer price (`live_read_incomplete_retry_ms`).
+// caller told to retry sooner could land inside a first run that is still hashing. The slow kinds (ten
+// in the kind table: `processes`, `process_tree` and the eight hardware and disk kinds `hw_disks`,
+// `hw_memory`, `hw_processors`, `hw_drivers`, `battery`, `thermal`, `smart` and `volumes`) have
+// their own, longer price (`live_read_incomplete_retry_ms`).
 static_assert(std::chrono::milliseconds{yuzu::server::mcp::kLiveReadIncompleteRetryMs} ==
                   LivePollLimits{}.deadline,
               "the incomplete retry hint must equal the poll's wall deadline");

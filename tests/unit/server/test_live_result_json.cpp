@@ -477,6 +477,13 @@ TEST_CASE("live_result_json: a flood of non-data lines past the parser bound is 
             // Every non-data line is a note: kCap + kExtra in all, kLiveMaxNotes of them listed.
             CHECK(j["notes_omitted"] == kCap + kExtra - live::kLiveMaxNotes);
 
+            // One line past the bound is the smallest cut: exactly one line dropped, and it is
+            // counted, so the answer is truncated and notes_omitted is the true total.
+            const auto one = live::live_result_json(c.kind, flood(kCap + 1) + c.valid);
+            REQUIRE(one);
+            CHECK(one->truncated);
+            CHECK(json::parse(one->body)["notes_omitted"] == kCap + 1 - live::kLiveMaxNotes);
+
             // Exactly the bound is not a cut: the count is still the true total, and nothing is truncated.
             const auto at = live::live_result_json(c.kind, flood(kCap) + c.valid);
             REQUIRE(at);

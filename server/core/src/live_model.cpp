@@ -80,14 +80,19 @@ const std::vector<KindEntry>& kind_table() {
         // schema's maxItems mirror it): a device has at most a few dozen of each of these.
         // RETRY CLASS (owner decision 2026-11-28): the eight kinds hw_disks, hw_memory,
         // hw_processors, hw_drivers, battery, thermal, smart and volumes are flagged `slow`, with
-        // processes and process_tree. On Windows their reads can outlive the 25 s poll: the WMI
-        // reads run under wmi_bounded's 60 s default deadline, and the disk_actions smart and
-        // volumes reads have NO deadline at all (disk_actions_win.cpp banner). Each retry is a
-        // fresh command that executes for real, so a quick-kind hint could land inside a still
-        // running first command and park agent pool workers. The slow hint price (120000 ms,
-        // mcp_retry.hpp) is a conservative figure above the 60 s WMI bound, NOT a measured budget
-        // for these kinds. KNOWN LIMIT: Windows smart and volumes never return if the storage
-        // stack wedges, so no hint is fully honest for them. Only `disk` and `uptime` stay quick.
+        // processes and process_tree. They are not slow for one reason. On Windows hw_disks,
+        // hw_memory, hw_processors and hw_drivers read through WMI and can take up to 60 s
+        // (wmi_bounded's default deadline), above the 25 s poll; smart and volumes (disk_actions)
+        // have NO deadline at all (disk_actions_win.cpp banner); battery (GetSystemPowerStatus,
+        // CallNtPowerInformation) and thermal (a bounded PDH call) are fast on Windows
+        // (power_health_plugin.cpp banner). All eight are priced in the one class so that a single
+        // rule covers every hardware and disk read, conservatively (owner decision 2026-11-28).
+        // Each retry is a fresh command that executes for real, so a quick-kind hint could land
+        // inside a still running first command and park agent pool workers. The slow hint price
+        // (120000 ms, mcp_retry.hpp) is a conservative figure above the 60 s WMI bound, NOT a
+        // measured budget for these kinds. KNOWN LIMIT: Windows smart and volumes never return if
+        // the storage stack wedges, so no hint is fully honest for them. Only `disk` and `uptime`
+        // stay quick.
         LiveKind hw_disks{"hardware", "disks", "Disks", "device.live.hw_disks", "", "",
                           "disk", {"index", "model", "size_gb", "media_type", "interface"}};
         hw_disks.mcp_max_rows = 256;
@@ -337,7 +342,9 @@ std::vector<std::string> split_cells(const std::string& line, bool escaped, std:
 namespace {
 // Keep a skipped (non-data) line while fewer than kMaxLiveRows are kept; past the bound only the
 // COUNT survives (`dropped`, when the caller wants it), so the note total a caller reports is the
-// true total and never an undercount. A caller that passes no `skipped` keeps and counts nothing.
+// true total up to the first cut and never an undercount: once a parser stops at its data-row cap
+// (`rows_capped`), later lines are never visited (the answer is truncated anyway). A caller that
+// passes no `skipped` keeps and counts nothing.
 void keep_skipped(std::vector<std::string>* skipped, std::size_t* dropped, const std::string& line) {
     if (skipped == nullptr)
         return;
@@ -751,6 +758,8 @@ LiveDisks parse_disk(const std::string& output, std::vector<std::string>* skippe
         }
         if (out.rows.size() >= kMaxLiveRows) {
             out.rows_capped = true;
+            // The first cut: later non-data lines are not visited, so the skipped count is the
+            // true total only up to here (the answer is truncated anyway).
             break;
         }
         LiveDiskVolume v;
@@ -808,6 +817,8 @@ LiveGenericRows parse_generic_rows(const LiveKind& kind, const std::string& outp
             continue;
         if (out.rows.size() >= kMaxLiveRows) {
             out.rows_capped = true; // a further data row exists: the cap cut something
+            // The first cut: later non-data lines are not visited, so the counts are the true
+            // totals only up to here (the answer is truncated anyway).
             break;
         }
         f.erase(f.begin());             // drop the prefix token itself

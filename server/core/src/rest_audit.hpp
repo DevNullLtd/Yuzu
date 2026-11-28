@@ -90,7 +90,8 @@
 ///     for a read that rendered the degraded placeholder.
 ///   * the eleven `device.live.<kind>` verbs, one per kind of the one live kind
 ///     table (`live_model.hpp`: uptime, processes, disk and the eight hardware
-///     kinds; the per-device live read: REST `POST /api/v1/dex/devices/{id}/live` and MCP
+///     and disk kinds hw_disks, hw_memory, hw_processors, hw_drivers, battery, thermal, smart and
+///     volumes; the per-device live read: REST `POST /api/v1/dex/devices/{id}/live` and MCP
 ///     `get_device_live`) audit BEFORE the dispatch with `result="requested"`
 ///     and fail closed: the row says only that the probe was authorised and
 ///     is about to be sent. Nothing is sent when it cannot be stored (while

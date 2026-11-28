@@ -751,6 +751,24 @@ TEST_CASE("live parsers: skipped lines dropped at the bound are counted, for eve
         CHECK(skipped.size() == kCap);
         CHECK(dropped == kExtra);
     }
+    SECTION("one line past the bound drops exactly one, and it is counted") {
+        std::vector<std::string> skipped;
+        std::size_t dropped = 0;
+        const auto rows = live::parse_processes(repeat("z\n", kCap + 1) + "proc|1|x\n", &skipped, &dropped);
+        CHECK(rows.size() == 1);
+        CHECK(skipped.size() == kCap);
+        CHECK(dropped == 1);
+        std::vector<std::string> u_skipped;
+        std::size_t u_dropped = 0;
+        (void)live::parse_uptime(repeat("plain\n", kCap + 1) + "uptime_display|1d\n", &u_skipped, &u_dropped);
+        CHECK(u_skipped.size() == kCap);
+        CHECK(u_dropped == 1);
+        std::vector<std::string> d_skipped;
+        std::size_t d_dropped = 0;
+        (void)live::parse_disk(repeat("z\n", kCap + 1) + "disk|/|10|5|50\n", &d_skipped, &d_dropped);
+        CHECK(d_skipped.size() == kCap);
+        CHECK(d_dropped == 1);
+    }
     SECTION("exactly the bound drops nothing, and no sink counts nothing") {
         std::vector<std::string> skipped;
         std::size_t dropped = 0;

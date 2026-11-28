@@ -17,7 +17,9 @@ using json = nlohmann::ordered_json; // insertion order: the REST key order is p
 /// `notes` (bounded) and, when some were left out, `notes_omitted`. Each note is at most
 /// kLiveNoteMaxBytes; the cut backs up to a character boundary, so the note can be 1 to 3 bytes shorter (a multibyte character or invalid input at the cut).
 /// `parser_dropped` is the number of further non-data lines the parser itself dropped at its own
-/// kMaxLiveRows bound (counted, never kept): `notes_omitted` is the true total of lines left out.
+/// kMaxLiveRows bound (counted, never kept): `notes_omitted` is the true total of lines left out up to
+/// the first cut (once more than kMaxLiveRows data rows set `rows_capped` the parse loop stops, and
+/// later non-data lines are never visited; the answer is truncated anyway).
 void put_notes(json& o, const std::vector<std::string>& lines, std::size_t parser_dropped = 0) {
     json notes = json::array();
     const std::size_t kept = std::min(lines.size(), kLiveMaxNotes);

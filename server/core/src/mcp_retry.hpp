@@ -126,8 +126,8 @@ inline constexpr std::int64_t kMcpLiveReadCapRetryMs = 2000;
 /// budget. Anchor: the REST twin's 504 `retry_after_ms: 3000`. A quick kind that has not answered
 /// in 25 s is most plausibly not running at all, so the next attempt is worth making soon; 3 s is
 /// the REST route's own pricing of that trade, kept identical so the two surfaces agree. That
-/// premise holds for `disk` and `uptime` only: the ten slow kinds (`processes` and the eight
-/// hardware and disk kinds, see `live_read_timeout_retry_ms`) can still be running, so they do not
+/// premise holds for `disk` and `uptime` only: the ten slow kinds (`processes`, `process_tree`
+/// and the eight hardware and disk kinds, named below; see `live_read_timeout_retry_ms`) can still be running, so they do not
 /// get this hint.
 inline constexpr std::int64_t kMcpLiveReadDeviceTimeoutRetryMs = 3000;
 
@@ -136,9 +136,12 @@ inline constexpr std::int64_t kMcpLiveReadDeviceTimeoutRetryMs = 3000;
 /// agents/plugins/processes/src/processes_plugin.cpp), and a retry is a fresh `command_id` that
 /// executes for real, so a retry inside the first run starts a second hash of every image on the
 /// same device. The hint is that budget. The eight hardware and disk kinds marked slow by owner
-/// decision (2026-11-28) reuse the same figure as a CONSERVATIVE price above the 60 s WMI bound of
-/// their Windows reads, NOT a measured budget for them; Windows smart and volumes have no
-/// deadline at all, so no hint is fully honest for those two (known limit). The two constants are not linked by a `static_assert`
+/// decision (2026-11-28) (hw_disks, hw_memory, hw_processors, hw_drivers, battery, thermal, smart
+/// and volumes) reuse the same figure as a CONSERVATIVE price, NOT a measured budget: hw_disks,
+/// hw_memory, hw_processors and hw_drivers can take up to 60 s through WMI on Windows, smart and
+/// volumes have no deadline at all there (so no hint is fully honest for those two, a known
+/// limit), and battery and thermal are fast on Windows but are priced in the same class so one
+/// rule covers every hardware and disk read. The two constants are not linked by a `static_assert`
 /// (the plugin is a separate DSO); the pairing is pinned by tests/test_live_retry_budget_lexical.py, which reads both numbers.
 inline constexpr std::int64_t kLiveReadProcessesTimeoutRetryMs = 120000;
 
@@ -152,7 +155,8 @@ enum class LiveKindClass : unsigned char { kQuick, kSlow };
 /// every retry hint below follows it. Ten kinds are marked: `processes` and `process_tree` (budget
 /// `kActionBudget`, pinned to `kLiveReadProcessesTimeoutRetryMs` by
 /// tests/test_live_retry_budget_lexical.py; `process_tree` is unserved) and the eight hardware and
-/// disk kinds (a conservative price, see above). A token that is not a table row is QUICK.
+/// disk kinds hw_disks, hw_memory, hw_processors, hw_drivers, battery, thermal, smart and volumes
+/// (a conservative price, see above). A token that is not a table row is QUICK.
 [[nodiscard]] inline LiveKindClass live_kind_class(std::string_view kind) {
     return live::kind_is_slow(kind) ? LiveKindClass::kSlow : LiveKindClass::kQuick;
 }

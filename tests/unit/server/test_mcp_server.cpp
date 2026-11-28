@@ -12430,6 +12430,11 @@ TEST_CASE("MCP get_device_live: the served description states the lease limits t
                                " means the read failed, not that nothing is there") !=
               std::string::npos);
     }
+    // truncated is set by the two cuts AND by the parser's own non-data-line bound (kMaxLiveRows).
+    CHECK(description.find("'truncated' set by either cut or by over " +
+                           std::to_string(yuzu::server::live::kMaxLiveRows) + " non-data lines") !=
+          std::string::npos);
+    CHECK(description.find("when either cut applies") == std::string::npos); // the old wording
     CHECK(description.find("are the start of what was read") != std::string::npos);
     CHECK(description.find("already the newest stored output") != std::string::npos);
     CHECK(description.find("may not be a prefix of the full answer") != std::string::npos);

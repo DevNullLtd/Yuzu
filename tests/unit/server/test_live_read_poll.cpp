@@ -1616,7 +1616,9 @@ TEST_CASE("live_kind_class: ten kinds are slow (processes, process_tree and the 
           "[live][retry][2146]") {
     namespace mcp = yuzu::server::mcp;
     // The eight hardware and disk kinds are slow by owner decision (2026-11-28): a conservative
-    // price above the 60 s WMI bound of their Windows reads, not a measured budget.
+    // price, not a measured budget, so one rule covers every hardware and disk read. Only
+    // hw_disks, hw_memory, hw_processors and hw_drivers can take up to 60 s (WMI) on Windows; smart
+    // and volumes have no deadline there, and battery and thermal are fast there.
     for (const char* k : {"processes", "process_tree", "hw_disks", "hw_memory", "hw_processors",
                           "hw_drivers", "battery", "thermal", "smart", "volumes"}) {
         CAPTURE(k);
@@ -1661,9 +1663,11 @@ TEST_CASE("live_kind_class: the class is the kind table's slow flag, for every t
             slow.insert(token);
     }
     // Ten kinds are marked slow: the two under the processes plugin's 120 s action budget, and the
-    // eight hardware and disk kinds, marked by owner decision (2026-11-28) because their Windows
-    // reads can outlive the 25 s poll (WMI up to 60 s; smart and volumes have no deadline at all).
-    // The 120 s price for those eight is conservative, not measured. Only disk and uptime are
+    // eight hardware and disk kinds (hw_disks, hw_memory, hw_processors, hw_drivers, battery,
+    // thermal, smart and volumes), marked by owner decision (2026-11-28) as one conservative class:
+    // hw_disks, hw_memory, hw_processors and hw_drivers can take up to 60 s through WMI on Windows
+    // (above the 25 s poll), smart and volumes have no deadline at all there, and battery and
+    // thermal are fast there. The 120 s price for those eight is conservative, not measured. Only disk and uptime are
     // quick. Marking or unmarking a kind is a recorded decision that changes this set.
     CHECK(slow == std::set<std::string>{"processes", "process_tree", "hw_disks", "hw_memory",
                                         "hw_processors", "hw_drivers", "battery", "thermal",

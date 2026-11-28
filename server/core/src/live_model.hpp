@@ -155,11 +155,14 @@ struct LiveKind {
     /// the processes plugin's own 120 s action budget) and, by owner decision of 2026-11-28, the
     /// eight hardware and disk kinds hw_disks, hw_memory, hw_processors, hw_drivers, battery,
     /// thermal, smart and volumes. For those eight the 120 s price is CONSERVATIVE, not measured:
-    /// the Windows WMI reads run under the shared bounded-query helper whose default
-    /// whole-enumeration deadline is 60 s (agents/shared/wmi_bounded.hpp), above the poll, and the
-    /// Windows smart and volumes reads (disk_actions) have NO deadline at all (DeviceIoControl and
-    /// FindFirstVolumeW; see the banner in disk_actions_win.cpp), so no hint is fully honest for
-    /// them (known limit). Only `disk` and `uptime` stay quick. A measured budget for a kind is a
+    /// on Windows hw_disks, hw_memory, hw_processors and hw_drivers read through WMI and can take
+    /// up to 60 s (the shared bounded-query helper's default whole-enumeration deadline,
+    /// agents/shared/wmi_bounded.hpp), above the poll; smart and volumes (disk_actions) have NO
+    /// deadline at all (DeviceIoControl and FindFirstVolumeW; see the banner in
+    /// disk_actions_win.cpp), so no hint is fully honest for them (known limit); battery and
+    /// thermal are fast on Windows (no WMI; see the banner in power_health_plugin.cpp) and are
+    /// priced in the same class so one rule covers every hardware and disk read, conservatively.
+    /// Only `disk` and `uptime` stay quick. A measured budget for a kind is a
     /// one-line change here and every retry hint follows.
     bool slow{false};
     /// MCP only: the most `rows` (and `raw_rows`) one answer carries; more are cut and the answer
@@ -230,7 +233,8 @@ struct ProcRow {
 /// `skipped` is non-null, every non-empty line that produced no row is appended to it, in order
 /// (at most kMaxLiveRows lines are kept). When `skipped_dropped` is also non-null it receives the
 /// COUNT of such lines that were not kept because the bound was reached, so a caller can report the
-/// true total of non-data lines and treat a non-zero count as a cut answer (same for the two
+/// true total of non-data lines (up to the first cut: a parser that stops at its data-row cap never
+/// visits the lines after it) and treat a non-zero count as a cut answer (same for the two
 /// parsers below).
 std::vector<ProcRow> parse_processes(const std::string& output,
                                      std::vector<std::string>* skipped = nullptr,
