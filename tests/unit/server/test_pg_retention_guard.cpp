@@ -601,3 +601,244 @@ TEST_CASE("retention guard hook: an empty hook (the default) changes nothing",
     CHECK(count_rows(pool) == 1);
     CHECK(hook_cutoffs(pool).empty());
 }
+
+// ---------------------------------------------------------------------------------------------
+// The optional every-pass repair statement (`ClockGuardedPruneSpec::every_pass_sql`): runs inside the
+// guard transaction under the advisory lock, after the anomaly decision and before the nothing-expired
+// return, with `$1` = the pass's `now_unit`. Order inside a pass: every-pass, delete, after-delete.
+// ---------------------------------------------------------------------------------------------
+namespace {
+
+// One log row per statement execution: the tag says which statement ran, `n` is what it recorded; the
+// identity column fixes the order the statements ran in.
+void setup_every_log(PgPool& pool) {
+    REQUIRE(pool.with_txn_for(2000ms, [](PGconn* c) {
+        PgResult r{PQexec(c, "CREATE TABLE IF NOT EXISTS rg_test.every_log ("
+                             "id BIGSERIAL PRIMARY KEY, tag TEXT NOT NULL, n BIGINT NOT NULL);"
+                             "TRUNCATE rg_test.every_log;")};
+        return r.status() == PGRES_COMMAND_OK || r.status() == PGRES_TUPLES_OK;
+    }));
+}
+
+// Logs the bound now_unit and, in the same row, how many target rows exist at that moment.
+constexpr const char* kEverySql = "INSERT INTO rg_test.every_log (tag, n) VALUES ('every', $1::bigint)";
+constexpr const char* kEveryRowsSql =
+    "INSERT INTO rg_test.every_log (tag, n) VALUES ('every_rows', (SELECT count(*) FROM rg_test.t) + $1::bigint * 0)";
+constexpr const char* kHookLogSql = "INSERT INTO rg_test.every_log (tag, n) VALUES ('hook', $1::bigint)";
+
+std::vector<std::pair<std::string, std::int64_t>> every_log(PgPool& pool) {
+    std::vector<std::pair<std::string, std::int64_t>> out;
+    REQUIRE(pool.with_txn_for(2000ms, [&](PGconn* c) {
+        PgResult r = yuzu::server::pg::exec_params(
+            c, "SELECT tag, n FROM rg_test.every_log ORDER BY id", std::vector<std::string>{});
+        if (r.status() != PGRES_TUPLES_OK)
+            return false;
+        for (int i = 0; i < PQntuples(r.get()); ++i)
+            out.emplace_back(PQgetvalue(r.get(), i, 0), std::stoll(PQgetvalue(r.get(), i, 1)));
+        return true;
+    }));
+    return out;
+}
+
+} // namespace
+
+// Kills: a statement that runs after the delete or the hook (it must see the pre-delete table), that
+// runs more than once, or that is bound to anything but the pass's own reading.
+TEST_CASE("retention guard every-pass: runs once per pass, BEFORE the delete and the hook, bound to now_unit",
+          "[pg][store][retention-guard][every-pass]") {
+    YUZU_REQUIRE_PG_DB(db);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    setup_schema(pool);
+    setup_every_log(pool);
+    seed(pool, 3, 3'600'000); // 3 expired
+    seed(pool, 1, 0);         // 1 recent: not would_wipe
+
+    auto s = spec(60'000, 100, MissingAnchorPolicy::Proceed);
+    s.every_pass_sql = kEveryRowsSql;
+    s.after_delete_sql = kHookLogSql;
+    const auto r = run_clock_guarded_prune(pool, s, 2000ms);
+    CHECK_FALSE(r.error);
+    CHECK(r.deleted == 3);
+    CHECK(count_rows(pool) == 1);
+    const auto log = every_log(pool);
+    REQUIRE(log.size() == 2);
+    CHECK(log[0].first == "every_rows");
+    CHECK(log[0].second == 4); // the table as it was BEFORE the delete
+    CHECK(log[1].first == "hook");
+    // The hook still gets the delete's own cutoff: the extension changed nothing about it.
+    const auto anchor = meta_value(pool, "t_last_pass_now");
+    REQUIRE(anchor.has_value());
+    CHECK(log[1].second == *anchor - 60'000);
+    // $1 is the pass's now_unit, the persisted anchor.
+    auto s2 = spec(60'000, 100, MissingAnchorPolicy::Proceed);
+    s2.every_pass_sql = kEverySql;
+    const auto r2 = run_clock_guarded_prune(pool, s2, 2000ms);
+    CHECK_FALSE(r2.error);
+    const auto log2 = every_log(pool);
+    REQUIRE(log2.size() == 3);
+    CHECK(log2[2].first == "every");
+    CHECK(log2[2].second == *meta_value(pool, "t_last_pass_now"));
+}
+
+// Kills: a statement placed after the nothing-expired early return (it must also run on a pass with
+// nothing due, which is the very case a damaged bookkeeping row needs repairing in).
+TEST_CASE("retention guard every-pass: DOES run on a pass that finds nothing expired",
+          "[pg][store][retention-guard][every-pass]") {
+    YUZU_REQUIRE_PG_DB(db);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    setup_schema(pool);
+    setup_every_log(pool);
+    seed(pool, 3, 0);
+    set_meta(pool, "t_bootstrap_settled", "1");
+    set_meta(pool, "t_last_pass_now", std::to_string(db_now_ms(pool)));
+    auto s = spec(60'000, 100, MissingAnchorPolicy::Decline);
+    s.every_pass_sql = kEverySql;
+    s.after_delete_sql = kHookLogSql;
+    const auto r = run_clock_guarded_prune(pool, s, 2000ms);
+    CHECK_FALSE(r.error);
+    CHECK_FALSE(r.declined);
+    CHECK(r.deleted == 0);
+    CHECK(count_rows(pool) == 3);
+    const auto log = every_log(pool);
+    REQUIRE(log.size() == 1); // the every-pass statement ran; the after-delete hook did not
+    CHECK(log[0].first == "every");
+}
+
+// Kills: a statement that repairs on a pass the guard declined (a clock-anomaly pass repairs nothing),
+// or on a pass another replica holds the lock for.
+TEST_CASE("retention guard every-pass: NOT run when the pass is declined or lock-skipped",
+          "[pg][store][retention-guard][every-pass]") {
+    YUZU_REQUIRE_PG_DB(db);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    setup_schema(pool);
+    setup_every_log(pool);
+
+    SECTION("declined: the missing-anchor bootstrap decline") {
+        seed(pool, 5, 3'600'000);
+        seed(pool, 1, 0);
+        auto s = spec(60'000, 100, MissingAnchorPolicy::Decline);
+        s.every_pass_sql = kEverySql;
+        const auto r = run_clock_guarded_prune(pool, s, 2000ms);
+        CHECK(r.declined);
+        CHECK(r.every_pass_changed == 0);
+        CHECK(every_log(pool).empty());
+        // The decline's own rows committed (anchor, settled marker), and the statement still has not run.
+        CHECK(meta_value(pool, "t_last_pass_now").has_value());
+    }
+    SECTION("declined: an anchor ahead of now (BadState)") {
+        seed(pool, 2, 3'600'000);
+        seed(pool, 1, 0);
+        set_meta(pool, "t_bootstrap_settled", "1");
+        set_meta(pool, "t_last_pass_now", std::to_string(db_now_ms(pool) + 7LL * 86'400'000));
+        auto s = spec(60'000, 100, MissingAnchorPolicy::Decline);
+        s.every_pass_sql = kEverySql;
+        const auto r = run_clock_guarded_prune(pool, s, 2000ms);
+        CHECK(r.declined);
+        CHECK(every_log(pool).empty());
+        CHECK(count_rows(pool) == 3);
+    }
+    SECTION("lock-skipped: another session holds the advisory lock") {
+        seed(pool, 4, 3'600'000);
+        seed(pool, 1, 0);
+        set_meta(pool, "t_bootstrap_settled", "1");
+        set_meta(pool, "t_last_pass_now", std::to_string(db_now_ms(pool)));
+        PgConn holder{PQconnectdb(db.dsn().c_str())};
+        REQUIRE(PQstatus(holder.get()) == CONNECTION_OK);
+        PgResult lk{PQexec(holder.get(), "SELECT pg_advisory_lock(hashtext('rg_test:t_prune'))")};
+        REQUIRE(lk.status() == PGRES_TUPLES_OK);
+        auto s = spec(60'000, 100, MissingAnchorPolicy::Decline);
+        s.every_pass_sql = kEverySql;
+        const auto r = run_clock_guarded_prune(pool, s, 2000ms);
+        CHECK(r.skipped_lock);
+        CHECK(every_log(pool).empty());
+        PgResult unlock{PQexec(holder.get(), "SELECT pg_advisory_unlock(hashtext('rg_test:t_prune'))")};
+        CHECK(unlock.status() == PGRES_TUPLES_OK);
+    }
+}
+
+// Kills: a failure that is swallowed, or one that leaves the delete or the anchor committed.
+TEST_CASE("retention guard every-pass: a failing statement fails the whole pass and rolls everything back",
+          "[pg][store][retention-guard][every-pass]") {
+    YUZU_REQUIRE_PG_DB(db);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    setup_schema(pool);
+    setup_every_log(pool);
+    seed(pool, 3, 3'600'000);
+    seed(pool, 1, 0);
+
+    auto s = spec(60'000, 100, MissingAnchorPolicy::Proceed);
+    s.every_pass_sql = "INSERT INTO rg_test.every_log (tag, n) VALUES ('every', $1::bigint / 0)"; // division by zero
+    s.after_delete_sql = kHookLogSql;
+    const auto r = run_clock_guarded_prune(pool, s, 2000ms);
+    CHECK(r.error);
+    CHECK(r.deleted == 0);
+    CHECK(count_rows(pool) == 4); // nothing was deleted
+    CHECK(every_log(pool).empty());
+    CHECK_FALSE(meta_value(pool, "t_last_pass_now").has_value()); // the anchor stamp rolled back too
+
+    // A statement that returns rows is not a command: the same refusal.
+    s.every_pass_sql = "SELECT $1::bigint";
+    const auto r2 = run_clock_guarded_prune(pool, s, 2000ms);
+    CHECK(r2.error);
+    CHECK(count_rows(pool) == 4);
+
+    // A statement that succeeds and then a failing hook: the repair rolls back with the delete.
+    s.every_pass_sql = kEverySql;
+    s.after_delete_sql = "INSERT INTO rg_test.every_log (tag, n) VALUES ('hook', $1::bigint / 0)";
+    const auto r3 = run_clock_guarded_prune(pool, s, 2000ms);
+    CHECK(r3.error);
+    CHECK(count_rows(pool) == 4);
+    CHECK(every_log(pool).empty()); // the every-pass row went with the failed pass
+
+    // Fixing both lets the same table prune: nothing about the failed passes stuck.
+    s.after_delete_sql = kHookLogSql;
+    const auto r4 = run_clock_guarded_prune(pool, s, 2000ms);
+    CHECK_FALSE(r4.error);
+    CHECK(r4.deleted == 3);
+    CHECK(count_rows(pool) == 1);
+    CHECK(every_log(pool).size() == 2);
+}
+
+// The changed-row count is the statement's own command tag, reported only for a committed pass.
+TEST_CASE("retention guard every-pass: reports how many rows the statement changed",
+          "[pg][store][retention-guard][every-pass]") {
+    YUZU_REQUIRE_PG_DB(db);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    setup_schema(pool);
+    setup_every_log(pool);
+    seed(pool, 2, 0);
+    set_meta(pool, "t_bootstrap_settled", "1");
+    set_meta(pool, "t_last_pass_now", std::to_string(db_now_ms(pool)));
+    auto s = spec(60'000, 100, MissingAnchorPolicy::Decline);
+    s.every_pass_sql = "INSERT INTO rg_test.every_log (tag, n) SELECT 'two', i FROM generate_series(1, 2) AS i "
+                       "WHERE $1::bigint > 0";
+    const auto r = run_clock_guarded_prune(pool, s, 2000ms);
+    CHECK_FALSE(r.error);
+    CHECK(r.every_pass_changed == 2);
+    // A statement that changes nothing reports 0.
+    s.every_pass_sql = "INSERT INTO rg_test.every_log (tag, n) SELECT 'none', 1 WHERE $1::bigint < 0";
+    const auto r2 = run_clock_guarded_prune(pool, s, 2000ms);
+    CHECK_FALSE(r2.error);
+    CHECK(r2.every_pass_changed == 0);
+}
+
+// Kills: a default that is no longer empty, or an empty statement that changes a pass (every other
+// adopter of the guard must be byte-identical).
+TEST_CASE("retention guard every-pass: empty (the default) changes nothing",
+          "[pg][store][retention-guard][every-pass]") {
+    CHECK(ClockGuardedPruneSpec{}.every_pass_sql.empty());
+    YUZU_REQUIRE_PG_DB(db);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    setup_schema(pool);
+    setup_every_log(pool);
+    seed(pool, 3, 3'600'000);
+    seed(pool, 1, 0);
+    const auto s = spec(60'000, 100, MissingAnchorPolicy::Proceed);
+    CHECK(s.every_pass_sql.empty());
+    const auto r = run_clock_guarded_prune(pool, s, 2000ms);
+    CHECK_FALSE(r.error);
+    CHECK(r.deleted == 3);
+    CHECK(r.every_pass_changed == 0);
+    CHECK(count_rows(pool) == 1);
+    CHECK(every_log(pool).empty());
+}

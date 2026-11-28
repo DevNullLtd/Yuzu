@@ -63,6 +63,11 @@ bool cursor_unusable(const std::string& cursor) {
 
 } // namespace
 
+bool is_epoch_token(std::string_view s) {
+    // `e1:` + 16 lowercase hex digits, exactly 19 bytes.
+    return s.size() == 19 && s.starts_with("e1:") && is_lower_hex16(s.substr(3));
+}
+
 // -- Parameters ---------------------------------------------------------------
 
 std::expected<Request, std::string> parse_params(const Params& p) {
@@ -94,6 +99,14 @@ std::expected<Request, std::string> parse_params(const Params& p, std::int64_t n
         if (!n)
             return std::unexpected("invalid limit (expected integer)");
         r.limit = *n;
+    }
+    // epoch is OPTIONAL, but a key that is present must carry a well-formed token: an empty value (a
+    // client that interpolated an empty variable) is refused, never read as "send no epoch", so a
+    // consumer that meant to be protected is told rather than silently left unprotected.
+    if (const auto it = p.lower_bound("epoch"); it != p.end() && it->first == "epoch") {
+        if (!is_epoch_token(it->second))
+            return std::unexpected(std::string(kEpochInvalidMessage));
+        r.epoch = it->second;
     }
     return r;
 }
@@ -144,6 +157,12 @@ std::expected<Request, ArgError> request_from_args(const nlohmann::json& args, s
             return std::unexpected(ArgError{"limit must be between 1 and " + std::to_string(kPageMax)});
         r.limit = static_cast<int>(n);
     }
+    if (args.contains("epoch")) {
+        const auto& e = args["epoch"];
+        if (!e.is_string() || !is_epoch_token(e.get_ref<const std::string&>()))
+            return std::unexpected(ArgError{std::string(kEpochInvalidMessage)});
+        r.epoch = e.get<std::string>();
+    }
     return r;
 }
 
@@ -168,7 +187,7 @@ std::string encode_cursor(const Position& at, std::string_view fp) {
     out += fp;
     out += ':';
     const std::string seq = std::to_string(at.after_seq);
-    out += keyset::b64url_encode(length_prefixed({&seq}));
+    out += keyset::b64url_encode(length_prefixed({&seq, &at.epoch}));
     return out;
 }
 
@@ -182,8 +201,8 @@ std::expected<Position, CursorError> decode_cursor(std::string_view token, std::
     const auto payload = keyset::b64url_decode(parts[2]);
     if (!payload)
         return std::unexpected(CursorError::kMalformed);
-    // Exactly one field: the last served seq, as decimal digits.
-    const auto fields = read_length_prefixed(*payload, 1);
+    // Exactly two fields: the last served seq, as decimal digits, and the epoch it was served under.
+    const auto fields = read_length_prefixed(*payload, 2);
     if (!fields)
         return std::unexpected(CursorError::kMalformed);
     const auto seq = parse_nonneg((*fields)[0]);
@@ -191,7 +210,11 @@ std::expected<Position, CursorError> decode_cursor(std::string_view token, std::
     // second spelling of the first page.
     if (!seq || *seq <= 0)
         return std::unexpected(CursorError::kMalformed);
-    const Position pos{*seq};
+    // The epoch field is a well-formed token or the cursor is malformed (a token that names no epoch
+    // this feed can issue is not a cursor). Whether it is the CURRENT epoch is `read_page`'s call.
+    if (!is_epoch_token((*fields)[1]))
+        return std::unexpected(CursorError::kMalformed);
+    const Position pos{*seq, std::string((*fields)[1])};
     // One spelling per position: a token that does not re-encode to itself (leading zeros,
     // non-canonical base64url tail bits) is malformed.
     if (encode_cursor(pos, parts[1]) != token)
@@ -228,6 +251,8 @@ std::string read_error_message(ReadError e, std::int64_t complete_since) {
                "credential cannot read it";
     case ReadError::kTooOld:
         return removed_since_too_old_message(complete_since);
+    case ReadError::kEpochMismatch:
+        return std::string(kEpochMismatchMessage);
     case ReadError::kCount: // a sentinel, not an error: answered like an out-of-range value
         break;
     }
@@ -281,6 +306,14 @@ ReadFailure describe_read_error(const ReadFault& fault, Surface surface) {
         f.audit_outcome = "denied";
         f.audit_detail = "invalid arguments: removed_since older than complete_since";
         return f;
+    case ReadError::kEpochMismatch:
+        // TERMINAL: the request was issued under another database epoch, so repeating it cannot
+        // succeed. Treated as a refused argument like kTooOld: no domain row, and on MCP only the
+        // generic `denied` row (no count, no device).
+        f.remediation = kEpochMismatchRemediation;
+        f.audit_outcome = "denied";
+        f.audit_detail = "invalid arguments: epoch mismatch";
+        return f;
     case ReadError::kCount: // a sentinel, not an error: answered like an out-of-range value
         break;
     }
@@ -289,7 +322,8 @@ ReadFailure describe_read_error(const ReadFault& fault, Surface surface) {
 }
 
 std::expected<Page, ReadFault> read_page(const Reader& read, const CompleteSince& complete_since,
-                                         const Watermark& watermark, const Request& rq,
+                                         const Watermark& watermark, const EpochProvider& epoch,
+                                         const Request& rq,
                                          const authz::VisibleSet& scope, BulkReadSlots* slots,
                                          std::size_t row_budget_bytes) {
     // FIRST STATEMENT: a confined caller (a present set, even one that covers the whole fleet) is
@@ -317,6 +351,17 @@ std::expected<Page, ReadFault> read_page(const Reader& read, const CompleteSince
         if (!slot)
             return std::unexpected(ReadFault{ReadError::kBusy});
     }
+
+    // The database epoch, read AFTER the slot and BEFORE any row: a request or cursor issued under
+    // another epoch is refused with nothing read and nothing discarded, and every cursor this page
+    // mints carries the epoch it was read under. An unwired provider and a failed read are the same
+    // answer: no page, never a page without an epoch.
+    const auto current_epoch = epoch ? epoch() : std::nullopt;
+    if (!current_epoch)
+        return std::unexpected(ReadFault{ReadError::kDegraded}); // `slot` is released on this return
+    if ((rq.epoch && *rq.epoch != *current_epoch) ||
+        (!rq.cursor.empty() && incoming.epoch != *current_epoch))
+        return std::unexpected(ReadFault{ReadError::kEpochMismatch});
 
     DeviceRemovalQuery q;
     q.removed_since = rq.removed_since;
@@ -357,6 +402,7 @@ std::expected<Page, ReadFault> read_page(const Reader& read, const CompleteSince
 
     Page out;
     out.complete_since = *since;
+    out.epoch = *current_epoch;
     out.next_removed_since = next_removed_since;
     out.hold = std::move(slot);
     const auto limit = static_cast<std::size_t>(want);
@@ -380,7 +426,7 @@ std::expected<Page, ReadFault> read_page(const Reader& read, const CompleteSince
         more = true;
     }
     if (more)
-        out.next_cursor = encode_cursor({rows->back().seq}, fp);
+        out.next_cursor = encode_cursor({rows->back().seq, *current_epoch}, fp);
     out.rows = std::move(*rows);
     return out;
 }
@@ -409,6 +455,8 @@ nlohmann::json page_json(const Page& page) {
     out["next_cursor"] = page.next_cursor.empty() ? nlohmann::json(nullptr)
                                                   : nlohmann::json(page.next_cursor);
     out["complete_since"] = page.complete_since;
+    // On every page: the consumer keeps it with next_removed_since and sends it back as `epoch`.
+    out["epoch"] = page.epoch;
     // Present only on a first page: absent (not null, not 0) on a cursor page.
     if (page.next_removed_since)
         out["next_removed_since"] = *page.next_removed_since;

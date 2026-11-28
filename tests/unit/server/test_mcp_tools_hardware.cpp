@@ -218,6 +218,7 @@ struct Twin {
         bool wire_removals = true;           // the removals page reader (false = unwired)
         bool wire_removals_since = true;     // the complete_since provider
         bool wire_removals_watermark = true; // the next_removed_since provider
+        bool wire_removals_epoch = true;     // the database epoch provider
         int ci_slot_cap = 0; // > 0 wires a BulkReadSlots of this cap (30 ms wait) into both transports
     };
 
@@ -323,6 +324,8 @@ struct Twin {
             deps.removals_complete_since_fn = removals_store.complete_since_fn();
         if (o.wire_removals_watermark)
             deps.removals_watermark_fn = removals_store.watermark_fn();
+        if (o.wire_removals_epoch)
+            deps.removals_epoch_fn = removals_store.epoch_fn();
         deps.dex_score_fn = dex_fn;
         sink.default_headers = {{"Host", "yuzu.test"}, {"Origin", "https://yuzu.test"}};
         routes.register_routes(sink, deps);
@@ -351,6 +354,8 @@ struct Twin {
             td.removals_complete_since_fn = removals_store.complete_since_fn();
         if (o.wire_removals_watermark)
             td.removals_watermark_fn = removals_store.watermark_fn();
+        if (o.wire_removals_epoch)
+            td.removals_epoch_fn = removals_store.epoch_fn();
         if (o.wire_dex)
             td.dex_score_fn = dex_fn;
         server.set_tool_deps(std::move(td));
@@ -4026,7 +4031,8 @@ TEST_CASE("mcp list_device_removals: served, confined Inventory:Read, read-only,
     CHECK(tool["annotations"]["destructiveHint"] == false);
     CHECK(tool["outputSchema"]["type"] == "object");
     CHECK(tool["outputSchema"]["required"] ==
-          json::array({"removals", "next_cursor", "complete_since"})); // next_removed_since is first-page only
+          json::array({"removals", "next_cursor", "complete_since", "epoch"})); // next_removed_since is first-page only
+    CHECK(tool["outputSchema"]["properties"]["epoch"]["pattern"] == "^e1:[0-9a-f]{16}$");
     // Bounded, typed inputs; removed_since is the one required argument.
     const auto& in = tool["inputSchema"];
     CHECK(in["required"] == json::array({"removed_since"}));
@@ -4036,6 +4042,10 @@ TEST_CASE("mcp list_device_removals: served, confined Inventory:Read, read-only,
     CHECK(in["properties"]["limit"]["maximum"] == 1000);
     CHECK(in["properties"]["limit"]["default"] == 20);
     CHECK(in["properties"]["cursor"]["maxLength"] == 2048);
+    // The optional epoch: a bounded, patterned string, never required.
+    CHECK(in["properties"]["epoch"]["type"] == "string");
+    CHECK(in["properties"]["epoch"]["maxLength"] == 64);
+    CHECK(in["properties"]["epoch"]["pattern"] == "^e1:[0-9a-f]{16}$");
     // The description is decision-grade: the recipe, the refusals and the retry hints.
     const std::string d = tool["description"];
     for (const char* needle :
@@ -4043,7 +4053,8 @@ TEST_CASE("mcp list_device_removals: served, confined Inventory:Read, read-only,
           "UNLESS the device registered again after removed_at", "at-least-once", "complete_since",
           "fleet-wide Inventory:Read grant", "retry_after_ms, 5000", "retry_after_ms 2000", "fails CLOSED",
           "inventory.devices.removals", "never resume a saved cursor across runs",
-          "(1) call this tool with removed_since set to the current time"}) {
+          "(1) call this tool with removed_since set to the current time",
+          "send it as epoch on every pull", "a restore goes undetected"}) {
         INFO(needle);
         CHECK(d.find(needle) != std::string::npos);
     }
@@ -4382,4 +4393,228 @@ TEST_CASE("mcp list_device_removals: the slot is held through both audit rows",
     CHECK(held_in_domain_row);
     CHECK(held_in_generic_row);
     CHECK(t.ci_slots->in_use() == 0);
+}
+
+// ───────────────────────── the database epoch ────────────────────────────────
+
+namespace {
+constexpr const char* kEpochA = "e1:0123456789abcdef"; // FakeRemovalsStore's default epoch
+constexpr const char* kEpochB = "e1:fedcba9876543210";
+} // namespace
+
+TEST_CASE("removals REST: every page names the epoch and a matching epoch parameter is served",
+          "[hardware][route][rest][removals][epoch]") {
+    Twin t;
+    seed_removals(t, 3);
+    auto res = t.sink.Get(std::string(kRemovalsPath) + since_query(kRemovalsSince, "&limit=2"));
+    REQUIRE(res);
+    REQUIRE(res->status == 200);
+    const json first = json::parse(res->body)["data"];
+    CHECK(first["epoch"] == kEpochA);
+    // The cursor page names it too, and the parameter is accepted on it.
+    const std::string cursor = first["next_cursor"];
+    t.clear_audit();
+    res = t.sink.Get(std::string(kRemovalsPath) +
+                     since_query(kRemovalsSince, "&limit=2&epoch=" + std::string(kEpochA) + "&cursor=" + cursor));
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    CHECK(json::parse(res->body)["data"]["epoch"] == kEpochA);
+    // The first page with the parameter.
+    res = t.sink.Get(std::string(kRemovalsPath) + since_query(kRemovalsSince, "&epoch=" + std::string(kEpochA)));
+    CHECK(res->status == 200);
+}
+
+TEST_CASE("removals REST: a wrong epoch parameter is the terminal 400, reads no rows and writes no audit row",
+          "[hardware][route][rest][removals][epoch]") {
+    Twin t;
+    seed_removals(t, 3);
+    t.clear_audit();
+    t.removals_store.queries.clear();
+    const auto res = t.sink.Get(std::string(kRemovalsPath) +
+                                since_query(kRemovalsSince, "&epoch=" + std::string(kEpochB)));
+    REQUIRE(res);
+    CHECK(res->status == 400);
+    const json err = json::parse(res->body)["error"];
+    CHECK(err["message"] == std::string(drp::kEpochMismatchMessage));
+    CHECK(err["remediation"] == std::string(drp::kEpochMismatchRemediation));
+    CHECK(err["retry_after_ms"].is_null()); // terminal
+    CHECK(t.removals_store.queries.empty()); // nothing read
+    CHECK(t.removals_store.watermark_calls == 0);
+    CHECK(t.domain_rows.empty());
+    CHECK(res->get_header_value("Sec-Audit-Failed").empty());
+    CHECK(res->get_header_value("Cache-Control") == "no-store");
+    CHECK(res->body.find("r1") == std::string::npos);
+}
+
+TEST_CASE("removals REST: a cursor from another epoch is the epoch 400 even with no epoch parameter",
+          "[hardware][route][rest][removals][epoch]") {
+    Twin t;
+    seed_removals(t, 3);
+    auto res = t.sink.Get(std::string(kRemovalsPath) + since_query(kRemovalsSince, "&limit=1"));
+    REQUIRE(res);
+    const std::string cursor = json::parse(res->body)["data"]["next_cursor"];
+    t.removals_store.epoch = kEpochB; // the database was restored between two pages
+    t.clear_audit();
+    t.removals_store.queries.clear();
+    res = t.sink.Get(std::string(kRemovalsPath) + since_query(kRemovalsSince, "&limit=1&cursor=" + cursor));
+    REQUIRE(res);
+    CHECK(res->status == 400);
+    CHECK(json::parse(res->body)["error"]["message"] == std::string(drp::kEpochMismatchMessage)); // not "invalid cursor"
+    CHECK(t.removals_store.queries.empty());
+    CHECK(t.domain_rows.empty());
+    // A consumer that sends no epoch and no cursor is served (documented as unprotected).
+    CHECK(t.sink.Get(std::string(kRemovalsPath) + since_query())->status == 200);
+}
+
+TEST_CASE("removals REST: a malformed epoch parameter is a 400 with its own message, never read as absent",
+          "[hardware][route][rest][removals][epoch]") {
+    Twin t;
+    seed_removals(t, 2);
+    for (const std::string q : {"&epoch=", "&epoch=garbage", "&epoch=E1:0123456789ABCDEF",
+                                "&epoch=e1:0123456789abcdef0"}) {
+        INFO(q);
+        t.clear_audit();
+        t.removals_store.queries.clear();
+        const auto res = t.sink.Get(std::string(kRemovalsPath) + since_query(kRemovalsSince, q));
+        REQUIRE(res);
+        CHECK(res->status == 400);
+        CHECK(json::parse(res->body)["error"]["message"] == std::string(drp::kEpochInvalidMessage));
+        CHECK(t.removals_store.queries.empty());
+        CHECK(t.domain_rows.empty());
+    }
+}
+
+TEST_CASE("removals REST: a failed or unwired epoch provider is a 503, never a page without an epoch",
+          "[hardware][route][rest][removals][epoch][degraded]") {
+    SECTION("the read fails") {
+        Twin t;
+        seed_removals(t, 2);
+        t.removals_store.epoch = std::nullopt;
+        t.clear_audit();
+        t.removals_store.queries.clear();
+        const auto res = t.sink.Get(std::string(kRemovalsPath) + since_query());
+        REQUIRE(res);
+        CHECK(res->status == 503);
+        CHECK(json::parse(res->body)["error"]["retry_after_ms"] == 5000);
+        CHECK(t.removals_store.queries.empty()); // no rows were read
+        REQUIRE(t.domain_rows.size() == 1);
+        CHECK(t.domain_rows[0] == "inventory.devices.removals|failure|Inventory|fleet");
+        CHECK(res->body.find("r1") == std::string::npos);
+    }
+    SECTION("the provider is unwired") {
+        Twin::Opts o;
+        o.wire_removals_epoch = false;
+        Twin t(o);
+        seed_removals(t, 1);
+        const auto res = t.sink.Get(std::string(kRemovalsPath) + since_query());
+        REQUIRE(res);
+        CHECK(res->status == 503);
+        CHECK(t.removals_store.queries.empty());
+    }
+}
+
+TEST_CASE("mcp list_device_removals: epoch on every page, parity with REST, -32602 on a mismatch",
+          "[mcp][hardware][removals][epoch]") {
+    Twin t;
+    seed_removals(t, 3);
+    // The success body is REST's, byte for byte, epoch included.
+    const json rest = [&] {
+        auto res = t.sink.Get(std::string(kRemovalsPath) +
+                              since_query(kRemovalsSince, "&limit=2&epoch=" + std::string(kEpochA)));
+        REQUIRE(res);
+        REQUIRE(res->status == 200);
+        return json::parse(res->body)["data"];
+    }();
+    t.clear_audit();
+    const json r = t.call("list_device_removals",
+                          {{"removed_since", kRemovalsSince}, {"limit", 2}, {"epoch", kEpochA}});
+    REQUIRE_FALSE(r.contains("error"));
+    CHECK(r["result"]["structuredContent"] == rest);
+    CHECK(r["result"]["structuredContent"]["epoch"] == kEpochA);
+    CHECK(schema_violation(removals_output_schema(t), r["result"]["structuredContent"]) == "");
+    // The cursor page carries it as well.
+    const std::string cursor = r["result"]["structuredContent"]["next_cursor"];
+    const json next = t.call("list_device_removals", {{"removed_since", kRemovalsSince}, {"limit", 2},
+                                                      {"cursor", cursor}, {"epoch", kEpochA}});
+    REQUIRE_FALSE(next.contains("error"));
+    CHECK(next["result"]["structuredContent"]["epoch"] == kEpochA);
+
+    // A mismatch (parameter): -32602, the exact shared text, terminal, nothing read, only the generic row.
+    t.clear_audit();
+    t.removals_store.queries.clear();
+    const json bad = t.call("list_device_removals",
+                            {{"removed_since", kRemovalsSince}, {"epoch", kEpochB}});
+    REQUIRE(bad.contains("error"));
+    CHECK(bad["error"]["code"] == mcp::kInvalidParams);
+    CHECK(bad["error"]["message"] == std::string(drp::kEpochMismatchMessage));
+    CHECK(bad["error"]["data"]["remediation"] == std::string(drp::kEpochMismatchRemediation));
+    CHECK(bad["error"]["data"]["retry_after_ms"].is_null());
+    CHECK(t.removals_store.queries.empty());
+    CHECK(t.domain_rows.empty());
+    REQUIRE(t.generic_rows.size() == 1);
+    CHECK(t.generic_rows[0] == "mcp.list_device_removals|denied");
+    CHECK(t.generic_details[0] == "invalid arguments: epoch mismatch");
+    CHECK(bad.dump().find("\"r1\"") == std::string::npos);
+
+    // A cursor from another epoch is the same -32602 with no epoch argument.
+    t.removals_store.epoch = kEpochB;
+    t.clear_audit();
+    const json stale = t.call("list_device_removals",
+                              {{"removed_since", kRemovalsSince}, {"limit", 2}, {"cursor", cursor}});
+    REQUIRE(stale.contains("error"));
+    CHECK(stale["error"]["message"] == std::string(drp::kEpochMismatchMessage));
+    CHECK(t.domain_rows.empty());
+}
+
+TEST_CASE("mcp list_device_removals: a malformed epoch argument is -32602 and the schema pattern matches the parser",
+          "[mcp][hardware][removals][epoch]") {
+    Twin t;
+    seed_removals(t, 2);
+    for (const json& bad : {json(""), json("garbage"), json("e1:0123456789ABCDEF"), json(5), json(nullptr),
+                            json("e1:0123456789abcdef0")}) {
+        INFO(bad.dump());
+        t.clear_audit();
+        t.removals_store.queries.clear();
+        const json r = t.call("list_device_removals", {{"removed_since", kRemovalsSince}, {"epoch", bad}});
+        REQUIRE(r.contains("error"));
+        CHECK(r["error"]["code"] == mcp::kInvalidParams);
+        CHECK(r["error"]["message"] == std::string(drp::kEpochInvalidMessage));
+        CHECK(t.removals_store.queries.empty());
+        CHECK(t.domain_rows.empty());
+        REQUIRE(t.generic_rows.size() == 1);
+        CHECK(t.generic_rows[0] == "mcp.list_device_removals|denied");
+    }
+    // The tool's input pattern is the parser's: a token the parser accepts matches the pattern.
+    auto res = t.post(R"({"jsonrpc":"2.0","method":"tools/list","id":1})");
+    REQUIRE(res);
+    const std::string pattern =
+        tool_entry(json::parse(res->body), "list_device_removals")["inputSchema"]["properties"]["epoch"]["pattern"];
+    CHECK(pattern == "^e1:[0-9a-f]{16}$");
+}
+
+TEST_CASE("mcp list_device_removals: a failed or unwired epoch provider is a retryable error, nothing is read",
+          "[mcp][hardware][removals][epoch][degraded]") {
+    SECTION("the read fails") {
+        Twin t;
+        seed_removals(t, 2);
+        t.removals_store.epoch = std::nullopt;
+        t.removals_store.queries.clear();
+        const json r = t.call("list_device_removals", {{"removed_since", kRemovalsSince}});
+        REQUIRE(r.contains("error"));
+        CHECK_FALSE(r.contains("result"));
+        CHECK(r["error"]["code"] == mcp::kInternalError);
+        CHECK(r["error"]["data"]["retry_after_ms"] == 5000);
+        CHECK(t.removals_store.queries.empty());
+        CHECK(r.dump().find("\"r1\"") == std::string::npos);
+    }
+    SECTION("the provider is unwired") {
+        Twin::Opts o;
+        o.wire_removals_epoch = false;
+        Twin t(o);
+        seed_removals(t, 1);
+        const json r = t.call("list_device_removals", {{"removed_since", kRemovalsSince}});
+        REQUIRE(r.contains("error"));
+        CHECK_FALSE(r.contains("result"));
+        CHECK(t.removals_store.queries.empty());
+    }
 }

@@ -965,12 +965,13 @@ void HardwareRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
         // overtaken is refused with its rows discarded, never served short. An unwired or failed
         // provider is the kDegraded answer below (a 503), never a first page without the field.
         auto read = device_removals_page::read_page(
-            deps_.removals_reader, deps_.removals_complete_since_fn, deps_.removals_watermark_fn, rq,
-            gate.scope, deps_.ci_read_slots, device_removals_page::kRestRowBudgetBytes);
+            deps_.removals_reader, deps_.removals_complete_since_fn, deps_.removals_watermark_fn,
+            deps_.removals_epoch_fn, rq, gate.scope, deps_.ci_read_slots,
+            device_removals_page::kRestRowBudgetBytes);
         if (!read) {
             // ONE answer per failure, shared with MCP (device_removals_page::describe_read_error): a
-            // confined caller and a too-old removed_since are TERMINAL 400s (a scope-confined caller
-            // gets a best-effort `denied` row, a too-old removed_since none), a
+            // confined caller, a too-old removed_since and an epoch mismatch are TERMINAL 400s (a
+            // scope-confined caller gets a best-effort `denied` row, the other two none), a
             // refused cursor is a 400 with no row, a failed store read is a 503 with a retry hint
             // (never an empty page; its domain row is best effort, nothing is served and a row that
             // does not persist still marks the response Sec-Audit-Failed), and a busy cap is a 503

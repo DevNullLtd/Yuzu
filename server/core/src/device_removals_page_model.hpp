@@ -29,7 +29,15 @@
 ///
 /// Cursors are OPAQUE and not authenticated, like the software catalogue's: a hand-made well-formed
 /// cursor is accepted, which is harmless because every page is gated, audited and bounded by
-/// `removed_since`. A cursor carries the last served `seq` and is bound to `removed_since`.
+/// `removed_since`. A cursor carries the last served `seq` and the database epoch it was served under, and
+/// is bound to `removed_since`.
+///
+/// EPOCH. Every page names the database epoch (`DeviceInventoryStore::database_epoch`: the cluster
+/// identity, the WAL timeline and the removal table's identity). A consumer keeps it together with
+/// `next_removed_since` and sends it back as `epoch` on every pull; a restore or failover changes it
+/// and the pull is refused (`kEpochMismatch`) instead of silently reading a feed whose sequence and
+/// watermark no longer describe the consumer's position. A cursor carries the epoch too, so a walk
+/// that spans a restore is refused even when the consumer sends no `epoch`.
 
 #include "authz_model.hpp"
 #include "bulk_read_slots.hpp"
@@ -95,6 +103,26 @@ inline constexpr std::string_view kRemovedSinceTooOldRemediation =
     "request a first page with removed_since set to the current time and keep its "
     "next_removed_since, then run full walks of the hardware CI and the installed software, "
     "reconcile your copy, and continue pulling removals from the kept value";
+/// A request (or a cursor) whose epoch is not the database's current epoch: the database was restored
+/// or failed over since the consumer's kept `(next_removed_since, epoch)` pair was issued, so a kept
+/// watermark no longer describes this feed and the sequence numbers inside a cursor may have been
+/// rewound. TERMINAL; the same text on REST and MCP, in the OpenAPI document and in the docs.
+inline constexpr std::string_view kEpochMismatchMessage =
+    "database epoch changed (restore or failover): keep next_removed_since and epoch from a first "
+    "page requested with removed_since set to the current time, then run the full walks of GET "
+    "/api/v1/hardware-ci and of the installed-software inventory, reconcile, and continue from the "
+    "kept values";
+inline constexpr std::string_view kEpochMismatchRemediation =
+    "request a first page with removed_since set to the current time and keep its "
+    "next_removed_since and epoch, then run full walks of the hardware CI and the installed "
+    "software, reconcile your copy, and continue pulling removals from the kept values";
+/// A supplied `epoch` that is not a token this feed issues (`e1:` and 16 lowercase hex digits).
+inline constexpr std::string_view kEpochInvalidMessage =
+    "invalid epoch (expected the epoch string a previous page returned: e1: and 16 lowercase hex "
+    "digits)";
+/// True for exactly the shape of an epoch token: `e1:` + 16 lowercase hex digits (19 bytes).
+[[nodiscard]] bool is_epoch_token(std::string_view s);
+
 /// The A4 `remediation` of a scope-confined caller, the same text on REST and MCP. It names the
 /// credential the caller needs.
 inline constexpr std::string_view kNeedsGlobalReadRemediation =
@@ -107,11 +135,18 @@ struct Request {
     std::int64_t removed_since{0};
     std::string cursor; ///< empty = the first page
     int limit{static_cast<int>(kDefaultLimit)};
+    /// The epoch the consumer kept with its watermark, checked on EVERY request (a cursor page too)
+    /// against the database's current epoch. Absent = the consumer is not protected against a
+    /// restore (the documented default). When present it is always a well-formed token
+    /// (`is_epoch_token`): the parsers refuse any other spelling.
+    std::optional<std::string> epoch;
 };
 
 /// REST parsing. Keys: `removed_since` (REQUIRED; decimal digits only, at most 64 bits, not more than
 /// `kRemovedSinceFutureSkewSecs` past `now_secs`; an empty value counts as missing), `cursor`,
-/// `limit`. A repeated key keeps its FIRST value and an unknown key is ignored. A `limit` that is not
+/// `limit`, `epoch` (optional; when the key is present its value must be a well-formed epoch token,
+/// an empty or malformed one is refused with `kEpochInvalidMessage`, never read as absent). A
+/// repeated key keeps its FIRST value and an unknown key is ignored. A `limit` that is not
 /// a plain decimal integer (an optional leading `-` and digits) is refused; any such integer outside
 /// [1, kPageMax], including one too large for 64 bits, is clamped. A cursor over `kCursorMaxBytes`
 /// or not valid text is refused with the one cursor message. The error is the 400 message.
@@ -123,7 +158,9 @@ struct Request {
 /// MCP's STRICT argument read (REST clamps, MCP refuses): `args` that is neither null nor an object,
 /// a missing or wrongly typed `removed_since` (a JSON integer from 0 to `now_secs +
 /// kRemovedSinceFutureSkewSecs`), a `limit` outside [1, kPageMax], an over-long or non-text cursor
-/// are refused. An absent `limit` is `kMcpDefaultLimit`. Unknown names are ignored.
+/// are refused. An absent `limit` is `kMcpDefaultLimit`. An `epoch` that is present must be a JSON
+/// string holding a well-formed epoch token (a null, a number or any other spelling is refused). Unknown
+/// names are ignored.
 [[nodiscard]] std::expected<Request, ArgError> request_from_args(const nlohmann::json& args,
                                                                  std::int64_t now_secs);
 [[nodiscard]] std::expected<Request, ArgError> request_from_args(const nlohmann::json& args);
@@ -135,18 +172,25 @@ enum class CursorError { kMalformed, kFilterMismatch };
 /// Wire message for a refused cursor: one text for both causes (the answer does not say which).
 [[nodiscard]] std::string_view cursor_error_message(CursorError e);
 
-/// A continuation position: the last `seq` the caller was served (0 = the head).
+/// A continuation position: the last `seq` the caller was served (0 = the head) and the database
+/// epoch it was served under. The epoch is in the cursor so a consumer that sends no `epoch`
+/// parameter is still refused (`kEpochMismatch`) when it carries a cursor across a restore: after a
+/// restore the sequence numbers inside an old cursor may name different rows.
 struct Position {
     std::int64_t after_seq{0};
+    std::string epoch;
 };
 
 /// Binds a cursor to the request's `removed_since` (16 lowercase hex digits).
 [[nodiscard]] std::string filter_fingerprint(const Request& rq);
 
-/// `r1:<fp16>:<b64url(length-prefixed {after_seq})>`; the prefix is this feed's own, never `h1`.
+/// `r1:<fp16>:<b64url(length-prefixed {after_seq, epoch})>`; the prefix is this feed's own, never
+/// `h1`. The epoch field is a well-formed epoch token (`is_epoch_token`).
 [[nodiscard]] std::string encode_cursor(const Position& at, std::string_view fp);
-/// Refusal order: malformed (including a spelling `encode_cursor` would not produce) -> filter
-/// mismatch. A token is only minted after a served row, so `after_seq` is always positive.
+/// Refusal order: malformed (including a spelling `encode_cursor` would not produce and an epoch
+/// field that is not a well-formed token) -> filter mismatch. The epoch is NOT compared here (the
+/// decoder does not know the current one): `read_page` compares it after it has read the epoch. A
+/// token is only minted after a served row, so `after_seq` is always positive.
 [[nodiscard]] std::expected<Position, CursorError> decode_cursor(std::string_view token,
                                                                  std::string_view fp);
 
@@ -160,6 +204,10 @@ using CompleteSince = std::function<std::optional<std::int64_t>()>;
 /// `DeviceInventoryStore::removals_watermark` (the database clock minus 300 s); empty = unwired,
 /// answered as `kDegraded` on a first page.
 using Watermark = std::function<std::optional<std::int64_t>()>;
+/// `DeviceInventoryStore::database_epoch`: the token naming this database's identity and timeline
+/// (`e1:` + 16 hex digits), read on EVERY request. Empty = unwired, and a failed read (`nullopt`) is
+/// the same: both are answered as `kDegraded`, never a page without an epoch.
+using EpochProvider = std::function<std::optional<std::string>()>;
 
 struct Page {
     std::vector<DeviceRemovalRow> rows;
@@ -182,6 +230,9 @@ struct Page {
     /// keeps is accepted by its next pull. In normal operation the maximum is the clock term (the
     /// stored claim is the seed, creation time minus 300 s, or a prune cutoff about 90 days back).
     std::optional<std::int64_t> next_removed_since;
+    /// The database epoch this page was read under, served on EVERY page (`data.epoch`) and bound
+    /// into every cursor minted on it.
+    std::string epoch;
 };
 
 /// Why a page could not be produced.
@@ -195,6 +246,9 @@ struct Page {
 ///    store read.
 ///  - `kTooOld`: TERMINAL (400 / -32602). `removed_since` is older than `complete_since`, read AFTER
 ///    the page rows: the rows already read are discarded, never served.
+///  - `kEpochMismatch`: TERMINAL (400 / -32602). The request's `epoch` parameter, or the epoch inside
+///    its cursor, differs from the database's current epoch (a restore or a failover happened since
+///    it was issued). Decided from the epoch read, BEFORE any row is read: nothing is discarded.
 ///  - `kCount`: NOT an error; a sentinel one past the last real enumerator (a test walks every value
 ///    and a `static_assert` ties a table to the count). A new enumerator goes BEFORE it.
 enum class ReadError {
@@ -204,6 +258,7 @@ enum class ReadError {
     kBusy,
     kNeedsGlobalRead,
     kTooOld,
+    kEpochMismatch,
     kCount
 };
 
@@ -240,13 +295,14 @@ struct ReadFailure {
 /// `hardware_ci_page::ReadFailure` for the field meanings. `domain_audit_row` is true for `kDegraded`
 /// (a failed store read writes an `inventory.devices.removals` failure row, best effort) and for
 /// `kNeedsGlobalRead` (a `denied` row, best effort on REST, plus the generic row on MCP, as the
-/// hardware CI delta's scope refusal does). Every other refusal (a cursor, a too-old removed_since)
+/// hardware CI delta's scope refusal does). Every other refusal (a cursor, a too-old removed_since, an epoch mismatch)
 /// writes no domain row on either transport and on MCP only the generic `denied` row; a busy refusal
 /// writes none at all.
 [[nodiscard]] ReadFailure describe_read_error(const ReadFault& fault, Surface surface);
 
 /// One page: refuse a confined caller (the FIRST statement), decode the cursor, take a read slot,
-/// read the page rows, then (on a FIRST page only, no cursor) the watermark, then LAST
+/// read the database epoch and refuse a request or cursor issued under another one (`kEpochMismatch`,
+/// before any row is read), read the page rows, then (on a FIRST page only, no cursor) the watermark, then LAST
 /// `complete_since`; a `removed_since` older than that `complete_since` DISCARDS the rows already read
 /// and answers `kTooOld`, so a prune that committed between the page read and the check can never
 /// leave a 200 that silently lacks removals. Then cut to the count and to `row_budget_bytes`. `scope`
@@ -260,7 +316,7 @@ struct ReadFailure {
 /// file comment).
 [[nodiscard]] std::expected<Page, ReadFault>
 read_page(const Reader& read, const CompleteSince& complete_since, const Watermark& watermark,
-          const Request& rq, const authz::VisibleSet& scope, BulkReadSlots* slots,
+          const EpochProvider& epoch, const Request& rq, const authz::VisibleSet& scope, BulkReadSlots* slots,
           std::size_t row_budget_bytes);
 
 /// The byte length of `row_json(row)` exactly as both surfaces serve it.
@@ -272,7 +328,7 @@ read_page(const Reader& read, const CompleteSince& complete_since, const Waterma
 [[nodiscard]] nlohmann::json row_json(const DeviceRemovalRow& row);
 
 /// `{"removals": [...], "next_cursor": <string or null>, "complete_since": <epoch seconds>}`, plus
-/// `"next_removed_since"` only on a first page (the key is ABSENT otherwise), plus
+/// `"epoch"` on every page, plus `"next_removed_since"` only on a first page (the key is ABSENT otherwise), plus
 /// `"page_bytes_capped": true` only when the byte budget ended the page.
 [[nodiscard]] nlohmann::json page_json(const Page& page);
 

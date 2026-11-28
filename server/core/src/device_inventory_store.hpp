@@ -273,8 +273,23 @@ public:
     /// below it) moved forward, never back, by each prune pass that deleted, to the cutoff that pass's
     /// delete used. A consumer whose `removed_since` is older than this has missed removals the feed
     /// may no longer hold. `std::nullopt` on a closed store, a lease timeout, a query error or a
-    /// missing or unparseable row, NEVER a guess.
+    /// missing or garbled row (not 10 to 18 decimal digits), NEVER a guess: the prune's every-pass
+    /// repair restores such a row to the database clock minus `kChangedSinceMarginSecs` within one
+    /// pass, so the reads degrade only until the next hourly pass.
     [[nodiscard]] std::optional<std::int64_t> removals_complete_since();
+
+    /// The database epoch: `e1:` and 16 lowercase hex digits, a digest over the cluster's
+    /// `system_identifier`, the current WAL timeline (the first 8 hex digits of the current WAL file
+    /// name, as the leader elector reads it) and the identity (oid) of the `device_removal` table. It
+    /// changes after a point-in-time or base-backup restore that is promoted (new timeline), a dump
+    /// restored into a new cluster (new system identifier) or into the same cluster (new table), a
+    /// failover or a logical-replica promotion (new timeline: a lossless failover is a false
+    /// positive, which costs the consumer one re-baseline). It CANNOT see a filesystem or VM snapshot
+    /// reverted under a stopped primary, a base backup restored without recovery (crash recovery
+    /// keeps the timeline), or `pg_restore --data-only` into the existing table. Computed on every
+    /// call and stored nowhere. `std::nullopt` on a closed store, a lease timeout, a query error, a
+    /// standby (the WAL function raises there) or a missing table, NEVER a guess.
+    [[nodiscard]] std::optional<std::string> database_epoch();
 
     /// The value a removals consumer keeps as its next `removed_since`: exactly `device_ci_watermark`
     /// (database clock minus `kChangedSinceMarginSecs`, one implementation), because `removed_at` is
@@ -287,8 +302,11 @@ public:
     /// missing anchor DECLINES the first pass). The guard's `after_delete_sql` hook raises
     /// `retention_meta.removals_complete_since` to GREATEST(existing, cutoff) INSIDE the guard's own
     /// transaction, right after the capped delete and from the same cutoff, so the claim only ever
-    /// equals a cutoff whose delete committed with it (or the seed); a declined, lock-skipped,
-    /// nothing-due or failed pass leaves it unchanged, and a failing raise rolls the delete back.
+    /// equals a cutoff whose delete committed with it (or the seed), a garbled stored value counting
+    /// as 0; a declined, lock-skipped, nothing-due or failed pass raises nothing, and a failing raise
+    /// rolls the delete back. The guard's `every_pass_sql` statement runs first on every pass that
+    /// holds the lock and was not declined (also a pass with nothing expired) and repairs a missing,
+    /// garbled or pre-2000 claim to the database clock minus 300 s, leaving a valid row untouched.
     /// Returns rows deleted, 0 on a decline, a lost lock race or nothing due, -1 when the store is not
     /// open or the pass failed. A pass that hit the cap may have more: the caller re-arms.
     int run_retention_prune_removals();
@@ -306,6 +324,12 @@ private:
     /// store's degrade accounting. `what` names the read in log lines. `std::nullopt` on a closed
     /// store, a lease timeout, a query error or a result that is not exactly one non-null row.
     [[nodiscard]] std::optional<std::int64_t> read_scalar_i64(const std::string& sql,
+                                                              std::vector<std::string> params,
+                                                              const char* what);
+
+    /// `read_scalar_i64` for a text column: the same bounded read, the same degrade accounting, the
+    /// raw text of the single non-null row.
+    [[nodiscard]] std::optional<std::string> read_scalar_text(const std::string& sql,
                                                               std::vector<std::string> params,
                                                               const char* what);
 

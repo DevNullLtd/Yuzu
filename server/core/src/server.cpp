@@ -22239,6 +22239,13 @@ private:
                 return std::nullopt;
             return device_inventory_store_->removals_watermark();
         };
+        // The database epoch (restore / failover detector): read on every removals request, by REST and
+        // MCP through this ONE closure. An unwired store reads as a degrade, never a guessed token.
+        auto dev_removals_epoch_fn = [this]() -> std::optional<std::string> {
+            if (!device_inventory_store_)
+                return std::nullopt;
+            return device_inventory_store_->database_epoch();
+        };
         // Counts a bulk read refused as busy. The label is chosen here from the closed Surface
         // enum, never from request text.
         auto hw_ci_read_busy_fn = [this](hardware_ci_page::Surface surface) {
@@ -22511,6 +22518,7 @@ private:
                              .removals_reader = dev_removals_reader,
                              .removals_complete_since_fn = dev_removals_complete_since_fn,
                              .removals_watermark_fn = dev_removals_watermark_fn,
+                             .removals_epoch_fn = dev_removals_epoch_fn,
                              // Actions lens (generic action runner): the connected
                              // agent's advertised plugins/actions, copied into the
                              // gRPC-free HwPluginActions shape.
@@ -25509,6 +25517,7 @@ private:
             tool_deps.removals_reader = dev_removals_reader;
             tool_deps.removals_complete_since_fn = dev_removals_complete_since_fn;
             tool_deps.removals_watermark_fn = dev_removals_watermark_fn;
+            tool_deps.removals_epoch_fn = dev_removals_epoch_fn;
             tool_deps.dex_score_fn = hw_dex_score_fn;
             tool_deps.quarantine_list_fn = hw_quarantine_list_fn;
             // #7624: records an operator ended by force whose device still owes a release, for

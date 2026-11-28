@@ -34,6 +34,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <cstddef>
 #include <string>
 #include <string_view>
@@ -425,15 +426,16 @@ TEST_CASE("changed_since watermark wiring (LEXICAL pin, not behaviour): both bul
 // cap, or took the device-CI collation gate it deliberately does not need (it never orders by
 // agent_id), would change the recorded design. This pins the production wiring: both transports are
 // handed the ONE closure per provider, each closure binds the store read and degrades to nullopt for
-// an unwired store, and each transport's one `read_page` call takes all three providers (the rows,
-// the watermark and complete_since, read in that order inside the page model) and the SHARED
-// bulk-read slots, and no gate.
+// an unwired store, and each transport's one `read_page` call takes all four providers (the rows,
+// the watermark, complete_since and the database epoch, read in the order the page model fixes: epoch,
+// rows, watermark, complete_since) and the SHARED bulk-read slots, and no gate.
 TEST_CASE("device removals feed wiring (LEXICAL pin, not behaviour): both transports are handed the one "
           "production closure per provider, share the bulk-read slots and take no collation gate",
           "[hardware][wiring][lexical][removals]") {
     const std::string src = comment_free_source("server.cpp");
     const std::string flat = squeeze(src);
-    for (const char* name : {"removals_reader", "removals_complete_since_fn", "removals_watermark_fn"}) {
+    for (const char* name :
+         {"removals_reader", "removals_complete_since_fn", "removals_watermark_fn", "removals_epoch_fn"}) {
         INFO(name);
         const std::string closure = std::string("dev_") + name;
         REQUIRE(count_occurrences(flat, "auto" + closure + "=") == 1);
@@ -462,18 +464,27 @@ TEST_CASE("device removals feed wiring (LEXICAL pin, not behaviour): both transp
         CHECK(count_occurrences(body, "returnstd::nullopt;") == 1);
         CHECK(count_occurrences(body, "chrono") == 0);
     }
+    // The epoch closure reads the store's database epoch and answers nullopt for an unwired store.
+    {
+        const std::string body = body_of("dev_removals_epoch_fn", "std::optional<std::string>");
+        REQUIRE_FALSE(body.empty());
+        CHECK(count_occurrences(body, "device_inventory_store_->database_epoch()") == 1);
+        CHECK(count_occurrences(body, "returnstd::nullopt;") == 1);
+        CHECK(count_occurrences(body, "chrono") == 0);
+    }
     // Each transport's ONE read_page call: the shared slots (the same instance the bulk CI read
-    // uses), no collation gate, with its deps' three providers.
+    // uses), no collation gate, with its deps' four providers.
     const std::string rest = squeeze(comment_free_source("hardware_routes.cpp"));
     CHECK(count_occurrences(rest, "device_removals_page::read_page(deps_.removals_reader,"
-                                  "deps_.removals_complete_since_fn,deps_.removals_watermark_fn,rq,"
-                                  "gate.scope,deps_.ci_read_slots,device_removals_page::kRestRowBudgetBytes)") == 1);
+                                  "deps_.removals_complete_since_fn,deps_.removals_watermark_fn,"
+                                  "deps_.removals_epoch_fn,rq,gate.scope,deps_.ci_read_slots,device_removals_page::kRestRowBudgetBytes)") == 1);
     CHECK(count_occurrences(rest, "device_removals_page::read_page(") == 1);
     // The watermark rides inside read_page now (rows, watermark, complete_since LAST): no wrapper.
     CHECK(count_occurrences(rest, "device_removals_page::with_watermark") == 0);
     const std::string mcp = squeeze(comment_free_source("mcp_tools_hardware.cpp"));
     CHECK(count_occurrences(mcp, "drp::read_page(deps->removals_reader,deps->removals_complete_since_fn,"
-                                 "deps->removals_watermark_fn,*rq,gate.scope,deps->ci_read_slots,"
+                                 "deps->removals_watermark_fn,deps->removals_epoch_fn,*rq,gate.scope,"
+                                 "deps->ci_read_slots,"
                                  "drp::kMcpRowBudgetBytes)") == 1);
     CHECK(count_occurrences(mcp, "drp::read_page(") == 1);
     CHECK(count_occurrences(mcp, "drp::with_watermark") == 0);
@@ -519,4 +530,34 @@ TEST_CASE("device_ci_watermark runs under a transaction-local statement_timeout 
     REQUIRE(set_local != std::string::npos);
     REQUIRE(select != std::string::npos);
     CHECK(set_local < select);
+}
+
+// The removals claim row is defended against a hand edit or a lost write (owner ruling, fix round 4):
+// every cast of its stored text is behind the regex CASE (a CASE, never an OR: Postgres does not
+// guarantee OR short-circuit evaluation), the guard's every-pass statement repairs it, and the reader
+// never casts an unguarded value. The behaviour is proved in test_device_inventory_store.cpp against a
+// real database; this pins the SQL text and the one wiring site so a later edit cannot quietly
+// reintroduce `retention_meta.value::bigint` on a raw value.
+TEST_CASE("the removals claim statements guard every cast with the regex CASE (LEXICAL pin, not behaviour)",
+          "[device_ci][removals][retention][defensive][wiring][lexical]") {
+    std::string flat = squeeze(comment_free_source("device_inventory_store.cpp"));
+    flat.erase(std::remove(flat.begin(), flat.end(), '"'), flat.end()); // join adjacent string literals
+    // The hook: a garbled stored value counts as 0.
+    CHECK(count_occurrences(flat, squeeze("GREATEST(CASE WHEN retention_meta.value ~ '^[0-9]{10,18}$' THEN "
+                                          "retention_meta.value::bigint ELSE 0 END, excluded.value::bigint)::text")) == 1);
+    // The every-pass repair: now - 300, only when the stored value is missing or does not match the 10 to 18 digit regex (which also covers every value before epoch second 1,000,000,000).
+    CHECK(count_occurrences(flat, squeeze("VALUES ('removals_complete_since', ($1::bigint - 300)::text) ON CONFLICT (key) "
+                                          "DO UPDATE SET value = excluded.value WHERE retention_meta.value !~ "
+                                          "'^[0-9]{10,18}$'")) == 1);
+    // The reader: the regex decides before any cast, and no raw cast of the stored text remains.
+    CHECK(count_occurrences(flat, squeeze("SELECT CASE WHEN value ~ '^[0-9]{10,18}$' THEN value::bigint END FROM "
+                                          "device_inventory_store.retention_meta WHERE key = $1")) == 1);
+    CHECK(count_occurrences(flat, "retention_meta.value::bigint") == 2); // one in the hook, one in the repair
+    CHECK(count_occurrences(flat, squeeze("SELECT value::bigint FROM")) == 0);
+    // No OR in place of the CASE (the evaluation order of OR is not guaranteed).
+    CHECK(count_occurrences(flat, "ORretention_meta.value") == 0);
+    // The repair is wired into the removals prune, once.
+    CHECK(count_occurrences(flat, ".every_pass_sql=kRemovalsRepairClaimSql,") == 1);
+    CHECK(count_occurrences(flat, ".after_delete_sql=kRemovalsRaiseClaimSql,") == 1);
+    CHECK(count_occurrences(flat, "every_pass_sql") == 1);
 }

@@ -68,6 +68,8 @@
 /// with constant fields; never route a runtime string through them. The same holds
 /// for the optional `after_delete_sql` statement text (see below): a compile-time
 /// constant only, its one runtime value (the cutoff) arrives as the bound `$1`.
+/// The same holds for the optional `every_pass_sql` statement text (see below): a
+/// compile-time constant only, its one runtime value (`now_unit`) arrives as `$1`.
 ///
 /// OPTIONAL in-transaction hook (an EXTENSION of the seven parts, not a fork of
 /// them). `after_delete_sql`, when non-empty, runs inside the SAME transaction,
@@ -81,6 +83,19 @@
 /// `$1`: it is sent with exactly one parameter, so a hook that does not bind it
 /// fails at execution. Empty (the default) leaves every other call site's
 /// behaviour unchanged.
+///
+/// OPTIONAL every-pass repair statement (`every_pass_sql`, a second extension of the same
+/// kind). When non-empty it runs inside the SAME transaction, under the advisory lock, AFTER
+/// the anomaly decision and BEFORE the nothing-expired early return, so it runs on every pass
+/// that holds the lock and was not DECLINED, including a pass that finds nothing expired. It
+/// never runs on a lock-skipped pass or on a declined pass (a clock-anomaly pass repairs
+/// nothing). `$1` = the pass's `now_unit`. It exists so a store can restore an invariant
+/// of its own bookkeeping row that a hand edit or a lost write could have damaged, without
+/// waiting for a pass that deletes. It must be a command (INSERT/UPDATE) returning
+/// PGRES_COMMAND_OK, it MUST reference `$1`, and any failure fails the whole pass (everything
+/// rolls back, `error=true`). Order inside a pass: this statement, then the capped delete,
+/// then `after_delete_sql`. A pass whose statement changed at least one row logs a WARN and
+/// reports the count in `ClockGuardedPruneOutcome::every_pass_changed`.
 
 #include "pg_pool.hpp"
 
@@ -137,6 +152,13 @@ struct ClockGuardedPruneSpec {
     /// constant text only (see the TRUSTED-CONSTANTS CONTRACT). It must be a command
     /// (INSERT/UPDATE), not a query; any failure rolls back the delete too.
     std::string_view after_delete_sql = {};
+    /// Optional statement run INSIDE the prune transaction on every pass that holds the lock
+    /// and was not declined, after the anomaly decision and before the nothing-expired early
+    /// return, with `$1` bound to the pass's `now_unit` (decimal bigint, the column's unit).
+    /// Default empty = none (every other adopter). Compile-time constant text only (see the
+    /// TRUSTED-CONSTANTS CONTRACT). A command, not a query; any failure rolls the whole pass
+    /// back.
+    std::string_view every_pass_sql = {};
 };
 
 struct ClockGuardedPruneOutcome {
@@ -145,6 +167,7 @@ struct ClockGuardedPruneOutcome {
     bool declined = false;    ///< a new anomaly declined this pass
     bool skipped_lock = false;///< another replica held the advisory lock this tick
     bool error = false;       ///< the txn failed (connection/query); nothing deleted
+    int every_pass_changed = 0; ///< rows `every_pass_sql` changed this committed pass (0 = none or unset)
 };
 
 /// Run one clock-guarded, single-writer, capped retention pass per the spec.

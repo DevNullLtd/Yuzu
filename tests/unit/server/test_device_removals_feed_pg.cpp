@@ -27,6 +27,7 @@
 #include <chrono>
 #include <cstdint>
 #include <optional>
+#include <regex>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -76,7 +77,7 @@ std::optional<std::int64_t> pin_complete_since(PgPool&, DeviceInventoryStore& st
     return store.removals_complete_since();
 }
 
-// The route over the real store: the same three closures server.cpp builds, an admit-everyone
+// The route over the real store: the same four closures server.cpp builds, an admit-everyone
 // global-read gate and an audit sink that records the detail it was given.
 struct Feed {
     DeviceInventoryStore& store;
@@ -109,6 +110,7 @@ struct Feed {
         deps.removals_reader = [this](const DeviceRemovalQuery& q) { return store.list_device_removals(q); };
         deps.removals_complete_since_fn = [this]() { return store.removals_complete_since(); };
         deps.removals_watermark_fn = [this]() { return store.removals_watermark(); };
+        deps.removals_epoch_fn = [this]() { return store.database_epoch(); };
         sink.default_headers = {{"Host", "yuzu.test"}, {"Origin", "https://yuzu.test"}};
         routes.register_routes(sink, deps);
     }
@@ -321,13 +323,13 @@ TEST_CASE("removals feed over a real store: the too-old boundary moves with a pr
         REQUIRE(lease);
         REQUIRE(yuzu::server::pg::exec_params(
                     lease.get(),
-                    "UPDATE device_inventory_store.retention_meta SET value = '1000' "
+                    "UPDATE device_inventory_store.retention_meta SET value = '1000000000' "
                     "WHERE key = 'removals_complete_since'",
                     std::vector<std::string>{})
                     .status() == PGRES_COMMAND_OK);
     }
     const auto before = *store.removals_complete_since();
-    CHECK(before == 1000);
+    CHECK(before == 1'000'000'000);
     CHECK(feed.get("?removed_since=" + std::to_string(before))->status == 200);
     // An expired tombstone and a surviving one; the first pass is the part-6 decline, the second prunes.
     {
@@ -350,4 +352,112 @@ TEST_CASE("removals feed over a real store: the too-old boundary moves with a pr
     CHECK(old->status == 400);
     CHECK(json::parse(old->body)["error"]["message"] ==
           device_removals_page::removed_since_too_old_message(after));
+}
+
+// The restore / failover detector, end to end over a real database: every page names the epoch, a kept
+// epoch is accepted while the database is the same one, and the same pull is the terminal 400 once the
+// removal table is another table (what restoring a dump into this cluster does). The cursor carries the
+// epoch too, so a walk that spans the change is refused even by a consumer that sends no epoch.
+TEST_CASE("removals feed over a real store: every page names the epoch, a wrong epoch is refused, a recreated "
+          "table changes it",
+          "[pg][removals][route][epoch]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, removals_feed_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 3}};
+    REQUIRE(pool.valid());
+    DeviceInventoryStore store{pool};
+    REQUIRE(store.is_open());
+    const auto complete_since = pin_complete_since(pool, store);
+    REQUIRE(complete_since);
+    Feed feed(store);
+    for (const char* id : {"a", "b", "c"})
+        REQUIRE(store.delete_agent(id));
+    const std::string since = "?removed_since=" + std::to_string(*complete_since);
+
+    // The first page names the epoch, and it is the store's own.
+    const auto first = feed.get(since + "&limit=2");
+    REQUIRE(first->status == 200);
+    const json d1 = json::parse(first->body)["data"];
+    REQUIRE(d1.contains("epoch"));
+    const std::string epoch = d1["epoch"].get<std::string>();
+    CHECK(epoch == store.database_epoch().value_or(""));
+    CHECK(std::regex_match(epoch, std::regex("^e1:[0-9a-f]{16}$")));
+    const std::string cursor = d1["next_cursor"].get<std::string>();
+
+    // The kept epoch is accepted on the first page and on the cursor page, which names it too.
+    CHECK(feed.get(since + "&epoch=" + epoch)->status == 200);
+    const auto second = feed.get(since + "&limit=2&epoch=" + epoch + "&cursor=" + cursor);
+    REQUIRE(second->status == 200);
+    CHECK(json::parse(second->body)["data"]["epoch"] == epoch);
+
+    // A wrong epoch is the terminal 400 with the shared text and no audit row.
+    feed.audit_rows.clear();
+    const auto wrong = feed.get(since + "&epoch=e1:0000000000000000");
+    CHECK(wrong->status == 400);
+    const json err = json::parse(wrong->body)["error"];
+    CHECK(err["message"] == std::string(device_removals_page::kEpochMismatchMessage));
+    CHECK(err["retry_after_ms"].is_null());
+    CHECK(feed.audit_rows.empty());
+    // A malformed one is its own 400, and none is served unprotected.
+    CHECK(feed.get(since + "&epoch=nonsense")->status == 400);
+    CHECK(feed.get(since)->status == 200);
+
+    // The removal table is replaced (a dump restored into this cluster): another epoch.
+    {
+        auto lease = pool.acquire();
+        REQUIRE(lease);
+        for (const char* sql :
+             {"DROP TABLE device_inventory_store.device_removal",
+              "CREATE TABLE device_inventory_store.device_removal (seq BIGINT GENERATED ALWAYS AS IDENTITY "
+              "PRIMARY KEY, agent_id TEXT NOT NULL, removed_at BIGINT NOT NULL)",
+              "INSERT INTO device_inventory_store.device_removal (agent_id, removed_at) VALUES "
+              "('a', EXTRACT(EPOCH FROM clock_timestamp())::bigint), ('z', EXTRACT(EPOCH FROM clock_timestamp())::bigint), "
+              "('y', EXTRACT(EPOCH FROM clock_timestamp())::bigint)"})
+            REQUIRE(yuzu::server::pg::exec_params(lease.get(), sql, std::vector<std::string>{}).status() ==
+                    PGRES_COMMAND_OK);
+    }
+    const auto after = store.database_epoch();
+    REQUIRE(after.has_value());
+    CHECK(*after != epoch);
+
+    // The kept epoch is now refused, with and without a cursor.
+    const auto stale = feed.get(since + "&epoch=" + epoch);
+    CHECK(stale->status == 400);
+    CHECK(json::parse(stale->body)["error"]["message"] == std::string(device_removals_page::kEpochMismatchMessage));
+    // The cursor minted before the change is refused with the SAME answer even with no epoch parameter:
+    // its seq numbers no longer name the rows they did.
+    const auto old_cursor = feed.get(since + "&limit=2&cursor=" + cursor);
+    CHECK(old_cursor->status == 400);
+    CHECK(json::parse(old_cursor->body)["error"]["message"] ==
+          std::string(device_removals_page::kEpochMismatchMessage));
+    // A fresh first page works and names the new epoch: the consumer re-baselines.
+    const auto fresh = feed.get(since);
+    REQUIRE(fresh->status == 200);
+    CHECK(json::parse(fresh->body)["data"]["epoch"] == *after);
+    CHECK(feed.get(since + "&epoch=" + *after)->status == 200);
+}
+
+TEST_CASE("removals feed over a real store: a failed epoch read is a 503 and nothing is served",
+          "[pg][removals][route][epoch][degraded]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, removals_feed_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 3}};
+    REQUIRE(pool.valid());
+    DeviceInventoryStore store{pool};
+    REQUIRE(store.is_open());
+    const auto complete_since = pin_complete_since(pool, store);
+    REQUIRE(complete_since);
+    Feed feed(store);
+    REQUIRE(store.delete_agent("a"));
+    // No removal table: the epoch cannot be formed, so the route answers 503 and serves no tombstone
+    // (the reads that follow it would fail too, but the epoch is read first).
+    {
+        auto lease = pool.acquire();
+        REQUIRE(lease);
+        REQUIRE(yuzu::server::pg::exec_params(lease.get(), "DROP TABLE device_inventory_store.device_removal",
+                                              std::vector<std::string>{})
+                    .status() == PGRES_COMMAND_OK);
+    }
+    const auto res = feed.get("?removed_since=" + std::to_string(*complete_since));
+    CHECK(res->status == 503);
+    CHECK(json::parse(res->body)["error"]["retry_after_ms"] == 5000);
+    CHECK(res->body.find("\"a\"") == std::string::npos);
 }

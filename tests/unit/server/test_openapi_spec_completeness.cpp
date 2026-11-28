@@ -41,6 +41,7 @@
 #include "body_cap_policy.hpp" // the request-size row the score-policy text restates
 #include "content_etag.hpp"
 #include "crypto_library_model.hpp"
+#include "device_removals_page_model.hpp" // the epoch message constants the 400 text mirrors
 #include "device_token_store.hpp"
 #include "dex_read_model.hpp" // the scope tokens and the basis/coverage the builder can emit
 #include "dex_score_policy_json.hpp" // the serializer the DexScorePolicyDocument schema mirrors
@@ -525,11 +526,59 @@ TEST_CASE("openapi_spec_json(): GET /inventory/removals documents the removals f
     CHECK(row["required"] == json::array({"agent_id", "removed_at"}));
     CHECK(row["properties"].size() == 2); // a tombstone holds nothing else
     const json& data = schemas["DeviceRemovalsPageResponse"]["properties"]["data"];
-    CHECK(data["required"] == json::array({"removals", "next_cursor", "complete_since"}));
+    CHECK(data["required"] == json::array({"removals", "next_cursor", "complete_since", "epoch"}));
     CHECK(data["properties"]["next_removed_since"]["type"] == "integer");
     CHECK(data["properties"]["next_removed_since"]["description"].get<std::string>().find(
               "ABSENT on cursor pages") != std::string::npos);
     CHECK(data["properties"]["next_cursor"]["nullable"] == true);
+}
+
+// The restore / failover detector is in the spec: the optional `epoch` query parameter, the `epoch`
+// property of every 200 (required: every page names it), the exact shared mismatch text in the 400 and
+// the honest limits of detection. Kills a spec edit that drops the parameter, makes the response
+// property optional, or lets the 400 text drift from the constant the routes and tools answer with.
+TEST_CASE("openapi_spec_json(): GET /inventory/removals documents the database epoch",
+          "[openapi][removals][epoch]") {
+    json spec = json::parse(yuzu::server::openapi_spec_json(), nullptr, /*allow_exceptions=*/false);
+    REQUIRE_FALSE(spec.is_discarded());
+    const json& get = spec["paths"]["/inventory/removals"]["get"];
+    const json* epoch = nullptr;
+    for (const auto& p : get["parameters"])
+        if (p["name"] == "epoch")
+            epoch = &p;
+    REQUIRE(epoch != nullptr);
+    CHECK((*epoch)["in"] == "query");
+    CHECK((*epoch)["required"] == false); // optional: a consumer that omits it is unprotected
+    CHECK((*epoch)["schema"]["type"] == "string");
+    CHECK((*epoch)["schema"]["pattern"] == "^e1:[0-9a-f]{16}$");
+
+    const json& data = spec["components"]["schemas"]["DeviceRemovalsPageResponse"]["properties"]["data"];
+    REQUIRE(data["properties"].contains("epoch"));
+    CHECK(data["properties"]["epoch"]["type"] == "string");
+    CHECK(data["properties"]["epoch"]["pattern"] == "^e1:[0-9a-f]{16}$");
+    // It is required: every 200 names it, cursor pages included.
+    CHECK(std::ranges::find(data["required"], "epoch") != data["required"].end());
+
+    const std::string r400 = get["responses"]["400"]["description"].get<std::string>();
+    CHECK(r400.find(std::string(yuzu::server::device_removals_page::kEpochMismatchMessage)) !=
+          std::string::npos);
+    CHECK(r400.find(std::string(yuzu::server::device_removals_page::kEpochInvalidMessage)) !=
+          std::string::npos);
+    CHECK(r400.find("write no audit row") != std::string::npos);
+
+    const std::string d = get["description"].get<std::string>();
+    for (const char* needle :
+         {"every 200 carries data.epoch", "store it together with next_removed_since",
+          "on every pull, cursor pages included", "a cursor also carries the epoch",
+          "Without the parameter a restore is NOT detected", "false positive",
+          "A filesystem or VM snapshot reverted under a stopped primary",
+          "a base backup restored without recovery", "a data-only restore into the same table"}) {
+        INFO(needle);
+        CHECK(d.find(needle) != std::string::npos);
+    }
+    // The 503 names the epoch read.
+    CHECK(get["responses"]["503"]["description"].get<std::string>().find("the epoch read of every request") !=
+          std::string::npos);
 }
 
 TEST_CASE("openapi_spec_json(): the strict instruction create requests are closed schemas",

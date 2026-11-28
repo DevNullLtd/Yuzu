@@ -53,9 +53,11 @@ ClockGuardedPruneOutcome run_clock_guarded_prune(PgPool& pool, const ClockGuarde
     bool skipped_lock = false;
     bool declined = false;
     int deleted = 0;
+    int every_pass_changed = 0;
     audit_retention::Anomaly anomaly = audit_retention::Anomaly::None;
 
     const bool ok = pool.with_txn_for(acquire_timeout, [&](PGconn* conn) -> bool {
+        every_pass_changed = 0; // a re-run of the body never carries a count from an earlier attempt
         // SINGLE-WRITER: the advisory lock is the FIRST in-txn statement, so the
         // whole probe-decide-delete is serialised fleet-wide. try-and-skip: a
         // replica that loses the race skips this tick (the winner drains + moves
@@ -244,6 +246,21 @@ ClockGuardedPruneOutcome run_clock_guarded_prune(PgPool& pool, const ClockGuarde
             }
         }
 
+        // Optional every-pass repair (spec.every_pass_sql): reached only by a pass that holds
+        // the lock and was not declined (the decline above returned), and BEFORE the
+        // nothing-expired return so it also runs when nothing is due. Same txn: a failure
+        // rolls the whole pass back.
+        if (!spec.every_pass_sql.empty()) {
+            pg::PgResult ep = pg::exec_params(conn, q(spec.every_pass_sql).c_str(),
+                                              std::vector<std::string>{std::to_string(now_unit)});
+            if (ep.status() != PGRES_COMMAND_OK) {
+                spdlog::error("clock_guarded_prune[{}]: every-pass statement failed: {}",
+                              spec.store_label, PQerrorMessage(conn));
+                return false;
+            }
+            every_pass_changed = static_cast<int>(to_i64(PQcmdTuples(ep.get())));
+        }
+
         if (!has_expired)
             return true; // nothing to delete — commit the anchor/settle above
 
@@ -284,6 +301,11 @@ ClockGuardedPruneOutcome run_clock_guarded_prune(PgPool& pool, const ClockGuarde
     out.declined = declined;
     out.anomaly = anomaly;
     out.deleted = deleted;
+    out.every_pass_changed = every_pass_changed;
+    // Logged after the commit so a pass that rolled back never reports a repair it did not make.
+    if (every_pass_changed > 0)
+        spdlog::warn("clock_guarded_prune[{}]: every-pass statement changed {} row(s)",
+                     spec.store_label, every_pass_changed);
 
     // Outcome visibility (sibling convention: every clock-guarded retention pass
     // surfaces a decline, not just a hard failure). A DECLINE means retention is

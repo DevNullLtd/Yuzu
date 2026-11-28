@@ -59,7 +59,32 @@ constexpr const char* kRemovalsRaiseClaimSql =
     "INSERT INTO device_inventory_store.retention_meta (key, value) "
     "VALUES ('removals_complete_since', $1::bigint::text) "
     "ON CONFLICT (key) DO UPDATE SET value = "
-    "GREATEST(retention_meta.value::bigint, excluded.value::bigint)::text";
+    "GREATEST(CASE WHEN retention_meta.value ~ '^[0-9]{10,18}$' THEN retention_meta.value::bigint "
+    "ELSE 0 END, excluded.value::bigint)::text";
+// The prune's EVERY-PASS repair (`ClockGuardedPruneSpec::every_pass_sql`): a compile-time constant,
+// `$1` = the pass's `now_unit` (database epoch seconds). It restores a missing, garbled (not 10 to 18
+// decimal digits, which also covers every value below the year 2000) or otherwise unusable claim to
+// now - 300 (the same margin as the seed), and leaves a valid row untouched. The regex CASE (never
+// OR, whose short-circuit Postgres does not guarantee) keeps a non-numeric value from raising a cast
+// error. A repair means the consumers' kept watermarks may predate the claim, so they are refused as
+// too old and run full walks: the honest outcome.
+constexpr const char* kRemovalsRepairClaimSql =
+    "INSERT INTO device_inventory_store.retention_meta (key, value) "
+    "VALUES ('removals_complete_since', ($1::bigint - 300)::text) "
+    "ON CONFLICT (key) DO UPDATE SET value = excluded.value "
+    "WHERE retention_meta.value !~ '^[0-9]{10,18}$'";
+// The database epoch (`DeviceInventoryStore::database_epoch`): a compile-time constant, no
+// parameters. `e1:` + the first 16 hex digits of SHA-256 over "<system_identifier>:<timeline>:<oid>",
+// where the system identifier names the cluster (it changes on a restore into a new cluster), the
+// timeline is the first 8 hex digits of the current WAL file name (the leader elector's expression;
+// it changes on a promotion after a point-in-time restore or a failover; on a standby the WAL
+// function raises, which is a degrade), and the oid names the removal table (it changes when the
+// table is dropped and recreated, as a dump restore does). A missing table yields NULL, a degrade.
+constexpr const char* kDatabaseEpochSql =
+    "SELECT 'e1:' || substr(encode(sha256(convert_to("
+    "(SELECT system_identifier FROM pg_control_system())::text || ':' || "
+    "substr(pg_walfile_name(pg_current_wal_lsn()), 1, 8) || ':' || "
+    "(to_regclass('device_inventory_store.device_removal')::oid)::text, 'UTF8')), 'hex'), 1, 16)";
 
 // Read-degrade reason labels (mirror SoftwareInventoryStore / the alert taxonomy).
 constexpr const char* kReasonStoreNotOpen = "store_not_open";
@@ -1316,9 +1341,9 @@ std::optional<std::int64_t> DeviceInventoryStore::device_ci_watermark() {
     return std::nullopt;
 }
 
-std::optional<std::int64_t> DeviceInventoryStore::read_scalar_i64(const std::string& sql,
-                                                                   std::vector<std::string> params,
-                                                                   const char* what) {
+std::optional<std::string> DeviceInventoryStore::read_scalar_text(const std::string& sql,
+                                                                  std::vector<std::string> params,
+                                                                  const char* what) {
     if (!open_) {
         static DegradeSampler s;
         if (note_read_degrade(metrics_, kReasonStoreNotOpen, s).should_log)
@@ -1339,7 +1364,7 @@ std::optional<std::int64_t> DeviceInventoryStore::read_scalar_i64(const std::str
                          pool_.last_error());
         return std::nullopt;
     }
-    std::optional<std::int64_t> out;
+    std::optional<std::string> out;
     std::string err;
     const bool ok = pool_.with_txn_on(std::move(lease), [&](PGconn* c) -> bool {
         pg::PgResult t = pg::exec_params(
@@ -1358,7 +1383,7 @@ std::optional<std::int64_t> DeviceInventoryStore::read_scalar_i64(const std::str
             err = "no value";
             return false;
         }
-        out = to_i64(PQgetvalue(res.get(), 0, 0));
+        out = std::string(PQgetvalue(res.get(), 0, 0));
         return true;
     });
     if (ok)
@@ -1372,6 +1397,15 @@ std::optional<std::int64_t> DeviceInventoryStore::read_scalar_i64(const std::str
     return std::nullopt;
 }
 
+std::optional<std::int64_t> DeviceInventoryStore::read_scalar_i64(const std::string& sql,
+                                                                   std::vector<std::string> params,
+                                                                   const char* what) {
+    const auto text = read_scalar_text(sql, std::move(params), what);
+    if (!text)
+        return std::nullopt;
+    return to_i64(text->c_str());
+}
+
 // `removed_at` is authored by kDbClockSecsExpr, the same expression as `changed_at`, so the removal
 // feed's watermark IS the CI delta's: one implementation, one margin.
 std::optional<std::int64_t> DeviceInventoryStore::removals_watermark() {
@@ -1382,8 +1416,23 @@ std::optional<std::int64_t> DeviceInventoryStore::removals_complete_since() {
     // The stored claim, as is. The `::bigint` cast fails the statement on a non-numeric value (a
     // hand-edited row), which is a degrade like any other query error, never a guessed bound; a
     // missing row degrades the same way.
-    return read_scalar_i64("SELECT value::bigint FROM device_inventory_store.retention_meta WHERE key = $1",
-                           std::vector<std::string>{kRemovalsCompleteSinceKey}, "removals complete_since");
+    return read_scalar_i64(
+        "SELECT CASE WHEN value ~ '^[0-9]{10,18}$' THEN value::bigint END "
+        "FROM device_inventory_store.retention_meta WHERE key = $1",
+        std::vector<std::string>{kRemovalsCompleteSinceKey}, "removals complete_since");
+}
+
+std::optional<std::string> DeviceInventoryStore::database_epoch() {
+    // One scalar read per request, on the same bounded path as the other scalar reads. The statement
+    // returns NULL when the removal table is missing, which `read_scalar_text` reports as no value:
+    // a degrade, never a token. The answer is checked for its exact shape so a server that cannot
+    // produce a well-formed token never hands one out.
+    auto text = read_scalar_text(kDatabaseEpochSql, std::vector<std::string>{}, "database epoch");
+    if (!text)
+        return std::nullopt;
+    if (text->size() != 19 || text->compare(0, 3, "e1:") != 0)
+        return std::nullopt;
+    return text;
 }
 
 std::optional<std::vector<DeviceRemovalRow>>
@@ -1458,11 +1507,11 @@ DeviceInventoryStore::list_device_removals(const DeviceRemovalQuery& q) {
 //  - cap_per_pass 50,000 at an hourly tick, a pass that hit the cap re-arms in the caller.
 // CLAIM: `removals_complete_since` is raised by the guard's own `after_delete_sql` hook, INSIDE the
 // guard's transaction, right after the capped delete, from the SAME cutoff the delete used (bound as
-// `$1`) and monotonically (GREATEST). The claim is therefore either the seed or a cutoff whose delete
-// committed in the same transaction: a declined, lock-skipped, nothing-due or failed pass leaves it
-// untouched, and a failing hook rolls the delete back. The reader returns the stored value as is (no
-// read-time clamp: a clamp would serve short 200s). CLOCK STEP bands, by how far the database clock
-// jumps forward and is then held for the hourly passes:
+// `$1`) and monotonically (GREATEST, a garbled stored value counting as 0). The claim is therefore
+// either the seed or a cutoff whose delete committed in the same transaction: a declined, lock-skipped,
+// nothing-due or failed pass raises nothing, and a failing hook rolls the delete back. The reader
+// returns the stored value as is (no read-time clamp: a clamp would serve short 200s). CLOCK STEP
+// bands, by how far the database clock jumps forward and is then held for the hourly passes:
 //  (i)   a step under 1 day is below the guard's big-step floor and is not flagged: the claim moves
 //        by that step and sits less than 1 day ahead of the true horizon (true now minus the
 //        window); a consumer whose removed_since falls in that band is refused and re-baselines.
@@ -1475,10 +1524,12 @@ DeviceInventoryStore::list_device_removals(const DeviceRemovalQuery& q) {
 //        repairs the row. No short 200 ever results: the claim is honest about deletes that
 //        happened. Repair (operator action on a clock anomaly): set the value to the database
 //        clock minus 300 s; consumers then run full walks.
-// A missing claim row degrades reads (503) until a deleting pass re-creates it; a non-numeric value
-// fails the hook's ::bigint cast on every hourly pass and rolls the pass back (the delete, the
-// anchor and the facts), so tombstones stop being deleted and reads degrade, visible in logs only.
-// The prune takes no lease beyond the guard's own.
+// REPAIR: the guard's `every_pass_sql` statement runs on every pass that holds the lock and was not
+// declined (a pass with nothing expired included), BEFORE the delete, and restores a missing, garbled
+// (not 10 to 18 decimal digits, so also any value below the year 2000) claim row to the database
+// clock minus 300 s, leaving a valid row untouched. A declined or lock-skipped pass repairs nothing,
+// and the repair is logged at WARN by the guard. Until the next hourly pass reads degrade (503): the
+// reader never guesses. The prune takes no lease beyond the guard's own.
 int DeviceInventoryStore::run_retention_prune_removals() {
     if (!open_)
         return -1;
@@ -1499,6 +1550,7 @@ int DeviceInventoryStore::run_retention_prune_removals() {
         .cap_per_pass = kRemovalsPruneCapPerPass,
         .missing_anchor = pg::MissingAnchorPolicy::Decline,
         .after_delete_sql = kRemovalsRaiseClaimSql,
+        .every_pass_sql = kRemovalsRepairClaimSql,
     };
     const auto r = pg::run_clock_guarded_prune(pool_, spec, kIngestAcquireTimeout);
     if (r.error)

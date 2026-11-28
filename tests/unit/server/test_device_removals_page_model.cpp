@@ -28,6 +28,10 @@ namespace {
 
 constexpr std::int64_t kNow = 1'700'000'000;
 
+// The epoch the fake store answers by default (FakeRemovalsStore::epoch).
+constexpr const char* kEpoch = "e1:0123456789abcdef";
+constexpr const char* kOtherEpoch = "e1:fedcba9876543210";
+
 drp::Params params(std::initializer_list<std::pair<const std::string, std::string>> kv) {
     return drp::Params(kv.begin(), kv.end());
 }
@@ -54,7 +58,8 @@ std::expected<drp::Page, drp::ReadFault> page_of(FakeRemovalsStore& s, const drp
                                                  const authz::VisibleSet& scope = std::nullopt,
                                                  BulkReadSlots* slots = nullptr,
                                                  std::size_t budget = kBigBudget) {
-    return drp::read_page(s.reader(), s.complete_since_fn(), s.watermark_fn(), rq, scope, slots, budget);
+    return drp::read_page(s.reader(), s.complete_since_fn(), s.watermark_fn(), s.epoch_fn(), rq, scope,
+                          slots, budget);
 }
 
 } // namespace
@@ -219,11 +224,12 @@ TEST_CASE("removals page model: the cursor round trips and is bound to removed_s
     CHECK(fp.size() == 16);
     CHECK(fp != drp::filter_fingerprint(request(1001)));
 
-    const std::string token = drp::encode_cursor({42}, fp);
+    const std::string token = drp::encode_cursor({42, kEpoch}, fp);
     CHECK(token.starts_with("r1:")); // its own prefix, never the hardware-ci `h1`
     const auto back = drp::decode_cursor(token, fp);
     REQUIRE(back);
     CHECK(back->after_seq == 42);
+    CHECK(back->epoch == kEpoch);
 
     // A cursor issued for another removed_since is refused as a mismatch, with the one message.
     const auto other = drp::decode_cursor(token, drp::filter_fingerprint(request(2000)));
@@ -236,7 +242,7 @@ TEST_CASE("removals page model: the cursor round trips and is bound to removed_s
 TEST_CASE("removals page model: a tampered or foreign cursor is refused as malformed",
           "[removals][page_model][cursor]") {
     const auto fp = drp::filter_fingerprint(request(1000));
-    const std::string good = drp::encode_cursor({7}, fp);
+    const std::string good = drp::encode_cursor({7, kEpoch}, fp);
     REQUIRE(drp::decode_cursor(good, fp));
     const std::string payload = good.substr(good.rfind(':') + 1);
     const auto malformed = [&](const std::string& t) {
@@ -261,16 +267,24 @@ TEST_CASE("removals page model: a tampered or foreign cursor is refused as malfo
     CHECK(malformed("r1:" + std::string(16, 'G') + ":" + payload)); // not lowercase hex
     CHECK(malformed(std::string(2049, 'x')));
     // Position zero is a second spelling of the first page: never minted, never accepted.
-    CHECK(malformed(drp::encode_cursor({0}, fp)));
-    CHECK(malformed(drp::encode_cursor({-3}, fp)));
+    CHECK(malformed(drp::encode_cursor({0, kEpoch}, fp)));
+    CHECK(malformed(drp::encode_cursor({-3, kEpoch}, fp)));
     // One spelling per position: leading zeros, a sign, a non-digit and a second field are refused.
-    CHECK_FALSE(malformed(forged({"7"})));
-    CHECK(malformed(forged({"007"})));
-    CHECK(malformed(forged({"+7"})));
-    CHECK(malformed(forged({"7x"})));
-    CHECK(malformed(forged({""})));
-    CHECK(malformed(forged({"7", "8"})));
-    CHECK(malformed(forged({"99999999999999999999"}))); // past 64 bits
+    CHECK_FALSE(malformed(forged({"7", kEpoch})));
+    CHECK(malformed(forged({"007", kEpoch})));
+    CHECK(malformed(forged({"+7", kEpoch})));
+    CHECK(malformed(forged({"7x", kEpoch})));
+    CHECK(malformed(forged({"", kEpoch})));
+    CHECK(malformed(forged({"7", kEpoch, "8"})));                  // a third field
+    CHECK(malformed(forged({"99999999999999999999", kEpoch}))); // past 64 bits
+    // The payload is exactly {seq, epoch}: a position with no epoch, or a bad epoch, is malformed.
+    CHECK(malformed(forged({"7"})));
+    CHECK(malformed(forged({"7", ""})));
+    CHECK(malformed(forged({"7", "e1:0123456789ABCDEF"}))); // upper-case hex
+    CHECK(malformed(forged({"7", "e2:0123456789abcdef"}))); // another version
+    CHECK(malformed(forged({"7", "e1:0123456789abcde"})));  // 15 digits
+    CHECK(malformed(forged({"7", "e1:0123456789abcdef0"}))); // 17 digits
+    CHECK(malformed(forged({"7", "0123456789abcdef"})));    // no prefix
 }
 
 // ───────────────────────── one page ──────────────────────────────────────────
@@ -376,13 +390,13 @@ TEST_CASE("removals page model: a refused cursor never reaches the store",
     CHECK(s.queries.empty());
     // A valid cursor issued for ANOTHER removed_since is a mismatch.
     const auto fp_other = drp::filter_fingerprint(request(2000));
-    const auto mismatch = page_of(s, request(1000, drp::encode_cursor({1}, fp_other)));
+    const auto mismatch = page_of(s, request(1000, drp::encode_cursor({1, kEpoch}, fp_other)));
     REQUIRE_FALSE(mismatch);
     CHECK(mismatch.error() == drp::ReadError::kCursorFilterMismatch);
     CHECK(s.queries.empty());
     // The same cursor with its own removed_since resumes after seq 1.
     const auto fp = drp::filter_fingerprint(request(1000));
-    const auto ok = page_of(s, request(1000, drp::encode_cursor({1}, fp)));
+    const auto ok = page_of(s, request(1000, drp::encode_cursor({1, kEpoch}, fp)));
     REQUIRE(ok);
     REQUIRE(ok->rows.size() == 2);
     CHECK(ok->rows[0].agent_id == "d2");
@@ -404,7 +418,7 @@ TEST_CASE("removals page model: a removed_since older than complete_since is ref
     // removed_since turns the walk into the terminal refusal rather than a feed that lacks rows.
     const auto fp = drp::filter_fingerprint(request(1000));
     s.complete_since = 2000;
-    const auto mid = page_of(s, request(1000, drp::encode_cursor({1}, fp)));
+    const auto mid = page_of(s, request(1000, drp::encode_cursor({1, kEpoch}, fp)));
     REQUIRE_FALSE(mid);
     CHECK(mid.error() == drp::ReadError::kTooOld);
 }
@@ -429,7 +443,7 @@ TEST_CASE("removals page model: complete_since is read AFTER the rows, so a prun
         s.complete_since = 500;
         s.during_read = [](FakeRemovalsStore& st) { st.complete_since = 5000; };
         const auto fp = drp::filter_fingerprint(request(1000));
-        const auto p = page_of(s, request(1000, drp::encode_cursor({1}, fp)));
+        const auto p = page_of(s, request(1000, drp::encode_cursor({1, kEpoch}, fp)));
         REQUIRE_FALSE(p);
         CHECK(p.error() == drp::ReadError::kTooOld);
     }
@@ -457,16 +471,16 @@ TEST_CASE("removals page model: complete_since is read AFTER the rows, so a prun
             order.push_back("complete_since");
             return s.complete_since;
         };
-        const auto p = drp::read_page(reader, since, watermark, request(1000), std::nullopt, nullptr,
-                                      kBigBudget);
+        const auto p = drp::read_page(reader, since, watermark, s.epoch_fn(), request(1000), std::nullopt,
+                                      nullptr, kBigBudget);
         REQUIRE(p);
         CHECK(order == std::vector<std::string>{"rows", "watermark", "complete_since"});
         // A cursor page makes no watermark call.
         order.clear();
         const auto fp = drp::filter_fingerprint(request(1000));
-        const auto c = drp::read_page(reader, since, watermark,
-                                      request(1000, drp::encode_cursor({1}, fp)), std::nullopt, nullptr,
-                                      kBigBudget);
+        const auto c = drp::read_page(reader, since, watermark, s.epoch_fn(),
+                                      request(1000, drp::encode_cursor({1, kEpoch}, fp)), std::nullopt,
+                                      nullptr, kBigBudget);
         REQUIRE(c);
         CHECK(order == std::vector<std::string>{"rows", "complete_since"});
     }
@@ -491,11 +505,13 @@ TEST_CASE("removals page model: a failed or unwired read is kDegraded, never an 
     SECTION("an unwired complete_since provider and an unwired reader") {
         auto s = store_of(2);
         const auto no_since = drp::read_page(s.reader(), drp::CompleteSince{}, s.watermark_fn(),
-                                             request(1000), std::nullopt, nullptr, kBigBudget);
+                                             s.epoch_fn(), request(1000), std::nullopt, nullptr,
+                                             kBigBudget);
         REQUIRE_FALSE(no_since);
         CHECK(no_since.error() == drp::ReadError::kDegraded);
         const auto no_reader = drp::read_page(drp::Reader{}, s.complete_since_fn(), s.watermark_fn(),
-                                              request(1000), std::nullopt, nullptr, kBigBudget);
+                                              s.epoch_fn(), request(1000), std::nullopt, nullptr,
+                                              kBigBudget);
         REQUIRE_FALSE(no_reader);
         CHECK(no_reader.error() == drp::ReadError::kDegraded);
     }
@@ -645,8 +661,8 @@ TEST_CASE("removals page model: a first page with no watermark is kDegraded and 
         CHECK(slots.in_use() == 0);
     }
     SECTION("the provider is unwired") {
-        const auto p = drp::read_page(s.reader(), s.complete_since_fn(), drp::Watermark{}, rq,
-                                      std::nullopt, &slots, kBigBudget);
+        const auto p = drp::read_page(s.reader(), s.complete_since_fn(), drp::Watermark{}, s.epoch_fn(),
+                                      rq, std::nullopt, &slots, kBigBudget);
         REQUIRE_FALSE(p);
         CHECK(p.error() == drp::ReadError::kDegraded);
         CHECK(slots.in_use() == 0);
@@ -660,9 +676,9 @@ TEST_CASE("removals page model: a first page with no watermark is kDegraded and 
     }
     SECTION("a cursor page needs no provider at all") {
         const auto fp = drp::filter_fingerprint(request(1000));
-        const auto cq = request(1000, drp::encode_cursor({1}, fp));
-        const auto p = drp::read_page(s.reader(), s.complete_since_fn(), drp::Watermark{}, cq,
-                                      std::nullopt, nullptr, kBigBudget);
+        const auto cq = request(1000, drp::encode_cursor({1, kEpoch}, fp));
+        const auto p = drp::read_page(s.reader(), s.complete_since_fn(), drp::Watermark{}, s.epoch_fn(),
+                                      cq, std::nullopt, nullptr, kBigBudget);
         REQUIRE(p);
     }
 }
@@ -708,7 +724,8 @@ TEST_CASE("removals page model: describe_read_error answers every enumerator, on
         CHECK(busy.audit_outcome.empty());
         CHECK(busy.audit_detail.empty());
 
-        for (const auto e : {E::kNeedsGlobalRead, E::kTooOld, E::kCursorMalformed, E::kCursorFilterMismatch}) {
+        for (const auto e : {E::kNeedsGlobalRead, E::kTooOld, E::kEpochMismatch, E::kCursorMalformed,
+                             E::kCursorFilterMismatch}) {
             const auto f = drp::describe_read_error(e, surface);
             INFO("refusal " << static_cast<int>(e));
             CHECK_FALSE(f.unavailable);
@@ -774,6 +791,7 @@ TEST_CASE("removals page model: the page JSON is exactly the documented shape",
     CHECK(j["next_cursor"].is_string());
     CHECK(j["complete_since"] == 700);
     CHECK(j["next_removed_since"] == 1'699'999'700);
+    CHECK(j["epoch"] == kEpoch); // on every page
     CHECK_FALSE(j.contains("page_bytes_capped"));
 
     // The last page: next_cursor is null (not an empty string), no watermark key on a cursor page.
@@ -784,6 +802,7 @@ TEST_CASE("removals page model: the page JSON is exactly the documented shape",
     CHECK(lj["next_cursor"].is_null());
     CHECK_FALSE(lj.contains("next_removed_since"));
     CHECK(lj["complete_since"] == 700);
+    CHECK(lj["epoch"] == kEpoch); // a cursor page carries it too
 
     // The byte-capped marker only when the budget ended the page.
     const auto capped = page_of(s, request(1000), std::nullopt, nullptr, 1);
@@ -809,7 +828,7 @@ TEST_CASE("removals page model: the audit detail carries a count and never a dev
     CHECK(drp::audit_detail(*first, request(1000), "REST") == "device removals (REST): rows=2");
     CHECK(drp::audit_detail(*first, request(1000), "MCP") == "device removals (MCP): rows=2");
     const auto fp = drp::filter_fingerprint(request(1000));
-    const auto rq = request(1000, drp::encode_cursor({1}, fp));
+    const auto rq = request(1000, drp::encode_cursor({1, kEpoch}, fp));
     const auto cont = page_of(s, rq);
     REQUIRE(cont);
     const std::string d = drp::audit_detail(*cont, rq, "REST");
@@ -819,3 +838,260 @@ TEST_CASE("removals page model: the audit detail carries a count and never a dev
     CHECK(drp::kAuditTargetType == "Inventory");
     CHECK(drp::kAuditTargetId == "fleet");
 }
+
+// ───────────────────────── the database epoch ────────────────────────────────
+
+TEST_CASE("removals page model: the epoch token shape, the exact messages and the parsers",
+          "[removals][page_model][epoch][params]") {
+    SECTION("is_epoch_token accepts exactly e1: and 16 lowercase hex digits") {
+        CHECK(drp::is_epoch_token("e1:0123456789abcdef"));
+        CHECK(drp::is_epoch_token("e1:0000000000000000"));
+        for (const char* bad : {"", "e1:", "e1:0123456789abcde", "e1:0123456789abcdef0",
+                                "e1:0123456789ABCDEF", "e2:0123456789abcdef", "E1:0123456789abcdef",
+                                "0123456789abcdef", "e1:0123456789abcdeg", " e1:0123456789abcdef",
+                                "e1:0123456789abcdef "}) {
+            INFO(bad);
+            CHECK_FALSE(drp::is_epoch_token(bad));
+        }
+    }
+    SECTION("the shared message constants are the exact texts") {
+        CHECK(drp::kEpochMismatchMessage ==
+              "database epoch changed (restore or failover): keep next_removed_since and epoch from a "
+              "first page requested with removed_since set to the current time, then run the full walks "
+              "of GET /api/v1/hardware-ci and of the installed-software inventory, reconcile, and "
+              "continue from the kept values");
+        CHECK(drp::kEpochMismatchRemediation ==
+              "request a first page with removed_since set to the current time and keep its "
+              "next_removed_since and epoch, then run full walks of the hardware CI and the installed "
+              "software, reconcile your copy, and continue pulling removals from the kept values");
+    }
+    SECTION("REST: an absent epoch is none, a well-formed one is kept") {
+        const auto none = drp::parse_params(params({{"removed_since", "5"}}), kNow);
+        REQUIRE(none);
+        CHECK_FALSE(none->epoch.has_value());
+        const auto some = drp::parse_params(params({{"removed_since", "5"}, {"epoch", kEpoch}}), kNow);
+        REQUIRE(some);
+        REQUIRE(some->epoch.has_value());
+        CHECK(*some->epoch == kEpoch);
+    }
+    SECTION("REST: a present but empty or malformed epoch is refused, never read as absent") {
+        for (const char* bad : {"", "e1:", "garbage", "e1:0123456789ABCDEF", "e1:0123456789abcdef0",
+                                "e2:0123456789abcdef"}) {
+            INFO(bad);
+            const auto r = drp::parse_params(params({{"removed_since", "5"}, {"epoch", bad}}), kNow);
+            REQUIRE_FALSE(r);
+            CHECK(r.error() == drp::kEpochInvalidMessage);
+        }
+    }
+    SECTION("REST: a repeated epoch keeps its first value") {
+        const auto r = drp::parse_params(
+            drp::Params{{"removed_since", "5"}, {"epoch", kEpoch}, {"epoch", "garbage"}}, kNow);
+        REQUIRE(r);
+        CHECK(*r->epoch == kEpoch);
+    }
+    SECTION("MCP: a string token is kept, any other type or spelling is refused") {
+        const auto ok = drp::request_from_args(json{{"removed_since", 5}, {"epoch", kEpoch}}, kNow);
+        REQUIRE(ok);
+        CHECK(*ok->epoch == kEpoch);
+        const auto none = drp::request_from_args(json{{"removed_since", 5}}, kNow);
+        REQUIRE(none);
+        CHECK_FALSE(none->epoch.has_value());
+        for (const json& bad : {json(nullptr), json(5), json(true), json::array(), json::object(),
+                                json(""), json("e1:xyz"), json("e1:0123456789ABCDEF"),
+                                json("e1:0123456789abcdef0")}) {
+            INFO(bad.dump());
+            const auto r = drp::request_from_args(json{{"removed_since", 5}, {"epoch", bad}}, kNow);
+            REQUIRE_FALSE(r);
+            CHECK(r.error().message == drp::kEpochInvalidMessage);
+        }
+    }
+}
+
+TEST_CASE("removals page model: the cursor carries the epoch and a foreign epoch is not a malformed cursor",
+          "[removals][page_model][epoch][cursor]") {
+    const auto fp = drp::filter_fingerprint(request(1000));
+    const std::string a = drp::encode_cursor({9, kEpoch}, fp);
+    const std::string b = drp::encode_cursor({9, kOtherEpoch}, fp);
+    CHECK(a != b); // the epoch is in the payload
+    const auto back_a = drp::decode_cursor(a, fp);
+    const auto back_b = drp::decode_cursor(b, fp);
+    REQUIRE(back_a);
+    REQUIRE(back_b);
+    CHECK(back_a->after_seq == 9);
+    CHECK(back_a->epoch == kEpoch);
+    CHECK(back_b->epoch == kOtherEpoch);
+    // Round trip, canonical re-encode: decode then encode gives back the same token.
+    CHECK(drp::encode_cursor(*back_a, fp) == a);
+    // The size cap still holds: a normal token is far below it.
+    CHECK(a.size() < drp::kCursorMaxBytes);
+    // Tampering with the epoch bytes of the payload re-encodes to another token: refused as malformed.
+    std::string tampered = a;
+    tampered.back() = tampered.back() == 'A' ? 'B' : 'A';
+    const auto r = drp::decode_cursor(tampered, fp);
+    CHECK_FALSE((r && r->epoch == kEpoch && r->after_seq == 9));
+}
+
+TEST_CASE("removals page model: read_page checks the epoch before any row, on every page",
+          "[removals][page_model][epoch][page]") {
+    const auto fp = drp::filter_fingerprint(request(1000));
+    SECTION("a matching epoch parameter serves the page and names the epoch") {
+        auto s = store_of(3);
+        auto rq = request(1000);
+        rq.epoch = kEpoch;
+        const auto p = page_of(s, rq);
+        REQUIRE(p);
+        CHECK(p->epoch == kEpoch);
+        CHECK(p->rows.size() == 3);
+        CHECK(drp::page_json(*p)["epoch"] == kEpoch);
+    }
+    SECTION("no epoch parameter is served (documented as unprotected) and still names the epoch") {
+        auto s = store_of(3);
+        const auto p = page_of(s, request(1000));
+        REQUIRE(p);
+        CHECK(p->epoch == kEpoch);
+    }
+    SECTION("a mismatching epoch parameter is refused before any read, with no slot or call left over") {
+        auto s = store_of(3);
+        BulkReadSlots slots(1, std::chrono::milliseconds{20});
+        auto rq = request(1000);
+        rq.epoch = kOtherEpoch;
+        const auto p = page_of(s, rq, std::nullopt, &slots);
+        REQUIRE_FALSE(p);
+        CHECK(p.error() == drp::ReadError::kEpochMismatch);
+        CHECK(s.reads == 0);             // nothing was read, so nothing was discarded
+        CHECK(s.watermark_calls == 0);
+        CHECK(s.complete_since_calls == 0);
+        CHECK(s.epoch_calls == 1);
+        CHECK(slots.in_use() == 0);      // the slot is released
+        CHECK(slots.try_acquire()); // and can be taken again
+    }
+    SECTION("a cursor minted under another epoch is the SAME refusal, with no epoch parameter") {
+        auto s = store_of(5);
+        const auto foreign = drp::encode_cursor({1, kOtherEpoch}, fp);
+        const auto p = page_of(s, request(1000, foreign));
+        REQUIRE_FALSE(p);
+        CHECK(p.error() == drp::ReadError::kEpochMismatch); // not kCursorMalformed
+        CHECK(s.reads == 0);
+        // The matching cursor on the same store is served.
+        const auto ok = page_of(s, request(1000, drp::encode_cursor({1, kEpoch}, fp)));
+        REQUIRE(ok);
+        CHECK(ok->rows.front().seq == 2);
+    }
+    SECTION("the parameter is checked on a cursor page too") {
+        auto s = store_of(5);
+        auto rq = request(1000, drp::encode_cursor({1, kEpoch}, fp));
+        rq.epoch = kOtherEpoch;
+        const auto bad = page_of(s, rq);
+        REQUIRE_FALSE(bad);
+        CHECK(bad.error() == drp::ReadError::kEpochMismatch);
+        rq.epoch = kEpoch;
+        CHECK(page_of(s, rq));
+    }
+    SECTION("a restore between two pages of one walk refuses the second") {
+        auto s = store_of(5);
+        const auto first = page_of(s, request(1000, {}, 2));
+        REQUIRE(first);
+        REQUIRE_FALSE(first->next_cursor.empty());
+        s.epoch = kOtherEpoch; // the database was restored between the pages
+        const auto next = page_of(s, request(1000, first->next_cursor, 2));
+        REQUIRE_FALSE(next);
+        CHECK(next.error() == drp::ReadError::kEpochMismatch);
+    }
+    SECTION("every minted cursor carries the epoch the page was read under") {
+        auto s = store_of(5);
+        const auto first = page_of(s, request(1000, {}, 2));
+        REQUIRE(first);
+        const auto pos = drp::decode_cursor(first->next_cursor, fp);
+        REQUIRE(pos);
+        CHECK(pos->epoch == kEpoch);
+        CHECK(pos->after_seq == first->rows.back().seq);
+    }
+    SECTION("a failed or unwired epoch provider is kDegraded, never a page without an epoch") {
+        auto s = store_of(3);
+        BulkReadSlots slots(1, std::chrono::milliseconds{20});
+        s.epoch = std::nullopt;
+        const auto failed = page_of(s, request(1000), std::nullopt, &slots);
+        REQUIRE_FALSE(failed);
+        CHECK(failed.error() == drp::ReadError::kDegraded);
+        CHECK(s.reads == 0);
+        CHECK(slots.in_use() == 0);
+        const auto unwired = drp::read_page(s.reader(), s.complete_since_fn(), s.watermark_fn(),
+                                            drp::EpochProvider{}, request(1000), std::nullopt, &slots,
+                                            kBigBudget);
+        REQUIRE_FALSE(unwired);
+        CHECK(unwired.error() == drp::ReadError::kDegraded);
+        CHECK(s.reads == 0);
+        CHECK(slots.in_use() == 0);
+    }
+    SECTION("the order of the store reads: epoch, rows, watermark, complete_since") {
+        auto s = store_of(2);
+        std::vector<std::string> order;
+        const drp::Reader reader = [&](const DeviceRemovalQuery& q) {
+            order.push_back("rows");
+            return s.read(q);
+        };
+        const drp::EpochProvider epoch = [&] {
+            order.push_back("epoch");
+            return s.epoch;
+        };
+        const drp::Watermark watermark = [&] {
+            order.push_back("watermark");
+            return s.watermark;
+        };
+        const drp::CompleteSince since = [&] {
+            order.push_back("complete_since");
+            return s.complete_since;
+        };
+        const auto p =
+            drp::read_page(reader, since, watermark, epoch, request(1000), std::nullopt, nullptr, kBigBudget);
+        REQUIRE(p);
+        CHECK(order == std::vector<std::string>{"epoch", "rows", "watermark", "complete_since"});
+    }
+    SECTION("the existing refusals keep their order around it") {
+        auto s = store_of(3);
+        // A confined caller is refused FIRST: the epoch is never read.
+        auto bad_epoch = request(1000);
+        bad_epoch.epoch = kOtherEpoch;
+        const auto confined = page_of(s, bad_epoch, authz::VisibleSet{std::unordered_set<std::string>{"d1"}});
+        REQUIRE_FALSE(confined);
+        CHECK(confined.error() == drp::ReadError::kNeedsGlobalRead);
+        CHECK(s.epoch_calls == 0);
+        // A refused cursor comes before the epoch read.
+        const auto malformed = page_of(s, request(1000, "garbage"));
+        REQUIRE_FALSE(malformed);
+        CHECK(malformed.error() == drp::ReadError::kCursorMalformed);
+        CHECK(s.epoch_calls == 0);
+        // A busy refusal comes before the epoch read (no slot, no epoch lease).
+        BulkReadSlots slots(1, std::chrono::milliseconds{20});
+        auto held = slots.try_acquire();
+        REQUIRE(held);
+        const auto busy = page_of(s, request(1000), std::nullopt, &slots);
+        REQUIRE_FALSE(busy);
+        CHECK(busy.error() == drp::ReadError::kBusy);
+        CHECK(s.epoch_calls == 0);
+        // The epoch refusal comes before the too-old check: both would apply, the epoch wins.
+        s.complete_since = 5000;
+        const auto both = page_of(s, bad_epoch);
+        REQUIRE_FALSE(both);
+        CHECK(both.error() == drp::ReadError::kEpochMismatch);
+        CHECK(s.reads == 0);
+    }
+}
+
+TEST_CASE("removals page model: an epoch mismatch is a terminal argument refusal on both surfaces",
+          "[removals][page_model][epoch][refusals]") {
+    using E = drp::ReadError;
+    for (const auto surface : {drp::Surface::kRest, drp::Surface::kMcp}) {
+        const auto f = drp::describe_read_error(E::kEpochMismatch, surface);
+        CHECK(f.message == drp::kEpochMismatchMessage);
+        CHECK(f.remediation == drp::kEpochMismatchRemediation);
+        CHECK_FALSE(f.unavailable);
+        CHECK(f.retry_after_ms == -1); // terminal: no retry hint
+        CHECK_FALSE(f.retry_after_header);
+        CHECK_FALSE(f.domain_audit_row); // no domain row on either transport
+        CHECK(f.audit_outcome == "denied");
+        CHECK(f.audit_detail == "invalid arguments: epoch mismatch");
+        CHECK(f.audit_detail.find("e1:") == std::string::npos); // no epoch value in an audit row
+    }
+}
+

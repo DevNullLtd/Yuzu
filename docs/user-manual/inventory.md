@@ -2390,8 +2390,8 @@ sync, defeating the hash-skip protocol.
   That signal is the device removals feed, `GET /api/v1/inventory/removals?removed_since=<value>`
   (MCP: `list_device_removals`): one tombstone per decommissioned device, holding the `agent_id` and
   `removed_at` only (no serial, MAC address or system UUID), kept for 90 days, with `complete_since`
-  naming how far back it is complete and `next_removed_since` (first response of a walk only) to keep
-  for the next run. One feed covers the hardware CI AND the installed software, because a
+  naming how far back it is complete, `epoch` (every page: the database's identity token) and `next_removed_since` (first response of a walk only);
+  keep the last two together, as a pair, for the next run, and send the epoch back as `epoch` on every pull. One feed covers the hardware CI AND the installed software, because a
   decommission removes both. The consumer recipe: for each `agent_id`, erase the hardware CI and the
   installed software the CMDB holds for the device, unless the device registered again after
   `removed_at` (the hardware record's `changed_at`, or the software's `last_seen`, is at or after it:
@@ -2412,12 +2412,19 @@ sync, defeating the hash-skip protocol.
   may be served or refused: always act on the refusal). To start
   (and to recover from that refusal), in this order: call the feed with `removed_since` set to the
   current time of an NTP-synchronised host (a consumer clock more than 60 s ahead of the server is
-  refused as a future value) and keep the `next_removed_since` of that first page; then run the full walks of the
-  hardware CI and of the installed software and reconcile; then continue pulling from the kept value.
-  The watermark comes first so that a removal landing during the walks is still delivered. After
-  any database restore from backup, restart from a fresh watermark and run the full walks: the
-  tombstones and the feed's completeness claim revert together and the identity sequence rewinds, so a
-  saved cursor must be discarded. Yuzu gives no per-consumer acknowledgement; a consumer past the 90
+  refused as a future value), without `epoch`, and keep the `next_removed_since` and the `epoch` of that first page; then run the full walks of the
+  hardware CI and of the installed software and reconcile; then continue pulling from the kept values.
+  The watermark comes first so that a removal landing during the walks is still delivered. A database
+  restore or failover changes the epoch: a pull that sends `epoch` (or carries a cursor issued under the
+  old one) is then refused with a terminal `400` (`database epoch changed (restore or failover): keep next_removed_since and epoch from a first page requested with removed_since set to the current time, then run the full walks of GET /api/v1/hardware-ci and of the installed-software inventory, reconcile, and continue from the kept values`), and the
+  consumer discards its kept pair and saved cursor and repeats the start sequence, sending the first page
+  without the stale `epoch`. The epoch detects a point-in-time or base-backup restore promoted onto a new
+  timeline, a dump restored into a new cluster or as a new table, a failover (also when nothing was lost,
+  which costs each consumer one re-baseline) and the promotion of a logical replica. It cannot detect a
+  reverted file-system or virtual-machine snapshot of a stopped primary, a base backup restored without a
+  recovery signal file, or a data-only restore into the same table: after one of those the operator must
+  tell every consumer to repeat the start sequence. A consumer that sends no `epoch` is not protected
+  against a restore at all (its cursors still are). Yuzu gives no per-consumer acknowledgement; a consumer past the 90
   day horizon keeps its copy until its own full walk, and erasing the CMDB copy is the consumer's duty
   as controller. A tombstone holds the `agent_id`, which is operator-set and can embed a hostname, so
   it is personal data on the same footing as the device identity and leaves the table only through the

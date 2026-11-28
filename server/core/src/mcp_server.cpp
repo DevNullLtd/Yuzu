@@ -7433,6 +7433,9 @@ static_assert(std::is_same_v<decltype(ToolDeps::removals_watermark_fn),
                              decltype(HardwareRoutes::Deps::removals_watermark_fn)>,
               "ToolDeps::removals_watermark_fn drifted from "
               "HardwareRoutes::Deps::removals_watermark_fn");
+static_assert(std::is_same_v<decltype(ToolDeps::removals_epoch_fn),
+                             decltype(HardwareRoutes::Deps::removals_epoch_fn)>,
+              "ToolDeps::removals_epoch_fn drifted from HardwareRoutes::Deps::removals_epoch_fn");
 static_assert(std::is_same_v<ToolDeps::DexScoreFn, HardwareRoutes::DexScoreFn>,
               "ToolDeps::DexScoreFn drifted from HardwareRoutes::DexScoreFn");
 static_assert(std::is_same_v<ToolDeps::CryptoAccessFn, McpServer::CryptoAccessFn>,

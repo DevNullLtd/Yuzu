@@ -1,8 +1,8 @@
 #pragma once
 
 /// @file test_fake_removals_store.hpp
-/// An in-memory stand-in for `DeviceInventoryStore::list_device_removals` (plus the two scalar
-/// reads `removals_complete_since` and `removals_watermark`), shared by the model, route and MCP
+/// An in-memory stand-in for `DeviceInventoryStore::list_device_removals` (plus the three scalar
+/// reads `removals_complete_since`, `removals_watermark` and `database_epoch`), shared by the model, route and MCP
 /// tests of the device removals feed. Same keyset semantics as the SQL: `removed_at >= removed_since
 /// AND seq > after_seq`, ordered by `seq` ascending, then up to `limit` rows; a `limit` of zero or
 /// below, or above `kStoreRowCeiling`, reads the ceiling, as the store does. `degraded` makes every
@@ -33,6 +33,10 @@ struct FakeRemovalsStore {
     std::optional<std::int64_t> watermark{1'699'999'700};
     int complete_since_calls = 0;
     int watermark_calls = 0;
+    /// The `database_epoch` answer; nullopt = the read failed. A test models a restore by assigning
+    /// another token.
+    std::optional<std::string> epoch{"e1:0123456789abcdef"};
+    int epoch_calls = 0;
     /// Runs inside `read`, after the page rows were computed and before they are returned: lets a
     /// test model a prune that commits (and raises `complete_since`) DURING the page read.
     std::function<void(FakeRemovalsStore&)> during_read;
@@ -81,6 +85,12 @@ struct FakeRemovalsStore {
         return [this]() {
             ++watermark_calls;
             return watermark;
+        };
+    }
+    std::function<std::optional<std::string>()> epoch_fn() {
+        return [this]() {
+            ++epoch_calls;
+            return epoch;
         };
     }
 

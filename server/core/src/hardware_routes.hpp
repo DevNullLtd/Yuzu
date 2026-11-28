@@ -364,12 +364,17 @@ public:
         /// GET /api/v1/inventory/removals: the keyset read of the removal tombstones (production
         /// binds `DeviceInventoryStore::list_device_removals`), the epoch second the feed is complete
         /// from (`removals_complete_since`) and the watermark the FIRST response carries
-        /// (`removals_watermark`). Any of the three empty is an UNWIRED provider and the route
+        /// (`removals_watermark`); the database epoch every request reads is `removals_epoch_fn`
+        /// below. Any of the four empty is an UNWIRED provider and the route
         /// answers 503, never an empty page. The route shares `ci_read_slots` and `ci_read_busy_fn`
         /// with the bulk CI read and takes no collation gate (it never orders by `agent_id`).
         device_removals_page::Reader removals_reader;
         device_removals_page::CompleteSince removals_complete_since_fn;
         device_removals_page::Watermark removals_watermark_fn;
+        /// The database epoch the feed reads on EVERY request (production binds
+        /// `DeviceInventoryStore::database_epoch`; `nullopt` = a failed read). Empty is an UNWIRED
+        /// provider and the route answers 503, never a page without an epoch.
+        device_removals_page::EpochProvider removals_epoch_fn;
         ActionsFn actions_fn;
         ClassifyFn classify_fn;
         SchemaFn schema_fn;
