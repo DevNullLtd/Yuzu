@@ -4,21 +4,22 @@
 | | |
 |---|---|
 | **What it does** | Installed software components found in application trees (Java archives, native libraries, Python distributions, Node packages) |
-| **Version** | 1.2.0 |
+| **Version** | 1.3.0 |
 | **Kind** | Collector · read-only · gathered (crossplatform.components.scan, crossplatform.components.native, crossplatform.components.python, crossplatform.components.node) |
 | **Platforms** | Windows ✅ · macOS ✅ · Linux ✅ |
-| **Actions** | `native` (definition `crossplatform.components.native`) · `node` (definition `crossplatform.components.node`) · `python` (definition `crossplatform.components.python`) · `scan` (definition `crossplatform.components.scan`) |
+| **Actions** | `native` (definition `crossplatform.components.native`) · `node` (definition `crossplatform.components.node`) · `python` (definition `crossplatform.components.python`) · `scan` (definition `crossplatform.components.scan`) · `sweep` |
 | **Security** | securable `Inventory` · operation Read · risk Low · dispatch ReadOnly · approval gate None |
 | **Roles** | execute: endpoint-admin, endpoint-operator · author: content-author |
 <!-- END GENERATED -->
 
 ## How it works
 
-Four actions, none takes a parameter; the roots come from the OS leg and from nothing a request can supply.
+Five actions; only `sweep` takes a parameter (which kinds to read), and the roots come from the OS leg and from nothing a request can supply.
 
 - `scan` answers one question: which Java archives, and which libraries bundled inside them, sit in the machine-wide application trees of this host.
 - `native` answers the sibling question for compiled code: which versioned shared libraries (ELF `.so` on Linux, Mach-O `.dylib` on macOS, PE `.dll` on Windows) are shipped inside applications. It is **switched off until an operator enables it** (see "Switching `native` on" below) and returns at most 5,000 rows.
 - `python` lists installed Python distributions (a `METADATA` inside a `.dist-info`, a `PKG-INFO` inside an `.egg-info`, or a single-file `.egg-info`) and `node` lists installed Node packages (the `package.json` of each package under `node_modules`). Both ship enabled; see "The `python` and `node` actions" below.
+- `sweep` reads all four kinds in one walk under one time and entry budget. It is not for operators: the server refuses their dispatch. See "The `sweep` action" below.
 
 On Linux and macOS the leg reads the mount table once, drops any root that is missing, reached through a link or on a network mount, and walks the rest breadth first without following a link at any path component: a link met inside a tree is not entered, and a `supported` status row says so with `link_skipped`. The network types come from the shared list in `agents/shared/network_fstype.hpp`, which also names `ncpfs`, `coda`, `smb2` and the network-backed FUSE clients `gcsfuse`, `goofys`, `blobfuse`, `blobfuse2`, `ossfs`, `obsfs`, `cosfs`, `juicefs`, `mfsmount`, `moosefs`, `lizardfs`, `seaweedfs`, `weed`, `curlftpfs`, `httpfs2`, `s3ql`, `onedrive`, `google-drive-ocamlfuse`, `davfs2` and `fuse-nfs` (a mount of those types is treated as a network mount); an unlisted FUSE subtype and a stacked filesystem over a network mount are not detected by this list.
 
@@ -61,6 +62,27 @@ Both use the same walk, mount-table guard, link refusal and bounds as `scan` (40
 - **An unreadable metadata file is a row, not a failure.** A file that cannot be read in full, or a `package.json` that is not a JSON object or nests too deeply, still gives a row named from its directory, with `unreadable` (`python` gives `filename` when the directory name carries the version). The scan stays complete. A file that changes between open and read keeps its row and answers `constrained` with `archive_changed`.
 - **Not read.** Packages packed into an Electron `asar` archive, per-user installs (home directories, `~/.local`, `~/.nvm`) and custom prefixes are not looked for.
 
+### The `sweep` action
+
+`sweep` walks the roots of `scan`, `python`, `node` and `native` together, so the time and entry bounds hold once per collection cycle instead of once per kind. One call is one cycle. It exists for the agent's daily software report, which will call it in process; nothing calls it yet. The server never dispatches it, refuses an operator who tries (a system-reserved capability row) and ships no instruction definition for it. `component_inventory.sweep` is a switchable unit of the enablement catalogue although operators cannot dispatch it, because ADR-3006 D3 requires work the agent starts by itself to obey the same state as work an operator requests (enforcement on the endpoint is not delivered, caveat 5).
+
+- **Parameter.** `kinds`, optional: a comma-separated list of `java`, `python`, `node` and `native` (default: all four). An empty value, an unknown name or a repeated name writes one line, `unknown kind: <value>`, walks nothing and fails the command. The kill switch on the `native` action gates that action only; `sweep` reads the `native` kind whenever it is asked for it, which the default does.
+- **One walk.** Each directory is listed once, whichever kinds want it, and each of its entries counts once. Every kind keeps its own roots, candidate names, pruned trees, depth (`scan` 32, `python` 8, `node` and `native` 32, counted from that kind's own root) and application folders. A root that lies under another one (a `python3` directory under `/usr/local/lib`) is entered when the walk reaches it, or walked on its own when the walk above did not enter it. Top-level roots are walked cheapest first on Linux and macOS: Linux `/usr/lib/jvm`, `/usr/share/java`, `/usr/share/maven`, `/usr/lib/node_modules`, `/usr/local/lib`, `/usr/local/share`, `/opt`; macOS `/Library/Java`, `/Library/Frameworks/Python.framework/Versions`, `/usr/local`, `/opt/homebrew`, `/Applications`. On Windows the 64-bit `Program Files` tree is walked first, then the 32-bit one.
+- **Read as found.** Each candidate is read, by the same code as the action of its kind, as soon as the walk finds it, so a cycle that runs out of time has rows for the kinds it reached. A candidate that was still being read when the deadline passed gives no row.
+- **Windows.** `java` and `native` are walked; `python` and `node` have no leg and answer the planned row. Those planned rows do not lower the typed result of a call that also asks for `java` or `native` (see "Result status").
+
+| Bound, per call | Value | Reached |
+|---|---|---|
+| Time | 45 seconds, one deadline | No listing, file open or file read starts after it; a call in flight is not interrupted. Every kind with work left answers `budget_time` unless it already had a walk cause, and the `sweep` row says `budget_time` |
+| Directory entries | 400,000, one counter for all kinds | Every kind with work left answers `budget_entries` unless it already had a walk cause, and the `sweep` row says `budget_entries` |
+| One directory listing | 50,000 entries | `dir_truncated` for the kinds walking that directory |
+| Depth | per kind, from its own root | `depth` for that kind only |
+| Rows per application folder | 3,000 per kind, root and folder | `anchor_rows` for that kind |
+| Rows per kind | 20,000; `native` 5,000 | `section_rows` for that kind; the others go on |
+| Rows per call | 20,000 over all kinds, and 3 MiB of row text; a sixteenth of each is kept for every walked kind, and rows take the rest as they are found | `section_rows` for the kind whose row did not fit; a kind with no further row is unaffected |
+
+A kind whose roots were all walked before a shared budget ran out stays complete. A kind keeps an earlier walk cause; a walk cause, the budget included, outranks a cause from reading a file.
+
 ```mermaid
 flowchart LR
   OP[Operator / workflow] --> SRV[Server<br/>authz: Inventory.Read]
@@ -93,6 +115,7 @@ What a result proves. `supported` means the scan finished: no bound was reached 
 | `node` | 🟡 planned · rung 1 · bounded walk of the Node install roots with the same package.json reads | ✅ supported · rung 1 · bounded read-only walk of /opt/homebrew/lib/node_modules, /usr/local/lib/node_modules and /Applications for the package.json of each package under node_modules, at most 64 KiB read in-process; a package's own source tree is not listed; no link followed at any path component; network mounts skipped via getmntinfo_r_np | ✅ supported · rung 1 · bounded read-only walk of /usr/lib/node_modules, /usr/local/lib/node_modules and /opt for the package.json of each package under node_modules, at most 64 KiB read in-process; a package's own source tree is not listed; no link followed at any path component; network mounts skipped via /proc/<pid>/mountinfo |
 | `python` | 🟡 planned · rung 1 · bounded walk of the Python install roots with the same metadata reads | ✅ supported · rung 1 · bounded read-only walk of /Library/Frameworks/Python.framework/Versions and of the python3.<digits> directories under /opt/homebrew/lib and /usr/local/lib for METADATA, PKG-INFO and .egg-info files, the first 16 KiB of each read in-process; package source trees inside site-packages are not listed; no link followed at any path component; network mounts skipped via getmntinfo_r_np | ✅ supported · rung 1 · bounded read-only walk of the python3 and python3.<digits> directories under /usr/local/lib and of /opt for METADATA, PKG-INFO and .egg-info files, the first 16 KiB of each read in-process; package source trees inside site-packages are not listed; no link followed at any path component; network mounts skipped via /proc/<pid>/mountinfo |
 | `scan` | ✅ supported · rung 1 · bounded read-only walk of the Program Files and Program Files (x86) directories (the shell's known-folder paths, fixed drives only); every directory and file opened relative to its volume root with no reparse point followed at any path component (NtCreateFile, OBJ_DONT_REPARSE); archive central directory, pom.properties and MANIFEST.MF read in-process; WindowsApps under each root excluded and counted | ✅ supported · rung 1 · bounded read-only walk of /Applications, /Library/Java, /usr/local and /opt/homebrew; no link followed at any path component; archive central directory, pom.properties and MANIFEST.MF read in-process; network mounts skipped via getmntinfo_r_np | ✅ supported · rung 1 · bounded read-only walk of /opt, /usr/share/java, /usr/lib/jvm, /usr/local/lib, /usr/local/share and /usr/share/maven; no link followed at any path component; archive central directory, pom.properties and MANIFEST.MF read in-process; network mounts skipped via /proc/<pid>/mountinfo |
+| `sweep` | ✅ supported · rung 1 · one bounded read-only walk of the Program Files and Program Files (x86) directories for Java archives and .dll files, each directory listed once, every file read in-process as scan and native read it; no reparse point followed at any path component (NtCreateFile, OBJ_DONT_REPARSE); WindowsApps under each root excluded and counted | ✅ supported · rung 1 · one bounded read-only walk of the roots of scan, python, node and native, each directory listed once, every file read in-process as that action reads it; no link followed at any path component; network mounts skipped via getmntinfo_r_np | ✅ supported · rung 1 · one bounded read-only walk of the roots of scan, python, node and native, each directory listed once, every file read in-process as that action reads it; no link followed at any path component; network mounts skipped via /proc/<pid>/mountinfo |
 
 **Declared limits per leg** (descriptor fallback text, verbatim):
 
@@ -108,6 +131,9 @@ What a result proves. `supported` means the scan finished: no bound was reached 
 - **`scan` / Windows** — measured on one host (Windows 11 build 26200, elevated administrator session), where a system directory whose access list excludes Administrators was refused and the action answered constrained (dir_unreadable); Java archives only; machine roots only (per-user installs are not read); a reparse point is counted and never read; any budget, unreadable directory or unenumerable archive answers constrained
 - **`scan` / macOS** — Java archives only; machine roots only (per-user installs are not read); any budget, unreadable directory or unenumerable archive answers constrained
 - **`scan` / Linux** — Java archives only; machine roots only (per-user installs are not read); any budget, unreadable directory or unenumerable archive answers constrained
+- **`sweep` / Windows** — Java archives and native libraries only: python and node answer a planned status row; one 45 second and 400,000 directory entry budget for both, at most 20,000 rows and 3 MiB of row text; machine roots only; not for operators: the server refuses their dispatch; any budget, unreadable directory or changed file answers constrained
+- **`sweep` / macOS** — one 45 second and 400,000 directory entry budget for all kinds, at most 20,000 rows and 3 MiB of row text; machine roots only; not for operators: the server refuses their dispatch; any budget, unreadable directory or changed file answers constrained
+- **`sweep` / Linux** — one 45 second and 400,000 directory entry budget for all kinds, at most 20,000 rows and 3 MiB of row text; machine roots only; not for operators: the server refuses their dispatch; any budget, unreadable directory or changed file answers constrained
 <!-- END GENERATED -->
 
 ## Privileges and prerequisites
@@ -117,6 +143,8 @@ What a result proves. `supported` means the scan finished: no bound was reached 
 | Windows | agent service, LocalSystem today (`#1442`; the intended identity is `NT SERVICE\YuzuAgent`, `docs/agent-privilege-model.md`) | None: the walker runs as LocalSystem, a far wider reach than `Users`, which is why no reparse point is ever followed (a junction planted by a non-administrator would otherwise be read with that reach). Under the intended `NT SERVICE\YuzuAgent` account, `Program Files` and `Program Files (x86)` are readable by `Users` by default (inferred, not measured as either account) and an application directory with a tighter ACL may not be (`WindowsApps` is never entered) | Measured once: one host, Windows 11 build 26200, an elevated administrator session (`docs/samples/windows.txt`); nothing was measured as `NT SERVICE\YuzuAgent` or as a standard user | A directory that cannot be listed records `windows:component_inventory:dir_unreadable` and the answer is `constrained`; a Program Files location the shell cannot name, a path that is not a walkable directory, or a drive whose type cannot be told walks nothing and records `windows:component_inventory:mount_table_unreadable`; `python` and `node` have no Windows leg yet and answer `status\|<action>\|unsupported\|windows:planned`, result `UNAVAILABLE` |
 | macOS | agent daemon (root under the shipped LaunchDaemon today, `docs/agent-privilege-model.md`) | None expected: application trees under `/Applications`, `/Library/Java`, `/usr/local` and `/opt/homebrew` are normally world-readable (inferred, not measured as the agent account); the mount table read (`getmntinfo_r_np`) needs no grant | See the sample below if one is present for this leg; otherwise not measured | A directory that cannot be listed records `macos:component_inventory:dir_unreadable` and the answer is `constrained`; an archive that cannot be read in full records `macos:component_inventory:archive_unenumerated` |
 | Linux | agent daemon, dedicated unprivileged account (`yuzu-agent` on the packaged unit), never root by design (`docs/agent-privilege-model.md`) | None expected: the roots under `/opt` and `/usr` are normally world-readable (inferred, not measured as the packaged account); `/proc/<pid>/mountinfo` (the agent's own pid) is world-readable; the packaged unit also holds ambient `CAP_DAC_READ_SEARCH`, which makes `dir_unreadable` rarely reachable there | See the sample below if one is present for this leg; otherwise not measured | A directory that cannot be listed records `linux:component_inventory:dir_unreadable` and the answer is `constrained`; an unreadable mount table walks nothing and records `linux:component_inventory:mount_table_unreadable` |
+
+The figures that follow are those of one on-demand action; `sweep` holds one 45 second, 400,000-entry budget for all kinds (see "The `sweep` action").
 
 No external binaries, no subprocesses, no network use: the plugin lists directories and reads file bytes only. Every directory and file is reached with no link followed at any path component (one component at a time from `/` on Linux and macOS; in one kernel name resolution relative to the volume root, refusing any reparse point, on Windows). One scan is bounded to 400,000 directory entries, 45 seconds (checked between directories and between archives; a single blocked read is not interrupted), 32 directory levels (`python`: 8; `node`: 32, inside which its own rule allows 8 levels of `node_modules`), 50,000 entries per directory listing, 3,000 rows per application folder under each root and 20,000 rows in all (`native`: 5,000). `python` reads the first 16 KiB of a metadata file and `node` at most 64 KiB + 1 byte of a `package.json`, one read each. Per archive, the central directory is read up to 16 MiB, each entry name up to 1,024 bytes, and the `pom.properties` and `MANIFEST.MF` entries up to 64 KiB compressed and 64 KiB inflated. Per shared library (`native`), the shared readers' bounds apply: at most 128 ELF program headers, 4,096 dynamic entries, a 255-byte SONAME or install name kept, and for a Mach-O file at most 16 fat slices and 1,024 load commands in 512 KiB; for a PE file (`.dll`) at most 96 sections, 4,096 resource directory entries, 256 KiB of version data and 512 version nodes (the fixed file version is the one value read); a count or size past one of those makes that file `unreadable`, never a partial answer. No privilege beyond reading the files is needed, and `native` reads only the header, never the whole library.
 
@@ -128,9 +156,13 @@ No external binaries, no subprocesses, no network use: the plugin lists director
 No action takes parameters.
 <!-- END GENERATED -->
 
+The generated line above covers the actions that have an instruction definition. `sweep` has none and takes one optional parameter, `kinds`, described under "The `sweep` action".
+
 ### Outputs
 
 Every row is pipe-delimited. The first row is always `status|<action>|<level>|<tokens>` (`status|<action>|...`, for example `status|scan|...` for `scan`) (`level` is `supported`, `constrained` or `unsupported`; `tokens` is comma-joined cause tokens, or `-`). Component rows follow as `comp|java|<name>|<version>|<version_source>|<path>|<size>|<mtime>|<anchor_app>`, one per archive and one per nested library, or `comp|native|...` with the same columns, one per shared library (`version_source` is then `filename`, `elf`, `macho`, `pe` or `unreadable`), `comp|python|...` one per distribution (`version_source` `metadata`, `filename` or `unreadable`) or `comp|node|...` one per package (`version_source` `package_json` or `unreadable`); the first field is `row_kind` (`status` or `comp`) and is the first column below, and on a status row the next columns carry the action name, the level and the tokens. `version` is empty when `version_source` is `unreadable`. `supported` with zero component rows and no informational token means none was found at the roots; `constrained` means the list may be incomplete. Rows are written at both levels.
+
+`sweep` writes the same rows in another order: first `status|sweep|<level>|<tokens>`, then one status row for each requested kind, named by that kind's action (`scan`, `python`, `node`, `native`) and meaning what that action's own status row means, then the `comp` rows, kind by kind. It can write up to 3 MiB of row text besides its status rows.
 
 <!-- BEGIN GENERATED: plugin-doc-gen outputs -->
 **`crossplatform.components.native` — `row_kind|kind|name|version|version_source|path|size|mtime|anchor_app`**
@@ -196,9 +228,11 @@ Every read sets a typed result status; a degraded read is `CONSTRAINED`, never a
 
 | Status | Completeness | Provenance | When |
 |---|---|---|---|
-| `OK` | full | (empty) | The scan finished with no bound reached and every directory and archive it opened read in full, populated or empty. Informational tokens may still ride the status row without changing the level: `<os>:component_inventory:root_link_skipped` (a root was dropped for a link), `<os>:component_inventory:link_skipped` (a link inside a tree was not entered or listed; no link is followed; on Windows, a reparse point of any kind), `<os>:component_inventory:network_fs_skipped` (a root or a directory inside the tree sat on a network mount and was passed over; on Windows, a root on a UNC path or on a drive that is not a fixed local disk was dropped) `<os>:component_inventory:version_unreadable` (at least one row has `version_source` `unreadable`; a `python` row whose version came from its directory name (`filename`), and a `node` package.json that declares no version, which gives an empty version with source `package_json`, are not counted) and `<os>:component_inventory:package_tree_skipped` (a package-owned tree was not entered: `WindowsApps` on Windows for both actions, the Homebrew Cellar on macOS for `native` only) |
-| `CONSTRAINED` | partial | `<os>:component_inventory:mount_table_unreadable` / `<os>:component_inventory:budget_entries` / `<os>:component_inventory:budget_time` / `<os>:component_inventory:section_rows` / `<os>:component_inventory:anchor_rows` / `<os>:component_inventory:depth` / `<os>:component_inventory:dir_unreadable` / `<os>:component_inventory:dir_truncated` / `<os>:component_inventory:archive_unenumerated` / `<os>:component_inventory:archive_changed` / `<os>:component_inventory:internal_error` | A bound was reached (`budget_entries`, `budget_time`, `section_rows`, `anchor_rows`, `depth`), a directory could not be listed (`dir_unreadable`) or was cut at its entry cap (`dir_truncated`), an archive could not be enumerated (`archive_unenumerated`: it could not be opened or read, is not a ZIP archive or is cut short, uses ZIP64, has a directory over 16 MiB, an entry name over 1,024 bytes, an encrypted entry or a corrupt record) or changed while it was read (`archive_changed`), or the mount table could not be read so nothing was walked (`mount_table_unreadable`; on Windows, where there is no mount table, a Program Files location could not be named or is not a walkable directory, or a drive's type could not be told). `os` is `linux`, `macos` or `windows`. The first cause recorded is the one reported. `internal_error` (`linux:component_inventory:internal_error`, `macos:component_inventory:internal_error`, `windows:component_inventory:internal_error`) is the catch-all for an unexpected failure and the command fails |
-| `UNAVAILABLE` | unknown | `windows:planned` / `macos:planned` / `linux:planned` | Only the Windows leg of `python` and `node` is declared planned today (the other two tokens are the shared reporter's and are not emitted by a shipped leg): the action answers `status\|<action>\|unsupported\|windows:planned` and nothing else |
+| `OK` | full | (empty) | The scan finished with no bound reached and every directory and archive it opened read in full, populated or empty. Informational tokens may still ride the status row without changing the level: `<os>:component_inventory:root_link_skipped` (a root was dropped for a link), `<os>:component_inventory:link_skipped` (a link inside a tree was not entered or listed; no link is followed; on Windows, a reparse point of any kind), `<os>:component_inventory:network_fs_skipped` (a root or a directory inside the tree sat on a network mount and was passed over; on Windows, a root on a UNC path or on a drive that is not a fixed local disk was dropped) `<os>:component_inventory:version_unreadable` (at least one row has `version_source` `unreadable`; a `python` row whose version came from its directory name (`filename`), and a `node` package.json that declares no version, which gives an empty version with source `package_json`, are not counted) and `<os>:component_inventory:package_tree_skipped` (a package-owned tree was not entered: `WindowsApps` on Windows for both actions, the Homebrew Cellar on macOS for `native` only). For `sweep`: the `sweep` row is `supported` and every requested kind that has a leg is complete |
+| `CONSTRAINED` | partial | `<os>:component_inventory:mount_table_unreadable` / `<os>:component_inventory:budget_entries` / `<os>:component_inventory:budget_time` / `<os>:component_inventory:section_rows` / `<os>:component_inventory:anchor_rows` / `<os>:component_inventory:depth` / `<os>:component_inventory:dir_unreadable` / `<os>:component_inventory:dir_truncated` / `<os>:component_inventory:archive_unenumerated` / `<os>:component_inventory:archive_changed` / `<os>:component_inventory:internal_error` | A bound was reached (`budget_entries`, `budget_time`, `section_rows`, `anchor_rows`, `depth`), a directory could not be listed (`dir_unreadable`) or was cut at its entry cap (`dir_truncated`), an archive could not be enumerated (`archive_unenumerated`: it could not be opened or read, is not a ZIP archive or is cut short, uses ZIP64, has a directory over 16 MiB, an entry name over 1,024 bytes, an encrypted entry or a corrupt record) or changed while it was read (`archive_changed`), or the mount table could not be read so nothing was walked (`mount_table_unreadable`; on Windows, where there is no mount table, a Program Files location could not be named or is not a walkable directory, or a drive's type could not be told). `os` is `linux`, `macos` or `windows`. The first cause recorded is the one reported. `internal_error` (`linux:component_inventory:internal_error`, `macos:component_inventory:internal_error`, `windows:component_inventory:internal_error`) is the catch-all for an unexpected failure and the command fails. For `sweep`: at least one requested kind has a leg and the `sweep` row or such a kind's row is `constrained` (the provenance carries their tokens), or the catch-all answered |
+| `UNAVAILABLE` | unknown | `windows:planned` / `macos:planned` / `linux:planned` | Only the Windows leg of `python` and `node` is declared planned today (the other two tokens are the shared reporter's and are not emitted by a shipped leg): the action answers `status\|<action>\|unsupported\|windows:planned` and nothing else. For `sweep`: no requested kind has a leg (on Windows, `kinds` naming only `python` and `node`); the `sweep` status row precedes the planned rows |
+
+`sweep` carries several status rows and one typed result. Its own row is `constrained` only when a shared budget ended the walk (`budget_time`, `budget_entries`) or the root list could not be established (`mount_table_unreadable`: nothing is walked, and every requested kind that has a leg answers the same); a cause that belongs to one kind is on that kind's row. The typed result is `OK` and full when the `sweep` row is `supported` and every requested kind that has a leg is complete; `UNAVAILABLE` and unknown, with the planned token, when no requested kind has a leg on this OS (on Windows, `kinds` naming only `python` and `node`); otherwise `CONSTRAINED` and partial, with the tokens of the constrained rows. The catch-all answers one `status|sweep|constrained|<os>:component_inventory:internal_error` row and the command fails.
 
 ### What to do about a token
 
@@ -206,7 +240,7 @@ A `constrained` answer names one cause (the first recorded); the informational t
 
 | Token | Terminal or retryable | Action |
 |---|---|---|
-| `budget_entries` | Terminal for this tree: a repeat reaches the same limit | The 400,000-entry budget is shared by all roots, which are walked cheapest first; read the list as the part of the host reached before it ran out |
+| `budget_entries` | Terminal for this tree: a repeat reaches the same limit | The 400,000-entry budget is shared by all roots (`scan` and `sweep` walk the cheapest first on Linux and macOS); read the list as the part of the host reached before it ran out |
 | `budget_time` | Retryable once the host is less busy | Run again off-peak; archives not yet read give no rows |
 | `section_rows`, `anchor_rows`, `depth`, `dir_truncated` | Terminal | A row, depth or listing cap was reached; rows past it are not listed |
 | `dir_unreadable` | Retryable after a permission fix | Check what the agent account may read (the packaged Linux unit holds `CAP_DAC_READ_SEARCH`, which makes this rare there). On Windows a root that cannot be listed, a root or directory that is itself a reparse point, and a directory the service account cannot list answer it too |
@@ -221,15 +255,15 @@ For `native`, `archive_changed` means a library changed or vanished between bein
 
 ### Where the data goes
 
-- **Instruction result.** Every row is server instruction-result data, with the standard retention policy, served over REST `/api/responses`. Nothing here is a durable server-side table of its own.
-- **Not consumed by** the daily sync, Echo, DEX or metrics: the action runs on demand only. `scan` publishes the cost of its last run as the agent's `yuzu.plugin.component_inventory.*` heartbeat tags (entries walked, rows, milliseconds, roots skipped, links skipped, mounts skipped). `native`, `python` and `node` publish none: `scan` already uses 6 of the 8 keys a plugin may publish, so the fleet cost of the other three is not collected by this plugin.
+- **Instruction result.** Every row of the four on-demand actions is server instruction-result data, with the standard retention policy, served over REST `/api/responses`; `sweep` rows go nowhere yet. Nothing here is a durable server-side table of its own.
+- **Not consumed by** the daily sync, Echo, DEX or metrics: the four on-demand actions run on demand only; nothing calls `sweep` yet. `scan` publishes the cost of its last run as the agent's `yuzu.plugin.component_inventory.*` heartbeat tags (entries walked, rows, milliseconds, roots skipped, links skipped, mounts skipped), and `sweep` publishes the cost of the last cycle that answered as two more (`cycle_entries`, `cycle_ms`). `native`, `python` and `node` publish none: those eight are all the keys a plugin may publish, so the fleet cost of the other three actions is not collected by this plugin.
 - **Sensitivity.** Rows name the archives and libraries installed on the device (`native`: every shared library found under the application roots, which is why it ships off; `python` and `node`: every installed distribution or package, whose names can reveal a customer's internal package names), with their versions, paths and application folder names, which is a detailed software inventory for that device. The root list holds only machine-wide locations and no per-user location is in it; that is a property of the list, not a boundary the scan enforces, so an archive found under a root is read wherever it sits. Names are echoed as they appear on disk (scrubbed for the wire only), and the names of nested libraries can reveal a customer's internal dependency names.
 - **Siblings:** `crossplatform.software.inventory` (packaged applications) and `crossplatform.runtimes.jvm` (installed Java runtimes).
 
 ## Sample output
 
 <!-- BEGIN GENERATED: plugin-doc-gen samples -->
-**Windows** — captured: windows Windows 10.0.26200 x86_64 · bare-metal · 2026-11-24 · interactive user (elevated) (application, vendor and library names in paths, names and anchor columns redacted) · leg-hash 5af5fa87538c
+**Windows** — captured: windows Windows 10.0.26200 x86_64 · bare-metal · 2026-11-27 · elevated administrator (scheduled task) (application, vendor and library names in paths, names and anchor columns redacted) · leg-hash cb6b4ff630c5
 
 ```
 == action=scan
@@ -261,11 +295,27 @@ comp|native|libredacted8|1.2.7391.0|pe|C:/Program Files/App8/libredacted8.dll|25
 comp|native|libredacted9|1.0.79.0|pe|C:/Program Files/App8/libredacted9.dll|225648|1793313018|App8
 comp|native|libredacted10||unreadable|C:/Program Files/App8/libredacted10.dll|5364040|1793313042|App8
 comp|native|libredacted11||unreadable|C:/Program Files/App8/libredacted11.dll|13846880|1788398156|App8
-… 12 of 5001 rows shown
+… 12 of 4993 rows shown
+[result_status] CONSTRAINED / PARTIAL / windows:component_inventory:dir_unreadable
+
+== action=sweep
+status|sweep|supported|-
+status|scan|constrained|windows:component_inventory:dir_unreadable
+status|python|unsupported|windows:planned
+status|node|unsupported|windows:planned
+status|native|constrained|windows:component_inventory:dir_unreadable
+comp|java|jarredacted1|21.0.13|manifest|C:/Program Files/App1/lib/jarredacted1.jar|110123|1792603614|App1
+comp|java|jarredacted1|21.0.12.1|manifest|C:/Program Files/App2/dir1/lib/jarredacted1.jar|110116|1786486512|App2
+comp|java|jarredacted2||unreadable|C:/Program Files/App3/dir2/java/lib/jarredacted2.ear|19101|1768953600|App3
+comp|java|jarredacted3||unreadable|C:/Program Files/App3/dir2/java/lib/jarredacted3.jar|1161454|1768953600|App3
+comp|java|jarredacted4||unreadable|C:/Program Files/App3/dir2/java/lib/jarredacted4.jar|8492458|1768953600|App3
+comp|java|jarredacted5||unreadable|C:/Program Files/App3/dir2/java/lib/jarredacted5.jar|707261|1768953600|App3
+comp|java|jarredacted6|9.4.5.0 - p945-L260121.DE|manifest|C:/Program Files/App3/dir2/java/lib/jarredacted6.jar|8489689|1768953600|App3
+… 12 of 5527 rows shown
 [result_status] CONSTRAINED / PARTIAL / windows:component_inventory:dir_unreadable
 ```
 
-**macOS** — captured: macos macOS 26.6.2 arm64 · bare-metal · 2026-11-22 · euid 501 (application and library names in the native rows and application, scope and package names in the node rows outside npm redacted) · leg-hash 5af5fa87538c
+**macOS** — captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-11-27 · euid 501 (application and library names in the native rows and application, scope and package names in the node rows outside npm redacted) · leg-hash cb6b4ff630c5
 
 ```
 == action=scan
@@ -279,15 +329,15 @@ status|native|constrained|macos:component_inventory:budget_entries
 comp|native|libredacted1|1.0.0|macho|/Applications/App1.app/Contents/Frameworks/libredacted1.dylib|1667840|1794983369|App1.app
 comp|native|libredacted2|7.1.1|macho|/Applications/App1.app/Contents/Frameworks/libredacted2.dylib|3298656|1794983369|App1.app
 comp|native|libredacted1|1.0.0|macho|/Applications/App2.app/Contents/Frameworks/libredacted1.dylib|1667840|1792608728|App2.app
-comp|native|libredacted1|1.0.0|macho|/Applications/App3.app/Contents/Frameworks/libredacted1.dylib|1667840|1795062596|App3.app
-comp|native|libredacted3||unreadable|/Applications/App4.app/Contents/Frameworks/libredacted3.dylib|8679504|1793040832|App4.app
-comp|native|libredacted4||unreadable|/Applications/App4.app/Contents/Frameworks/libredacted4.dylib|717216|1793040832|App4.app
-comp|native|libredacted5||unreadable|/Applications/App4.app/Contents/Frameworks/libredacted5.dylib|22244352|1793040832|App4.app
-comp|native|libredacted6||unreadable|/Applications/App4.app/Contents/Frameworks/libredacted6.dylib|49004576|1793040832|App4.app
-comp|native|libredacted7||unreadable|/Applications/App4.app/Contents/Frameworks/libredacted7.dylib|383520|1793705004|App4.app
-comp|native|libredacted8||unreadable|/Applications/App4.app/Contents/Frameworks/libredacted8.dylib|79632352|1793705004|App4.app
-comp|native|libredacted9||unreadable|/Applications/App4.app/Contents/Frameworks/libredacted9.dylib|865040|1793705004|App4.app
-… 12 of 196 rows shown
+comp|native|libredacted1|1.0.0|macho|/Applications/App3.app/Contents/Frameworks/libredacted1.dylib|1667840|1795579615|App3.app
+comp|native|libredacted3||unreadable|/Applications/App4.app/Contents/Frameworks/libredacted3.dylib|4239440|1794928658|App4.app
+comp|native|libredacted4||unreadable|/Applications/App4.app/Contents/Frameworks/libredacted4.dylib|356768|1794928658|App4.app
+comp|native|libredacted5||unreadable|/Applications/App4.app/Contents/Frameworks/libredacted5.dylib|10562560|1794928658|App4.app
+comp|native|libredacted6||unreadable|/Applications/App4.app/Contents/Frameworks/libredacted6.dylib|22954016|1794928658|App4.app
+comp|native|libredacted7||unreadable|/Applications/App4.app/Contents/Frameworks/libredacted7.dylib|186912|1794928658|App4.app
+comp|native|libredacted8||unreadable|/Applications/App4.app/Contents/Frameworks/libredacted8.dylib|39055504|1794928658|App4.app
+comp|native|libredacted9||unreadable|/Applications/App4.app/Contents/Frameworks/libredacted9.dylib|439152|1794928658|App4.app
+… 12 of 199 rows shown
 [result_status] CONSTRAINED / PARTIAL / macos:component_inventory:budget_entries
 
 == action=python
@@ -310,52 +360,54 @@ comp|node|bin-links|6.0.2|package_json|/opt/homebrew/lib/node_modules/npm/node_m
 comp|node|binary-extensions|3.1.0|package_json|/opt/homebrew/lib/node_modules/npm/node_modules/binary-extensions/package.json|827|1787233796|npm
 … 12 of 166 rows shown
 [result_status] CONSTRAINED / PARTIAL / macos:component_inventory:budget_entries
+
+== action=sweep
+status|sweep|constrained|macos:component_inventory:budget_entries
+status|scan|constrained|macos:component_inventory:budget_entries
+status|python|supported|macos:component_inventory:link_skipped
+status|node|constrained|macos:component_inventory:budget_entries
+status|native|constrained|macos:component_inventory:budget_entries
+comp|java|test||unreadable|/opt/homebrew/Library/Homebrew/test/support/fixtures/test.jar|397|1787153877|Library
+comp|java|concurrent_ruby||unreadable|/opt/homebrew/Library/Homebrew/vendor/bundle/ruby/4.0.0/gems/concurrent-ruby-1.3.8/lib/concurrent-ruby/concurrent/concurrent_ruby.jar|136802|1787153877|Library
+comp|python|PyYAML|6.0.3|metadata|/opt/homebrew/lib/python3.14/site-packages/pyyaml-6.0.3.dist-info/METADATA|2351|1787235380|site-packages
+comp|node|npm|11.19.0|package_json|/opt/homebrew/lib/node_modules/npm/package.json|6597|1787233796|npm
+comp|node|@scope1/pkg1|2.1.323|package_json|/opt/homebrew/lib/node_modules/@scope1/pkg1/package.json|1476|1794573006|@scope1
+comp|node|@scope2/pkg2|0.38.0|package_json|/opt/homebrew/lib/node_modules/@scope2/pkg2/package.json|4363|1787235407|@scope2
+comp|node|@scope3/pkg3|0.153.4|package_json|/opt/homebrew/lib/node_modules/@scope3/pkg3/package.json|1082|1788883177|@scope3
+… 12 of 326 rows shown
+[result_status] CONSTRAINED / PARTIAL / macos:component_inventory:budget_entries
 ```
 
-**Linux** — captured: linux Ubuntu 26.04.1 LTS x86_64 · vm · 2026-11-22 · euid 0 · leg-hash 5af5fa87538c
+**Linux** — captured: linux Ubuntu 26.04.1 LTS x86_64 · vm · 2026-11-27 · euid 65534 · leg-hash cb6b4ff630c5
 
 ```
 == action=scan
-status|scan|supported|linux:component_inventory:link_skipped,linux:component_inventory:version_unreadable
+status|scan|constrained|linux:component_inventory:dir_unreadable
 comp|java|libintl|0.23.2|filename|/usr/share/java/libintl-0.23.2.jar|2594|1763054400|libintl-0.23.2.jar
-comp|java|gradle-wrapper|2.10|manifest|/opt/vcpkg/buildtrees/grpc/src/v1.76.0-c85157dbaa.clean/examples/android/helloworld/gradle/wrapper/gradle-wrapper.jar|53636|1760754624|vcpkg
 comp|java|gradle-wrapper||unreadable|/opt/vcpkg/buildtrees/grpc/src/v1.81.1-f067b41624.clean/examples/android/helloworld/gradle/wrapper/gradle-wrapper.jar|43764|1780610306|vcpkg
-comp|java|gradle-wrapper|2.10|manifest|/opt/vcpkg/buildtrees/grpc/src/v1.76.0-c85157dbaa.clean/src/android/test/interop/gradle/wrapper/gradle-wrapper.jar|53636|1760754624|vcpkg
 comp|java|gradle-wrapper||unreadable|/opt/vcpkg/buildtrees/grpc/src/v1.81.1-f067b41624.clean/src/android/test/interop/gradle/wrapper/gradle-wrapper.jar|43764|1780610306|vcpkg
-[result_status] OK / FULL
+[result_status] CONSTRAINED / PARTIAL / linux:component_inventory:dir_unreadable
 
 == action=native
-status|native|supported|linux:component_inventory:link_skipped,linux:component_inventory:version_unreadable
-comp|native|erl_gl||unreadable|/opt/erlang/OTP-28.5.0.7/lib/wx-2.5.4.1/priv/erl_gl.so|836168|1790067434|erlang
-comp|native|wxe_driver||unreadable|/opt/erlang/OTP-28.5.0.7/lib/wx-2.5.4.1/priv/wxe_driver.so|5924744|1790067434|erlang
-comp|native|_elementpath.cpython-314-x86_64-linux-gnu||unreadable|/opt/gcovr-venv/lib/python3.14/site-packages/lxml/_elementpath.cpython-314-x86_64-linux-gnu.so|209128|1791929246|gcovr-venv
-comp|native|builder.cpython-314-x86_64-linux-gnu||unreadable|/opt/gcovr-venv/lib/python3.14/site-packages/lxml/builder.cpython-314-x86_64-linux-gnu.so|120912|1791929246|gcovr-venv
-comp|native|etree.cpython-314-x86_64-linux-gnu||unreadable|/opt/gcovr-venv/lib/python3.14/site-packages/lxml/etree.cpython-314-x86_64-linux-gnu.so|5256080|1791929246|gcovr-venv
-comp|native|objectify.cpython-314-x86_64-linux-gnu||unreadable|/opt/gcovr-venv/lib/python3.14/site-packages/lxml/objectify.cpython-314-x86_64-linux-gnu.so|2916792|1791929246|gcovr-venv
-comp|native|sax.cpython-314-x86_64-linux-gnu||unreadable|/opt/gcovr-venv/lib/python3.14/site-packages/lxml/sax.cpython-314-x86_64-linux-gnu.so|182128|1791929246|gcovr-venv
-comp|native|_speedups.cpython-314-x86_64-linux-gnu||unreadable|/opt/gcovr-venv/lib/python3.14/site-packages/markupsafe/_speedups.cpython-314-x86_64-linux-gnu.so|44168|1791929246|gcovr-venv
-comp|native|_yaml.cpython-314-x86_64-linux-gnu||unreadable|/opt/gcovr-venv/lib/python3.14/site-packages/yaml/_yaml.cpython-314-x86_64-linux-gnu.so|2620168|1791929245|gcovr-venv
-comp|native|asn1rt_nif||unreadable|/opt/erlang/OTP-28.5.0.7/lib/asn1-5.4.3.1/priv/lib/asn1rt_nif.so|66376|1790067434|erlang
-comp|native|crypto||unreadable|/opt/erlang/OTP-28.5.0.7/lib/crypto-5.8.3.3/priv/lib/crypto.so|448152|1790067435|erlang
-… 12 of 19 rows shown
-[result_status] OK / FULL
+status|native|constrained|linux:component_inventory:dir_unreadable
+comp|native|asn1rt_nif||unreadable|/usr/local/lib/erlang/lib/asn1-5.4.3/priv/lib/asn1rt_nif.so|63944|1795710337|erlang
+comp|native|crypto||unreadable|/usr/local/lib/erlang/lib/crypto-5.8.3/priv/lib/crypto.so|468496|1795710337|erlang
+comp|native|crypto_callback||unreadable|/usr/local/lib/erlang/lib/crypto-5.8.3/priv/lib/crypto_callback.so|23136|1795710337|erlang
+comp|native|otp_test_engine||unreadable|/usr/local/lib/erlang/lib/crypto-5.8.3/priv/lib/otp_test_engine.so|46376|1795710337|erlang
+comp|native|megaco_flex_scanner_drv||unreadable|/usr/local/lib/erlang/lib/megaco-4.8.3/priv/lib/megaco_flex_scanner_drv.so|315464|1795710338|erlang
+comp|native|megaco_flex_scanner_drv_mt||unreadable|/usr/local/lib/erlang/lib/megaco-4.8.3/priv/lib/megaco_flex_scanner_drv_mt.so|296272|1795710338|erlang
+comp|native|dyntrace||unreadable|/usr/local/lib/erlang/lib/runtime_tools-2.3.1/priv/lib/dyntrace.so|20784|1795710336|erlang
+comp|native|trace_file_drv||unreadable|/usr/local/lib/erlang/lib/runtime_tools-2.3.1/priv/lib/trace_file_drv.so|36336|1795710336|erlang
+comp|native|trace_ip_drv||unreadable|/usr/local/lib/erlang/lib/runtime_tools-2.3.1/priv/lib/trace_ip_drv.so|40016|1795710336|erlang
+[result_status] CONSTRAINED / PARTIAL / linux:component_inventory:dir_unreadable
 
 == action=python
-status|python|constrained|linux:component_inventory:depth
-comp|python|meson|1.12.1|metadata|/usr/local/lib/python3.14/dist-packages/meson-1.12.1.dist-info/METADATA|1732|1791900866|dist-packages
-comp|python|colorlog|6.10.1|metadata|/opt/gcovr-venv/lib/python3.14/site-packages/colorlog-6.10.1.dist-info/METADATA|11202|1791929246|gcovr-venv
-comp|python|gcovr|8.6|metadata|/opt/gcovr-venv/lib/python3.14/site-packages/gcovr-8.6.dist-info/METADATA|12158|1791929246|gcovr-venv
-comp|python|Jinja2|3.1.6|metadata|/opt/gcovr-venv/lib/python3.14/site-packages/jinja2-3.1.6.dist-info/METADATA|2871|1791929246|gcovr-venv
-comp|python|lxml|6.1.0|metadata|/opt/gcovr-venv/lib/python3.14/site-packages/lxml-6.1.0.dist-info/METADATA|3953|1791929246|gcovr-venv
-comp|python|MarkupSafe|3.0.3|metadata|/opt/gcovr-venv/lib/python3.14/site-packages/markupsafe-3.0.3.dist-info/METADATA|2690|1791929246|gcovr-venv
-comp|python|meson|1.12.0|metadata|/opt/gcovr-venv/lib/python3.14/site-packages/meson-1.12.0.dist-info/METADATA|1732|1791929245|gcovr-venv
-comp|python|pip|25.1.1|metadata|/opt/gcovr-venv/lib/python3.14/site-packages/pip-25.1.1.dist-info/METADATA|3649|1791929243|gcovr-venv
-comp|python|Pygments|2.20.0|metadata|/opt/gcovr-venv/lib/python3.14/site-packages/pygments-2.20.0.dist-info/METADATA|2476|1791929245|gcovr-venv
-comp|python|PyYAML|6.0.3|metadata|/opt/gcovr-venv/lib/python3.14/site-packages/pyyaml-6.0.3.dist-info/METADATA|2351|1791929245|gcovr-venv
-[result_status] CONSTRAINED / PARTIAL / linux:component_inventory:depth
+status|python|constrained|linux:component_inventory:dir_unreadable
+comp|python|meson|1.12.1|metadata|/usr/local/lib/python3.14/dist-packages/meson-1.12.1.dist-info/METADATA|1732|1795710226|dist-packages
+[result_status] CONSTRAINED / PARTIAL / linux:component_inventory:dir_unreadable
 
 == action=node
-status|node|supported|linux:component_inventory:link_skipped
+status|node|constrained|linux:component_inventory:dir_unreadable
 comp|node|corepack|0.34.6|package_json|/usr/local/lib/node_modules/corepack/package.json|2897|1769666419|corepack
 comp|node|npm|10.8.2|package_json|/usr/local/lib/node_modules/npm/package.json|6609|1774310434|npm
 comp|node|abbrev|2.0.0|package_json|/usr/local/lib/node_modules/npm/node_modules/abbrev/package.json|1002|1774310434|npm
@@ -368,24 +420,40 @@ comp|node|archy|1.0.0|package_json|/usr/local/lib/node_modules/npm/node_modules/
 comp|node|balanced-match|1.0.2|package_json|/usr/local/lib/node_modules/npm/node_modules/balanced-match/package.json|1069|1774310434|npm
 comp|node|bin-links|4.0.4|package_json|/usr/local/lib/node_modules/npm/node_modules/bin-links/package.json|1379|1774310434|npm
 … 12 of 204 rows shown
-[result_status] OK / FULL
+[result_status] CONSTRAINED / PARTIAL / linux:component_inventory:dir_unreadable
+
+== action=sweep
+status|sweep|supported|-
+status|scan|constrained|linux:component_inventory:dir_unreadable
+status|python|constrained|linux:component_inventory:dir_unreadable
+status|node|constrained|linux:component_inventory:dir_unreadable
+status|native|constrained|linux:component_inventory:dir_unreadable
+comp|java|libintl|0.23.2|filename|/usr/share/java/libintl-0.23.2.jar|2594|1763054400|libintl-0.23.2.jar
+comp|java|gradle-wrapper||unreadable|/opt/vcpkg/buildtrees/grpc/src/v1.81.1-f067b41624.clean/examples/android/helloworld/gradle/wrapper/gradle-wrapper.jar|43764|1780610306|vcpkg
+comp|java|gradle-wrapper||unreadable|/opt/vcpkg/buildtrees/grpc/src/v1.81.1-f067b41624.clean/src/android/test/interop/gradle/wrapper/gradle-wrapper.jar|43764|1780610306|vcpkg
+comp|python|meson|1.12.1|metadata|/usr/local/lib/python3.14/dist-packages/meson-1.12.1.dist-info/METADATA|1732|1795710226|dist-packages
+comp|node|corepack|0.34.6|package_json|/usr/local/lib/node_modules/corepack/package.json|2897|1769666419|corepack
+comp|node|npm|10.8.2|package_json|/usr/local/lib/node_modules/npm/package.json|6609|1774310434|npm
+comp|node|abbrev|2.0.0|package_json|/usr/local/lib/node_modules/npm/node_modules/abbrev/package.json|1002|1774310434|npm
+… 12 of 221 rows shown
+[result_status] CONSTRAINED / PARTIAL / linux:component_inventory:dir_unreadable
 ```
 <!-- END GENERATED -->
 
 ## Caveats and known gaps
 
 1. **Machine roots only.** The roots are fixed (`scan`: six on Linux, four on macOS and two on Windows; `native`: two on Linux, three on macOS and two on Windows; `python` and `node`: see the table above, and no Windows roots): a file in a per-user location, a home directory or a custom prefix is not looked for. `native` also leaves out what the package manager owns: on Linux `/usr/lib` and the other system trees are not roots, so a distribution package's libraries are never listed (use `crossplatform.software.inventory`), and on macOS the Homebrew Cellar trees are counted and named by `package_tree_skipped`, not entered; a library copied under `/opt` or `/usr/local/lib` by hand is read. macOS frameworks ship an extension-less binary (`Foo.framework/Versions/A/Foo`) that the `.dylib` rule does not see, so frameworks are not listed.
-2. **The Windows leg of `scan` and `native` is declared supported on the measured scope only, and `python` and `node` have no Windows leg yet (they answer `windows:planned`, tracked in #8440).** The scope measured is one host, Windows 11 build 26200, in an elevated administrator session (`docs/samples/windows.txt`, 5,539 lines, application and library names redacted); nothing was measured as a standard user or as the intended service account. On that host `scan` answered `constrained` with `windows:component_inventory:dir_unreadable`, because one system directory whose access list excludes Administrators (`Windows Defender Advanced Threat Protection/Classification/Configuration` under Program Files) was refused with `STATUS_ACCESS_DENIED`, and `native` returned exactly 5,000 rows, the row limit (the status row carries only the first cause the walk recorded, so the sample shows no row-limit token). Both are the documented behaviour, not defects: either action may answer `constrained` on a host with a refused directory or at the row cap, and the rows read are still reported. How that refusal is classified is tracked in #8739. Known limits: `WindowsApps` under each root is not entered by either action, so the Store packages are not listed (use the package inventory for them); a file the OS stores behind a reparse point is counted as a link and not read; only fixed local drives are walked; a directory or file name that a Win32 path cannot spell (a segment ending in `.` or a space) reads as unreadable or changed, never as absent; and the open, listing and read calls carry no deadline of their own, so the 45 second budget is checked between directories and files and a dead fixed volume can park one call, as it can for the `runtimes` plugin's read of the same primitive. The Windows leg shares `agents/shared/win_no_reparse_open.hpp` with the `runtimes` plugin; it duplicates part of the filesystem layer the on-demand file search plans for Windows, by owner ruling, and is written as a thin binding so that layer can adopt or replace it. That capture predates the `IMAGE_FILE_DLL` filter. Run again on the same host on 2026-11-26 with the filter, `native` answered 4,992 rows, 4,159 of them with a `pe` version, and still `constrained` with `dir_unreadable`; of 10,138 `.dll` files under the two trees 14 were not marked as DLLs (.NET programs and test hosts among them), and none of those was listed.
-3. **Completeness is bounded, not guaranteed.** A scan that reaches a bound answers `constrained` and returns what it reached; one blocked read inside a directory listing or file read is not interrupted by the 45 second budget. The 400,000-entry budget is shared by every root, so the roots are walked cheapest first (on macOS `/Applications`, whose app bundles hold many entries, is last): a host whose first roots exhaust it answers `constrained` with `budget_entries` and the later roots are not walked. `native` has the same budget, so on a macOS host whose `/Applications` holds very large bundles it can answer `constrained` with `budget_entries` before `/usr/local` and `/opt/homebrew` are reached (seen on a development Mac, and it returned the libraries reached first). On Windows `native` can reach the 5,000-row cap (`section_rows`) or the 3,000-row cap for one first-level folder under a root (`anchor_rows`; a Visual Studio or .NET tree can hold thousands of `.dll` files): the rows returned are the ones the name-sorted walk reached first, so the list is partial, and on the one host measured one run returned 5,000 rows; how often either cap is reached across hosts is not measured. The network-mount guard is a snapshot of a deny-list: a mount that appears after the table was read, a stacked filesystem over a dead mount or a network filesystem type not on the list is not seen. Files that match by name but are not libraries count toward the row caps, so a capped run can return fewer rows than the cap.
+2. **The Windows leg of `scan` and `native` is declared supported on the measured scope only, and `python` and `node` have no Windows leg yet (they answer `windows:planned`, tracked in #8440).** The scope measured is one host, Windows 11 build 26200, in an elevated administrator session (`docs/samples/windows.txt`, 11,061 lines, application and library names redacted); nothing was measured as a standard user or as the intended service account. On that host `scan` answered `constrained` with `windows:component_inventory:dir_unreadable`, because one system directory whose access list excludes Administrators (`Windows Defender Advanced Threat Protection/Classification/Configuration` under Program Files) was refused with `STATUS_ACCESS_DENIED`; an earlier capture, taken before the `IMAGE_FILE_DLL` filter, returned exactly 5,000 `native` rows, the row limit (the status row carries only the first cause the walk recorded, so it showed no row-limit token). Both are the documented behaviour, not defects: either action may answer `constrained` on a host with a refused directory or at the row cap, and the rows read are still reported. How that refusal is classified is tracked in #8739. Known limits: `WindowsApps` under each root is not entered by either action, so the Store packages are not listed (use the package inventory for them); a file the OS stores behind a reparse point is counted as a link and not read; only fixed local drives are walked; a directory or file name that a Win32 path cannot spell (a segment ending in `.` or a space) reads as unreadable or changed, never as absent; and the open, listing and read calls carry no deadline of their own, so the 45 second budget is checked between directories and files and a dead fixed volume can park one call, as it can for the `runtimes` plugin's read of the same primitive. The Windows leg shares `agents/shared/win_no_reparse_open.hpp` with the `runtimes` plugin; it duplicates part of the filesystem layer the on-demand file search plans for Windows, by owner ruling, and is written as a thin binding so that layer can adopt or replace it. The committed sample, taken with the filter on 2026-11-27, has 4,992 `native` rows. In an earlier run on the same host on 2026-11-26 with the filter, `native` answered 4,992 rows, 4,159 of them with a `pe` version, and still `constrained` with `dir_unreadable`; of 10,138 `.dll` files under the two trees 14 were not marked as DLLs (.NET programs and test hosts among them), and none of those was listed.
+3. **Completeness is bounded, not guaranteed.** A scan that reaches a bound answers `constrained` and returns what it reached; one blocked read inside a directory listing or file read is not interrupted by the 45 second budget. `sweep` has one budget for four kinds, so a large host can answer partial for several kinds at once (`budget_entries` or `budget_time` on the `sweep` row); it walks the roots of all kinds in one order, so the rows of a kind can come in another order than from its own action, and which rows survive a row cap can differ. The 400,000-entry budget is shared by every root, so the roots are walked cheapest first (on macOS `/Applications`, whose app bundles hold many entries, is last): a host whose first roots exhaust it answers `constrained` with `budget_entries` and the later roots are not walked. `native` has the same budget, so on a macOS host whose `/Applications` holds very large bundles it can answer `constrained` with `budget_entries` before `/usr/local` and `/opt/homebrew` are reached (seen on a development Mac, and it returned the libraries reached first). On Windows `native` can reach the 5,000-row cap (`section_rows`) or the 3,000-row cap for one first-level folder under a root (`anchor_rows`; a Visual Studio or .NET tree can hold thousands of `.dll` files): the rows returned are the ones the name-sorted walk reached first, so the list is partial, and on the one host measured one run returned 5,000 rows; how often either cap is reached across hosts is not measured. The network-mount guard is a snapshot of a deny-list: a mount that appears after the table was read, a stacked filesystem over a dead mount or a network filesystem type not on the list is not seen. Files that match by name but are not libraries count toward the row caps, so a capped run can return fewer rows than the cap.
 4. **Names are parsed, not proven; nested libraries are listed, not read.** Only `BOOT-INF/lib/`, `WEB-INF/lib/` and `lib/` entries ending `.jar` are listed, from the central directory; their version comes from the entry name alone, so a nested library with an unversioned name reads `unreadable`, and a qualifier word the parser does not know reads as a classifier (nested `guava-31.1-jre.jar` reads `31.1`). An outer archive with no `pom.properties` or manifest takes the file name's word too. A pre-release or build qualifier (`alpha`, `beta`, `rc`, `m`, `ea`, `preview`, `snapshot`, digits and dots) stays in the version. An OSGi-style name (`name_1.2.3...`) keeps everything after the `_` as its version, a classifier word included (`bundle_1.2.3-sources.jar` reads `1.2.3-sources`). Separately, a sole `pom.properties` is trusted: an archive that has no pom of its own but bundles exactly one dependency's reads that dependency's version, marked `pom`, when its file name has no version (`app.jar`, `ROOT.war`); a name that carries a version keeps it (`myapp-2.0.jar` is not affected) unless the archive's value sits in the name; with two or more poms the name rule applies. For `native` the name and version are header and file-name facts, not proof of what the code is: a SONAME or install name is only as honest as whoever built the library; a file named like a library but of another format (a script, a linker script, a thin object) gives no row, while a position-independent executable named `.so` is listed; and in a universal Mach-O file only the first readable dynamic-library slice is used, the other slices are not compared. `native` depends on the shared binary header readers and cannot ship before the change that adds them.
-5. **Not collected yet; `native` ships off; no customer opt-out.** The daily report does not carry these rows, for any of the four actions. `python` and `node` ship enabled and are operator-dispatched only. The server seeds `component_inventory.native` switched off at boot and refuses it until an operator enables it (`PUT /api/v1/plugin-config/component_inventory/kill-switch` with `action`); `scan` is unaffected and a restart never overwrites an operator's own setting. `native` publishes no cost counters, so the fleet-wide cost evidence wanted before it is ever on by default is not collected by this plugin. The permanent customer opt-out of ADR-0028 Decisions 2 and 8 is still open (#7737).
+5. **Not collected yet; `native` ships off; no customer opt-out.** The daily report does not carry these rows, for any action. `python` and `node` ship enabled and are operator-dispatched only. The server seeds `component_inventory.native` switched off at boot and refuses it until an operator enables it (`PUT /api/v1/plugin-config/component_inventory/kill-switch` with `action`); `scan` is unaffected and a restart never overwrites an operator's own setting. `native` publishes no cost counters, so the fleet-wide cost evidence wanted before it is ever on by default is not collected by this plugin. The permanent customer opt-out of ADR-0028 Decisions 2 and 8 is still open (#7737). Nothing calls `sweep` yet; the enablement catalogue lists it as a unit, and enforcement of that state on the endpoint is not delivered (ADR-3006).
 
 ## Source and tests
 
 <!-- BEGIN GENERATED: plugin-doc-gen source -->
-- Plugin: `agents/plugins/component_inventory/src/component_fs_posix.cpp` · `agents/plugins/component_inventory/src/component_fs_win.cpp` · `agents/plugins/component_inventory/src/component_inventory_plugin.cpp` · `agents/plugins/component_inventory/src/component_java_parsers.hpp` · `agents/plugins/component_inventory/src/component_legs.hpp` · `agents/plugins/component_inventory/src/component_legs_win.hpp` · `agents/plugins/component_inventory/src/component_native_parsers.hpp` · `agents/plugins/component_inventory/src/component_native_scan.hpp` · `agents/plugins/component_inventory/src/component_node_parsers.hpp` · `agents/plugins/component_inventory/src/component_pkg_scan.hpp` · `agents/plugins/component_inventory/src/component_python_parsers.hpp` · `agents/plugins/component_inventory/src/component_scan.hpp` · `agents/plugins/component_inventory/src/component_walk.hpp`
+- Plugin: `agents/plugins/component_inventory/src/component_fs_posix.cpp` · `agents/plugins/component_inventory/src/component_fs_win.cpp` · `agents/plugins/component_inventory/src/component_inventory_plugin.cpp` · `agents/plugins/component_inventory/src/component_java_parsers.hpp` · `agents/plugins/component_inventory/src/component_legs.hpp` · `agents/plugins/component_inventory/src/component_legs_win.hpp` · `agents/plugins/component_inventory/src/component_native_parsers.hpp` · `agents/plugins/component_inventory/src/component_native_scan.hpp` · `agents/plugins/component_inventory/src/component_node_parsers.hpp` · `agents/plugins/component_inventory/src/component_pkg_scan.hpp` · `agents/plugins/component_inventory/src/component_python_parsers.hpp` · `agents/plugins/component_inventory/src/component_scan.hpp` · `agents/plugins/component_inventory/src/component_sweep.hpp` · `agents/plugins/component_inventory/src/component_walk.hpp`
 - Definitions: `content/definitions/component_inventory.yaml`
-- Capability rows: `server/core/src/capability_decls/plugin_action_catalogue_component_inventory.hpp`
+- Capability rows: `server/core/src/capability_decls/core_dispatch_capabilities.hpp` · `server/core/src/capability_decls/plugin_action_catalogue_component_inventory.hpp`
 - Tests: `tests/test_component_inventory_definition.py` · `tests/unit/test_component_inventory_local_dispatcher.cpp`
 - Privilege row: `docs/agent-privilege-model.md`
 <!-- END GENERATED -->

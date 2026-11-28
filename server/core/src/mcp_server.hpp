@@ -11,6 +11,7 @@
 #include "audit_store.hpp"
 #include "auth_routes.hpp" // #4037: ListReadGate — get_guardian_status's require_list_read confinement seam
 #include "authz_gates.hpp" // #3290 Phase 2: authz::FleetReadGate — query_installed_software's real confinement seam
+#include "guardian_push_intent.hpp" // #5718: PushIntentFn -- GuardianPushFn's fourth parameter
 #include "mcp_tool_deps.hpp" // ToolDeps: provider closures a registry handler may reach
 #include "authz_model.hpp" // #1788: VisibleSet — MCP dispatch confinement (in_scope/filter_to_scope)
 #include "ca_routes.hpp" // IssueCodeSigningFn/CodeSigningIssuance (free at yuzu::server scope, unlike
@@ -748,7 +749,13 @@ public:
     /// own null-callback contract: `push_guardian_rules` degrades to ack-only
     /// with `agents:0` rather than failing (dispatch isn't wired — production
     /// always wires this; the unwired path is a test-only affordance).
-    using GuardianPushFn = std::function<int(const std::string& scope, bool full_sync)>;
+    /// The fourth parameter is the #5718 push-intent hook described on
+    /// `RestApiV1::GuardianPushFn`: called once with the resolved target list before the first
+    /// send, and a false return makes the fan-out send nothing and return
+    /// `guardian::kPushAuditRefused`.
+    using GuardianPushFn = std::function<int(const std::string& scope, bool full_sync,
+                                             bool emit_verdicts,
+                                             const guardian::PushIntentFn& on_intent)>;
     void set_guardian_push_fn(GuardianPushFn fn) { guardian_push_fn_ = std::move(fn); }
 
     /// The fleet "Sync now" run behind `sync_hardware_software` - the SAME instance

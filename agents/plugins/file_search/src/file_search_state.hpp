@@ -1,7 +1,7 @@
 /**
  * file_search_state.hpp -- the in-memory state of the on-demand file search: which volumes an abandoned
- * worker is still blocked in, and how many times one cursor has stalled. Pure: STL only; nothing durable
- * lives here, nothing is serialised and no clock is read.
+ * worker is still blocked in, how many times one cursor has stalled, and which device load signals were busy at
+ * the last judgement. Pure: STL only; nothing durable lives here, nothing is serialised and no clock is read.
  *
  * THE AGENT KEEPS NO STATE ACROSS A RESTART. An agent restart forgets both tables: a volume that is still
  * dead costs the next slice one more timeout and one more abandoned worker, and a stall count starts at
@@ -28,13 +28,20 @@
  * same query, which reaches the same lineage, never inherits a dead search's verdict. `unstable` is
  * re-derived from the cursor's generation on every slice, so forgetting it loses nothing.
  *
+ * LOAD LATCHES. The signals a slice's load check last judged busy (file_search_load.hpp), so the next slice,
+ * of any search, keeps their clear limits. In memory only and with no age: a restart forgets them, and a slice
+ * whose worker ran with no load check drops them. A slice that starts no worker, or whose worker returned no
+ * result, leaves them unchanged.
+ *
  * THREADS. Nothing here is synchronised: a SearchState is touched only by the pool thread that holds the
- * process-wide slot (file_search_driver.hpp), never by a worker.
+ * process-wide slot (file_search_driver.hpp), never by a worker (the load latches go to the worker and back by
+ * value).
  */
 #pragma once
 
 #include <file_search_cursor.hpp>
 #include <file_search_governor.hpp>
+#include <file_search_load.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -143,7 +150,11 @@ public:
 
     [[nodiscard]] std::size_t lineage_count() const noexcept { return lineages_.size(); }
 
+    [[nodiscard]] fsr::LoadSignals load_latched() const noexcept { return load_latched_; }
+    void set_load_latched(fsr::LoadSignals latched) noexcept { load_latched_ = latched; }
+
 private:
+    fsr::LoadSignals load_latched_{0};
     std::vector<Abandoned> abandoned_;
     std::vector<std::pair<Lineage, fsr::GovernorState>> lineages_; // oldest first
 };

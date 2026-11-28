@@ -319,6 +319,7 @@ agent_test_exe = executable(
     'unit/test_net_quality_sampler.cpp',
     'unit/test_dex_linux_proc.cpp',
     'unit/test_dex_macos_perf.cpp',
+    'unit/test_device_load_read.cpp',        # agent core device load reading: test seam, per-signal containment, real read, sysfs battery leg (Linux)
     'unit/test_dex_linux_journal.cpp',
     'unit/test_session_log_fingerprint.cpp', # #8159: session id never logged raw
     'unit/test_dex_linux_kmsg.cpp',
@@ -343,6 +344,7 @@ agent_test_exe = executable(
     'unit/test_spark_key_rule_index.cpp',
     'unit/test_spark_mechanism.cpp',
     'unit/test_guardian_spark_bridge.cpp',
+    'unit/test_guardian_spark_pairs_crosscheck.cpp', # #5718: kKnownGuardPairs (server/core/src/guardian_spark_pairs.hpp) == the pairs the agent's Spark-bridge parser accepts
     'unit/test_guardian_spark_backend.cpp',
     'unit/test_guardian_emit_decider.cpp',
     'unit/test_guardian_rule_eval.cpp',
@@ -718,6 +720,7 @@ agent_test_exe = executable(
     'unit/test_file_search_query.cpp',           # file search core: leaf-name pattern + query hash (agents/shared/file_search_query.hpp), portable
     'unit/test_file_search_coverage.cpp',        # file search core: coverage envelope rows (agents/shared/file_search_coverage.hpp), portable
     'unit/test_file_search_governor.cpp',        # file search core: slice governor with injected clock and sleep (agents/shared/file_search_governor.hpp), portable
+    'unit/test_file_search_load.cpp',            # file search core: device load limits, judgement and tracker (agents/shared/file_search_load.hpp), pure
     'unit/test_file_search_resume_contract.cpp', # file search core: walk_ordered + cursor transitions + governor + coverage composed over MemTree (the resume contract), portable
     'unit/test_file_search_volumes.cpp',         # file search plugin: volume plan, units and refused rows, fsv1 cursor and its transition rule (agents/plugins/file_search/src), portable
     'unit/test_file_search_driver.cpp',          # file search plugin: request parsing, in-memory state and the one-slice driver over fakes (MemTree, fake clock, fake runner), portable
@@ -729,6 +732,7 @@ agent_test_exe = executable(
     'unit/test_component_scan.cpp',              # component_inventory: portable scan over an in-memory tree and a fake clock, archives built as bytes; one POSIX-only case through the real leg
     'unit/test_component_native_scan.cpp',       # component_inventory: native-library scan over an in-memory tree and a fake clock; one POSIX-only case through the real leg and parsers (SAM-22)
     'unit/test_component_pkg_scan.cpp',          # component_inventory: Python and Node scans over an in-memory tree and a fake clock (SAM-49)
+    'unit/test_component_sweep.cpp',             # component_inventory: the shared walk and the sweep action over an in-memory tree and a fake clock
     'unit/test_component_fs_posix.cpp',          # component_inventory: POSIX filesystem leg (body POSIX-only)
     'unit/test_component_fs_win.cpp',            # SAM-49: Windows filesystem leg (reparse refusal, read_at, unchanged) over a salted real tree; root planning portable
     'unit/test_component_inventory_local_dispatcher.cpp',  # component_inventory: real plugin via LocalDispatcher, unguarded on every OS (scan and native are dispatched on Windows only, as a hidden host-walk entry)
@@ -1335,9 +1339,9 @@ foreach shard, spec : agent_shard_specs
 endforeach
 
 # The component_inventory dispatcher's Windows host walk (SAM-49). The case dispatches the real plugin's
-# `scan` and `native` over this host's own Program Files; each walk ends only at the plugin's own
-# budget (WalkLimits: 400,000 entries, 45 s), so two walks bound the case at about 90 s, under 50% of
-# this entry's 240 s (docs/testing/unit-test-conventions.md "Budget rule"). No shard has that room (A
+# `scan`, `native` and `sweep` over this host's own Program Files; each walk ends only at the plugin's own
+# budget (400,000 entries, 45 s), so three walks bound the case at about 135 s, under 50% of this
+# entry's 300 s (docs/testing/unit-test-conventions.md "Budget rule"). No shard has that room (A
 # measures 98-102 s on the Windows MSVC debug leg, above), so the case is hidden from every shard by
 # its [.] tag and runs here alone. Windows only: the case does not exist elsewhere. No
 # --allow-running-no-tests, so a renamed tag fails loudly, as on 'agent tsan-heavy checkpoints'.
@@ -1347,7 +1351,7 @@ if host_machine.system() == 'windows'
     agent_test_exe,
     args: ['[component_inventory_host_walk]', '--durations=yes'],
     suite: 'agent',
-    timeout: 240,
+    timeout: 300,
     depends: agent_shard_deps,
   )
 endif
@@ -3891,6 +3895,16 @@ test('agent installer plugin coverage lint',
   timeout: 30,
 )
 
+# The Windows deploy_dlls target depends on every plugin library, so it never
+# copies a plugin DLL the linker still holds open (#8926). Every plugin the
+# root meson.build builds must append its library to yuzu_plugin_libs.
+test('deploy_dlls plugin depends lint',
+  _python3_test,
+  args: [files('test_deploy_dlls_plugin_depends_lint.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
 # The Windows agent payloads (zip and installer) ship the Visual C++ runtime
 # app-local, and release.yml checks every shipped binary's DLL imports against
 # each payload before ISCC runs. Behavioural over synthetic PE images (stdlib),
@@ -5515,9 +5529,13 @@ test('guardian heartbeat generation wiring lexical gate (#5513)',
 # (test_guardian_reconcile_flow.cpp); the wiring lives inside ServerImpl, which no unit test
 # constructs. Carries its own in-memory mutation self-test. No build required. Suite 'docs', like the
 # gateway-upstream gate above: assert-suite-cover.py has no bare 'server' entry for no-build gates.
-# Run as two halves (LEXICAL_GATE_PART) so each stays inside the 30 s budget on the slowest CI
-# host: 'heavy' is the sweep over every server.cpp wiring mutation (about 11 s of the 17 s),
-# 'light' is everything else. A new test method defaults to 'light'.
+# Run as three parts (LEXICAL_GATE_PART) so each stays under 50% of the 30 s budget on the slowest CI
+# host (docs/testing/unit-test-conventions.md budget rule): 'heavy' and 'heavy2' are the two halves of
+# the sweep over every server.cpp wiring mutation (about 8 s each of 16 s), 'light' is everything else
+# (about 7 s). The file's _PART_TESTS table assigns every test method to exactly one part and fails
+# every part when a test is in none, so a new test method must be added to the table by hand.
+# test_meson_blocks_match_the_parts (light) also fails when a block below names a part that is not a
+# table key, or a table key has no block here, so a mistyped LEXICAL_GATE_PART cannot drop a part from CI.
 test('guardian reconcile wiring lexical gate (#5513)',
   _python3_test,
   args: [files('test_guardian_reconcile_wiring_lexical.py')],
@@ -5529,6 +5547,13 @@ test('guardian reconcile wiring lexical gate, server.cpp mutations (#5513)',
   _python3_test,
   args: [files('test_guardian_reconcile_wiring_lexical.py')],
   env: {'LEXICAL_GATE_PART': 'heavy'},
+  suite: 'docs',
+  timeout: 30,
+)
+test('guardian reconcile wiring lexical gate, server.cpp mutations part 2 (#5513)',
+  _python3_test,
+  args: [files('test_guardian_reconcile_wiring_lexical.py')],
+  env: {'LEXICAL_GATE_PART': 'heavy2'},
   suite: 'docs',
   timeout: 30,
 )

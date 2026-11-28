@@ -1,6 +1,7 @@
 /**
  * file_search_governor.hpp -- the slice governor of the on-demand file search: a duty-cycle pacer with
- * an adaptive listing back-off, an injected clock and sleep, plus the pure stall/restart bookkeeping.
+ * an adaptive listing back-off and the device load check's slow-down, an injected clock and sleep, plus the
+ * pure stall/restart bookkeeping.
  * STL only; no real clock, sleep, thread, lock or I/O lives here.
  *
  * pace() is called before each directory listing and from the visit callback before each entry.
@@ -31,8 +32,18 @@
  * than a quantum); a run of slow listings doubles it up to max_backoff_pause. On seek-bound media
  * with a cold cache that could hold a search well under half duty. Reasoned, not measured.
  *
+ * Device load (file_search_load.hpp). Given a LoadTracker that has a reader, pace() takes one load reading per
+ * load.interval of the clock, before the quantum test, and never at or after the deadline. A reading can be
+ * slow, so pace() reads the clock again after it: the work, the room left and the nap are all taken from the
+ * time AFTER the reading (the reading's own time counts as work), and a reading that carries the clock to the
+ * deadline is followed by no sleep. While the device is busy every nap adds the longer of load.busy_pause and
+ * the back-off, under the same two rules: never more than half of what is left, never to the deadline.
+ * yield_due() turns true after load.yield_after busy readings in a row; the caller ends the slice.
+ * With no tracker, or one with no reader, pace() is unchanged, call for call.
+ *
  * State is per slice: a slice builds a new governor, so the ring and the back-off start empty each
- * time and nothing is carried in a cursor. Nothing is reported: no row, tag or log field carries it.
+ * time and nothing is carried in a cursor (the load latches are the tracker's, carried by its owner). The
+ * governor reports nothing: no row, tag or log field carries the ring or the back-off.
  *
  * GovernorState is plain data on purpose: nothing here stores it. The restart count needs no
  * store: record_slice takes it from the cursor (Cursor::generation), so a replayed slice counts
@@ -44,6 +55,8 @@
  * record_failed_slice.
  */
 #pragma once
+
+#include "file_search_load.hpp"
 
 #include <algorithm>
 #include <array>
@@ -71,6 +84,7 @@ struct GovernorLimits {
     unsigned slow_list_ratio{4};
     std::chrono::milliseconds slow_list_hard{250};
     std::chrono::milliseconds max_backoff_pause{1'000};
+    LoadLimits load{}; // the device load check; it acts only when the pacer is given a tracker with a reader
 };
 
 // The longest slice valid() accepts (one hour). The governor clamps any slice to [0, kMaxSlice], so
@@ -82,14 +96,16 @@ inline constexpr std::size_t kLatencyRing = 8;
 
 // A zero max_stalls or max_restarts is refused, not read as 1: record_slice would otherwise turn the
 // very first slice into a stall or a restart verdict. The back-off fields are refused when they could
-// never act (a hard bound past the slice, a cap below one quantum) or could overflow a compare.
+// never act (a hard bound past the slice, a cap below one quantum) or could overflow a compare; the load
+// durations when they do not fit in a slice.
 [[nodiscard]] inline bool valid(const GovernorLimits& l) noexcept {
     return l.slice.count() > 0 && l.slice <= kMaxSlice && l.work_quantum.count() > 0 &&
            l.work_quantum <= l.slice && l.duty_percent >= 1 && l.duty_percent <= 100 &&
            l.max_stalls >= 1 && l.max_restarts >= 1 && l.slow_list_floor.count() > 0 &&
            l.slow_list_hard >= l.slow_list_floor && l.slow_list_hard <= l.slice &&
            l.slow_list_ratio >= 2 && l.slow_list_ratio <= 64 &&
-           l.max_backoff_pause >= l.work_quantum && l.max_backoff_pause <= l.slice;
+           l.max_backoff_pause >= l.work_quantum && l.max_backoff_pause <= l.slice && valid(l.load) &&
+           l.load.interval <= l.slice && l.load.busy_pause <= l.slice && l.load.precheck_window <= l.slice;
 }
 
 struct GovernorEnv {
@@ -99,12 +115,16 @@ struct GovernorEnv {
 
 class SliceGovernor {
 public:
-    SliceGovernor(const GovernorLimits& limits, GovernorEnv env)
-        : limits_(limits), env_(std::move(env)), last_resume_(env_.now()),
-          deadline_(last_resume_ +
-                    std::clamp(limits.slice, std::chrono::milliseconds{0}, kMaxSlice)) {}
+    /// `load`, when given, is not owned and must outlive the governor.
+    SliceGovernor(const GovernorLimits& limits, GovernorEnv env, LoadTracker* load = nullptr)
+        : limits_(limits), env_(std::move(env)), load_(load), last_resume_(env_.now()),
+          deadline_(last_resume_ + bounded(limits.slice)),
+          next_load_(last_resume_ + bounded(limits.load.interval)) {}
 
     [[nodiscard]] Clock::time_point deadline() const noexcept { return deadline_; }
+
+    /// true once the device has read busy load.yield_after times in a row: the slice should end.
+    [[nodiscard]] bool yield_due() const noexcept { return load_ != nullptr && load_->yield_due(); }
 
     /// Records how long one directory listing took, from the caller's own clock reads. Pure state
     /// arithmetic: no allocation, no clock read, never throws. Any span is accepted: it is clamped to
@@ -112,8 +132,6 @@ public:
     void note_listing(Clock::duration took) noexcept {
         using std::chrono::microseconds;
         using std::chrono::milliseconds;
-        // Every limit is read through this clamp: an unvalidated one can neither overflow nor go negative.
-        const auto bounded = [](milliseconds m) { return std::clamp(m, milliseconds{0}, kMaxSlice); };
         const auto span = std::clamp(took, Clock::duration::zero(),
                                      std::chrono::duration_cast<Clock::duration>(kMaxSlice));
         const std::int64_t us = std::chrono::duration_cast<microseconds>(span).count();
@@ -141,7 +159,14 @@ public:
     }
 
     void pace() {
-        const auto t = env_.now();
+        auto t = env_.now();
+        // A load reading, once per interval and never at or past the deadline. The OS readers can be slow, so
+        // everything below is taken from the time AFTER the reading: its own time counts as work.
+        if (load_ != nullptr && load_->enabled() && t >= next_load_ && t < deadline_) {
+            load_->sample();
+            t = env_.now();
+            next_load_ = t + bounded(limits_.load.interval);
+        }
         const auto work = std::chrono::duration_cast<std::chrono::milliseconds>(t - last_resume_);
         if (work < limits_.work_quantum)
             return;
@@ -157,10 +182,14 @@ public:
         // Never sleep to or past the deadline: leave at least 1 ms of slice.
         const auto room = std::chrono::duration_cast<std::chrono::milliseconds>(deadline_ - t) -
                           std::chrono::milliseconds{1};
+        // The listing back-off, or the busy pause while the device is busy, whichever is longer.
+        const std::chrono::milliseconds extra = load_ != nullptr && load_->busy_now()
+                                                    ? (std::max)(backoff_, bounded(limits_.load.busy_pause))
+                                                    : backoff_;
         if (nap > room)
             nap = room;
-        else if (room > nap && backoff_.count() > 0) // never more than half of what is left
-            nap += (std::min)(backoff_, (room - nap) / 2);
+        else if (room > nap && extra.count() > 0) // never more than half of what is left
+            nap += (std::min)(extra, (room - nap) / 2);
         if (nap.count() > 0) {
             env_.sleep(nap);
             last_resume_ = env_.now();
@@ -170,10 +199,17 @@ public:
     }
 
 private:
+    // Every duration limit is read through this clamp: an unvalidated one can neither overflow nor go negative.
+    [[nodiscard]] static std::chrono::milliseconds bounded(std::chrono::milliseconds m) noexcept {
+        return std::clamp(m, std::chrono::milliseconds{0}, kMaxSlice);
+    }
+
     GovernorLimits limits_;
     GovernorEnv env_;
+    LoadTracker* load_; // may be null
     Clock::time_point last_resume_;
     Clock::time_point deadline_;
+    Clock::time_point next_load_; // the next load reading is due at or after this
     std::array<std::int64_t, kLatencyRing> ring_{}; // listing latencies in microseconds, oldest overwritten
     std::size_t next_{0};
     std::size_t count_{0};

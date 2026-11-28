@@ -1,10 +1,12 @@
 /**
  * file_search_test_support.hpp -- helpers shared by the file_search unit TUs (driver, volumes, local
- * dispatcher, POSIX shell): a mountinfo table built a line at a time, the row splitter and prefix test, and a
- * yuzu_test_ directory under the canonical build root. Header-only and inline.
+ * dispatcher, POSIX shell): a mountinfo table built a line at a time, the row splitter and prefix test, a
+ * yuzu_test_ directory under the canonical build root, and a guard that pins agent core's device load reading.
+ * Header-only and inline.
  */
 #pragma once
 
+#include "device_load_read.hpp"
 #include "test_helpers.hpp"
 
 #include <network_fstype.hpp>
@@ -45,6 +47,19 @@ inline std::vector<std::string> split(const std::string& row) {
 inline bool starts(const std::string& s, const std::string& p) {
     return s.rfind(p, 0) == 0;
 }
+
+/// Pins agent core's device load reading to a quiet device while it lives, so a case that runs a real slice does
+/// not depend on the host's load; the real reader is restored on destruction. A case that wants another reading
+/// installs its own function after this guard.
+struct QuietDeviceLoad {
+    QuietDeviceLoad() { yuzu::agent::detail::set_device_load_for_test(&quiet, true); }
+    ~QuietDeviceLoad() { yuzu::agent::detail::set_device_load_for_test(nullptr, false); }
+    QuietDeviceLoad(const QuietDeviceLoad&) = delete;
+    QuietDeviceLoad& operator=(const QuietDeviceLoad&) = delete;
+    static yuzu::shared::DeviceLoadReading quiet(yuzu::agent::DeviceLoadBaseline&) {
+        return {0.0, 0.0, 0.0, {yuzu::shared::PowerSource::no_battery, -1}};
+    }
+};
 
 /// A directory under the canonical build root (or, with no MESON_BUILD_ROOT, the canonical temp directory),
 /// named `prefix` plus the helpers' process salt, removed afterwards. `prefix` starts with "yuzu_test_".

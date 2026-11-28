@@ -258,6 +258,112 @@ TEST_CASE("parse_linux_power_supply_uevent: present=0 — honest ac_no_battery, 
     CHECK(row->state == BatteryState::ac_no_battery);
 }
 
+// ───────────────────────────────────────── one read reduced to a power fact ─
+
+namespace {
+
+using yuzu::shared::battery_power;
+using yuzu::shared::BatteryRead;
+using yuzu::shared::PowerSource;
+
+BatteryRead complete_read(std::vector<BatteryRow> rows) { return {true, true, std::move(rows)}; }
+BatteryRow supply(BatteryState state, int percent = -1, bool present = true) {
+    BatteryRow row;
+    row.present = present;
+    row.state = state;
+    row.percent = percent;
+    return row;
+}
+
+} // namespace
+
+TEST_CASE("battery_power: a failed read is unreadable, a complete one with no present source is no battery",
+          "[power_health][battery]") {
+    CHECK(battery_power(BatteryRead{}).source == PowerSource::unreadable);
+    CHECK(battery_power({false, false, {supply(BatteryState::full, 100)}}).source == PowerSource::unreadable);
+    CHECK(battery_power(complete_read({})).source == PowerSource::no_battery);
+    CHECK(battery_power(complete_read({supply(BatteryState::ac_no_battery, -1, false)})).source ==
+          PowerSource::no_battery);
+}
+
+TEST_CASE("battery_power: an incomplete read is unreadable whatever the sources that were read say",
+          "[power_health][battery]") {
+    for (const auto& rows : {std::vector<BatteryRow>{supply(BatteryState::charging, 80)},
+                             std::vector<BatteryRow>{supply(BatteryState::discharging, 10)},
+                             std::vector<BatteryRow>{}}) {
+        const auto power = battery_power({true, false, rows});
+        CHECK(power.source == PowerSource::unreadable);
+        CHECK(power.percent == -1);
+    }
+}
+
+TEST_CASE("battery_power: discharging is on battery with its charge; the other known states are external",
+          "[power_health][battery]") {
+    const auto draining = battery_power(complete_read({supply(BatteryState::discharging, 42)}));
+    CHECK(draining.source == PowerSource::battery);
+    CHECK(draining.percent == 42);
+    for (const auto state : {BatteryState::charging, BatteryState::full, BatteryState::not_charging})
+        CHECK(battery_power(complete_read({supply(state, 5)})).source == PowerSource::external);
+}
+
+TEST_CASE("battery_power: with two batteries the highest charge decides", "[power_health][battery]") {
+    const auto spare = battery_power(complete_read(
+        {supply(BatteryState::discharging, 10), supply(BatteryState::not_charging, 100)}));
+    CHECK(spare.source == PowerSource::battery);
+    CHECK(spare.percent == 100); // a second battery with charge left: the device is not low
+    CHECK(battery_power(complete_read({supply(BatteryState::discharging, 10), supply(BatteryState::discharging, 15)}))
+              .percent == 15);
+}
+
+TEST_CASE("battery_power: all unknown is unreadable, and an unknown charge stays unknown",
+          "[power_health][battery]") {
+    CHECK(battery_power(complete_read({supply(BatteryState::unknown, 50), supply(BatteryState::unknown)})).source ==
+          PowerSource::unreadable);
+    const auto uncharged = battery_power(complete_read({supply(BatteryState::discharging)}));
+    CHECK(uncharged.source == PowerSource::battery);
+    CHECK(uncharged.percent == -1);
+}
+
+namespace {
+
+/// One sysfs battery supply, parsed from its uevent; an empty `scope` leaves the key out.
+BatteryRow sysfs_battery(std::string_view status, int capacity, std::string_view scope = {}) {
+    std::string uevent = "POWER_SUPPLY_TYPE=Battery\nPOWER_SUPPLY_STATUS=" + std::string(status) +
+                         "\nPOWER_SUPPLY_CAPACITY=" + std::to_string(capacity) + "\n";
+    if (!scope.empty())
+        uevent += "POWER_SUPPLY_SCOPE=" + std::string(scope) + "\n";
+    return parse_linux_power_supply_uevent(uevent).value();
+}
+
+} // namespace
+
+TEST_CASE("parse_linux_power_supply_uevent: scope Device marks a peripheral and changes no wire column",
+          "[power_health][battery][linux]") {
+    const BatteryRow mouse = sysfs_battery("Discharging", 15, "Device");
+    CHECK(mouse.peripheral);
+    CHECK_FALSE(sysfs_battery("Discharging", 15, "System").peripheral);
+    CHECK_FALSE(sysfs_battery("Discharging", 15).peripheral);
+    CHECK(format_battery_row(mouse) == format_battery_row(sysfs_battery("Discharging", 15)));
+}
+
+TEST_CASE("battery_power: a peripheral's battery is never the device's", "[power_health][battery][linux]") {
+    // a mains desktop whose only battery is a mouse running low
+    CHECK(battery_power(complete_read({sysfs_battery("Discharging", 15, "Device")})).source ==
+          PowerSource::no_battery);
+    // an unplugged laptop running low, beside a well charged mouse
+    const auto beside_mouse = battery_power(complete_read(
+        {sysfs_battery("Discharging", 10, "System"), sysfs_battery("Discharging", 80, "Device")}));
+    CHECK(beside_mouse.source == PowerSource::battery);
+    CHECK(beside_mouse.percent == 10);
+    // a laptop on power, beside a mouse running low
+    CHECK(battery_power(complete_read({sysfs_battery("Charging", 15), sysfs_battery("Discharging", 10, "Device")}))
+              .source == PowerSource::external);
+    // the control: the same low laptop with no peripheral
+    const auto alone = battery_power(complete_read({sysfs_battery("Discharging", 10)}));
+    CHECK(alone.source == PowerSource::battery);
+    CHECK(alone.percent == 10);
+}
+
 // ──────────────────────────────────────────────────── Windows thermal PDH ─
 
 TEST_CASE("interpret_windows_pdh_thermal: zero instances — REAL CAPTURE the-rig, 2026-09-04 "

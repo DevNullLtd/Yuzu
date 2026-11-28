@@ -108,7 +108,8 @@ struct BackgroundJobDecl {
 /// `software_catalog_rollup.refresh_component_rollup`, the SAM-33 addition of
 /// `software_catalog_rollup.refresh_fleet_snapshot`, and the collation-version recheck
 /// `pg_collation_recheck.tick`, the WP01 addition of `reregistration_audit.flush_summary`, and the
-/// device removal feed's addition of `device_inventory_store.run_retention_prune_removals`); keep the count
+/// #2673 addition of `execution_tracker.sweep_response_deadlines`, and the device removal feed's
+/// addition of `device_inventory_store.run_retention_prune_removals`); keep the count
 /// tripwire in `test_background_jobs.cpp` in step with any add/remove here.
 inline constexpr std::array kBackgroundJobs = std::to_array<BackgroundJobDecl>({
     // ---- result_set_maint_thread_ (2s tick) ----
@@ -143,6 +144,11 @@ inline constexpr std::array kBackgroundJobs = std::to_array<BackgroundJobDecl>({
      "authority. Runs on the single replica today; the class gates a 2nd replica on the fix"},
     {"execution_tracker.reap_event_outbox", "result_set_maint_thread_",
      BackgroundJobClass::ReplicaSafe, "clock-guarded + pg_try_advisory_xact_lock"},
+    {"execution_tracker.sweep_response_deadlines", "result_set_maint_thread_",
+     BackgroundJobClass::ReplicaSafe,
+     "clock-guarded + pg_try_advisory_xact_lock, all-but-holder skip (#2673); the whole "
+     "candidate select, target update, recount and outbox append commit in the lock-held "
+     "transaction"},
     {"execution_tracker.reap_stuck_running_executions", "result_set_maint_thread_",
      BackgroundJobClass::ReplicaSafe,
      "clock-guarded + pg_try_advisory_xact_lock, all-but-holder skip (#4982 fix round 2 — was "

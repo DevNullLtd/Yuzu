@@ -1661,7 +1661,11 @@ flip, with a red-first test each:
     losses (operator decision, 2026-10-12): (1) an identical re-push no longer re-emits
     `guard.compliant` for a skipped rule, so it no longer repairs a lost recovery event by
     accident, and server-state loss (a Postgres restore, an outbox drop) no longer self-heals by
-    re-push; an explicit census resync mechanism is a flip precondition, tracked in #5718 (since
+    re-push; an explicit census resync mechanism is a flip precondition, and its mechanism is
+    the operator push flag `emit_verdicts` (#5718: `GuaranteedStatePush` field 4, set only by the
+    REST and MCP push twins; an Armed skip marks a healthy, unchanged, committed rule and its
+    next evaluation pass sends one fresh stamped `guard.compliant` or `drift.detected`; see
+    precondition (d) for what it does not cover) (since
     #5674 PR1 the census write is in the event transaction under a savepoint, and since #5690
     PR2a-1 a Redelivered event repairs a census write that failed (the event is stored with
     pending evidence), though it still does not repair a row the re-push loss left stale; and `guard.errored` is now a census state, #5667
@@ -1821,7 +1825,53 @@ flip, with a red-first test each:
     to measure (the File, Registry and Service factories return nothing there). Not done: a
     run on a quiet box, and the real Linux Service mechanism above R=400 (D-Bus match-rule
     limit); (d) an explicit census resync mechanism for
-    server-state loss (loss (1); #5718); (e) a per-mechanism deaf-watch test (watched directory
+    server-state loss (loss (1)): implemented by #5718 as the operator push flag `emit_verdicts`
+    (REST `POST /api/v1/guaranteed-state/push`, MCP `push_guardian_rules`; inactive in production
+    while `prefer_spark` is off; runbook: "Resyncing the compliance census" in
+    `docs/user-manual/guaranteed-state.md`). Residuals, each stated plainly: there is no agent-side
+    counter or heartbeat tag for a forced verdict, and the only agent-side evidence is the log line
+    `Guardian: census resync requested (marked=N, ...)`; the server has no feedback channel, so a
+    flagged push to an agent that is unreachable at push time is never resynced, and one to an
+    agent on the legacy path looks the same as a success; nothing lists the agents that were
+    missed; on the legacy path the flag is ignored, and on legacy Linux the systemd Service guard re-emits
+    drift but never `guard.compliant`, so a compliant Linux Service rule cannot be resynced there
+    (legacy File and Registry guards do not arm off Windows; legacy compliant re-emission on Windows
+    is a code-read claim, not measured); a full outbox defers a forced verdict to the rule's normal
+    convergence pass after one priority-lane attempt per request; the cost is about one event per
+    marked rule per in-scope agent per resync, an estimate and not a measurement. Status:
+    implemented, not rig-verified in committed evidence. A one-off local rig run of the flag was
+    performed on 2026-11-24 in a private network namespace with `prefer_spark` flipped locally and
+    never committed; its transcript is not committed evidence, this document does not rely on it,
+    and no CI leg exercises the flag end to end. Residuals added by the #5718 governance round:
+    (i) a verdict lost on the server is lost for good: agents send compliance verdicts through an
+    in-memory outbox with no acknowledgement from the server, the forced-verdict request clears
+    when the verdict is accepted into that local outbox, and an ingest that times out on the
+    server's 500 ms database-pool wait, or a census projection that fails, is never re-sent
+    (the verify step, a per-rule `updated_at` check, finds it; no alert reliably fires on it, and `YuzuGuardianIngestErrors`, which needs `increase(...[15m]) > 0` held for 15 minutes, is marginal for a short burst);
+    (ii) the push fan-out is unpaced: one request loop dispatches to every in-scope agent with no
+    delay, the agent answers a protective `__guard__` command at once so no stagger can be asked
+    of it, and each agent's events are stored one database transaction per event on its own
+    stream thread against a shared pool of 16 by default; the runbook gives batch advice
+    (about 1,000 agents per push, an estimate) in place of a mechanism; (iii) one push can be
+    delivered up to 3 times to a gateway-connected agent (the server's gateway forward retries
+    with the same command id and the agent does not duplicate-check Guardian commands), and each
+    delivery can re-send up to a burst, although deliveries that overlap an in-flight pass on the
+    agent coalesce; (iv) every dispatched target uses one dispatch position, so a very large
+    push can end waiting scheduled-run retries; (v) the priority sweep evaluates every key that
+    owes a first or a forced verdict one after another on the priority thread, with no per-sweep
+    cap, before it runs the subscription revalidation and the disarm and arm redrives, so the
+    sum of those reads delays those backstops; and the per-key firewall that sweep has (a key
+    whose pass throws is counted and skipped) does not exist in the per-type convergence sweep
+    (`ConvergenceScheduler::sweep_lane`), where a throw abandons the keys behind it until the
+    next sweep. Both are dormant while `prefer_spark` is false. Owner status of (i) to (v): the owner (Dave) accepted the seven findings the run ledger records against them (sec-4, sec-5, sre-1, UP-1, csf-1, UP-4, UP-104) on 2026-11-26 as documented limits of the Spark flag path, and chose this register, not an issue, as their tracker. Revisit trigger: each of (i) to (v) must be settled (fixed, or accepted again on fresh evidence) before `prefer_spark` is first switched on for any agent, that is, at the flip decision recorded in the Sign-off row; owner until then: Dave. No alert and no sweep-duration or sweep-backlog signal exists for (v): the nearest signal, `yuzu_fleet_guardian_sweep_exceptions`, counts throws (the priority sweep counts each throwing key), not time spent or keys waiting, so a long priority sweep delaying the revalidation and redrive backstops is visible nowhere. Follow-ups, not yet done: a pacing design for
+    the fan-out, a heartbeat tag reporting how many agents are capable of honouring the flag
+    (`agents_capable`), and a signal for a store-wide KV fault at boot (the unreadable-at-boot
+    count covers only a failed read of one rule's record in a walk that listed the rules).
+    Done in this change: on the two operator push routes (REST push and MCP
+    `push_guardian_rules`), a push that passes the scope and store checks writes an `attempted`
+    audit row immediately before its first send, and a push refused for a bad scope or a
+    degraded store writes only a `denied` row; Baseline deploy and delete still write only their
+    outcome rows, and an `attempted` row for them is a follow-up. Precondition (e) is a per-mechanism deaf-watch test (watched directory
     deleted and recreated, stale handle) proving each shipped mechanism calls `fault()` (loss (6);
     #5719); (e) is tracked in #5719, and its tests are #5719 item 5 (not every mechanism is covered: the Windows Service mechanism is uncovered; status below); (b) is implemented by #5719 PR-A (inactive in production; observed only on rig-flipped agents, see precondition (b)).
     **(e) status, #5719 item 5 (per-mechanism deaf-watch cases, one File-mechanism fix and its fault paths, and one Registry-mechanism fix; (e) stays OPEN, and not every mechanism is covered).**
@@ -3574,7 +3624,7 @@ since they're hardening ON TOP OF an already-correct #2818 fix, not a defect in 
   exists to catch. (2) `revalidate_subscriptions()`'s own tick has no liveness/repair
   telemetry - no counter/log distinguishes "ticked, found nothing" from "ticked, repaired
   N" from "didn't tick" (the nearest signal, `ConvergenceScheduler`'s shared
-  `sweep_exceptions_`, is shared across five call sites and can't attribute a throw to
+  `sweep_exceptions_`, is shared across six call sites (the priority sweep counts each throwing key separately, #5718) and can't attribute a throw to
   this sweep specifically). (3) an errored rule has no age/duration gauge, breaking house
   convention (`GuardianJournalAgeStats`'s AGE-gauge pattern, flip item 6/#2364, is the
   established shape for "a single stuck instance is the fleet signal" and has no
@@ -3584,7 +3634,7 @@ since they're hardening ON TOP OF an already-correct #2818 fix, not a defect in 
   rule. A further gap, pre-flip and tracked in #5674 (sre-1): a census upsert failure was
   only a warn-level log line with no counter. Closed by #5674 PR1: it is now logged at error
   and counted on `yuzu_server_guardian_census_proj_failures_total`; no alert rule ships for the
-  counter yet (tracked in #5718).
+  counter yet (tracked in #8951).
 - **Dormant-claim verifiability (compliance-officer Gate 6), PRE-PR-5 GATING, cross-PR scope** -
   every "dormant while `prefer_spark_=false`" disposition in this row (and elsewhere in
   this doc) rests on a code-reading assertion, not an auditor-checkable per-deployment
@@ -3743,8 +3793,23 @@ since they're hardening ON TOP OF an already-correct #2818 fix, not a defect in 
   `file-hash-equals` rule with no authored hash, whose seed read found NO persisted record (an
   Absent read). It does NOT see:
 
-  - (a) a Malformed record, a boot read error or a fingerprint mismatch (a retarget), all of
-    which also re-baseline;
+  - (a) a fingerprint mismatch (a retarget), which also re-baselines. A Malformed record and a
+    boot read error are no longer in this list: each is counted, once per rule per boot and
+    disjointly from the Absent count and from each other, a Malformed record by the tag
+    `yuzu.guardian_baseline_malformed_at_boot` (gauge
+    `yuzu_fleet_guardian_baseline_malformed_at_boot`, #8019) and a read error on a rule's
+    baseline record, for a rule whose row the same walk had read, by the tag
+    `yuzu.guardian_baseline_unreadable_at_boot` (gauge
+    `yuzu_fleet_guardian_baseline_unreadable_at_boot`, #5718). Both are boot walk only,
+    per-boot counts that are not retained, and monitor-only. The unreadable tag does NOT count a
+    store-wide fault (the walk lists the cached rules through a call that returns an empty list
+    on an error, so it sees no rules and runs no lookup; follow-up, to be filed) or a read
+    error on a later push re-arm. The read-error case is exercised
+    by dropping the `kv_store` table through a second connection inside the re-arm fault hook
+    (after the rule row is read, before the seed read) and recreating it in the seed-read hook.
+    The persist-side "write anyway" on a read error of the pre-write re-check is still
+    unsignalled; its decision is recorded in `docs/user-manual/guaranteed-state.md`
+    ("The write-side re-check read error is not signalled");
   - (b) a retarget whose new capture was never written before a crash (the old record still
     reads Ok);
   - (c) a capture that was never staged while an older record under that rule id exists (for
