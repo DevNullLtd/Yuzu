@@ -447,6 +447,45 @@ TEST_CASE("live_result_json: a generic kind's parser bound sets truncated only w
     }
 }
 
+// C1-CODEX-02 / K5: lines that are not data rows and fill the parser's own bound are a cut answer
+// (truncated), and notes_omitted counts every one of them, never just the ones the parser kept.
+TEST_CASE("live_result_json: a flood of non-data lines past the parser bound is truncated and notes_omitted is the true total",
+          "[live][json][notes][cap]") {
+    constexpr std::size_t kCap = live::kMaxLiveRows;
+    constexpr std::size_t kExtra = 5;
+    const auto flood = [](std::size_t n) {
+        std::string s;
+        for (std::size_t i = 0; i < n; ++i)
+            s += "z\n";
+        return s;
+    };
+    const struct {
+        const char* kind;
+        const char* valid; // one valid data row
+    } cases[] = {{"processes", "proc|1|a\n"},
+                 {"uptime", "uptime_display|1d\n"},
+                 {"disk", "disk|/|10|5|50\n"},
+                 {"battery", "battery|1|ok|50|-1|-1|-1\n"}};
+    for (const auto& c : cases) {
+        DYNAMIC_SECTION(c.kind) {
+            const auto over = live::live_result_json(c.kind, flood(kCap + kExtra) + c.valid);
+            REQUIRE(over);
+            CHECK(over->truncated);
+            CHECK(over->count <= 1);
+            const auto j = json::parse(over->body);
+            CHECK(j["notes"].size() == live::kLiveMaxNotes);
+            // Every non-data line is a note: kCap + kExtra in all, kLiveMaxNotes of them listed.
+            CHECK(j["notes_omitted"] == kCap + kExtra - live::kLiveMaxNotes);
+
+            // Exactly the bound is not a cut: the count is still the true total, and nothing is truncated.
+            const auto at = live::live_result_json(c.kind, flood(kCap) + c.valid);
+            REQUIRE(at);
+            CHECK_FALSE(at->truncated);
+            CHECK(json::parse(at->body)["notes_omitted"] == kCap - live::kLiveMaxNotes);
+        }
+    }
+}
+
 TEST_CASE("live_result_json: generic cells are the device's text, escaped and valid JSON", "[live][json][generic]") {
     const auto r = live::live_result_json("hw_disks", "disk|0|Fa\"ke\\Disk\xff|1|ssd|nvme\n");
     REQUIRE(r);

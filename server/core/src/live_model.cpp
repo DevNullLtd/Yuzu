@@ -78,6 +78,16 @@ const std::vector<KindEntry>& kind_table() {
         // sentinel row only when the read failed (every device has disks, memory and a CPU), so an
         // answer with no data row stays a `device_error`. mcp_max_rows is the MCP row cap (the output
         // schema's maxItems mirror it): a device has at most a few dozen of each of these.
+        // RETRY CLASS (owner decision 2026-11-28): the eight kinds hw_disks, hw_memory,
+        // hw_processors, hw_drivers, battery, thermal, smart and volumes are flagged `slow`, with
+        // processes and process_tree. On Windows their reads can outlive the 25 s poll: the WMI
+        // reads run under wmi_bounded's 60 s default deadline, and the disk_actions smart and
+        // volumes reads have NO deadline at all (disk_actions_win.cpp banner). Each retry is a
+        // fresh command that executes for real, so a quick-kind hint could land inside a still
+        // running first command and park agent pool workers. The slow hint price (120000 ms,
+        // mcp_retry.hpp) is a conservative figure above the 60 s WMI bound, NOT a measured budget
+        // for these kinds. KNOWN LIMIT: Windows smart and volumes never return if the storage
+        // stack wedges, so no hint is fully honest for them. Only `disk` and `uptime` stay quick.
         LiveKind hw_disks{"hardware", "disks", "Disks", "device.live.hw_disks", "", "",
                           "disk", {"index", "model", "size_gb", "media_type", "interface"}};
         hw_disks.mcp_max_rows = 256;
@@ -85,6 +95,7 @@ const std::vector<KindEntry>& kind_table() {
         hw_disks.status_rows = {{{0, "0", true}, {1, "unknown", true}, {2, "0", true},
                                  {3, "unknown", true}, {4, "unknown", true}}};
         hw_disks.rest_v1 = true;
+        hw_disks.slow = true; // see RETRY CLASS above
         add("hw_disks", std::move(hw_disks));
         // These kinds' actions write every free-text field of a row through safe_output_field (a
         // literal pipe becomes `\|`, a backslash is folded to `/`), so they declare `escaped_rows`
@@ -101,9 +112,13 @@ const std::vector<KindEntry>& kind_table() {
         hw_memory.mcp_max_rows = 256;
         // `dimm|unknown|0|unknown|0|-|-|-` (no module read) and `dimm|total|unknown|unknown|0|-|-|-`
         // (the macOS total could not be read). A `dimm|total|<N>|...` row with a number is data.
+        // The status-row signature is content-only: a real DIMM whose DeviceLocator is "unknown",
+        // capacity unparseable (0) and type "unknown" is indistinguishable from the sentinel and
+        // reads as a status row; hw_memory then answers device_error (accepted LOW, low confidence).
         hw_memory.status_rows = {{{0, "unknown", true}, {1, "0", true}, {2, "unknown", true}},
                                  {{0, "total", true}, {1, "unknown", true}}};
         hw_memory.rest_v1 = true;
+        hw_memory.slow = true; // see RETRY CLASS above
         add("hw_memory", std::move(hw_memory));
         LiveKind hw_processors{"hardware", "processors", "Processors", "device.live.hw_processors",
                                "", "", "cpu", {"index", "model", "cores", "threads", "clock_mhz"}};
@@ -113,6 +128,7 @@ const std::vector<KindEntry>& kind_table() {
         hw_processors.status_rows = {{{0, "0", true}, {1, "unknown", true}, {2, "0", true},
                                       {3, "0", true}, {4, "0", true}}};
         hw_processors.rest_v1 = true;
+        hw_processors.slow = true; // see RETRY CLASS above
         add("hw_processors", std::move(hw_processors));
         // Drivers: Windows and Linux. The plugin answers a sentinel row on macOS (no leg) and on a
         // Linux kernel with no loaded module, so a healthy device can have no data row. A
@@ -122,11 +138,16 @@ const std::vector<KindEntry>& kind_table() {
                             "driver", {"index", "name", "version", "date", "provider", "device_class"}};
         hw_drivers.empty_is_normal = true;
         hw_drivers.mcp_max_rows = 1000;
+        // Content-only signature, as for hw_memory: a first driver whose name is "unknown" (index 0)
+        // reads as the sentinel, so hw_drivers answers 200 with count 0 and that row in the notes
+        // (accepted LOW, low confidence).
         hw_drivers.status_rows = {{{0, "0", true}, {1, "unknown", true}},
                                   {{1, "__truncated__", true}}};
         hw_drivers.rest_v1 = true;
+        hw_drivers.slow = true; // see RETRY CLASS above
         add("hw_drivers", std::move(hw_drivers));
-        // Battery: the plugin always writes one row; `present` 0 (a desktop, a server, a VM) is a
+        // Battery: the plugin always writes at least one row (macOS loops the power sources, Linux the
+        // Battery-type supplies, power_health_plugin.cpp); `present` 0 (a desktop, a server, a VM) is a
         // normal answer, reported as a note.
         LiveKind battery{"power_health", "battery", "Battery", "device.live.battery", "", "",
                          "battery",
@@ -136,6 +157,7 @@ const std::vector<KindEntry>& kind_table() {
         battery.mcp_max_rows = 64;
         battery.status_rows = {{{0, "1", false}}};
         battery.rest_v1 = true;
+        battery.slow = true; // see RETRY CLASS above
         add("battery", std::move(battery));
         // Thermal: status `ok` rows carry a zone and a temperature; `constrained` (no zone exposed,
         // the normal case on a desktop or a VM) and `unavailable` rows are notes.
@@ -146,6 +168,7 @@ const std::vector<KindEntry>& kind_table() {
         thermal.mcp_max_rows = 256;
         thermal.status_rows = {{{0, "ok", false}}};
         thermal.rest_v1 = true;
+        thermal.slow = true; // see RETRY CLASS above
         add("thermal", std::move(thermal));
         // SMART: Windows and macOS only. On Linux the plugin answers one placeholder row whose
         // device and model are both `-` and an unavailable status, so an empty data set is a normal
@@ -161,6 +184,7 @@ const std::vector<KindEntry>& kind_table() {
         smart.mcp_max_rows = 128; // the Windows probe walks at most 64 physical drives
         smart.status_rows = {{{0, "-", true}, {1, "-", true}}};
         smart.rest_v1 = true;
+        smart.slow = true; // see RETRY CLASS above
         add("smart", std::move(smart));
         // Volumes: Windows and macOS only; the Linux placeholder row has volume `-`.
         LiveKind volumes{"disk_actions", "volumes", "Volumes", "device.live.volumes", "", "",
@@ -170,6 +194,7 @@ const std::vector<KindEntry>& kind_table() {
         volumes.mcp_max_rows = 256;
         volumes.status_rows = {{{0, "-", true}}};
         volumes.rest_v1 = true;
+        volumes.slow = true; // see RETRY CLASS above
         add("volumes", std::move(volumes));
         add("adapters", LiveKind{"network_config", "adapters", "Network adapters",
                                  "device.live.adapters", "", "", "adapter",
@@ -310,23 +335,31 @@ std::vector<std::string> split_cells(const std::string& line, bool escaped, std:
 } // namespace
 
 namespace {
-void keep_skipped(std::vector<std::string>* skipped, const std::string& line) {
-    if (skipped != nullptr && skipped->size() < kMaxLiveRows)
+// Keep a skipped (non-data) line while fewer than kMaxLiveRows are kept; past the bound only the
+// COUNT survives (`dropped`, when the caller wants it), so the note total a caller reports is the
+// true total and never an undercount. A caller that passes no `skipped` keeps and counts nothing.
+void keep_skipped(std::vector<std::string>* skipped, std::size_t* dropped, const std::string& line) {
+    if (skipped == nullptr)
+        return;
+    if (skipped->size() < kMaxLiveRows)
         skipped->push_back(line);
+    else if (dropped != nullptr)
+        ++*dropped;
 }
 } // namespace
 
-std::vector<ProcRow> parse_processes(const std::string& output, std::vector<std::string>* skipped) {
+std::vector<ProcRow> parse_processes(const std::string& output, std::vector<std::string>* skipped,
+                                     std::size_t* skipped_dropped) {
     std::vector<ProcRow> procs;
     for (const auto& l : split_lines(output)) {
         if (l.rfind("proc|", 0) != 0) {
-            keep_skipped(skipped, l);
+            keep_skipped(skipped, skipped_dropped, l);
             continue;
         }
         const auto a = l.find('|');        // after "proc"
         const auto b = l.find('|', a + 1); // after pid
         if (b == std::string::npos) {
-            keep_skipped(skipped, l);
+            keep_skipped(skipped, skipped_dropped, l);
             continue;
         }
         const auto c = l.find('|', b + 1); // after name
@@ -353,12 +386,13 @@ std::vector<ProcRow> parse_processes(const std::string& output, std::vector<std:
     return procs;
 }
 
-Uptime parse_uptime(const std::string& output, std::vector<std::string>* skipped) {
+Uptime parse_uptime(const std::string& output, std::vector<std::string>* skipped,
+                    std::size_t* skipped_dropped) {
     Uptime u;
     for (const auto& l : split_lines(output)) {
         const auto bar = l.find('|');
         if (bar == std::string::npos) {
-            keep_skipped(skipped, l);
+            keep_skipped(skipped, skipped_dropped, l);
             continue;
         }
         const auto k = l.substr(0, bar);
@@ -369,10 +403,10 @@ Uptime parse_uptime(const std::string& output, std::vector<std::string>* skipped
             try {
                 u.seconds = static_cast<std::int64_t>(std::stoll(v));
             } catch (...) {
-                keep_skipped(skipped, l);
+                keep_skipped(skipped, skipped_dropped, l);
             }
         } else {
-            keep_skipped(skipped, l);
+            keep_skipped(skipped, skipped_dropped, l);
         }
     }
     return u;
@@ -702,16 +736,17 @@ LiveCaptureSources parse_capture_sources(const std::string& output) {
     return out;
 }
 
-LiveDisks parse_disk(const std::string& output, std::vector<std::string>* skipped) {
+LiveDisks parse_disk(const std::string& output, std::vector<std::string>* skipped,
+                     std::size_t* skipped_dropped) {
     LiveDisks out; // disk|<path>|<total_bytes>|<free_bytes>|<percent_used>
     for (const auto& l : split_lines(output)) {
         if (!l.starts_with("disk|")) {
-            keep_skipped(skipped, l);
+            keep_skipped(skipped, skipped_dropped, l);
             continue;
         }
         auto f = pipe_fields(l, 5); // prefix, path, total, free, percent: no later field is read
         if (f.size() < 5) {
-            keep_skipped(skipped, l);
+            keep_skipped(skipped, skipped_dropped, l);
             continue;
         }
         if (out.rows.size() >= kMaxLiveRows) {
@@ -762,8 +797,10 @@ LiveGenericRows parse_generic_rows(const LiveKind& kind, const std::string& outp
         if (!l.starts_with(prefix)) {
             if (out.rows.size() + out.raw_rows.size() < kMaxLiveRows)
                 out.raw_rows.push_back(l);
-            else
+            else {
                 out.raw_rows_capped = true;
+                ++out.raw_rows_dropped;
+            }
             continue;
         }
         auto f = split_cells(l, kind.escaped_rows, kept_cells);

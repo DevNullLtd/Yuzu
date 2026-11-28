@@ -31,7 +31,8 @@
 ///     row is rendered as the row prefix and its columns joined by `|` without trailing empty
 ///     columns. Notes are bounded: at most kLiveMaxNotes entries, each cut to kLiveNoteMaxBytes
 ///     bytes at a character boundary (invalid bytes are replaced first); `notes_omitted` counts the
-///     ones left out. A status row is moved out of `rows` and `count`.
+///     ones left out, including non-data lines the parser dropped at its own kMaxLiveRows bound
+///     (counted, not kept; such an answer is also `truncated`). A status row is moved out of `rows` and `count`.
 ///   - `raw_rows` exists on generic kinds only and is the verbatim list of lines that do not start
 ///     with the kind's row prefix (the dashboard's diagnostic rows). It is NOT cut to
 ///     kLiveNoteMaxBytes and is not limited to kLiveMaxNotes entries: it holds every such line the
@@ -79,7 +80,7 @@ struct LiveResultJson {
     /// The `data` object, serialised; no envelope fields.
     std::string body;
     /// True iff the answer was cut: `max_rows` cut the rows, or the parser's own row bound dropped
-    /// a further row. Always false for `uptime`.
+    /// a further row. Also true when the parser dropped a further non-data line at its own bound (uptime included).
     bool truncated = false;
     /// Data rows emitted into `body` (0 for `uptime`).
     std::size_t count = 0;

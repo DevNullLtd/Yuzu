@@ -148,17 +148,19 @@ struct LiveKind {
     /// dashboard still renders them as rows. A row is a status row when ALL tests of any one entry
     /// hold (see `is_status_row`).
     std::vector<std::vector<LiveFieldTest>> status_rows;
-    /// True for a kind whose plugin action can run longer than the 25 s poll (its own budget is
-    /// larger), so a retry is a fresh command that executes for real while the first may still be
-    /// working. The retry hints (mcp_retry.hpp `live_kind_class`) price a slow kind at that
-    /// budget instead of the quick-kind price. Today `processes` and `process_tree` are marked: both
-    /// run under the processes plugin's 120 s action budget. No other kind is marked because none
-    /// has been timed. The Windows WMI hardware reads go through the shared bounded-query helper
-    /// whose default whole-enumeration deadline is 60 s (agents/shared/wmi_bounded.hpp), above the
-    /// poll. The Windows smart and volumes reads (disk_actions) have NO deadline at all
-    /// (DeviceIoControl and FindFirstVolumeW; see the banner in disk_actions_win.cpp), so they are
-    /// unmeasured and unbounded, not "bounded at 60 s". A measured slow kind is a one-line change
-    /// here and every retry hint follows.
+    /// True for a kind whose plugin action can run longer than the 25 s poll (or has no deadline
+    /// at all), so a retry is a fresh command that executes for real while the first may still be
+    /// working. The retry hints (mcp_retry.hpp `live_kind_class`) price a slow kind at 120 s instead
+    /// of the quick-kind price. Ten kinds are marked: `processes` and `process_tree` (both run under
+    /// the processes plugin's own 120 s action budget) and, by owner decision of 2026-11-28, the
+    /// eight hardware and disk kinds hw_disks, hw_memory, hw_processors, hw_drivers, battery,
+    /// thermal, smart and volumes. For those eight the 120 s price is CONSERVATIVE, not measured:
+    /// the Windows WMI reads run under the shared bounded-query helper whose default
+    /// whole-enumeration deadline is 60 s (agents/shared/wmi_bounded.hpp), above the poll, and the
+    /// Windows smart and volumes reads (disk_actions) have NO deadline at all (DeviceIoControl and
+    /// FindFirstVolumeW; see the banner in disk_actions_win.cpp), so no hint is fully honest for
+    /// them (known limit). Only `disk` and `uptime` stay quick. A measured budget for a kind is a
+    /// one-line change here and every retry hint follows.
     bool slow{false};
     /// MCP only: the most `rows` (and `raw_rows`) one answer carries; more are cut and the answer
     /// is flagged `truncated`. The output schema's `maxItems` mirror these values (a test pins
@@ -226,9 +228,13 @@ struct ProcRow {
 /// Parse `proc|pid|name|sha256|path` rows (tolerate the shorter `proc|pid|name` and
 /// `proc|pid|name|sha256` forms). There is no row cap here: the caller bounds the rows. When
 /// `skipped` is non-null, every non-empty line that produced no row is appended to it, in order
-/// (at most kMaxLiveRows lines are kept).
+/// (at most kMaxLiveRows lines are kept). When `skipped_dropped` is also non-null it receives the
+/// COUNT of such lines that were not kept because the bound was reached, so a caller can report the
+/// true total of non-data lines and treat a non-zero count as a cut answer (same for the two
+/// parsers below).
 std::vector<ProcRow> parse_processes(const std::string& output,
-                                     std::vector<std::string>* skipped = nullptr);
+                                     std::vector<std::string>* skipped = nullptr,
+                                     std::size_t* skipped_dropped = nullptr);
 
 struct Uptime {
     std::optional<std::string> display; // present iff an `uptime_display|` line existed
@@ -236,7 +242,8 @@ struct Uptime {
 };
 
 /// `skipped` as for parse_processes: the non-empty lines that set neither field.
-Uptime parse_uptime(const std::string& output, std::vector<std::string>* skipped = nullptr);
+Uptime parse_uptime(const std::string& output, std::vector<std::string>* skipped = nullptr,
+                    std::size_t* skipped_dropped = nullptr);
 
 /// processes/list_tree: `proc|pid|ppid|name|sha256|path`. A pid above UINT32_MAX drops the
 /// row; a ppid above it (or unparseable) becomes 0 (root).
@@ -284,7 +291,8 @@ struct LiveDisks {
 
 /// disk_space/free: `disk|<path>|<total>|<free>|<percent_used>`; percent clamped 0..100. `skipped`
 /// as for parse_processes: the non-empty lines that produced no row.
-LiveDisks parse_disk(const std::string& output, std::vector<std::string>* skipped = nullptr);
+LiveDisks parse_disk(const std::string& output, std::vector<std::string>* skipped = nullptr,
+                     std::size_t* skipped_dropped = nullptr);
 
 struct LiveGenericRows {
     std::vector<std::vector<std::string>> rows; ///< prefix token dropped, padded/trimmed to columns
@@ -295,6 +303,9 @@ struct LiveGenericRows {
     /// True when a non-matching line was dropped because rows + raw_rows had reached
     /// kMaxLiveRows.
     bool raw_rows_capped = false;
+    /// How many non-matching lines were dropped for that reason (0 iff `raw_rows_capped` is false).
+    /// Counted so the note total a renderer reports includes them.
+    std::size_t raw_rows_dropped = 0;
 };
 
 /// The ten physical-kit kinds: flat `<row_prefix>|field...` rows per `kind.columns`. A line

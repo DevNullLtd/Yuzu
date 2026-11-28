@@ -2805,8 +2805,8 @@ static const ToolDef kTools[] = {
      "worth retrying (a device timeout, a store fault, a cap, an offline device (no_agents_reached), "
      "or an unreadable gate or route read: gate_unreadable, "
      "containment_unreadable, route_unreadable, os_gate_unreadable). A device that began to answer but "
-     "did not finish (incomplete) is retryable with a longer wait (25000 ms; 120000 ms for processes, "
-     "still hashing). Never retry quarantined, plugin_not_found, "
+     "did not finish (incomplete) is retryable with a longer wait (25000 ms; 120000 ms for every kind "
+     "but uptime and disk). Never retry quarantined, plugin_not_found, "
      "kill_switched_os, device_failed, device_error (including a device that returned nothing usable), "
      "a dispatch denial token or permission_revoked. shutting_down: the server is stopping, retry "
      "later or elsewhere. Mirrors POST /api/v1/dex/devices/{id}/live.",
@@ -22749,7 +22749,7 @@ McpServer::HandlerFn McpServer::build_handler(
                     case live::LiveOutcome::kStoreDegraded:
                         // Every read of the response store degraded: the device may well have
                         // answered, so this is retryable and is not the device's timeout. A
-                        // processes read may still be hashing, so its hint is the run budget.
+                        // slow kind may still be running, so its hint is the slow price.
                         res.set_content(
                             a4_error(kInternalError, "response store read degraded", "retry shortly",
                                      mcp::live_read_store_degraded_retry_ms(kind), cid, true,
@@ -22773,7 +22773,7 @@ McpServer::HandlerFn McpServer::build_handler(
                         // Output arrived and no terminal row followed (the partial output was
                         // discarded): retryable, but NOT as soon as a quick kind's timeout. The
                         // device was working, so its first run may still be hashing; the hint is the
-                        // poll's own wall deadline (the plugin's 120 s budget for processes), so a
+                        // poll's own wall deadline (the slow-kind price for a kind the table flags slow), so a
                         // retry does not land inside it.
                         res.set_content(
                             a4_error(kInternalError, std::string(polled.detail),

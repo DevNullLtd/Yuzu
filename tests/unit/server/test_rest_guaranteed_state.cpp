@@ -4656,6 +4656,39 @@ TEST_CASE("REST dex/devices/{id}/live: a generic answer past the parser bound is
     CHECK(nlohmann::json::parse(res->body)["error"]["reason"] == "output_too_large");
 }
 
+TEST_CASE("REST dex/devices/{id}/live: a flood of non-data lines past the parser bound is 502 output_too_large, for the bespoke kinds and a generic kind",
+          "[pg][rest][dex][device][live][kinds]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    const struct {
+        const char* kind;
+        const char* instruction;
+        const char* valid; // one valid data row
+        const char* body_key; // a key the 200 body would carry
+    } cases[] = {{"processes", "processes-live", "proc|1|p\n", "\"processes\""},
+                 {"uptime", "os_info-live", "uptime_display|1d\n", "\"uptime_display\""},
+                 {"disk", "disk_space-live", "disk|/|10|5|50\n", "\"filesystems\""},
+                 {"battery", "power_health-live", "battery|1|ok|50|-1|-1|-1\n", "\"columns\""}};
+    for (const auto& c : cases) {
+        DYNAMIC_SECTION(c.kind) {
+            RestGsHarness h(true, true, true, true, &pool);
+            StoredResponse r;
+            r.instruction_id = c.instruction;
+            r.agent_id = "WS-1";
+            r.status = 1;
+            for (std::size_t i = 0; i < yuzu::server::live::kMaxLiveRows + 3; ++i)
+                r.output += "z\n";
+            r.output += c.valid;
+            h.resp_store->store(r);
+            auto res = h.sink.Post(std::string("/api/v1/dex/devices/WS-1/live?kind=") + c.kind, "");
+            REQUIRE(res);
+            CHECK(res->status == 502);
+            CHECK(nlohmann::json::parse(res->body)["error"]["reason"] == "output_too_large");
+            CHECK(res->body.find(c.body_key) == std::string::npos);
+        }
+    }
+}
+
 TEST_CASE("REST dex/devices/{id}/live: offline device (sent=0) → 503, audited requested",
           "[pg][rest][dex][device][live]") {
     YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
@@ -6565,6 +6598,23 @@ TEST_CASE("REST dex/devices/{id}/live: a timeout and a device error are counted 
     CHECK(nlohmann::json::parse(proc_timed_out->body)["error"]["retry_after_ms"].get<int>() ==
           yuzu::server::mcp::kLiveReadProcessesTimeoutRetryMs);
     CHECK(rest_live_count(h, "processes", "timeout") == 1.0);
+
+    // The eight hardware and disk kinds are priced as slow kinds too (owner decision 2026-11-28,
+    // a conservative price, not a measured budget); disk stays quick.
+    for (const char* slow_kind : {"hw_disks", "hw_memory", "hw_processors", "hw_drivers", "battery",
+                                  "thermal", "smart", "volumes"}) {
+        CAPTURE(slow_kind);
+        auto slow_timed_out =
+            h.sink.Post(std::string("/api/v1/dex/devices/WS-1/live?kind=") + slow_kind, "");
+        REQUIRE(slow_timed_out);
+        CHECK(slow_timed_out->status == 504);
+        CHECK(nlohmann::json::parse(slow_timed_out->body)["error"]["retry_after_ms"].get<int>() ==
+              yuzu::server::mcp::kLiveReadProcessesTimeoutRetryMs);
+    }
+    auto disk_timed_out = h.sink.Post("/api/v1/dex/devices/WS-1/live?kind=disk", "");
+    REQUIRE(disk_timed_out);
+    CHECK(disk_timed_out->status == 504);
+    CHECK(nlohmann::json::parse(disk_timed_out->body)["error"]["retry_after_ms"].get<int>() == 3000);
 
     StoredResponse r;
     r.instruction_id = "processes-live";

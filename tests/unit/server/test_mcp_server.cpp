@@ -12066,6 +12066,37 @@ TEST_CASE("MCP get_device_live: each kind's row cap is its table value; more row
     }
 }
 
+TEST_CASE("MCP get_device_live: a flood of non-data lines past the parser bound sets truncated and notes_omitted is the true total",
+          "[pg][mcp][integration][live][2146][kinds]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    constexpr std::size_t kExtra = 5;
+    const struct {
+        const char* kind;
+        const char* valid; // one valid data row
+    } cases[] = {{"processes", "proc|1|a|h|p\n"},
+                 {"uptime", "uptime_display|1d\n"},
+                 {"disk", "disk|/|10|5|50\n"},
+                 {"battery", "battery|1|ok|50|-1|-1|-1\n"}};
+    for (const auto& c : cases) {
+        DYNAMIC_SECTION(c.kind) {
+            LiveMcpFixture f{db.dsn()};
+            const std::string cid = std::string("live-cmd-notes-flood-") + c.kind;
+            f.probe.result.command_id = cid;
+            std::string out;
+            for (std::size_t i = 0; i < yuzu::server::live::kMaxLiveRows + kExtra; ++i)
+                out += "z\n";
+            out += c.valid;
+            f.put_row(cid, "WS-1", 1, out);
+            f.start();
+            const auto p = live_payload(f.call("WS-1", c.kind));
+            CHECK(p["truncated"] == true);
+            CHECK(p["notes"].size() == yuzu::server::live::kLiveMaxNotes);
+            CHECK(p["notes_omitted"] ==
+                  yuzu::server::live::kMaxLiveRows + kExtra - yuzu::server::live::kLiveMaxNotes);
+        }
+    }
+}
+
 TEST_CASE("MCP get_device_live: the driver list's own truncation marker is a note and does not set truncated",
           "[pg][mcp][integration][live][2146][kinds]") {
     YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
@@ -13511,6 +13542,14 @@ TEST_CASE("MCP get_device_live: the poll reads the device's rows only (multi-row
         CHECK(err["data"]["retry_after_ms"] == yuzu::server::mcp::kLiveReadProcessesTimeoutRetryMs);
         CHECK(err["data"]["retry_after_ms"] != yuzu::server::mcp::kMcpLiveReadDeviceTimeoutRetryMs);
         CHECK(mcp_live_count(f.metrics, "processes", "timeout") == 1.0);
+    }
+    SECTION("a hardware kind timeout is priced as a slow kind, disk stays quick (owner decision 2026-11-28)") {
+        const auto hw = live_error(f.call("WS-1", "hw_memory"));
+        CHECK(hw["data"]["reason"] == "timeout");
+        CHECK(hw["data"]["retry_after_ms"] == yuzu::server::mcp::kLiveReadProcessesTimeoutRetryMs);
+        const auto disk = live_error(f.call("WS-1", "disk"));
+        CHECK(disk["data"]["reason"] == "timeout");
+        CHECK(disk["data"]["retry_after_ms"] == yuzu::server::mcp::kMcpLiveReadDeviceTimeoutRetryMs);
     }
     SECTION("a foreign agent's row under the same command id is never read") {
         f.put_row("live-cmd-1", "WS-2", 1, "uptime_display|SECRET-OF-WS-2");

@@ -715,6 +715,65 @@ TEST_CASE("live parsers: skipped lines are reported in order and bounded", "[liv
     CHECK(live::parse_processes("proc|1|x\n").size() == 1);
 }
 
+// C1-CODEX-02 / K5: a skipped (non-data) line past the kMaxLiveRows keep bound is COUNTED, not
+// silently lost, so the note total a renderer reports is the true total.
+TEST_CASE("live parsers: skipped lines dropped at the bound are counted, for every bespoke parser and the generic path",
+          "[live][model][notes]") {
+    constexpr std::size_t kCap = live::kMaxLiveRows;
+    constexpr std::size_t kExtra = 7;
+    const auto repeat = [](const char* line, std::size_t n) {
+        std::string s;
+        for (std::size_t i = 0; i < n; ++i)
+            s += line;
+        return s;
+    };
+    SECTION("processes") {
+        std::vector<std::string> skipped;
+        std::size_t dropped = 0;
+        const auto rows = live::parse_processes(repeat("z\n", kCap + kExtra) + "proc|1|x\n", &skipped, &dropped);
+        CHECK(rows.size() == 1);
+        CHECK(skipped.size() == kCap);
+        CHECK(dropped == kExtra);
+    }
+    SECTION("uptime") {
+        std::vector<std::string> skipped;
+        std::size_t dropped = 0;
+        const auto u = live::parse_uptime(repeat("plain\n", kCap + kExtra) + "uptime_display|1d\n", &skipped, &dropped);
+        CHECK(u.display == "1d");
+        CHECK(skipped.size() == kCap);
+        CHECK(dropped == kExtra);
+    }
+    SECTION("disk") {
+        std::vector<std::string> skipped;
+        std::size_t dropped = 0;
+        const auto d = live::parse_disk(repeat("z\n", kCap + kExtra) + "disk|/|10|5|50\n", &skipped, &dropped);
+        CHECK(d.rows.size() == 1);
+        CHECK(skipped.size() == kCap);
+        CHECK(dropped == kExtra);
+    }
+    SECTION("exactly the bound drops nothing, and no sink counts nothing") {
+        std::vector<std::string> skipped;
+        std::size_t dropped = 0;
+        (void)live::parse_processes(repeat("z\n", kCap), &skipped, &dropped);
+        CHECK(dropped == 0);
+        std::size_t untouched = 0;
+        (void)live::parse_processes(repeat("z\n", kCap + kExtra), nullptr, &untouched);
+        CHECK(untouched == 0); // a caller that keeps nothing counts nothing
+    }
+    SECTION("generic raw lines") {
+        const auto lk = live::resolve_dashboard_kind("battery");
+        REQUIRE(lk);
+        const auto g = live::parse_generic_rows(*lk, repeat("junk\n", kCap + kExtra) + "battery|1|ok|50|-1|-1|-1\n");
+        CHECK(g.rows.size() == 1);
+        CHECK(g.raw_rows.size() == kCap);
+        CHECK(g.raw_rows_capped);
+        CHECK(g.raw_rows_dropped == kExtra);
+        const auto none = live::parse_generic_rows(*lk, repeat("junk\n", kCap));
+        CHECK_FALSE(none.raw_rows_capped);
+        CHECK(none.raw_rows_dropped == 0);
+    }
+}
+
 // ── The published REST contract is pinned to the kind table ──────────────────────────────────
 //
 // The OpenAPI document is a hand-kept literal, so its `kind` enums and the sentence that names the

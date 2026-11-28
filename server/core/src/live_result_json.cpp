@@ -16,7 +16,9 @@ using json = nlohmann::ordered_json; // insertion order: the REST key order is p
 
 /// `notes` (bounded) and, when some were left out, `notes_omitted`. Each note is at most
 /// kLiveNoteMaxBytes; the cut backs up to a character boundary, so the note can be 1 to 3 bytes shorter (a multibyte character or invalid input at the cut).
-void put_notes(json& o, const std::vector<std::string>& lines) {
+/// `parser_dropped` is the number of further non-data lines the parser itself dropped at its own
+/// kMaxLiveRows bound (counted, never kept): `notes_omitted` is the true total of lines left out.
+void put_notes(json& o, const std::vector<std::string>& lines, std::size_t parser_dropped = 0) {
     json notes = json::array();
     const std::size_t kept = std::min(lines.size(), kLiveMaxNotes);
     for (std::size_t i = 0; i < kept; ++i) {
@@ -27,8 +29,9 @@ void put_notes(json& o, const std::vector<std::string>& lines) {
             yuzu::server::utf8_clamp_prefix(lines[i], kLiveNoteMaxBytes), kLiveNoteMaxBytes));
     }
     o["notes"] = std::move(notes);
-    if (lines.size() > kept)
-        o["notes_omitted"] = lines.size() - kept;
+    const std::size_t omitted = (lines.size() - kept) + parser_dropped;
+    if (omitted > 0)
+        o["notes_omitted"] = omitted;
 }
 
 /// A generic status row as the note text: the kind's prefix and its columns joined by `|`, without
@@ -94,7 +97,7 @@ LiveResultJson render_generic(const LiveKind& lk, const std::string& token, cons
     o["columns"] = std::move(cols);
     o["rows"] = std::move(rows);
     o["raw_rows"] = std::move(raws);
-    put_notes(o, notes);
+    put_notes(o, notes, g.raw_rows_dropped);
     o["count"] = data.size();
     r.count = data.size();
     // A kind where no data row is normal is still empty when the device wrote nothing at all:
@@ -121,18 +124,23 @@ std::optional<LiveResultJson> live_result_json(std::string_view kind, const std:
     LiveResultJson r;
     json o = json::object();
     std::vector<std::string> skipped;
+    // Non-data lines the parser dropped at its own bound. A non-zero count cuts the answer exactly
+    // as the generic kinds' raw_rows_capped does (truncated: REST refuses, MCP flags).
+    std::size_t skipped_dropped = 0;
     if (kind == "uptime") {
-        const auto u = parse_uptime(output, &skipped);
+        const auto u = parse_uptime(output, &skipped, &skipped_dropped);
         o["kind"] = "uptime";
         o["result_status"] = std::string(to_token(result_status));
         if (u.display)
             o["uptime_display"] = *u.display;
         if (u.seconds)
             o["uptime_seconds"] = *u.seconds;
-        put_notes(o, skipped);
+        put_notes(o, skipped, skipped_dropped);
+        r.truncated = skipped_dropped > 0;
         r.empty = !u.display && !u.seconds;
     } else if (kind == "processes") {
-        auto rows = parse_processes(output, &skipped);
+        auto rows = parse_processes(output, &skipped, &skipped_dropped);
+        r.truncated = skipped_dropped > 0;
         if (max_rows > 0 && rows.size() > max_rows) {
             rows.resize(max_rows);
             r.truncated = true;
@@ -146,11 +154,11 @@ std::optional<LiveResultJson> live_result_json(std::string_view kind, const std:
         o["kind"] = "processes";
         o["result_status"] = std::string(to_token(result_status));
         o["processes"] = std::move(procs);
-        put_notes(o, skipped);
+        put_notes(o, skipped, skipped_dropped);
         o["count"] = r.count;
     } else if (kind == "disk") {
-        auto d = parse_disk(output, &skipped);
-        r.truncated = d.rows_capped;
+        auto d = parse_disk(output, &skipped, &skipped_dropped);
+        r.truncated = d.rows_capped || skipped_dropped > 0;
         if (max_rows > 0 && d.rows.size() > max_rows) {
             d.rows.resize(max_rows);
             r.truncated = true;
@@ -167,7 +175,7 @@ std::optional<LiveResultJson> live_result_json(std::string_view kind, const std:
         o["kind"] = "disk";
         o["result_status"] = std::string(to_token(result_status));
         o["filesystems"] = std::move(fs);
-        put_notes(o, skipped);
+        put_notes(o, skipped, skipped_dropped);
         o["count"] = r.count;
     } else if (!lk->columns.empty()) {
         return render_generic(*lk, std::string(kind), output, max_rows, result_status);
