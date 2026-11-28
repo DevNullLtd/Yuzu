@@ -739,6 +739,62 @@ Targets scan_node_targets() {
     return scan_targets(node_candidate_roots(), read_network_mounts);
 }
 
+SweepTargets sweep_targets(const std::array<std::optional<std::vector<std::string>>, 4>& candidates,
+                           const MountTableReader& read_mounts, AccessLog on_access) {
+    const auto mounts = read_mounts();
+    SweepTargets out;
+    out.all.mount_table_unreadable = !mounts;
+    // The union keeps first-seen order. The sets keep each append one lookup: a python parent
+    // can name tens of thousands of roots.
+    std::unordered_set<std::string> seen_roots;
+    std::unordered_set<std::string> seen_mounts;
+    const auto add_once = [](std::vector<std::string>& to, std::unordered_set<std::string>& seen,
+                             const std::vector<std::string>& from) {
+        for (const auto& s : from)
+            if (seen.insert(s).second)
+                to.push_back(s);
+    };
+    for (std::size_t k = 0; k < candidates.size(); ++k) {
+        if (!candidates[k])
+            continue;
+        Targets t = scan_targets(*candidates[k], [&mounts] { return mounts; }, on_access);
+        add_once(out.all.roots, seen_roots, t.roots);
+        add_once(out.all.network_mounts, seen_mounts, t.network_mounts);
+        out.kinds[k] = std::move(t);
+    }
+    return out;
+}
+
+SweepTargets sweep_targets(const std::array<bool, 4>& requested) {
+    const auto mounts = read_network_mounts();
+    std::array<std::optional<std::vector<std::string>>, 4> candidates;
+    if (requested[0])
+        candidates[0] = candidate_roots();
+    if (requested[1]) {
+        candidates[1].emplace(); // no table, no listing: reported as unreadable
+        if (mounts) {
+            const PosixFs fs{*mounts};
+            candidates[1] = python_candidate_roots(make_child_lister(
+                [&fs](const std::string& dir, std::size_t cap) { return fs.list(dir, cap); }));
+        }
+    }
+    if (requested[2])
+        candidates[2] = node_candidate_roots();
+    if (requested[3])
+        candidates[3] = native_candidate_roots();
+    return sweep_targets(candidates, [&mounts] { return mounts; });
+}
+
+std::vector<std::string> sweep_root_order() {
+#if defined(__APPLE__)
+    return {"/Library/Java", "/Library/Frameworks/Python.framework/Versions", "/usr/local", "/opt/homebrew",
+            "/Applications"};
+#else
+    return {"/usr/lib/jvm",   "/usr/share/java",  "/usr/share/maven", "/usr/lib/node_modules",
+            "/usr/local/lib", "/usr/local/share", "/opt"};
+#endif
+}
+
 FsOps make_fs_ops(const Targets& targets, AccessLog on_access) {
     const auto fs = std::make_shared<const PosixFs>(targets.network_mounts, std::move(on_access));
     FsOps ops;
