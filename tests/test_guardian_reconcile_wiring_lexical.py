@@ -89,7 +89,7 @@ Invariants over the FLOW:
      call (HA WS-5, #5685: four outcomes). A degraded route-directory read aborts through
      `abort_degraded` and returns, an undelivered push counts `undelivered` and returns, and only
      the two delivered outcomes reach the `sent`/`sent_remote` counter and the `success` audit
-     row: a failed send must not count as sent, gauge or audit a reconcile that did not happen.
+     row, so a failed send is neither counted as sent nor audited as a success.
 
   w. A rule bundle that an invalidation overtook is never sent (the epoch check): the flow reads
      `const auto bundle_epoch = guardian_rule_bundle_cache_.epoch();` BEFORE the fresh generation
@@ -165,7 +165,8 @@ Invariants over the WIRING (server.cpp):
      `steady_clock::now()` reads are the statements immediately before and after the send
      statement, so only the send to the agent is timed (the route-directory read and the gateway
      forward are outside it); `forward_gateway_pending()` comes after them, under `if (sent)`;
-     and every return carries `in_send`.
+     every return carries `in_send`; and nothing stands between the end of the switch and the
+     final `count("undelivered")`.
      (u) pins SPELLING, not only values: it is a lexical match against the reviewed text, so a
      semantically equivalent rewrite in a form the patterns do not list (for example a
      `std::optional` unwrapped through `value_or`) is red until the gate is updated. It
@@ -1020,8 +1021,14 @@ def problems(src):
             if len(re.findall(r"\bforward_gateway_pending\(", sg)) != 2:
                 out.append("send_guardian_push must call forward_gateway_pending() exactly twice, once per "
                            "success branch (u)")
-            if not re.search(r'\bcount\( ?"undelivered" ?\) ?; ?' + ret("undelivered") + r" ?\}$", sg.strip()):
-                out.append("send_guardian_push no longer ends on an undelivered fall-through (u)")
+            # Nothing stands between the end of the switch and the final count: a statement added
+            # there (a second send, a return, a write to in_send) would run on the undelivered path.
+            if not re.search(r"\bcase " + K + r'no_route ?: ?break ?; ?\} ?count\( ?"undelivered" ?\) ?; ?' +
+                             ret("undelivered") + r" ?\}$", sg.strip()):
+                out.append("send_guardian_push no longer ends on an undelivered fall-through straight after "
+                           "the switch (u)")
+            if len(re.findall(r"\breturn\b", sg)) != len(re.findall(r"\b" + ret(r"\w+"), sg)):
+                out.append("send_guardian_push has a return that does not carry in_send (u)")
 
     # (i) whole-file items.
     # (?<![\w"])/(?![\w"]): a string literal that is exactly the name is data, not a member.
@@ -1935,6 +1942,24 @@ SERVER_MUTATIONS = [m for m in MUTATIONS if m[2] in SERVER_LETTERS] + [
     ("send_guardian_push drops the time inside the send from its final answer",
      _after(SGP, 'count("undelivered");\n        return {.outcome = GuardianPushOutcome::undelivered, .in_send = in_send};',
             'count("undelivered");\n        return {.outcome = GuardianPushOutcome::undelivered};'), "(u)"),
+    # (u) nothing between the end of the switch and the final count; every return carries the time;
+    # four clock reads; the time starts at zero. Each row below is caught by one rule only.
+    ("send_guardian_push sends again after the switch",
+     _after(SGP, 'count("undelivered");\n        return {',
+            '(void)registry_.send_to(agent_id, cmd);\n        count("undelivered");\n        return {'), "(u)"),
+    ("send_guardian_push clears the time inside the send before its final answer",
+     _after(SGP, 'count("undelivered");\n        return {',
+            'in_send = std::chrono::nanoseconds{0};\n        count("undelivered");\n        return {'), "(u)"),
+    ("send_guardian_push answers before the route is read, without the time inside the send",
+     _after(SGP, "        // Only the send to the agent is timed,",
+            "        if (agent_id.empty())\n            return {.outcome = GuardianPushOutcome::undelivered};\n"
+            "        // Only the send to the agent is timed,"), "(u)"),
+    ("send_guardian_push reads the clock a fifth time",
+     _after(SGP, "        // Only the send to the agent is timed,",
+            "        const auto t0 = std::chrono::steady_clock::now();\n"
+            "        // Only the send to the agent is timed,"), "(u)"),
+    ("send_guardian_push starts the time inside the send above zero",
+     _after(SGP, "in_send{0};", "in_send{std::chrono::seconds(1)};"), "(u)"),
 ]
 
 # Mutations over guardian_push_builder.cpp (the bundle loader's evaluation order).
