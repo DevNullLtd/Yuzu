@@ -426,11 +426,13 @@ jobs:
         id: test
         env:
           LD_PRELOAD: ${{ runner.temp }}/libgai_sync_shim.so
-          # #2181: the boot-window SIGTERM fuzz entry (tests/meson.build) is #2181
-          # evidence only under TSan. About 1% of launches land in the race window
-          # (measured 5/480), so 30 iterations x 2 modes = 60 launches gives ~45%
-          # detection per run (~84% over three nights). ~265 s against the entry's
-          # 300 s x --timeout-multiplier 2 = 600 s budget; keep it under that.
+          # #2181: the boot-window SIGTERM fuzz entry (tests/meson.build) only gives
+          # #2181 evidence under TSan. On the unfixed code TSan reported the race in
+          # ~1% of launches (5/480, uniform mode; the kvstore-mode rate was not
+          # measured). If that rate holds in both modes, 30 iterations x 2 modes = 60
+          # launches catch a regression in ~45% of runs (~84% over three runs).
+          # Runtime ~265 s (60 x ~4.4 s); keep it well inside the entry's meson
+          # timeout x this step's --timeout-multiplier.
           YUZU_BOOT_SIGTERM_FUZZ_ITERS: "30"
         # --timeout-multiplier 2: see the asan Test step (#2092 shard budgets).
         # YUZU_TEST_PROGRESS (governance follow-up, #4153 round 4): see the asan Test
