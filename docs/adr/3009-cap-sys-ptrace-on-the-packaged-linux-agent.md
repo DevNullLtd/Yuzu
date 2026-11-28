@@ -110,10 +110,10 @@ only, no approval; `role-gated` = approval gate).
 |---|---|---|
 | `filesystem` `read`, `search`, `exists`, `list_dir`, `search_dir`, `get_acl`, `get_signature`, `get_version_info`, on a `/proc/<pid>/` path | `auto` | `environ`, `mem`, `maps`, `smaps`, `smaps_rollup`, `numa_maps`, `cmdline`, `fd`, `fdinfo`, `map_files`, `auxv`, `stack`, `syscall`, `mountinfo`, `cwd`, `root`, `exe` are refused when the caller's spelling or the resolved path has that name (`is_proc_secret_spelling`, `is_proc_secret_path`) |
 | The same actions, on `exe`, `cwd`, `root`, `fd/<n>` or `map_files/<range>` of any pid, in any spelling (literal, relative, with `..` or `//`), or a path beneath one | `auto` | Refused **for every pid** before the path is resolved: the caller's spelling is made absolute and judged with `..` kept and with `..` folded. Measured before this check: another account's `exe`, `cwd`, `root` and `fd/<n>` stat and resolved to their targets for the agent with the grant (a descriptor target's type, size and content, a directory's entries), and `map_files/<range>` answered `EPERM` to `stat` and open, so the plugin never returned it. Pids that resolved before this change (same-account processes, any process on a root or dev agent) are refused now. The pure decision has unit rows |
-| The same actions, on a route that spells no `/proc` name (a symlink elsewhere to one of those links) | `auto` | Refused by one `openat2(O_PATH, RESOLVE_NO_MAGICLINKS)` call, only on `ELOOP` (`crosses_procfs_magic_link`), after the existing existence check. **Read from the code; the probe was not measured on a Linux host** (owed: `ELOOP` for `exe`, `cwd`, `root` and `fd/<n>`, success for an ordinary path). It needs Linux 5.6 and no seccomp refusal of `openat2`; where either is missing this route is not refused and only the spelling check holds |
+| The same actions, on a route that spells no `/proc` name (a symlink elsewhere to one of those links) | `auto` | Refused by one `openat2(O_PATH, RESOLVE_NO_MAGICLINKS)` call, only on `ELOOP` (`crosses_procfs_magic_link`), after the existing existence check. **Measured on one host (kernel 6.18.58.1, WSL2), as root, outside the unit:** `ELOOP` for `exe`, `cwd`, `root` and `fd/<n>` of the process itself, its parent and pid 1, for a symlink elsewhere to `exe` and to `fd/<n>`, for a path beneath `cwd` or `root`, for `ns/pid` and for `/etc/../proc/self/exe`; success for `/etc/hostname`, `/tmp`, `/proc/self/status` and `/proc/1/status`. Another account's link under the unit's account was not run. It needs Linux 5.6 and no seccomp refusal of `openat2`; where either is missing this route is not refused and only the spelling check holds |
 | `filesystem` `file_hash` | `auto` | Hashes through a child that holds no capability |
 | `filesystem` `find_by_hash`, `replace` (`dry_run`); `content_dist` `upload_file`; `file_search` | `role-gated` | Whatever the caller-named path resolves to |
-| `ioc` `check` | `auto` | A path whose spelling (both forms above) or resolved target is under `/proc`, `/sys` or `/dev` is refused (`pseudo_filesystem`); a symlink elsewhere to a `/proc` link is refused by the same probe, after the mount judge (read from the code; the measurement is owed) |
+| `ioc` `check` | `auto` | A path whose spelling (both forms above) or resolved target is under `/proc`, `/sys` or `/dev` is refused (`pseudo_filesystem`); a symlink elsewhere to a `/proc` link is refused by the same probe, after the mount judge (the probe is measured, see the row above) |
 | `processes` `list`, `query` | `auto` | Name, or the command line where `argv[0]` is an absolute path. World-readable before and after on a default `/proc`; **new** for other accounts where `hidepid` hid them (the `echo` process source reads the same command lines) |
 | `processes` `list_hashed`, `list_tree`; `procfetch` `fetch` | `auto` | **New:** executable path and the hash of the running image (the intent of the grant) |
 | `netstat` `netstat_list`, `attribution` | `auto` | **New:** which process owns a socket, and for `attribution` its executable path. Descriptor targets are read to match sockets and are not returned |
@@ -166,7 +166,7 @@ operator checks with `systemctl show -p SystemCallFilter yuzu-agent` that the `~
 operator who applied the allow-list recipe (see Cost) sees an allow list with no `~` in which none of the
 three appears.
 
-**Not measured:** the `openat2` probe of the `filesystem` and `ioc` plugins on any Linux host; a host
+**Not measured:** the `openat2` probe on another kernel, or for another account's link under the unit's account; a host
 with SELinux enforcing; systemd 239 (the oldest the unit names, itself untested) and any other systemd
 or kernel version, including a kernel without `pidfd_getfd`; aarch64; the x32 entry; an AppArmor
 profile; the packaged agent binary itself.
@@ -196,18 +196,21 @@ The rulings of the product owner on #8072, with their dates:
 - 2026-11-27: block `ptrace` and `process_vm_writev`. 2026-11-28: block `pidfd_getfd` as well.
 - 2026-11-28, given after the measurements above, in the owner's words:
   - "Accept and record" for the same-account `/proc/<pid>/mem` write, the file-capability exception
-    of D3, and the host families not measured (systemd 239, SELinux enforcing and aarch64 are
-    named).
+    of D3, and the host families not measured (systemd 239 and SELinux enforcing are
+    named; aarch64 was not put to the owner and stays under Not measured).
   - "Accept" for other accounts' command lines in `processes.list`, `processes.query` and the `echo`
     process capture on a host that hides other accounts' processes.
   - "Add a check" for an operator's `SystemCallFilter=` drop-in merging with the shipped list (see
     Verification).
 
-The acceptance goes no further than those answers. The packaged agent binary itself was not
-measured and is not an accepted gap: it is owed on a Linux host before the change is pushed. No
-ruling is recorded for the descriptor route (another account's open descriptors re-opened through
-`/proc/<pid>/fd`: a pipe read takes the data from its owner, an unsealed memfd is writable). It is
-stated above as measured; this record does not call it accepted, and it is put to the owner.
+- 2026-11-28, in the owner's words: "Accept and record" for the descriptor route (another account's
+  open descriptors re-opened through `/proc/<pid>/fd`: a pipe read takes the data from its owner, an
+  unsealed memfd is writable), as measured above.
+- 2026-11-28, in the owner's words: "Accept" for the filesystem and `ioc.check` refusal of the
+  `/proc/<pid>/{exe,cwd,root,fd/<n>,map_files}` spellings for every pid, including pids where they
+  resolved before this change.
+
+The acceptance goes no further than those answers. The agent binary built from this branch was run under a verbatim copy of the unit (the capability check ran in full: 101 PASS, one WARN by design); a `.deb` or `.rpm` install was not run.
 
 ## Verification
 
@@ -227,7 +230,6 @@ stated above as measured; this record does not call it accepted, and it is put t
 - `tests/test_filesystem_reserved_wiring_lexical.py` pins the `/proc` spelling test and the
   `openat2` probe at their call sites in the `filesystem` and `ioc` plugins, and
   `tests/unit/test_filesystem_reserved_paths.cpp` and `tests/unit/test_local_path_policy.cpp` hold
-  the pure rows and the Linux-only rows for them. The Linux-only rows were not run when this record
-  was written.
+  the pure rows and the Linux-only rows for them. The agent unit-test shards A, B and C pass on one Linux host (kernel 6.18.58.1, WSL2); the capability check ran in full with the agent binary built from this branch under a verbatim copy of the unit (101 PASS, one WARN by design); a `.deb` or `.rpm` install was not run.
 - The file-capability rows in D3 and the tables above are a recorded measurement, not a CI
   assertion.
