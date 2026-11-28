@@ -1831,9 +1831,9 @@ flip, with a red-first test each:
     `docs/user-manual/guaranteed-state.md`). Residuals, each stated plainly: there is no agent-side
     counter or heartbeat tag for a forced verdict, and the only agent-side evidence is the log line
     `Guardian: census resync requested (marked=N, ...)`; the server has no feedback channel, so a
-    flagged push to an agent that predates the field, or to one that is unreachable at push time,
-    looks the same as a success or is never resynced, and nothing lists the agents that were missed;
-    on the legacy path the flag is ignored, and on legacy Linux the systemd Service guard re-emits
+    flagged push to an agent that is unreachable at push time is never resynced, and one to an
+    agent on the legacy path looks the same as a success; nothing lists the agents that were
+    missed; on the legacy path the flag is ignored, and on legacy Linux the systemd Service guard re-emits
     drift but never `guard.compliant`, so a compliant Linux Service rule cannot be resynced there
     (legacy File and Registry guards do not arm off Windows; legacy compliant re-emission on Windows
     is a code-read claim, not measured); a full outbox defers a forced verdict to the rule's normal
