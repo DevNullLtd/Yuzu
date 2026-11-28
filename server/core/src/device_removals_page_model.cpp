@@ -319,13 +319,14 @@ ReadFailure describe_read_error(const ReadFault& fault, Surface surface) {
         return f;
     case ReadError::kClaimWarming:
         // RETRYABLE: the store is fine and nothing is served. A 503 with a Retry-After of the seconds
-        // until the claim is 300 s old (at least 1, at most 600), no domain audit row (like the busy
-        // and too-old refusals: nothing was served).
+        // until the claim is 300 s old (at least 1, at most 600). No domain audit row on either
+        // transport: REST writes no row, MCP writes its generic call row (outcome `failure`), like the
+        // too-old refusal.
         f.unavailable = true;
         f.retry_after_ms = std::clamp<std::int64_t>(fault.wait_s, 1, 600) * 1000;
         f.retry_after_header = true;
         f.remediation = kClaimWarmingRemediation;
-        f.audit_outcome = "failure";
+        f.audit_outcome = "failure"; // read by MCP only (its generic call row); REST writes no row
         f.audit_detail = std::format("device removals ({}) state=completeness record repaired within 300 s", name);
         return f;
     case ReadError::kCount: // a sentinel, not an error: answered like an out-of-range value

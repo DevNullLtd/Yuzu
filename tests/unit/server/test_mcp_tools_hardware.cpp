@@ -3829,8 +3829,9 @@ TEST_CASE("removals REST: a first page whose watermark is below complete_since i
     const json err = json::parse(res->body)["error"];
     CHECK(err["retry_after_ms"] == 120000);
     CHECK(err.contains("remediation"));
-    CHECK(res->body.find("r1") == std::string::npos); // nothing served
-    CHECK(t.domain_rows.empty());                      // like busy and too-old: no domain row
+    CHECK(t.removals_store.queries.size() == 1); // the rows were read first and then discarded
+    CHECK(res->body.find("\"removals\":") == std::string::npos); // nothing served
+    CHECK(t.domain_rows.empty());                           // no domain row; REST writes no row at all
     CHECK(res->get_header_value("Sec-Audit-Failed").empty());
     // Not the busy refusal: the cap was not hit.
     CHECK(t.busy_seen.empty());
@@ -4237,9 +4238,12 @@ TEST_CASE("mcp list_device_removals: a first page whose watermark is below compl
     CHECK(r["error"]["code"] == mcp::kInternalError);
     CHECK(r["error"]["data"]["retry_after_ms"] == 120000);
     CHECK(r["error"]["data"]["remediation"].get<std::string>().find("retry after the hint") != std::string::npos);
-    CHECK(r.dump().find("\"r1\"") == std::string::npos);
+    CHECK(t.removals_store.queries.size() == 1); // the rows were read first and then discarded
+    CHECK(r.dump().find("\"removals\"") == std::string::npos); // nothing served
     CHECK(t.domain_rows.empty());
-    CHECK(t.generic_rows.empty()); // nothing was served and nothing was meant to persist
+    // Every MCP call is logged: the generic call row only (no domain row, a failure outcome).
+    REQUIRE(t.generic_rows.size() == 1);
+    CHECK(t.generic_rows[0] == "mcp.list_device_removals|failure");
     CHECK(t.busy_seen.empty());
     t.removals_store.watermark = claim;
     CHECK_FALSE(t.call("list_device_removals", {{"removed_since", claim}}).contains("error"));

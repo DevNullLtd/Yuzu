@@ -279,6 +279,12 @@ public:
     /// old (`device_removals_page::ReadError::kClaimWarming`).
     [[nodiscard]] std::optional<std::int64_t> removals_complete_since();
 
+    /// The text of the guard's every-pass statement that repairs a missing or damaged claim
+    /// (`$1` = the pass's own reading of the database clock, epoch seconds). Exposed so a test can run
+    /// the PRODUCTION text with a chosen `$1` and prove it writes the clock at the moment of the
+    /// statement, floored at `$1` (decision 15(g) of the review record); nothing else uses it.
+    [[nodiscard]] static const char* removals_repair_claim_sql() noexcept;
+
     /// The database epoch: `e1:` and 16 lowercase hex digits, a digest over the cluster's
     /// `system_identifier`, the current WAL timeline (the first 8 hex digits of the current WAL file
     /// name, as the leader elector reads it) and the identity (oid) of the `device_removal` table. It

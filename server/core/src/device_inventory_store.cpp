@@ -1536,10 +1536,9 @@ DeviceInventoryStore::list_device_removals(const DeviceRemovalQuery& q) {
 //        days: a Step decline, then a Wipe decline, then the repeat drains) moves the claim by the
 //        FULL step.
 //  (iii) a step over 90 days that is then corrected backward leaves the claim in the FUTURE:
-//        removed_since = now is refused as too old and a handed-out watermark max(clock - 300,
-//        claim) is refused as in the future, until real time passes the claim or an operator
-//        repairs the row. No short 200 ever results: the claim is honest about deletes that
-//        happened. Repair (operator action on a clock anomaly, run after the clock is corrected, as its
+//        removed_since = now is refused as too old until real time passes the claim or an operator
+//        repairs the row. No short 200 results from the claim itself (it is honest about deletes
+//        that happened; a hand edit to another plausible number is not detected). Repair (operator action on a clock anomaly, run after the clock is corrected, as its
 //        own autocommit statement): set the value to `clock_timestamp()`, NOT the clock minus 300 s (a
 //        value 300 s lower can sit below a tombstone a future-clock pass deleted within the last 300 s,
 //        which would serve a short 200; decision 15(g)), and run the epoch bump of the server-admin
@@ -1552,6 +1551,8 @@ DeviceInventoryStore::list_device_removals(const DeviceRemovalQuery& q) {
 // pass repairs nothing,
 // and the repair is logged at WARN by the guard. Until the next hourly pass reads degrade (503): the
 // reader never guesses. The prune takes no lease beyond the guard's own.
+const char* DeviceInventoryStore::removals_repair_claim_sql() noexcept { return kRemovalsRepairClaimSql; }
+
 int DeviceInventoryStore::run_retention_prune_removals() {
     if (!open_)
         return -1;

@@ -2408,11 +2408,13 @@ sync, defeating the hash-skip protocol.
   says nothing about a device that stopped reporting without being decommissioned. A pull whose
   `removed_since` is older than `complete_since` receives the terminal `400`; `complete_since` is never
   later than about 90 days back (except on a store younger than about 90 days, where it is the
-  seed, the creation time minus 300 s), so a consumer that pulls within 90 days is not refused (a longer gap
+  seed, the creation time minus 300 s, and after a repair, where it is the database clock of the repair
+  until the 90 day cutoff overtakes it, about 90 days), so a consumer that pulls within 90 days is not refused (a longer gap
   may be served or refused: always act on the refusal). To start
   (and to recover from that refusal), in this order: call the feed with `removed_since` set to the
   current time of an NTP-synchronised host (a consumer clock more than 60 s ahead of the server is
-  refused as a future value), without `epoch`, and keep the `next_removed_since` and the `epoch` of that first page; then run the full walks of the
+  refused as a future value), without `epoch`, and keep the `next_removed_since` and the `epoch` of that first page (right after a repair of the
+  completeness claim that first page can be a retryable error for up to 300 seconds: wait the `Retry-After` hint and send the same request again); then run the full walks of the
   hardware CI and of the installed software and reconcile; then continue pulling from the kept values.
   The watermark comes first so that a removal landing during the walks is still delivered. A database
   restore or failover changes the epoch: a pull that sends `epoch` (or carries a cursor issued under the

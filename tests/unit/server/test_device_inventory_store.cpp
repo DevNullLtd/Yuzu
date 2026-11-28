@@ -5974,6 +5974,15 @@ TEST_CASE("a repaired removals claim is never below a tombstone a pass already d
         auto lease = pool.acquire();
         REQUIRE(lease);
         set_complete_since(pool, db_now_secs(pool) + 10 * kDay);
+        // A failed REQUIRE below must not leave the pooled connection inside an open transaction.
+        struct RollbackOnExit {
+            PGconn* conn;
+            bool done = false;
+            ~RollbackOnExit() {
+                if (!done)
+                    (void)yuzu::server::pg::exec_params(conn, "ROLLBACK", std::vector<std::string>{});
+            }
+        } guard{lease.get()};
         REQUIRE(yuzu::server::pg::exec_params(lease.get(), "BEGIN", std::vector<std::string>{}).status() ==
                 PGRES_COMMAND_OK);
         // Pin the transaction start, then let the clock move past a whole second.
@@ -5988,9 +5997,44 @@ TEST_CASE("a repaired removals claim is never below a tombstone a pass already d
                     .status() == PGRES_COMMAND_OK);
         REQUIRE(yuzu::server::pg::exec_params(lease.get(), "COMMIT", std::vector<std::string>{}).status() ==
                 PGRES_COMMAND_OK);
+        guard.done = true;
         const auto claim = store.removals_complete_since();
         REQUIRE(claim.has_value());
         CHECK(*claim >= late_at); // with `now()` this is late_at - 1 or less
+    }
+    SECTION("the production text of the automatic repair writes the clock, floored at the pass reading") {
+        // The guard binds `$1` = the pass's own reading. Run the PRODUCTION statement with a chosen
+        // `$1`: a reading far behind the clock must lose to `clock_timestamp()` (the old `$1` text
+        // would write the stale reading), a reading ahead of the clock is the floor, and a valid row
+        // is left alone.
+        const std::string sql = DeviceInventoryStore::removals_repair_claim_sql();
+        const auto run = [&](long long reading) {
+            auto lease = pool.acquire();
+            REQUIRE(lease);
+            REQUIRE(yuzu::server::pg::exec_params(lease.get(), sql.c_str(),
+                                                  std::vector<std::string>{std::to_string(reading)})
+                        .status() == PGRES_COMMAND_OK);
+        };
+        exec_stmt(pool, "DELETE FROM device_inventory_store.retention_meta WHERE key = 'removals_complete_since'");
+        run(db_now_secs(pool) - 1000);
+        auto claim = store.removals_complete_since();
+        REQUIRE(claim.has_value());
+        CHECK(*claim >= db_now_secs(pool) - 5);
+        CHECK(*claim <= db_now_secs(pool) + 5);
+
+        exec_stmt(pool, "UPDATE device_inventory_store.retention_meta SET value = 'garbled' "
+                        "WHERE key = 'removals_complete_since'");
+        const long long ahead = db_now_secs(pool) + 1000;
+        run(ahead);
+        claim = store.removals_complete_since();
+        REQUIRE(claim.has_value());
+        CHECK(*claim == ahead);
+
+        set_complete_since(pool, 1'700'000'000);
+        run(db_now_secs(pool));
+        claim = store.removals_complete_since();
+        REQUIRE(claim.has_value());
+        CHECK(*claim == 1'700'000'000);
     }
     SECTION("the automatic repair of a deleted claim row") {
         exec_stmt(pool, "DELETE FROM device_inventory_store.retention_meta WHERE key = 'removals_complete_since'");

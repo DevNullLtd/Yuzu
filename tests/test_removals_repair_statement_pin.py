@@ -39,8 +39,13 @@ def main() -> int:
         if s != want:
             print(f"review record statement differs from the test constant:\n  doc : {s}\n  test: {want}")
             bad += 1
-    book = [ln.strip() for ln in RUNBOOK.read_text(encoding="utf-8").splitlines()
+    # The runbook block ends the statement with the `;` psql needs; the record and the test do not.
+    book = [ln.strip().rstrip(";") for ln in RUNBOOK.read_text(encoding="utf-8").splitlines()
             if ln.startswith("UPDATE device_inventory_store.retention_meta SET value = ")]
+    for ln in RUNBOOK.read_text(encoding="utf-8").splitlines():
+        if ln.startswith("UPDATE device_inventory_store.retention_meta SET value = ") and not ln.strip().endswith(";"):
+            print("runbook statement does not end with ';' (psql would wait at the continuation prompt)")
+            bad += 1
     if not book:
         print("no operator repair statement found in the server administration guide")
         return 1
@@ -55,6 +60,17 @@ def main() -> int:
         if re.search(r"-\s*300", s):
             print(f"{label} statement subtracts 300 s (decision 15(g))")
             bad += 1
+    # Every residual id the record cites must be a defined table row (a deleted row once left three
+    # dangling citations).
+    defined = set(re.findall(r"^\| (DEVREM-[A-Z0-9-]+) \|", doc, re.M))
+    cited = set()
+    for m in re.finditer(r"DEVREM-[A-Z0-9]+(?:-[A-Z0-9]+)*", doc):
+        if doc[m.end():m.end() + 1] == "*":
+            continue  # a wildcard such as DEVREM-*
+        cited.add(m.group(0))
+    for c in sorted(cited - defined):
+        print(f"{c} is cited in the review record but is not a defined table row")
+        bad += 1
     return 1 if bad else 0
 
 

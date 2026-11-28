@@ -646,6 +646,14 @@ TEST_CASE("removals page model: a first page whose watermark is below complete_s
     CHECK(f.retry_after_ms == 121'000);
     CHECK(f.retry_after_header);
     CHECK_FALSE(f.domain_audit_row);
+    CHECK(f.remediation == drp::kClaimWarmingRemediation);
+    CHECK(f.audit_outcome == "failure"); // read by MCP only (its generic call row); REST writes no row
+    CHECK(f.audit_detail == "device removals (REST) state=completeness record repaired within 300 s");
+    // One voice for both surfaces.
+    const auto m = drp::describe_read_error(p.error(), drp::Surface::kMcp);
+    CHECK(m.message == f.message);
+    CHECK(m.retry_after_ms == f.retry_after_ms);
+    CHECK(s.queries.size() == 1); // the page was read (rows, then the claim last) and discarded
     // At the boundary (watermark equal to the claim) the page is served: the check is strict.
     s.watermark = 5120;
     const auto eq = page_of(s, request(5120));
@@ -664,14 +672,39 @@ TEST_CASE("removals page model: a first page whose watermark is below complete_s
     s.watermark = 5000;
     s.complete_since = 9000;
     CHECK(drp::describe_read_error(page_of(s, request(9000)).error(), drp::Surface::kMcp).retry_after_ms == 600'000);
-    s.complete_since = 5001;
+    s.complete_since = 5001; // watermark = claim - 1: still refused, the wait is the 1 s gap plus 1
     CHECK(drp::describe_read_error(page_of(s, request(5001)).error(), drp::Surface::kMcp).retry_after_ms == 2000);
+}
+
+TEST_CASE("removals page model: a cursor page is never refused as warming",
+          "[removals][page_model][watermark][claim-warming]") {
+    auto s = store_of(3);
+    s.complete_since = 1000;
+    const auto first = page_of(s, request(1000, {}, 1));
+    REQUIRE(first);
+    REQUIRE_FALSE(first->next_cursor.empty());
+    // The claim is now above the watermark (a repair a moment ago): a first page is refused, but a
+    // walk already in flight (removed_since at or above the claim, a cursor) is served: the cursor
+    // page never reads the watermark.
+    s.watermark = 500;
+    const auto next = page_of(s, request(1000, first->next_cursor, 1));
+    REQUIRE(next);
+    CHECK_FALSE(next->next_removed_since.has_value());
 }
 
 TEST_CASE("removals page model: a refused warming page frees its slot",
           "[removals][page_model][watermark][bulk_read_slots][claim-warming]") {
     auto s = store_of(3);
     BulkReadSlots slots(1, std::chrono::milliseconds{20});
+    // Positive control: a served page holds the one slot until it is released, so `in_use()` can
+    // tell a held slot from a freed one.
+    {
+        auto ok = page_of(s, request(1000), std::nullopt, &slots);
+        REQUIRE(ok);
+        CHECK(slots.in_use() == 1);
+        ok->release_slot();
+        CHECK(slots.in_use() == 0);
+    }
     s.watermark = 5000;
     s.complete_since = 5100;
     const auto p = page_of(s, request(5100), std::nullopt, &slots);
