@@ -153,6 +153,16 @@ Every read sets a typed result status; a degraded read is `CONSTRAINED`, never a
 ## Sample output
 
 <!-- BEGIN GENERATED: plugin-doc-gen samples -->
+**Windows** — captured: windows Windows 10.0.26200 x86_64 · bare-metal · 2026-11-28 · LocalSystem (elevated) · leg-hash 0e9f0cc0885d
+
+```
+== action=inspect pid=18792 facet=sched
+status|inspect|constrained|windows:process_introspect:sched:class_and_affinity
+target|18792|00000000.134403638001704096|sched
+sched|win_below_normal|-|-|0-15
+[result_status] CONSTRAINED / PARTIAL / windows:process_introspect:sched:class_and_affinity
+```
+
 **macOS** — captured: macos macOS 26.6.2 arm64 · bare-metal · 2026-11-24 · euid 501 · leg-hash 0e9f0cc0885d
 
 ```

@@ -338,6 +338,36 @@
         "os_version": "macOS 26.6.2 arm64",
         "privilege": "euid 501"
       }
+    },
+    "windows": {
+      "actions": [
+        {
+          "action": "inspect",
+          "not_captured": null,
+          "params": "pid=18792 facet=sched",
+          "rc": 0,
+          "result_status": {
+            "completeness": "PARTIAL",
+            "provenance": "windows:process_introspect:sched:class_and_affinity",
+            "status": "CONSTRAINED"
+          },
+          "row_count": 3,
+          "rows": [
+            "status|inspect|constrained|windows:process_introspect:sched:class_and_affinity",
+            "target|18792|00000000.134403638001704096|sched",
+            "sched|win_below_normal|-|-|0-15"
+          ],
+          "truncated": false
+        }
+      ],
+      "stamp": {
+        "date": "2026-11-28",
+        "host_class": "bare-metal",
+        "leg_hash": "0e9f0cc0885d",
+        "os": "windows",
+        "os_version": "Windows 10.0.26200 x86_64",
+        "privilege": "LocalSystem (elevated)"
+      }
     }
   },
   "security": [
