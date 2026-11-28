@@ -170,8 +170,9 @@ struct Set {
         tail = tail.substr(s2 + 1);
     }
     const auto first = tail.substr(0, tail.find('/'));
-    for (std::string_view name : {"environ", "mem", "maps", "smaps", "smaps_rollup", "cmdline", "fd",
-                                  "fdinfo", "auxv", "stack", "syscall", "mountinfo", "cwd", "root", "exe"})
+    for (std::string_view name : {"environ", "mem", "maps", "smaps", "smaps_rollup", "numa_maps",
+                                  "map_files", "cmdline", "fd", "fdinfo", "auxv", "stack", "syscall",
+                                  "mountinfo", "cwd", "root", "exe"})
         if (first == name)
             return true;
     return false;

@@ -225,6 +225,10 @@ TEST_CASE("is_proc_secret_path: the agent's own /proc entries and any pid's secr
     CHECK(rsv::is_proc_secret_path("/proc/77/task/78/cmdline", 4242));
     CHECK(rsv::is_proc_secret_path("/proc/77/fd", 4242));
     CHECK(rsv::is_proc_secret_path("/proc/77/maps", 4242));
+    CHECK(rsv::is_proc_secret_path("/proc/77/numa_maps", 4242));
+    CHECK(rsv::is_proc_secret_path("/proc/77/map_files", 4242));
+    CHECK(rsv::is_proc_secret_path("/proc/77/task/78/numa_maps", 4242));
+    CHECK(rsv::is_proc_secret_path("/proc/77/map_files/7f00-7f10", 4242));
     CHECK_FALSE(rsv::is_proc_secret_path("/proc/77/status", 4242));    // ordinary introspection
     CHECK_FALSE(rsv::is_proc_secret_path("/proc/cpuinfo", 4242));
     CHECK_FALSE(rsv::is_proc_secret_path("/proc/4242x/status", 4242));

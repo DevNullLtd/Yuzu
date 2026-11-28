@@ -337,7 +337,8 @@ static std::unique_ptr<yuzu::agent::Agent> make_agent(yuzu::agent::Config cfg) {
 
 #ifdef __linux__
 // Drop the inheritable and ambient capability sets so exec'd children do not inherit
-// what the packaged unit grants the agent (CAP_DAC_READ_SEARCH, see yuzu-agent.service).
+// what the packaged unit grants the agent (CAP_DAC_READ_SEARCH and CAP_SYS_PTRACE, see
+// yuzu-agent.service).
 // The agent keeps its permitted/effective sets for its own in-process reads.
 //
 // Guarantee: after execve of a binary without file capabilities, a non-root child has

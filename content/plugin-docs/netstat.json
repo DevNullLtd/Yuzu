@@ -56,7 +56,7 @@
   "caveats": [
     "**UDP's remote address is not the same sentinel on every OS.** macOS and Windows report the literal `*` with `remote_port=0` for a UDP row (`macos_socket_walk.hpp:181,185`; `netstat_plugin.cpp:579,606`). Linux instead runs UDP rows through the same parser as TCP (`netstat_plugin.cpp:203-249`), so it reports the real value parsed from `/proc/net/udp*` — normally `0.0.0.0`, not `*`. The Linux sample below has no UDP rows to demonstrate this; it follows from the shared code path.",
     "**The Linux capture returned zero rows for both actions.** `docs/samples/linux.txt` was taken in a container with no active TCP/UDP connections at capture time (`euid 0`, i.e. privileged) — this is an empty result, not a failure; the plugin has no placeholder-row convention (see Outputs) so an idle host legitimately shows nothing.",
-    "**`/proc/[pid]/fd` access on Linux is per-owner, not blanket-readable.** `build_inode_to_pid_map`/`build_socket_and_proc_maps` skip a PID whose `fd` directory they can't open, counting the refusal; under the agent's default (non-root) Linux identity, sockets owned by other users resolve `pid=-1` in `netstat_list` and empty `process_name`/`process_path` in `attribution`, and the action sets `CONSTRAINED`/`PARTIAL` (`netstat:proc_fd_unreadable`) so the gap is flagged (macOS and Windows do not flag a refused read). The captured sample ran as root in a container and can't show this.",
+    "**`/proc/[pid]/fd` access on Linux is per-owner, not blanket-readable.** `build_inode_to_pid_map`/`build_socket_and_proc_maps` skip a PID whose `fd` directory they can't open, counting the refusal; for a non-root agent without `CAP_SYS_PTRACE` (the packaged unit holds it, ADR-3009), sockets owned by other users resolve `pid=-1` in `netstat_list` and empty `process_name`/`process_path` in `attribution`, and the action sets `CONSTRAINED`/`PARTIAL` (`netstat:proc_fd_unreadable`) so the gap is flagged (macOS and Windows do not flag a refused read). The captured sample ran as root in a container and can't show this.",
     "**TCP state name sets differ slightly per OS.** Linux's `tcp_state_str` has no `CLOSED`; Windows's `tcp_state_str_win` alone has `DELETE_TCB`; only Linux has a plain `CLOSE` (`netstat_plugin.cpp:76-103,453-482`; `macos_socket_walk.hpp:54-82`). A consumer matching on exact state strings across a mixed fleet should treat the set as a per-OS union, not one fixed enum.",
     "**`attribution`'s macOS dedup is deliberate, not inherited by accident.** `enumerate_and_stream_attribution` explicitly passes `dedup=true` to match `netstat_list`'s semantics; the retired `sockwho` used the opposite (one row per fd-holder). Do not revert this to `dedup=false` to restore sockwho's old shape (`netstat_plugin.cpp:429-435`)."
   ],
@@ -351,7 +351,7 @@
       "runs_as": "root — the LaunchDaemon has no `UserName` key (#1455 tracks narrowing this)"
     },
     {
-      "grant": "None declared — but see Caveats: `/proc/[pid]/fd` on another user's process needs a matching uid or `CAP_SYS_PTRACE`, which the \"default\" grant does not include",
+      "grant": "None declared — but see Caveats: `/proc/[pid]/fd` on another user's process needs a matching uid or `CAP_SYS_PTRACE`, which the packaged Linux unit grants (ADR-3009) and a dev launch or container does not unless given it",
       "if_refused": "`opendir()`/`ifstream` failures return silently (`if (!fd_dir) continue;` / `if (!f) return;`, `netstat_plugin.cpp:164-165,197-198`); an unresolved socket's `pid` stays `-1` (netstat_list) or its `process_name`/`process_path` stay empty (attribution) — never a typed status",
       "measured": "2026-09-06, container, at euid 0 (root) — captured privileged, not as the least-privilege agent",
       "os": "Linux",
@@ -370,7 +370,7 @@
       "completeness": "PARTIAL",
       "provenance": "`netstat:proc_fd_unreadable`",
       "status": "`CONSTRAINED`",
-      "when": "`/proc/<pid>/fd` could not be opened (EACCES/EPERM) for at least one process, so sockets owned by it carry no `pid` (and, for `attribution`, no process name or path). Rows are still emitted (a kernel thread also renders with an empty path), so the status, not the rows, says the list is incomplete. Grant `CAP_SYS_PTRACE` to the agent process only if that detail is needed; the packaged unit and the dev installer do not. **Linux only:** a refused read on macOS or Windows can still blank a row while the status stays `OK`, and other `/proc` readers are not tallied; treat `OK` there as not proof of completeness (tracked in #8165)."
+      "when": "`/proc/<pid>/fd` could not be opened (EACCES/EPERM) for at least one process, so sockets owned by it carry no `pid` (and, for `attribution`, no process name or path). Rows are still emitted (a kernel thread also renders with an empty path), so the status, not the rows, says the list is incomplete. The packaged Linux unit grants `CAP_SYS_PTRACE` (ADR-3009); this is the expected answer of an agent without it (a dev launch, a container, a unit with it opted out; the dev installer grants none). **Linux only:** a refused read on macOS or Windows can still blank a row while the status stays `OK`, and other `/proc` readers are not tallied; treat `OK` there as not proof of completeness (tracked in #8165)."
     }
   ],
   "samples": {
