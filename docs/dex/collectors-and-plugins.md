@@ -208,7 +208,9 @@ same way, so their replies are held there too.
 | Volumes (`volumes`) | `disk_actions`, `volumes` | `Inventory:Read` | Windows, macOS |
 
 Operators also need `Execution:Execute` and `GuaranteedState:Read` on the target
-device to use the DEX live route; see [signals](signals.md).
+device, plus a global `Inventory:Read` for the dispatched pair, to use the DEX live route; see
+[signals](signals.md) and the `POST /api/v1/dex/devices/{id}/live` entry in the
+[REST reference](../user-manual/rest-api.md).
 
 Plugin READMEs: [os_info](../../agents/plugins/os_info/README.md) and
 [processes](../../agents/plugins/processes/README.md). The other plugins in the table
