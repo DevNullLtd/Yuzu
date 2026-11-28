@@ -521,13 +521,18 @@ trees, and the libraries nested one level inside them (`BOOT-INF/lib/`, `WEB-INF
 It reads the archive files themselves in-process; no process is started and no nested archive is
 unpacked (the archive's directory and, when needed, two small entries are read).
 
-- **Where.** Linux and macOS only, in machine-wide locations only, walked in this order. Linux:
+- **Where.** Linux, macOS and Windows, in machine-wide locations only, walked in this order. Linux:
   `/usr/lib/jvm`, `/usr/share/java`, `/usr/share/maven`, `/usr/local/lib`, `/usr/local/share` and
-  `/opt`. macOS: `/Library/Java`, `/usr/local`, `/opt/homebrew` and `/Applications`. The root list
-  holds no per-user location, so an archive under a home directory is not looked for (a property of
-  the list: an archive found under a root is read wherever it sits). Windows is not read yet: it
-  answers one `unsupported` status row (`windows:planned`). Python distributions and Node packages
-  are listed by the `python` and `node` actions, described below.
+  `/opt`. macOS: `/Library/Java`, `/usr/local`, `/opt/homebrew` and `/Applications`. Windows: the
+  `Program Files` directory, then `Program Files (x86)`, named by the shell's known-folder lookup
+  (never an environment variable), on fixed local drives only; the `WindowsApps` directory directly
+  under each is not entered, and no reparse point (a junction, a symbolic link, a mount point) is ever
+  followed. The Windows leg is declared `supported` in the capability matrix on the measured scope: one
+  host, Windows 11 build 26200, an elevated administrator session; it answers `constrained` when a directory is refused or a bound is reached. The root list holds no per-user location, so
+  an archive under a home directory is not looked for (a property of the list: an archive found under
+  a root is read wherever it sits). Python distributions and Node packages are listed by the
+  `python` and `node` actions, described below; neither has a Windows leg yet and each answers one
+  `unsupported` status row (`windows:planned`).
 - **What a row holds.** Kind (`java`), name, version, where the version came from (`filename`,
   `pom`, `manifest`, or `unreadable` when no source gives one), path (a nested library is
   `<archive path>!<entry>`), size, modification time and the application folder it sits under.
@@ -552,7 +557,9 @@ unpacked (the archive's directory and, when needed, two small entries are read).
   reached (`budget_entries`, `budget_time`, `section_rows`, `anchor_rows`, `depth`), a directory
   could not be listed (`dir_unreadable`) or was cut at its cap (`dir_truncated`), an archive could
   not be enumerated or changed while it was read (`archive_unenumerated`, `archive_changed`), or the
-  mount table could not be read so nothing was walked (`mount_table_unreadable`). Each token is
+  mount table could not be read so nothing was walked (`mount_table_unreadable`; on Windows, where
+  there is no mount table, a Program Files location could not be named or is not a walkable
+  directory, or a drive's type could not be told). Each token is
   prefixed `<os>:component_inventory:`. The rows already read are still returned, but when time
   runs out archives not yet read give no rows, and a walk that used the whole budget returns none.
   Only `supported` means the scan finished: no bound was reached and every directory and archive
@@ -565,9 +572,13 @@ unpacked (the archive's directory and, when needed, two small entries are read).
 - **Reported without blocking the answer.** On a `supported` answer, a root dropped because it is a
   link (`root_link_skipped`), a link met inside a tree (`link_skipped`: the scan follows no link, so
   the link is neither entered nor listed), a root or directory on a network mount that was passed
-  over (`network_fs_skipped`) and a row with no readable version (`version_unreadable`) ride the
-  status row as information. A `constrained` answer names its one cause only. A missing root is
-  skipped silently.
+  over (`network_fs_skipped`; on Windows, a root on a UNC path or on a drive that is not a fixed local
+  disk), a package-owned tree that was not entered (`package_tree_skipped`: `WindowsApps` on Windows)
+  and a row with no readable version (`version_unreadable`) ride the status row as information. On
+  Windows a file the OS stores behind a reparse point (a cloud placeholder, a file compressed with the
+  Windows Overlay Filter) is counted in `link_skipped` and not read. A `constrained` answer names its one cause only. A missing root is
+  skipped silently on Linux and macOS. On Windows the answer is `constrained`: `mount_table_unreadable`
+  when the Program Files directories cannot be named, `dir_unreadable` when a named root cannot be listed.
 - **What to do about a token.** Terminal (a repeat gives the same answer): `budget_entries`,
   `section_rows`, `anchor_rows`, `depth`, `dir_truncated`, and `archive_unenumerated` for that
   archive. Retryable: `budget_time` (run again off-peak), `archive_changed`,
@@ -593,8 +604,9 @@ unpacked (the archive's directory and, when needed, two small entries are read).
 ### Native libraries (`component_inventory`, `native`)
 
 The `component_inventory` plugin's `native` action (instruction `crossplatform.components.native`)
-lists the versioned shared libraries shipped inside applications: ELF `.so` files on Linux and
-Mach-O `.dylib` files on macOS. It reads each library's header in-process; no process is started.
+lists the versioned shared libraries shipped inside applications: ELF `.so` files on Linux,
+Mach-O `.dylib` files on macOS and PE `.dll` files on Windows. It reads each library's header in-process;
+no process is started.
 **It is switched off until an operator enables it** (below).
 
 - **Switching it on.** The server refuses the action until an operator lifts its kill-switch row:
@@ -602,32 +614,43 @@ Mach-O `.dylib` files on macOS. It reads each library's header in-process; no pr
   `enabled` true. The row is separate from `scan`, which stays on. A server restart never overwrites
   an operator's own setting.
 - **Where.** Linux: `/opt` and `/usr/local/lib`. macOS: `/Applications`, `/usr/local` and
-  `/opt/homebrew`. The package manager's own trees are not read: on Linux `/usr/lib` and the other
-  system library directories are not roots, and on macOS the Homebrew Cellar trees
-  (`/usr/local/Cellar`, `/opt/homebrew/Cellar`) are not entered. Windows is not read yet: it answers
-  one `unsupported` status row (`windows:planned`). Extension-less macOS framework binaries are not
-  listed.
+  `/opt/homebrew`. Windows: `Program Files` and `Program Files (x86)` on fixed local drives, the same
+  roots as `scan` (declared `supported` on the measured scope, one host, Windows 11 build 26200, an elevated administrator session; it answers `constrained` at the 5,000-row cap or when a directory is refused). The
+  package manager's own trees are not read: on Linux `/usr/lib` and the other system library
+  directories are not roots, on macOS the Homebrew Cellar trees (`/usr/local/Cellar`,
+  `/opt/homebrew/Cellar`) are not entered, and on Windows `WindowsApps` under each root is not
+  entered. Extension-less macOS framework binaries are not listed.
 - **What a row holds.** Kind (`native`), name (the SONAME on Linux or the install name on macOS,
-  without its suffix and version), version, where the version came from (`filename`, `elf`, `macho`
-  or `unreadable`), path, size, modification time and the application folder it sits under.
+  without its suffix and version; on Windows the file name without `.dll`), version, where the
+  version came from (`filename`, `elf`, `macho`, `pe` or `unreadable`), path, size, modification
+  time and the application folder it sits under.
 - **How the version is read.** On Linux, from the file name's `.so.<version>` suffix
   (`libssl.so.3.0.13` reads `3.0.13`), else from the SONAME's suffix. On macOS, from the library's
   Mach-O `current_version` when it is not `0.0.0`, else from the file name's version
-  (`libfoo.1.2.dylib` reads `1.2`). A library whose header cannot be read inside the fixed
+  (`libfoo.1.2.dylib` reads `1.2`). On Windows, from the fixed file version of the PE's version
+  resource (source `pe`; `.dll` and `.DLL` are both read, `.dll.mui` is not; a file whose PE
+  header is read and does not set `IMAGE_FILE_DLL` is not listed, some .NET application entry
+  assemblies such as `pwsh.dll` included); a DLL with no version
+  resource, or one whose fixed version is `0.0.0.0`, is listed with `version_source` `unreadable`. A
+  library whose header cannot be read inside the fixed
   bounds, or that names no version, is still listed from its file name with `version_source`
   `unreadable`; that is a gap in one row and does not make the scan incomplete. A file whose name
-  looks like a library but whose header says it is not one is not listed.
+  looks like a library but whose header says it is not one is not listed, even when the rest of it
+  is damaged.
 - **Bounds.** The scan's (400,000 directory entries, 45 seconds, 32 levels, 50,000 entries per
-  directory, 3,000 rows per application folder) with 5,000 rows in all. Per library, at most 128
+  directory, 3,000 rows per application folder) with 5,000 rows in all. A file that matches by name
+  counts toward those row caps even when it gives no row. Per library, at most 128
   ELF program headers, 4,096 dynamic entries, a 255-byte name, 16 fat slices and 1,024 load
-  commands in 512 KiB; a count past one of those makes that library `unreadable`, never a partial
-  answer. A universal Mach-O file is read through its first slice that has no error and is a
+  commands in 512 KiB, and for a PE 96 sections, 4,096 resource directory entries, 256 KiB of
+  version data and 512 version nodes; a count past one of those makes that library `unreadable`,
+  never a partial answer. A universal Mach-O file is read through its first slice that has no error and is a
   dynamic library.
 - **When the list may be incomplete.** The status row reads `constrained` for the same causes as
   `scan` (`budget_entries`, `budget_time`, `section_rows`, `anchor_rows`, `depth`, `dir_unreadable`,
   `dir_truncated`, `mount_table_unreadable`), and `archive_changed` when a library changed or
-  vanished while it was read. On a `supported` answer, the Homebrew Cellar trees the scan did not
-  enter are named by the informational token `package_tree_skipped`, beside the `scan` tokens.
+  vanished while it was read. On a `supported` answer, the package-owned trees the scan did not
+  enter (the Homebrew Cellar trees on macOS, `WindowsApps` on Windows) are named by the informational
+  token `package_tree_skipped`, beside the `scan` tokens.
   A Mac with very large application bundles can use the whole entry budget in `/Applications`, so
   read a `budget_entries` answer as the part of the host reached.
 - **What it costs, and who can run it.** The same roles and `Inventory` read grant as `scan`; a live
@@ -656,7 +679,7 @@ file in-process; no process is started, no `python` or `node` is run and no scri
   `/usr/lib/node_modules`, `/usr/local/lib/node_modules` and `/opt`; on macOS:
   `/opt/homebrew/lib/node_modules`, `/usr/local/lib/node_modules` and `/Applications`. Per-user
   installs (home directories, `~/.local`, `~/.nvm`), custom prefixes and packages packed into an
-  Electron `asar` archive are not looked for. Windows is not read yet: each action answers one
+  Electron `asar` archive are not looked for. Windows is not read yet (planned, #8440): each action answers one
   `unsupported` status row (`windows:planned`).
 - **What a row holds.** Kind (`python` or `node`), name, version, where the version came from
   (`version_source`), path of the metadata file, size, modification time and the application folder
@@ -1618,7 +1641,9 @@ place, **Hardware** and **Software**, each its own page:
     - **Which devices.** A run reaches agents attached to **this server process** only.
       `skipped_offline` counts the devices this server process did not reach that are not too old: it has no live session for them (a disconnected device, or one attached to another server), or the send was refused by the live stream (for example a gateway-attached agent whose gateway lacks the dispatch capability).
       Which devices are candidates depends on the scope: a group or a single named device lists its disconnected members too, but an `__all__` or scope-expression run lists only this server's own sessions plus the shared presence record, so a device that is offline everywhere is never counted, and if the presence read is degraded an `__all__` run lists fewer devices (those attached to other servers are not listed) while a scope-expression run is refused with 503 (the scope could not be evaluated) and sends nothing.
-      `requested` and `skipped_offline` therefore describe what this server could reach; they are not a census of the fleet. Agents older than 0.13.1 are skipped
+      `requested` and `skipped_offline` therefore describe what this server could reach; they are not a census of the fleet.
+      If the fleet list was read partially (unreadable presence), the record's coverage reads `unrecorded` and the run can finish `completed` at best.
+      In the run's execution record (#2673) the selected devices that were offline or too old count as intended and not reached, so such a run finishes `completed`, not `succeeded`; devices skipped as already fresh are not intended. For an `__all__` or scope-expression run the record's `population` is `connected_only`. A run with no device to ask (all selected devices offline, too old or fresh) creates no execution record, and a record whose every send is refused is cancelled. Agents older than 0.13.1 are skipped
       and counted separately (`skipped_version`). A request may also carry `last_synced_before`
       (epoch seconds): only devices whose last accepted report is older are asked, and the rest
       are counted in `skipped_fresh`. A scope expression may be up to 1,024 bytes and a device
@@ -1667,7 +1692,10 @@ place, **Hardware** and **Software**, each its own page:
       accepted and the agents that armed the sync or failed (the MCP tool
       `get_software_sync_status` reads the same record). An agent answers when it arms
       the sync, not when its report lands, so those figures count requests taken up, not
-      reports received.
+      reports received. When the run's coverage is recorded, `failed` counts device
+      answers only, and `timed_out`, `not_delivered`, `unknown` and `not_reached` are
+      reported separately. A silent device is `timed_out` after 300 seconds plus
+      `delay_max_s` (at least 660 seconds).
   - **Who sees what.** The catalogue is a fleet-wide aggregate that cannot be narrowed to
     a management group, so the fleet view, the strip and the version counts need an
     unfiltered `Inventory:Read`; a management-group-scoped account is told so and refused
@@ -2235,7 +2263,11 @@ Postgres schema **`device_inventory_store`** (table `device_ci`): manufacturer,
 model, **serial number**, **system UUID**, BIOS vendor/version/date, CPU
 model/cores/threads, RAM, a disk summary, **primary MAC** + MAC summary + NIC
 count, OS name/version/build, and architecture. Serial number and system UUID are
-the CMDB correlation key.
+the CMDB correlation key. Each row also carries **`changed_at`** (epoch seconds, stamped from
+the database clock, in the same behavioural-PII tier as the rest of the row): the time the
+record's content last changed. It moves only when the content hash changes, so the daily sync
+that finds nothing new leaves it alone, unlike `last_seen`. It is deleted with the row when the
+device is decommissioned.
 
 It is collected via the existing `hardware` (incl. a new `system` action for
 serial + UUID), `device_identity`, `os_info`, and `network_config` plugins. It
@@ -2243,6 +2275,10 @@ serial + UUID), `device_identity`, `os_info`, and `network_config` plugins. It
 deliberately: those change between cycles and would flip the content hash every
 sync, defeating the hash-skip protocol.
 
+- **Windows domain and adapter reads.** On Windows, if the domain-join read or the
+  network adapter read gets no answer within 5 seconds, or the adapter read fails,
+  the agent skips that `device_ci` cycle; the stored record stays as it was, and a
+  read that stays hung or keeps failing keeps it from updating.
 - **Scope / privacy.** Machine-scope only (no per-user data), but serial/UUID/MAC
   are device-persistent identifiers — treat as potentially personal data where a
   device is person-assigned. The same **`--inventory-disable`** flag suppresses
@@ -2351,7 +2387,7 @@ sync, defeating the hash-skip protocol.
   device that has been offline longer still appears while its record exists. Walk the pages one
   at a time and off-peak; do not fan pages out in parallel. Every page leases one connection from
   the server's shared PostgreSQL pool (`--postgres-pool-size`), which also serves RBAC checks and
-  audit writes. Rows are ordered by the byte value of `agent_id`, not by the database's collation, and every `agent_id` comparison it makes (the single-device `?agent_id=` read included) is byte-ordered, so a change to the operating system's collation rules cannot make this READ skip or miss a device; an index on that byte order makes an index scan available for each page (the planner decides, and the representative plans measured use it). Writes, decommission and the per-device reads (`GET /api/v1/hardware/{id}`, `get_hardware_ci`) still go through the primary key, which follows the database collation. If the collation changes and the indexes are not rebuilt, an emulation (20,000 devices, one run; an upper bound, not a prediction for a real upgrade) showed about 6 in 10 existing devices not found by those per-device reads, every report inserting a new row instead of updating the record (about 38,000 rows after four rounds), some reports refused, duplicate and divergent records for one device served by this walk (and for some devices not the newest copy), and a decommission reporting success while removing only about 4 records in 10, so decommissioned devices stayed stored and kept being served. Once a replica has detected the mismatch, it pauses device-CI writes (ingest is answered `need_full` and not stored, decommission removal is not attempted) and refuses this read with a retryable `503` (`retry_after_ms` 60000); the per-device reads then answer in their degraded state. After such a refusal restart the walk from the first page rather than resuming the old cursor, and compare with your copy. A gate that is Unproven because the check cannot conclude (the database records a collation version while the host reports none, the catalog read is refused, or the versions are equal while an invalid index exists in the schema `device_inventory_store`, a `REINDEX ... CONCURRENTLY` still running included) does not clear on its own and has no override flag: the read stays refused, while writes are not paused. The invalid-index case clears when the index is dropped or rebuilt. The pause does not repair rows duplicated before it began, detection can take up to an hour, and every other keyset read still follows the database collation and is not gated: see "PostgreSQL collation version" in [Server administration](server-admin.md#postgresql-collation-version). A complete walk is not a snapshot: confirm a device with `?agent_id=<id>` (byte-exact; refused too while the collation gate is not Trusted, so retire nothing while you cannot confirm) before acting on its absence, and treat an empty confirm page as "not found" (no stored record, or outside the credential's scope), not as "deleted". `GET /api/v1/devices/{id}` is no substitute: it answers only for a device with a live session, so a long-offline device is `404` although its record exists. Retire a configuration item only through your own decommission process, never from absence in a walk or a `404` there. See [REST API](rest-api.md#get-apiv1hardware-ci).
+  audit writes. Rows are ordered by the byte value of `agent_id`, not by the database's collation, and every `agent_id` comparison it makes (the single-device `?agent_id=` read included) is byte-ordered, so a change to the operating system's collation rules cannot make this READ skip or miss a device; an index on that byte order makes an index scan available for each page (the planner decides, and the representative plans measured use it). Writes, decommission and the per-device reads (`GET /api/v1/hardware/{id}`, `get_hardware_ci`) still go through the primary key, which follows the database collation. If the collation changes and the indexes are not rebuilt, an emulation (20,000 devices, one run; an upper bound, not a prediction for a real upgrade) showed about 6 in 10 existing devices not found by those per-device reads, every report inserting a new row instead of updating the record (about 38,000 rows after four rounds), some reports refused, duplicate and divergent records for one device served by this walk (and for some devices not the newest copy), and a decommission reporting success while removing only about 4 records in 10, so decommissioned devices stayed stored and kept being served. Once a replica has detected the mismatch, it pauses device-CI writes (ingest is answered `need_full` and not stored, decommission removal is not attempted) and refuses this read with a retryable `503` (`retry_after_ms` 60000); the per-device reads then answer in their degraded state. After such a refusal restart the walk from the first page rather than resuming the old cursor, and compare with your copy. A gate that is Unproven because the check cannot conclude (the database records a collation version while the host reports none, the catalog read is refused, or the versions are equal while an invalid index exists in the schema `device_inventory_store`, a `REINDEX ... CONCURRENTLY` still running included) does not clear on its own and has no override flag: the read stays refused, while writes are not paused. The invalid-index case clears when the index is dropped or rebuilt. The pause does not repair rows duplicated before it began, detection can take up to an hour, and every other keyset read still follows the database collation and is not gated: see "PostgreSQL collation version" in [Server administration](server-admin.md#postgresql-collation-version). A complete walk is not a snapshot: confirm a device with `?agent_id=<id>` (byte-exact; refused too while the collation gate is not Trusted, so retire nothing while you cannot confirm) before acting on its absence, and treat an empty confirm page as "not found" (no stored record, or outside the credential's scope), not as "deleted". `GET /api/v1/devices/{id}` is no substitute: it answers only for a device with a live session, so a long-offline device is `404` although its record exists. Retire a configuration item only through your own decommission process, never from absence in a walk or a `404` there. **Delta pulls.** `changed_since` (epoch seconds) returns only the rows whose `changed_at` is at or after it, and each row carries `changed_at`. The first response of a walk (the one with no `cursor` and no `agent_id`) carries `next_changed_since`, the database clock minus 300 seconds; cursor pages and `?agent_id=` reads omit it. Keep only that first value for the next pull, never one derived from `max(changed_at)`, a later page or your own clock, and restart a failed walk from the first page rather than resuming a saved cursor. Delivery is at-least-once (upsert by `agent_id`), a delta carries no removal signal, and `last_seen` goes stale on an unchanged device under a delta, so run a periodic full walk as the backstop. A delta needs a credential with a fleet-wide `Inventory:Read` grant: a scope-confined caller is refused. Do not send `changed_since` on a `?agent_id=` confirm read: an empty page there means nothing changed, not that the device is not found. See [REST API](rest-api.md#get-apiv1hardware-ci) "Delta sync".
 - **What the agent sends.** An agent that carries this change always sends the versioned
   record; there is no flag to fall back to the earlier format, and `--inventory-disable`
   still stops the collection. Each section reports one of four levels:

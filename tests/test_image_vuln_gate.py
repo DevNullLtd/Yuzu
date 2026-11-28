@@ -273,8 +273,21 @@ GRYPE_STUB = textwrap.dedent(
     if mode == "os-erlang":  # an OS package of the same name is not the runtime
         # Same name AND the expected version: only the purl tells it apart.
         comps = [{"name": "erlang", "version": "28.5.0.8", "purl": "pkg:apk/alpine/erlang@28.5.0.8"}]
+    if mode != "no-os-pkgs":  # grype's own cataloguing of an OS package, from the dpkg database
+        comps.append({"name": "libc6", "version": "2.36", "purl": "pkg:deb/debian/libc6@2.36",
+                      "properties": [{"name": "syft:package:foundBy", "value": "dpkg-db-cataloger"}]})
+    if mode == "elf-note-only":  # a deb read from an ELF note is not a database package
+        comps = [{"name": "busybox", "version": "1.36", "purl": "pkg:deb/ubuntu/busybox@1.36",
+                  "properties": [{"name": "syft:package:foundBy", "value": "elf-binary-package-cataloger"}]}]
+    if mode == "cdx-unreadable":
+        comps = None
+    if mode == "cdx-no-components-key":
+        comps = False
     if "cyclonedx-json" in outs:
-        open(outs["cyclonedx-json"], "w").write(json.dumps({"bomFormat": "CycloneDX", "components": comps}))
+        cdx = {"bomFormat": "CycloneDX"}
+        if comps is not False:
+            cdx["components"] = comps
+        open(outs["cyclonedx-json"], "w").write(json.dumps(cdx))
     sys.exit(0)
     """
 )
@@ -642,21 +655,59 @@ class GateBehaviour(unittest.TestCase):
         r = self.run_gate("sha256:" + "d" * 64, os_pkgs="0")
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
 
+    def listed_gate(self, *names):
+        """A copy of the gate in a scratch tree whose not-covered list names `names`.
+
+        The repository list is empty (the chiselled images carry status.d records), so
+        a test of the listing mechanism supplies its own list, hermetically."""
+        ci = self.tmp / "listed" / "scripts" / "ci"
+        ci.mkdir(parents=True, exist_ok=True)
+        for f in (GATE, CHECKS):
+            shutil.copy2(f, ci / f.name)
+        (ci / NOT_COVERED.name).write_text("".join(nc_line(n) for n in names), encoding="utf-8")
+        return ci / GATE.name
+
     def test_listed_image_with_zero_packages_passes_as_not_covered(self):
         rep = self.tmp / "rep"
         for arg in ("yuzu-server-chisel=sha256:" + "e" * 64,
                     "ghcr.io/devnullltd/yuzu-gateway-chisel:9.9.9"):
             with self.subTest(arg=arg):
-                r = self.run_gate(arg, os_pkgs="0", extra=("--report-dir", str(rep)))
+                r = self.run_gate(arg, os_pkgs="0", extra=("--report-dir", str(rep)),
+                                  gate=self.listed_gate("yuzu-server-chisel", "yuzu-gateway-chisel"))
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
                 self.assertIn("NOT COVERED by OS package scanning", r.stdout)
         self.assertIn("coverage: not-covered",
                       (rep / "trivy-yuzu-server-chisel.gate.txt").read_text(encoding="utf-8"))
 
+    def test_grype_os_package_count_is_not_judged_on_a_not_covered_image(self):
+        r = self.run_gate("yuzu-server-chisel=img:1", os_pkgs="0", grype_mode="no-os-pkgs",
+                          gate=self.listed_gate("yuzu-server-chisel"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
     def test_listed_image_that_has_packages_warns_but_passes(self):
-        r = self.run_gate("yuzu-server-chisel=img:1", os_pkgs="3")
+        r = self.run_gate("yuzu-server-chisel=img:1", os_pkgs="3", gate=self.listed_gate("yuzu-server-chisel"))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("remove it from the list", r.stdout)
+
+    def test_a_chisel_image_that_is_no_longer_listed_fails_at_zero_packages(self):
+        # The repository list is empty: this is the regression the removal closes.
+        for name in ("yuzu-server-chisel", "yuzu-gateway-chisel", "yuzu-agent-chisel", "yuzu-agent-bundle-chisel"):
+            with self.subTest(name=name):
+                r = self.run_gate(f"{name}=img:1", os_pkgs="0")
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn("Trivy found no OS package", r.stderr)
+                self.assertNotIn("NOT COVERED", r.stdout)
+
+    def test_a_chisel_image_with_packages_is_covered_on_ubuntu(self):
+        # The path the next release takes: no listing, N>0 packages, Ubuntu 26.04.
+        rep = self.tmp / "rep"
+        for name in ("yuzu-server-chisel", "yuzu-gateway-chisel", "yuzu-agent-chisel", "yuzu-agent-bundle-chisel"):
+            with self.subTest(name=name):
+                r = self.run_gate(f"{name}=img:1", os_pkgs="3", env_extra={"STUB_OS": "ubuntu:26.04"},
+                                  extra=("--report-dir", str(rep)))
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertNotIn("NOT COVERED", r.stdout)
+                self.assertIn("coverage: covered", (rep / f"trivy-{name}.gate.txt").read_text(encoding="utf-8"))
 
     def test_package_count_is_printed(self):
         r = self.run_gate("img:1", os_pkgs="7")
@@ -830,13 +881,13 @@ class GateBehaviour(unittest.TestCase):
                            capture_output=True, text=True, timeout=30)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
-    def test_not_covered_list_names_only_published_chisel_images(self):
+    def test_not_covered_list_is_empty(self):
+        # The four chiselled images carry dpkg status.d records (chisel-emit-status.py),
+        # so none is listed: a regression to zero OS packages fails the gate instead of
+        # passing as NOT COVERED. Listing an image again means changing this test.
         names = [ln.split(":", 1)[0].strip() for ln in NOT_COVERED.read_text(encoding="utf-8").splitlines()
                  if ln.strip() and not ln.lstrip().startswith("#")]
-        self.assertTrue(names)
-        for n in names:
-            self.assertIn(n, PUBLISHED, n)
-            self.assertTrue(n.endswith("-chisel"), f"{n}: only FROM-scratch chisel images are expected here")
+        self.assertEqual(names, [], "an image is listed as not covered again: remove it or justify it in the PR")
 
 
     # ── G8-SG-1: an acceptance's scope must be concrete ──
@@ -983,7 +1034,7 @@ class GateBehaviour(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(len(self.canaries()), 1, self.calls())
         self.log.unlink()
-        r = self.run_gate("yuzu-server-chisel=img:3", os_pkgs="0")
+        r = self.run_gate("yuzu-server-chisel=img:3", os_pkgs="0", gate=self.listed_gate("yuzu-server-chisel"))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.canaries(), [])
 
@@ -1296,6 +1347,60 @@ class GateBehaviour(unittest.TestCase):
         # An image with no required component is not held to it.
         r = self.run_gate("yuzu-server=img:1", grype_mode="no-erlang")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_every_required_component_key_is_a_published_image_name(self):
+        """GRYPE_REQUIRED_COMPONENTS is keyed on the NAME the workflows pass; a renamed leg
+        would silently skip the requirement (#8415, UP2-4). Checked against the image loops of
+        the pre-release `security-scan` job and the image names release.yml's matrices publish."""
+        gate = GATE.read_text(encoding="utf-8")
+        body = re.search(r"GRYPE_REQUIRED_COMPONENTS=\((.*?)\n\)", gate, re.S).group(1)
+        keys = re.findall(r"\[([a-z0-9-]+)\]=", body)
+        self.assertTrue(keys)
+        pre = PRE_RELEASE.read_text(encoding="utf-8")
+        job = re.search(r"\n  security-scan:\n(.*?)\n  [a-z][a-z0-9-]*:\n", pre, re.S)
+        self.assertIsNotNone(job, "no security-scan job in pre-release.yml")
+        loops = re.findall(r"for img in ((?:[^;]|\\\n)*?); do", job.group(1))
+        self.assertGreaterEqual(len(loops), 2, "expected the pull loop and the scan loop")
+        rel = RELEASE.read_text(encoding="utf-8")
+
+        def matrix_images(job_name):
+            j = re.search(r"\n  " + job_name + r":\n(.*?)\n  [a-z][a-z0-9-]*:\n", rel, re.S)
+            self.assertIsNotNone(j, job_name)
+            return re.findall(r"- image: ([a-z0-9-]+)", j.group(1))
+        released = {"yuzu-" + i for i in matrix_images("docker-publish")}
+        released |= {"yuzu-" + i + "-chisel" for i in matrix_images("docker-publish-chisel")}
+        for k in keys:
+            self.assertIn(k, PUBLISHED, k)
+            for loop in loops:
+                self.assertIn(k, loop.replace("\\", " ").split(), f"{k} not in a security-scan image loop")
+            self.assertIn(k, released, f"{k} is not an image release.yml publishes")
+
+    def test_grype_must_catalogue_os_packages_where_trivy_did(self):
+        rep = self.tmp / "rep-ospkgs"
+        r = self.run_gate("yuzu-server=img:1", extra=("--report-dir", str(rep)))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("os packages catalogued (grype): 1",
+                      (rep / "grype-yuzu-server.gate.txt").read_text(encoding="utf-8"))
+        rep = self.tmp / "rep-noospkgs"
+        r = self.run_gate("yuzu-server=img:1", grype_mode="no-os-pkgs", extra=("--report-dir", str(rep)))
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("gate: FAIL: grype catalogued no OS package",
+                      (rep / "grype-yuzu-server.gate.txt").read_text(encoding="utf-8"))
+        rep = self.tmp / "rep-elfonly"
+        r = self.run_gate("yuzu-server=img:1", grype_mode="elf-note-only", extra=("--report-dir", str(rep)))
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("gate: FAIL: grype catalogued no OS package",
+                      (rep / "grype-yuzu-server.gate.txt").read_text(encoding="utf-8"))
+        rep = self.tmp / "rep-nokey"
+        r = self.run_gate("yuzu-server=img:1", grype_mode="cdx-no-components-key", extra=("--report-dir", str(rep)))
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("gate: FAIL: grype catalogued no OS package",
+                      (rep / "grype-yuzu-server.gate.txt").read_text(encoding="utf-8"))
+        rep = self.tmp / "rep-cdxbad"
+        r = self.run_gate("yuzu-server=img:1", grype_mode="cdx-unreadable", extra=("--report-dir", str(rep)))
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("gate: FAIL: grype OS packages unreadable",
+                      (rep / "grype-yuzu-server.gate.txt").read_text(encoding="utf-8"))
 
     def test_a_stale_os_provider_refuses_only_images_on_that_os(self):
         rep = self.tmp / "rep-deb"

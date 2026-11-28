@@ -1311,14 +1311,14 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
         {"component_inventory.scan",
          "List Java archives (.jar/.war/.ear) and the libraries nested one level inside them "
          "under the machine-wide application roots, with name, version, version source, path, "
-         "size and anchor application (Linux and macOS; Windows planned; read-only, no "
+         "size and anchor application (Linux, macOS and Windows; read-only, no "
          "subprocess, machine roots only)"},
         {"component_inventory.native",
-         "List versioned shared libraries (ELF .so on Linux, Mach-O .dylib on macOS) shipped "
-         "inside applications under the machine-wide application roots, with name, version, "
-         "version source, path, size and anchor application, at most 5,000 rows (Linux and "
-         "macOS; Windows planned; read-only, no subprocess; package-owned trees are not read; "
-         "switched off until an operator enables it)"},
+         "List versioned shared libraries (ELF .so on Linux, Mach-O .dylib on macOS, PE .dll "
+         "on Windows) shipped inside applications under the machine-wide application roots, "
+         "with name, version, version source, path, size and anchor application, at most "
+         "5,000 rows (Linux, macOS and Windows; read-only, no subprocess; package-owned trees "
+         "are not read; switched off until an operator enables it)"},
         {"component_inventory.python",
          "List installed Python distributions (the METADATA, PKG-INFO or .egg-info file of each) "
          "under the machine-wide Python roots, with name, version, version source, path, size "
@@ -1858,7 +1858,7 @@ std::string AgentRegistry::palette_html(std::string_view query) const {
     return html;
 }
 
-std::vector<std::string> AgentRegistry::all_ids() const {
+std::vector<std::string> AgentRegistry::all_ids(bool* degraded) const {
     // HA WS-5: live_presence() is cached (kPresenceCacheTtl) and runs OFF
     // mu_ — the same rule the evaluate_scope preloads follow, never holding
     // the registry lock across Postgres I/O. An empty presence_reader_
@@ -1878,7 +1878,13 @@ std::vector<std::string> AgentRegistry::all_ids() const {
     // (confined_broadcast's sink, an empty-scope Guardian push) are already
     // tracked separately for the same weakness (#5007) and are not widened
     // here.
-    std::vector<PresenceIdentity> presence = live_presence().value_or(std::vector<PresenceIdentity>{});
+    // #2673: `degraded` reports THIS read, the one the list is built from, so a caller can
+    // never pair a narrowed list with a later successful read.
+    auto read = live_presence();
+    if (degraded)
+        *degraded = !read.has_value();
+    std::vector<PresenceIdentity> presence =
+        std::move(read).value_or(std::vector<PresenceIdentity>{});
 
     std::lock_guard lock(mu_);
     std::vector<std::string> ids;
