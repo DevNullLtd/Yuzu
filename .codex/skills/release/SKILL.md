@@ -88,7 +88,7 @@ Preflight checks:
 
 Optional `--full` adds a local C++ + Erlang compile (~2 min).
 
-Windows and macOS releases are agent-only (ADR-0035 ladder step 2): `release.yml` builds no Windows or macOS server and no `YuzuServerSetup`, and the Windows and macOS archives are `yuzu-agent-windows-x64.zip` and `yuzu-agent-macos-arm64.tar.gz`. `tests/test_release_agent_only.py` (Docs Lint and `meson test`) fails if a server build or an old archive name comes back, or if the archive names in `release.yml`, `scripts/check-release-artifacts.sh` and `scripts/build-agent-bundle.sh` disagree, so there is no hand check left for this. The first release after step 2 is also the first real run of the changed Windows and macOS jobs: watch them, especially the Windows "Verify the agent runs from the packaged archive" step. Step 3 (`-Dserver`, agent-only vcpkg) adds a refusal of any server-port DLL (`libpq`, `libecpg`, `libpgtypes`, `drogon`, `trantor`, `jsoncpp`, `*xmlsec*`) in that step and makes every image-publish job wait for the builds; its first real run is the first release tag after it (an RC by plan), so watch that step and the six publish legs' start time on that run (the first-RC checks are tracked in #7597).
+Windows and macOS releases are agent-only (ADR-0035 ladder step 2): `release.yml` builds no Windows or macOS server and no `YuzuServerSetup`, and the Windows and macOS archives are `yuzu-agent-windows-x64.zip` and `yuzu-agent-macos-arm64.tar.gz`. `tests/test_release_agent_only.py` (Docs Lint and `meson test`) fails if a server build or an old archive name comes back, or if the archive names in `release.yml`, `scripts/check-release-artifacts.sh` and `scripts/build-agent-bundle.sh` disagree, so there is no hand check left for this. The first release after step 2 is also the first real run of the changed Windows and macOS jobs: watch them, especially the Windows "Verify the agent runs from the packaged archive" step. Step 3 (`-Dserver`, agent-only vcpkg) adds a refusal of any server-port DLL (`libpq`, `libecpg`, `libpgtypes`, `drogon`, `trantor`, `jsoncpp`, `*xmlsec*`) in that step and makes every image-publish job wait for the builds; its first real run was v0.16.0-rc1, which passed both (#7597); keep watching that step and the six publish legs' start time.
 
 **Windows Visual C++ toolset and runtime (manual, every release; `release-preflight.sh` does not check it).** The Windows agent carries the Visual C++ runtime of the toolset in `deploy/packaging/windows/msvc-toolset.pin` app-local, and every DLL loaded into the agent, including vendor code such as the Configuration Manager client the `sccm` plugin loads, shares that copy (decision record: "Decision record: app-local Visual C++ runtime (2026-11-18)" in `docs/windows-build.md`). Before tagging, compare the pin with the newest MSVC toolset of the Visual Studio installed on Wee Tam, which builds the release (the version directories under `C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\`, after checking the Visual Studio Installer for an update). This step can reach only that Visual Studio's toolsets: Visual Studio 2022 offers nothing past 14.44, so while Wee Tam has it the step finds nothing newer, and moving past 14.44 needs Wee Tam's Visual Studio upgraded first, a separate, reviewed change (`deploy/windows/README.md`) that weakens the decision record's mitigation until it is made. If a newer toolset exists, bump to it in a reviewed PR merged before the tag: install it on Wee Tam (`deploy/windows/README.md`), change `msvc-toolset.pin` and the cl.exe row of `docs/windows-build.md`'s toolchain table together (`tests/test_windows_payload_imports.py` fails when they disagree), and add the changelog fragment the pin file's comment asks for. The release fails when the runner's `VCToolsVersion` differs from the pin, so the runner and the pin move together. If you keep the older toolset, say why in the release report.
 
@@ -145,7 +145,7 @@ RUN_ID=$(gh run list --workflow=release.yml --branch="vX.Y.Z" --limit=1 --json d
 echo "Release workflow: https://github.com/DevNullLtd/Yuzu/actions/runs/$RUN_ID"
 ```
 
-## Phase 2 — Monitor the workflow (~30-60 min)
+## Phase 2 — Monitor the workflow (~60-75 min)
 
 The jobs run with a partial DAG (simplified; the full list follows):
 
@@ -155,7 +155,7 @@ release-guard ─┬─ build-linux ─── build-gateway ─┐
                └─ build-macos ───────────────────┤  docker-publish-chisel (3 legs) ┼─ release ─ docker-publish-agent-bundle
                                                  └─ docker-publish-postgres ───────┘
 ```
-Every image-publish job before the release (`docker-publish`, `docker-publish-chisel`, `docker-publish-postgres`) needs ALL FOUR builds (`build-linux`, `build-gateway`, `build-windows`, `build-macos`), so the images start only after the slowest build (Windows, ~40 min); `release` needs every build and every publish job.
+Every image-publish job before the release (`docker-publish`, `docker-publish-chisel`, `docker-publish-postgres`) needs ALL FOUR builds (`build-linux`, `build-gateway`, `build-windows`, `build-macos`), so the images start only after the slowest build chain (on v0.16.0-rc1, `build-linux` then `build-gateway`, ~38 min; Windows took 24 min); `release` needs every build and every publish job.
 
 - **release-guard** (ubuntu-24.04, seconds) — fails the run if the tag already has a published release, or if the ref is not a `vX.Y.Z[-rcN]` tag (#5282); every other job waits for it
 - **build-linux** (self-hosted Linux, ~25 min) — meson release + .deb + .rpm
@@ -506,7 +506,7 @@ In all resume modes, the skill discovers state via `gh release view` and `gh run
 
 ## Cost / ROI
 
-A successful release run is ~5 sec of operator work (push tag) + 30-60 min wall clock for the workflow + ~2 min of verification. The skill collapses the operator's work into one invocation and turns the 30-60 min wait into supervised waiting where every known failure mode has a documented response.
+A successful release run is ~5 sec of operator work (push tag) + ~60-75 min wall clock for the workflow (68 min on v0.16.0-rc1) + ~2 min of verification. The skill collapses the operator's work into one invocation and turns the 30-60 min wait into supervised waiting where every known failure mode has a documented response.
 
 Releases that hit unfamiliar failure modes (the v0.10.0 download-artifact bug) have historically taken ~2 hours of manual artifact assembly + manual gh release create. The skill cannot prevent novel failures but documents them as they're solved so the runbook captures every known incident — see Phase 3 table.
 
