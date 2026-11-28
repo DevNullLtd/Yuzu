@@ -105,16 +105,16 @@ rpm file lists: files.tsv beside each rpm capture (loaded by test_rpmdb_parsers.
   no file (gpg-pubkey) has no line. Intended capture, per capture, in the same image and with the same
   trimmed database as above (--network none):
     rpm --dbpath <scratch> -qa --queryformat '[%{NAME}\t%{FILENAMES}\n]'   (sorted by name, stable)
-  STILL INTERIM (rpm): the files.tsv in this tree were NOT produced by rpm. They were decoded from the
-  committed database bytes by an independent reader written for this change (a Python script that walks
-  the sqlite, ndb or Berkeley DB container and the header index itself, sharing no code with
-  agents/shared/rpmdb_parsers.hpp). Capturing them with rpm needs rpm to EXECUTE: the committed databases
-  are the trimmed, rebuilt ones (fedora41 rpmdb.sqlite is 240 KB; the pinned image's own is 6.4 MB, a
-  different sha256), so a non-executing `docker create` + `docker cp` of the image's database cannot
-  stand in for them, and braga has no rpm binary. The smallest command, run in the pinned image with
-  --network none and the committed database directory mounted read-only as <scratch>:
-    rpm --dbpath <scratch> -qa --queryformat '[%{NAME}\t%{FILENAMES}\n]' | LC_ALL=C sort -s -t '\t' -k1,1
-  (once per rpm capture, same pinned digest). Replace the files.tsv with that output before the PR is raised.
+  REAL (rpm), byte for byte, captured 2026-11-28 on braga (Docker 29.7.2, arm64 host), one container per
+  capture, `docker run --rm --network none`, the committed database directory mounted read-only (-v
+  <dir>:/db:ro) and copied inside the container to /tmp/db (rpm writes index files), image pulled by the
+  digest in the table above, removed afterwards. Command (the one deviation from the intended format:
+  %{=NAME} instead of %{NAME}, because rpm 4.14 to 4.20 reject a scalar tag beside an array tag with
+  "array iterator used with different sized arrays"; =NAME repeats the name per file):
+    sh -c "rpm --dbpath /tmp/db -qa --queryformat '[%{=NAME}\t%{FILENAMES}\n]' | LC_ALL=C sort -s -t <TAB> -k1,1"
+  Each output is identical to the committed files.tsv (18, 26, 49, 23, 73 and 73 lines for fedora41, alma9,
+  leap156, tumbleweed, alma8, alma8-s390x). alma8-s390x: the big-endian Berkeley DB was read by the
+  arm64 alma8 image (rpm 4.14.3 handles the foreign byte order), so no s390x image was run.
 
 dpkg file lists: lists/libacl1:arm64.list under debian12 and ubuntu2404 (loaded by test_pkgdb_file_list.cpp)
   REAL, byte for byte, captured 2026-11-28 on braga (Docker 29.7.2) without starting a container, from the
