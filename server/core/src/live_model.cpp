@@ -3,7 +3,7 @@
 
 #include "live_model.hpp"
 
-#include "result_parsing.hpp" // split_all_pipes (escape-aware split, #7040); header-only and pure
+#include "result_parsing.hpp" // find_unescaped_pipe / unescape_pipes (escape-aware split, #7040); header-only and pure
 
 #include <algorithm>
 #include <cctype>
@@ -251,18 +251,43 @@ std::vector<std::string> split_lines(const std::string& output) {
     return lines;
 }
 
-std::vector<std::string> pipe_fields(const std::string& line) {
+std::vector<std::string> pipe_fields(const std::string& line, std::size_t max_fields) {
     std::vector<std::string> f;
+    if (max_fields != 0)
+        f.reserve(max_fields);
     std::size_t p = 0;
     while (true) {
         const auto q = line.find('|', p);
         f.push_back(line.substr(p, q == std::string::npos ? std::string::npos : q - p));
-        if (q == std::string::npos)
+        if (q == std::string::npos || (max_fields != 0 && f.size() >= max_fields))
             break;
         p = q + 1;
     }
     return f;
 }
+
+namespace {
+/// The first `max_fields` cells of a generic row. `escaped` splits on an unescaped pipe and
+/// unescapes each cell (the same split as `split_all_pipes`); otherwise every pipe separates. The
+/// split stops at `max_fields`, so a line made of pipes builds at most that many strings, and the
+/// vector holds no spare capacity beyond the reservation.
+std::vector<std::string> split_cells(const std::string& line, bool escaped, std::size_t max_fields) {
+    if (!escaped)
+        return pipe_fields(line, max_fields);
+    std::vector<std::string> cells;
+    cells.reserve(max_fields);
+    std::size_t pos = 0;
+    while (true) {
+        const auto p = find_unescaped_pipe(line, pos);
+        cells.push_back(unescape_pipes(
+            line.substr(pos, p == std::string::npos ? std::string::npos : p - pos)));
+        if (p == std::string::npos || cells.size() >= max_fields)
+            break;
+        pos = p + 1;
+    }
+    return cells;
+}
+} // namespace
 
 namespace {
 void keep_skipped(std::vector<std::string>* skipped, const std::string& line) {
@@ -664,7 +689,7 @@ LiveDisks parse_disk(const std::string& output, std::vector<std::string>* skippe
             keep_skipped(skipped, l);
             continue;
         }
-        auto f = pipe_fields(l);
+        auto f = pipe_fields(l, 5); // prefix, path, total, free, percent: no later field is read
         if (f.size() < 5) {
             keep_skipped(skipped, l);
             continue;
@@ -711,6 +736,8 @@ LiveGenericRows parse_generic_rows(const LiveKind& kind, const std::string& outp
     // reaches it (then parsing stops). So the combined total is NOT held to one cap: raw lines
     // first, then data rows, can reach 2 x kMaxLiveRows (rows and raw_rows each at the cap).
     const std::string prefix = kind.row_prefix + "|";
+    // The prefix token plus the declared columns are the only cells kept, so the split stops there.
+    const std::size_t kept_cells = kind.columns.size() + 1;
     for (const auto& l : split_lines(output)) {
         if (!l.starts_with(prefix)) {
             if (out.rows.size() + out.raw_rows.size() < kMaxLiveRows)
@@ -719,7 +746,7 @@ LiveGenericRows parse_generic_rows(const LiveKind& kind, const std::string& outp
                 out.raw_rows_capped = true;
             continue;
         }
-        auto f = kind.escaped_rows ? split_all_pipes(l) : pipe_fields(l);
+        auto f = split_cells(l, kind.escaped_rows, kept_cells);
         if (f.empty())
             continue;
         if (out.rows.size() >= kMaxLiveRows) {

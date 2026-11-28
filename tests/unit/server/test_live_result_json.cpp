@@ -229,6 +229,14 @@ TEST_CASE("live_result_json: notes are bounded in count and bytes, and the omitt
     CHECK(j3["notes"][0].get<std::string>() == std::string(255, 'b'));
     // Invalid bytes are replaced before the cut, so the body stays valid JSON.
     CHECK_NOTHROW(json::parse(live::live_result_json("processes", "bad\xff\xfe\n")->body));
+    // A very long line made of invalid bytes: the cut comes first, so the note is still valid
+    // UTF-8 within the bound (each invalid byte is three bytes once replaced, 85 of them fit).
+    const auto j4 = json::parse(
+        live::live_result_json("processes", std::string(1024 * 1024, '\xff') + "\n")->body);
+    const auto n4 = j4["notes"][0].get<std::string>();
+    CHECK(n4.size() <= live::kLiveNoteMaxBytes);
+    CHECK(n4.size() == 255);
+    CHECK(n4.substr(0, 3) == "\xef\xbf\xbd");
 }
 
 // ── The generic (physical-kit) kinds ─────────────────────────────────────────────────────────

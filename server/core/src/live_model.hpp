@@ -189,8 +189,12 @@ std::vector<std::string> dashboard_kind_tokens();
 /// are pinned by tests in test_result_set_matcher.cpp.
 std::vector<std::string> split_lines(const std::string& output);
 
-/// Split one pipe-delimited line into fields (empty trailing field preserved).
-std::vector<std::string> pipe_fields(const std::string& line);
+/// Split one pipe-delimited line into fields (empty trailing field preserved). A non-zero
+/// `max_fields` stops the split once that many fields exist: the last one is then the text up to
+/// its own pipe, not the rest of the line, and later fields are never built. A caller that reads
+/// only its first N columns passes N, so a line that is mostly pipes cannot build one string per
+/// pipe.
+std::vector<std::string> pipe_fields(const std::string& line, std::size_t max_fields = 0);
 
 // ── Typed parsers (bounds-safe on any input; a malformed line is skipped or yields a
 // best-effort row, never an out-of-range access) ──────────────────────────────────

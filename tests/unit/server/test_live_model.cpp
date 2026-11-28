@@ -533,6 +533,42 @@ TEST_CASE("parse_generic_rows: smart, volumes and thermal keep an escaped pipe i
     CHECK(extra.rows[0].size() == 3);
 }
 
+// A line of nothing but pipes under a kind's prefix: the split stops at the declared columns, so the
+// work and the memory are bounded by the column count and not by the line (it used to build one
+// string per pipe, ~28 bytes each, for every such line of a multi-MiB answer).
+TEST_CASE("parse_generic_rows: a pipe-only line builds no more cells than the declared columns",
+          "[live][model][generic][security]") {
+    const std::string mib_of_pipes(1024 * 1024, '|');
+    for (const char* k : {"hw_disks", "hw_memory", "smart", "volumes", "thermal", "battery"}) {
+        CAPTURE(k);
+        const auto kind = live::resolve_dashboard_kind(k);
+        REQUIRE(kind);
+        const auto g = live::parse_generic_rows(*kind, kind->row_prefix + mib_of_pipes + "\n");
+        REQUIRE(g.rows.size() == 1);
+        CHECK(g.rows[0].size() == kind->columns.size());
+        // No spare capacity: the vector was reserved for the prefix plus the columns and no more.
+        CHECK(g.rows[0].capacity() <= kind->columns.size() + 1);
+        for (const auto& cell : g.rows[0])
+            CHECK(cell.empty());
+        CHECK(g.raw_rows.empty());
+    }
+    // The kept cells are unchanged by the bound: a row longer than the columns keeps the first ones.
+    const auto th = live::resolve_dashboard_kind("thermal");
+    const auto g = live::parse_generic_rows(*th, "thermal|ok|zone|1.5|x|y|z|w\n");
+    REQUIRE(g.rows.size() == 1);
+    CHECK(g.rows[0] == std::vector<std::string>{"ok", "zone", "1.5"});
+    // pipe_fields: a bound stops the split, unbounded keeps every field.
+    CHECK(live::pipe_fields("a|b|c|d", 2) == std::vector<std::string>{"a", "b"});
+    CHECK(live::pipe_fields("a|b|c|d", 4) == std::vector<std::string>{"a", "b", "c", "d"});
+    CHECK(live::pipe_fields("a|b", 5) == std::vector<std::string>{"a", "b"});
+    CHECK(live::pipe_fields("a|b|c|d") == std::vector<std::string>{"a", "b", "c", "d"});
+    CHECK(live::pipe_fields("").size() == 1);
+    // parse_disk reads five fields and stops there.
+    const auto d = live::parse_disk("disk|/|10|5|50|" + mib_of_pipes + "\n");
+    REQUIRE(d.rows.size() == 1);
+    CHECK(d.rows[0].percent_used == 50);
+}
+
 // What parse_generic_rows ACTUALLY does with its two bounds (the code applies two checks, not
 // one shared cap): a raw (foreign-prefix) line is kept only while rows + raw_rows is below
 // kMaxLiveRows, and a data row is kept until rows alone reaches kMaxLiveRows, then parsing

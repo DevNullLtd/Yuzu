@@ -18,8 +18,13 @@ using json = nlohmann::ordered_json; // insertion order: the REST key order is p
 void put_notes(json& o, const std::vector<std::string>& lines) {
     json notes = json::array();
     const std::size_t kept = std::min(lines.size(), kLiveMaxNotes);
-    for (std::size_t i = 0; i < kept; ++i)
-        notes.push_back(yuzu::server::utf8_clean_clamp(lines[i], kLiveNoteMaxBytes));
+    for (std::size_t i = 0; i < kept; ++i) {
+        // Cut before cleaning: a cleaned byte is never shorter than the byte it replaces, so the
+        // first kLiveNoteMaxBytes input bytes hold everything the bounded result can keep, and a
+        // very long device line is never scanned or copied whole.
+        notes.push_back(yuzu::server::utf8_clean_clamp(
+            yuzu::server::utf8_clamp_prefix(lines[i], kLiveNoteMaxBytes), kLiveNoteMaxBytes));
+    }
     o["notes"] = std::move(notes);
     if (lines.size() > kept)
         o["notes_omitted"] = lines.size() - kept;
