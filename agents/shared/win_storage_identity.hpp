@@ -11,8 +11,10 @@
  * serves both queries (IOCTL_STORAGE_QUERY_PROPERTY is a FILE_ANY_ACCESS control). So the read
  * keeps working when #1442 moves the agent off LocalSystem. Do not "fix" this to GENERIC_READ.
  *
- * NOT BOUNDED. DeviceIoControl is synchronous here and has no deadline; a caller that cannot
- * afford to park its thread on a wedged device wraps the open, query and close in bounded_wait.hpp.
+ * NOT BOUNDED. DeviceIoControl is synchronous here and has no deadline. A caller that cannot
+ * afford to park its thread on a wedged device does not bound it in plugin text (ADR-3008 D5): it
+ * calls an exported agent-core function, as hardware.disks does through read_physical_drives
+ * (agents/core/include/yuzu/agent/win_physical_drives.hpp).
  *
  * Windows-only by construction (#ifdef _WIN32); the header is empty elsewhere. All-inline, so
  * every plugin compiles its own private copy (the build-isolation rationale of win_str.hpp).
