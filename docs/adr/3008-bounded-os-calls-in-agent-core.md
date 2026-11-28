@@ -137,6 +137,8 @@ covers the wait for the slot and the call together.
 | `read_vss_snapshots` | `win_vss_snapshots.hpp` | `kVssDeadline` | 15000 ms | `g_vss_slot` | the whole walk, up to 1,024 entries |
 | `read_wts_sessions` | `win_wts_sessions.hpp` | `kWtsSessionsDeadline` | 5000 ms | `g_wts_slot` | the list and its queries, up to 4,096 sessions |
 
+Measurement for `read_physical_drives` (PR #8939, 2026-11-28, one bare-metal Windows 11 host with one NVMe drive, MSVC debug build, measured while another build was running): five runs of the whole `hardware.disks` action, which includes two WMI queries and the process start of the capture tool, took 73 to 80 ms. The 5000 ms deadline is about 60 times the worst of them.
+
 ### D7. Not covered; stays in #3925
 
 - File reads on dead network mounts.
