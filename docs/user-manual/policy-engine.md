@@ -218,7 +218,7 @@ metadata:
   description: Enforce security baseline on production servers
 spec:
   fragment: ensure-defender-enabled
-  scope: "tag:environment = 'production'"
+  scope: "tag:environment == 'production'"
   triggers:
     - type: interval
       interval_seconds: 300

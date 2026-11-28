@@ -509,7 +509,7 @@ runtime cannot tell which. Only (3) is bounded by a deadline and marks the key
 attempt until the original worker's call completes (if ever) and clears the marker.
 The two stuck states, side by side so they are never conflated: **wedged** =
 dispatched, timed out, holds its generation and has identical re-pushes suppressed
-while it is outstanding (R5.3, #5459 option D), recoverable when its late result
+while it is outstanding (R5.3, #5459 option D; a push that carries `emit_verdicts` is never suppressed, see the 2026-11-24 update below), recoverable when its late result
 arrives (ruling 14(b) below); **congestion-expired** = outcome (2), never dispatched,
 never suppressed (ruling 14(a) below), recovers only on the next successful re-apply.
 This
@@ -743,6 +743,22 @@ sibling: the first forced Reapply withdrew it, its expired re-arm was a counted 
 failure, and the `resolved_failed != failed_receipts.size()` check below answered Reapply on
 every later push (about one per heartbeat) for as long as the hang lasted. `[5459fu10]`
 now pins the skip, not the old cascade.
+
+**Update 2026-11-24 (#5718): a flagged push (`emit_verdicts`, the census resync) is never
+Suppressed.** The paragraphs above describe `decide_retry()` suppressing an identical re-push
+while a wedge is outstanding. `GuardianEngine::apply_rules` now skips that check for a push
+that carries `emit_verdicts`, which only the operator push routes set (never the heartbeat
+reconcile re-push, a Baseline deploy or a Baseline delete). The flag is not part of the push
+content id, so without the bypass an identical flagged push could not be told from the
+heartbeat retry and would be swallowed while a wedge is outstanding. A flagged push is always a
+Reapply: it starts a new Application, and `wedge_suppress_count` restarts at 0, the same effect
+as the safety valve's own forced Reapply, with no new state. **The hold is NOT waived.** An
+identical arm of the wedged key is re-observed (the existing claim is returned, no second arm
+is started), the generation is not acknowledged, and `can_advance()` still has no wedge
+escape. A healthy unchanged rule is left alone and a rule that is not healthy is rebuilt, as in
+any Reapply. The storm cases S1 to S7 in
+`tests/unit/test_guardian_spark_reapply_skip_engine.cpp` pin this for three flagged pushes in a
+row.
 A wedged key stays wedged until its own worker returns or the agent restarts
 (**restart is a
 remediation only for a *transient* wedge — for a *permanently* wedged target, restart
@@ -1973,6 +1989,19 @@ the demoted rule keeps converging (and keeps re-arming errored_refresh_ms) at th
 cadence, so (a) backstops (b)'s resulting wire staleness. Both land in
 `guardian_spark_runtime.{hpp,cpp}` only - zero scheduler code change (the scheduler's
 existing type-lane sweeps already re-drive a demoted key's `evaluate_key`).
+
+**Update 2026-11-24 (#5718): the 5 s priority lane also serves keys owed a forced verdict.**
+The statements above that the lane serves pending-initial rules only describe the lane before
+this change. `ConvergenceScheduler::sweep_pending_initial` now works the union of
+`keys_with_pending_initial()` and `keys_with_forced_verdict()` (keys holding a rule that a
+census resync marked and whose verdict has not been sent yet), each key once, so a key that is
+in both is evaluated once. A forced pass that the outbox rejects defers its request and the key
+leaves the forced list, so a full outbox costs one read per request, not one per sweep. Each key
+has its own firewall: one key whose pass throws is counted in `yuzu.guardian_sweep_exceptions`
+and skipped for that sweep, and the keys behind it are still served (before, one throwing key
+ended the whole sweep). The forced keys are read one after another before the lane's other
+checks (subscription revalidation, retained-disarm and parked-arm redrives), so a large resync
+delays those checks by the total time of the reads (read from the code, not measured).
 
 Still OPEN and still gating the `prefer_spark` flip (folded into #2298 gate 6):
 (c) **DONE (F6).** The **server-side rollup/consumer** for the suppression/refresh/demotion
