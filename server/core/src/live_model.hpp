@@ -89,6 +89,14 @@ namespace yuzu::server::live {
 /// set but never blow up memory or produce an unrenderable card (SRE finding).
 inline constexpr std::size_t kMaxLiveRows = 20000;
 
+/// One test on a column of a generic row (columns are the kind's declared columns, 0-based). A
+/// `LiveKind::status_rows` entry is a conjunction of these.
+struct LiveFieldTest {
+    std::size_t column{0};
+    std::string value;
+    bool equal{true}; ///< true: the column equals `value`; false: the column differs from it
+};
+
 /// One "Get live info" panel = one real plugin instruction dispatched at the device
 /// NOW. `kind` is an ALLOWLIST token; each kind carries its own audit verb so a
 /// usage-class read (what processes a person runs) stays separately countable from a
@@ -97,15 +105,9 @@ inline constexpr std::size_t kMaxLiveRows = 20000;
 /// Set new fields BY NAME (designated initialisers or an assignment after
 /// construction), never positionally: a positional bool added after `columns` would
 /// silently bind to `rest_v1` (the hazard raised in review of #8122, which appended a
-/// positional `bool escaped_rows`). The `rest == {the eleven served kinds}` and `escaped == {hw_memory,
-/// hw_processors, thermal, smart, volumes}` pins in test_live_model.cpp are the tripwires for such a mis-port.
-/// One test on a column of a generic row (columns are the kind's declared columns, 0-based).
-struct LiveFieldTest {
-    std::size_t column{0};
-    std::string value;
-    bool equal{true}; ///< true: the column equals `value`; false: the column differs from it
-};
-
+/// positional `bool escaped_rows`). The `rest == {the eleven served kinds}` and
+/// `escaped == {hw_memory, hw_processors, thermal, smart, volumes}` pins in
+/// test_live_model.cpp are the tripwires for such a mis-port.
 struct LiveKind {
     std::string plugin;
     std::string action;

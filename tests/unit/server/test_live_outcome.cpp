@@ -49,7 +49,8 @@ TEST_CASE("LiveOutcome: the closed token set is exactly the ruled one", "[live][
     for (const auto o : live::kAllLiveOutcomes)
         actual.insert(std::string(live::to_token(o)));
     CHECK(actual == expected);
-    // The vocabulary is 32 tokens: 2 surfaces x 3 kinds x 32 outcomes = 192 series once pre-seeded.
+    // The vocabulary is 32 tokens: 2 surfaces x 23 kind labels (22 kinds and `unknown`) x 32
+    // outcomes = 1472 series once pre-seeded.
     CHECK(live::kAllLiveOutcomes.size() == 32);
     CHECK(expected.size() == 32);
 }

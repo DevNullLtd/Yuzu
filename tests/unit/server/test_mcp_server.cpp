@@ -12359,9 +12359,30 @@ TEST_CASE("MCP get_device_live: the served description states the lease limits t
     CHECK(description.find("never returned, except that an answer already over the size cap is "
                            "cut and flagged truncated at once") != std::string::npos);
     CHECK(description.find("flagged truncated at once") != std::string::npos);
-    CHECK(description.find("count 0 with truncated true means the size cap cut everything") !=
+    // CA-3: "count 0 with truncated true means the size cap cut everything" was false when only the
+    // raw lines (or the parser's own bound) were cut, so the sentence says only what is always true:
+    // no data row survived the cut.
+    CHECK(description.find("count 0 with truncated true means the size cap cut everything") ==
+          std::string::npos);
+    CHECK(description.find("truncated true with count 0 means no data row survived the cut") !=
           std::string::npos);
     CHECK(description.find("a retry returns the same") != std::string::npos);
+    // The third grant, which is not a scoped gate: the pair's own global grant, decided by the dispatch
+    // chokepoint. All eleven served pairs are Inventory:Read (test_engine_aware_visibility.cpp runs the
+    // real chokepoint over them). The description no longer says the two scoped gates are the whole
+    // requirement.
+    CHECK(description.find("and a global Inventory:Read, decided by the dispatch chokepoint") !=
+          std::string::npos);
+    CHECK(description.find("Needs BOTH") == std::string::npos);
+    // The kinds the dashboard offers and this tool does not serve.
+    CHECK(description.find("the other " +
+                           std::to_string(yuzu::server::live::dashboard_kind_tokens().size() -
+                                          yuzu::server::live::rest_kind_tokens().size()) +
+                           " dashboard kinds are not served") != std::string::npos);
+    // The typed result status is described, with its closed vocabulary in severity order.
+    CHECK(description.find("'result_status' grades the plugin's answer (undeclared, ok, constrained, "
+                           "unavailable, permission_denied, least to most severe)") !=
+          std::string::npos);
     CHECK(description.find("are the start of what was read") != std::string::npos);
     CHECK(description.find("already the newest stored output") != std::string::npos);
     CHECK(description.find("may not be a prefix of the full answer") != std::string::npos);
