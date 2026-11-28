@@ -59,7 +59,7 @@ message GuaranteedStatePush {
   // fresh verdict event for every healthy, unchanged rule this push would otherwise
   // leave untouched, so a server census row lost with the server's state is rewritten.
   // Set only by the operator push twins (REST and MCP); never by the heartbeat
-  // reconcile or a Baseline deploy or delete. An agent that predates the field ignores it.
+  // reconcile or a Baseline deploy or delete.
   // The flag has no effect on an agent that does not run the Spark detection path (every
   // released agent today).
   bool emit_verdicts = 4;

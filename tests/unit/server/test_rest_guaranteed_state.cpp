@@ -7173,6 +7173,8 @@ TEST_CASE("REST dex/devices/{id}/live: each held-open cap answers 429 with its r
             PgPool pool{{.conninfo = db.dsn(), .size = 4}};
             const bool global = std::string_view(c.reason) == "global_stream_cap";
             RestGsHarness h(true, true, true, true, &pool, true, nullptr, true, {},
+                            /*wire_baseline_store_arg=*/true,
+                            /*closed_baseline_store_arg=*/false,
                             global ? std::size_t{0}
                                    : yuzu::server::detail::kTargetHeldOpenStreamsDefault);
             // Pre-hold leases of another request's making (cap 0 here: this test is the one
