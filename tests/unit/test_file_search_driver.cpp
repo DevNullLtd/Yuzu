@@ -31,11 +31,10 @@
  *    match cap or a byte budget that drops a row instead of ending the slice fails its own case.
  *  - load: a busy slice that reaches a leg, records a stall, issues a cursor with no progress, counts a budget
  *    stop, loses the latches or forgets the load columns fails the device load cases.
- *  - given up: a worker blocked in a load read charged to its volume, a second one left to block there, a check
- *    that never resumes, or a given-up worker that builds a leg or walks on fails the blocked load read cases;
- *    one given up on in the measuring window and charged to its volume fails the measuring window case, and a
- *    flag left up after the check or a reading (a blocked listing read as a blocked load) fails the blocked
- *    listing case.
+ *  - given up: a worker given up on before its leg that is not charged to its volume, or that builds a leg or
+ *    lists, fails the given-up case; readings that stop answering and cost a slice, record a stall or an
+ *    abandoned worker, or are not named unchecked, fail the stopped-readings case; a given-up worker that lists
+ *    past the directory it was blocked in fails the blocked listing case.
  *  - cursor: issuing a cursor the validator refuses, or one with no spelling, fails the unencodable case;
  *    emitting the walk position's names readable in a cursor row fails the no-name case.
  */
