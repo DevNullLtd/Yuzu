@@ -234,6 +234,26 @@ CommandResult run_tool(std::vector<std::string> argv, bool merge_stderr = false)
 
 #ifdef _WIN32
 
+/// The hidden window the icon hangs on, destroyed on every path out.
+struct NotifyWindow {
+    HWND hwnd;
+    ~NotifyWindow() {
+        if (hwnd != nullptr)
+            DestroyWindow(hwnd);
+    }
+};
+
+/// The tray icon, taken down on every path out. Best effort: a failed delete leaves the icon until
+/// the user points at it, and there is nothing more to do about it here.
+struct NotifyIcon {
+    NOTIFYICONDATAW* data;
+    bool added;
+    ~NotifyIcon() {
+        if (added)
+            Shell_NotifyIconW(NIM_DELETE, data);
+    }
+};
+
 // A tray balloon from a hidden top-level window of this thread, taken down again after a few
 // seconds. The balloon stays for the shorter of kNotifyShow and what the call has left less the
 // form return margin (never below 0), while this thread pumps its messages: no timer. An icon the
@@ -250,6 +270,7 @@ int platform_notify(yuzu::CommandContext& ctx, const std::string& title,
     // A top-level window that is never shown: the shell wants a window to hang the icon on.
     HWND window = CreateWindowExW(WS_EX_TOOLWINDOW, L"STATIC", L"", WS_POPUP, 0, 0, 0, 0, nullptr,
                                   nullptr, GetModuleHandleW(nullptr), nullptr);
+    const NotifyWindow window_guard{window}; // declared first: destroyed after the icon
     NOTIFYICONDATAW nid{};
     nid.cbSize = sizeof(nid);
     nid.hWnd = window;
@@ -262,6 +283,7 @@ int platform_notify(yuzu::CommandContext& ctx, const std::string& title,
     nid.hIcon = LoadIconW(nullptr, MAKEINTRESOURCEW(32516)); // IDI_INFORMATION
 
     const bool added = window != nullptr && Shell_NotifyIconW(NIM_ADD, &nid) != FALSE;
+    const NotifyIcon icon_guard{&nid, added};
     if (added) {
         const auto hold = yuzu::interaction::form_wait(kNotifyShow, ctx.time_left_ms());
         const ULONGLONG end = GetTickCount64() + static_cast<ULONGLONG>(hold.count());
@@ -277,12 +299,7 @@ int platform_notify(yuzu::CommandContext& ctx, const std::string& title,
             MsgWaitForMultipleObjectsEx(0, nullptr, static_cast<DWORD>(end - now), QS_ALLINPUT,
                                         MWMO_INPUTAVAILABLE);
         }
-        // Best effort: a failed delete leaves the icon until the user points at it, and there is
-        // nothing more to do about it here.
-        Shell_NotifyIconW(NIM_DELETE, &nid);
     }
-    if (window != nullptr)
-        DestroyWindow(window);
 
     const auto decision = yuzu::interaction::classify_notify_add(added);
     if (decision.unavailable)
@@ -1393,11 +1410,17 @@ private:
             expires_at = now + (static_cast<int64_t>(duration_minutes) * 60);
         }
 
-        // Persist to KV store: the only copy. Every reader asks storage, so nothing is cached here.
+        // Persist to KV store: the only copy. Every reader asks storage, so nothing is cached here,
+        // and a setting that was not stored is an error, never an "ok" the next dialog would ignore.
+        bool stored = false;
         if (plugin_ctx_) {
             yuzu::PluginContext wrap{plugin_ctx_};
-            wrap.storage_set("dnd_enabled", enabled ? "true" : "false");
-            wrap.storage_set("dnd_expires_at", std::to_string(expires_at));
+            stored = wrap.storage_set("dnd_enabled", enabled ? "true" : "false") &&
+                     wrap.storage_set("dnd_expires_at", std::to_string(expires_at));
+        }
+        if (!stored) {
+            ctx.write_output("status|error|do-not-disturb setting could not be stored");
+            return 1;
         }
 
         ctx.write_output(std::format("dnd_enabled|{}", enabled ? "true" : "false"));

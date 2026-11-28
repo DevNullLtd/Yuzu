@@ -107,7 +107,7 @@ enum class FrameReadError { closed, timeout, bad_length };
 
 /// Read one whole frame (session_bridge_wire.hpp), length prefix included. The announced length is
 /// checked before room is made for the body.
-[[nodiscard]] std::expected<std::string, FrameReadError>
+[[nodiscard]] YUZU_EXPORT std::expected<std::string, FrameReadError>
 read_frame(HelperChannel& channel, std::chrono::steady_clock::time_point until);
 
 struct RouteRequest {
@@ -182,6 +182,13 @@ public:
     /// Look at the deadlines again now: the clock has moved, or a session has changed (a sign-in, a
     /// sign-out, an unlock). Safe from any thread.
     void poke() noexcept;
+
+    /// End the wait of every call parked on a helper's answer, as if its time had run out: the
+    /// helper is told to stop (Cancel, then the stop grace) and the call answers `status|timeout`
+    /// with provenance `bridge:released`. For a command stream that has ended: the answer could not
+    /// be delivered, and the pool join waits for the thread. Calls that begin afterwards are not
+    /// affected. Safe from any thread.
+    void release_calls() noexcept;
 
 private:
     struct Impl;

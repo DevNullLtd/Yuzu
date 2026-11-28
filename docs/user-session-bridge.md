@@ -173,6 +173,11 @@ A call is a flagged action run now, with no `answer_window_minutes`.
 - **At most 4 calls at once per helper**; a fifth answers `status|busy`. A helper that exits idle
   between the daemon's decision and the send is retried once on a fresh helper inside the same
   deadline; a helper that closes without a goodbye is not retried.
+- **A stream that ends.** When the command stream goes away (a reconnect, or the agent stopping) the
+  daemon releases every call still waiting on a helper: each answers `status|timeout` with
+  provenance `bridge:released` and its helper is told to stop (Cancel, then the stop grace). The
+  answer has no stream to go to, and the command pool waits for these calls before it can be
+  rebuilt. A call that begins afterwards is not affected.
 - **Output.** For each target the daemon writes `user|<account>` and `session|<id>` itself, then the
   helper's rows after they have been reduced to the row form the server reads (section 7). A target
   that did not run says `status|not_reachable`, `status|busy`, `status|timeout` or
@@ -185,13 +190,16 @@ A call is a flagged action run now, with no `answer_window_minutes`.
   the target to `CONSTRAINED` + `PARTIAL` (a reported `UNAVAILABLE` or `PERMISSION_DENIED` stands).
   Every adverse flag survives the merge.
 - **Why a target was not reached: the provenance.** Each not-reached target carries a token, and the
-  aggregate keeps it when every target says the same:
+  aggregate keeps it when every target says the same. The server shows only the row
+  (`status|not_reachable`): the token is in the agent's log, in the line
+  `Command <id> finished (... provenance=<token>)`, which `device.agent_logging.get_log` returns.
+  Carrying it to the server is not built.
 
   | Group | Tokens |
   |---|---|
   | Nothing to reach | `bridge:no_backend` (no backend on this OS), `bridge:no_session`, `bridge:sessions_unavailable`, `bridge:list_timeout`, `bridge:too_many_sessions`, `bridge:sid_unresolved` |
-  | Starting the helper | `windows:no_user_sid`, `windows:pipe_setup_failed`, `windows:start_timeout`, `windows:session_task:<deadline_exceeded, call_in_progress or abandoned_call_pending>`, `windows:session_task_missing` (the task is not registered), `windows:session_task_run_failed:<hresult>`, `windows:helper_connect_timeout`, `windows:wrong_session`, `bridge:start_timeout`, `bridge:lock_timeout`, `bridge:peer_timeout`, `bridge:wrong_session`, `bridge:hello_refused`, `bridge:hello_failed`, `bridge:hello_timeout`, `bridge:hello_ack_timeout` |
-  | During the call | `bridge:send_timeout`, `bridge:call_timeout`, `bridge:channel_closed`, `bridge:helper_idle_exit`, `bridge:busy`, `bridge:store_unavailable` (the agent's store could not be read for the call), `bridge:bad_request`, `bridge:not_a_session_action`, `bridge:stopped`, `bridge:plugin_exception` (the plugin threw inside the helper: `status|error|plugin threw exception`), `bridge:error` |
+  | Starting the helper | `windows:no_user_sid`, `windows:pipe_setup_failed`, `windows:start_timeout`, `windows:session_task:<deadline_exceeded, call_in_progress or abandoned_call_pending>`, `windows:session_task_missing` (the task is not registered), `windows:session_task_run_failed:<hresult>`, `windows:helper_connect_timeout`, `windows:wrong_session`, `bridge:start_timeout`, `bridge:lock_timeout`, `bridge:peer_timeout`, `bridge:wrong_session`, `bridge:hello_refused`, `bridge:hello_failed`, `bridge:hello_timeout`, `bridge:hello_ack_timeout`, `bridge:plugin_not_loaded` (the helper did not load the plugin the call is for: the plugin file is unreadable by the user, changed since the agent started, or blocked) |
+  | During the call | `bridge:send_timeout`, `bridge:call_timeout`, `bridge:released` (the command stream ended while the call waited), `bridge:channel_closed`, `bridge:helper_idle_exit`, `bridge:busy`, `bridge:store_unavailable` (the agent's store could not be read for the call), `bridge:bad_request`, `bridge:not_a_session_action`, `bridge:stopped`, `bridge:plugin_exception` (the plugin threw inside the helper: `status|error|plugin threw exception`), `bridge:error` |
   | The merged answer | `bridge:mixed`, `bridge:output_dropped` |
   | Surveys | `bridge:store_full`, `bridge:capacity_deferred`, `bridge:rows_limited`, `bridge:bad_route` |
 
@@ -235,9 +243,15 @@ helper crash, the helper's idle exit, the agent restarting, a reboot, a sign-out
 unlock (the service's session-change notification wakes the bridge at once; otherwise it looks again
 every 300 s). A run that did not end in an answer discards its rows, records a gap and waits its
 backoff: 5, 15, 45, 135, then 300 s. The collector's return code `RETRY` means the same. A run that
-ignores a stop for 10 s has its channel closed by the daemon; the helper exits on the closed pipe, and
-**every other form that helper was showing is shown again** by a new helper (they end as a
+ignores a stop for 10 s has its channel closed by the daemon, or up to one helper start (15 s) later
+when the bridge thread is busy starting a helper for another survey; the helper exits on the closed
+pipe, and **every other form that helper was showing is shown again** by a new helper (they end as a
 disconnect, not as an answer).
+
+**A session that cannot start a helper.** A start that finds the session's helper unusable (the
+task or the helper file blocked, a helper that never connects) costs one attempt in that pass: the
+session's other pending surveys fail without a second attempt and wait their own backoff, so one dead
+session does not keep the bridge thread for one start per survey.
 
 **Delivery trail.** Each member's record carries a trail written **before** a form is shown:
 `shown`, `re_shown` (once any earlier one was), and `closed <reason>` (`answered`, `suppressed`,
@@ -280,7 +294,10 @@ record's `cancelled_at` is set, live collectors are told to stop, and their form
 10 s stop grace. It answers `stream_id`, `state|cancelled` and `cancelled_members|<n>`.
 
 - **Answers already collected are kept** until the 30-day purge. Cancel withdraws the question; it
-  does not delete what was answered.
+  does not delete what was answered. That includes an answer the store has not taken yet: it is kept
+  in memory and written again on the backoff schedule, a cancel stores it in the same write as the
+  cancellation, and a clean stop of the agent tries once more to store it. It is lost only to a crash
+  or to a store that is still failing at the stop.
 - **A late answer is dropped.** An answer that arrives after the cancel was stored is discarded and
   counted (`row_dropped`).
 - A second cancel, or a cancel of a survey that is complete or past its window, changes nothing and
@@ -608,8 +625,9 @@ or at once if it already was. Passing `NULL` clears it and does not return while
 progress. `fn` must not block and must not call any `yuzu_stream_*` function. `yuzu_stream_emit`
 returns non-zero when the run is cancelled, a budget would be passed or the host is gone;
 `yuzu_stream_expires_at` (epoch seconds) is the one other read. A
-collector must end within seconds of a cancel: after a 10 s grace the daemon closes the helper's
-channel, which also ends every other run in that helper.
+collector must end within seconds of a cancel: after a 10 s grace (or up to one helper start, 15 s,
+later when the daemon is busy starting another) the daemon closes the helper's channel, which also
+ends every other run in that helper.
 
 ### 12.6 Review checklist
 
@@ -704,9 +722,10 @@ sized by ADR-3008 D6 from the worst healthy time over ten runs each.
   sign-in, a reboot with a survey open, and DPI scales other than the test host's (the layout
   function itself is checked at two scales).
 - **Not built:** a Linux or macOS backend; a scoped (per management group) `Forensics:Read` for
-  interaction results; delivering the task and helper to a device that is updated only over the air;
-  an enable or disable trigger for standing collectors; quiet-hours and presentation-mode awareness for
-  forms.
+  interaction results; any provision for an agent updated only by self-update (a mixed build, which is
+  not a supported configuration: a release's installer and archive carry that release's runtime and
+  plugins); an enable or disable trigger for standing collectors; quiet-hours and presentation-mode
+  awareness for forms.
 
 ## 16. Where the code is
 

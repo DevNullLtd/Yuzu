@@ -51,6 +51,7 @@ using SteadyTime = std::chrono::steady_clock::time_point;
 constexpr auto kHang = 30s; // only a broken bridge ever waits this long
 constexpr const char* kSidA = "S-1-5-21-1111111111-2222222222-3333333333-1001";
 constexpr const char* kSidB = "S-1-5-21-1111111111-2222222222-3333333333-1002";
+constexpr const char* kSidC = "S-1-5-21-1111111111-2222222222-3333333333-1003";
 const std::string kSha(64, 'b');
 
 std::atomic<std::int64_t> g_clock_offset{0};
@@ -132,7 +133,7 @@ struct Pipe {
 /// The well-behaved helper: greets, and answers every call.
 void answer_ok(Pipe& pipe, const wire::Frame& frame) {
     if (std::holds_alternative<wire::Hello>(frame.body))
-        pipe.push(0, wire::HelloAck{{"fake_plugin"}});
+        pipe.push(0, wire::HelloAck{{"fake_plugin", "survey_plugin"}}); // both loaded
     else if (std::holds_alternative<wire::Call>(frame.body))
         pipe.push(frame.id, wire::Result{0, YUZU_RESULT_STATUS_OK, YUZU_RESULT_COMPLETENESS_FULL, 0,
                                          "fake:ok", "response|ok"});
@@ -525,6 +526,110 @@ TEST_CASE("session bridge: an account with no SID is reported and nothing is sta
     CHECK(h.backend->starts() == 1);
 }
 
+namespace {
+
+/// The helper's end of a pipe as a script: `stream` is what it sends, handed out in pieces no
+/// larger than `chunks` says (then whatever fits), and `after` is what recv() says once it is used
+/// up. `claim` makes every ok recv() report that many bytes, whatever it copied.
+class ScriptedChannel final : public HelperChannel {
+public:
+    std::string stream;
+    std::vector<std::size_t> chunks;
+    ChannelStatus after{ChannelStatus::closed};
+    std::optional<std::size_t> claim;
+
+    std::optional<std::uint32_t> peer_session_id() override { return std::nullopt; }
+    ChannelStatus send(std::span<const std::byte>, SteadyTime) override {
+        return ChannelStatus::closed;
+    }
+    ChannelRead recv(std::span<std::byte> buffer, SteadyTime) override {
+        if (used_ >= stream.size())
+            return {after, 0};
+        std::size_t n = (std::min)(buffer.size(), stream.size() - used_);
+        if (reads_ < chunks.size())
+            n = (std::min)(n, chunks[reads_]);
+        ++reads_;
+        std::memcpy(buffer.data(), stream.data() + used_, n);
+        used_ += n;
+        return {ChannelStatus::ok, claim.value_or(n)};
+    }
+    void close() noexcept override {}
+
+private:
+    std::size_t used_{0};
+    std::size_t reads_{0};
+};
+
+std::string a_frame() {
+    wire::Call call{"fake_plugin", "ask", 30, {{"title", "hello"}}, {{"pref", "on"}}};
+    const auto frame = wire::encode_frame({5, std::move(call)});
+    REQUIRE(frame);
+    return *frame;
+}
+
+} // namespace
+
+TEST_CASE("session bridge: a frame is put together from whatever a pipe returns",
+          "[session_bridge][frame]") {
+    const std::string frame = a_frame();
+    REQUIRE(frame.size() > wire::kLengthBytes + 8);
+    ScriptedChannel channel;
+
+    SECTION("one byte at a time") {
+        channel.stream = frame;
+        channel.chunks.assign(frame.size(), 1);
+        const auto read = read_frame(channel, (SteadyTime::max)());
+        REQUIRE(read);
+        CHECK(*read == frame);
+    }
+    SECTION("in two pieces, cut at any point") {
+        for (std::size_t cut = 1; cut < frame.size(); ++cut) {
+            INFO("cut at " << cut);
+            ScriptedChannel two;
+            two.stream = frame;
+            two.chunks = {cut};
+            const auto read = read_frame(two, (SteadyTime::max)());
+            REQUIRE(read);
+            CHECK(*read == frame);
+        }
+    }
+    SECTION("a hang-up inside the length, or inside the body, is a closed pipe") {
+        for (const std::size_t have : {std::size_t{0}, std::size_t{2}, wire::kLengthBytes + 3,
+                                       frame.size() - 1}) {
+            INFO("hang-up after " << have << " bytes");
+            ScriptedChannel gone;
+            gone.stream = frame.substr(0, have);
+            gone.after = ChannelStatus::closed;
+            const auto read = read_frame(gone, (SteadyTime::max)());
+            REQUIRE_FALSE(read);
+            CHECK(read.error() == FrameReadError::closed);
+        }
+    }
+    SECTION("a deadline after part of a frame is a timeout, never a short frame") {
+        for (const std::size_t have : {std::size_t{2}, wire::kLengthBytes + 3, frame.size() - 1}) {
+            INFO("deadline after " << have << " bytes");
+            ScriptedChannel slow;
+            slow.stream = frame.substr(0, have);
+            slow.after = ChannelStatus::timeout;
+            const auto read = read_frame(slow, (SteadyTime::max)());
+            REQUIRE_FALSE(read);
+            CHECK(read.error() == FrameReadError::timeout);
+        }
+    }
+    SECTION("a read that says ok and gives no byte, or more than there was room for, is closed") {
+        for (const std::size_t claimed : {std::size_t{0}, std::size_t{wire::kLengthBytes + 1},
+                                          std::size_t{1} << 20}) {
+            INFO("claims " << claimed);
+            ScriptedChannel liar;
+            liar.stream = frame;
+            liar.claim = claimed;
+            const auto read = read_frame(liar, (SteadyTime::max)());
+            REQUIRE_FALSE(read);
+            CHECK(read.error() == FrameReadError::closed);
+        }
+    }
+}
+
 TEST_CASE("session bridge: helper output is untrusted", "[session_bridge][call]") {
     Harness h;
     h.backend->setup = [](Pipe& pipe, std::size_t) {
@@ -784,6 +889,57 @@ TEST_CASE("session bridge: a call past its deadline times out and an ignored sto
     h.bridge->poke();
     CHECK(pipe->wait_closed());
     CHECK(h.events("stop_ignored") == 1);
+}
+
+TEST_CASE("session bridge: release_calls ends the wait of a parked call and tells the helper to stop",
+          "[session_bridge][deadline]") {
+    Harness h;
+    h.backend->setup = [](Pipe& p, std::size_t) { p.helper = greet_only; };
+    auto pending = h.call_async();
+    auto pipe = h.backend->pipe(0);
+    REQUIRE(pipe->wait_calls(1));
+    h.bridge->release_calls(); // the command stream ended: the helper's answer has nowhere to go
+    const auto reply = pending.get();
+    CHECK(reply.rc == 1);
+    CHECK(has_line(reply, "status|timeout"));
+    CHECK(reply.provenance == "bridge:released");
+    CHECK(h.events("call_timeout") == 1);
+    const auto cancels = pipe->sent_of<wire::Cancel>();
+    REQUIRE(cancels.size() == 1);
+    CHECK(cancels[0].first == pipe->sent_of<wire::Call>()[0].first);
+    {
+        const std::lock_guard lock(pipe->mu);
+        CHECK_FALSE(pipe->closed); // the helper has its grace, as for a call that ran out of time
+    }
+
+    // A call that begins afterwards waits as before.
+    pipe->helper = answer_ok;
+    CHECK(h.call().rc == 0);
+}
+
+namespace {
+
+/// A helper that greets with exactly these plugin names, and says nothing more.
+void acks_only(Harness& h, std::vector<std::string> names) {
+    h.backend->setup = [names = std::move(names)](Pipe& p, std::size_t) {
+        p.helper = [names](Pipe& pipe, const wire::Frame& frame) {
+            if (std::holds_alternative<wire::Hello>(frame.body))
+                pipe.push(0, wire::HelloAck{names});
+        };
+    };
+}
+
+} // namespace
+
+TEST_CASE("session bridge: a helper that did not load the plugin is sent no call for it",
+          "[session_bridge][call]") {
+    Harness h;
+    acks_only(h, {"survey_plugin"}); // fake_plugin is listed in the Hello, and absent from this
+    const auto reply = h.call();
+    CHECK(reply.rc == 1);
+    CHECK(has_line(reply, "status|not_reachable"));
+    CHECK(reply.provenance == "bridge:plugin_not_loaded");
+    CHECK(h.backend->pipe(0)->sent_of<wire::Call>().empty());
 }
 
 TEST_CASE("session bridge: four calls per helper, and a late answer spares the channel",
@@ -1526,6 +1682,320 @@ TEST_CASE("session bridge: a member waiting for a sign-in is looked for every fi
     CHECK(h.backend->started.at(0).session_id == 2);
 }
 
+namespace {
+
+/// True when the survey's result carries a gap line of this reason.
+bool has_gap(Harness& h, const std::string& id, const char* reason) {
+    const auto lines = h.result_of(id).lines;
+    return std::ranges::any_of(lines, [reason](const auto& l) {
+        return l.find(std::string{" "} + reason) != std::string::npos;
+    });
+}
+
+/// A survey that was stored by an earlier run: one member, answered or not.
+void put_survey(yuzu::test::FakeJournalStore& store, const std::string& id, std::string_view command,
+                std::int64_t expires_at, bool answered) {
+    auto rec = stream::make_record(id, command, "survey_plugin", "ask", "ask_collector", {},
+                                   {{.account = "CORP\\jsmith", .user_sid = kSidA}}, expires_at - 600, 10);
+    rec.expires_at = expires_at;
+    if (answered)
+        rec.members[0].state = stream::MemberState::answered;
+    store.set("__bridge__", "stream/" + id, stream::record_to_json(rec));
+}
+
+} // namespace
+
+TEST_CASE("session bridge: a collector the helper never loaded is a failed start, not a form",
+          "[session_bridge][stream][v2_p5]") {
+    Harness h;
+    acks_only(h, {"fake_plugin"}); // survey_plugin is listed in the Hello, and absent from this
+    const std::string id = stream_id_in(h.defer());
+    REQUIRE_FALSE(id.empty());
+    REQUIRE(yuzu::test::spin_until([&] { return has_gap(h, id, "start_failed"); }, kHang));
+    CHECK(count_sent(h.backend->pipe(0), [](const auto& f) {
+              return std::holds_alternative<wire::StreamStart>(f.body);
+          }) == 0);
+    CHECK(h.backend->starts() == 1);
+}
+
+TEST_CASE("session bridge: a collector that failed to start is started at the end of its backoff, "
+          "with no notification of a session change",
+          "[session_bridge][stream][reconcile]") {
+    std::atomic<int> lists{0};
+    Harness h;
+    h.backend->on_list = [&] { ++lists; }; // the defers' own looks, and the bridge thread's
+    const std::string a = stream_id_in(h.defer({}, "cmd-a"));
+    REQUIRE_FALSE(a.empty());
+    const auto first = h.backend->pipe(0);
+    REQUIRE(wait_stream_starts(first, 1));
+    // A survey for a user who is not signed in keeps the bridge looking for sessions, and its cancel
+    // is a wake that asks for no new look at them (only a sign-in or a sign-out does that).
+    const std::string other = stream_id_in(h.defer({{"session_user", "CORP\\other"}}, "cmd-other"));
+    REQUIRE_FALSE(other.empty());
+    REQUIRE(yuzu::test::spin_until([&] { return lists >= 4; }, kHang));
+
+    first->hang_up(); // the helper dies: the run ends as a disconnect, and a backoff of 5 s begins
+    REQUIRE(yuzu::test::spin_until([&] {
+        const auto lines = h.result_of(a).lines;
+        return std::ranges::any_of(
+            lines, [](const auto& l) { return l.starts_with("trail|closed disconnect"); });
+    }, kHang));
+    // The wake the disconnect asked for has been taken, and looked at the sessions (it could not
+    // start anything: the backoff was not over).
+    REQUIRE(yuzu::test::spin_until([&] { return lists >= 5; }, kHang));
+    CHECK(h.backend->starts() == 1);
+
+    advance(5s);
+    CHECK(h.cancel_of(other).lines[1] == "state|cancelled"); // wakes the thread, asks for nothing
+    REQUIRE(wait_stream_starts(h.backend->pipe(1), 1));
+    CHECK(h.backend->starts() == 2);
+}
+
+TEST_CASE("session bridge: one session whose helper cannot start costs one attempt a pass",
+          "[session_bridge][stream][start]") {
+    yuzu::test::FakeJournalStore store;
+    g_clock_offset = 0;
+    const std::int64_t now = test_wall();
+    std::vector<std::string> ids;
+    for (char c : {'1', '2', '3'}) { // three surveys for one user, found pending at start
+        ids.push_back(std::string(31, '0') + c);
+        put_survey(store, ids.back(), "", now + 3600, false);
+    }
+    yuzu::MetricsRegistry metrics;
+    auto backend = std::make_unique<FakeBackend>();
+    backend->listing = one_user();
+    backend->start_error = "windows:helper_connect_timeout";
+    auto* fake = backend.get();
+    SessionBridge bridge(fake_plugins(), std::move(backend), store, metrics, test_env());
+    const auto gap_of = [&bridge](const std::string& id) {
+        const auto lines = bridge.route({RouteKind::stream_result, survey_plugin(), "ask_result",
+                                         std::vector<YuzuParam>{{"stream_id", id.c_str()}}, "c"})
+                               .lines;
+        return std::ranges::any_of(
+            lines, [](const auto& l) { return l.find(" start_failed") != std::string::npos; });
+    };
+    REQUIRE(yuzu::test::spin_until([&] {
+        return std::ranges::all_of(ids, gap_of);
+    }, kHang));
+    CHECK(fake->starts() == 1); // not one for each survey
+}
+
+TEST_CASE("session bridge: a stop that fell due during one helper start is enforced before the next",
+          "[session_bridge][stream][deadline]") {
+    Harness h{SessionListing{ListingState::usable,
+                             {{1, "CORP\\jsmith", kSidA},
+                              {2, "CORP\\adoe", kSidB},
+                              {3, "CORP\\third", kSidC}}}};
+    // Survey A, for one user: its collector runs, is told to stop, and ignores it.
+    const std::string a = stream_id_in(h.defer({{"session_user", "CORP\\jsmith"}}, "cmd-a"));
+    const auto first = h.backend->pipe(0);
+    REQUIRE(wait_stream_starts(first, 1));
+    CHECK(h.cancel_of(a).lines[1] == "state|cancelled");
+    REQUIRE(first->wait([](Pipe& p) {
+        return std::ranges::any_of(p.sent, [](const auto& f) { return std::holds_alternative<wire::Cancel>(f.body); });
+    }));
+
+    // Survey B reaches all three users. Starting the second helper takes the clock past A's stop
+    // grace; the helper for the third must not be started before A's channel has been closed.
+    std::atomic<int> third_saw_first_closed{-1};
+    h.backend->on_start = [&](const SessionTarget& target) {
+        if (target.session_id == 2)
+            advance(kStopGrace + 1s);
+        if (target.session_id == 3) {
+            const std::lock_guard lock(first->mu);
+            third_saw_first_closed = first->closed ? 1 : 0;
+        }
+    };
+    REQUIRE_FALSE(stream_id_in(h.defer({}, "cmd-b")).empty());
+    REQUIRE(yuzu::test::spin_until([&] { return third_saw_first_closed != -1; }, kHang));
+    CHECK(third_saw_first_closed == 1);
+    CHECK(h.events("stop_ignored") == 1);
+}
+
+TEST_CASE("session bridge: result and cancel answer only for the plugin that made the survey",
+          "[session_bridge][stream]") {
+    Harness h;
+    const std::string id = stream_id_in(h.defer());
+    REQUIRE_FALSE(id.empty());
+    const auto asked_by_another = [&](RouteKind kind, const char* action) {
+        const std::vector<YuzuParam> selector{{"stream_id", id.c_str()}};
+        return h.bridge->route({kind, fake_plugin(), action, selector, "cmd-x"});
+    };
+    for (const auto& reply : {asked_by_another(RouteKind::stream_result, "ask_result"),
+                              asked_by_another(RouteKind::stream_cancel, "ask_cancel")}) {
+        CHECK(reply.rc == 0);
+        CHECK(reply.lines == std::vector<std::string>{"stream_id|" + id, "state|not_found"});
+    }
+    CHECK(h.result_of(id).lines[1] == "state|pending"); // untouched
+    CHECK(h.events("stream_cancelled") == 0);
+}
+
+TEST_CASE("session bridge: a start that throws after the collector was registered is undone",
+          "[session_bridge][stream][start]") {
+    std::atomic<bool> throwing{true};
+    Harness h{one_user(), {}, [&](yuzu::test::FakeJournalStore& store) {
+                  store.on_get_entry = [&](std::string_view plugin, std::string_view key)
+                      -> std::optional<yuzu::test::FakeJournalStore::ReadResult> {
+                      if (plugin == "survey_plugin" && key == "pref" && throwing)
+                          throw std::runtime_error("injected"); // after the run is registered
+                      return std::nullopt;
+                  };
+              }};
+    h.store.set("survey_plugin", "pref", "one");
+    const std::string id = stream_id_in(h.defer());
+    REQUIRE_FALSE(id.empty());
+    // The member carries the gap and its backoff: it is not left live with no collector behind it.
+    REQUIRE(yuzu::test::spin_until([&] { return has_gap(h, id, "start_failed"); }, kHang));
+    CHECK(h.result_of(id).lines[1] == "state|pending");
+    CHECK(count_sent(h.backend->pipe(0), [](const auto& f) {
+              return std::holds_alternative<wire::StreamStart>(f.body);
+          }) == 0);
+
+    throwing = false;
+    advance(5s);
+    h.bridge->poke();
+    REQUIRE(wait_stream_starts(h.backend->pipe(0), 1));
+}
+
+TEST_CASE("session bridge: rows past a collector's budget count toward closing its channel",
+          "[session_bridge][stream]") {
+    Harness h;
+    REQUIRE_FALSE(stream_id_in(h.defer()).empty());
+    const auto pipe = h.backend->pipe(0);
+    REQUIRE(wait_stream_starts(pipe, 1));
+    const std::uint32_t run = pipe->sent_of<wire::StreamStart>()[0].first;
+    for (std::size_t i = 0; i < wire::kStreamRowsPerRun; ++i) // the row budget, filled
+        pipe->push(run, wire::Row{"answer|" + std::to_string(i)});
+    for (std::size_t i = 0; i < kMaxRejectedFrames; ++i) // each of these is cut
+        pipe->push(run, wire::Row{"answer|more"});
+    REQUIRE(pipe->wait_drained());
+    {
+        const std::lock_guard lock(pipe->mu);
+        CHECK_FALSE(pipe->closed); // the limit is one more than this
+    }
+    CHECK(h.events("row_dropped") == kMaxRejectedFrames);
+    pipe->push(run, wire::Row{"answer|more"});
+    CHECK(pipe->wait_closed());
+}
+
+TEST_CASE("session bridge: an answer the store has not taken is not lost to a cancel",
+          "[session_bridge][stream][v2_p8]") {
+    std::atomic<bool> fail_streams{false};
+    Harness h{two_users(), {}, [&](yuzu::test::FakeJournalStore& store) {
+                  store.on_set = [&](std::string_view plugin, std::string_view key) -> std::optional<bool> {
+                      return fail_streams && is_stream_write(plugin, key) ? std::optional{false} : std::nullopt;
+                  };
+              }};
+    const std::string id = stream_id_in(h.defer());
+    const auto pipe = h.backend->pipe(0); // CORP\jsmith
+    REQUIRE(wait_stream_starts(pipe, 1));
+    REQUIRE(wait_stream_starts(h.backend->pipe(1), 1)); // CORP\adoe, who never answers
+    fail_streams = true;
+    const std::uint32_t run = pipe->sent_of<wire::StreamStart>()[0].first;
+    pipe->push(run, wire::Row{"answer|yes"});
+    pipe->push(run, wire::StreamEnd{YUZU_COLLECT_DONE});
+    REQUIRE(yuzu::test::spin_until([&] { return h.events("store_failed") >= 1; }, kHang));
+    CHECK_FALSE(has_line(h.result_of(id), "answer|yes")); // held, given to no one until it is stored
+    fail_streams = false; // the store is back
+
+    const auto reply = h.cancel_of(id);
+    CHECK(reply.lines ==
+          std::vector<std::string>{"stream_id|" + id, "state|cancelled", "cancelled_members|1"});
+    const auto read = h.result_of(id);
+    CHECK(has_line(read, "answer|yes")); // stored with the cancellation, not dropped by it
+    CHECK(std::ranges::count(read.lines, "status|answered") == 1);
+    CHECK(std::ranges::count(read.lines, "status|cancelled") == 1);
+    CHECK(h.events("row_dropped") == 0);
+
+    h.restart(); // and it is what the store holds
+    CHECK(has_line(h.result_of(id), "answer|yes"));
+}
+
+TEST_CASE("session bridge: a cancel after the last answer was held only stores that answer",
+          "[session_bridge][stream][v2_p8]") {
+    std::atomic<bool> fail_streams{false};
+    Harness h{one_user(), {}, [&](yuzu::test::FakeJournalStore& store) {
+                  store.on_set = [&](std::string_view plugin, std::string_view key) -> std::optional<bool> {
+                      return fail_streams && is_stream_write(plugin, key) ? std::optional{false} : std::nullopt;
+                  };
+              }};
+    const std::string id = stream_id_in(h.defer());
+    const auto pipe = h.backend->pipe(0);
+    REQUIRE(wait_stream_starts(pipe, 1));
+    fail_streams = true;
+    const std::uint32_t run = pipe->sent_of<wire::StreamStart>()[0].first;
+    pipe->push(run, wire::Row{"answer|yes"});
+    pipe->push(run, wire::StreamEnd{YUZU_COLLECT_DONE});
+    REQUIRE(yuzu::test::spin_until([&] { return h.events("store_failed") >= 1; }, kHang));
+    fail_streams = false;
+
+    const auto reply = h.cancel_of(id);
+    CHECK(reply.lines ==
+          std::vector<std::string>{"stream_id|" + id, "state|complete", "cancelled_members|0"});
+    CHECK(has_line(h.result_of(id), "answer|yes"));
+    CHECK(h.events("stream_cancelled") == 0); // nothing was cancelled
+}
+
+TEST_CASE("session bridge: a clean stop tries once more to store an answer it was holding",
+          "[session_bridge][stream][v2_p8]") {
+    std::atomic<bool> fail_streams{false};
+    Harness h{one_user(), {}, [&](yuzu::test::FakeJournalStore& store) {
+                  store.on_set = [&](std::string_view plugin, std::string_view key) -> std::optional<bool> {
+                      return fail_streams && is_stream_write(plugin, key) ? std::optional{false} : std::nullopt;
+                  };
+              }};
+    const std::string id = stream_id_in(h.defer());
+    const auto pipe = h.backend->pipe(0);
+    REQUIRE(wait_stream_starts(pipe, 1));
+    fail_streams = true;
+    const std::uint32_t run = pipe->sent_of<wire::StreamStart>()[0].first;
+    pipe->push(run, wire::Row{"answer|yes"});
+    pipe->push(run, wire::StreamEnd{YUZU_COLLECT_DONE});
+    REQUIRE(yuzu::test::spin_until([&] { return h.events("store_failed") >= 1; }, kHang));
+
+    SECTION("the store is back: the answer is kept across the restart") {
+        fail_streams = false;
+        h.restart();
+        const auto read = h.result_of(id);
+        CHECK(read.lines[1] == "state|complete");
+        CHECK(has_line(read, "answer|yes"));
+    }
+    SECTION("the store is still down: the stop is not held up, and nothing was written") {
+        h.restart();
+        CHECK(has_line(h.result_of(id), "state|pending"));
+        CHECK_FALSE(has_line(h.result_of(id), "answer|yes"));
+    }
+}
+
+TEST_CASE("session bridge: a survey row removed outside the bridge reads as not found",
+          "[session_bridge][stream][load]") {
+    g_clock_offset = 0;
+    const std::int64_t now = test_wall();
+    const std::string gone = std::string(31, '0') + "7", again = std::string(31, '0') + "8",
+                      replayed = std::string(31, '0') + "9";
+    Harness h{one_user(), {}, [&](yuzu::test::FakeJournalStore& store) {
+                  put_survey(store, gone, "cmd-gone", now - 3600, true);
+                  put_survey(store, again, "cmd-again", now - 3600, true);
+                  put_survey(store, replayed, "cmd-replayed", now - 3600, true);
+              }};
+    const auto missing = [](const std::string& id) {
+        return std::vector<std::string>{"stream_id|" + id, "state|not_found"};
+    };
+    CHECK(h.result_of(gone).lines[1] == "state|complete"); // read from the store
+    REQUIRE(h.store.del_keys("__bridge__", {"stream/" + gone, "stream/" + again,
+                                            "stream/" + replayed}) == 3);
+
+    CHECK(h.result_of(gone).lines == missing(gone)); // not "stream store unavailable"
+    CHECK(h.cancel_of(gone).lines == missing(gone));
+    // The command that made one can be sent again: nothing is left to answer for it.
+    const auto resent = h.defer({}, "cmd-again");
+    CHECK(resent.rc == 0);
+    CHECK(has_line(resent, "status|pending"));
+    CHECK(stream_id_in(resent) != again);
+    CHECK(h.bridge->replay_rows("cmd-replayed", true).empty());
+    CHECK(h.events("store_failed") == 0);
+}
+
 TEST_CASE("session bridge: a helper that ends in time is not closed", "[session_bridge][stream][v2_p8]") {
     Harness h;
     helper_answers(h, {"answer|yes"}, YUZU_COLLECT_DONE);
@@ -1727,6 +2197,79 @@ TEST_CASE("session bridge: a survey that ended long ago is purged, behind its cl
         CHECK(metrics.counter(std::string{kBridgeEventsMetric}, {{"event", "purge_declined"}}).value() == 1);
         CHECK(stored_streams(store) == 2);
         CHECK(stream::meta_from_json(**store.get_entry("__bridge__", "retention")).declined);
+    }
+}
+
+TEST_CASE("session bridge: a purge of rows that are already gone clears them from memory too",
+          "[session_bridge][stream][purge]") {
+    yuzu::test::FakeJournalStore store;
+    g_clock_offset = 0;
+    const std::int64_t now = test_wall();
+    const std::string first = std::string(31, '1') + "a", second = std::string(31, '2') + "b",
+                      recent = std::string(31, '3') + "c";
+    put_survey(store, first, "", now - 31 * 86400, true);
+    put_survey(store, second, "", now - 31 * 86400, true);
+    put_survey(store, recent, "", now - 5 * 86400, true);
+    stream::RetentionMeta meta;
+    meta.present = true;
+    meta.anchor_s = now - 100;
+    store.set("__bridge__", "retention", stream::meta_to_json(meta));
+
+    struct Outcome {
+        std::vector<std::string> first, second, recent;
+        double store_failed{0};
+        std::size_t stored{0};
+    };
+    // `removed` leave the store as the purge reads its clock reading: after the bridge has listed
+    // its rows and before it deletes any (another tool, a restore).
+    const auto run = [&](std::vector<std::string> removed) {
+        store.on_get_entry = [&store, removed = std::move(removed)](std::string_view plugin,
+                                                                   std::string_view key)
+            -> std::optional<yuzu::test::FakeJournalStore::ReadResult> {
+            if (plugin == "__bridge__" && key == "retention")
+                for (const auto& id : removed)
+                    (void)store.del_keys("__bridge__", {"stream/" + id});
+            return std::nullopt;
+        };
+        yuzu::MetricsRegistry metrics;
+        auto backend = std::make_unique<FakeBackend>();
+        backend->listing = SessionListing{ListingState::usable, {}};
+        SessionBridge bridge(fake_plugins(), std::move(backend), store, metrics, test_env());
+        const auto result = [&bridge](const std::string& id) {
+            return bridge.route({RouteKind::stream_result, survey_plugin(), "ask_result",
+                                 std::vector<YuzuParam>{{"stream_id", id.c_str()}}, "c"})
+                .lines;
+        };
+        return Outcome{result(first), result(second), result(recent),
+                       metrics.counter(std::string{kBridgeEventsMetric}, {{"event", "store_failed"}}).value(),
+                       stored_streams(store)};
+    };
+    const auto missing = [](const std::string& id) {
+        return std::vector<std::string>{"stream_id|" + id, "state|not_found"};
+    };
+
+    SECTION("one of the two listed rows was already gone: the delete still counted, both are") {
+        const auto out = run({first});
+        CHECK(out.first == missing(first));
+        CHECK(out.second == missing(second));
+        CHECK(out.recent[1] == "state|complete");
+        CHECK(out.store_failed == 0);
+        CHECK(out.stored == 1);
+    }
+    SECTION("both rows were gone: a count of zero that the listing explains") {
+        const auto out = run({first, second});
+        CHECK(out.first == missing(first));
+        CHECK(out.second == missing(second));
+        CHECK(out.store_failed == 0);
+        CHECK(out.stored == 1);
+    }
+    SECTION("a delete that did not happen stays a failure, and the rows stay") {
+        store.on_del_keys = [](std::string_view) { return std::optional<int>{0}; };
+        const auto out = run({});
+        CHECK(out.first[1] == "state|complete");
+        CHECK(out.second[1] == "state|complete");
+        CHECK(out.store_failed == 1);
+        CHECK(out.stored == 3);
     }
 }
 

@@ -168,10 +168,11 @@ tracks it). The release archive still carries `license_scan`.
 
 Uninstalling an agent installed with the installer (from the installed-apps list in Settings
 or Control Panel, or with `unins000.exe` in the install directory) stops and removes the
-`YuzuAgent` service, removes the boot-time process trace setting with its file
+`YuzuAgent` service, ends any running `yuzu-session-helper.exe` and removes the scheduled task
+`YuzuSessionHelper` that starts it, removes the boot-time process trace setting with its file
 `%ProgramData%\Yuzu\procboot.etl`, and deletes:
 
-- every file the installer installed;
+- every file the installer installed (that includes `bin\yuzu-session-helper.exe`);
 - these, by name (the installer's `[UninstallDelete]` entries): `plugins\license_scan.dll`,
   `bin\yuzu-agent.old.exe`, `bin\.yuzu-update-verified`, the `logs` directory,
   `%ProgramData%\Yuzu\enrollment-token`, and the `%ProgramData%\Yuzu\enrollment-token.stage`
@@ -198,8 +199,11 @@ directory the installer creates for the trust bundle that verifies self-update p
 (`update-trust-bundle.pem`, placed by an operator; see "Signing update binaries" in
 [Server Administration](server-admin.md)); and `kv_store.db`, plugin storage,
 which on a quarantined device holds the firewall plugin's quarantine record, the firewall
-policy the quarantine replaced and the list of firewall rules it turned off. Uninstalling does
-not undo a quarantine, so answering **Yes** on a quarantined device deletes that record while
+policy the quarantine replaced and the list of firewall rules it turned off, and which holds the
+records of answer-later surveys (the questions, the account names and Windows account ids of
+the people asked, and their answers). Those records stay until the data directory is deleted:
+the 30-day purge of them runs only inside the agent, so it does not run after an uninstall.
+Uninstalling does not undo a quarantine, so answering **Yes** on a quarantined device deletes that record while
 the firewall changes stay in force: the host stays contained, and an agent installed on it has
 a new agent id (unless `--agent-id` or `YUZU_AGENT_ID` sets one) and no record of the quarantine.
 

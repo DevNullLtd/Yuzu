@@ -7064,6 +7064,7 @@ yuzu-agent.exe --unregister-session-task
 - `--register-session-task` finds `yuzu-session-helper.exe` next to the agent executable and fails if it is not there. The task runs as the signed-in user (principal group `Users`, least privilege), has no trigger (the agent starts it, one session at a time), is hidden, and its security descriptor gives SYSTEM and Administrators full control and the agent service's own SID read and execute. Re-running it replaces the registration, so it is safe after an upgrade.
 - Each command prints one line and exits 0 on success. On failure it prints the cause to the error stream (an `hresult`, or `deadline_exceeded` when Task Scheduler did not answer within 30 seconds) and exits non-zero. The two flags cannot be combined.
 - Without the task, or with nobody signed in, the four dialog actions answer `status|not_reachable`; nothing else about the agent changes. Registering the task adds no privilege to the agent service.
+- Where application control (WDAC, AppLocker) or an endpoint-protection allow-list is keyed to `yuzu-agent.exe`, allow `yuzu-session-helper.exe` too: it is in the same directory and is signed in the same release step. When it is blocked, the four dialog actions answer `status|not_reachable`, and the agent log shows `windows:helper_connect_timeout` or `windows:session_task_run_failed`.
 
 Everything else about the helper, its pipe and what it is trusted to do is in `docs/user-session-bridge.md`.
 

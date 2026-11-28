@@ -157,19 +157,33 @@ HFONT make_font(UINT dpi) {
     return ::CreateFontIndirectW(&metrics.lfMessageFont);
 }
 
+/// The window's device context with `font` selected into it, given back on every path out (the
+/// layout and the wide-string conversion allocate and may throw).
+struct FontSelection {
+    FontSelection(HWND window, HFONT font)
+        : hwnd{window}, dc{::GetDC(window)}, previous{::SelectObject(dc, font)} {}
+    ~FontSelection() {
+        ::SelectObject(dc, previous);
+        ::ReleaseDC(hwnd, dc);
+    }
+    FontSelection(const FontSelection&) = delete;
+    FontSelection& operator=(const FontSelection&) = delete;
+
+    HWND hwnd;
+    HDC dc;
+    HGDIOBJ previous;
+};
+
 /// Lay the form out at the current DPI with the real font's label heights, within `work`.
 void relayout(FormState& st, const RECT& work) {
-    HDC dc = ::GetDC(st.hwnd);
-    HGDIOBJ previous = ::SelectObject(dc, st.font);
-    const auto measure = [dc](std::string_view text, int width_px) {
+    const FontSelection selected{st.hwnd, st.font};
+    const auto measure = [dc = selected.dc](std::string_view text, int width_px) {
         const std::wstring w = wide(text);
         RECT box{0, 0, width_px, 0};
         ::DrawTextW(dc, w.c_str(), -1, &box, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
         return static_cast<int>(box.bottom - box.top);
     };
     st.layout = layout_form(*st.spec, static_cast<int>(st.dpi), measure, work.bottom - work.top);
-    ::SelectObject(dc, previous);
-    ::ReleaseDC(st.hwnd, dc);
 }
 
 SIZE outer_size(const FormState& st) {

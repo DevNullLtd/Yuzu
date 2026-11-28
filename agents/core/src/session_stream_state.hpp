@@ -62,6 +62,9 @@ inline constexpr std::size_t kMaxRetainedStreams = 500;
 inline constexpr std::size_t kMaxRetainedBytes = 32 * 1024 * 1024;
 
 inline constexpr std::int64_t kRetentionSeconds = 30 * 86400;
+/// The latest time a stored record may carry (9999-12-31T23:59:59Z): later is corrupt, and in
+/// nanoseconds it would overflow the steady clock's count.
+inline constexpr std::int64_t kMaxStoredTime = 253402300799;
 /// This store's own horizon: the longest window (24 h) + the retention + one day.
 inline constexpr std::int64_t kHorizonSeconds = kRetentionSeconds + 2 * 86400;
 inline constexpr std::int64_t kAbsoluteStepSeconds = 86400;
@@ -192,6 +195,10 @@ struct Record {
 
 namespace detail {
 
+[[nodiscard]] constexpr bool time_ok(std::int64_t t) noexcept {
+    return t >= 0 && t <= kMaxStoredTime;
+}
+
 [[nodiscard]] inline bool token_ok(const std::string& s, std::size_t max) noexcept {
     return !s.empty() && s.size() <= max && std::ranges::all_of(s, [](char c) {
                return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
@@ -226,6 +233,8 @@ namespace detail {
         r.expires_at = j.at("expires_at").get<std::int64_t>();
         r.cancelled_at = j.at("cancelled_at").get<std::int64_t>();
         if (!is_stream_id(r.id) || (!r.command_id.empty() && !is_command_id(r.command_id)) ||
+            !detail::time_ok(r.created_at) || !detail::time_ok(r.expires_at) ||
+            !detail::time_ok(r.cancelled_at) ||
             !detail::token_ok(r.plugin, wire::kMaxNameBytes) ||
             !detail::token_ok(r.action, wire::kMaxNameBytes) ||
             !detail::token_ok(r.collector, wire::kMaxNameBytes))
@@ -255,6 +264,8 @@ namespace detail {
             m.generation = mj.at("generation").get<std::uint32_t>();
             m.attempts = mj.at("attempts").get<std::uint32_t>();
             m.next_attempt_at = mj.at("next_attempt_at").get<std::int64_t>();
+            if (!detail::time_ok(m.next_attempt_at))
+                return bad("malformed member");
             m.rows = mj.at("rows").get<std::vector<std::string>>();
             m.gap_count = mj.at("gap_count").get<std::uint32_t>();
             m.trail_elided = mj.at("trail_elided").get<std::uint32_t>();
@@ -266,14 +277,15 @@ namespace detail {
             for (const auto& g : gaps) {
                 Gap gap{g.at("from").get<std::int64_t>(), g.at("to").get<std::int64_t>(),
                         g.at("reason").get<std::string>()};
-                if (!detail::token_ok(gap.reason, 32))
+                if (!detail::token_ok(gap.reason, 32) || !detail::time_ok(gap.from) ||
+                    !detail::time_ok(gap.to))
                     return bad("malformed gap");
                 m.gaps.push_back(std::move(gap));
             }
             for (const auto& t : trail) {
                 TrailEntry e{t.at("e").get<std::string>(), t.at("r").get<std::string>(),
                              t.at("t").get<std::int64_t>()};
-                if (!detail::token_ok(e.event, 32) ||
+                if (!detail::token_ok(e.event, 32) || !detail::time_ok(e.at) ||
                     (!e.reason.empty() && !detail::token_ok(e.reason, 32)))
                     return bad("malformed trail");
                 m.trail.push_back(std::move(e));
@@ -290,8 +302,11 @@ namespace detail {
 [[nodiscard]] inline std::optional<std::int64_t> salvage_expires_at(std::string_view text) {
     try {
         const auto j = nlohmann::json::parse(text);
-        if (j.is_object() && j.contains("expires_at") && j["expires_at"].is_number_integer())
-            return j["expires_at"].get<std::int64_t>();
+        if (j.is_object() && j.contains("expires_at") && j["expires_at"].is_number_integer()) {
+            const auto t = j["expires_at"].get<std::int64_t>();
+            if (detail::time_ok(t))
+                return t;
+        }
     } catch (const std::exception&) { // NOLINT(bugprone-empty-catch) -- nothing to salvage
     }
     return std::nullopt;
@@ -789,6 +804,22 @@ struct Action {
         const Member& m = r.members[i];
         if (m.state == MemberState::pending && !rt[i].live && !rt[i].staged &&
             attempt_due(m.next_attempt_at, now))
+            return true;
+    }
+    return false;
+}
+
+/// True when a pending member's backoff ended after `listed_at` (wall seconds): the sessions listed
+/// then did not know it was due, so they are listed again. A member that was due at that listing
+/// and found no session is not asked for here: that is the five-minute look.
+[[nodiscard]] inline bool backoff_ended_since(const Record& r, const std::vector<MemberRuntime>& rt,
+                                              std::int64_t listed_at, std::int64_t now) {
+    if (!is_open_for_start(r, now))
+        return false;
+    for (std::size_t i = 0; i < r.members.size(); ++i) {
+        const Member& m = r.members[i];
+        if (m.state == MemberState::pending && !rt[i].live && !rt[i].staged &&
+            m.next_attempt_at > listed_at && attempt_due(m.next_attempt_at, now))
             return true;
     }
     return false;

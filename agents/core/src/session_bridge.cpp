@@ -4,7 +4,10 @@
 // purge. The pure rules of surveys are in session_stream_state.hpp.
 //
 // Locks: `mu` (channels), `smu` (the stream tables), then a Channel's `mu`; `smu` is never taken while
-// `mu` is held, and a store write under `smu` is one short local call.
+// `mu` is held. A store call under `smu` is local but can wait out the store's own busy budget
+// (5 s): the stream actions' waits on `smu` are not bounded by their own deadlines (filed). A
+// Channel is never destroyed while `smu` is held: ~Channel joins its reader, which ends by taking
+// `smu`.
 
 #include "session_bridge.hpp"
 
@@ -102,6 +105,8 @@ struct Channel {
 
     const std::string user_sid;
     const std::unique_ptr<HelperChannel> io;
+    std::vector<std::string> loaded; // the plugins the helper loaded (its HelloAck): set before the
+                                     // channel is published, never changed after
     std::timed_mutex send_mu; // a call's storage snapshot is read and its frame sent under one hold
     std::mutex mu;            // guards the five members below
     std::condition_variable changed;
@@ -120,7 +125,13 @@ struct CallContext {
     std::span<const char* const> storage_keys;
     std::vector<wire::KeyValue> params;
     SteadyTime until;
+    std::uint64_t released; // the bridge's call_epoch when the call began
 };
+
+/// Whether the helper on `channel` loaded `plugin`.
+bool loaded_in(const Channel& channel, std::string_view plugin) {
+    return std::ranges::find(channel.loaded, plugin) != channel.loaded.end();
+}
 
 void unreachable_target(TargetReport& report, std::string provenance) {
     report.outcome = TargetOutcome::not_reachable;
@@ -169,6 +180,9 @@ struct ClaimRetry {
     std::uint32_t attempts{1};
     SteadyTime retry_at{};
 };
+
+/// Why a stored survey could not be had: the store failed, or the row is not there.
+enum class ReadError { failed, absent };
 
 OpenRecord make_open(stream::Record rec) {
     OpenRecord o;
@@ -236,8 +250,10 @@ SplitParams split_params(std::span<const YuzuParam> in) {
     return out;
 }
 
+/// `seconds` from `from`, held to 0..24 h: nothing the bridge schedules is further off, a later
+/// deadline is worked out again at that wake, and a corrupt time can never overflow the clock.
 SteadyTime after_seconds(SteadyTime from, std::int64_t seconds) {
-    return from + std::chrono::seconds{seconds};
+    return from + std::chrono::seconds{std::clamp<std::int64_t>(seconds, 0, 86400)};
 }
 
 } // namespace
@@ -335,6 +351,7 @@ struct SessionBridge::Impl {
     bool relist{false}; // the sessions may have changed: look at them again
     std::thread timer;
     std::atomic<bool> halted{false}; // stop() has begun: stream actions fail at once
+    std::atomic<std::uint64_t> call_epoch{0}; // release_calls() moves it: parked calls stop waiting
 
     // Surveys: everything below is guarded by smu.
     std::mutex smu;
@@ -350,6 +367,7 @@ struct SessionBridge::Impl {
     std::map<std::string, ClaimRetry> unresolved_claims;
     SteadyTime next_purge{};
     SteadyTime last_list{};
+    std::int64_t last_list_w{0}; // the wall second of that listing
     bool listed_once{false};
 
     SteadyTime now() const { return env.steady(); }
@@ -383,6 +401,7 @@ struct SessionBridge::Impl {
     void read_loop(Channel& channel) noexcept;
     void timer_loop();
     void close_overdue_calls(SteadyTime& next);
+    void notify_channels();
 
     // ── Surveys ──
     RouteReply defer(const RouteRequest& request);
@@ -392,7 +411,7 @@ struct SessionBridge::Impl {
 
     bool await_loaded(std::unique_lock<std::mutex>& lock, SteadyTime until);
     bool write_record_locked(const stream::Record& rec);
-    std::optional<stream::Record> read_record_locked(const std::string& id);
+    std::expected<stream::Record, ReadError> read_record_locked(std::string id);
     const stream::IndexEntry* find_entry_locked(const stream::Selector& sel) const;
     stream::OpenSet refresh_open_locked(std::int64_t now_w);
     bool try_load_locked(std::int64_t now_w, SteadyTime now_s);
@@ -402,7 +421,7 @@ struct SessionBridge::Impl {
     void run_purge_locked(std::int64_t now_w);
     void retry_commits_locked(std::int64_t now_w, SteadyTime& next);
     void step_streams(bool relist_now, SteadyTime& next);
-    void start_member(const std::string& stream_id, const stream::Action& action);
+    bool start_member(const std::string& stream_id, const stream::Action& action, bool helper_down);
     void fail_start_locked(const std::string& stream_id, std::size_t member, std::string reason,
                            std::int64_t now_w);
     void close_overdue_runs(SteadyTime& next);
@@ -412,6 +431,7 @@ struct SessionBridge::Impl {
     void end_member_run_locked(OpenRecord& o, std::size_t member, std::int32_t rc, bool disconnect,
                                std::int64_t now_w);
     bool try_commit_locked(OpenRecord& o, std::size_t member, std::int64_t now_w);
+    void flush_commits_locked(std::int64_t now_w);
     void send_cancels(const std::vector<std::pair<std::shared_ptr<Channel>, std::uint32_t>>& to);
     std::uint32_t allocate_id(Channel& channel);
 };
@@ -429,7 +449,7 @@ RouteReply SessionBridge::Impl::call(const RouteRequest& request) {
     auto split = split_params(request.params);
     const std::string_view session_user = split.session_user;
     CallContext ctx{request.descriptor->name, std::string{request.action}, decl.storage_keys,
-                    std::move(split.params), now() + deadline};
+                    std::move(split.params), now() + deadline, call_epoch.load()};
 
     const SessionListing listing = backend->list_sessions(ctx.until);
     if (listing.state == ListingState::unavailable)
@@ -572,6 +592,13 @@ std::shared_ptr<Channel> SessionBridge::Impl::acquire(const SessionTarget& targe
         return refuse(BridgeEvent::start_failed, "bridge:hello_refused");
     }
     count(BridgeEvent::helper_started);
+    channel->loaded = ack->names;
+    for (const auto& [name, descriptor] : descriptors)
+        if (!loaded_in(*channel, name))
+            spdlog::warn("session bridge: the helper in session {} did not load plugin {} (is the "
+                         "file readable by the user, unchanged since the agent started, and not "
+                         "blocked?)",
+                         target.session_id, name);
 
     const std::lock_guard lock(mu);
     if (stopping) {
@@ -585,6 +612,10 @@ std::shared_ptr<Channel> SessionBridge::Impl::acquire(const SessionTarget& targe
 
 /// Run the call on an open channel. False: the helper left idle before answering.
 bool SessionBridge::Impl::exchange(Channel& channel, const CallContext& ctx, TargetReport& report) {
+    if (!loaded_in(channel, ctx.plugin)) { // a call the helper would answer with the wrong cause
+        unreachable_target(report, "bridge:plugin_not_loaded");
+        return true;
+    }
     const auto call = std::make_shared<PendingCall>();
     std::uint32_t id = 0;
     {
@@ -610,17 +641,19 @@ bool SessionBridge::Impl::exchange(Channel& channel, const CallContext& ctx, Tar
     }
 
     std::unique_lock lock(channel.mu);
-    while (!call->done && now() < ctx.until)
+    while (!call->done && now() < ctx.until && call_epoch.load() == ctx.released)
         channel.changed.wait_for(lock, ctx.until - now());
     if (!call->done) {
-        // The call keeps its slot until it answers or the channel closes.
+        // The call keeps its slot until it answers or the channel closes. Out of time, or released
+        // (release_calls): the helper is told to stop either way.
+        const bool released = now() < ctx.until;
         call->stop_by = now() + kStopGrace;
         lock.unlock();
         count(BridgeEvent::call_timeout);
         send_bounded(channel, id, wire::Cancel{}, now() + kHelperSendBound);
         wake_timer(false);
         report.outcome = TargetOutcome::timeout;
-        report.provenance = "bridge:call_timeout";
+        report.provenance = released ? "bridge:released" : "bridge:call_timeout";
         return true;
     }
     if (!call->result) {
@@ -806,6 +839,15 @@ void SessionBridge::Impl::close_overdue_calls(SteadyTime& next) {
     }
 }
 
+/// Wake every thread waiting on a channel (a call's wait, or its deadline, may have changed).
+void SessionBridge::Impl::notify_channels() {
+    const std::lock_guard lock(mu);
+    for (const auto& [session_id, channel] : channels) {
+        const std::lock_guard channel_lock(channel->mu);
+        channel->changed.notify_all();
+    }
+}
+
 /// The bridge thread. It sleeps until the earliest deadline of anything it must do (a stop grace, a
 /// backoff, a window's end, a retried write or claim, the next purge), or until it is woken, and has
 /// nothing to do when no survey is open and none of those is pending.
@@ -872,19 +914,26 @@ bool SessionBridge::Impl::write_record_locked(const stream::Record& rec) {
     return true;
 }
 
-/// The record as stored or as held open: the open copy has what the store has not been given yet.
-std::optional<stream::Record> SessionBridge::Impl::read_record_locked(const std::string& id) {
+/// The record as stored or as held open: the open copy has what the store has not been given yet. A
+/// row that is not in the store (removed outside the bridge) is dropped from the tables, and the
+/// caller must not touch an index entry it held for it afterwards: the id is taken by value.
+std::expected<stream::Record, ReadError> SessionBridge::Impl::read_record_locked(std::string id) {
     if (const auto it = open.find(id); it != open.end())
         return it->second.rec;
     const auto body = store.get_entry(kBridgeKvNamespace, std::string{kStreamPrefix} + id);
-    if (!body || !*body) {
+    if (!body) {
         count(BridgeEvent::store_failed);
-        return std::nullopt;
+        return std::unexpected(ReadError::failed);
+    }
+    if (!*body) {
+        index.erase(id);
+        deferred.erase(id);
+        return std::unexpected(ReadError::absent);
     }
     auto rec = stream::record_from_json(**body);
     if (!rec) {
         count(BridgeEvent::store_failed);
-        return std::nullopt;
+        return std::unexpected(ReadError::failed);
     }
     return std::move(*rec);
 }
@@ -1052,15 +1101,26 @@ void SessionBridge::Impl::run_purge_locked(std::int64_t now_w) {
     std::vector<std::string> keys;
     for (const auto& id : plan.ids)
         keys.push_back(std::string{kStreamPrefix} + id);
-    if (store.del_keys(kBridgeKvNamespace, keys) != static_cast<int>(keys.size())) {
-        count(BridgeEvent::store_failed); // some stay; the next pass finds them again
-        return;
+    // The delete is one transaction: a positive count is a commit, so every listed key is gone
+    // however many were there. Zero is a failure or nothing there, and the listing says which.
+    std::set<std::string> gone;
+    if (store.del_keys(kBridgeKvNamespace, keys) > 0) {
+        gone.insert(plan.ids.begin(), plan.ids.end());
+    } else if (const auto left = store.list_keys_sized(kBridgeKvNamespace, kStreamPrefix)) {
+        std::set<std::string> stored;
+        for (const auto& k : *left)
+            stored.insert(k.key);
+        for (const auto& id : plan.ids)
+            if (!stored.contains(std::string{kStreamPrefix} + id))
+                gone.insert(id);
     }
-    for (const auto& id : plan.ids) {
+    for (const auto& id : gone) {
         index.erase(id);
         open.erase(id);
         deferred.erase(id);
     }
+    if (gone.size() != plan.ids.size())
+        count(BridgeEvent::store_failed); // some stay; the next pass finds them again
 }
 
 /// A final outcome the store has not taken is written again on the backoff schedule; the collector
@@ -1071,11 +1131,13 @@ void SessionBridge::Impl::retry_commits_locked(std::int64_t now_w, SteadyTime& n
             auto& run = o.runs[i];
             if (!run.commit)
                 continue;
-            if (run.commit_retry_at <= now_w)
+            if (stream::attempt_due(run.commit_retry_at, now_w)) // also when the clock went back
                 (void)try_commit_locked(o, i, now_w);
-            if (run.commit) // still waiting
-                next = (std::min)(next, after_seconds(now(), (std::max)(std::int64_t{1},
-                                                                         run.commit_retry_at - now_w)));
+            if (run.commit) { // still waiting
+                const auto wait = std::clamp(run.commit_retry_at - now_w, std::int64_t{1},
+                                             stream::kBackoffMaxSeconds);
+                next = (std::min)(next, after_seconds(now(), wait));
+            }
         }
 }
 
@@ -1099,8 +1161,21 @@ bool SessionBridge::Impl::try_commit_locked(OpenRecord& o, std::size_t member,
         run.commit_attempts = 0;
         return true;
     }
-    run.commit_retry_at = now_w + stream::backoff_seconds(++run.commit_attempts);
+    if (++run.commit_attempts == 1)
+        spdlog::warn("session bridge: the outcome of survey {} could not be stored; it is kept and "
+                     "tried again",
+                     o.rec.id);
+    run.commit_retry_at = now_w + stream::backoff_seconds(run.commit_attempts);
     return false;
+}
+
+/// One more try for every outcome the store has not taken, at shutdown: it ends at the first that
+/// fails, so a store that is still down does not hold shutdown up.
+void SessionBridge::Impl::flush_commits_locked(std::int64_t now_w) {
+    for (auto& [id, o] : open)
+        for (std::size_t i = 0; i < o.runs.size(); ++i)
+            if (o.runs[i].commit && !try_commit_locked(o, i, now_w) && o.runs[i].commit)
+                return;
 }
 
 // ── Surveys: the frames of a running collector ───────────────────────────────
@@ -1115,9 +1190,10 @@ bool SessionBridge::Impl::stream_row(const Channel& channel, std::uint32_t id,
             const auto& member = it->second.rec.members[ref->second.member];
             if (run.live && run.staged && run.staged->generation == ref->second.generation &&
                 member.state == stream::MemberState::pending) {
-                if (const auto dropped = stream::accept_row(*run.staged, text); dropped != 0)
+                const auto dropped = stream::accept_row(*run.staged, text);
+                if (dropped != 0)
                     count(BridgeEvent::row_dropped, dropped);
-                return true;
+                return dropped == 0; // a cut row counts toward the frames that close the channel
             }
         }
     }
@@ -1242,7 +1318,11 @@ void SessionBridge::Impl::fail_start_locked(const std::string& stream_id, std::s
 
 /// Start the collector of one pending member. The delivery trail is written BEFORE anything is
 /// sent: when it cannot be, no form is shown and the start is tried again on the backoff schedule.
-void SessionBridge::Impl::start_member(const std::string& stream_id, const stream::Action& action) {
+/// True when the session's helper itself could not be started, reached or written to: the caller
+/// then passes `helper_down` for that session's other members, which are failed without a second
+/// attempt (one dead session costs one start a pass, not one per survey).
+bool SessionBridge::Impl::start_member(const std::string& stream_id, const stream::Action& action,
+                                       bool helper_down) {
     const std::int64_t now_w = env.wall();
     std::string plugin, collector;
     std::vector<wire::KeyValue> params;
@@ -1254,18 +1334,22 @@ void SessionBridge::Impl::start_member(const std::string& stream_id, const strea
         const std::lock_guard lock(smu);
         const auto it = open.find(stream_id);
         if (it == open.end() || halted.load())
-            return;
+            return false;
         OpenRecord& o = it->second;
         stream::Member& m = o.rec.members[action.member];
         if (o.runs[action.member].live || o.runs[action.member].commit ||
             m.state != stream::MemberState::pending || !stream::is_open_for_start(o.rec, now_w))
-            return; // it changed since the reducer looked
+            return false; // it changed since the reducer looked
+        if (helper_down) {
+            fail_start_locked(stream_id, action.member, "start_failed", now_w);
+            return false;
+        }
         const auto known = descriptors.find(o.rec.plugin);
         if (known == descriptors.end()) {
             // The plugin is gone (or no longer has this collector): it stays pending, not spinning.
             ++m.attempts;
             m.next_attempt_at = now_w + stream::backoff_seconds(m.attempts);
-            return;
+            return false;
         }
         descriptor = known->second;
         stream::Record candidate = o.rec;
@@ -1276,7 +1360,7 @@ void SessionBridge::Impl::start_member(const std::string& stream_id, const strea
         if (!write_record_locked(candidate)) {
             ++m.attempts; // fail closed: no form without its trail
             m.next_attempt_at = now_w + stream::backoff_seconds(m.attempts);
-            return;
+            return false;
         }
         o.rec = std::move(candidate);
         o.dirty = false;
@@ -1291,55 +1375,71 @@ void SessionBridge::Impl::start_member(const std::string& stream_id, const strea
 
     const SteadyTime until = now() + kStartBound;
     TargetReport report;
-    const auto channel = acquire(target, until, report);
+    std::shared_ptr<Channel> channel;
     std::uint32_t run_id = 0;
     bool sent = false;
-    if (channel) {
-        run_id = allocate_id(*channel);
-        {
-            // Registered BEFORE the frame goes out: the helper's first row may beat us back.
-            const std::lock_guard lock(smu);
-            const auto it = open.find(stream_id);
-            bool alive = false;
-            if (it != open.end()) {
-                const std::lock_guard channel_lock(channel->mu);
-                alive = !channel->dead && !channel->idle_bye;
-            }
-            if (it == open.end() ||
-                it->second.rec.members[action.member].state != stream::MemberState::pending ||
-                !stream::is_open_for_start(it->second.rec, env.wall()) || !alive) {
-                if (it != open.end() && !alive)
-                    fail_start_locked(stream_id, action.member, "start_failed", env.wall());
-                return; // cancelled, or the helper went, meanwhile
-            }
-            MemberRun& run = it->second.runs[action.member];
-            run.channel = channel;
-            run.run_id = run_id;
-            run.live = true;
-            run.cancel_sent = false;
-            run.stop_by.reset();
-            run.staged = stream::StagedRun{};
-            run.staged->generation = generation;
-            run.staged->started_at = env.wall();
-            by_run[{channel.get(), run_id}] = {stream_id, action.member, generation};
-        }
-        const std::unique_lock held(channel->send_mu, until - now());
-        if (held) {
-            // The snapshot is read and the frame sent under one hold of the send mutex.
-            wire::StreamStart start{plugin, collector, expires_at, params, {}};
-            const auto keys = session_declarations(descriptor).storage_keys;
-            // A read that fails starts nothing: do-not-disturb must never be skipped on an error.
-            if (read_kv(plugin, keys, start.kv))
-                if (const auto frame = wire::encode_frame({run_id, std::move(start)})) {
-                    const ChannelStatus status = channel->io->send(bytes_of(*frame), until);
-                    if (status == ChannelStatus::timeout)
-                        channel->io->close(); // a partly written frame leaves the pipe unusable
-                    sent = status == ChannelStatus::ok;
+    bool helper_failed = false;
+    // Whatever throws between the registration and the send leaves `sent` false, so the undo below
+    // runs: a member must never stay live with no collector behind it.
+    try {
+        channel = acquire(target, until, report);
+        helper_failed = !channel;
+        // A helper that did not load the plugin cannot run its collector: a failed start, and the
+        // fault is the plugin's (named in the warning at its HelloAck), not the session's.
+        if (channel && loaded_in(*channel, plugin)) {
+            run_id = allocate_id(*channel);
+            {
+                // Registered BEFORE the frame goes out: the helper's first row may beat us back.
+                const std::lock_guard lock(smu);
+                const auto it = open.find(stream_id);
+                bool alive = false;
+                if (it != open.end()) {
+                    const std::lock_guard channel_lock(channel->mu);
+                    alive = !channel->dead && !channel->idle_bye;
                 }
+                if (it == open.end() ||
+                    it->second.rec.members[action.member].state != stream::MemberState::pending ||
+                    !stream::is_open_for_start(it->second.rec, env.wall()) || !alive) {
+                    if (it != open.end() && !alive)
+                        fail_start_locked(stream_id, action.member, "start_failed", env.wall());
+                    return false; // cancelled, or the helper went, meanwhile
+                }
+                MemberRun& run = it->second.runs[action.member];
+                run.channel = channel;
+                run.run_id = run_id;
+                run.live = true;
+                run.cancel_sent = false;
+                run.stop_by.reset();
+                run.staged = stream::StagedRun{};
+                run.staged->generation = generation;
+                run.staged->started_at = env.wall();
+                by_run[{channel.get(), run_id}] = {stream_id, action.member, generation};
+            }
+            const std::unique_lock held(channel->send_mu, until - now());
+            if (held) {
+                // The snapshot is read and the frame sent under one hold of the send mutex.
+                wire::StreamStart start{plugin, collector, expires_at, params, {}};
+                const auto keys = session_declarations(descriptor).storage_keys;
+                // A read that fails starts nothing: do-not-disturb is never skipped on an error.
+                if (read_kv(plugin, keys, start.kv))
+                    if (const auto frame = wire::encode_frame({run_id, std::move(start)})) {
+                        const ChannelStatus status = channel->io->send(bytes_of(*frame), until);
+                        if (status == ChannelStatus::timeout)
+                            channel->io->close(); // a partly written frame leaves the pipe unusable
+                        sent = status == ChannelStatus::ok;
+                        helper_failed = !sent;
+                    }
+            } else {
+                helper_failed = true; // the pipe's send mutex was not free within the bound
+            }
         }
+    } catch (...) {
+        sent = false;
+        spdlog::warn("session bridge: a collector could not be started in session {}",
+                     target.session_id);
     }
     if (sent)
-        return;
+        return false;
     // Not started: undo the registration, record the gap, wait out the backoff.
     const std::lock_guard lock(smu);
     if (channel)
@@ -1355,6 +1455,7 @@ void SessionBridge::Impl::start_member(const std::string& stream_id, const strea
             it->second.rec.members[action.member].generation == generation)
             fail_start_locked(stream_id, action.member, "start_failed", env.wall());
     }
+    return helper_failed;
 }
 
 /// One pass over everything the daemon itself has to do for surveys.
@@ -1399,9 +1500,17 @@ void SessionBridge::Impl::step_streams(bool relist_now, SteadyTime& next) {
             return stream::wants_session(entry.second.rec, runtime_of(entry.second), now_w);
         });
     };
+    // A backoff that ran out since the last listing is a trigger too: nothing else wakes the thread
+    // for it, and the five-minute look would make the 5, 15, 45 and 135 s retries dead letters.
+    const auto backoff_ended = [&] {
+        return std::ranges::any_of(open, [&](const auto& entry) {
+            return stream::backoff_ended_since(entry.second.rec, runtime_of(entry.second),
+                                               last_list_w, now_w);
+        });
+    };
     std::vector<stream::ActiveSession> sessions;
     bool have_sessions = false;
-    if (waiting() && (relist_now || !listed_once ||
+    if (waiting() && (relist_now || !listed_once || backoff_ended() ||
                       now_s >= last_list + std::chrono::seconds{stream::kRelistSeconds})) {
         sl.unlock();
         const SessionListing listing = backend->list_sessions(now() + kStartBound);
@@ -1410,6 +1519,7 @@ void SessionBridge::Impl::step_streams(bool relist_now, SteadyTime& next) {
             return;
         listed_once = true;
         last_list = now();
+        last_list_w = env.wall();
         if (listing.state == ListingState::usable) {
             have_sessions = true;
             for (const auto& t : listing.targets)
@@ -1442,10 +1552,19 @@ void SessionBridge::Impl::step_streams(bool relist_now, SteadyTime& next) {
     }
     sl.unlock();
     send_cancels(cancels);
+    // A Channel whose last owner is `cancels` must not be destroyed under smu (see the lock note).
+    cancels.clear();
+    // Each start can take kStartBound, so a stop that fell due meanwhile is enforced before the
+    // next one: it is never late by more than one start. A session whose helper failed a start is
+    // not tried again in this pass: its other members fail without another attempt.
+    std::set<std::uint32_t> helper_down;
     for (const auto& [id, action] : starts) {
         if (halted.load())
             return;
-        start_member(id, action);
+        close_overdue_calls(next);
+        close_overdue_runs(next);
+        if (start_member(id, action, helper_down.contains(action.session_id)))
+            helper_down.insert(action.session_id);
     }
 
     sl.lock();
@@ -1505,6 +1624,8 @@ RouteReply SessionBridge::Impl::defer(const RouteRequest& request) {
         if (entry == nullptr)
             return std::nullopt;
         const auto rec = read_record_locked(entry->id);
+        if (!rec && rec.error() == ReadError::absent)
+            return std::nullopt; // its row is gone: nothing to answer with, a new survey may go
         return rec ? ok_reply(stream::handle_rows(*rec)) : store_unavailable_reply();
     };
     {
@@ -1579,7 +1700,9 @@ RouteReply SessionBridge::Impl::result(const RouteRequest& request) {
     const std::string id = entry->id;
     const auto rec = read_record_locked(id);
     if (!rec)
-        return store_unavailable_reply();
+        return rec.error() == ReadError::absent ? not_found_reply(*sel) : store_unavailable_reply();
+    if (rec->plugin != request.descriptor->name) // another plugin's survey is not this one's
+        return not_found_reply(*sel);
     return stream::render_result(*rec, deferred.contains(id) && !open.contains(id), env.wall());
 }
 
@@ -1599,11 +1722,27 @@ RouteReply SessionBridge::Impl::cancel(const RouteRequest& request) {
         const std::string id = entry->id;
         const auto rec = read_record_locked(id);
         if (!rec)
-            return store_unavailable_reply();
+            return rec.error() == ReadError::absent ? not_found_reply(*sel)
+                                                    : store_unavailable_reply();
+        if (rec->plugin != request.descriptor->name) // another plugin's survey is not this one's
+            return not_found_reply(*sel);
         const std::int64_t now_w = env.wall();
         stream::Record candidate = *rec;
+        // An answer the store has not taken yet is not lost to the cancel: it goes into the same
+        // write (what was collected before a cancel is kept).
+        const auto open_it = open.find(id);
+        std::vector<bool> folded(open_it == open.end() ? 0 : open_it->second.runs.size(), false);
+        for (std::size_t i = 0; i < folded.size(); ++i) {
+            const MemberRun& run = open_it->second.runs[i];
+            if (!run.commit)
+                continue;
+            stream::StagedRun staged = run.commit->run;
+            folded[i] = stream::commit_final(candidate.members[i], run.commit->outcome,
+                                             std::move(staged), now_w);
+        }
         const std::size_t cancelled = stream::cancel_record(candidate, now_w);
-        if (cancelled == 0) { // complete, expired or already cancelled: nothing changes
+        const bool keeps_answer = std::ranges::find(folded, true) != folded.end();
+        if (cancelled == 0 && !keeps_answer) { // complete, expired or already cancelled
             return ok_reply({"stream_id|" + id,
                              "state|" + std::string{stream::name_of(stream::state_of(*rec, now_w))},
                              "cancelled_members|0"});
@@ -1611,15 +1750,18 @@ RouteReply SessionBridge::Impl::cancel(const RouteRequest& request) {
         // ONE set(): on a failure memory is unchanged and the collectors keep running.
         if (!write_record_locked(candidate))
             return store_unavailable_reply();
-        if (const auto it = open.find(id); it != open.end()) {
-            OpenRecord& o = it->second;
+        const std::string state{stream::name_of(stream::state_of(candidate, now_w))};
+        if (open_it != open.end()) {
+            OpenRecord& o = open_it->second;
             o.rec = std::move(candidate);
             o.dirty = false;
             for (std::size_t i = 0; i < o.runs.size(); ++i) {
                 MemberRun& run = o.runs[i];
-                if (run.commit) { // its outcome is never to be stored now: the rows are dropped
-                    count(BridgeEvent::row_dropped, run.commit->run.rows.size());
+                if (run.commit) { // stored with the cancel, or its member is no longer pending
+                    if (!folded[i])
+                        count(BridgeEvent::row_dropped, run.commit->run.rows.size());
                     run.commit.reset();
+                    run.commit_attempts = 0;
                 }
                 if (run.live && !run.cancel_sent) {
                     run.cancel_sent = true;
@@ -1629,8 +1771,9 @@ RouteReply SessionBridge::Impl::cancel(const RouteRequest& request) {
                 }
             }
         }
-        count(BridgeEvent::stream_cancelled);
-        reply = ok_reply({"stream_id|" + id, "state|cancelled",
+        if (cancelled != 0)
+            count(BridgeEvent::stream_cancelled);
+        reply = ok_reply({"stream_id|" + id, "state|" + state,
                           "cancelled_members|" + std::to_string(cancelled)});
     }
     send_cancels(to_stop);
@@ -1649,7 +1792,7 @@ std::vector<std::string> SessionBridge::Impl::replay_rows(std::string_view comma
     // A duplicate still in flight, of a stream made in this process, is answered by the original.
     if (entry == nullptr || (!is_replay_stored && !entry->loaded_at_start))
         return {};
-    const auto rec = read_record_locked(entry->id);
+    const auto rec = read_record_locked(entry->id); // by value: `entry` may go
     return rec ? stream::handle_rows(*rec) : std::vector<std::string>{};
 }
 
@@ -1744,17 +1887,23 @@ void SessionBridge::stop() noexcept {
         }
         channel->shut();
     }
+    // Their readers have ended every run: an outcome the store has not yet taken gets one more
+    // try, so a clean stop loses no answer a restart could have kept.
+    try {
+        const std::lock_guard lock(impl_->smu);
+        impl_->flush_commits_locked(impl_->env.wall());
+    } catch (...) { // NOLINT(bugprone-empty-catch) -- a lost write is what a crash would have cost
+    }
 }
 
 void SessionBridge::poke() noexcept {
-    {
-        const std::lock_guard lock(impl_->mu);
-        for (const auto& [session_id, channel] : impl_->channels) {
-            const std::lock_guard channel_lock(channel->mu);
-            channel->changed.notify_all();
-        }
-    }
+    impl_->notify_channels();
     impl_->wake_timer(true);
+}
+
+void SessionBridge::release_calls() noexcept {
+    impl_->call_epoch.fetch_add(1);
+    impl_->notify_channels(); // the epoch moves first: a waiter that has not yet slept sees it
 }
 
 } // namespace yuzu::agent

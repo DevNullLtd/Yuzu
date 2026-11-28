@@ -136,7 +136,8 @@ What happens when something interrupts it:
 | Operator cancels | The form closes within seconds | Pending people become `cancelled`. Answers already given are kept. A late answer is dropped. |
 
 "Within seconds" means the agent allows a form 10 seconds to close, then closes the helper's
-connection itself (section 6 says what is not yet confirmed on a real device).
+connection itself, or up to 15 seconds later when it is busy starting a helper for someone else
+(section 6 says what is not yet confirmed on a real device).
 
 ## 5. What the person sees
 
@@ -242,6 +243,11 @@ Who may do what:
 - **Answers and account names are personal data.** An answer is free text a person typed, and every
   stored block names the account that gave it. Access is limited to `Forensics:Read` holders and
   every read is audited.
+- **The form does not say who reads the answer or for how long.** It shows only the sender's words.
+  The answer is stored against the person's account: on the device for 30 days after the window, and
+  on the server for the response retention (90 days by default). A deployer should tell people so.
+  For an EU workforce, treat a survey or an input prompt as a works-council co-determination
+  trigger. A fixed notice on the form itself is a product change, not built.
 - **No impersonation.** The agent never takes on a user's identity, never holds their token, and
   never runs a command as them. Nothing an operator sends names a program to run. The helper runs
   only code from a plugin the agent has loaded and checked by its SHA-256 hash, and only for actions
@@ -288,11 +294,14 @@ Who may do what:
   needs a helper that stays running, which this on-demand design does not give, and needs its own
   decision (#2744).
 - **Windows needs two things the installer puts there:** the task and `yuzu-session-helper.exe`. An
-  agent updated only by self-update has neither (#8934).
+  agent updated only by self-update is a mixed build and not a supported configuration: each
+  release's installer and archive carry that release's runtime and plugins (#8934).
 
 ## 10. If it does not work
 
-The usual symptom is `status|not_reachable`. The reason is a short provenance token on the result.
+The usual symptom is `status|not_reachable`. The reason is a short provenance token. The server
+shows only the row `status|not_reachable`: the token is in the agent's log, in the line
+`Command <id> finished (... provenance=<token>)`, which `device.agent_logging.get_log` returns.
 Common ones:
 
 | Token | What it means | Check first |
@@ -305,6 +314,8 @@ Common ones:
 | `bridge:too_many_sessions` | More than 32 sessions are active. | Name one account with `session_user`. |
 | `windows:wrong_session`, `bridge:wrong_session`, `bridge:hello_refused` | The connecting helper was not the one expected, and was refused. | This is a safety refusal. Investigate if it repeats. |
 | `bridge:call_timeout`, `bridge:channel_closed`, `bridge:helper_idle_exit`, `bridge:busy`, `bridge:store_unavailable` | The helper was reached but the call did not finish. | Retry once. Do not retry in a loop: the form is shown to a person. |
+| `bridge:released` | The agent lost its link to the server while the call waited, so it stopped waiting (the form may have been seen). | Retry once, when the agent is back. |
+| `bridge:plugin_not_loaded` | The helper started but did not load the plugin the call is for, so nothing was sent. | Is the plugin file readable by the user, unchanged since the agent started, and not blocked? The agent log names the plugin the helper did not load. |
 | `bridge:no_backend` | This operating system has no bridge backend. | Not expected today: no plugin asks for the bridge on macOS or Linux yet, so their dialogs never route here. |
 | `bridge:store_full` | A survey was refused: 16 open, 500 kept or 32 MiB. | Cancel or wait for old surveys; the refusal names the limit. |
 
@@ -319,9 +330,11 @@ Other things you may see:
 
 Where to look:
 
-- **Agent log.** The bridge writes `session bridge:` lines (warnings and errors) to the agent log. A
-  Windows service agent logs to `yuzu-agent.log` under its data directory by default. Retrieve a tail
-  remotely with `device.agent_logging.get_log`. The helper has no log file of its own.
+- **Agent log.** The bridge writes `session bridge:` lines (warnings and errors) to the agent log,
+  and each command's `Command <id> finished (... provenance=<token>)` line carries the reason a
+  target was not reached. A Windows service agent logs to `yuzu-agent.log` under its data directory
+  by default. Retrieve a tail remotely with `device.agent_logging.get_log`. The helper has no log
+  file of its own.
 - **Counter.** `yuzu_agent_session_bridge_events_total{event}` counts bridge events, but it is not
   scrapable today, so the log is the practical source.
 - **Windows.** Task Scheduler for the task; Task Manager for `yuzu-session-helper.exe` (present only
@@ -331,7 +344,7 @@ Known gaps, each tracked:
 
 | Issue | Gap |
 |---|---|
-| #8934 | Windows agents updated only by self-update have no task or helper, so actions answer `not_reachable` with no explanation. |
+| #8934 | Windows agents updated only by self-update are a mixed build, which is not a supported configuration. |
 | #8935 | A standing collector (one that watches continuously) needs an operator enable and disable and kept agent state. Not built. |
 | #8936 | `interaction` results sit entirely behind the global `Forensics:Read`; there is no per-action or per-group read. |
 | #8937 | Forms ignore presentation mode, screen sharing and quiet hours. Only Do Not Disturb holds one back. |

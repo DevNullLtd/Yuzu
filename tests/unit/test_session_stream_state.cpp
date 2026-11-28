@@ -140,6 +140,41 @@ TEST_CASE("survey state: a record survives its JSON, and a bad one is refused",
         CHECK(stream::salvage_expires_at(R"({"expires_at": 42, "v": 9})") == 42);
         CHECK_FALSE(stream::salvage_expires_at("garbage"));
     }
+    SECTION("a time outside 0..9999-12-31 is refused wherever a record keeps one") {
+        // 253402300799 s is already 2.5e20 ns: a later time would overflow the steady clock's count
+        // when it is turned into a deadline, and in a signed sum it is undefined behaviour.
+        constexpr std::int64_t kLast = 253'402'300'799;
+        const auto stored = [&](auto change) {
+            auto j = nlohmann::json::parse(stream::record_to_json([&] {
+                auto r = survey({pending("CORP\\jsmith", kSidA)});
+                stream::add_gap(r.members[0], {kNow, kNow + 1, "retry"});
+                stream::add_trail(r.members[0], "shown", "", kNow + 2);
+                return r;
+            }()));
+            change(j);
+            return j.dump();
+        };
+        CHECK(stream::record_from_json(stored([&](auto& j) { j["expires_at"] = kLast; })));
+        CHECK(stream::record_from_json(stored([](auto& j) { j["cancelled_at"] = 0; })));
+        for (const std::int64_t bad : {kLast + 1, std::int64_t{-1},
+                                       std::numeric_limits<std::int64_t>::max(),
+                                       std::numeric_limits<std::int64_t>::min()}) {
+            INFO(bad);
+            CHECK_FALSE(stream::record_from_json(stored([&](auto& j) { j["created_at"] = bad; })));
+            CHECK_FALSE(stream::record_from_json(stored([&](auto& j) { j["expires_at"] = bad; })));
+            CHECK_FALSE(stream::record_from_json(stored([&](auto& j) { j["cancelled_at"] = bad; })));
+            CHECK_FALSE(stream::record_from_json(
+                stored([&](auto& j) { j["members"][0]["next_attempt_at"] = bad; })));
+            CHECK_FALSE(stream::record_from_json(
+                stored([&](auto& j) { j["members"][0]["gaps"][0]["from"] = bad; })));
+            CHECK_FALSE(stream::record_from_json(
+                stored([&](auto& j) { j["members"][0]["gaps"][0]["to"] = bad; })));
+            CHECK_FALSE(stream::record_from_json(
+                stored([&](auto& j) { j["members"][0]["trail"][0]["t"] = bad; })));
+            CHECK_FALSE(stream::salvage_expires_at("{\"expires_at\": " + std::to_string(bad) + "}"));
+        }
+        CHECK(stream::salvage_expires_at("{\"expires_at\": 253402300799}") == kLast);
+    }
 }
 
 TEST_CASE("survey state: the budgets add up", "[session_bridge][stream_state]") {
@@ -396,6 +431,38 @@ TEST_CASE("survey state: the next time the bridge must look", "[session_bridge][
     rec.cancelled_at = kNow;
     CHECK_FALSE(stream::next_wake(rec, idle(rec), kNow + 1));
     CHECK(stream::kRelistSeconds == 300);
+}
+
+TEST_CASE("survey state: a backoff that ran out since the last listing asks for a new one",
+          "[session_bridge][stream_state]") {
+    auto rec = survey({pending("CORP\\jsmith", kSidA)});
+    rec.members[0].next_attempt_at = kNow + 5; // a start failed at kNow: retry in 5 s
+    const std::int64_t listed = kNow;           // the last listing
+    const auto since = [&](std::int64_t now, const stream::Record& r, auto runtime) {
+        return stream::backoff_ended_since(r, runtime, listed, now);
+    };
+    CHECK_FALSE(since(kNow + 4, rec, idle(rec))); // still in backoff
+    CHECK(since(kNow + 5, rec, idle(rec)));       // over, and nobody has looked since
+    CHECK(since(kNow + 50, rec, idle(rec)));
+
+    SECTION("a backoff that was already over at the listing is the five-minute look's") {
+        rec.members[0].next_attempt_at = kNow - 1;
+        CHECK_FALSE(since(kNow + 50, rec, idle(rec)));
+    }
+    SECTION("nothing is asked for a member that is running, staged, answered or past its window") {
+        auto live = idle(rec);
+        live[0].live = true;
+        CHECK_FALSE(since(kNow + 5, rec, live));
+        auto staged = idle(rec);
+        staged[0].staged = true;
+        CHECK_FALSE(since(kNow + 5, rec, staged));
+        rec.members[0].state = stream::MemberState::answered;
+        CHECK_FALSE(since(kNow + 5, rec, idle(rec)));
+        rec.members[0].state = stream::MemberState::pending;
+        CHECK_FALSE(since(rec.expires_at, rec, idle(rec)));
+        rec.cancelled_at = kNow;
+        CHECK_FALSE(since(kNow + 5, rec, idle(rec)));
+    }
 }
 
 // ── What a run sends and how it ends ─────────────────────────────────────────

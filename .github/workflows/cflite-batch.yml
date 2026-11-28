@@ -81,6 +81,8 @@ on:
       - 'server/core/src/guardian_rule_spec*'
       - 'server/core/src/guardian_resilience_schema*'
       - 'server/core/src/guardian_schema_registry*'
+      - 'server/core/src/result_parsing*'
+      - 'sdk/include/yuzu/plugin.h'
       - 'agents/shared/zip_directory*'
       - 'agents/plugins/component_inventory/src/component_native_parsers*'
       - 'agents/shared/binary_header_*'

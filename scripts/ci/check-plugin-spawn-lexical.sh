@@ -77,7 +77,10 @@
 # (SESSION_GRANDFATHERED):
 #   * calls: WTSQueryUserToken, ImpersonateNamedPipeClient, ImpersonateLoggedOnUser,
 #     DuplicateTokenEx, LogonUser[Ex][AW], CreateNamedPipe[AW], WTSSendMessage[AW], RunEx,
-#     run_session_task and register_session_task;
+#     run_session_task, register_session_task and the two `_for_test` seams of
+#     win_session_task.hpp (run_session_task_for_test, run_named_session_task_for_test: the second
+#     runs the real runner under a caller-chosen task name, and ADR-3008 lets no plugin call a
+#     `_for_test` seam);
 #   * string-literal words `asuser` and `runuser` (launchctl asuser, runuser);
 #   * raw Unix-domain socket spellings, as a bare identifier (no call needed to create one):
 #     AF_UNIX, AF_LOCAL, PF_UNIX, PF_LOCAL and sockaddr_un. The existing plugin clients of an
@@ -497,11 +500,12 @@ def find_calls(text):
 
 # ---- second family: user-session primitives (see the module header) ------
 # Whole identifiers (the tokenizer never splits one), fully matched: `RunExtra(` and
-# `run_session_task_for_test(` are not hits.
+# `run_session_tasks(` are not hits; the two `_for_test` seams of win_session_task.hpp are.
 SESSION_CALL_RE = re.compile("|".join([
     r"WTSQueryUserToken", r"ImpersonateNamedPipeClient", r"ImpersonateLoggedOnUser",
     r"DuplicateTokenEx", r"LogonUser(?:Ex)?[AW]?", r"CreateNamedPipe[AW]?", r"WTSSendMessage[AW]?",
-    r"RunEx", r"run_session_task", r"register_session_task",
+    r"RunEx", r"run_session_task", r"register_session_task", r"run_session_task_for_test",
+    r"run_named_session_task_for_test",
 ]))
 # A raw Unix-domain socket needs no call to be named: the address family or the address type is
 # the whole decision, so these count as bare identifiers.
@@ -1230,6 +1234,11 @@ def run_selftest():
             ("agents/core/src/main.cpp", "void c() { CreateNamedPipeW(0); }\n", "CreateNamedPipeW"),
             ("agents/plugins/printing/src/printing_plugin.cpp", "void d() { sockaddr_un a; }\n", "sockaddr_un"),
             ("agents/core/src/session_helper.cpp", "void h() { LogonUserW(0); }\n", "LogonUserW"),
+            ("agents/plugins/printing/src/printing_plugin.cpp",
+             "void e() { run_session_task_for_test(d, f); }\n", "run_session_task_for_test"),
+            ("agents/plugins/printing/src/printing_plugin.cpp",
+             "void f() { run_named_session_task_for_test(n, 1, s, d); }\n",
+             "run_named_session_task_for_test"),
         ):
             os.makedirs(os.path.join(ok_root, os.path.dirname(rel)), exist_ok=True)
             with open(os.path.join(ok_root, rel), "w") as f:
@@ -1238,14 +1247,14 @@ def run_selftest():
                 print(f"SELFTEST FAILED: `{tok}` in {rel} was NOT flagged outside its sanctioned tokens")
                 return 1
 
-        # Guards: a comment, a literal that is not one of the two words, a longer identifier and a
-        # `_for_test` seam are not hits (the tokenizer matches whole identifiers).
+        # Guards: a comment, a literal that is not one of the two words and a longer identifier
+        # are not hits (the tokenizer matches whole identifiers).
         guard_dir = os.path.join(tmp, "session_guard", "agents", "plugins", "fixture_plugin", "src")
         os.makedirs(guard_dir)
         with open(os.path.join(guard_dir, "fixture_plugin.cpp"), "w") as f:
             f.write("// WTSQueryUserToken( AF_UNIX sockaddr_un asuser runuser mentioned in prose\n"
                     'const char* n = "RunEx( CreateNamedPipeW( AF_UNIX";\n'
-                    "void g() { RunExtra(1); run_session_task_for_test(2); LogonUserless(3); }\n"
+                    "void g() { RunExtra(1); run_session_tasks(2); LogonUserless(3); }\n"
                     "int sudo_user_name = 0;\n")
         guard_findings = scan_session(os.path.join(tmp, "session_guard"), {})
         if guard_findings:

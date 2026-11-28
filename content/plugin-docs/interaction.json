@@ -499,7 +499,7 @@
       "constraints": null,
       "default": null,
       "definition_id": "device.interaction.survey",
-      "description": "Windows only: reach only the signed-in account with this name, as the device names it (usually DOMAIN\\name, compared without regard to ASCII case). Omit to reach every active session. An account that is not signed in is answered status|not_reachable. Ignored on Linux and macOS.\n",
+      "description": "Windows only: reach only the signed-in account with this name, as the device names it (usually DOMAIN\\name, compared without regard to ASCII case). Omit to reach every active session. Without answer_window_minutes, an account that is not signed in is answered status|not_reachable; with it, the named account is kept and asked at its next sign-in inside the window, and the call answers status|pending. Ignored on Linux and macOS.\n",
       "name": "session_user",
       "required": false,
       "type": "string"
@@ -605,7 +605,7 @@
           "values": null
         },
         {
-          "description": "Set instead of response/cancelled when the dialog never ran: a validation failure (every platform), not_reachable (Windows: nobody signed in, or the installer task is absent), or an unavailable/failed dialog on Windows (including a form that reached its time), macOS, or Linux. Values: not_reachable, error|<reason>, unavailable|<reason>.",
+          "description": "Set instead of response/cancelled when the dialog never ran: a validation failure (every platform), not_reachable (Windows: nobody signed in, or the installer task is absent), an unavailable/failed dialog on Windows (including a form that reached its time), macOS, or Linux, busy (Windows: four calls already run on that helper, try again later), or timeout (Windows: the call was sent and its time ran out, and the form may have been seen). Values: not_reachable, busy, timeout, error|<reason>, unavailable|<reason>.",
           "example": "error|missing required parameter: title",
           "name": "status",
           "platforms": [
@@ -654,7 +654,7 @@
           "values": null
         },
         {
-          "description": "Set when no button could be returned: a validation failure (missing title/message or a bad buttons value — every platform), the not_reachable sentinel (macOS: no GUI session; Windows: nobody signed in, or the installer task is absent), a Linux zenity delivery failure, or a Windows form that reached its time. Empty on a normal button-press response. Values: not_reachable, error|<reason>, unavailable|<reason>.",
+          "description": "Set when no button could be returned: a validation failure (missing title/message or a bad buttons value — every platform), the not_reachable sentinel (macOS: no GUI session; Windows: nobody signed in, or the installer task is absent), a Linux zenity delivery failure, a Windows form that reached its time, busy (Windows: four calls already run on that helper, try again later), or timeout (Windows: the call was sent and its time ran out, and the form may have been seen). Empty on a normal button-press response. Values: not_reachable, busy, timeout, error|<reason>, unavailable|<reason>.",
           "example": "error|missing required parameter: title",
           "name": "status",
           "platforms": [
@@ -691,7 +691,7 @@
           "values": null
         },
         {
-          "description": "Outcome of the notification attempt: ok (shown, or handed to the OS successfully), suppressed|<reason> (Do Not Disturb was active), error|<reason> (missing/invalid parameter, an unsupported platform, or on Windows a notification icon the system refused), not_reachable (Windows: nobody signed in, or the installer task is absent), or unavailable|<reason> (macOS/Linux: no reachable GUI session). Values: ok, suppressed|<reason>, error|<reason>, not_reachable, unavailable|<reason> (reason is free text).",
+          "description": "Outcome of the notification attempt: ok (shown, or handed to the OS successfully), suppressed|<reason> (Do Not Disturb was active), error|<reason> (missing/invalid parameter, an unsupported platform, or on Windows a notification icon the system refused), not_reachable (Windows: nobody signed in, or the installer task is absent), busy (Windows: four calls already run on that helper, try again later), timeout (Windows: the call was sent and its time ran out, and the notification may have been seen), or unavailable|<reason> (macOS/Linux: no reachable GUI session). Values: ok, suppressed|<reason>, error|<reason>, not_reachable, busy, timeout, unavailable|<reason> (reason is free text).",
           "example": "error|missing required parameter: title",
           "name": "status",
           "platforms": [
@@ -744,7 +744,7 @@
           "values": null
         },
         {
-          "description": "Always ok — set_dnd is a local KV-store write with no external dependency and no failure path once dispatched.\n",
+          "description": "ok when the setting was stored. error|<reason> when it could not be (the agent's store is unavailable): no dnd_* rows are then returned and the setting is unchanged. Values: ok, error|<reason>.\n",
           "example": "ok",
           "name": "status",
           "platforms": [
@@ -885,7 +885,7 @@
           "values": null
         },
         {
-          "description": "Set instead of cancelled/answers when the survey never completed or has not been answered yet: pending (Windows, with answer_window_minutes), a validation failure (every platform, e.g. missing title or unparseable questions), a suppressed Do Not Disturb, not_reachable (Windows: nobody signed in, or the installer task is absent), or an undeliverable/unrecognized-response dialog (on Windows including a form that reached its time). Values: pending, suppressed|<reason>, error|<reason>, not_reachable, unavailable|<reason>.",
+          "description": "Set instead of cancelled/answers when the survey never completed or has not been answered yet: pending (Windows, with answer_window_minutes), a validation failure (every platform, e.g. missing title or unparseable questions), a suppressed Do Not Disturb, not_reachable (Windows: nobody signed in, or the installer task is absent), an undeliverable/unrecognized-response dialog (on Windows including a form that reached its time), busy (Windows: four calls already run on that helper, try again later), or timeout (Windows: the call was sent and its time ran out, and the form may have been seen). Values: pending, suppressed|<reason>, error|<reason>, not_reachable, busy, timeout, unavailable|<reason>.",
           "example": "error|missing required parameter: title",
           "name": "status",
           "platforms": [

@@ -19,6 +19,7 @@
 #include "local_dispatcher.hpp"
 #include "session_bridge_route.hpp"
 
+#include <yuzu/agent/kv_store.hpp>
 #include <yuzu/plugin.h>
 
 #include <catch2/catch_test_macros.hpp>
@@ -30,9 +31,11 @@
 #include <filesystem>
 #include <initializer_list>
 #include <iterator>
+#include <optional>
 #include <regex>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -424,6 +427,43 @@ TEST_CASE("descriptor: interaction declares the session tables the bridge routes
         CHECK(out.captured.find("not available on this OS") != std::string::npos);
     }
 #endif
+}
+
+// The agent's store holds the only copy of the do-not-disturb setting, so a setting it did not take
+// is an error the caller sees, never an "ok" that every later dialog would ignore. (The contexts
+// are statics: the plugin keeps the context it was given until the process ends.)
+TEST_CASE("interaction: set_dnd says so when the setting cannot be stored",
+          "[plugins][interaction]") {
+    auto ph = load_plugin("interaction");
+    if (!ph) {
+        WARN("interaction plugin DLL/SO not found in build tree — skipping set_dnd test "
+             "(build with -Dbuild_agent=true)");
+        SUCCEED();
+        return;
+    }
+    const auto* d = ph.desc;
+    REQUIRE(d != nullptr);
+    yuzu::agent::LocalDispatcher dispatcher;
+    const std::vector<YuzuParam> on{{"enabled", "true"}, {"duration_minutes", "5"}};
+
+    SECTION("with no store behind the plugin") {
+        static yuzu::agent::StandalonePluginContext no_store{"interaction", {}};
+        REQUIRE(d->init(no_store.get()) == 0);
+        const auto out = dispatcher.run(d, "set_dnd", on);
+        CHECK(out.rc == 1);
+        CHECK(out.captured == "status|error|do-not-disturb setting could not be stored");
+    }
+    SECTION("with a store") {
+        static auto kv = yuzu::agent::KvStore::open(":memory:");
+        REQUIRE(kv);
+        static yuzu::agent::StandalonePluginContext with_store{"interaction", {}, &*kv};
+        REQUIRE(d->init(with_store.get()) == 0);
+        const auto out = dispatcher.run(d, "set_dnd", on);
+        CHECK(out.rc == 0);
+        CHECK(out.captured.find("dnd_enabled|true") != std::string::npos);
+        CHECK(out.captured.find("status|ok") != std::string::npos);
+        CHECK(kv->get("interaction", "dnd_enabled") == std::optional<std::string>{"true"});
+    }
 }
 DESCRIPTOR_TEST("agent_logging", "agent_logging", 2, "get_log", "get_key_files")
 DESCRIPTOR_TEST("storage", "storage", 5, "set", "get", "delete", "list", "clear")
