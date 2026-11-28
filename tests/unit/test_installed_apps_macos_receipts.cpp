@@ -89,6 +89,42 @@ TEST_CASE("parse_receipt_plist_bytes rejects empty/undecodable/malformed input",
     }
 }
 
+TEST_CASE("the moved parser returns identifier and install prefix for the committed real receipt",
+          "[installed_apps][macos][receipts]") {
+    const auto bytes = read_fixture("com.apple.pkg.CLTools_Executables.plist");
+    REQUIRE_FALSE(bytes.empty());
+    // plutil -p on the same fixture: PackageIdentifier and InstallPrefixPath "/".
+    const auto info = yuzu::agent::macos_receipt::parse_receipt_plist(bytes);
+    REQUIRE(info.has_value());
+    CHECK(info->identifier == "com.apple.pkg.CLTools_Executables");
+    CHECK(info->install_prefix == "/");
+    CHECK(info->version == "26.6.0.0.1781586589");
+    CHECK(info->install_time == "1787153822");
+}
+
+TEST_CASE("a receipt without the two optional keys still parses and the adapter output is unchanged",
+          "[installed_apps][macos][receipts]") {
+    // Only the two required keys: the optional identifier and prefix are empty, never a miss.
+    static const char kXml[] =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
+        "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+        "<plist version=\"1.0\"><dict><key>PackageVersion</key><string>1.2.3</string>"
+        "<key>InstallDate</key><date>2026-08-19T15:37:02Z</date></dict></plist>\n";
+    const std::vector<std::uint8_t> bytes(kXml, kXml + sizeof(kXml) - 1);
+    const auto info = yuzu::agent::macos_receipt::parse_receipt_plist(bytes);
+    REQUIRE(info.has_value());
+    CHECK(info->identifier.empty());
+    CHECK(info->install_prefix.empty());
+
+    const auto adapted = yuzu::installed_apps::macos_receipts::parse_receipt_plist_bytes(bytes);
+    REQUIRE(adapted.has_value());
+    CHECK(adapted->version == info->version);
+    CHECK(adapted->install_time == info->install_time);
+    CHECK(adapted->version == "1.2.3");
+    CHECK(adapted->install_time == "1787153822");
+}
+
 TEST_CASE("read_receipt_plist rejects a path-escaping id", "[installed_apps][macos][receipts]") {
     // id validation runs BEFORE any file I/O attempt — these must never touch
     // the filesystem outside the two fixed receipt directories.

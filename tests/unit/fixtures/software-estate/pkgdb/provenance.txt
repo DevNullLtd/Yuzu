@@ -99,6 +99,18 @@ rpm fixtures: REAL databases, trimmed by real rpm
   sidecars (rpm removed them when it closed the database). The sqlite cases copy it into a yuzu_test_
   temporary directory before opening it, so no sidecar is ever created in this tree.
 
+rpm file lists: files.tsv beside each rpm capture (loaded by test_rpmdb_parsers.cpp and test_pkgdb_file_list.cpp)
+  Format: one line per file of a packaged header, `<NAME>\t<path>`, packages in name order and each
+  package's paths in header order (the order of rpm's `[%{NAME}\t%{FILENAMES}\n]`); a package that owns
+  no file (gpg-pubkey) has no line. Intended capture, per capture, in the same image and with the same
+  trimmed database as above (--network none):
+    rpm --dbpath <scratch> -qa --queryformat '[%{NAME}\t%{FILENAMES}\n]'   (sorted by name, stable)
+  INTERIM PROVENANCE: the files in this tree were NOT produced by rpm. They were decoded from the
+  committed database bytes by an independent reader written for this change (a Python script that walks
+  the sqlite, ndb or Berkeley DB container and the header index itself, sharing no code with
+  agents/shared/rpmdb_parsers.hpp), because the run that captures them with rpm needs the image pulls
+  above and had no Docker access. They must be replaced by the rpm output before the PR is raised.
+
 The full, untrimmed captures
   The same parity case runs over the full S-7 captures when YUZU_TEST_PKGDB_FIXTURE_ROOT points at a
   tree of <capture>/{status|rpmdb.sqlite|Packages.db|Packages}, inventory.tsv and list.txt. For that run

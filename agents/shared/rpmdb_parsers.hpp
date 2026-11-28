@@ -106,6 +106,9 @@ inline constexpr std::uint32_t kInstallTime = 1008;
 inline constexpr std::uint32_t kVendor = 1011;
 inline constexpr std::uint32_t kPackager = 1015;
 inline constexpr std::uint32_t kArch = 1022;
+inline constexpr std::uint32_t kDirIndexes = 1116; ///< int32[]: per file, the index into kDirNames
+inline constexpr std::uint32_t kBaseNames = 1117;  ///< string[]: per file, its leaf name
+inline constexpr std::uint32_t kDirNames = 1118;   ///< string[]: the distinct directories, each ending in '/'
 inline constexpr std::uint32_t kSigPgp = 259;
 inline constexpr std::uint32_t kRsaHeader = 268;
 } // namespace rpm_tag
@@ -115,7 +118,55 @@ namespace rpm_type {
 inline constexpr std::uint32_t kInt32 = 4;
 inline constexpr std::uint32_t kString = 6;
 inline constexpr std::uint32_t kBin = 7;
+inline constexpr std::uint32_t kStringArray = 8;
 } // namespace rpm_type
+
+/// A type-4 array as a NON-OWNING view over the header's data region: nothing is copied or allocated
+/// from its count. RpmHeader::int32_array proved the whole array lies inside the data region.
+class RpmU32Array {
+public:
+    RpmU32Array(std::span<const std::uint8_t> data, std::uint32_t offset, std::uint32_t count) noexcept
+        : data_(data), offset_(offset), count_(count) {}
+    [[nodiscard]] std::uint32_t count() const noexcept { return count_; }
+    /// Element `i` (< count()), big-endian as rpm stores it; an out-of-range `i` reads 0.
+    [[nodiscard]] std::uint32_t at(std::uint32_t i) const noexcept {
+        return i < count_ ? rpmdb_detail::load_u32(data_, offset_ + 4ull * i, true) : 0;
+    }
+
+private:
+    std::span<const std::uint8_t> data_;
+    std::uint32_t offset_;
+    std::uint32_t count_;
+};
+
+/// A type-8 array as a forward cursor over the header's data region: the NUL of each string is found
+/// as it is asked for, so nothing is sized from the count. RpmHeader::string_array proved
+/// count() <= the bytes left in the region (every string needs at least its NUL).
+class RpmStringArray {
+public:
+    RpmStringArray(std::span<const std::uint8_t> region, std::uint32_t count) noexcept
+        : rest_(region), count_(count), left_(count) {}
+    [[nodiscard]] std::uint32_t count() const noexcept { return count_; }
+    /// The next string, a view into the header's bytes; corrupt when its NUL is not inside the region
+    /// or more strings are asked for than the array holds.
+    [[nodiscard]] std::expected<std::string_view, PkgDbCause> next() noexcept {
+        if (left_ == 0)
+            return std::unexpected(PkgDbCause::corrupt);
+        const void* nul = rest_.empty() ? nullptr : std::memchr(rest_.data(), 0, rest_.size());
+        if (nul == nullptr)
+            return std::unexpected(PkgDbCause::corrupt);
+        const auto len = static_cast<std::size_t>(static_cast<const std::uint8_t*>(nul) - rest_.data());
+        const std::string_view out(reinterpret_cast<const char*>(rest_.data()), len);
+        rest_ = rest_.subspan(len + 1);
+        --left_;
+        return out;
+    }
+
+private:
+    std::span<const std::uint8_t> rest_;
+    std::uint32_t count_;
+    std::uint32_t left_;
+};
 
 /// One header blob as stored by the database (no magic): `il` (index entries)
 /// and `dl` (data bytes) as big-endian u32, then `il` 16-byte index entries
@@ -176,6 +227,32 @@ public:
             std::uint64_t{e->offset} + 4ull * e->count > dl_)
             return std::unexpected(PkgDbCause::corrupt);
         return std::optional<std::uint32_t>{rpmdb_detail::load_u32(data_, e->offset, true)};
+    }
+
+    /// A type-4 (int32) array tag as a non-owning view. nullopt = absent; the whole array must lie
+    /// inside the data region (checked in 64 bits), else corrupt. Nothing is allocated.
+    [[nodiscard]] std::expected<std::optional<RpmU32Array>, PkgDbCause>
+    int32_array(std::uint32_t tag) const {
+        const auto e = find(tag);
+        if (!e)
+            return std::optional<RpmU32Array>{};
+        if (e->type != rpm_type::kInt32 || std::uint64_t{e->offset} + 4ull * e->count > dl_)
+            return std::unexpected(PkgDbCause::corrupt);
+        return std::optional<RpmU32Array>{RpmU32Array{data_, e->offset, e->count}};
+    }
+
+    /// A type-8 (string array) tag as a non-owning cursor. nullopt = absent; a count of 0, or one
+    /// larger than the bytes left in the data region (each string needs its NUL), is corrupt. Nothing
+    /// is allocated and no string is walked here.
+    [[nodiscard]] std::expected<std::optional<RpmStringArray>, PkgDbCause>
+    string_array(std::uint32_t tag) const {
+        const auto e = find(tag);
+        if (!e)
+            return std::optional<RpmStringArray>{};
+        if (e->type != rpm_type::kStringArray || e->count < 1 || e->offset >= dl_ ||
+            e->count > dl_ - e->offset)
+            return std::unexpected(PkgDbCause::corrupt);
+        return std::optional<RpmStringArray>{RpmStringArray{data_.subspan(e->offset), e->count}};
     }
 
     /// A type-7 (binary) tag. nullopt = absent; an empty span = present with no bytes.
@@ -289,6 +366,62 @@ rpm_package_from_header(const RpmHeader& h, PkgDbBudget& budget) {
         *flag = b->has_value() && !(*b)->empty();
     }
     return p;
+}
+
+/// The full paths a header lists (`rpm -ql`): DIRNAMES[DIRINDEXES[i]] + BASENAMES[i]. An absent
+/// BASENAMES is an empty list (a metapackage owns no file); BASENAMES without DIRINDEXES or DIRNAMES,
+/// unequal BASENAMES and DIRINDEXES counts, an index past DIRNAMES or a string with no NUL in the data
+/// is corrupt. Order: the three COUNTS are judged first (more than `max_files` files, or directories, is
+/// row_cap) so no container is sized and no string walked on a count the caller refuses; each path is
+/// charged to `budget.charge_kept` BEFORE it is copied (byte_cap), and the clock is polled every 1,024
+/// entries. A failure yields no partial list. The legacy OLDFILENAMES tag (rpm before 4.0) is not read:
+/// such a header reads as an empty list.
+[[nodiscard]] inline std::expected<std::vector<std::string>, PkgDbCause>
+rpm_file_list_from_header(const RpmHeader& h, PkgDbBudget& budget, std::size_t max_files) {
+    auto bn = h.string_array(rpm_tag::kBaseNames);
+    if (!bn)
+        return std::unexpected(bn.error());
+    if (!*bn)
+        return std::vector<std::string>{};
+    auto di = h.int32_array(rpm_tag::kDirIndexes);
+    if (!di)
+        return std::unexpected(di.error());
+    auto dn = h.string_array(rpm_tag::kDirNames);
+    if (!dn)
+        return std::unexpected(dn.error());
+    if (!*di || !*dn || (*bn)->count() != (*di)->count())
+        return std::unexpected(PkgDbCause::corrupt);
+    if ((*bn)->count() > max_files || (*dn)->count() > max_files)
+        return std::unexpected(PkgDbCause::row_cap);
+
+    std::vector<std::string_view> dirs;
+    dirs.reserve((*dn)->count());
+    for (std::uint32_t i = 0; i < (*dn)->count(); ++i) {
+        auto d = (*dn)->next();
+        if (!d)
+            return std::unexpected(d.error());
+        dirs.push_back(*d);
+    }
+    std::vector<std::string> out;
+    out.reserve((*bn)->count());
+    for (std::uint32_t i = 0; i < (*bn)->count(); ++i) {
+        if ((i & 1023u) == 0)
+            if (auto t = budget.check_time(); !t)
+                return std::unexpected(t.error());
+        const std::uint32_t idx = (*di)->at(i);
+        if (idx >= dirs.size())
+            return std::unexpected(PkgDbCause::corrupt);
+        auto base = (*bn)->next();
+        if (!base)
+            return std::unexpected(base.error());
+        if (auto c = budget.charge_kept(dirs[idx].size() + base->size()); !c)
+            return std::unexpected(c.error());
+        std::string path;
+        path.reserve(dirs[idx].size() + base->size());
+        path.append(dirs[idx]).append(*base);
+        out.push_back(std::move(path));
+    }
+    return out;
 }
 
 /// rpm's `%{INSTALLTIME:date}` in the C locale: strftime "%a %b %e %H:%M:%S %Y"
