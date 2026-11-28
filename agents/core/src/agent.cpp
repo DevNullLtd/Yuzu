@@ -4380,8 +4380,7 @@ public:
                 // the queue, waits for in-flight tasks, and joins all worker threads,
                 // ensuring no task holds a dangling stream pointer.
                 command_pool_closing_.store(true, std::memory_order_release);
-                // Calls parked on a session helper stop waiting on every teardown (the pool join
-                // below waits for them); a final stop also stops the bridge.
+                // Parked session calls stop waiting; a final stop also stops the bridge.
                 if (session_bridge_)
                     session_bridge_->release_calls();
                 if (stop_requested_.load(std::memory_order_acquire))
