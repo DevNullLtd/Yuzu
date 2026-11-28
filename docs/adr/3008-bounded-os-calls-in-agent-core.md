@@ -135,6 +135,9 @@ covers the wait for the slot and the call together.
 | `read_share_page` | `win_share_enum.hpp` | `kShareEnumDeadline` | 5000 ms | `g_share_slot` | one page |
 | `read_vss_snapshots` | `win_vss_snapshots.hpp` | `kVssDeadline` | 15000 ms | `g_vss_slot` | the whole walk, up to 1,024 entries |
 | `read_wts_sessions` | `win_wts_sessions.hpp` | `kWtsSessionsDeadline` | 5000 ms | `g_wts_slot` | the list and its queries, up to 4,096 sessions |
+| `read_account_sids` | `win_account_sid.hpp` | `kAccountSidDeadline` | 5000 ms | `g_account_sid_slot` | one lookup call for up to 64 account names |
+| `run_session_task` | `win_session_task.hpp` (agent-core `src/`, not in the include directory a plugin sees) | `kSessionTaskRunDeadline` | 10000 ms | `g_run_slot` | one start of the helper task in one session |
+| `register_session_task`, `unregister_session_task` | `win_session_task.hpp` (same) | `kSessionTaskRegisterDeadline` | 30000 ms | `g_register_slot` | one registration or one removal of the task |
 
 ### D7. Not covered; stays in #3925
 

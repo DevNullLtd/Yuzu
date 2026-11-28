@@ -362,11 +362,12 @@ What this means in use:
   policy's next check. This covers almost every
   action that changes an endpoint: file writes, registry changes, firewall and quarantine
   actions, content distribution, scripts, service start mode, certificate deletion, the power
-  plan and others. The mutating actions that remain usable as a policy fix are exactly four:
-  `tags.set`, `tags.delete`, `agent_actions.set_log_level` and `chargen.chargen_stop`. Every
+  plan and others. The mutating actions that remain usable as a policy fix are exactly five:
+  `tags.set`, `tags.delete`, `agent_actions.set_log_level`, `chargen.chargen_stop` and
+  `interaction.survey_cancel`. Every
   read-only action that has no execute gate and is not reserved for the server is usable as a
   check; a read-only action that carries a gate or is reserved (including every action of the
-  Forensics-tier plugins) is refused. A remediation policy that
+  Forensics-tier plugins except `interaction.survey_result`, which has no gate; see below) is refused. A remediation policy that
   needs any other action has to be run another way, for example by an operator running the
   action interactively, where the approval requirement applies. The Remediate button is still
   shown for a fix that will be refused: it is shown whenever the fragment has a fix.
@@ -417,11 +418,14 @@ fails the CEL → `non_compliant`; one that satisfies it → `compliant`.
 
 **A check that runs a Forensics-tier plugin is not dispatched.** Every action of the
 Forensics-tier plugins (`app_usage`, `browser_inventory`, `execution_artifacts`,
-`file_search`, `privacy_permissions`, `process_introspect`, `remote_access_audit`; the set is derived from the
-capability catalogue) carries an execute gate, so policy evaluation refuses such a check
+`file_search`, `interaction`, `privacy_permissions`, `process_introspect`, `remote_access_audit`; the set is derived from the
+capability catalogue) carries an execute gate, with two exceptions, so policy evaluation refuses such a check
 before anything is sent (see [Action approval and the `blocked`
 status](#action-approval-and-the-blocked-status)). The policy shows `blocked` for every
-agent, with reason `gated` and no check output; it does not show `unknown`. The evaluator
+agent, with reason `gated` and no check output; it does not show `unknown`. The exceptions are the
+`interaction` actions `survey_result` and `survey_cancel`, which carry no execute gate: a check that runs one
+is sent, but its stored response is excluded as below, so the policy shows `unknown` and no check output is
+stored. The evaluator
 also reads each check's stored response with every Forensics-tier plugin excluded, because the
 verdict and the first bytes of the check output are shown to readers who do not hold
 `Forensics:Read`; so the verdict and a stored copy of Forensics output are never produced for
