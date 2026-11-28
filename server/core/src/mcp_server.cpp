@@ -2765,71 +2765,75 @@ static const ToolDef kTools[] = {
     // LIVE read. Legacy dispatch branch (the registry lane does not dispatch). The row classifies
     // with the route's FIRST gate (GuaranteedState:Read); the handler enforces both scoped pairs.
     {"get_device_live",
-     "Read ONE device's live state from the agent right now: kind 'uptime' (the uptime as "
-     "display text and seconds) or 'processes' (running processes with pid, name, executable "
-     "path and SHA-256). Take agent_id from list_agents; for many devices use "
-     "execute_instruction, never a loop of this tool. "
-     "THIS IS NOT A PASSIVE READ. Every call DISPATCHES a command to the device ('processes' "
-     "hashes every running executable on the endpoint and COSTS DEVICE CPU, so do not poll it), "
-     "writes audit rows, and the result is stored in the server's response store for the "
-     "retention period (90 days by default). Treat each call as an action: never retry one "
-     "that returned no retry_after_ms. "
-     "SYNCHRONOUS: the call blocks until the device answers (about 20 seconds at most when the "
-     "store is quick, never past the 25 second deadline plus one interval and one read) "
-     "and holds one server request slot meanwhile (at most 2 per principal, 4 server-wide; over "
-     "that it answers a retryable cap error and sends nothing). The answer is given only after "
-     "the device has finished: partial output without a final row is never returned, except "
-     "that an answer already over the size cap is cut and flagged truncated at once. A chunk "
-     "the server failed to store cannot be detected, so the surviving rows may be returned as "
-     "a complete answer. "
-     "Needs BOTH "
-     "GuaranteedState:Read and Execution:Execute, each scoped to this device; a 'readonly' "
-     "token and a 'supervised' token are refused (a live probe has no approval ticket), and "
-     "so is every call while the server runs in read-only mode. "
-     "Behavioural data: process paths can contain user names, so the output is personal data "
-     "and the caller is responsible for handling it as such. On every OS a processes row can "
-     "carry an empty sha256 and path (protected or kernel processes, network, device or "
-     "non-fixed images) or a hash_unavailable:<cause> marker in the sha256 field; a Linux "
-     "unprivileged agent additionally cannot read other users' images, and Linux kernel "
-     "threads have no executable link even for a privileged agent. "
-     "Audit: the 'requested' row (device.live.uptime or device.live.processes) is written "
-     "before anything is sent and is FAIL CLOSED while the audit store is on: if it cannot be "
-     "stored nothing is sent. With audit switched off the call proceeds. A success row "
-     "that is lost afterwards is flagged on the answer as audit_persisted false. A refusal "
-     "for argument shape, tier, permission, a cap or shutdown writes no such row. "
-     "Output is bounded: at most 1000 process rows and 1 MiB of device output, with "
-     "'truncated' set when either cut applies; count 0 with truncated true means the size "
-     "cap cut everything (the first row alone exceeds it) and a retry returns the same. "
-     "Rows left after a cut are the start of what was read (already the newest stored "
-     "output when the store read left the oldest out), so they may not be a prefix of the full answer. "
-     "Errors: most errors carry a 'reason' (a cap, a permission or session withdrawn after "
-     "the request was audited, an unreadable gate, a dispatch denial token such as "
-     "forbidden or approval_required, an offline or withheld device, a poll outcome, or "
-     "exception); an audit store fault (audit_failed), a missing server dependency "
-     "(not_configured), an argument or kind refusal, a tier, approval-gate or read-only "
-     "refusal, and a render fault (render_failed) carry none. ONLY an error that carries "
-     "retry_after_ms is "
-     "worth retrying (a device timeout, a response store read fault, a cap, an audit store "
-     "fault, an offline device (no_agents_reached), or a store that could not be read: "
-     "gate_unreadable, containment_unreadable, route_unreadable, os_gate_unreadable). A device "
-     "that began to answer but did not finish (incomplete) is retryable with a longer wait (25000 ms; "
-     "120000 ms for processes, whose first run may still be hashing). Never retry "
-     "quarantined, plugin_not_found, kill_switched_os, device_failed, device_error (which "
-     "includes a device that returned nothing usable), a dispatch denial token or "
-     "permission_revoked. shutting_down means the server is stopping: retry later or against "
-     "another replica. Mirrors POST /api/v1/dex/devices/{id}/live.",
+     "Read ONE device's live state from the agent right now. kind: uptime (display text, seconds), "
+     "processes (pid, name, path, SHA-256), disk (root volume bytes), or hw_disks, hw_memory, "
+     "hw_processors, hw_drivers, battery, thermal, smart, volumes (columns plus rows of strings). "
+     "agent_id comes from list_agents; for many devices use execute_instruction, not a loop of this "
+     "tool. THIS IS NOT A PASSIVE READ. Every call DISPATCHES a command to the device ('processes' "
+     "hashes every running executable on the endpoint and COSTS DEVICE CPU, so do not poll it), writes "
+     "audit rows, and the result is stored in the response store for the retention period (90 days by "
+     "default). Treat each call as an action: never retry one without retry_after_ms. SYNCHRONOUS: "
+     "blocks until the device answers (about 20 seconds, never past the 25 second deadline plus one "
+     "interval and one read) and holds one request slot (at most 2 per principal, 4 server-wide; over "
+     "that it answers a retryable cap error and sends nothing). The answer is given only after the "
+     "device has finished: partial output without a final row is never returned, except that an answer "
+     "already over the size cap is cut and flagged truncated at once. A chunk the server failed to "
+     "store cannot be detected, so surviving rows may read as complete. Needs BOTH "
+     "GuaranteedState:Read and Execution:Execute, each scoped to this device; 'readonly' and "
+     "'supervised' tokens are refused, and so is every call in server read-only mode. Behavioural "
+     "data: process paths can contain user names; handle the output as personal data. A processes row "
+     "can carry an empty sha256 and path (protected, kernel, network, device or non-fixed images) or a "
+     "hash_unavailable:<cause> marker; an unprivileged Linux agent cannot read other users' images, "
+     "and Linux kernel threads have no executable link even for a privileged agent. Every answer has "
+     "'notes' (at most 16 of 256 bytes; notes_omitted counts the rest): device lines that are not data "
+     "rows, such as an error line, thermal unavailable, a battery not present or an OS placeholder. "
+     "Read it before taking empty rows to mean nothing there. No data row is count 0 for hw_drivers, "
+     "battery, thermal, smart and volumes, device_error for the rest. Audit: the 'requested' row "
+     "(device.live.<kind>, such as device.live.battery) is written before anything is sent and is FAIL "
+     "CLOSED while the audit store is on: if it cannot be stored nothing is sent. With audit off the "
+     "call proceeds. A success row lost afterwards is flagged as audit_persisted false. A refusal for "
+     "argument shape, tier, permission, a cap or shutdown writes no such row. Output is bounded: 1 MiB "
+     "of device output and a per-kind row cap (the output schema's maxItems), with 'truncated' set "
+     "when either cut applies; count 0 with truncated true means the size cap cut everything and a "
+     "retry returns the same. Rows left after a cut are the start of what was read (already the newest "
+     "stored output when the store read left the oldest out), so they may not be a prefix of the full "
+     "answer. Errors: most carry a 'reason' (a cap, a permission or session withdrawn after the audit "
+     "row, an unreadable gate, a dispatch denial token, an offline or withheld device, a poll outcome, "
+     "or exception); audit_failed, not_configured, an argument or kind refusal, a tier, approval-gate "
+     "or read-only refusal and render_failed carry none. ONLY an error that carries retry_after_ms is "
+     "worth retrying (a device timeout, a response store fault, a cap, an audit store fault, an "
+     "offline device (no_agents_reached), or an unreadable store: gate_unreadable, "
+     "containment_unreadable, route_unreadable, os_gate_unreadable). A device that began to answer but "
+     "did not finish (incomplete) is retryable with a longer wait (25000 ms; 120000 ms for processes, "
+     "whose first run may still be hashing). Never retry quarantined, plugin_not_found, "
+     "kill_switched_os, device_failed, device_error (including a device that returned nothing usable), "
+     "a dispatch denial token or permission_revoked. shutting_down: the server is stopping, retry "
+     "later or elsewhere. Mirrors POST /api/v1/dex/devices/{id}/live.",
      R"j({"type":"object","properties":{)j"
      R"j("agent_id":{"type":"string","minLength":1,"maxLength":256,"description":"Exact agent/device id (never __all__)"},)j"
-     R"j("kind":{"type":"string","enum":["uptime","processes"],"description":"uptime: uptime display text and seconds. processes: running processes with pid, name, path and SHA-256 (hashes executables on the device)"})j"
+     R"j("kind":{"type":"string","enum":["uptime","processes","disk","hw_disks","hw_memory","hw_processors","hw_drivers","battery","thermal","smart","volumes"],"description":"uptime: uptime display text and seconds. processes: running processes with pid, name, path and SHA-256 (hashes executables on the device). disk: total and free bytes of the root volume. hw_disks, hw_memory, hw_processors, hw_drivers, battery, thermal, smart, volumes: hardware and power rows"})j"
      R"j(},"required":["agent_id","kind"],"additionalProperties":false})j",
      R"j({"type":"object","properties":{"agent_id":{"type":"string"},)j"
-     R"j("kind":{"type":"string","enum":["uptime","processes"]},)j"
+     R"j("kind":{"type":"string","enum":["uptime","processes","disk","hw_disks","hw_memory","hw_processors","hw_drivers","battery","thermal","smart","volumes"]},)j"
      R"j("uptime_display":{"type":"string"},"uptime_seconds":{"type":"integer"},)j"
      R"j("processes":{"type":"array","maxItems":1000,"items":{"type":"object","properties":{)j"
      R"j("pid":{"type":"integer"},"name":{"type":"string"},"sha256":{"type":"string"},"path":{"type":"string"}},)j"
      R"j("required":["pid","name","sha256","path"]}},)j"
+     R"j("filesystems":{"type":"array","maxItems":16,"items":{"type":"object","properties":{)j"
+     R"j("path":{"type":"string"},"total_bytes":{"type":"integer"},"free_bytes":{"type":"integer"},"percent_used":{"type":"integer"}},)j"
+     R"j("required":["path","total_bytes","free_bytes","percent_used"]}},)j"
+     R"j("columns":{"type":"array","maxItems":8,"items":{"type":"string"}},)j"
+     R"j("rows":{"type":"array","maxItems":1000,"items":{"type":"array","maxItems":8,"items":{"type":"string"}}},)j"
+     R"j("raw_rows":{"type":"array","maxItems":1000,"items":{"type":"string"}},)j"
+     R"j("notes":{"type":"array","maxItems":16,"items":{"type":"string","maxLength":256}},"notes_omitted":{"type":"integer"},)j"
      R"j("count":{"type":"integer"},"truncated":{"type":"boolean"},)j"
-     R"j("audit_persisted":{"type":"boolean"}},"required":["agent_id","kind","count","truncated"]})j"},
+     R"j("audit_persisted":{"type":"boolean"}},"required":["agent_id","kind","count","truncated"],)j"
+     R"j("allOf":[{"if":{"properties":{"kind":{"enum":["hw_disks","hw_memory","hw_processors","thermal","volumes"]}},"required":["kind"]},)j"
+     R"j("then":{"properties":{"rows":{"maxItems":256},"raw_rows":{"maxItems":256}}}},)j"
+     R"j({"if":{"properties":{"kind":{"const":"smart"}},"required":["kind"]},)j"
+     R"j("then":{"properties":{"rows":{"maxItems":128},"raw_rows":{"maxItems":128}}}},)j"
+     R"j({"if":{"properties":{"kind":{"const":"battery"}},"required":["kind"]},)j"
+     R"j("then":{"properties":{"rows":{"maxItems":64},"raw_rows":{"maxItems":64}}}}]})j"},
 
     {"compare_app_perf_versions",
      "Before/after app performance for an upgrade (the /auto VERIFY evidence): did "
@@ -7095,7 +7099,7 @@ static const std::unordered_map<std::string, ToolAnnotation> kToolAnnotation = {
     // and NOT idempotent (each call is another device command and another stored result).
     // openWorldHint stays false like execute_instruction: the target is a managed device, not an
     // administrator-registered outside host.
-    {"get_device_live", {ToolEffect::Additive, false, "Probe one device's live uptime or processes"}},
+    {"get_device_live", {ToolEffect::Additive, false, "Probe one device's live state (uptime, processes, disk, hardware)"}},
     {"get_dex_app", {ToolEffect::ReadOnly, true, "Get DEX app blast radius"}},
     {"list_dex_apps", {ToolEffect::ReadOnly, true, "List DEX app stability"}},
     {"get_dex_catalogue", {ToolEffect::ReadOnly, true, "Get DEX signal catalogue"}},
@@ -22350,7 +22354,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 }
                 const auto kind_it = args.find("kind");
                 if (kind_it == args.end() || !kind_it->is_string()) {
-                    refuse_input("kind is required and must be a string (uptime or processes)");
+                    refuse_input("kind is required and must be a string (" + live::rest_kind_list(" or ") + ")");
                     return;
                 }
                 kind = kind_it->get<std::string>();
@@ -22401,7 +22405,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 const auto lk = live::resolve_rest_kind(kind);
                 if (!lk) {
                     outcome = live::LiveOutcome::kBadKind;
-                    res.set_content(a4_error(kInvalidParams, "kind must be uptime or processes", {}, -1, cid), // retry-hint-exempt: a permanent refusal of this input, not a store fault
+                    res.set_content(a4_error(kInvalidParams, "kind must be " + live::rest_kind_list(" or "), {}, -1, cid), // retry-hint-exempt: a permanent refusal of this input, not a store fault
                                     "application/json");
                     return;
                 }
@@ -22667,7 +22671,7 @@ McpServer::HandlerFn McpServer::build_handler(
                     outcome = polled.outcome;
                     switch (polled.outcome) {
                     case live::LiveOutcome::kOk: {
-                        const auto rendered = live::live_result_json(kind, polled.output, 1000);
+                        const auto rendered = live::live_result_json(kind, polled.output, lk->mcp_max_rows);
                         if (!rendered) { // retry-hint-exempt: unreachable, the kind was resolved to a rest_v1 kind above
                             outcome = live::LiveOutcome::kInternal;
                             const bool row_ok = domain_row("failure", "reason=render_failed");

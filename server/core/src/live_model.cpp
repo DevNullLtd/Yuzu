@@ -54,6 +54,7 @@ const std::vector<KindEntry>& kind_table() {
         // line with a non-zero exit, so an answer with no row is never a normal one.
         LiveKind disk{"disk_space", "free", "Disk space", "device.live.disk"};
         disk.mcp_max_rows = 16;
+        disk.rest_v1 = true;
         add("disk", std::move(disk));
 
         // Physical-kit panels. Ten cards surfacing physical-hardware detail, reusing plugin
@@ -75,6 +76,7 @@ const std::vector<KindEntry>& kind_table() {
         // `disk|0|unknown|0|unknown|unknown`: written when no disk could be enumerated.
         hw_disks.status_rows = {{{0, "0", true}, {1, "unknown", true}, {2, "0", true},
                                  {3, "unknown", true}, {4, "unknown", true}}};
+        hw_disks.rest_v1 = true;
         add("hw_disks", std::move(hw_disks));
         // The hardware plugin's cpu and dimm rows write a literal pipe in firmware text as `\|`
         // and fold a backslash to `/` (#7040), so exactly these two kinds declare `escaped_rows`.
@@ -89,6 +91,7 @@ const std::vector<KindEntry>& kind_table() {
         // (the macOS total could not be read). A `dimm|total|<N>|...` row with a number is data.
         hw_memory.status_rows = {{{0, "unknown", true}, {1, "0", true}, {2, "unknown", true}},
                                  {{0, "total", true}, {1, "unknown", true}}};
+        hw_memory.rest_v1 = true;
         add("hw_memory", std::move(hw_memory));
         LiveKind hw_processors{"hardware", "processors", "Processors", "device.live.hw_processors",
                                "", "", "cpu", {"index", "model", "cores", "threads", "clock_mhz"}};
@@ -97,6 +100,7 @@ const std::vector<KindEntry>& kind_table() {
         // `cpu|0|unknown|0|0|0|-|-`: written when no processor could be read.
         hw_processors.status_rows = {{{0, "0", true}, {1, "unknown", true}, {2, "0", true},
                                       {3, "0", true}, {4, "0", true}}};
+        hw_processors.rest_v1 = true;
         add("hw_processors", std::move(hw_processors));
         // Drivers: Windows and Linux. The plugin answers a sentinel row on macOS (no leg) and on a
         // Linux kernel with no loaded module, so a healthy device can have no data row. A
@@ -108,6 +112,7 @@ const std::vector<KindEntry>& kind_table() {
         hw_drivers.mcp_max_rows = 1000;
         hw_drivers.status_rows = {{{0, "0", true}, {1, "unknown", true}},
                                   {{1, "__truncated__", true}}};
+        hw_drivers.rest_v1 = true;
         add("hw_drivers", std::move(hw_drivers));
         // Battery: the plugin always writes one row; `present` 0 (a desktop, a server, a VM) is a
         // normal answer, reported as a note.
@@ -118,6 +123,7 @@ const std::vector<KindEntry>& kind_table() {
         battery.empty_is_normal = true;
         battery.mcp_max_rows = 64;
         battery.status_rows = {{{0, "1", false}}};
+        battery.rest_v1 = true;
         add("battery", std::move(battery));
         // Thermal: status `ok` rows carry a zone and a temperature; `constrained` (no zone exposed,
         // the normal case on a desktop or a VM) and `unavailable` rows are notes.
@@ -126,6 +132,7 @@ const std::vector<KindEntry>& kind_table() {
         thermal.empty_is_normal = true;
         thermal.mcp_max_rows = 256;
         thermal.status_rows = {{{0, "ok", false}}};
+        thermal.rest_v1 = true;
         add("thermal", std::move(thermal));
         // SMART: Windows and macOS only. On Linux the plugin answers one placeholder row whose
         // device is `-` and an unavailable status, so an empty data set is a normal answer.
@@ -136,6 +143,7 @@ const std::vector<KindEntry>& kind_table() {
         smart.empty_is_normal = true;
         smart.mcp_max_rows = 128; // the Windows probe walks at most 64 physical drives
         smart.status_rows = {{{0, "-", true}}};
+        smart.rest_v1 = true;
         add("smart", std::move(smart));
         // Volumes: Windows and macOS only; the Linux placeholder row has volume `-`.
         LiveKind volumes{"disk_actions", "volumes", "Volumes", "device.live.volumes", "", "",
@@ -143,6 +151,7 @@ const std::vector<KindEntry>& kind_table() {
         volumes.empty_is_normal = true;
         volumes.mcp_max_rows = 256;
         volumes.status_rows = {{{0, "-", true}}};
+        volumes.rest_v1 = true;
         add("volumes", std::move(volumes));
         add("adapters", LiveKind{"network_config", "adapters", "Network adapters",
                                  "device.live.adapters", "", "", "adapter",
@@ -191,6 +200,24 @@ bool is_status_row(const LiveKind& kind, const std::vector<std::string>& fields)
             return true;
     }
     return false;
+}
+
+std::vector<std::string> rest_kind_tokens() {
+    std::vector<std::string> tokens;
+    for (const auto& e : kind_table())
+        if (e.kind.rest_v1)
+            tokens.emplace_back(e.token);
+    return tokens;
+}
+
+std::string rest_kind_list(std::string_view separator) {
+    std::string out;
+    for (const auto& t : rest_kind_tokens()) {
+        if (!out.empty())
+            out += separator;
+        out += t;
+    }
+    return out;
 }
 
 std::vector<std::string> dashboard_kind_tokens() {

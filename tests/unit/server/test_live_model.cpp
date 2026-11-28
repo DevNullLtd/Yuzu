@@ -128,12 +128,13 @@ TEST_CASE("live kind table: escaped_rows is exactly hw_memory + hw_processors", 
             escaped.insert(k);
     }
     CHECK(escaped == std::set<std::string>{"hw_memory", "hw_processors"});
-    // The escape flag never rides along with REST eligibility.
+    // The escape flag is independent of REST eligibility: the two kinds that carry it are served
+    // and their rows are split on an unescaped pipe by the shared parser.
     for (const char* k : {"hw_memory", "hw_processors"})
-        CHECK_FALSE(live::resolve_dashboard_kind(k)->rest_v1);
+        CHECK(live::resolve_dashboard_kind(k)->rest_v1);
 }
 
-TEST_CASE("live kind table: REST subset is exactly uptime + processes", "[live][model]") {
+TEST_CASE("live kind table: REST subset is exactly the eleven served kinds", "[live][model]") {
     std::set<std::string> rest;
     for (const auto& k : all_kinds())
         if (live::resolve_rest_kind(k))
@@ -142,9 +143,18 @@ TEST_CASE("live kind table: REST subset is exactly uptime + processes", "[live][
     // (the hazard #8122 raised for `escaped_rows`): a positional `true` after `columns` would
     // silently bind to `rest_v1` and widen the REST surface to a dashboard-only kind, which
     // this check turns into a failure. Do not loosen it to a subset check.
-    CHECK(rest == std::set<std::string>{"uptime", "processes"});
+    CHECK(rest == std::set<std::string>{"uptime", "processes", "disk", "hw_disks", "hw_memory",
+                                        "hw_processors", "hw_drivers", "battery", "thermal", "smart",
+                                        "volumes"});
+    // The token list the surfaces print is the table's own, in table order.
+    CHECK(live::rest_kind_tokens() ==
+          std::vector<std::string>{"uptime", "processes", "disk", "hw_disks", "hw_memory",
+                                   "hw_processors", "hw_drivers", "battery", "thermal", "smart",
+                                   "volumes"});
+    CHECK(live::rest_kind_list("|") ==
+          "uptime|processes|disk|hw_disks|hw_memory|hw_processors|hw_drivers|battery|thermal|smart|volumes");
     // The REST view is the SAME row as the dashboard view, not a second table.
-    for (const char* k : {"uptime", "processes"}) {
+    for (const char* k : {"uptime", "processes", "hw_disks", "volumes"}) {
         const auto d = live::resolve_dashboard_kind(k);
         const auto r = live::resolve_rest_kind(k);
         REQUIRE(d);
@@ -170,9 +180,13 @@ TEST_CASE("live kind table: unknown or malformed tokens resolve to nothing", "[l
         CHECK_FALSE(live::resolve_dashboard_kind(k));
         CHECK_FALSE(live::resolve_rest_kind(k));
     }
-    // process_tree is dashboard-only.
-    CHECK(live::resolve_dashboard_kind("process_tree"));
-    CHECK_FALSE(live::resolve_rest_kind("process_tree"));
+    // The eleven dashboard kinds that are not served yet stay dashboard-only.
+    for (const char* k : {"process_tree", "services", "users", "netconfig", "arp", "dns_cache",
+                          "listening", "connections", "capture_sources", "adapters", "wifi"}) {
+        CAPTURE(k);
+        CHECK(live::resolve_dashboard_kind(k));
+        CHECK_FALSE(live::resolve_rest_kind(k));
+    }
 }
 
 TEST_CASE("live kind table: process_tree carries the secondary connections dispatch",

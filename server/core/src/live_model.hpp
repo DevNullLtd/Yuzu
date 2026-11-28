@@ -27,6 +27,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 // ── Typed row models (shared with the device_ui.cpp renderers) ───────────────────
@@ -162,8 +163,13 @@ struct LiveKind {
 /// it dispatches). Never call it with an unresolved kind.
 std::optional<LiveKind> resolve_dashboard_kind(const std::string& kind);
 
-/// The REST v1 subset: only rows flagged `rest_v1` (uptime, processes).
+/// The REST v1 subset: only rows flagged `rest_v1`.
 std::optional<LiveKind> resolve_rest_kind(const std::string& kind);
+
+/// Every `rest_v1` token, in table order, and the same joined by `separator` (for the refusal text
+/// of a surface, so the list is never typed by hand).
+std::vector<std::string> rest_kind_tokens();
+std::string rest_kind_list(std::string_view separator);
 
 /// Every token of the table, in table order (the dashboard's historical order). The closed metric
 /// label vocabulary in live_outcome.hpp is cross-checked against this list by a test.
