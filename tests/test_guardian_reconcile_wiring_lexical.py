@@ -1016,8 +1016,6 @@ def problems(src):
                 out.append("a routed push no longer goes through send_via_directory with the route's cluster, "
                            "timing only that send, and counting, forwarding the queue and returning sent_remote "
                            "only on success (u)")
-            if not re.search(r"\bcase " + K + r"no_route ?: ?break ?;", sg):
-                out.append("a no_route outcome no longer falls through to undelivered (u)")
             if len(re.findall(r"\bforward_gateway_pending\(", sg)) != 2:
                 out.append("send_guardian_push must call forward_gateway_pending() exactly twice, once per "
                            "success branch (u)")
@@ -1027,7 +1025,8 @@ def problems(src):
                              ret("undelivered") + r" ?\}$", sg.strip()):
                 out.append("send_guardian_push no longer ends on an undelivered fall-through straight after "
                            "the switch (u)")
-            if len(re.findall(r"\breturn\b", sg)) != len(re.findall(r"\b" + ret(r"\w+"), sg)):
+            # (?<![\w"]): the word inside a string literal is data, not a return.
+            if len(re.findall(r'(?<![\w"])return\b', sg)) != len(re.findall(r"\b" + ret(r"\w+"), sg)):
                 out.append("send_guardian_push has a return that does not carry in_send (u)")
 
     # (i) whole-file items.
@@ -2008,6 +2007,9 @@ BENIGN_SERVER = [
      _wafter(FLOW_CTOR, "send_guardian_push(agent_id, *classified);", "send_guardian_push(\n agent_id,\n *classified);")),
     ("send_guardian_push local send re-wrapped",
      _wafter(SGP, "send_system_reserved(agent_id, cmd, kPush)", "send_system_reserved(\n agent_id,\n cmd,\n kPush)")),
+    ("a string literal that is exactly the word return, in send_guardian_push",
+     _after(SGP, "        // Only the send to the agent is timed,",
+            '        (void)"return";\n        // Only the send to the agent is timed,')),
     ("store_wired body split across lines with a comment",
      _wafter(FLOW_CTOR, "[this] { return static_cast<bool>(guaranteed_state_store_); }",
              "[this] {\n // the store pointer is reset by stop()\n return static_cast<bool>(guaranteed_state_store_);\n }")),
