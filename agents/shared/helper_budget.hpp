@@ -8,9 +8,10 @@
 // the action budget does (4 x 30 s already equals a 120 s action budget); the plugins use 2.
 //
 // A hash that was skipped or timed out is NEVER reported as an empty string (which also means
-// "unreadable", "not a regular file", "over the cap"): it carries `hash_unavailable:timeout` (a
-// helper was started and did not finish, or was refused) or `hash_unavailable:skipped` (not started:
-// the cap or the action budget was already reached). Pure; no OS calls.
+// "unreadable", "not a regular file"): it carries `hash_unavailable:timeout` (a helper was started
+// and did not finish, or was refused) or `hash_unavailable:skipped` (not started: the cap or the
+// action budget was already reached). An image over the byte cap carries `hash_unavailable:too_large`
+// on the POSIX legs (Linux and macOS) of procfetch and processes. Pure; no OS calls.
 #pragma once
 
 #include "bounded_wait.hpp"
@@ -23,10 +24,13 @@ namespace yuzu::shared {
 
 inline constexpr const char* kHashUnavailableTimeout = "hash_unavailable:timeout";
 inline constexpr const char* kHashUnavailableSkipped = "hash_unavailable:skipped";
+inline constexpr const char* kHashUnavailableTooLarge = "hash_unavailable:too_large";
 
 /// The causes a row may carry after `hash_unavailable:`: `timeout` and `skipped` come from a bounded
 /// helper, and the Windows `procfetch` leg adds `not_examined` (a policy refusal), `not_regular`
-/// and `unreadable` (the open or read failed). No leg emits `too_large` or `access_denied` today.
+/// and `unreadable` (the open or read failed). The POSIX `procfetch` and `processes` legs emit
+/// `too_large` (an image over the 512 MiB cap: refused, never truncated). No leg emits
+/// `access_denied` today.
 /// The Linux `processes` leg also emits `pid_reused`, `pid_unverified` and `pid_exited` (a pid recycled, unverifiable or gone between
 /// the name read and the end of the hash; Linux only, Windows and macOS have no such guard).
 /// A leg emits only the causes it can tell apart (its README).

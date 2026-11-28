@@ -332,6 +332,9 @@ ImageHash hash_linux_image(unsigned long pid, std::chrono::steady_clock::time_po
         // The cooperative per-image deadline: the same marker a helper that did not finish reads,
         // never an empty hash (which means unreadable, not a regular file or over the cap).
         out.hash = yuzu::shared::kHashUnavailableTimeout;
+    } else if (r.status == yuzu::shared::HashStatus::oversize) {
+        // Over the 512 MiB cap: refused, never truncated, and said so (not an empty hash). Not cached.
+        out.hash = yuzu::shared::kHashUnavailableTooLarge;
     }
     return out;
 }

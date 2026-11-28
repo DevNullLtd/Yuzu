@@ -47,7 +47,10 @@
 #include <fcntl.h>
 #include <sys/syscall.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
+
+#include <csignal>
 
 #include <yuzu/agent/plugin_loader.hpp>
 #include <yuzu/plugin.h>
@@ -1466,63 +1469,209 @@ TEST_CASE("windows_updates plugin: the TCP probe path runs to completion (addrin
     CHECK(contains(r.captured, "summary|targets_tested|1|"));
 }
 
-TEST_CASE("procfetch plugin: this process's image is hashed through its exe link and the run completes",
-          "[shared][local_path][procfetch]") {
 #ifdef __linux__
-    if (find_plugin("procfetch").empty())
-        SKIP("procfetch is a demo plugin, not built with -Dbuild_examples=false");
-    auto plugin = load_or_fail("procfetch");
-    yuzu::agent::LocalDispatcher dispatcher;
-    const auto r = dispatcher.run(plugin.descriptor, "procfetch_fetch");
-    CHECK(r.rc == 0);
-    const std::string mine = std::to_string(::getpid()) + "|";
-    const auto at = r.captured.find("\n" + mine);
-    const auto row_start = at != std::string::npos ? at + 1 : r.captured.find(mine);
-    REQUIRE(row_start != std::string::npos);
-    const auto eol = r.captured.find('\n', row_start);
-    const std::string row = r.captured.substr(row_start, eol == std::string::npos ? std::string::npos : eol - row_start);
-    // pid|name|path|sha1: the sha1 is the last field, 40 lowercase hex characters.
-    const auto last = row.rfind('|');
-    REQUIRE(last != std::string::npos);
-    const std::string sha1 = row.substr(last + 1);
-    CHECK(sha1.size() == 40);
-    CHECK(sha1.find_first_not_of("0123456789abcdef") == std::string::npos);
-    // The VALUE, not the shape: the SHA-1 of this very executable, computed independently.
-    CHECK(sha1 == file_sha1("/proc/self/exe"));
-#else
-    SUCCEED("Linux-only");
-#endif
-}
+namespace {
 
-TEST_CASE("processes plugin: list_hashed hashes this process's own image through the exe link",
-          "[shared][local_path][processes]") {
-#ifdef __linux__
-    auto plugin = load_or_fail("processes");
-    yuzu::agent::LocalDispatcher dispatcher;
-    const auto r = dispatcher.run(plugin.descriptor, "list_hashed");
-    CHECK(r.rc == 0);
-    const std::string mine = "proc|" + std::to_string(::getpid()) + "|";
-    const auto at = r.captured.find(mine);
-    REQUIRE(at != std::string::npos);
-    const auto eol = r.captured.find('\n', at);
-    const std::string row = r.captured.substr(at, eol == std::string::npos ? std::string::npos : eol - at);
-    // proc|pid|name|sha256|path -- the sha256 field is 64 lowercase hex characters.
+// The 512 MiB image-hash cap of procfetch and processes (kMaxImageHashBytes in each plugin).
+constexpr std::uintmax_t kImageHashCapForTest = 512ull * 1024 * 1024;
+
+// A child that runs `exe` (argv[0] "sleep", one argument "30"), killed and reaped on every exit path.
+// The child is the hashed image's owner, so the test asserts on a small, known image instead of
+// this test binary (whose size depends on the build: an ASan+UBSan one exceeds the cap).
+class SleepChild {
+public:
+    explicit SleepChild(const std::string& exe) {
+        pid_ = ::fork();
+        if (pid_ == 0) {
+            char* argv[] = {const_cast<char*>("sleep"), const_cast<char*>("30"), nullptr};
+            ::execv(exe.c_str(), argv);
+            ::_exit(127);
+        }
+    }
+    ~SleepChild() {
+        if (pid_ > 0) {
+            ::kill(pid_, SIGKILL);
+            int st = 0;
+            ::waitpid(pid_, &st, 0);
+        }
+    }
+    SleepChild(const SleepChild&) = delete;
+    SleepChild& operator=(const SleepChild&) = delete;
+    [[nodiscard]] pid_t pid() const { return pid_; }
+    // True once the exec happened (/proc/<pid>/exe names `exe`'s file, not this test binary).
+    [[nodiscard]] bool exec_done(const std::string& exe) const {
+        struct stat want{}, got{};
+        if (::stat(exe.c_str(), &want) != 0)
+            return false;
+        const std::string link = "/proc/" + std::to_string(pid_) + "/exe";
+        if (::stat(link.c_str(), &got) != 0)
+            return false;
+        return want.st_dev == got.st_dev && want.st_ino == got.st_ino;
+    }
+    [[nodiscard]] bool wait_for_exec(const std::string& exe) const {
+        for (int i = 0; i < 500; ++i) {
+            if (exec_done(exe))
+                return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        return false;
+    }
+
+private:
+    pid_t pid_{-1};
+};
+
+std::vector<std::string> split_bar(const std::string& row) {
     std::vector<std::string> f;
     for (std::size_t s2 = 0;;) {
         const auto bar = row.find('|', s2);
         f.push_back(row.substr(s2, bar == std::string::npos ? std::string::npos : bar - s2));
-        if (bar == std::string::npos) break;
+        if (bar == std::string::npos)
+            break;
         s2 = bar + 1;
     }
-    REQUIRE(f.size() >= 5);
-    CHECK(f[3].size() == 64);
-    CHECK(f[3].find_first_not_of("0123456789abcdef") == std::string::npos);
-    // The VALUE, not the shape: it is the SHA-256 of this very executable, read independently.
-    CHECK(f[3] == file_sha256("/proc/self/exe"));
-#else
-    SUCCEED("Linux-only: the exe-link hash path");
-#endif
+    return f;
 }
+
+// The row of `captured` that starts (at a line start) with `prefix`, or "".
+std::string row_starting(const std::string& captured, const std::string& prefix) {
+    auto at = captured.find("\n" + prefix);
+    if (at != std::string::npos)
+        ++at;
+    else if (captured.rfind(prefix, 0) == 0)
+        at = 0;
+    else
+        return {};
+    const auto eol = captured.find('\n', at);
+    return captured.substr(at, eol == std::string::npos ? std::string::npos : eol - at);
+}
+
+// procfetch row is pid|name|path|sha1: the sha1 field of `pid`'s row.
+std::string procfetch_sha1_of(const std::string& captured, pid_t pid) {
+    const auto f = split_bar(row_starting(captured, std::to_string(pid) + "|"));
+    REQUIRE(f.size() >= 4);
+    return f.back();
+}
+
+// processes list_hashed row is proc|pid|name|sha256|path: the sha256 field of `pid`'s row.
+std::string processes_sha256_of(const std::string& captured, pid_t pid) {
+    const auto f = split_bar(row_starting(captured, "proc|" + std::to_string(pid) + "|"));
+    REQUIRE(f.size() >= 5);
+    return f[3];
+}
+
+bool is_lower_hex(const std::string& s, std::size_t n) {
+    return s.size() == n && s.find_first_not_of("0123456789abcdef") == std::string::npos;
+}
+
+// A copy of /bin/sleep extended (sparsely: no 512 MiB is written) past the hash cap. The ELF is
+// still valid (trailing bytes are not read by the loader), so it runs. False if it cannot be made.
+bool make_oversize_sleep(const fs::path& dest) {
+    std::error_code ec;
+    fs::copy_file("/bin/sleep", dest, fs::copy_options::overwrite_existing, ec);
+    if (ec)
+        return false;
+    fs::resize_file(dest, kImageHashCapForTest + 1024 * 1024, ec);
+    if (ec)
+        return false;
+    fs::permissions(dest, fs::perms::owner_all, fs::perm_options::replace, ec);
+    return !ec;
+}
+
+} // namespace
+
+TEST_CASE("procfetch plugin: a child's image is hashed through its exe link and the value is the file's hash",
+          "[shared][local_path][procfetch]") {
+    if (find_plugin("procfetch").empty())
+        SKIP("procfetch is a demo plugin, not built with -Dbuild_examples=false");
+    auto plugin = load_or_fail("procfetch");
+    const std::string exe = fs::canonical("/bin/sleep").string();
+    SleepChild child{exe};
+    REQUIRE(child.wait_for_exec(exe));
+    yuzu::agent::LocalDispatcher dispatcher;
+    const auto r = dispatcher.run(plugin.descriptor, "procfetch_fetch");
+    CHECK(r.rc == 0);
+    const std::string sha1 = procfetch_sha1_of(r.captured, child.pid());
+    CHECK(is_lower_hex(sha1, 40));
+    // The VALUE, not the shape: the SHA-1 of that very executable, computed independently.
+    CHECK(sha1 == file_sha1(exe.c_str()));
+}
+
+TEST_CASE("procfetch plugin: an image over the 512 MiB cap reads hash_unavailable:too_large, not an empty field",
+          "[shared][local_path][procfetch]") {
+    if (find_plugin("procfetch").empty())
+        SKIP("procfetch is a demo plugin, not built with -Dbuild_examples=false");
+    auto plugin = load_or_fail("procfetch");
+    yuzu::test::TempDir tmp{"yuzu_test_bigimg_"};
+    REQUIRE(fs::create_directory(tmp.path));
+    const auto big = tmp.path / "bigsleep";
+    if (!make_oversize_sleep(big))
+        SKIP("cannot create a sparse oversize executable here");
+    SleepChild child{big.string()};
+    if (!child.wait_for_exec(big.string()))
+        SKIP("cannot exec from the temp directory (noexec mount?)");
+    yuzu::agent::LocalDispatcher dispatcher;
+    const auto r = dispatcher.run(plugin.descriptor, "procfetch_fetch");
+    CHECK(r.rc == 0);
+    CHECK(procfetch_sha1_of(r.captured, child.pid()) == "hash_unavailable:too_large");
+}
+
+TEST_CASE("processes plugin: list_hashed hashes a child's image through the exe link and the value is the file's hash",
+          "[shared][local_path][processes]") {
+    auto plugin = load_or_fail("processes");
+    const std::string exe = fs::canonical("/bin/sleep").string();
+    SleepChild child{exe};
+    REQUIRE(child.wait_for_exec(exe));
+    yuzu::agent::LocalDispatcher dispatcher;
+    const auto r = dispatcher.run(plugin.descriptor, "list_hashed");
+    CHECK(r.rc == 0);
+    const std::string sha256 = processes_sha256_of(r.captured, child.pid());
+    CHECK(is_lower_hex(sha256, 64));
+    // The VALUE, not the shape: the SHA-256 of that very executable, read independently.
+    CHECK(sha256 == file_sha256(exe.c_str()));
+}
+
+TEST_CASE("processes plugin: an image over the 512 MiB cap reads hash_unavailable:too_large in list_hashed and list_tree",
+          "[shared][local_path][processes]") {
+    auto plugin = load_or_fail("processes");
+    yuzu::test::TempDir tmp{"yuzu_test_bigimg_"};
+    REQUIRE(fs::create_directory(tmp.path));
+    const auto big = tmp.path / "bigsleep";
+    if (!make_oversize_sleep(big))
+        SKIP("cannot create a sparse oversize executable here");
+    SleepChild child{big.string()};
+    if (!child.wait_for_exec(big.string()))
+        SKIP("cannot exec from the temp directory (noexec mount?)");
+    yuzu::agent::LocalDispatcher dispatcher;
+    const auto hashed = dispatcher.run(plugin.descriptor, "list_hashed");
+    CHECK(hashed.rc == 0);
+    CHECK(processes_sha256_of(hashed.captured, child.pid()) == "hash_unavailable:too_large");
+    // proc|pid|ppid|name|sha256|path
+    const auto tree = dispatcher.run(plugin.descriptor, "list_tree");
+    CHECK(tree.rc == 0);
+    const auto f = split_bar(row_starting(tree.captured, "proc|" + std::to_string(child.pid()) + "|"));
+    REQUIRE(f.size() >= 6);
+    CHECK(f[4] == "hash_unavailable:too_large");
+}
+
+TEST_CASE("helper_budget: too_large is a distinguishable marker with the shared prefix",
+          "[shared][local_path][helper_budget]") {
+    CHECK(std::string{yuzu::shared::kHashUnavailableTooLarge} == "hash_unavailable:too_large");
+    CHECK(yuzu::shared::hash_unavailable("too_large") == yuzu::shared::kHashUnavailableTooLarge);
+    CHECK(std::string{yuzu::shared::kHashUnavailableTooLarge} != yuzu::shared::kHashUnavailableTimeout);
+    CHECK(std::string{yuzu::shared::kHashUnavailableTooLarge} != yuzu::shared::kHashUnavailableSkipped);
+    // An oversize file through the shared POSIX hash seam is `oversize`, which the plugins map to it.
+    yuzu::test::TempDir tmp{"yuzu_test_bigfile_"};
+    REQUIRE(fs::create_directory(tmp.path));
+    const auto f = tmp.path / "f";
+    { std::ofstream(f, std::ios::binary) << std::string(4096, 'x'); }
+    const int fd = ::open(f.c_str(), O_RDONLY);
+    REQUIRE(fd >= 0);
+    const auto st = yuzu::shared::hash_fd_regular(fd, 1024, yuzu::shared::HashClock::now() + std::chrono::seconds(5)).status;
+    ::close(fd);
+    CHECK(st == yuzu::shared::HashStatus::oversize);
+}
+#endif // __linux__
 
 #endif // !_WIN32
 
