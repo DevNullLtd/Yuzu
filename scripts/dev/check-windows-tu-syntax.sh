@@ -78,6 +78,7 @@ tus=(
     agents/plugins/file_search/src/file_search_win.cpp # the Windows leg: volume, handle-relative leg, the two ioctls, name rule, key, profile roots
     agents/core/src/confined_fs_win.cpp # the handle-relative primitive the Windows leg stands on (ReparseDirs, open_file_attributes_at, the id class)
     agents/core/src/dism_bounded_call.cpp
+    agents/core/src/win_etw_sessions.cpp # the bounded ETW session read (QueryAllTracesW, the token check, the logger-limit query)
     agents/plugins/windows_optional_features/src/windows_optional_features_plugin.cpp
     agents/core/src/msi_database_read.cpp
     agents/plugins/msi_packages/src/msi_packages_plugin.cpp

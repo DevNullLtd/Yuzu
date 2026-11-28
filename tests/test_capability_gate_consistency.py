@@ -262,7 +262,8 @@ FRAGMENT_FILES = [
 # SAM-49 component_inventory python and node: +2 (ReadOnly/None, Inventory:Read, Low, gate None) on top of 255
 # = 257, re-derived by running this test. Both ship enabled: no kill-switch seed.
 # SAM-46 msi_packages.installer_records: +1 (ReadOnly/None, Inventory:Read, Low, gate None) on top of 257 = 258, re-derived by running this test (parse_fragment_gate_rows over FRAGMENT_FILES).
-EXPECTED_TOTAL_ROWS = 258
+# PR13.2-b system_hardening.trace_sessions: +1 (ReadOnly/None, Security:Read, Low, gate None) on top of 258 = 259, re-derived by running this test. Ships enabled: no kill-switch seed.
+EXPECTED_TOTAL_ROWS = 259
 
 # Decision 1 (#1398 design doc): the ONLY prefixes a content-declared pair
 # with no catalogue row may carry — server-side handlers with no

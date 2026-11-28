@@ -9,14 +9,17 @@
  * Declared unconditionally so every TU sees one signature on every OS; only
  * the DEFINITION is self-gated (each leg TU wraps its whole body in
  * `#if defined(_WIN32|__linux__|__APPLE__)`), and the plugin TU calls only
- * the host leg. collect_posture_win is defined by system_hardening_win.cpp.
+ * the host leg. collect_posture_win and collect_trace_sessions_win are defined by
+ * system_hardening_win.cpp.
  */
 #pragma once
 
 #include "system_hardening_parsers.hpp"
+#include "system_hardening_trace_parsers.hpp"
 
 #include <yuzu/plugin.hpp>
 
+#include <string>
 #include <vector>
 
 namespace yuzu::system_hardening {
@@ -24,6 +27,18 @@ namespace yuzu::system_hardening {
 int collect_posture_linux(yuzu::CommandContext& ctx);
 int collect_posture_macos(yuzu::CommandContext& ctx);
 int collect_posture_win(yuzu::CommandContext& ctx);
+
+/// The `trace_sessions` action's Windows leg (system_hardening_win.cpp). Linux and macOS have no
+/// ETW: the plugin answers them with report_trace_sessions_unsupported.
+int collect_trace_sessions_win(yuzu::CommandContext& ctx);
+
+/// One `unsupported` row and UNAVAILABLE/UNKNOWN for an OS with no ETW; returns 0.
+inline int report_trace_sessions_unsupported(yuzu::CommandContext& ctx) {
+    ctx.write_output(std::string{trace::kUnsupportedRow});
+    ctx.set_result_status(YUZU_RESULT_STATUS_UNAVAILABLE, YUZU_RESULT_COMPLETENESS_UNKNOWN,
+                          "trace_sessions:windows_only");
+    return 0;
+}
 
 /// Writes every row, then the CC-07 status via select_status: OK/FULL when acc
 /// holds no failure token; PERMISSION_DENIED/PARTIAL when a read was refused

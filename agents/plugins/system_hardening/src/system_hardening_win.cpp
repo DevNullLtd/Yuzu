@@ -54,6 +54,22 @@
  *     build under emulation is not verified.
  *   - UNVERIFIED on hardware: a REG_QWORD MitigationOptions (the documented font-blocking
  *     steps); it is decoded as the 8-byte QWORD it is (decode_registry_value).
+ *
+ * trace_sessions (collect_trace_sessions_win): a six-line shell. The OS read is agent-core's
+ * bounded read_etw_sessions (QueryAllTracesW has no deadline of its own); the allowlist, the
+ * row grammar and the status are the pure system_hardening_trace_parsers.hpp. This TU includes
+ * no <evntrace.h>.
+ *
+ * REFERENCE-HOST PROBE (native Windows 11, 2026-11-28, three runs each, identical every run; the
+ * transcript is in the PR body). Session counts by identity: LocalSystem 32 (all five allowlisted
+ * built-ins that run there, 9 with the secure-mode bit 0x80); an elevated administrator 32, the
+ * same names as LocalSystem in three back-to-back runs; a virtual service account in Performance
+ * Log Users, Event Log Readers and Performance Monitor Users 25 (7 missing, 0 extra; 1 of the 5
+ * allowlisted names, 3 secure-mode); a virtual account with no group 0 sessions, return code 0.
+ * The kernel limit (TraceMaxLoggersQuery) was 128 under every identity; return code 0 at 64, 128
+ * and 256 entries; worst healthy call 35.15 ms. With a 4-entry array the call answered 234 with
+ * the true total and four entries filled. The only spelling correction is `Eventlog-Security`.
+ * NT Kernel Logger and GlobalLogger were not running there (unmeasured spelling).
  */
 
 #if defined(_WIN32)
@@ -69,9 +85,11 @@
 #include <win_reg_handle.hpp> // yuzu::win::RegKey
 
 #include "system_hardening_legs.hpp"
+#include "system_hardening_trace_parsers.hpp"
 #include "system_hardening_win_parsers.hpp"
 
 #include <constraint_accumulator.hpp>
+#include <yuzu/agent/win_etw_sessions.hpp>
 #include <yuzu/plugin.hpp>
 
 #include <cstdint>
@@ -104,6 +122,7 @@ static_assert(mit::kErrorNotSupported == static_cast<std::uint32_t>(ERROR_NOT_SU
 static_assert(mit::kErrorInvalidParameter == static_cast<std::uint32_t>(ERROR_INVALID_PARAMETER));
 static_assert(mit::kRegBinary == static_cast<std::uint32_t>(REG_BINARY));
 static_assert(mit::kRegQword == static_cast<std::uint32_t>(REG_QWORD));
+static_assert(trace::kErrorMoreData == static_cast<std::uint32_t>(ERROR_MORE_DATA));
 
 /// Writes the row for one failed read, as the pure layer classified it. `absent` (the OS
 /// definitively says it is not there) adds no token and leaves the status alone; `unreadable`
@@ -186,6 +205,17 @@ int collect_posture_win(yuzu::CommandContext& ctx) {
 
     const auto s = select_status(p.acc, p.denied);
     ctx.set_result_status(s.status, s.completeness, s.provenance);
+    return 0;
+}
+
+int collect_trace_sessions_win(yuzu::CommandContext& ctx) {
+    // QueryAllTracesW has no deadline of its own, so agent-core bounds it (win_etw_sessions.hpp).
+    const auto read = yuzu::agent::win::read_etw_sessions(yuzu::agent::win::kEtwSessionsDeadline);
+    const auto report = trace::build_trace_report(read);
+    for (const auto& row : report.rows)
+        ctx.write_output(row);
+    ctx.set_result_status(report.status.status, report.status.completeness,
+                          report.status.provenance);
     return 0;
 }
 

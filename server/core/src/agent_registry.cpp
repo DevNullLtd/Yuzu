@@ -1285,6 +1285,7 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
         {"privacy_permissions.permissions", "Report per-app sensitive-permission grants: camera, microphone, location, full-disk-access equivalents (read-only)"},
         // system_hardening
         {"system_hardening.posture", "Report exploit-mitigation and kernel-hardening posture per allowlisted key (value, absent or unreadable)"},
+        {"system_hardening.trace_sessions", "List Windows ETW trace sessions: allowlisted session names with logger mode and loss counters, plus counts of all other sessions (Windows only, read-only)"},
         // sccm
         // peripherals
         {"peripherals.usb", "List attached USB devices (vendor/product ids, class, names, serial, hub flag)"},

@@ -1,6 +1,7 @@
 ## System Hardening Definitions
-## Reports exploit-mitigation and kernel-hardening posture. Read-only.
-## Plugin: system_hardening | Actions: posture
+## Reports exploit-mitigation and kernel-hardening posture, and Windows ETW trace sessions.
+## Read-only.
+## Plugin: system_hardening | Actions: posture, trace_sessions
 ##
 ## Sources (all rung 1, no spawn): Linux allowlisted /proc/sys reads; macOS
 ## sysctlbyname over a fixed allowlist; Windows Session Manager\kernel
@@ -88,6 +89,127 @@ spec:
         - count
 
   readablePayload: "Report exploit-mitigation and kernel-hardening posture"
+
+  gather:
+    ttlSeconds: 300
+
+  permissions:
+    executeRoles: [endpoint-admin, endpoint-operator, security-admin]
+    authorRoles: [content-author]
+
+  compatibility:
+    minAgentVersion: 1.0.0
+    requiredPlugins: [system_hardening]
+
+status:
+  phase: active
+
+---
+## windows.system_hardening.trace_sessions: the ETW trace sessions of the host (Windows only).
+##
+## One QueryAllTracesW read, bounded by agent-core. A session is named only when it is on a closed
+## list: the Windows built-in sessions and Yuzu's own Echo sessions. Every other session, which
+## belongs to other software, is a count and nothing more. No provider, log file path or process
+## is reported. Like `posture`, the action is on by default; an operator turns it off per action
+## with the plugin kill switch.
+apiVersion: yuzu.io/v1alpha1
+kind: InstructionDefinition
+metadata:
+  id: windows.system_hardening.trace_sessions
+  displayName: ETW Trace Sessions
+  version: 1.0.0
+  description: >
+    Lists the Windows ETW trace sessions that are on a closed allowlist (the built-in sessions
+    NT Kernel Logger, Circular Kernel Context Logger, EventLog-Application, EventLog-System,
+    Eventlog-Security, DiagLog and GlobalLogger, and Yuzu's own Echo sessions), each with its raw
+    logger mode (the secure-mode bit 0x80 included), lost-event and lost-buffer counters and buffer
+    count. One summary row counts the other sessions the query returned (other_sessions, which
+    belong to other software and are never named), the session slots in use (slots_used) and the
+    host's session limit (slots_max). A session the account may not query, and a private
+    in-process session, is not returned or counted. The listing is complete only when the agent
+    runs as LocalSystem or an elevated administrator; any other account that reads successfully
+    is reported CONSTRAINED/PARTIAL `trace_sessions:restricted_view`, where slots_used is `-` and
+    other_sessions is a lower bound. A host with more sessions than the array held reports
+    `trace_sessions:session_array_full`: slots_used minus the session rows and other_sessions is
+    the number of sessions never returned, whose listing is unknown. Providers are not reported.
+    A refused read is PERMISSION_DENIED (`trace_sessions:access_denied`); a read that did not
+    answer in time is CONSTRAINED with `trace_sessions:deadline_exceeded`,
+    `trace_sessions:call_in_progress` or `trace_sessions:abandoned_call_pending`; any other
+    Windows error is `trace_sessions:win32_<n>`. Linux and macOS answer one `unsupported` row.
+  tags: [system_hardening, security, etw, trace]
+
+spec:
+  type: question
+  platforms: [windows]
+
+  execution:
+    plugin: system_hardening
+    action: trace_sessions
+    concurrency: per-device
+
+  parameters:
+    type: object
+    properties: {}
+
+  result:
+    # Nine fields on every row; "-" is an absent value.
+    #   session|<name>|<logger_mode>|<events_lost>|<rt_buffers_lost>|<buffers>|-|-|-
+    #   summary|-|-|-|-|-|<other_sessions>|<slots_used>|<slots_max>
+    #   unsupported|-|-|-|-|-|-|-|-    constrained|-|-|-|-|-|-|-|-  (an internal error)
+    columns:
+      - name: row_kind
+        type: string
+        description: 'Row family: `session` (one per allowlisted session), `summary` (exactly one; all dashes when the read gave no answer), `unsupported` (an OS with no ETW) or `constrained` (an internal error).'
+        values: [session, summary, unsupported, constrained]
+        example: session
+        platforms: [windows]
+      - name: name
+        type: string
+        description: 'The session name, only on a `session` row and only for an allowlisted name (a Windows built-in in its table spelling, or a Yuzu Echo session name); "-" elsewhere.'
+        example: EventLog-System
+        platforms: [windows]
+      - name: logger_mode
+        type: string
+        description: 'The session''s raw LogFileMode bits as 0x-prefixed 8-digit hex, reported as read (the secure-mode bit 0x80 included); "-" on a non-session row.'
+        example: '0x98800180'
+        platforms: [windows]
+      - name: events_lost
+        type: string
+        description: 'Events the session lost (decimal); "-" on a non-session row.'
+        example: '0'
+        platforms: [windows]
+      - name: rt_buffers_lost
+        type: string
+        description: 'Real-time buffers the session lost (decimal); "-" on a non-session row.'
+        example: '0'
+        platforms: [windows]
+      - name: buffers
+        type: string
+        description: 'The session''s buffer count (decimal); "-" on a non-session row.'
+        example: '2'
+        platforms: [windows]
+      - name: other_sessions
+        type: string
+        description: 'summary: the number of sessions the query returned whose names are not on the allowlist (a lower bound under `trace_sessions:restricted_view`; a session the array could not hold is not counted here). "-" on every other row.'
+        example: '3'
+        platforms: [windows]
+      - name: slots_used
+        type: string
+        description: 'summary: the number of session slots in use on the host, "-" when the caller is not LocalSystem or an elevated administrator (the kernel''s count is then only what that account may query) and when no read happened.'
+        example: '12'
+        platforms: [windows]
+      - name: slots_max
+        type: string
+        description: 'summary: the host''s session limit as the kernel reports it, "-" when it could not be read.'
+        example: '128'
+        platforms: [windows]
+    aggregation:
+      groupBy:
+        - row_kind
+      operations:
+        - count
+
+  readablePayload: "List ETW trace sessions (allowlisted names, counts for the rest)"
 
   gather:
     ttlSeconds: 300
