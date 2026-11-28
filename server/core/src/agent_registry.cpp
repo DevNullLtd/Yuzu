@@ -1334,6 +1334,10 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
          "path, size and anchor application, at most 20,000 rows (Linux and macOS; Windows "
          "planned; read-only, no subprocess, nothing is run; per-user installs are not read; "
          "enabled by default)"},
+        {"component_inventory.sweep",
+         "One bounded walk for all component kinds (Java archives, Python distributions, Node "
+         "packages, native libraries), for the agent's daily software sync; the server refuses "
+         "an operator dispatch (read-only, no subprocess, machine roots only)"},
         // runtimes
         {"runtimes.dotnet",
          "List installed .NET (Core/5+) shared frameworks and SDKs by flavour, version and "
