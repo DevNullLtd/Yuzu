@@ -3634,7 +3634,7 @@ since they're hardening ON TOP OF an already-correct #2818 fix, not a defect in 
   rule. A further gap, pre-flip and tracked in #5674 (sre-1): a census upsert failure was
   only a warn-level log line with no counter. Closed by #5674 PR1: it is now logged at error
   and counted on `yuzu_server_guardian_census_proj_failures_total`; no alert rule ships for the
-  counter yet (tracked in #5718).
+  counter yet (tracked in #8951).
 - **Dormant-claim verifiability (compliance-officer Gate 6), PRE-PR-5 GATING, cross-PR scope** -
   every "dormant while `prefer_spark_=false`" disposition in this row (and elsewhere in
   this doc) rests on a code-reading assertion, not an auditor-checkable per-deployment
