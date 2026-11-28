@@ -22401,7 +22401,7 @@ McpServer::HandlerFn McpServer::build_handler(
                     return;
                 }
                 // The kind is resolved through the REST kind table, so the two surfaces serve the
-                // same pair of kinds and the dashboard-only kinds are not reachable here.
+                // same kinds and the dashboard-only kinds are not reachable here.
                 const auto lk = live::resolve_rest_kind(kind);
                 if (!lk) {
                     outcome = live::LiveOutcome::kBadKind;

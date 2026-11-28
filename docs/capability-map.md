@@ -1561,7 +1561,7 @@ Dispatch-and-poll card grid with 20+ live kinds — process tree, services, user
 
 ### 34.3 Agentic REST Parity for Device Surfaces :white_check_mark: `T2` *(verified 2026-09-07)*
 
-REST parity for the live-snapshot surface — though the REST live read (`POST /api/v1/dex/devices/{id}/live`) supports 11 of the dashboard's 22 kinds (`uptime`, `processes`, `disk`, `hw_disks`, `hw_memory`, `hw_processors`, `hw_drivers`, `battery`, `thermal`, `smart`, `volumes`) — funneling behavioural-PII reads through the `emit_behavioral_audit` chokepoint (§21.6), including the REST `device.live.*` route itself — fail-closed 503 + `Sec-Audit-Failed` when the audit row cannot persist, and an MCP twin, `get_device_live`, over the same eleven kinds. *(Evidence: `server/core/src/rest_audit.hpp`.)*
+REST parity for the live-snapshot surface, though the REST live read (`POST /api/v1/dex/devices/{id}/live`) supports 11 of the dashboard's 22 kinds (`uptime`, `processes`, `disk`, `hw_disks`, `hw_memory`, `hw_processors`, `hw_drivers`, `battery`, `thermal`, `smart`, `volumes`) — funneling behavioural-PII reads through the `emit_behavioral_audit` chokepoint (§21.6), including the REST `device.live.*` route itself — fail-closed 503 + `Sec-Audit-Failed` when the audit row cannot persist, and an MCP twin, `get_device_live`, over the same eleven kinds. *(Evidence: `server/core/src/rest_audit.hpp`.)*
 
 ---
 

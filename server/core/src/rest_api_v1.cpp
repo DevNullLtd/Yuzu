@@ -721,9 +721,10 @@ static std::string reply_dispatch_denied(httplib::Response& res, const std::stri
     return token;
 }
 
-// The most process rows the REST live read renders. The MCP tool bounds its answer by truncating
-// (it says so); REST has no `truncated` field, so a result with more rows than this is answered
-// as `output_too_large` instead of being silently cut. Generous on purpose: a real host has a few
+// The most data rows (process or generic rows) the REST live read renders. The MCP tool bounds its
+// answer by truncating (it says so); REST has no `truncated` field, so a result with more rows
+// than this, or one the parser's own bound cut (live_result_json `truncated`), is answered as
+// `output_too_large` instead of being silently cut. Generous on purpose: a real host has a few
 // thousand processes, and the bound exists to cap the transient JSON tree (a 4 MiB answer is
 // ~50 000 short rows) before it is built.
 static constexpr std::size_t kLiveRestMaxRows = 20000;
@@ -19991,7 +19992,7 @@ void RestApiV1::register_routes(
         } catch (...) { // NOLINT(bugprone-empty-catch) observability must not fail the route set
         }
     }
-    // POST /dex/devices/{id}/live?kind=<one of the rest_v1 kinds> — live device read. Dispatches
+    // POST /dex/devices/{id}/live?kind=<one of the rest_v1 kinds>: live device read. Dispatches
     // a real read-only plugin instruction NOW and returns the result as JSON. The
     // machine-readable equivalent of the dashboard "Get live info" panel, which has
     // NO other REST path (raw plugin actions are not dispatchable via /api/v1, and no
@@ -20183,8 +20184,8 @@ void RestApiV1::register_routes(
             }
             // #7110: the `requested` row is stored, so decide both scoped gates AGAIN and
             // re-derive the caller (the one dispatched): a grant or a JIT elevation withdrawn,
-            // or a visible set shrunk, while the row was being written dispatches nothing. Both
-            // kinds classify `Inventory:Read` with no execute gate, so the chokepoint repeats
+            // or a visible set shrunk, while the row was being written dispatches nothing. Every
+            // served kind classifies `Inventory:Read` with no execute gate, so the chokepoint repeats
             // neither named grant: this is the only place they are re-decided. Each gate has
             // written its own refusal; the row that exists gets its outcome, and because that
             // row is the only evidence the probe was NOT sent, a lost one is flagged on the

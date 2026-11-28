@@ -116,7 +116,7 @@ inline constexpr std::int64_t kMcpApprovalPollRetryMs = 30000;
 /// by REST parity, not by shared derivation: they are free to diverge.
 inline constexpr std::int64_t kMcpLiveReadCapRetryMs = 2000;
 
-/// `retry_after_ms` for a live read of a QUICK kind (`uptime`) when the device was reached but did
+/// `retry_after_ms` for a live read of a QUICK kind (any served kind but `processes`) when the device was reached but did
 /// not answer inside the poll budget. Anchor: the REST twin's 504 `retry_after_ms: 3000`. A quick
 /// kind that has not answered in 25 s is most plausibly not running at all, so the next attempt is
 /// worth making soon; 3 s is the REST route's own pricing of that trade, kept identical so the two

@@ -97,7 +97,7 @@ inline constexpr std::size_t kMaxLiveRows = 20000;
 /// Set new fields BY NAME (designated initialisers or an assignment after
 /// construction), never positionally: a positional bool added after `columns` would
 /// silently bind to `rest_v1` (the hazard raised in review of #8122, which appended a
-/// positional `bool escaped_rows`). The `rest == {uptime, processes}` and `escaped == {hw_memory,
+/// positional `bool escaped_rows`). The `rest == {the eleven served kinds}` and `escaped == {hw_memory,
 /// hw_processors}` pins in test_live_model.cpp are the tripwires for such a mis-port.
 /// One test on a column of a generic row (columns are the kind's declared columns, 0-based).
 struct LiveFieldTest {
