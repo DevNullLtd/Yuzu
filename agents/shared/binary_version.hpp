@@ -173,7 +173,9 @@ enum class Kind { pe, elf, macho, other };
 inline void from_pe(const bh::PeVersionInfo& pe, BinaryVersionFacts& out) {
     if (pe.has_fixed) {
         out.version = declared({pe.file_version.begin(), pe.file_version.end()});
-        out.product_version = declared({pe.product_version.begin(), pe.product_version.end()});
+        // The product version is kept beside a declared file version only: a pe_strings row carries neither.
+        if (!out.version.empty())
+            out.product_version = declared({pe.product_version.begin(), pe.product_version.end()});
     }
     if (!pe.string_tables.empty())
         for (const auto& [key, value] : pe.string_tables.front().strings)

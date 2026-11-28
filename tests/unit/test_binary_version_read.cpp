@@ -290,7 +290,9 @@ TEST_CASE("real file: a directory, a reparse-point leaf and a junction ancestor 
     fs::create_symlink(fx.root / "real" / "pe.dll", fx.root / "leaf_link.dll", ec); // may need a privilege
     CHECK(read(fx.root / "real").facts.outcome == Outcome::not_regular);
     CHECK(read(fx.root / "junc" / "pe.dll").facts.outcome == Outcome::not_regular);
-    if (!ec)
+    if (ec)
+        WARN("symlink-leaf case skipped: the account cannot create a symbolic link");
+    else
         CHECK(read(fx.root / "leaf_link.dll").facts.outcome == Outcome::not_regular);
 }
 

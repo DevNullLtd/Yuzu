@@ -94,8 +94,9 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "constrained: names compare by Unicode normalisation and case folding whatever the volume's own "
          "rule, so a case-sensitive volume can over-match; folders protected by the system's privacy "
          "controls are permission-denied gaps; a search rooted at / reaches the data volume through its "
-         "firmlinks and reads partial; a version filter matches dylib versions only, and a product filter is "
-         "refused (product_unsupported); the verdict reads partial when any mount, directory or name was not "
+         "firmlinks and reads partial; a version filter matches the version a file declares (a Mach-O's dylib "
+         "current version, else its source version, or a PE's file version), and a product filter is refused "
+         "(product_unsupported); the verdict reads partial when any mount, directory or name was not "
          "searched"},
         /* .windows_leg = */
         {YUZU_SUPPORT_CONSTRAINED, 1,

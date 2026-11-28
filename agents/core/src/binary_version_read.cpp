@@ -5,6 +5,8 @@
 
 #include "win_bounded_run.hpp"
 
+#include <yuzu/agent/confined_fs_rules.hpp>
+
 #include <binary_version.hpp>
 
 #include <algorithm>
@@ -47,13 +49,8 @@ using Clock = std::chrono::steady_clock;
 // Process-wide: one read in flight. Never destroyed, so an abandoned worker's release is safe.
 SingleFlightSlot& g_slot = win::detail::new_slot();
 
-/// Deepest path a request may name, and the one rule for a plain path component.
+/// Deepest path a request may name. Every component passes confined_fs::is_invalid_component.
 constexpr std::size_t kMaxComponents = 128;
-
-[[nodiscard]] bool plain_component(std::string_view c) noexcept {
-    return !c.empty() && c != "." && c != ".." && c.find('/') == std::string_view::npos &&
-           c.find('\0') == std::string_view::npos;
-}
 
 [[nodiscard]] bv::BinaryVersionFacts outcome_only(bv::Outcome o) {
     bv::BinaryVersionFacts f;
@@ -103,7 +100,7 @@ private:
     for (std::size_t at = 1; at <= path.size();) {
         const std::size_t slash = std::min(path.find('/', at), path.size());
         std::string part = path.substr(at, slash - at);
-        if (!plain_component(part) || parts.size() == kMaxComponents)
+        if (confined_fs::is_invalid_component(part, false) || parts.size() == kMaxComponents)
             return std::nullopt;
         parts.push_back(std::move(part));
         at = slash + 1;
@@ -244,11 +241,6 @@ constexpr std::uint32_t kErrorCloudProviderNotRunning = 362;
     return std::ranges::all_of(r.substr(kPrefix.size(), 36), [](char c) { return is_hex(c) || c == '-'; });
 }
 
-/// One plain component (confined_fs checks each name again before any open, and refuses a backslash).
-[[nodiscard]] bool plain_name(std::string_view n) noexcept {
-    return plain_component(n) && n.find('\\') == std::string_view::npos;
-}
-
 [[nodiscard]] bv::Outcome outcome_of(cfs::Reason reason, int os_error, std::uint32_t reparse_tag) noexcept {
     switch (reason) {
     case cfs::Reason::ReparseRejected:
@@ -329,8 +321,10 @@ struct Stamp {
 }
 
 [[nodiscard]] bv::BinaryVersionFacts read_os(const BinaryVersionRequest& req, Clock::time_point until) {
-    if (!plain_root(req.volume_root) || req.components.size() > kMaxComponents || !plain_name(req.leaf) ||
-        !std::ranges::all_of(req.components, [](const std::string& c) { return plain_name(c); }))
+    if (!plain_root(req.volume_root) || req.components.size() > kMaxComponents ||
+        cfs::is_invalid_component(req.leaf, true) ||
+        std::ranges::any_of(req.components,
+                            [](const std::string& c) { return cfs::is_invalid_component(c, true); }))
         return outcome_only(bv::Outcome::absent);
 
     // The volume root, then every directory parent-handle-relative with the populated-cloud policy: a hop that

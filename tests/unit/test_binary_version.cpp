@@ -107,6 +107,20 @@ TEST_CASE("binary_version: a fixed block of 0.0.0.0 declares no version but keep
     CHECK(f.product_name == "Yuzu Fixture");
 }
 
+TEST_CASE("binary_version: a PE with a product version but no file version reports neither version",
+          "[binary_version]") {
+    std::string bytes = bhtest::load_fixture("pe_version.bin");
+    const PeRoot root = pe_root(bytes);
+    for (const std::size_t field : {8u, 12u}) // the file version words only: the product version stays 5.6.7.8
+        put_le(bytes, root.fixed() + field, 0, 4);
+    const auto f = extract(bytes);
+    CHECK(f.outcome == Outcome::ok);
+    CHECK(f.source == VersionSource::pe_strings);
+    CHECK(f.version.empty());
+    CHECK(f.product_version.empty());
+    CHECK(f.product_name == "Yuzu Fixture");
+}
+
 TEST_CASE("binary_version: a PE with no version resource is ok and declares neither", "[binary_version]") {
     std::string pe(184, '\0'); // MZ, e_lfanew 0x40, "PE\0\0", an optional header with no data directories
     pe[0] = 'M';

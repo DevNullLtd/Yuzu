@@ -417,12 +417,11 @@ TEST_CASE("file_search plugin (Windows): a missing or malformed root answers one
     check({"C:\\", "ab", "", ""}, "pattern_too_few_literals", "-|seq=0|q=-|");
     check({"C:\\", "yuzu-fs-control-*.bin", "everything", ""}, "bad_kinds", "-|seq=0|q=-|");
     // A filter outside its grammar, or with kinds other than files, is refused the same way, before any slice.
-    check({"/", "yuzu-fs-control-*.bin", "", "", "1.x", ""}, "bad_version", "-|seq=0|q=-|");
-    check({"/", "yuzu-fs-control-*.bin", "", "", "", std::string("a\tb")}, "bad_product", "-|seq=0|q=-|");
-    check({"/", "yuzu-fs-control-*.bin", "directories", "", ">=1", ""}, "filter_kinds", "-|seq=0|q=-|");
-    check({"/", "yuzu-fs-control-*.bin", "both", "", "", "Windows"}, "filter_kinds", "-|seq=0|q=-|");
-    // Linux and macOS cannot answer a product filter: a clear refusal, never a silent no-match.
-    check({"/", "yuzu-fs-control-*.bin", "", "", "", "Windows"}, "product_unsupported", "-|seq=0|q=-|");
+    // Windows answers a product filter, so there is no product_unsupported here.
+    check({"C:\\", "yuzu-fs-control-*.bin", "", "", "1.x", ""}, "bad_version", "-|seq=0|q=-|");
+    check({"C:\\", "yuzu-fs-control-*.bin", "", "", "", std::string("a\tb")}, "bad_product", "-|seq=0|q=-|");
+    check({"C:\\", "yuzu-fs-control-*.bin", "directories", "", ">=1", ""}, "filter_kinds", "-|seq=0|q=-|");
+    check({"C:\\", "yuzu-fs-control-*.bin", "both", "", "", "Windows"}, "filter_kinds", "-|seq=0|q=-|");
     // A forged cursor is refused by the driver, before the mount table is read: the root need not exist.
     check({"C:\\does\\not\\exist", "yuzu-fs-control-*.bin", "", "fsv1.0.0000000000000000.0000000000000000.forged"},
           "bad_cursor", std::string{kSemantics} + "|seq=0|q=");
@@ -575,6 +574,56 @@ TEST_CASE("file_search plugin (Windows): one real search over a fixture finds th
     }
 }
 
+TEST_CASE("file_search plugin (Windows): a version filter over a fixture reports the header that declares it, and only that",
+          "[file_search][file_search_dispatcher][file_search_real]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    yuzu::agent::StandalonePluginContext pctx("file_search", {});
+    REQUIRE(plugin->descriptor->init(pctx.get()) == 0);
+    yuzu::test::ScopeExit shutdown_on_exit{[&] { plugin->descriptor->shutdown(pctx.get()); }};
+
+    Fixture fx{"yuzu_test_fs_disp_"};
+    const std::string salt = fx.root.filename().string();
+    const std::string stem = "yuzu-fs-ver-" + salt + "-";
+    // The committed PE capture, copied: 1.2.3.4. A text file beside it declares nothing.
+    write_file(fx.root / (stem + "pe.bin"), bhtest::load_fixture("pe_version.bin"));
+    write_file(fx.root / (stem + "text.bin"), "not a binary");
+
+    const Search hit = search_all(plugin->descriptor, {fx.root.string(), stem + "*.bin", "", "", "=1.2", ""});
+    REQUIRE_FALSE(hit.slices.empty());
+    const bool searched = fixture_was_searched(hit);
+    require_searched_when_searchable(fx.root, hit, searched);
+    CHECK(hit.last().rc == 0);
+    if (!searched) {
+        CHECK(std::ranges::none_of(hit.rows, [](const std::string& r) { return starts(r, "match|"); }));
+        return;
+    }
+    CHECK(found_paths(hit) == std::vector<std::string>{label_of(fx.root) + "/" + stem + "pe.bin"}); // the text declares nothing
+    const auto match = std::ranges::find_if(hit.rows, [](const std::string& r) { return starts(r, "match|"); });
+    REQUIRE(match != hit.rows.end());
+    const auto m = split(*match);
+    const auto ver = std::ranges::find_if(hit.rows, [&](const std::string& r) { return starts(r, "version|" + m[3] + "|"); });
+    REQUIRE(ver != hit.rows.end());
+    const auto v = split(*ver);
+    REQUIRE(v.size() == 7);
+    CHECK(v[2] == "pe_fixed");
+    CHECK(v[3] == "1.2.3.4");
+    CHECK(v[5] == "Yuzu Fixture");
+    CHECK(v[6] == "signature=not_checked");
+    CHECK(std::ranges::count_if(hit.rows, [](const std::string& r) { return starts(r, "version|"); }) == 1);
+    CHECK(std::ranges::none_of(hit.rows, [](const std::string& r) { return starts(r, "gap|"); }));
+    CHECK(std::ranges::any_of(hit.rows, [](const std::string& r) { return starts(r, "coverage|complete|"); }));
+
+    // a filter nothing declares: no match, no gap, and coverage still complete
+    const Search miss = search_all(plugin->descriptor, {fx.root.string(), stem + "*.bin", "", "", ">=9.9", ""});
+    CHECK(found_paths(miss).empty());
+    CHECK(std::ranges::none_of(miss.rows, [](const std::string& r) { return starts(r, "version|") || starts(r, "gap|"); }));
+    CHECK(std::ranges::any_of(miss.rows, [](const std::string& r) { return starts(r, "coverage|complete|"); }));
+}
+
 TEST_CASE("file_search plugin (Windows): init pins the module, so it stays mapped after the handle that loaded it is released",
           "[file_search][file_search_dispatcher][file_search_pin]") {
     const fs::path path = find_plugin();
@@ -655,6 +704,13 @@ TEST_CASE("file_search plugin: a missing or malformed parameter answers one type
     check({"/", "", "", ""}, "missing_pattern", "-|seq=0|q=-|");
     check({"/", "ab", "", ""}, "pattern_too_few_literals", "-|seq=0|q=-|");
     check({"/", "yuzu-fs-control-*.bin", "everything", ""}, "bad_kinds", "-|seq=0|q=-|");
+    // A filter outside its grammar, or with kinds other than files, is refused the same way, before any slice.
+    check({"/", "yuzu-fs-control-*.bin", "", "", "1.x", ""}, "bad_version", "-|seq=0|q=-|");
+    check({"/", "yuzu-fs-control-*.bin", "", "", "", std::string("a\tb")}, "bad_product", "-|seq=0|q=-|");
+    check({"/", "yuzu-fs-control-*.bin", "directories", "", ">=1", ""}, "filter_kinds", "-|seq=0|q=-|");
+    // Linux and macOS cannot answer a product filter: a clear refusal, never a silent no-match (it is judged
+    // before the kinds, so a product filter with kinds=both answers product_unsupported here, not filter_kinds).
+    check({"/", "yuzu-fs-control-*.bin", "", "", "", "Windows"}, "product_unsupported", "-|seq=0|q=-|");
     // A forged cursor is refused by the driver, before the mount table is read: the root need not exist.
     check({"/does/not/exist", "yuzu-fs-control-*.bin", "", "fsv1.0.0000000000000000.0000000000000000.forged"},
           "bad_cursor", std::string{kSemantics} + "|seq=0|q=");
