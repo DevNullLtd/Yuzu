@@ -8681,6 +8681,8 @@ TEST_CASE("MCP #5718: push_guardian_rules refuses a full_sync push that would se
         CHECK_FALSE(body["error"]["data"]["remediation"].get<std::string>().empty());
         CHECK(body["error"]["data"]["remediation"].get<std::string>().find("structured spec") !=
               std::string::npos);
+        CHECK(body["error"]["data"]["remediation"].get<std::string>().find(
+                  "spark and assertion types must be ones the agent knows") != std::string::npos);
         CHECK(fan_out_calls == 0);
         CHECK(push_rows() == std::vector<std::string>{"guaranteed_state.push|denied"});
         REQUIRE(ts.audit_details.size() == 1);
@@ -9609,13 +9611,13 @@ TEST_CASE("MCP #5718: push_guardian_rules advertises emit_verdicts in both schem
     CHECK(in_props["acknowledge_empty_rule_set"]["description"].get<std::string>().find(
               "structured spec") != std::string::npos);
     // #5718: the property text names the causes, including the two that are SENT but arm nothing
-    // (no structured spec, an unrecognised spark type), so an operator can tell them from "nothing
+    // (no structured spec, an unrecognised spark or assertion type), so an operator can tell them from "nothing
     // deployed"; the tool description's byte budget is untouched.
     {
         const auto ack_text = in_props["acknowledge_empty_rule_set"]["description"].get<std::string>();
         for (const char* cause : {"no rule row", "no deployed Baseline", "malformed snapshot",
                                   "every member disabled", "nested too deeply",
-                                  "unrecognised spark type", "arms nothing", "members"}) {
+                                  "unrecognised spark or assertion type", "arms nothing", "members"}) {
             INFO(cause);
             CHECK(ack_text.find(cause) != std::string::npos);
         }

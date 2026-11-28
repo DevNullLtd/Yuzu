@@ -2828,6 +2828,8 @@ TEST_CASE("REST gs.push: a full_sync push that would send no enabled deployed ru
         // The cure for a member that carries no structured spec is named, not only a re-deploy.
         CHECK(j["error"]["remediation"].get<std::string>().find("structured spec") !=
               std::string::npos);
+        CHECK(j["error"]["remediation"].get<std::string>().find(
+                  "spark and assertion types must be ones the agent knows") != std::string::npos);
         CHECK(res->body.find("push_id") == std::string::npos);
         CHECK(h.guardian_push_calls == 0);
         REQUIRE(h.audit_log.size() == 1);

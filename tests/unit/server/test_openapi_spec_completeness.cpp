@@ -463,7 +463,7 @@ TEST_CASE("openapi_spec_json(): POST /guaranteed-state/push documents emit_verdi
             req_props["acknowledge_empty_rule_set"]["description"].get<std::string>();
         for (const char* cause : {"no rule row", "no deployed Baseline", "malformed Baseline snapshot",
                                   "every member disabled", "nested too deeply",
-                                  "unrecognised spark type", "arms nothing on an agent", "members"}) {
+                                  "unrecognised spark or assertion type", "arms nothing on an agent", "members"}) {
             INFO(cause);
             CHECK(ack_text.find(cause) != std::string::npos);
         }
@@ -474,7 +474,7 @@ TEST_CASE("openapi_spec_json(): POST /guaranteed-state/push documents emit_verdi
     CHECK(r400.find("acknowledge_empty_rule_set") != std::string::npos);
     CHECK(r400.find("member of a deployed Baseline") != std::string::npos);
     CHECK(r400.find("structured spec") != std::string::npos);
-    CHECK(r400.find("recognised spark type") != std::string::npos);
+    CHECK(r400.find("recognised spark and assertion types") != std::string::npos);
 
     const json& data =
         op["responses"]["202"]["content"]["application/json"]["schema"]["properties"]["data"];
