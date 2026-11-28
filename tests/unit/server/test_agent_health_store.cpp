@@ -856,7 +856,7 @@ TEST_CASE("REAL AgentHealthStore: a garbage spark_disabled value pages on neithe
     // Governance Gate-4 UP-3. spark_running parses NotRunning (strict "0"), but the DISABLED
     // vs FAILED discriminator used to be a bare `spark_disabled == "1" ? disabled : failed`,
     // so an opted-out agent whose forked build emits `spark_disabled="01"`/`"true"` was bucketed
-    // FAILED — the ONE gauge with an active alert. parse_spark_disabled now treats any non-
+    // FAILED, the gauge YuzuSparkBootFailed alerts on. parse_spark_disabled now treats any non-
     // conforming discriminator as Unknown → NEITHER bucket. Driven through the SHIPPED store.
     yuzu::server::detail::AgentHealthStore store;
     yuzu::MetricsRegistry metrics;

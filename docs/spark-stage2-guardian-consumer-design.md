@@ -1863,7 +1863,13 @@ consumer of `inert` needs and two further recorded limits.
    requirement above: they are severity warning, not paging; their threshold and hold are not
    tuned on fleet data; and they cover neither Service nor another operating system. Their
    limits are in `docs/user-manual/guaranteed-state.md` ("Diagnosing an inert File worker or
-   Registry sweeper (Windows)").
+   Registry sweeper (Windows)"). Whether the shipped alerts satisfy the flip precondition is
+   not decided here. Issue #2084 also asked for the comparison to apply only while
+   `yuzu_fleet_spark_unsupported{os,mechanism}` is above zero. That condition is not
+   implemented: rules are classified unsupported only when an agent has `prefer_spark` enabled,
+   which no production agent does, so a rule carrying the condition could not fire; and a
+   runtime-degraded File worker or Registry sweeper lands no rule there (#4685), so the
+   condition would hide those episodes.
 
 **R5.7 as implemented (rung 9c PR-6 item 2, 2026-09-19)**: the re-measurement this section
 calls for is built and run. T2 is a new runtime-side log line at the LAST statement of

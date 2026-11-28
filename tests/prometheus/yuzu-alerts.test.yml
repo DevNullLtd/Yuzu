@@ -8523,42 +8523,45 @@ tests:
   # listed are for the mutation applied to BOTH rules; every mutation with a red case here was
   # also red with only the File rule mutated and with only the Registry rule mutated:
   #   `> 0` -> `>= 0`                 -> SM2 SM3 SM4a SM4b SM5 SM6 SM6b SM8 SM13 SM15a SM15b SM16
-  #                                      SM18 SM19 SM20 SM21
+  #                                      SM18 SM19 SM20 SM21 SM23a SM23b
   #   `> 0` -> `== 1`                 -> SM7 SM8 SM12
   #   `for: 9m`                       -> SM1 SM3 SM4a SM4b SM7 SM8 SM9 SM9b SM9d SM9e SM10 SM10b
-  #                                      SM11 SM12 SM14a SM14b SM20 SM21 SM22
+  #                                      SM11 SM12 SM14a SM14b SM20 SM21 SM22 SM23a SM23b
   #   `for: 11m`                      -> SM1 SM3 SM4b SM7 SM8 SM9 SM9b SM9c SM9d SM9e SM10 SM10b
-  #                                      SM11 SM12 SM14a SM15a SM15b SM17 SM18 SM20 SM21 SM22
+  #                                      SM11 SM12 SM14a SM15a SM15b SM17 SM18 SM20 SM21 SM22 SM23a
+  #                                      SM23b
   #   `for:` removed                  -> SM1 SM3 SM4a SM4b SM7 SM8 SM9 SM9b SM9c SM9d SM9e SM10
-  #                                      SM10b SM11 SM12 SM14a SM14b SM19 SM20 SM21 SM22
+  #                                      SM10b SM11 SM12 SM14a SM14b SM19 SM20 SM21 SM22 SM23a
+  #                                      SM23b
   #   subquery window [4m:1m]         -> SM9c SM9e SM14a SM14c
   #   subquery window [6m:1m]         -> SM9d SM9e SM14a SM14b SM14c
-  #   subquery window [1m:1m]         -> SM9 SM9b SM9c SM9e SM14a SM14c
+  #   subquery window [1m:1m]         -> SM9 SM9b SM9c SM9e SM14a SM14c SM23a SM23b
   #   subquery step [5m:2m]           -> SM3 SM4b SM8 SM9c SM14c SM20 SM21
-  #   last_over_time -> max_over_time -> SM4a SM4b SM5 SM6 SM6b SM20 SM21
-  #   subquery removed (instant)      -> SM9 SM9b SM9c SM9e SM14a SM14c
-  #   max_over_time[5m] per operand,  -> SM3 SM4b SM6 SM6b SM8 SM10 SM20 SM21 SM22 (measured:
-  #   no subquery                        SM10 never fires; SM3 and SM8 fire at 25m, not 21m;
-  #                                      SM21 fires at 10m, not 18m, because it does bridge one
-  #                                      replica's failed scrape)
+  #   last_over_time -> max_over_time -> SM4a SM4b SM5 SM6 SM6b SM20 SM21 SM23a SM23b
+  #   subquery removed (instant)      -> SM9 SM9b SM9c SM9e SM14a SM14c SM23a SM23b
+  #   max_over_time[5m] per operand,  -> SM3 SM4b SM6 SM6b SM8 SM10 SM20 SM21 SM22 SM23a SM23b
+  #   no subquery                        (measured: SM10 never fires; SM3 and SM8 fire at
+  #                                      25m, not 21m; SM21 fires at 10m, not 18m, because it
+  #                                      does bridge one replica's failed scrape)
   #   `or` fallback removed           -> SM7 SM8 SM10b
   #   fallback `* 0` removed          -> SM7 SM8 SM10b
   #   `sum by (job, os)` removed      -> every case except SM14b
   #   -> `sum`, `sum by (os)`, or     -> SM1 SM3 SM4b SM5 SM6 SM6b SM7 SM8 SM9 SM9b SM9c SM9d SM9e
   #      `sum by (job, os, instance)`    SM10 SM10b SM11 SM12 SM14a SM14c SM15a SM15b SM17 SM18
-  #                                      SM20 SM21 SM22
+  #                                      SM20 SM21 SM22 SM23a SM23b
   #   all os="windows" removed        -> SM16
   #   mechanism selector swapped      -> SM15a SM15b
   #   mechanism selector removed      -> SM1 SM3 SM4b SM5 SM6 SM6b SM9 SM9b SM9c SM9d SM9e SM10
   #                                      SM11 SM12 SM14a SM14c SM15a SM15b SM17 SM18 SM20 SM21 SM22
+  #                                      SM23a SM23b
   #   static `mechanism` label gone   -> SM1 SM3 SM4b SM5 SM6 SM6b SM7 SM8 SM9 SM9b SM9c SM9d SM9e
   #                                      SM10 SM10b SM11 SM12 SM14a SM14c SM15a SM15b SM17 SM18
-  #                                      SM20 SM21 SM22
+  #                                      SM20 SM21 SM22 SM23a SM23b
   # NOT caught, and not expected to be: removing os="windows" from only ONE of the three selectors
   # (reporting left side, mechanisms, or fallback) leaves every case green, because the other
   # windows-only selectors drop the extra operating systems again through vector matching.
   # Must-fail-before: against the rules file as it stood before these rules (origin/dev
-  # 23c175e505) every case that expects a firing alert is RED (26); SM2, SM4a, SM13, SM14b, SM16
+  # 23c175e505) every case that expects a firing alert is RED (28); SM2, SM4a, SM13, SM14b, SM16
   # and SM19 expect silence only and pass vacuously there.
 
   # CASE SM1 -- a deficit present from the first evaluation fires after the 10 minute hold and not
@@ -9257,7 +9260,7 @@ tests:
         eval_time: 35m
         exp_samples: []
 
-  # CASE SM15a -- isolation: only the File count is short.
+  # CASE SM15a -- isolation (and the rendered annotations, verbatim): only the File count is short.
   - interval: 1m
     name: spark mechanism inert - file deficit raises only the file alert
     input_series:
@@ -9278,8 +9281,30 @@ tests:
         exp_samples:
           - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
             value: 1
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: YuzuSparkFileMechanismInert
+        exp_alerts:
+          - exp_labels: {job: yuzu, mechanism: file, os: windows, severity: warning}
+            exp_annotations:
+              summary: "SparkEngine file mechanism missing on some windows agents in job yuzu (last computed fleet count 1)"
+              description: >-
+                Check the windows agent logs for a File mechanism start failure, a failed registration, or a File
+                worker with three consecutive failed passes and none successful since. The alert names no endpoint;
+                the runbook lists the log lines. A start or registration failure is not retried: fix the cause, then
+                restart the agent. A File worker episode clears once a pass succeeds. Guardian does not enforce
+                through Spark in production (prefer_spark is off), so legacy detection is unaffected by this.
+                Meaning: in job yuzu, agents reporting SparkEngine running outnumber those listing the file
+                mechanism by 1, summed across core replicas, and the figure stayed above 0 across 10 minutes of
+                evaluations. That is not proof that any one endpoint was affected that long, and neither these
+                series nor yuzu_fleet_spark_unsupported can attribute the shortfall to a cause. A resolved alert is
+                not proof of a repair: a restart of the server, even with only one server, can reset the 10 minute
+                hold or resolve a firing alert, because agents report back one at a time; it fires again after the
+                hold once the affected agent reports, if it still lacks the mechanism. Windows only. The inputs are
+                agent-self-reported, hence a warning. Other limits are in the runbook.
+              runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/guaranteed-state.md#diagnosing-an-inert-file-worker-or-registry-sweeper-windows"
 
-  # CASE SM15b -- isolation: only the Registry count is short.
+  # CASE SM15b -- isolation (and the rendered annotations, verbatim): only the Registry count is short.
   - interval: 1m
     name: spark mechanism inert - registry deficit raises only the registry alert
     input_series:
@@ -9300,6 +9325,30 @@ tests:
         exp_samples:
           - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
             value: 1
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: YuzuSparkRegistryMechanismInert
+        exp_alerts:
+          - exp_labels: {job: yuzu, mechanism: registry, os: windows, severity: warning}
+            exp_annotations:
+              summary: "SparkEngine registry mechanism missing on some windows agents in job yuzu (last computed fleet count 1)"
+              description: >-
+                Check the windows agent logs for a Registry mechanism start failure, a failed registration, or a
+                Registry sweeper with three consecutive failed passes and none successful since. The alert names no
+                endpoint; the runbook lists the log lines. A start or registration failure is not retried: fix the
+                cause, then restart the agent. A Registry sweeper episode clears once a pass succeeds. Guardian does
+                not enforce through Spark in production (prefer_spark is off), so legacy detection is unaffected by
+                this. While the Registry sweeper is failing, each already armed watch can report at most one further
+                change until a sweep pass re-arms it. Meaning: in job yuzu, agents reporting SparkEngine running
+                outnumber those listing the registry mechanism by 1, summed across core replicas, and the figure
+                stayed above 0 across 10 minutes of evaluations. That is not proof that any one endpoint was
+                affected that long, and neither these series nor yuzu_fleet_spark_unsupported can attribute the
+                shortfall to a cause. A resolved alert is not proof of a repair: a restart of the server, even with
+                only one server, can reset the 10 minute hold or resolve a firing alert, because agents report back
+                one at a time; it fires again after the hold once the affected agent reports, if it still lacks the
+                mechanism. Windows only. The inputs are agent-self-reported, hence a warning. Other limits are in
+                the runbook.
+              runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/guaranteed-state.md#diagnosing-an-inert-file-worker-or-registry-sweeper-windows"
 
   # CASE SM16 -- cross OS: Windows healthy; Linux agents list only service and macOS agents list no
   # mechanism at all. Neither is a File or Registry deficit.
@@ -9503,6 +9552,98 @@ tests:
         exp_samples: []
       - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
         eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+
+  # CASE SM23a -- CHARACTERISATION of a limit: ONE server restarts while firing. Minute 15 has no
+  # series; the agents then report back one at a time, healthy ones first (4 of 4 at minute 16, 9 of
+  # 9 at minute 17, which compute 0 and resolve the alert), and the affected agent at minute 18. The
+  # alert is pending again from minute 18 and fires at minute 28.
+  - interval: 1m
+    name: spark mechanism inert - a single server restart resolves a firing alert (documented limit)
+    input_series:
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s1"}'
+        values: "10x14 stale 4 9 10x22"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="yuzu",instance="s1"}'
+        values: "9x14 stale 4 9 9x22"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry",job="yuzu",instance="s1"}'
+        values: "9x14 stale 4 9 9x22"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 14m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 15m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 16m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 17m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 18m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="pending"}'
+        eval_time: 18m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="pending", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="pending", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 27m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 28m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+
+  # CASE SM23b -- CHARACTERISATION of a limit: the same restart during the hold (no series at
+  # minute 7, healthy agents back at minutes 8 and 9, the affected one at minute 10). The hold
+  # restarts: quiet at minute 10, when it would otherwise have fired, and firing at minute 20.
+  - interval: 1m
+    name: spark mechanism inert - a single server restart resets the hold (documented limit)
+    input_series:
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s1"}'
+        values: "10x6 stale 4 9 10x30"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="yuzu",instance="s1"}'
+        values: "9x6 stale 4 9 9x30"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry",job="yuzu",instance="s1"}'
+        values: "9x6 stale 4 9 9x30"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="pending"}'
+        eval_time: 7m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="pending", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="pending", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="pending"}'
+        eval_time: 8m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 19m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 20m
         exp_samples:
           - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
             value: 1

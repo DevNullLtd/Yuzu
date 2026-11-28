@@ -3353,8 +3353,10 @@ public:
         // the fleet sum is not implementable server-side (it needs per-agent deltas and
         // a server-owned counter, #2083) — so their alert templates ship COMMENTED OUT
         // until rung 2 (see the spark preamble in docs/prometheus/yuzu-alerts.yml). The
-        // exception is yuzu_fleet_spark_failed: a STATE gauge recomputed and cleared
-        // every sweep, live-actionable at rung 1 — its `> 0 for: 30m` rule ships ACTIVE.
+        // exceptions are STATE gauges recomputed and cleared every sweep, live-actionable
+        // at rung 1, whose rules ship ACTIVE: yuzu_fleet_spark_failed (`> 0 for: 30m`), and
+        // yuzu_fleet_spark_mechanisms read against yuzu_fleet_spark_reporting (#2084, the
+        // Windows File and Registry mechanism alerts).
         metrics_.describe("yuzu_fleet_spark_reporting",
                           "Agents (per `os`) whose latest heartbeat reported the SparkEngine "
                           "running (spark_running=1) - the denominator for all spark telemetry",

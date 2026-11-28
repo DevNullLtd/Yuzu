@@ -11,13 +11,13 @@ A statement elsewhere on this page that a rollback, a mixed fleet or an in-place
 
 Running `dev` between releases? Some entries below describe changes on `dev` that are not in a release yet. For what a `git pull` of `dev` changed, run the repository script `python3 scripts/whats-new.py` (`--versions` for the version bumps, rebuild notes and Docker image bumps); see `changelog.d/README.md`.
 
-## Behaviour change: two new alerts for the Spark File and Registry mechanisms on Windows (#2084)
+## New: two alerts for the Spark File and Registry mechanisms on Windows (#2084)
 
 This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build, and this page is not a procedure for a rolling or mixed-version upgrade.
 
 **What changed.** Additive: `docs/prometheus/yuzu-alerts.yml` gains the group `yuzu-fleet-spark-mechanism` with the alerts `YuzuSparkFileMechanismInert` and `YuzuSparkRegistryMechanismInert`, both severity warning. No metric, agent or server behaviour changes.
 
-**What to do.** To get the alerts, load `docs/prometheus/yuzu-alerts.yml` into your Prometheus and route `severity=warning` in Alertmanager; no compose file the project ships loads it.
+**What to do.** To get the alerts, load `docs/prometheus/yuzu-alerts.yml` into your Prometheus and route `severity=warning` in Alertmanager; no compose file the project ships loads it. Loading the file enables every active rule in it, not only these two.
 
 **What you may see.** A Windows agent that already reports the engine running without one of these mechanisms when you load the rules can raise the matching warning once the 10 minute hold has passed. What the alerts mean, what to do about them, and their limits are in [guaranteed-state.md](guaranteed-state.md#diagnosing-an-inert-file-worker-or-registry-sweeper-windows).
 
