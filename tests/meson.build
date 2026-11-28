@@ -340,6 +340,7 @@ agent_test_exe = executable(
     'unit/test_spark_key_rule_index.cpp',
     'unit/test_spark_mechanism.cpp',
     'unit/test_guardian_spark_bridge.cpp',
+    'unit/test_guardian_spark_pairs_crosscheck.cpp', # #5718: kKnownGuardPairs (server/core/src/guardian_spark_pairs.hpp) == the pairs the agent's Spark-bridge parser accepts
     'unit/test_guardian_spark_backend.cpp',
     'unit/test_guardian_emit_decider.cpp',
     'unit/test_guardian_rule_eval.cpp',

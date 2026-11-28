@@ -19343,10 +19343,13 @@ void RestApiV1::register_routes(
                             res, guardian::kPushEmptyRuleSetRefusal,
                             {.remediation =
                                  "restore or re-deploy the rules, give them a structured spec (a "
-                                 "spark and an assertion, each with a type; the spark and assertion "
-                                 "types must be ones the server publishes, with the assertion "
-                                 "matching its spark: GET /api/v1/guaranteed-state/schemas lists "
-                                 "them), or resend with "
+                                 "spark and an assertion, each with a type; both types must be "
+                                 "ones the server publishes, which GET "
+                                 "/api/v1/guaranteed-state/schemas lists, and the assertion must "
+                                 "belong to its spark: registry-change takes "
+                                 "registry-value-equals, file-change takes file-exists or "
+                                 "file-hash-equals, service-status-change takes service-running "
+                                 "or service-stopped), or resend with "
                                  "acknowledge_empty_rule_set: "
                                  "true if a push to an empty rule set is intended"}),
                         "application/json");

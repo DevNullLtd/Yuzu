@@ -25,6 +25,7 @@
 #include "dex_app_perf_model.hpp" // the app-perf read types (slice-2)
 #include "dispatch_denial.hpp"    // #7114: the chokepoint refusal the live stub can return
 #include "guaranteed_state_store.hpp"
+#include "guardian_push_builder.hpp" // kKnownGuardPairs: the refusal remediation names every pair
 #include "management_group_store.hpp"
 #include "mfa_step_up.hpp"
 #include "oidc_provider.hpp"
@@ -2828,10 +2829,20 @@ TEST_CASE("REST gs.push: a full_sync push that would send no enabled deployed ru
         // The cure for a member that carries no structured spec is named, not only a re-deploy.
         CHECK(j["error"]["remediation"].get<std::string>().find("structured spec") !=
               std::string::npos);
-        CHECK(j["error"]["remediation"].get<std::string>().find(
-                  "spark and assertion types must be ones the server publishes, with the "
-                  "assertion matching its spark: GET /api/v1/guaranteed-state/schemas lists "
-                  "them") != std::string::npos);
+        // The pairing is stated in the text itself (the schema catalog lists types only and
+        // records no pairing), and every pair in kKnownGuardPairs is named.
+        const auto remediation = j["error"]["remediation"].get<std::string>();
+        CHECK(remediation.find(
+                  "both types must be ones the server publishes, which GET "
+                  "/api/v1/guaranteed-state/schemas lists, and the assertion must belong to its "
+                  "spark: registry-change takes registry-value-equals, file-change takes "
+                  "file-exists or file-hash-equals, service-status-change takes service-running "
+                  "or service-stopped)") != std::string::npos);
+        for (const auto& pair : yuzu::server::guardian::kKnownGuardPairs) {
+            INFO(pair.spark_type << " + " << pair.assertion_type);
+            CHECK(remediation.find(pair.spark_type) != std::string::npos);
+            CHECK(remediation.find(pair.assertion_type) != std::string::npos);
+        }
         CHECK(res->body.find("push_id") == std::string::npos);
         CHECK(h.guardian_push_calls == 0);
         REQUIRE(h.audit_log.size() == 1);

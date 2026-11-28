@@ -29,6 +29,7 @@
 #include "agent_registry.hpp"
 #include "device_routes.hpp" // #2240: device_agent_row_json, the REST builder the MCP rows mirror
 #include "guardian_backend_fleet_tags.hpp" // #2240: the closed token table the device schema enums mirror
+#include "guardian_push_builder.hpp" // kKnownGuardPairs: the refusal remediation names every pair
 #include "analytics_event_store.hpp" // real-AuthRoutes integration test (C1)
 #include "api_token_store.hpp"
 #include "command_capability.hpp" // #3685: CommandCapability / ClassificationError for classify_fn_for_test
@@ -8681,10 +8682,20 @@ TEST_CASE("MCP #5718: push_guardian_rules refuses a full_sync push that would se
         CHECK_FALSE(body["error"]["data"]["remediation"].get<std::string>().empty());
         CHECK(body["error"]["data"]["remediation"].get<std::string>().find("structured spec") !=
               std::string::npos);
-        CHECK(body["error"]["data"]["remediation"].get<std::string>().find(
-                  "spark and assertion types must be ones the server publishes, with the "
-                  "assertion matching its spark: get_guardian_schemas lists them") !=
+        // The pairing is stated in the text itself (the schema catalog lists types only and
+        // records no pairing), and every pair in kKnownGuardPairs is named.
+        const auto remediation = body["error"]["data"]["remediation"].get<std::string>();
+        CHECK(remediation.find(
+                  "both types must be ones the server publishes, which get_guardian_schemas "
+                  "lists, and the assertion must belong to its spark: registry-change takes "
+                  "registry-value-equals, file-change takes file-exists or file-hash-equals, "
+                  "service-status-change takes service-running or service-stopped)") !=
               std::string::npos);
+        for (const auto& pair : yuzu::server::guardian::kKnownGuardPairs) {
+            INFO(pair.spark_type << " + " << pair.assertion_type);
+            CHECK(remediation.find(pair.spark_type) != std::string::npos);
+            CHECK(remediation.find(pair.assertion_type) != std::string::npos);
+        }
         CHECK(fan_out_calls == 0);
         CHECK(push_rows() == std::vector<std::string>{"guaranteed_state.push|denied"});
         REQUIRE(ts.audit_details.size() == 1);
