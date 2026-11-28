@@ -1,0 +1,379 @@
+# User sessions: how Yuzu reaches the person at the keyboard
+
+A plain-English overview for operators, support staff and product owners. It says what the
+user-session bridge does, what the person at the device sees, what is stored and who can read it,
+what is proven and what is not yet, and what to check when something does not work.
+
+This page is deliberately short on detail. The engineering guide,
+[`user-session-bridge.md`](user-session-bridge.md), holds the exact rules, the wire details and the
+review checklist for plugin authors. Where this page and the guide differ on a detail, the guide and
+the code win.
+
+Status: written for the Windows leg as first built (November 2026). macOS and Linux have no bridge
+backend yet (section 9).
+
+## 1. What it is
+
+- The user-session bridge lets Yuzu show something to the person signed in at a device and collect
+  what they answer.
+- It does this by starting a small helper program inside that person's own session, only when there
+  is something to show, and by treating everything the helper sends back as untrusted.
+- Today one plugin uses it, `interaction` (notifications, message boxes, input prompts and surveys),
+  and only on Windows.
+
+## 2. Why it exists
+
+- The Yuzu agent (the agent daemon: the background program on every managed device) runs as a system
+  service. Windows keeps services apart from people's desktops, in a space of their own with no
+  screen. A service cannot put a window in front of a person.
+- Borrowing the person's identity to get round that would let the agent act as that user. Yuzu does
+  not do this: the agent never holds a user's sign-in token and never runs a command as a user.
+- So the agent asks Windows to start a helper inside the person's own session, as that person. The
+  helper draws the form and hands the answer back.
+- The same idea is planned for macOS and Linux, each with its own way of starting the helper.
+
+## 3. The parts
+
+```
+  Operator (browser, REST API, automation, AI colleague)
+        |  "send this survey to these devices"
+        v
+  +---------------------------+
+  | Yuzu server               |   checks who may send, sends the command,
+  | permissions, approvals    |   stores what comes back
+  +---------------------------+
+        |  secure gRPC connection
+        v
+  +--------------------------------------------------------------+
+  | One Windows device                                           |
+  |                                                              |
+  |  +------------------------+     +-------------------------+  |
+  |  | Yuzu agent (service)   |     | The person's own        |  |
+  |  | no screen, no user     |     | Windows session         |  |
+  |  |  - decides who to ask  |pipe |   Yuzu session helper   |  |
+  |  |  - keeps survey records|<--->|   draws the form,       |  |
+  |  |  - writes who answered |     |   returns the answer    |  |
+  |  +------------------------+     +-------------------------+  |
+  |        |  asks Task Scheduler           ^                    |
+  |        +--------- to start it ----------+                    |
+  +--------------------------------------------------------------+
+```
+
+| Part | What it is |
+|---|---|
+| Server | Checks the sender's rights, sends the command to each device, stores the results, serves them to anyone allowed to read them. |
+| Agent service | Runs all the time. Decides who to ask, keeps the survey records in its own local store, adds the "who answered" rows. |
+| Scheduled task `YuzuSessionHelper` | Registered by the installer. Has no schedule; Windows runs it only when the agent asks, for one session at a time. |
+| Helper program `yuzu-session-helper.exe` | Installed next to the agent. Runs as the signed-in person. Draws the form, returns the answer, leaves when idle. |
+| Private pipe | A one-off connection between the agent and one helper. Only the agent and that one person's account can use it. |
+
+## 4. What happens, step by step
+
+### 4.1 Ask now (a notification, message box, input prompt, or a survey with no answer window)
+
+1. An operator sends the action to a device, a group or the whole fleet. The server checks the
+   sender has `Infrastructure` Write and that an administrator sent it or an approval exists, then
+   sends the command to each device.
+2. On the device the agent sees that this action must run in a person's session, so it does not run
+   it itself.
+3. The agent asks Windows who is signed in. Every active signed-in person is a target, or only the
+   account the operator named (`session_user`, written `DOMAIN\name`). Disconnected sessions are not
+   asked.
+4. For each target the agent opens a private pipe and asks Task Scheduler to start the helper in that
+   person's session. It accepts the helper only if it connects from that same session.
+5. The agent sends the request. The helper shows the form on the person's desktop.
+6. The person answers, closes the form, or leaves it until it times out. The helper sends back text
+   rows.
+7. The agent puts `user|` (who) and `session|` (which session) rows in front of the helper's rows
+   itself and returns the result to the server.
+8. The helper stays for up to 60 seconds in case more work arrives, then leaves.
+
+- One time limit covers all of it: 30 seconds for a notification, 300 for a message box, 150 for an
+  input prompt, 630 for a survey. If a step runs out of time before the helper is ready, that person
+  is reported `status|not_reachable`.
+- Nobody signed in, or no task, gives `status|not_reachable` with a reason (section 10).
+- If some people were reached and some were not, the result is marked partial. It never looks
+  complete when it is not.
+
+### 4.2 Answer later (a survey with an answer window)
+
+The operator adds `answer_window_minutes`, from 1 minute to 24 hours (1440).
+
+1. The agent decides who to ask once, at that moment: every person signed in now, or the one named
+   account (even if it is signed out). It writes a survey record to its local store.
+2. It replies at once with `status|pending`, a survey id (`stream_id`), the end time (`expires_at`)
+   and one `user|` row per person it will ask. The command is finished; the survey carries on in the
+   background.
+3. The agent shows the form to each person in their own session and keeps asking, as described in the
+   table below, until the window ends.
+4. Each person ends in exactly one outcome:
+
+| Outcome | Meaning |
+|---|---|
+| `answered` | They submitted. Their answers are stored. |
+| `declined` | They closed or cancelled the form. Final. |
+| `suppressed` | Do Not Disturb was on, or the form was invalid. Nothing was shown and nobody asks again. |
+| `cancelled` | The operator withdrew the survey while they were still pending. |
+| `expired` | Still pending when the window ended. Worked out when read, not stored. |
+
+5. The operator reads progress with `survey_result`, by survey id (one device) or by the command id of
+   the send (every device it went to, in one read). The survey as a whole is `pending`, `complete`
+   (everyone has a final outcome), `expired` or `cancelled`.
+6. The operator can withdraw it with `survey_cancel`, selected the same way.
+
+What happens when something interrupts it:
+
+| Event | What the person sees | What the agent does |
+|---|---|---|
+| Person closes the form | It goes and does not return | Records `declined`. |
+| Do Not Disturb is on | Nothing | Records `suppressed`. It does not ask again, even after Do Not Disturb is switched off. |
+| Person signs out with the form open | The form closes | Shows it again at their next sign-in if the window is still open. |
+| Helper crashes, is killed or leaves | The form disappears | Tries again after 5 seconds, then 15, 45, 135 and then every 5 minutes, until the window ends. |
+| Device restarts, or the agent restarts | The form is gone | Reads its records at start-up and asks again until the window ends. |
+| Person unlocks or signs in | The form reappears if still pending | Windows tells the agent a session changed; the agent also looks again every 5 minutes. |
+| Someone signs in after the send | Nothing | They are not asked. The audience is fixed when the survey is sent. |
+| Window ends | The form closes within seconds | Anyone unanswered reads `expired`. The record is kept 30 days. |
+| Operator cancels | The form closes within seconds | Pending people become `cancelled`. Answers already given are kept. A late answer is dropped. |
+
+"Within seconds" means the agent allows a form 10 seconds to close, then closes the helper's
+connection itself (section 6 says what is not yet confirmed on a real device).
+
+## 5. What the person sees
+
+| Action | What appears | Buttons | Stays up for at most |
+|---|---|---|---|
+| `notify` | A tray balloon near the clock. The person's own notification settings can hide it. | none | 5 seconds |
+| `message_box` | A window with a title and a message. | OK, or OK and Cancel, or Yes and No | 270 seconds |
+| `input` | A prompt with a text box, which can start filled in. | OK and Cancel | 120 seconds |
+| `survey` | A window of up to 20 questions: free text, a yes or no tick box, or one choice from a list of up to 32. | OK and Cancel | 600 seconds when asked now; the answer window when answer-later |
+
+How a form behaves:
+
+- It is one native Windows window in normal controls and system colours. It scales with the monitor
+  and re-lays itself out when the screen scaling changes. A form taller than the screen scrolls.
+- It stays on top of other windows but never takes the keyboard, so a keystroke meant for another
+  program cannot submit it. The taskbar button flashes three times.
+- It works from the keyboard alone: Tab to move, Space on a tick box, Enter for the default button,
+  Esc for Cancel.
+- Closing it (Cancel, Esc or the close box) means **declined**, not an error. A Yes and No message
+  box has no close box.
+- Left alone, an ask-now form closes at its time limit and reports
+  `status|unavailable|dialog timed out`. The time limit is shorter when the send itself had little
+  time left (the call's time left, less 5 seconds), and a form that would stay up under 2 seconds is
+  not shown.
+- Signing out closes it.
+- **Do Not Disturb** (`set_dnd`, optionally for a number of minutes) holds back `notify` and `survey`
+  on that device. A message box or an input prompt is still shown.
+- Limits: 20 questions per survey; 32 choices per question, each up to 255 characters; a text answer
+  up to 500 characters; an input answer up to 1,024. A form over a limit is refused with the limit
+  named and nothing is shown.
+
+## 6. What runs when
+
+- The agent service runs all the time, as it always has.
+- The helper is **never always-on**. No helper exists on a device until something needs one. It starts
+  on demand, one per target session, and stops after 60 seconds with no work or as soon as its
+  connection closes. A survey the helper was showing is held by the agent and shown again by a new
+  helper.
+- A helper waits for work with a single wait. It does not poll.
+- One helper handles at most 4 calls at once; a fifth answers `status|busy`.
+- Agent side: while a person is waiting to be asked, it looks at the sessions again when Windows
+  reports a session change and at least every 5 minutes. While survey records exist it runs a purge
+  pass once an hour.
+
+What is proven, and what is not yet:
+
+| Statement | Proven by | On a real device |
+|---|---|---|
+| The helper leaves after 60 seconds idle or when its connection closes | Design and unit tests with an in-memory connection | Not yet measured |
+| The helper has no periodic wake-ups | Design (one wait) | Not yet measured (the check is context switches over 60 seconds) |
+| **The helper stays at or under 10 MB of private memory**, idle and with a survey form on screen | It is the target, not a result | **Not yet measured on a real host** |
+| A form is on top, not focused, themed and keyboard-complete | Layout and answer rules unit-tested; the window itself is Windows code | Not yet exercised |
+| Several people signed in at once, sign-out and sign-in, a reboot with a survey open, other screen scalings | Unit tests only | Not yet exercised |
+| 500 surveys within 32 MiB are held, read and refused correctly | A unit test on the real store, in memory | Not applicable |
+| The time limits of the three bounded Windows calls (account lookup, starting the task, registering it) | Sized by rule (ADR-3008) from the worst healthy time over ten runs | Not yet measured |
+
+At the time of writing no real-device figure is recorded on this page. The real-device run for the
+pull request that introduced the bridge records its readings in that pull request. When a reading
+exists, copy it into this table and change its row.
+
+## 7. What is stored, where, and who may read it
+
+| Where | What | For how long |
+|---|---|---|
+| The device: the agent's local store (`kv_store.db`, in the agent's data directory) | For an answer-later survey: the survey as sent (title and questions), each person's account name and Windows account id, their outcome, their answers, and a delivery trail. | 30 days after the window ends, then deleted. |
+| The server: the response store | The rows an ask-now call or `survey_result` returned: answers and account names. | The response retention, 90 days by default (`--response-retention-days`). |
+
+- **Not kept anywhere else.** The answer of an ask-now call is not kept on the device. The agent's
+  duplicate-command store never holds an answer. The live output feed carries nothing for these
+  frames. Answers and account names are never logged above debug level, and never appear in metrics,
+  the heartbeat or the daily sync.
+- **The delivery trail** records, for each person, when the form was shown, shown again, and closed
+  and why (`answered`, `suppressed`, `declined`, `cancelled`, `retry`, `disconnect`, `window_end`).
+  It is written before a form is shown, so support can tell "never shown" from "shown and ignored".
+  A person's trail keeps at most 16 entries; past that the second entry is folded into a count, so
+  the first time a form was shown is always kept.
+- **Limits.** At most 16 surveys open at once, 500 kept and 32 MiB of records in all. A survey that
+  does not fit is **refused with the limit named**. Nothing unread is ever deleted to make room.
+- **Retention is a clock-guarded purge.** It deletes at most 16 surveys an hour, and holds back once
+  (with a logged warning) when the clock looks wrong. It cannot tell a permanently wrong clock from
+  a right one: a device clock set far ahead can still bring deletion forward, so read
+  `survey_result` before the answers matter. The agent's store file does not shrink after a purge;
+  freed space is reused.
+- Cancelling keeps the answers already collected until the 30 days are up.
+
+Who may do what:
+
+| To do this | You need | Notes |
+|---|---|---|
+| Send `notify`, `message_box`, `input`, `survey` or `set_dnd` | `Infrastructure` Write, as an administrator or with an approval | Can target a group or the whole fleet. |
+| Run `survey_result` | `Infrastructure` Read | Runs without approval, but see the next row. |
+| Read any `interaction` result, including every answer | A global `Forensics:Read` | Built in to `Administrator` and the read-only `ForensicsAnalyst` role. Without it you see nothing: no rows, no marker. Every read that returns rows is audited (`response.forensics.read`). |
+| Cancel a survey (`survey_cancel`) | `Infrastructure` Write | Medium risk. No approval step. It closes forms and deletes nothing. |
+
+- A sender without `Forensics:Read` can send a dialog but cannot read anything back. Because the
+  survey id is itself a result row, such a sender uses the command id of their own send to cancel.
+- The server's switch for `interaction.survey` stops **new** surveys being sent. It does not touch a
+  survey already on a device. Use `survey_cancel` for that, and leave it enabled when switching
+  `survey` off.
+
+## 8. Privacy and safety limits
+
+- **Answers and account names are personal data.** An answer is free text a person typed, and every
+  stored block names the account that gave it. Access is limited to `Forensics:Read` holders and
+  every read is audited.
+- **No impersonation.** The agent never takes on a user's identity, never holds their token, and
+  never runs a command as them. Nothing an operator sends names a program to run. The helper runs
+  only code from a plugin the agent has loaded and checked by its SHA-256 hash, and only for actions
+  that plugin has declared for this purpose.
+- **The wrong user or the wrong session is refused.** The pipe can be used only by the agent and the
+  one target account, and the agent accepts a connection only from the session it started the helper
+  for.
+- **A person who cannot be identified is never silently skipped.** If Windows shows someone signed in
+  but their account cannot be resolved, they are reported as not reachable (and stay pending in a
+  survey) rather than left out.
+- **Everything from the helper is treated as untrusted.** The agent limits sizes, decodes strictly,
+  strips control characters, enforces the limits again, and writes the `user|`, `session|`,
+  `stream_id`, `state`, `expires_at`, `gap` and `trail` rows itself. A helper row that uses one of
+  those names is dropped.
+- **Accepted risk: a program of the same user in the same session.** The checks prove which user and
+  which session are on the other end, not which program. A program already running as that person in
+  that session (a script, malware that has already got that far) could connect first, read the request
+  (for example a survey's questions) and send back a false answer. This is accepted: such a program
+  already acts as that person and could show the same windows. What bounds it is that the agent
+  stores the answer under the account and session **it** chose, and the program sees only that one
+  person's requests.
+- **A look-alike form is possible.** A program can draw a window that resembles a Yuzu form. The
+  bridge cannot prevent that.
+- **A person can say no.** Closing the form is a decline, and it is final for that survey.
+
+## 9. Status
+
+| Capability | Windows | macOS | Linux |
+|---|---|---|---|
+| The bridge itself (routing, helper, store) | Built | Planned, its own change | Planned, its own change |
+| Helper program and scheduled task | Built; the installer sets them up | Not built | Not built |
+| `notify` | Through the helper (balloon) | The older way; cannot reach a screen from a root service | The older way; needs a display the service often lacks |
+| `message_box`, `input`, `survey` (ask now) | Through the helper, native form | The older way, as above | The older way, as above |
+| Answer-later survey, `survey_result`, `survey_cancel` | Built | Planned | Planned |
+| `set_dnd` | Works | Works | Works |
+
+- **Built on Windows now:** the bridge and its helper, the native forms, answer-later surveys, result
+  and cancel, the installer step and `yuzu-agent --register-session-task` and
+  `--unregister-session-task` for a manual install.
+- **The same on macOS and Linux:** their dialogs work exactly as before. Their bridge backends are
+  planned, each in its own change.
+- **Plugins using the bridge now:** `interaction`. Other plugins are not built. ADR-3003 names the
+  macOS Wi-Fi scan and macOS location as possible users. The foreground-application usage plugin
+  needs a helper that stays running, which this on-demand design does not give, and needs its own
+  decision (#2744).
+- **Windows needs two things the installer puts there:** the task and `yuzu-session-helper.exe`. An
+  agent updated only by self-update has neither (#8934).
+
+## 10. If it does not work
+
+The usual symptom is `status|not_reachable`. The reason is a short provenance token on the result.
+Common ones:
+
+| Token | What it means | Check first |
+|---|---|---|
+| `bridge:no_session` | Nobody is signed in with an active session. | Is someone signed in? A disconnected session (a closed remote-desktop window, say) is not asked. |
+| `windows:session_task_missing` | The scheduled task is not registered. | Is task `YuzuSessionHelper` in Task Scheduler (`schtasks /Query /TN YuzuSessionHelper`)? If not, re-run the installer, or run `yuzu-agent.exe --register-session-task` as an administrator. Is `yuzu-session-helper.exe` next to `yuzu-agent.exe`? |
+| `windows:session_task_run_failed:...`, `windows:session_task:...`, `windows:helper_connect_timeout`, `windows:start_timeout`, `bridge:start_timeout` | Windows did not start the helper, or it did not connect in time. | The task and the helper file as above; whether the device was heavily loaded. |
+| `bridge:sid_unresolved`, `windows:no_user_sid` | Someone is signed in but their account could not be identified. | The account lookup can need a domain controller, so check the device can reach it; see #8787. |
+| `bridge:sessions_unavailable`, `bridge:list_timeout` | Windows did not give the list of sessions in time, or refused it. | The agent log. Under a low-privilege service account the list can be refused; the bridge then falls back to a registry record, and only when that record shows the whole list. |
+| `bridge:too_many_sessions` | More than 32 sessions are active. | Name one account with `session_user`. |
+| `windows:wrong_session`, `bridge:wrong_session`, `bridge:hello_refused` | The connecting helper was not the one expected, and was refused. | This is a safety refusal. Investigate if it repeats. |
+| `bridge:call_timeout`, `bridge:channel_closed`, `bridge:helper_idle_exit`, `bridge:busy`, `bridge:store_unavailable` | The helper was reached but the call did not finish. | Retry once. Do not retry in a loop: the form is shown to a person. |
+| `bridge:no_backend` | This operating system has no bridge backend. | Not expected today: no plugin asks for the bridge on macOS or Linux yet, so their dialogs never route here. |
+| `bridge:store_full` | A survey was refused: 16 open, 500 kept or 32 MiB. | Cancel or wait for old surveys; the refusal names the limit. |
+
+Other things you may see:
+
+- `status|unavailable|dialog timed out`: the form was shown and nobody answered in time. The helper
+  keeps serving.
+- `status|suppressed`: Do Not Disturb is on for that device.
+- Nothing comes back for a send that worked: the reader lacks `Forensics:Read` (section 7).
+- `state|not_found` with success from `survey_result`: that device holds no such survey, which is
+  normal in a fleet-wide read.
+
+Where to look:
+
+- **Agent log.** The bridge writes `session bridge:` lines (warnings and errors) to the agent log. A
+  Windows service agent logs to `yuzu-agent.log` under its data directory by default. Retrieve a tail
+  remotely with `device.agent_logging.get_log`. The helper has no log file of its own.
+- **Counter.** `yuzu_agent_session_bridge_events_total{event}` counts bridge events, but it is not
+  scrapable today, so the log is the practical source.
+- **Windows.** Task Scheduler for the task; Task Manager for `yuzu-session-helper.exe` (present only
+  while there is work, and for up to a minute after).
+
+Known gaps, each tracked:
+
+| Issue | Gap |
+|---|---|
+| #8934 | Windows agents updated only by self-update have no task or helper, so actions answer `not_reachable` with no explanation. |
+| #8935 | A standing collector (one that watches continuously) needs an operator enable and disable and kept agent state. Not built. |
+| #8936 | `interaction` results sit entirely behind the global `Forensics:Read`; there is no per-action or per-group read. |
+| #8937 | Forms ignore presentation mode, screen sharing and quiet hours. Only Do Not Disturb holds one back. |
+| #8938 | Titles, messages, questions and choices still pass through a command-line cleaner, so quotes and most other punctuation, and as the code stands any text that is not plain English letters, appear as underscores. |
+| #8787 | Under a virtual service account the session list is refused, so the `users` plugin and the Echo user source report nobody signed in. The bridge has its own fallback. |
+| #8730 | The Linux dialog legs are declared supported but the service has no display session to reach. |
+
+## 11. Glossary
+
+| Term | Meaning |
+|---|---|
+| Agent (agent daemon) | The Yuzu background program on each managed device. |
+| Session | One signed-in person's desktop on a Windows device. Two people signed in at once are in two sessions. |
+| Service | A program Windows runs in the background with no desktop. The agent is one. |
+| Helper | `yuzu-session-helper.exe`: a small program the agent starts inside a person's session to show a form. |
+| Scheduled task | A Windows Task Scheduler entry. `YuzuSessionHelper` has no schedule; the agent runs it on demand. |
+| Pipe | A private connection between two programs on one device. |
+| Plugin | A module the agent loads to do one kind of work. `interaction` is the one that shows forms. |
+| Session action | A plugin action that must run in a person's session. A plugin declares it; the agent never runs it in its own process. |
+| Survey, answer window | A survey with `answer_window_minutes` is asked again until the window ends. |
+| Stream, `stream_id` | The agent's name for an answer-later survey and its handle. |
+| `Forensics:Read` | The right needed to read stored `interaction` results. |
+| Do Not Disturb | A per-device flag (`set_dnd`) that holds back notifications and surveys. |
+| Provenance | A short token on a result that says why it is partial, for example `bridge:no_session`. |
+| SID | The unique id Windows gives an account. |
+| Declined, suppressed, cancelled, expired | Survey outcomes, section 4.2. |
+
+## 12. Where to read more
+
+- Engineering guide, with the rules, limits and a review checklist: [`user-session-bridge.md`](user-session-bridge.md)
+- Decision records: [`adr/3003-user-session-helper.md`](adr/3003-user-session-helper.md) (the Update of
+  2026-11-28) and [`adr/3008-bounded-os-calls-in-agent-core.md`](adr/3008-bounded-os-calls-in-agent-core.md)
+- The plugin: [`interaction` README](../agents/plugins/interaction/README.md)
+- Installing and registering the task: [`user-manual/server-admin.md`](user-manual/server-admin.md)
+  and [`user-manual/upgrading.md`](user-manual/upgrading.md)
+- Roles and the Forensics read: [`user-manual/rbac.md`](user-manual/rbac.md)
+- What each platform supports: [`os-capability-matrix.md`](os-capability-matrix.md)
+- How agent rights are kept narrow: [`agent-privilege-model.md`](agent-privilege-model.md)
+- How surveys are purged safely: [`clock-guarded-retention.md`](clock-guarded-retention.md)
+
+**Keeping this page current.** Every change that touches the bridge updates this page, or says in
+its pull request body why not. The parts most likely to go stale are the status table (section 9),
+the not-yet-measured table (section 6), the limits (sections 5 and 7) and the reasons table
+(section 10). Facts that are exact numbers should match the guide and the code; if they differ, fix
+this page.

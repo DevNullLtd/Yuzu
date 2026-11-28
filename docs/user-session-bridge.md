@@ -3,6 +3,12 @@
 How the agent daemon runs work in a signed-in user's session: the design as built, its trust limits,
 and what a plugin author does to use it. Every later bridge change updates this file.
 
+For a plain-English overview for operators, support staff and product owners (what the person sees,
+what is stored and who can read it, what to check when it does not work), read
+`docs/user-session-overview.md`. This guide is the place for the normative rules, the wire details
+and the review checklist; every bridge change updates both pages, or says in its pull request why
+not.
+
 Status: the bridge core, the wire, the helper loop and the Windows backend are built. Linux and macOS
 have no backend yet, so no plugin declares session work there and those legs are unchanged. Decision
 record: `docs/adr/3003-user-session-helper.md`, the Update of 2026-11-28 (it names the clauses this
@@ -184,7 +190,7 @@ A call is a flagged action run now, with no `answer_window_minutes`.
   |---|---|
   | Nothing to reach | `bridge:no_backend` (no backend on this OS), `bridge:no_session`, `bridge:sessions_unavailable`, `bridge:list_timeout`, `bridge:too_many_sessions`, `bridge:sid_unresolved` |
   | Starting the helper | `windows:no_user_sid`, `windows:pipe_setup_failed`, `windows:start_timeout`, `windows:session_task:<deadline_exceeded, call_in_progress or abandoned_call_pending>`, `windows:session_task_missing` (the task is not registered), `windows:session_task_run_failed:<hresult>`, `windows:helper_connect_timeout`, `windows:wrong_session`, `bridge:start_timeout`, `bridge:lock_timeout`, `bridge:peer_timeout`, `bridge:wrong_session`, `bridge:hello_refused`, `bridge:hello_failed`, `bridge:hello_timeout`, `bridge:hello_ack_timeout` |
-  | During the call | `bridge:send_timeout`, `bridge:call_timeout`, `bridge:channel_closed`, `bridge:helper_idle_exit`, `bridge:busy`, `bridge:store_unavailable` (the agent's store could not be read for the call), `bridge:bad_request`, `bridge:not_a_session_action`, `bridge:stopped`, `bridge:error` |
+  | During the call | `bridge:send_timeout`, `bridge:call_timeout`, `bridge:channel_closed`, `bridge:helper_idle_exit`, `bridge:busy`, `bridge:store_unavailable` (the agent's store could not be read for the call), `bridge:bad_request`, `bridge:not_a_session_action`, `bridge:stopped`, `bridge:plugin_exception` (the plugin threw inside the helper: `status|error|plugin threw exception`), `bridge:error` |
   | The merged answer | `bridge:mixed`, `bridge:output_dropped` |
   | Surveys | `bridge:store_full`, `bridge:capacity_deferred`, `bridge:rows_limited`, `bridge:bad_route` |
 
@@ -643,7 +649,7 @@ channel, which also ends every other run in that helper.
    terminal frame carries no answer.
 7. The rows go to the response store; the operator reads them only with `Forensics:Read`. With nobody
    signed in, or the task missing, the answer is `status|not_reachable` (provenance `bridge:no_session`
-   or `bridge:start_failed`).
+   or `windows:session_task_missing`).
 
 ### 13.2 A windowed survey
 

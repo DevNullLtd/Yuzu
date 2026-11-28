@@ -38,3 +38,9 @@
   after the service (`yuzu-agent --register-session-task`), end any running helper before it replaces
   files, and remove the task on uninstall. A repository check now refuses a plugin that enters a user's
   session, takes a user's token or creates a raw Unix-domain socket outside the bridge's own files.
+- **A plain-English overview of user sessions (docs).** `docs/user-session-overview.md` tells
+  operators, support staff and product owners how the user-session bridge is used: what the person at
+  the device sees, what an answer-later survey does when a form is lost, what is stored and for how
+  long, who may send and who may read, what is proven and not yet measured on a real device, and what
+  to check when an action answers `status|not_reachable`. It sits beside the engineering guide,
+  `docs/user-session-bridge.md`, and is updated with every change to the bridge.
