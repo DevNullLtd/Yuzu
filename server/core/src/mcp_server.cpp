@@ -55,6 +55,7 @@
 #include "baseline_store.hpp"            // #2146 Batch B1: BaselineStore (get_guardian_device_compliance)
 #include "revocation_source_admin_gate.hpp" // ADR-0070 R1: decide_admin + RevocationSourceService (shared REST+MCP)
 #include "guardian_generation_raise.hpp"   // raise_guardian_policy_generation: shared REST+MCP parse/audit-detail/result builders
+#include "guardian_push_builder.hpp"      // kPushEmitVerdictsNote (the flagged-push payload note)
 #include "store_errors.hpp"              // #2146 Batch B1: is_conflict_error/strip_conflict_prefix (create/update)
 #include "software_catalogue_model.hpp" // M.9: shared REST+MCP software catalogue model
 #include "software_catalog_rules.hpp"   // M.10b: kEcosystemFamilies + expand_ecosystem_tokens (ecosystem enums/pipe list)
@@ -2112,28 +2113,65 @@ static const ToolDef kTools[] = {
      R"j({"type":"object","properties":{"deleted":{"const":true},"rule_id":{"type":"string"}},"required":["deleted","rule_id"]})j"},
 
     {"push_guardian_rules",
-     "Push the current enabled Guard set to in-scope agents. Mirrors POST "
-     "/api/v1/guaranteed-state/push exactly — same scope-to-agents fan-out, same "
-     "GuaranteedState:Push gate. NOT idempotent: each call re-derives and re-dispatches "
-     "against the current rule set and policy generation, and full_sync forces a full "
-     "re-sync (the agent rebuilds its rule set from the push instead of merging into it), "
-     "so two calls in quick succession both "
-     "dispatch (this is by design — a push is an action, not a state to converge on; a "
-     "concurrent/replayed push simply re-delivers the same-or-newer generation, which "
-     "agents accept idempotently on THEIR side, but the tool call itself is not safe to "
-     "retry blindly assuming no-op). With full_sync=false the agent merges the pushed rules "
-     "and does not retry a still-unresolved rule the push omits (it holds its policy "
-     "generation instead); only a full push or a push naming the rule does, and this tool "
-     "does not bump the policy generation, so a delta at the generation an agent already "
-     "holds is not followed by an automatic full push. Fleet-wide; requires the distinct GuaranteedState:Push "
-     "verb (not Write), denied outright to a service-scoped API token. REST's twin applies "
-     "an MFA step-up check; MCP applies none. Requires a tiered bearer token (a tierless "
-     "credential is refused at /mcp/v1/ admission).",
+     "Push the current enabled Guard set to in-scope agents. Same scope-to-agents fan-out and "
+     "same GuaranteedState:Push gate as POST /api/v1/guaranteed-state/push, and the same strict "
+     "typing of scope, full_sync and emit_verdicts (a present value of the wrong JSON type is "
+     "refused, with -32602 here and 400 there); unlike REST it applies no MFA step-up. NOT "
+     "idempotent: each call re-derives and re-dispatches against the current rule set and policy "
+     "generation, and full_sync forces a full re-sync (the agent rebuilds its rule set from the "
+     "push instead of merging into it). A repeat "
+     "re-delivers the whole rule set and, with "
+     "emit_verdicts, sends a fresh verdict burst; repeats that overlap an in-flight pass, and "
+     "verdicts still waiting in the agent's send queue for the same rule and verdict kind, "
+     "coalesce, so on an agent that honours the flag N calls can produce fewer than N bursts "
+     "but never zero. With full_sync=false the agent merges the pushed rules and does not retry a "
+     "still-unresolved rule the push omits (it holds its policy generation instead); only a full "
+     "push or a push naming the rule does, and this tool does not bump the policy generation, so "
+     "a delta at the generation an agent already holds is not followed by an automatic full "
+     "push. After a database restore, raise the policy generation first "
+     "(raise_guardian_policy_generation), then send a full_sync push with emit_verdicts, never a "
+     "delta: a delta after a restore applies older rule content. Fleet-wide; requires the "
+     "distinct GuaranteedState:Push verb (not Write), denied outright to a service-scoped API "
+     "token. Requires a tiered bearer token (a tierless credential is refused at /mcp/v1/ "
+     "admission). Result: agents is the number of agents the push was dispatched to; agents: 0 "
+     "means nothing was dispatched, so repeating the call is harmless. push_id names this push in "
+     "the audit log: its attempted row records the intended target set (a count and a SHA-256 "
+     "digest, not agent names) and its closing row records reached, the same number as agents. "
+     "An attempted row with no closing row for the same push_id means the server stopped before "
+     "the outcome was written: treat every agent in the intended set as possibly reached and "
+     "send the push again (an agent that already holds the rule set is left in the same state, "
+     "but emit_verdicts sends a fresh burst every time). -32602 is a refusal: fix "
+     "the argument (or re-deploy the rules) before calling again. An internal error that carries "
+     "retry_after_ms (an unavailable audit log, Guardian store, push id or target digest: nothing was sent) may be "
+     "retried after that delay; one without it (the Baseline store is not wired) is a "
+     "configuration fault, so do not retry. emit_verdicts=true is the "
+     "census resync: each "
+     "agent that receives the push sends a fresh verdict (guard.compliant or drift.detected) "
+     "from every healthy rule the push would otherwise leave untouched, so a server census row "
+     "lost with the server's state is written again. It is meant to be sent once, after the "
+     "server's state was lost, never in a loop and never automatically. Cost: about one event "
+     "per healthy rule per in-scope agent. Apart from those errors, never retry blindly, a "
+     "timeout included: a repeat sends a fresh burst, so read the result first. "
+     "Verify with get_guardian_rule_status or list_guardian_events, not "
+     "the fleet status counts: get_guardian_status reports compliant_rules and drifted_rules as "
+     "0 regardless of the census. Effective only on agents that run the Spark detection path, "
+     "which no released agent does today; other agents ignore it. The result of a flagged "
+     "push carries a note saying so: agents "
+     "counts dispatches, not honoured requests. The server does not pace the burst; send about "
+     "1,000 agents per push (an estimate; scope by tag) and watch the ingest signals in the "
+     "Guaranteed State manual, section Cost and pacing. "
+     "Also refused with -32602, nothing "
+     "sent: emit_verdicts with no scope unless acknowledge_fleet_wide is true, and full_sync "
+     "when no enabled rule with a spec is a deployed Baseline member unless "
+     "acknowledge_empty_rule_set is true.",
      R"j({"type":"object","properties":{)j"
      R"j("scope":{"type":"string","maxLength":2048,"default":"","description":"Scope DSL expression selecting target agents; empty = fleet-wide"},)j"
-     R"j("full_sync":{"type":"boolean","default":false,"description":"Force a full re-sync of the enabled rule set to in-scope agents. When false the push is a merge that does not retry a still-unresolved rule it omits"})j"
+     R"j("full_sync":{"type":"boolean","default":false,"description":"Force a full re-sync of the enabled rule set to in-scope agents. When false the push is a merge that does not retry a still-unresolved rule it omits"},)j"
+     R"j("emit_verdicts":{"type":"boolean","default":false,"description":"true asks each receiving agent for a fresh verdict from every healthy rule the push would otherwise leave untouched, so a server census row lost with the server's state is written again. Effective only on agents that run the Spark detection path, which no released agent does today; other agents ignore it. Costs about one event per healthy rule per agent; send once, never in a loop, never retry blindly. The server does not pace the burst; send about 1,000 agents per push (an estimate; scope by tag) and watch the ingest signals in the Guaranteed State manual, section Cost and pacing. Verify with get_guardian_rule_status. A non-boolean value is refused with -32602. With an empty or absent scope it is refused with -32602 unless acknowledge_fleet_wide is true"},)j"
+     R"j("acknowledge_fleet_wide":{"type":"boolean","default":false,"description":"Must be true to send emit_verdicts true with an empty or absent scope, which asks every agent in the fleet for a verdict burst. Ignored otherwise. A non-boolean value is refused with -32602"},)j"
+     R"j("acknowledge_empty_rule_set":{"type":"boolean","default":false,"description":"Must be true to send a full_sync push when no enabled rule with a structured spec is a member of a deployed Baseline, which converges every agent in scope to zero guards. The causes are: no rule row, no deployed Baseline, an empty or malformed snapshot, no member rule, every member disabled, every enabled member one the push drops (a rule_id outside the allowed characters or length, or a definition nested too deeply), or every enabled member without a structured spec, with an unrecognised spark or assertion type, or with a spark and assertion that do not fit (sent, but an agent arms nothing). The denied audit row counts rules, effective_rules and members; members above 0 with effective_rules 0 means the deployed rules arm nothing. Ignored otherwise. A non-boolean value is refused with -32602"})j"
      R"j(}})j",
-     R"j({"type":"object","properties":{"queued":{"const":true},"rules":{"type":"integer"},"agents":{"type":"integer"},"scope":{"type":"string"},"full_sync":{"type":"boolean"}},"required":["queued","rules","agents","scope","full_sync"]})j"},
+     R"j({"type":"object","properties":{"queued":{"const":true},"rules":{"type":"integer"},"agents":{"type":"integer","description":"Agents the push was dispatched to, not a delivery receipt and not a count of agents that honoured the request; 0 when nothing was dispatched."},"scope":{"type":"string"},"full_sync":{"type":"boolean"},"emit_verdicts":{"type":"boolean","description":"The emit_verdicts value the push used"},"push_id":{"type":"string","description":"Opaque id of this push, also written to its audit rows (attempted, then success or denied) as push_id=. An attempted row with no closing row for the same id means the server stopped before the outcome was written"},"note":{"type":"string","description":"Present only when emit_verdicts was true: agents counts dispatches, not honoured requests, because an agent that does not run the Spark detection path (every released agent today) ignores emit_verdicts. Verify per rule with get_guardian_rule_status"},"audit_persisted":{"type":"boolean","description":"Present (false) only when the push was dispatched but the closing audit row could not be stored; the attempted row stands"}},"required":["queued","rules","agents","scope","full_sync","emit_verdicts","push_id"]})j"},
 
     {"get_guardian_policy_generation",
      "Read the persisted Guardian policy generation, the fleet-wide counter that "
@@ -21318,7 +21356,18 @@ McpServer::HandlerFn McpServer::build_handler(
                         "application/json");
                     return;
                 }
-                const std::string scope = param_str(args, "scope");
+                // #5718: a present, non-string scope is refused rather than read as "", which the
+                // fan-out treats as FLEET-WIDE (REST answers a clean 400 for the same input).
+                // Absent is "".
+                const auto scope_opt = param_string_strict(args, "scope");
+                if (!scope_opt) {
+                    res.set_content(
+                        // retry-hint-exempt: caller-input type rejection, not a store/query fault.
+                        error_response(id, kInvalidParams, "scope must be a JSON string"),
+                        "application/json");
+                    return;
+                }
+                const std::string scope = *scope_opt;
                 // A wrong-typed full_sync made args.value() throw out of the handler (a bare empty-body HTTP
                 // 500); reject it as -32602 instead (#4644).
                 const auto full_sync_opt = param_bool_strict(args, "full_sync", false);
@@ -21330,7 +21379,162 @@ McpServer::HandlerFn McpServer::build_handler(
                     return;
                 }
                 const bool full_sync = *full_sync_opt;
-                const auto rule_count = guaranteed_state_store->rule_count();
+                // #5718: a present, non-boolean emit_verdicts is refused rather than read as false,
+                // so a typo cannot silently skip the census resync. Same shape as full_sync above.
+                const auto emit_verdicts_opt = param_bool_strict(args, "emit_verdicts", false);
+                if (!emit_verdicts_opt) {
+                    res.set_content(
+                        // retry-hint-exempt: caller-input type rejection, not a store/query fault.
+                        error_response(id, kInvalidParams, "emit_verdicts must be a JSON boolean"),
+                        "application/json");
+                    return;
+                }
+                const bool emit_verdicts = *emit_verdicts_opt;
+                // #5718 (UP-103, UP-10): two acknowledgements for the two pushes that reach
+                // furthest. A present non-boolean is refused, like the fields above.
+                const auto ack_fleet_opt = param_bool_strict(args, "acknowledge_fleet_wide", false);
+                if (!ack_fleet_opt) {
+                    res.set_content(
+                        // retry-hint-exempt: caller-input type rejection, not a store/query fault.
+                        error_response(id, kInvalidParams,
+                                       "acknowledge_fleet_wide must be a JSON boolean"),
+                        "application/json");
+                    return;
+                }
+                const auto ack_empty_opt =
+                    param_bool_strict(args, "acknowledge_empty_rule_set", false);
+                if (!ack_empty_opt) {
+                    res.set_content(
+                        // retry-hint-exempt: caller-input type rejection, not a store/query fault.
+                        error_response(id, kInvalidParams,
+                                       "acknowledge_empty_rule_set must be a JSON boolean"),
+                        "application/json");
+                    return;
+                }
+                // UP-103: an empty scope is fleet-wide (guardian::push_scope_is_fleet_wide, the
+                // test the fan-out itself uses). Decided before the push id is minted: one denied
+                // row, nothing sent. When the acknowledgement is what admits the push, the
+                // attempted row records it.
+                bool ack_fleet_wide_used = false;
+                if (emit_verdicts && yuzu::server::guardian::push_scope_is_fleet_wide(scope)) {
+                    if (!*ack_fleet_opt) {
+                        const bool fleet_audit_ok = yuzu::server::detail::try_persist_audit(
+                            audit_fn, req, "guaranteed_state.push", "denied", "GuaranteedState", "",
+                            yuzu::server::guardian::kPushFleetWideVerdictsDeniedDetail);
+                        // retry-hint-exempt: a client-input error; naming a scope, or adding the
+                        // acknowledgement, is what cures it, not repeating the same call.
+                        res.set_content(
+                            a4_error(kInvalidParams,
+                                     yuzu::server::guardian::kPushFleetWideVerdictsRefusal,
+                                     /*remediation=*/"name a scope (for example a tag), or re-call "
+                                                     "with acknowledge_fleet_wide set to true if "
+                                                     "the whole fleet is intended",
+                                     /*retry_after_ms=*/-1, /*cid_override=*/{}, fleet_audit_ok),
+                            "application/json");
+                        return;
+                    }
+                    ack_fleet_wide_used = true;
+                }
+                // UP-10: a full_sync push converges every agent in scope to exactly the rules it
+                // sends, so when no ENABLED rule with a structured spec is a member of a deployed
+                // Baseline it converges them to zero guards. The set is read through
+                // guardian::read_push_effective_set, which uses the same filter_deployed_members
+                // as the fan-out; a degraded read refuses the push, with or without the
+                // acknowledgement. A delta push reads neither the rules nor the deployed set here.
+                bool ack_empty_rule_set_used = false;
+                std::size_t rule_count = 0;
+                if (full_sync) {
+                    if (!baseline_store_) {
+                        spdlog::warn("guaranteed_state.push: Baseline store not wired");
+                        const bool unwired_audit_ok = yuzu::server::detail::try_persist_audit(
+                            audit_fn, req, "guaranteed_state.push", "denied", "GuaranteedState", "",
+                            yuzu::server::guardian::kPushEmptyRuleSetCountsUnreadableDetail);
+                        // retry-hint-exempt: an unwired Baseline store is a boot-time configuration
+                        // fault; repeating the call cannot cure it, so no retry is advertised.
+                        res.set_content(
+                            a4_error(kInternalError, "Baseline store unavailable; nothing was sent",
+                                     /*remediation=*/{}, /*retry_after_ms=*/-1,
+                                     /*cid_override=*/{}, unwired_audit_ok),
+                            "application/json");
+                        return;
+                    }
+                    if (!baseline_store_->is_open()) {
+                        spdlog::warn("guaranteed_state.push: Baseline store not open");
+                        const bool closed_audit_ok = yuzu::server::detail::try_persist_audit(
+                            audit_fn, req, "guaranteed_state.push", "denied", "GuaranteedState", "",
+                            yuzu::server::guardian::kPushEmptyRuleSetCountsUnreadableDetail);
+                        res.set_content(
+                            a4_error(kInternalError, "Guardian store degraded; nothing was sent",
+                                     "retry shortly", /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs,
+                                     /*cid_override=*/{}, closed_audit_ok),
+                            "application/json");
+                        return;
+                    }
+                    const auto effective = yuzu::server::guardian::read_push_effective_set(
+                        [&] { return guaranteed_state_store->list_rules(); },
+                        [&] { return baseline_store_->deployed_member_rule_ids(); });
+                    if (!effective) {
+                        using Source = yuzu::server::guardian::BundleLoadError::Source;
+                        spdlog::warn("guaranteed_state.push: {} read failed: {}",
+                                     effective.error().source == Source::rules
+                                         ? "rule"
+                                         : (effective.error().source == Source::deployed
+                                                ? "deployed Baseline member"
+                                                : "push source"),
+                                     ::yuzu::log_key_token(effective.error().detail));
+                        const bool count_audit_ok = yuzu::server::detail::try_persist_audit(
+                            audit_fn, req, "guaranteed_state.push", "denied", "GuaranteedState",
+                            "", yuzu::server::guardian::kPushEmptyRuleSetCountsUnreadableDetail);
+                        res.set_content(
+                            a4_error(kInternalError, "Guardian store degraded; nothing was sent",
+                                     "retry shortly", /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs,
+                                     /*cid_override=*/{}, count_audit_ok),
+                            "application/json");
+                        return;
+                    }
+                    if (yuzu::server::guardian::push_effective_set_is_empty(*effective)) {
+                        if (!*ack_empty_opt) {
+                            spdlog::info("guaranteed_state.push: empty rule set refused; rules={} "
+                                         "effective_rules={} members={}",
+                                         effective->rules, effective->effective_rules,
+                                         effective->members);
+                            const bool empty_audit_ok = yuzu::server::detail::try_persist_audit(
+                                audit_fn, req, "guaranteed_state.push", "denied", "GuaranteedState",
+                                "",
+                                yuzu::server::guardian::push_empty_rule_set_denied_detail(
+                                    effective->rules, effective->effective_rules, effective->members));
+                            // retry-hint-exempt: a client-input error; re-deploying the rules or
+                            // adding the acknowledgement is what cures it, not repeating the call.
+                            res.set_content(
+                                a4_error(kInvalidParams,
+                                         yuzu::server::guardian::kPushEmptyRuleSetRefusal,
+                                         /*remediation=*/"restore or re-deploy the rules, give "
+                                                         "them a structured spec (a spark and an "
+                                                         "assertion, each with a type; both "
+                                                         "types must be ones the server "
+                                                         "publishes, which get_guardian_schemas "
+                                                         "lists, and the assertion must belong to "
+                                                         "its spark: registry-change takes "
+                                                         "registry-value-equals, file-change "
+                                                         "takes file-exists or file-hash-equals, "
+                                                         "service-status-change takes "
+                                                         "service-running or service-stopped), or "
+                                                         "re-call with acknowledge_empty_rule_set "
+                                                         "set to true if a push to an empty rule "
+                                                         "set is intended",
+                                         /*retry_after_ms=*/-1, /*cid_override=*/{},
+                                         empty_audit_ok),
+                                "application/json");
+                            return;
+                        }
+                        ack_empty_rule_set_used = true;
+                    }
+                    // The rule total of the checked read the guard just took, not a second
+                    // unchecked read.
+                    rule_count = effective->rules;
+                } else {
+                    rule_count = guaranteed_state_store->rule_count();
+                }
                 // Same log-injection defence as REST's push handler: strip control
                 // bytes and backslash-escape quotes before embedding in the audit
                 // detail string (SIEM parser integrity, SOC 2 audit-trail).
@@ -21350,17 +21554,93 @@ McpServer::HandlerFn McpServer::build_handler(
                     }
                     return out;
                 };
+                // #5718 (G8-CO-B): one push id per operator push, shared by the attempted row, the
+                // outcome row and the payload (guardian_push_intent.hpp). A failed CSPRNG refuses
+                // the push, it never falls back to a weaker id.
+                const auto minted_push_id = yuzu::server::guardian::mint_push_id();
+                if (!minted_push_id) {
+                    const bool push_id_audit_ok = yuzu::server::detail::try_persist_audit(
+                        audit_fn, req, "guaranteed_state.push", "denied", "GuaranteedState", "",
+                        "push id unavailable");
+                    res.set_content(
+                        a4_error(kInternalError, "push id unavailable; nothing was sent",
+                                 "retry the push", /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs,
+                                 /*cid_override=*/{}, push_id_audit_ok),
+                        "application/json");
+                    return;
+                }
+                const std::string& push_id = *minted_push_id;
+                const std::string push_id_suffix = " push_id=" + push_id;
+                // When an acknowledgement is what admitted the push, the attempted row says so (a
+                // fixed token, no caller text), as on the REST route.
+                const std::string ack_tokens =
+                    std::string(ack_fleet_wide_used ? yuzu::server::guardian::kPushAckFleetWideToken
+                                                    : "") +
+                    (ack_empty_rule_set_used ? yuzu::server::guardian::kPushAckEmptyRuleSetToken
+                                             : "");
                 int pushed = 0;
                 if (guardian_push_fn_) {
-                    pushed = guardian_push_fn_(scope, full_sync);
+                    // #5718: "no audit row, no mutation", as REST's push route and the sibling
+                    // raise_guardian_policy_generation tool. The attempted row is written before
+                    // any send; a failure to store it refuses the push with a retryable error and
+                    // nothing is dispatched. The outcome row follows. A -32602 on a wrong-typed
+                    // argument is decided above and writes no row at all; the two acknowledgement
+                    // refusals (UP-103, UP-10) are decided above too and write one `denied` row.
+                    //
+                    // The row is written from inside the fan-out, through the on_intent hook,
+                    // because the target set is resolved there: the fan-out calls it once with the
+                    // list it is about to send to, and the row carries that list's count and
+                    // digest next to the push id. An answer of -1 or -2 is decided before that
+                    // point and leaves only the denied row below.
+                    const auto on_intent = [&](const std::vector<std::string>& targets) -> bool {
+                        const auto digest = yuzu::server::guardian::push_targets_digest(targets);
+                        if (!digest) {
+                            const bool digest_audit_ok = yuzu::server::detail::try_persist_audit(
+                                audit_fn, req, "guaranteed_state.push", "denied", "GuaranteedState",
+                                "", "target digest unavailable" + push_id_suffix);
+                            res.set_content(
+                                a4_error(kInternalError,
+                                         "target digest unavailable; nothing was sent",
+                                         "retry the push",
+                                         /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs,
+                                         /*cid_override=*/{}, digest_audit_ok),
+                                "application/json");
+                            return false;
+                        }
+                        if (!yuzu::server::detail::try_persist_audit(
+                                audit_fn, req, "guaranteed_state.push", "attempted",
+                                "GuaranteedState", "",
+                                "rules=" + std::to_string(rule_count) + " full_sync=" +
+                                    (full_sync ? "true" : "false") + " scope=\"" +
+                                    sanitize_audit_string(scope) + "\" emit_verdicts=" +
+                                    (emit_verdicts ? "true" : "false") + ack_tokens +
+                                    push_id_suffix + " targets=" + std::to_string(targets.size()) +
+                                    " targets_sha256=" + *digest)) {
+                            res.set_content(
+                                a4_error(kInternalError,
+                                         "audit log unavailable; the change was not made",
+                                         "retry once the audit log is available",
+                                         /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs,
+                                         /*cid_override=*/{}, /*audit_ok=*/false),
+                                "application/json");
+                            return false;
+                        }
+                        return true;
+                    };
+                    pushed = guardian_push_fn_(scope, full_sync, emit_verdicts, on_intent);
+                    // The hook refused: it has already written the error answer and nothing was
+                    // sent.
+                    if (pushed == yuzu::server::guardian::kPushAuditRefused)
+                        return;
                     // -2 is the ADR-0038 degraded-store sentinel (distinct from -1's
                     // "unparseable scope") — a guaranteed-state read degrade must
                     // render an internal/retryable error, never the misleading
                     // "invalid scope expression".
                     if (pushed == -2) {
-                        (void)yuzu::server::detail::try_persist_audit(
+                        const bool degraded_audit_ok = yuzu::server::detail::try_persist_audit(
                             audit_fn, req, "guaranteed_state.push", "denied", "GuaranteedState",
-                            "", "store degraded scope=\"" + sanitize_audit_string(scope) + "\"");
+                            "", "store degraded scope=\"" + sanitize_audit_string(scope) + "\"" +
+                                    push_id_suffix);
                         // The -2 sentinel covers every store the fan-out reads, so the
                         // human message names them all; code, retry hint and the audit
                         // detail prefix stay fixed.
@@ -21369,33 +21649,46 @@ McpServer::HandlerFn McpServer::build_handler(
                                      "guaranteed-state store degraded: a store the push depends "
                                      "on is degraded (guaranteed-state, Baseline, tag, "
                                      "custom-property or management-group)",
-                                     {}, /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs),
+                                     {}, /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs,
+                                     /*cid_override=*/{}, degraded_audit_ok),
                             "application/json");
                         return;
                     }
                     if (pushed < 0) {
-                        (void)yuzu::server::detail::try_persist_audit(
+                        const bool scope_audit_ok = yuzu::server::detail::try_persist_audit(
                             audit_fn, req, "guaranteed_state.push", "denied", "GuaranteedState",
-                            "", "invalid scope=\"" + sanitize_audit_string(scope) + "\"");
+                            "", "invalid scope=\"" + sanitize_audit_string(scope) + "\"" +
+                                    push_id_suffix);
                         // retry-hint-exempt: an unparseable scope expression is a
                         // client-input error, not a store fault.
-                        res.set_content(
-                            error_response(id, kInvalidParams, "invalid scope expression"),
-                            "application/json");
+                        res.set_content(a4_error(kInvalidParams, "invalid scope expression",
+                                                 /*remediation=*/{}, /*retry_after_ms=*/-1,
+                                                 /*cid_override=*/{}, scope_audit_ok),
+                                        "application/json");
                         return;
                     }
                 }
+                // `reached` is the same number as `agents`: the targets the fan-out handed to its
+                // send path, not a count of agents that received or honoured the push.
                 const bool audit_ok = yuzu::server::detail::try_persist_audit(
                     audit_fn, req, "guaranteed_state.push", "success", "GuaranteedState", "",
                     "rules=" + std::to_string(rule_count) +
                         " full_sync=" + (full_sync ? "true" : "false") + " scope=\"" +
-                        sanitize_audit_string(scope) + "\" agents=" + std::to_string(pushed));
+                        sanitize_audit_string(scope) + "\" agents=" + std::to_string(pushed) +
+                        " emit_verdicts=" + (emit_verdicts ? "true" : "false") + push_id_suffix +
+                        " reached=" + std::to_string(pushed));
                 JObj payload;
                 payload.add("queued", true)
                     .add("rules", static_cast<int64_t>(rule_count))
                     .add("agents", static_cast<int64_t>(pushed))
                     .add("scope", scope)
-                    .add("full_sync", full_sync);
+                    .add("full_sync", full_sync)
+                    .add("emit_verdicts", emit_verdicts)
+                    .add("push_id", push_id);
+                // Additive and present only for a flagged push: `agents` counts dispatches, and
+                // no released agent honours the flag (guardian_push_builder.hpp).
+                if (emit_verdicts)
+                    payload.add("note", yuzu::server::guardian::kPushEmitVerdictsNote);
                 if (!audit_ok)
                     payload.add("audit_persisted", false);
                 res.set_content(
@@ -21586,8 +21879,8 @@ McpServer::HandlerFn McpServer::build_handler(
                         "policy_generation",
                         yuzu::server::guardian::empty_rule_set_denied_detail(target, *rules,
                                                                              *baselines));
-                    // retry-hint-exempt: a client-input error that a retry without the
-                    // acknowledgement cannot cure.
+                    // retry-hint-exempt: a client-input error; re-deploying the rules or adding
+                    // the acknowledgement is what cures it, not repeating the same call.
                     res.set_content(
                         a4_error(kInvalidParams, yuzu::server::guardian::kEmptyRuleSetRefusal,
                                  /*remediation=*/"restore or re-deploy the rules, or re-call "
