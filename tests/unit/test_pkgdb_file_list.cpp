@@ -4,8 +4,8 @@
  *
  * What this pins:
  *   - rpm: for each committed capture (sqlite, ndb, Berkeley DB) the list equals files.tsv, the
- *     per-package file lines beside the capture; two instances of one name, an unknown name, the
- *     instance cap, and a name with a '/' (nothing is opened).
+ *     per-package file lines beside the capture; one name in two versions (each with its own list),
+ *     an unknown name, the instance cap, and a name with a '/' (nothing is opened).
  *   - dpkg: the list read from var/lib/dpkg/info, the arch-qualified leaf winning, the refusals (no
  *     list, a symlinked list, a list over its cap) and the before-and-after consistency check: a
  *     journal record or a replaced status file that appears AFTER the status read and BEFORE the
@@ -82,8 +82,6 @@ struct Root {
     }
 };
 
-bool failed_with(const std::string& failure, std::string_view token) { return failure == token; }
-
 // ── rpm ─────────────────────────────────────────────────────────────────────
 
 struct RpmCapture {
@@ -127,17 +125,17 @@ std::map<std::string, std::size_t> oracle_names(std::string_view capture) {
 
 using SqliteDb = std::unique_ptr<sqlite3, int (*)(sqlite3*)>;
 
-// EDITED copy of a real rpmdb.sqlite: every header row is stored twice, so each package name has two
-// installed instances. The journal mode is switched first so the copy has no WAL sidecar.
-void duplicate_every_row(const fs::path& db_path) {
+// EDITED copy of a real rpmdb.sqlite: every header row of a second real capture's database is added,
+// so a package both captures hold is installed twice, in two different versions. The journal mode is
+// switched first so the copy has no WAL sidecar.
+void append_rows_of(const fs::path& db_path, const fs::path& other) {
     sqlite3* raw = nullptr;
     const int rc = sqlite3_open(db_path.string().c_str(), &raw);
     SqliteDb db{raw, &sqlite3_close};
     REQUIRE(rc == SQLITE_OK);
-    REQUIRE(sqlite3_exec(db.get(),
-                         "PRAGMA journal_mode=DELETE; "
-                         "INSERT INTO Packages(blob) SELECT blob FROM Packages",
-                         nullptr, nullptr, nullptr) == SQLITE_OK);
+    const std::string sql = "PRAGMA journal_mode=DELETE; ATTACH DATABASE '" + other.string() +
+                            "' AS other; INSERT INTO Packages(blob) SELECT blob FROM other.Packages";
+    REQUIRE(sqlite3_exec(db.get(), sql.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK);
 }
 
 } // namespace
@@ -179,25 +177,29 @@ TEST_CASE("file list, rpm: every capture returns the oracle list for each named 
     }
 }
 
-TEST_CASE("file list, rpm: a name stored twice returns two instances (edited real database)",
+TEST_CASE("file list, rpm: a name stored in two versions returns each with its own list (edited real database)",
           "[pkgdb][file_list]") {
     Root root;
     const auto db = root.put("var/lib/rpm/rpmdb.sqlite", fixture("fedora41", "rpmdb.sqlite"));
-    duplicate_every_row(db);
-    const auto oracle = oracle_files("fedora41");
-    REQUIRE_FALSE(oracle.empty());
-    const auto& [name, files] = *oracle.begin();
+    // The second capture sits outside every rpm candidate directory: only the ATTACH reads it.
+    append_rows_of(db, root.put("other/alma9.sqlite", fixture("alma9", "rpmdb.sqlite")));
+    // gmp is in both captures (inventory.tsv): 1:6.3.0-2.fc41 with 15 files and 1:6.2.0-13.el9 with 17.
+    const std::map<std::string, std::vector<std::string>> want{
+        {"1:6.3.0-2.fc41", oracle_files("fedora41").at("gmp")},
+        {"1:6.2.0-13.el9", oracle_files("alma9").at("gmp")}};
 
-    const auto got = pkgdb::read_package_files(root.str(), name, pkgdb::Limits{}, {});
+    const auto got = pkgdb::read_package_files(root.str(), "gmp", pkgdb::Limits{}, {});
     REQUIRE(got.failure.empty());
-    REQUIRE(got.instances.size() == 2);
-    CHECK(got.instances[0].files == files);
-    CHECK(got.instances[1].files == files);
+    CHECK(got.instances.size() == 2);
+    std::map<std::string, std::vector<std::string>> have;
+    for (const auto& inst : got.instances)
+        have[inst.version] = inst.files;
+    CHECK(have == want);
 
     pkgdb::Limits one;
     one.max_instances = 1;
-    const auto capped = pkgdb::read_package_files(root.str(), name, one, {});
-    CHECK(failed_with(capped.failure, "rpm_sqlite:row_cap"));
+    const auto capped = pkgdb::read_package_files(root.str(), "gmp", one, {});
+    CHECK(capped.failure == "rpm_sqlite:row_cap");
     CHECK(capped.instances.empty());
 }
 
@@ -218,7 +220,7 @@ TEST_CASE("file list, rpm: a file list over max_files fails the whole read", "[p
     pkgdb::Limits lim;
     lim.max_files = files.size() - 1;
     const auto got = pkgdb::read_package_files(root.str(), name, lim, {});
-    CHECK(failed_with(got.failure, "rpm_sqlite:row_cap"));
+    CHECK(got.failure == "rpm_sqlite:row_cap");
     CHECK(got.instances.empty());
     CHECK(got.ecosystem == Eco::none);
 }
@@ -301,6 +303,16 @@ std::string stanza_of(const std::string& status, std::string_view package) {
     return status.substr(at, end == std::string::npos ? std::string::npos : end - at);
 }
 
+// EDITED real status: libacl1 is in the state `dpkg --remove` leaves, its configuration files kept.
+std::string status_with_libacl1_removed() {
+    std::string status = read_text(fixture("debian12", "status"));
+    const std::string was = "Package: libacl1\nStatus: install ok installed";
+    const auto at = status.find(was);
+    REQUIRE(at != std::string::npos);
+    status.replace(at, was.size(), "Package: libacl1\nStatus: deinstall ok config-files");
+    return status;
+}
+
 } // namespace
 
 TEST_CASE("file list, dpkg: an installed package returns its list from the info directory",
@@ -379,7 +391,7 @@ TEST_CASE("file list, dpkg: two architectures return two instances and a ':arch'
 
     pkgdb::Limits lim;
     lim.max_instances = 1;
-    CHECK(failed_with(pkgdb::read_package_files(root.str(), "libacl1", lim, {}).failure, "dpkg_status:row_cap"));
+    CHECK(pkgdb::read_package_files(root.str(), "libacl1", lim, {}).failure == "dpkg_status:row_cap");
 }
 
 TEST_CASE("file list, dpkg: a package that is not installed returns no instances and no failure",
@@ -392,6 +404,16 @@ TEST_CASE("file list, dpkg: a package that is not installed returns no instances
         CHECK(got.ecosystem == Eco::dpkg);
         CHECK(got.instances.empty());
     }
+
+    // A stanza that names the package in another state is not an installed instance, even with its
+    // list file still on disk (a broken state filter would return it).
+    Root removed;
+    removed.put_text("var/lib/dpkg/status", status_with_libacl1_removed());
+    removed.put_text("var/lib/dpkg/info/libacl1:arm64.list", std::string{kAclList});
+    const auto got = pkgdb::read_package_files(removed.str(), "libacl1", pkgdb::Limits{}, {});
+    CHECK(got.failure.empty());
+    CHECK(got.ecosystem == Eco::dpkg);
+    CHECK(got.instances.empty());
 }
 
 TEST_CASE("file list, dpkg: an installed package with no list file fails dpkg_list:unreadable",
@@ -400,14 +422,14 @@ TEST_CASE("file list, dpkg: an installed package with no list file fails dpkg_li
     put_debian_status(root);
     root.put_text("var/lib/dpkg/info/other.list", "/.\n");
     const auto got = pkgdb::read_package_files(root.str(), "libacl1", pkgdb::Limits{}, {});
-    CHECK(failed_with(got.failure, "dpkg_list:unreadable"));
+    CHECK(got.failure == "dpkg_list:unreadable");
     CHECK(got.instances.empty());
     CHECK(got.ecosystem == Eco::none);
 
     Root no_info_dir;
     put_debian_status(no_info_dir);
-    CHECK(failed_with(pkgdb::read_package_files(no_info_dir.str(), "libacl1", pkgdb::Limits{}, {}).failure,
-                      "dpkg_list:unreadable"));
+    CHECK(pkgdb::read_package_files(no_info_dir.str(), "libacl1", pkgdb::Limits{}, {}).failure ==
+          "dpkg_list:unreadable");
 }
 
 TEST_CASE("file list, dpkg: a list file that is a symlink is refused", "[pkgdb][file_list]") {
@@ -417,7 +439,7 @@ TEST_CASE("file list, dpkg: a list file that is a symlink is refused", "[pkgdb][
     fs::create_directories(root.at("var/lib/dpkg/info"));
     fs::create_symlink(target, root.at("var/lib/dpkg/info/libacl1.list"));
     const auto got = pkgdb::read_package_files(root.str(), "libacl1", pkgdb::Limits{}, {});
-    CHECK(failed_with(got.failure, "dpkg_list:symlink_refused"));
+    CHECK(got.failure == "dpkg_list:symlink_refused");
     CHECK(got.instances.empty());
 }
 
@@ -431,13 +453,13 @@ TEST_CASE("file list, dpkg: a list file above the byte cap fails with its cap ca
     pkgdb::Limits lim;
     lim.dpkg_max_bytes = fs::file_size(root.at("var/lib/dpkg/status")) + 64; // the status still fits
     const auto got = pkgdb::read_package_files(root.str(), "libacl1", lim, {});
-    CHECK(failed_with(got.failure, "dpkg_list:oversized"));
+    CHECK(got.failure == "dpkg_list:oversized");
     CHECK(got.instances.empty());
 
     pkgdb::Limits few;
     few.max_files = 2;
     root.put_text("var/lib/dpkg/info/libacl1.list", "/.\n/a\n/b\n/c\n");
-    CHECK(failed_with(pkgdb::read_package_files(root.str(), "libacl1", few, {}).failure, "dpkg_list:row_cap"));
+    CHECK(pkgdb::read_package_files(root.str(), "libacl1", few, {}).failure == "dpkg_list:row_cap");
 }
 
 TEST_CASE("file list, dpkg: a pending update journal answers dpkg_updates:locked", "[pkgdb][file_list]") {
@@ -446,7 +468,7 @@ TEST_CASE("file list, dpkg: a pending update journal answers dpkg_updates:locked
     root.put_text("var/lib/dpkg/info/libacl1.list", std::string{kAclList});
     root.put_text("var/lib/dpkg/updates/0001", "Package: libacl1\n");
     const auto got = pkgdb::read_package_files(root.str(), "libacl1", pkgdb::Limits{}, {});
-    CHECK(failed_with(got.failure, "dpkg_updates:locked"));
+    CHECK(got.failure == "dpkg_updates:locked");
     CHECK(got.instances.empty());
 }
 
@@ -464,7 +486,7 @@ TEST_CASE("file list, dpkg: a journal record planted between the status read and
             return yuzu::shared::read_file_no_follow_at(dir_fd, name, cap);
         });
     CHECK(calls == 2); // the injected reader acted (the arch-qualified leaf is absent, then the bare one)
-    CHECK(failed_with(got.failure, "dpkg_updates:locked"));
+    CHECK(got.failure == "dpkg_updates:locked");
     CHECK(got.instances.empty());
 }
 
@@ -482,7 +504,7 @@ TEST_CASE("file list, dpkg: a status file replaced between the status read and t
             fs::rename(fresh, root.at("var/lib/dpkg/status"));
             return yuzu::shared::read_file_no_follow_at(dir_fd, name, cap);
         });
-    CHECK(failed_with(got.failure, "dpkg_status:changed_during_read"));
+    CHECK(got.failure == "dpkg_status:changed_during_read");
     CHECK(got.instances.empty());
     CHECK(got.ecosystem == Eco::none);
 }
@@ -502,6 +524,27 @@ TEST_CASE("file list, dpkg: an untouched tree passes the closing check and retur
     CHECK(got.failure.empty());
     REQUIRE(got.instances.size() == 1);
     CHECK(got.instances[0].files.size() == 3);
+}
+
+TEST_CASE("file list: detection is read_host_packages's, dpkg only when a stanza is installed",
+          "[pkgdb][file_list]") {
+    // A stale dpkg tree (its only stanza is not installed) beside an rpm database: rpm answers.
+    Root stale;
+    install(stale, kRpm[0]);
+    stale.put_text("var/lib/dpkg/status", stanza_of(status_with_libacl1_removed(), "libacl1") + "\n");
+    const auto rpm = pkgdb::read_package_files(stale.str(), "gmp", pkgdb::Limits{}, {});
+    CHECK(rpm.failure.empty());
+    CHECK(rpm.ecosystem == Eco::rpm);
+    CHECK(rpm.instances.size() == 1);
+
+    // An installed stanza beside the same rpm database: dpkg answers, and gmp is not a dpkg package here.
+    Root both;
+    install(both, kRpm[0]);
+    put_debian_status(both);
+    const auto dpkg = pkgdb::read_package_files(both.str(), "gmp", pkgdb::Limits{}, {});
+    CHECK(dpkg.failure.empty());
+    CHECK(dpkg.ecosystem == Eco::dpkg);
+    CHECK(dpkg.instances.empty());
 }
 
 #else // _WIN32

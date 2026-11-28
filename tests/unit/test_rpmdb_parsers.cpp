@@ -3,8 +3,9 @@
  * and Berkeley DB hash container readers (agents/shared/rpmdb_parsers.hpp, SAM-45).
  *
  * The readers are pure over an injected ByteSource, so every case runs on every host with no
- * rpm, no process and no network. The sqlite container is read in the plugin shell
- * (test_installed_apps_pkgdb.cpp); here sqlite only SUPPLIES real header blobs to the parser.
+ * rpm, no process and no network. The sqlite container is read by the agent-core reader
+ * (yuzu/agent/pkgdb_read.hpp, tested by test_installed_apps_pkgdb.cpp and test_pkgdb_file_list.cpp);
+ * here sqlite only SUPPLIES real header blobs to the parser.
  *
  * Fixture provenance (tests/unit/fixtures/software-estate/pkgdb/provenance.txt has the commands):
  *   - "real capture": the databases under pkgdb/<capture>/ are real rpm databases from the S-7
@@ -1360,20 +1361,33 @@ TEST_CASE("rpm file list: a BASENAMES count over max_files is refused before any
           "[rpmdb][pkgdb]") {
     // 1,048,576 BASENAMES over a 1 MiB region of empty strings (one NUL each) and as many indexes: the
     // count is judged first, so with max_files 4 the answer is row_cap and nothing was charged.
+    // BASENAMES is the LAST entry, so its string region runs to the end of the data, and the final
+    // byte is not a NUL: the count still equals the bytes left (the view accepts it), but walking the
+    // strings would end in `corrupt`, so `row_cap` proves no string was walked.
     constexpr std::uint32_t kN = 1u << 20;
-    BuiltEntry bn{rpm_tag::kBaseNames, rpm_type::kStringArray, kN, Bytes(kN, 0)};
+    Bytes names(kN, 0);
+    names.back() = 'x';
+    BuiltEntry bn{rpm_tag::kBaseNames, rpm_type::kStringArray, kN, names};
     BuiltEntry di{rpm_tag::kDirIndexes, rpm_type::kInt32, kN, Bytes(4ull * kN, 0)};
-    const Bytes blob = build_header({bn, di, string_array_entry(rpm_tag::kDirNames, {"/d/"})});
+    const Bytes blob = build_header({di, string_array_entry(rpm_tag::kDirNames, {"/d/"}), bn});
     auto budget = file_budget();
     budget.kept_left = 100;
     CHECK(files_of(blob, budget, 4).error() == PkgDbCause::row_cap);
     CHECK(budget.kept_left == 100);
 }
 
-TEST_CASE("rpm file list: a DIRNAMES count above max_files is row_cap", "[rpmdb][pkgdb]") {
+TEST_CASE("rpm file list: a DIRNAMES count above max_files is row_cap before its strings are walked",
+          "[rpmdb][pkgdb]") {
+    // DIRNAMES is the last entry: the header's final byte (the NUL of "/c/") is dropped and dl
+    // shortened to match, as in the unterminated-string case, so walking the three names ends in
+    // `corrupt` while the view still accepts the count.
+    Bytes blob = file_header({"/a/", "/b/", "/c/"}, {"x"}, {0});
+    blob.pop_back();
+    put_be32(blob, 4, get_be32(blob, 4) - 1);
+    auto walked = file_budget();
+    CHECK(files_of(blob, walked).error() == PkgDbCause::corrupt);
     auto budget = file_budget();
-    CHECK(files_of(file_header({"/a/", "/b/", "/c/"}, {"x"}, {0}), budget, 2).error() ==
-          PkgDbCause::row_cap);
+    CHECK(files_of(blob, budget, 2).error() == PkgDbCause::row_cap);
 }
 
 TEST_CASE("rpm file list: a refused kept-bytes charge is byte_cap and an expired clock is timeout",

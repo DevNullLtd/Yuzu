@@ -21,14 +21,14 @@
  * for the ScopedCFRef contract this relies on.
  */
 
-#include <yuzu/agent/scoped_cfref.hpp>
-
-#include <CoreFoundation/CoreFoundation.h>
-
 #include <cstdint>
 #include <optional>
 #include <string>
 #include <vector>
+
+#include <CoreFoundation/CoreFoundation.h>
+
+#include <yuzu/agent/scoped_cfref.hpp>
 
 namespace yuzu::agent::macos_receipt {
 

@@ -276,10 +276,9 @@ class InstalledAppsPkgdbWiringLexical(unittest.TestCase):
     def test_mutations_are_caught(self):
         for i, (target, pat, repl, flags, expected) in enumerate(MUTATIONS, 1):
             with self.subTest(mutation=i, pattern=pat):
-                src = {"plugin": self.plugin, "shell": self.shell, "reader": self.reader}[target]
-                mutated, n = re.subn(pat, repl, src, count=1, flags=flags)
-                self.assertEqual(n, 1, "mutation changed nothing (stale pattern)")
                 srcs = {"plugin": self.plugin, "shell": self.shell, "reader": self.reader}
+                mutated, n = re.subn(pat, repl, srcs[target], count=1, flags=flags)
+                self.assertEqual(n, 1, "mutation changed nothing (stale pattern)")
                 srcs[target] = mutated
                 p = problems(srcs["plugin"], srcs["shell"], srcs["reader"])
                 self.assertTrue(p, "mutation was NOT detected by the gate")

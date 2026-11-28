@@ -95,8 +95,6 @@
 
 #if !defined(_WIN32)
 
-#include <sqlite3.h>
-
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -119,6 +117,7 @@
 
 #include <dirent.h>
 #include <fcntl.h>
+#include <sqlite3.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -142,6 +141,7 @@ struct Limits {
     std::size_t max_packages = 50000;
     /// 32 MiB of dpkg text IN TOTAL: the status file and every status.d file share one budget. A
     /// single file over it is `oversized`; files that each fit but sum over it are `byte_cap`.
+    /// read_package_files reads its package list files under a second budget of the same size.
     std::uint64_t dpkg_max_bytes = 32ull * 1024 * 1024;
     std::uint64_t rpm_max_header_bytes = 32ull * 1024 * 1024; ///< one rpm header blob
     std::uint64_t rpm_max_total_bytes = 1ull << 30;           ///< all rpm headers of one read: bytes READ
@@ -872,10 +872,11 @@ template <typename Visit>
     return out;
 }
 
-/// What read_rpm_host found: `rpm` is true when a database that holds packages was read and accepted
-/// (every header was given to the visitor); a failure means NOTHING the visitor kept may be used.
+/// What read_rpm_host found: `has_packages` is true when a database that holds packages was read and
+/// accepted (every header was given to the visitor); a failure means NOTHING the visitor kept may be
+/// used.
 struct RpmHostRead {
-    bool rpm = false;
+    bool has_packages = false;
     std::string failure;
 };
 
@@ -918,7 +919,7 @@ template <typename Visit>
                     out.failure = failure_token("rpmdb", PkgDbCause::symlink_refused);
                     return out;
                 }
-                out.rpm = true;
+                out.has_packages = true;
                 return out;
             }
             continue; // a database with no package does not end detection
@@ -972,7 +973,7 @@ template <typename Visit>
         });
     if (!rpm.failure.empty())
         out.failure = rpm.failure;
-    else if (rpm.rpm) {
+    else if (rpm.has_packages) {
         out.ecosystem = HostPackages::Ecosystem::rpm;
         out.rpm = std::move(packages);
     }
@@ -1044,23 +1045,21 @@ dpkg_package_files(const std::string& root, const DpkgQuery& query, const std::v
     if (!query.valid())
         return out; // no installed package has this name: nothing is opened
 
+    const auto fail = [&out](std::string token) {
+        out.instances.clear();
+        out.ecosystem = HostPackages::Ecosystem::none;
+        out.failure = std::move(token);
+        return out;
+    };
+
     std::vector<const DpkgPackage*> selected;
     for (const auto& p : status) {
         if (p.status != "installed" || p.name != query.name || (!query.arch.empty() && p.architecture != query.arch))
             continue;
-        if (selected.size() >= lim.max_instances) {
-            out.failure = failure_token("dpkg_status", PkgDbCause::row_cap);
-            out.ecosystem = HostPackages::Ecosystem::none;
-            return out;
-        }
+        if (selected.size() >= lim.max_instances)
+            return fail(failure_token("dpkg_status", PkgDbCause::row_cap));
         selected.push_back(&p);
     }
-    const auto fail = [&out](std::string_view source, PkgDbCause cause) {
-        out.instances.clear();
-        out.ecosystem = HostPackages::Ecosystem::none;
-        out.failure = failure_token(source, cause);
-        return out;
-    };
 
     PkgDbBudget budget{.rows_left = lim.max_packages,
                        .bytes_left = lim.dpkg_max_bytes,
@@ -1068,16 +1067,17 @@ dpkg_package_files(const std::string& root, const DpkgQuery& query, const std::v
                        .max_item_bytes = lim.dpkg_max_bytes,
                        .expired = expired};
     if (auto t = budget.check_time(); !t)
-        return fail(kSource, t.error());
+        return fail(failure_token(kSource, t.error()));
 
     if (!selected.empty()) {
         auto info = yuzu::shared::open_dir_no_follow(join(root, "var/lib/dpkg/info"));
         if (!info.opened())
-            return fail(kSource, info.err == ENOENT ? PkgDbCause::unreadable
-                                                    : dir_open_cause(join(root, "var/lib/dpkg/info"), info.err));
+            return fail(failure_token(kSource, info.err == ENOENT
+                                                   ? PkgDbCause::unreadable
+                                                   : dir_open_cause(join(root, "var/lib/dpkg/info"), info.err)));
         for (const DpkgPackage* p : selected) {
             if (!yuzu::shared::valid_dpkg_architecture(p->architecture))
-                return fail(kSource, PkgDbCause::corrupt);
+                return fail(failure_token(kSource, PkgDbCause::corrupt));
             std::optional<yuzu::shared::FileRead> file;
             for (const auto& leaf : yuzu::shared::dpkg_list_leaves(p->name, p->architecture)) {
                 const std::uint64_t cap = std::min(lim.dpkg_max_bytes, budget.bytes_left);
@@ -1087,29 +1087,25 @@ dpkg_package_files(const std::string& root, const DpkgQuery& query, const std::v
                 file = std::move(r);
                 break;
             }
-            if (!file || (!file->ok() && file->error == yuzu::shared::ReadError::io && file->err == ENOENT))
-                return fail(kSource, PkgDbCause::unreadable); // an installed package with no list file
+            if (!file)
+                return fail(failure_token(kSource, PkgDbCause::unreadable)); // installed, no list file
             if (!file->ok())
-                return fail(kSource, cause_of(file->error));
+                return fail(failure_token(kSource, cause_of(file->error)));
             if (auto r = budget.charge_bytes(file->data.size()); !r)
-                return fail(kSource, r.error());
+                return fail(failure_token(kSource, r.error()));
             auto files = yuzu::shared::parse_dpkg_list(file->data, budget, lim.max_files);
             if (!files)
-                return fail(kSource, files.error());
+                return fail(failure_token(kSource, files.error()));
             out.instances.push_back(PackageInstance{p->version, p->architecture, std::move(*files)});
         }
     }
 
     // The closing half of the bracket: a journal record, or a different status identity, means dpkg ran
     // since the status read and a list above may not belong to it.
-    if (auto journal = dpkg_updates_failure(root, lim, budget); !journal.empty()) {
-        out.instances.clear();
-        out.ecosystem = HostPackages::Ecosystem::none;
-        out.failure = std::move(journal);
-        return out;
-    }
+    if (auto journal = dpkg_updates_failure(root, lim, budget); !journal.empty())
+        return fail(std::move(journal));
     if (stamp_dpkg_status(root) != before)
-        return fail("dpkg_status", PkgDbCause::changed_during_read);
+        return fail(failure_token("dpkg_status", PkgDbCause::changed_during_read));
     return out;
 }
 
@@ -1168,7 +1164,7 @@ read_package_files(const std::string& root, std::string_view name, const Limits&
         });
     if (!rpm.failure.empty())
         out.failure = rpm.failure;
-    else if (rpm.rpm) {
+    else if (rpm.has_packages) {
         out.ecosystem = HostPackages::Ecosystem::rpm;
         out.instances = std::move(instances);
     }
