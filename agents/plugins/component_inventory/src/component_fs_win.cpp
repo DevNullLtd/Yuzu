@@ -221,6 +221,10 @@ Targets scan_native_targets() {
     return scan_targets();
 }
 
+SweepTargets sweep_targets(const std::array<bool, 4>& requested) {
+    return plan_windows_sweep_targets(requested, [] { return scan_targets(); });
+}
+
 FsOps make_fs_ops(const Targets& targets) {
     return make_fs_ops(targets, live_drive_class);
 }

@@ -375,12 +375,41 @@ public:
     /// is NOT proof that a capture was lost: a rule never captured, a prior failed arm, a
     /// platform whose file mechanism cannot arm (the seed read runs before placement is decided,
     /// so nothing is re-captured there) and a genuinely lost capture all read the same. A read
-    /// error, a malformed record, a fingerprint mismatch (a retarget), a disabled rule and any
-    /// apply_rules after boot are not counted. Written only under mtx_ during the one start_local
-    /// walk (a second start_local is a no-op), so it is a per-boot constant afterwards; read
-    /// lock-free.
+    /// error on the baseline key of a rule whose row was read in the same walk (counted by
+    /// baseline_unreadable_at_boot() instead; a store-wide read failure is counted by no tally), a
+    /// malformed record (counted by baseline_malformed_at_boot() instead), a fingerprint mismatch (a retarget), a disabled
+    /// rule and any apply_rules after boot are not counted. Written only under mtx_ during the
+    /// one start_local walk (a second start_local is a no-op), so it is a per-boot constant
+    /// afterwards; read lock-free.
     /// Live on every agent today (not gated on prefer_spark_).
     [[nodiscard]] std::uint64_t baseline_rebaselined_at_boot() const noexcept;
+    /// #8019: the same boot-time count for the other half of "boot seed found no usable
+    /// baseline": rules whose boot re-arm seed lookup found a record that was PRESENT but
+    /// malformed (bad JSON, a wrong schema version or an invalid hash). Such a rule is
+    /// discarded and re-armed as if no baseline were on record, exactly like an Absent one, but
+    /// is counted here and NOT in baseline_rebaselined_at_boot(): the two are disjoint. A
+    /// read error (counted by baseline_unreadable_at_boot() only for a rule whose row was read
+    /// in the same walk; a store-wide read failure is counted by no tally), a fingerprint
+    /// mismatch (a retarget), a disabled rule and any apply_rules after boot are not counted. Same lifetime
+    /// and locking as baseline_rebaselined_at_boot() (written only under mtx_ during the one
+    /// start_local walk, read lock-free) and also live on every agent, not gated on
+    /// prefer_spark_. NOT proof that a capture was lost.
+    [[nodiscard]] std::uint64_t baseline_malformed_at_boot() const noexcept;
+    /// #5718: the same boot-time count for the third kind of unusable boot seed: rules whose
+    /// boot re-arm seed lookup could not READ that rule's baseline record (the local KV store
+    /// returned a read error for it), for a rule whose row the same boot walk had already read.
+    /// The record may be perfectly good; the lookup could not tell. Such a rule is re-armed as
+    /// if no baseline were on record, exactly like an Absent or Malformed one, but is counted
+    /// here and in neither of the other two: the three are disjoint (bad data is Malformed, a
+    /// failed read is this one). NOT counted: a store-wide fault (the walk lists the cached
+    /// rules through KvStore::list(), which returns an empty list on an error, so an unreadable
+    /// store presents zero rules and no seed lookup runs), a read error on a later push re-arm
+    /// (boot_rearm_walk_ is false then), a fingerprint mismatch (a retarget) and a disabled
+    /// rule. Same lifetime and locking as baseline_malformed_at_boot() (written only under mtx_
+    /// during the one start_local walk, read lock-free), live on every agent, not gated on
+    /// prefer_spark_. A per-boot count, not retained: it is not persisted, and the next boot
+    /// reports only what that boot's walk found. NOT proof that a capture was lost.
+    [[nodiscard]] std::uint64_t baseline_unreadable_at_boot() const noexcept;
     /// #4045: cumulative count of staged captures the #4021 overwrite guard REFUSED to write
     /// because a same-target record already existed (first capture wins). Not a failure and not
     /// part of baseline_persist_failures(). DIAGNOSTIC accessor with no production consumer and
@@ -796,6 +825,15 @@ public:
         test_spark_backend_op_deadline_ = deadline;
     }
 
+    /// TEST-ONLY (#5718): set GuardianSparkRuntime::Config::outbox_capacity (production 4096; the
+    /// runtime floors it at its own minimum of 2) so a case can fill the Spark outbox with a handful
+    /// of rules instead of thousands. Same ordering constraint and same ABI-boundary reason as
+    /// set_spark_backend_op_deadline_for_test above: MUST be called BEFORE wire_spark_engine(), a
+    /// call afterward is silently inert. No production caller.
+    void set_spark_outbox_capacity_for_test(std::size_t capacity) {
+        test_spark_outbox_capacity_ = capacity;
+    }
+
     /// Spread this agent's journal-maintenance phase and its forced pages over their
     /// intervals (C0 flip-checklist item 12). MUST be called BEFORE wire_spark_engine(),
     /// which is what constructs the worker.
@@ -989,6 +1027,23 @@ public:
     /// recent full_sync apply_rules emitted (empty before the first). Same contract as
     /// last_full_sync_preserved_line_for_test(). Locked, returned by value. No production caller.
     [[nodiscard]] std::string last_full_sync_rebuild_line_for_test() const;
+
+    /// TEST-ONLY (#5718): how many rules the most recent apply_rules marked for a forced verdict
+    /// (an Armed skip taken with emit_verdicts set; GuardianSparkRuntime::VerdictResync::Yes). Reset
+    /// at the start of every apply_rules' rule loop, so it reads 0 after an unflagged push.
+    /// Locked. No production caller.
+    [[nodiscard]] std::size_t last_verdict_resync_marked_for_test() const;
+
+    /// TEST-ONLY (#5718): the exact `Guardian: census resync requested (marked=N, full_sync=B,
+    /// path=P)` line the most recent FLAGGED apply_rules emitted (empty before the first). Recorded
+    /// at the point of emission, like last_full_sync_rebuild_line_for_test(). Locked, returned by
+    /// value. No production caller.
+    [[nodiscard]] std::string last_census_resync_line_for_test() const;
+
+    /// TEST-ONLY (#5718): how many census resync lines have been emitted, so "no line" (an
+    /// unflagged or refused push) is distinguishable from a line that reads marked=0. Locked. No
+    /// production caller.
+    [[nodiscard]] std::uint64_t census_resync_line_count_for_test() const;
 
     /// #4021: the `expected_hash` a file-hash-equals rule's most recent legacy arm
     /// attempt ended up with — empty if never armed as file-hash-equals, the
@@ -1300,7 +1355,13 @@ private:
     /// whichever path was attempted is errored, NEVER a silent fallback to
     /// the other. Called under mtx_. See ReconcileOutcome for what each value
     /// means and why Failed is narrower than "not Armed".
-    ReconcileOutcome reconcile_rule_locked(const yuzu::guardian::v1::GuaranteedStateRule& rule);
+    ///
+    /// #5718: `emit_verdicts` is the push's census-resync flag. It reaches only the Spark attach (as
+    /// GuardianSparkRuntime::VerdictResync); the legacy path ignores it. apply_rules passes the push's
+    /// own flag, the boot re-arm walk always passes false (it replays cached rules, never a server
+    /// request). It is the only bool parameter, so there is no argument-swap hazard.
+    ReconcileOutcome reconcile_rule_locked(const yuzu::guardian::v1::GuaranteedStateRule& rule,
+                                           bool emit_verdicts);
 
     /// Unwind a partially-completed wire_spark_engine() attempt, in the
     /// reverse order construction attempted the steps (each step is
@@ -1501,6 +1562,14 @@ private:
     /// baseline_rebaselined_at_boot()). Incremented only at reconcile_rule_locked's shared seed
     /// block with boot_rearm_walk_ set (mtx_ held); atomic so the heartbeat reads it lock-free.
     std::atomic<std::uint64_t> boot_rebaselined_{0};
+    /// #8019: rules whose boot seed lookup found a PRESENT but malformed baseline record (see
+    /// baseline_malformed_at_boot()). Same discipline as boot_rebaselined_ above, and disjoint
+    /// from it: the seed block bumps at most one of the two per rule.
+    std::atomic<std::uint64_t> boot_malformed_{0};
+    /// #5718: rules whose boot seed lookup got a READ ERROR from the KV store (see
+    /// baseline_unreadable_at_boot()). Same discipline as boot_rebaselined_, and disjoint from
+    /// it and from boot_malformed_: the seed block bumps at most one of the three per rule.
+    std::atomic<std::uint64_t> boot_unreadable_{0};
     /// TEST-ONLY (#4045): see set_apply_post_drain_hook_for_test / set_seed_read_hook_for_test.
     /// mtx_-guarded; null = no-op.
     std::function<void()> apply_post_drain_hook_for_test_;
@@ -1519,6 +1588,8 @@ private:
     std::chrono::milliseconds test_prune_interval_{0};
     /// TEST-ONLY (see set_spark_backend_op_deadline_for_test); nullopt = production default.
     std::optional<std::chrono::milliseconds> test_spark_backend_op_deadline_;
+    /// TEST-ONLY (see set_spark_outbox_capacity_for_test); nullopt = production default.
+    std::optional<std::size_t> test_spark_outbox_capacity_;
     /// Maintenance phase/forced-page jitter (see set_maintenance_jitter). OFF unless the
     /// production wiring turns it on, so every test's cadence stays deterministic.
     bool maintenance_jitter_{false};
@@ -1547,6 +1618,14 @@ private:
     std::unordered_map<std::string, ForcedRebuildEntry> forced_rebuilds_;
     /// TEST-ONLY (see last_full_sync_rebuild_line_for_test); empty = none emitted yet.
     std::string last_full_sync_rebuild_line_for_test_;
+    /// #5718: rules the current apply_rules marked for a forced verdict (mtx_-guarded; reset beside
+    /// preserved_tally_ at the start of each apply_rules' rule loop, incremented by
+    /// reconcile_rule_locked when attach_rule reports an Armed skip it marked).
+    std::size_t verdict_resync_marked_{0};
+    /// TEST-ONLY (see last_census_resync_line_for_test); empty = none emitted yet.
+    std::string last_census_resync_line_for_test_;
+    /// TEST-ONLY (see census_resync_line_count_for_test).
+    std::uint64_t census_resync_line_count_for_test_{0};
     /// TEST-ONLY (see last_file_expected_hash_for_test); empty = no file-hash-equals
     /// arm attempt has run yet.
     std::string last_file_expected_hash_for_test_;

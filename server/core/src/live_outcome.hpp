@@ -2,12 +2,14 @@
 
 /// @file live_outcome.hpp
 /// PURE closed vocabulary for the per-device live read (REST `POST /api/v1/dex/devices/{id}/live`
-/// and MCP `get_device_live`): the outcome token and the two metric label sets.
+/// and MCP `get_device_live`): the outcome token, the two metric label sets and the typed result
+/// status of the answer.
 ///
 /// `yuzu_server_live_requests_total{surface, kind, outcome}` takes every label value from this
 /// header, never from caller input, so its cardinality is bounded by construction:
 ///   - `surface` is `to_token(LiveSurface)`: rest | mcp;
-///   - `kind` is `kind_label()`: uptime | processes | unknown (anything else collapses to unknown);
+///   - `kind` is `kind_label()`: one of the 22 live kind names or `unknown` (anything else collapses
+///     to unknown, so a caller-supplied string is never a label value);
 ///   - `outcome` is `to_token(LiveOutcome)`.
 ///
 /// Header-only, no includes beyond the standard library, enrolled in the `device` seam-closure
@@ -43,18 +45,29 @@ enum class LiveSurface {
 inline constexpr char kLiveRequestsMetric[] = "yuzu_server_live_requests_total";
 inline constexpr char kLiveInFlightMetric[] = "yuzu_server_live_in_flight";
 
-/// Every value `kind_label` can return, so the boot-time pre-seeding walks the closed set.
-inline constexpr std::array<std::string_view, 3> kAllKindLabels = {"uptime", "processes", "unknown"};
+/// Every value `kind_label` can return: the 22 live kind names (the rows of the kind table in
+/// live_model.cpp, served or not) and `unknown`, so the boot-time pre-seeding walks the closed set.
+/// The vocabulary is the whole table now so that serving another kind never changes the label set
+/// or the series count; tests/unit/server/test_live_outcome.cpp cross-checks it against the table
+/// in both directions. `unknown` is last.
+inline constexpr std::array<std::string_view, 23> kAllKindLabels = {
+    "uptime",     "processes", "process_tree",  "services",   "users",           "netconfig",
+    "arp",        "dns_cache", "listening",     "connections", "capture_sources", "disk",
+    "hw_disks",   "hw_memory", "hw_processors", "hw_drivers", "battery",         "thermal",
+    "smart",      "volumes",   "adapters",      "wifi",       "unknown"};
+/// `kind_label` reads every entry but the last as a kind name and returns the last (`unknown`) for
+/// anything else, so `unknown` must stay last; a kind appended after it would never be a label.
+static_assert(kAllKindLabels.back() == std::string_view("unknown"),
+              "`unknown` must be the last entry of kAllKindLabels: kind_label() stops one short of it");
 /// Every `LiveSurface`, for the same walk.
 inline constexpr std::array<LiveSurface, 2> kAllLiveSurfaces = {LiveSurface::kRest, LiveSurface::kMcp};
 
-/// The metric label `kind`: the two kinds the surfaces serve, else `unknown` (a caller-supplied
-/// kind is never used as a label value).
+/// The metric label `kind`: the matching entry of `kAllKindLabels` (the label is that entry, never
+/// the argument), else `unknown`. A caller-supplied kind is therefore never used as a label value.
 [[nodiscard]] constexpr std::string_view kind_label(std::string_view kind) noexcept {
-    if (kind == "uptime")
-        return "uptime";
-    if (kind == "processes")
-        return "processes";
+    for (std::size_t i = 0; i + 1 < kAllKindLabels.size(); ++i)
+        if (kind == kAllKindLabels[i])
+            return kAllKindLabels[i];
     return "unknown";
 }
 
@@ -213,5 +226,80 @@ inline constexpr std::array<LiveOutcome, 34> kAllLiveOutcomes = {
 static_assert(kAllLiveOutcomes.size() ==
                   static_cast<std::size_t>(LiveOutcome::kNoTargets) + 1,
               "kAllLiveOutcomes must list every LiveOutcome enumerator");
+
+// ── The typed result status a plugin reported for its answer ─────────────────────────────────
+
+/// The plugin's own typed status for the answer (agent.proto `PluginResultStatus`, stored per
+/// response row as `plugin_result_status`), as the `result_status` field of the live result body on
+/// every kind and on both surfaces. It is NOT a metric label and NOT an outcome: a read whose
+/// device answered stays `ok` however the plugin graded its own answer.
+///
+/// The enumerators are ordered from the least to the most severe, so the WORST of several rows is
+/// the largest enumerator (`worse`). `kUndeclared` is the least: a response row that carries no
+/// typed status (every chunk row but the terminal one on the direct path, and any plugin that never
+/// reported one) must not hide a typed status on another row of the same answer. After it come
+/// `kOk` (the plugin reported success), `kConstrained` (it examined only part of what was asked, so
+/// the rows may be incomplete), `kUnavailable` (the source could not be read, so the rows say
+/// nothing) and `kPermissionDenied` (the source refused the agent, so the cause is a privilege and
+/// not a fault).
+enum class LiveResultStatus : unsigned char {
+    kUndeclared,
+    kOk,
+    kConstrained,
+    kUnavailable,
+    kPermissionDenied,
+};
+
+[[nodiscard]] constexpr std::string_view to_token(LiveResultStatus s) noexcept {
+    switch (s) {
+    case LiveResultStatus::kUndeclared:
+        return "undeclared";
+    case LiveResultStatus::kOk:
+        return "ok";
+    case LiveResultStatus::kConstrained:
+        return "constrained";
+    case LiveResultStatus::kUnavailable:
+        return "unavailable";
+    case LiveResultStatus::kPermissionDenied:
+        return "permission_denied";
+    }
+    return "undeclared"; // unreachable for a valid enumerator; keeps the function total
+}
+
+/// The closed vocabulary of `result_status`, least to most severe: the OpenAPI and MCP schemas
+/// declare exactly this enum, and a test pins them to it.
+inline constexpr std::array<LiveResultStatus, 5> kAllLiveResultStatuses = {
+    LiveResultStatus::kUndeclared, LiveResultStatus::kOk, LiveResultStatus::kConstrained,
+    LiveResultStatus::kUnavailable, LiveResultStatus::kPermissionDenied};
+static_assert(kAllLiveResultStatuses.size() ==
+                  static_cast<std::size_t>(LiveResultStatus::kPermissionDenied) + 1,
+              "kAllLiveResultStatuses must list every LiveResultStatus enumerator");
+
+/// The stored wire value (agent.proto `PluginResultStatus`: 0 undeclared, 1 ok, 2 unavailable,
+/// 3 permission_denied, 4 constrained) as this vocabulary. A value outside the declared range
+/// (including a negative one, or a status a newer agent adds) is `kConstrained`, never kept raw
+/// and never the least severe value: a status this server cannot read could not be graded
+/// complete, and reading it as `kUndeclared` would let a possibly failed read look unremarkable.
+/// Note that the wire order is NOT the severity order.
+[[nodiscard]] constexpr LiveResultStatus live_result_status_from_wire(int wire) noexcept {
+    switch (wire) {
+    case 1:
+        return LiveResultStatus::kOk;
+    case 2:
+        return LiveResultStatus::kUnavailable;
+    case 3:
+        return LiveResultStatus::kPermissionDenied;
+    case 0:
+        return LiveResultStatus::kUndeclared;
+    case 4:
+    default:
+        return LiveResultStatus::kConstrained;
+    }
+}
+
+/// The more severe of two statuses (the enumerator order above).
+[[nodiscard]] constexpr LiveResultStatus worse(LiveResultStatus a, LiveResultStatus b) noexcept {
+    return static_cast<unsigned char>(a) >= static_cast<unsigned char>(b) ? a : b;
+}
 
 } // namespace yuzu::server::live
