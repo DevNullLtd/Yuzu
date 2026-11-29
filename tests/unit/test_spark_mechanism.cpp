@@ -24190,7 +24190,8 @@ TEST_CASE("Registry spark (real mechanism): the empty-subkey root-key watch is n
 // the retry's commit is the next thing that happens and the count of synthetic fires is read
 // at exactly one. Verification then resumes with the duplicate healthy: it decides and faults
 // nothing. Mutations pinned: the debt not recorded at the strike fault -> the wait for the
-// synthetic fire times out; recorded twice -> the count reads two.
+// synthetic fire times out; a second commit-time delivery of the same debt -> the count reads
+// two (the debt itself is a flag, so a second record is a no-op).
 TEST_CASE("Registry spark (real mechanism): a change made inside the Deferred window of a strike "
           "fault is not lost, and the retry delivers the owed gap with one synthetic fire "
           "(compound CH-1, #7877 item 32)",
@@ -24364,6 +24365,9 @@ TEST_CASE("Registry spark (real mechanism): unwatch and stop while verification 
     CHECK(h.counters().verify_launched >= 2);
 
     SECTION("an Ancestor watch is unwatched and a new watch is deferred by admission, not lost") {
+        // Pins the documented #8188 item 35 residual: the lane slot stays held until the parked
+        // worker returns. A fix that frees the slot at unwatch turns the admission-rejected
+        // REQUIRE below red, and the case is then to be rewritten, not relaxed.
         const auto rejected0 = h.counters().probe_admission_rejected;
         const auto backend0 = h.counters().probe_backend_failed;
         const auto discarded0 = h.counters().probe_discarded;
@@ -24420,7 +24424,10 @@ TEST_CASE("Registry spark (real mechanism): unwatch and stop while verification 
         const auto stop_begin = std::chrono::steady_clock::now();
         h.engine.stop();
         const auto stop_took = std::chrono::steady_clock::now() - stop_begin;
-        CHECK(stop_took < kDeafBound); // returned, not waiting for a parked probe worker
+        // returned, not waiting for a parked probe worker. Limit: the park has no timeout and the
+        // gate opens only after stop() returns, so a stop() that waited would hang until the
+        // meson timeout instead of failing this CHECK.
+        CHECK(stop_took < kDeafBound);
         // stop() counts one orphan per live watch whose probe is still undone: both watches.
         const auto orphans = h.raw->stats().quarantined_total - quarantined0;
         CHECK(orphans == 2);
