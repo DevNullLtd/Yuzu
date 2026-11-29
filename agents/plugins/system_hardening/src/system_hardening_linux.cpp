@@ -25,15 +25,10 @@
  * replaces /proc/sys or a subtree of it (ProcSubset=pid, a tmpfs overmount, a container or
  * chroot that does not expose it) never reports a clean absent/OK for hardening it never
  * probed. Same rule as the sibling platform_security plugin's efivarfs/securityfs
- * check. All keys but net.core.bpf_jit_harden are kernel-global (not namespaced), so a containerised
- * agent reads the kernel the agent runs on: the host's for a shared-kernel runtime (runc), the guest
+ * check. These thirteen keys are kernel-global (not namespaced), so a containerised agent reads
+ * the kernel the agent runs on: the host's for a shared-kernel runtime (runc), the guest
  * kernel's under Kata or a microVM, and gVisor's synthetic procfs (which reports the procfs
  * magic but implements only some of the keys; the rest read `absent`).
- *
- * net.core.bpf_jit_harden is registered only in the initial network namespace (a private one
- * reads `absent`) and, on the measured kernels (7.0.12 and 6.18.58.1, 2026-11-28), is mode 0600: open() is
- * refused (EACCES) for a non-root uid and read() is refused (EPERM) for root without
- * CAP_SYS_ADMIN. Either refusal gives the same `<key>:eacces` row and PERMISSION_DENIED.
  */
 #include "system_hardening_legs.hpp"
 

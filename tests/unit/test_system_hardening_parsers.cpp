@@ -7,7 +7,6 @@
  * (tests/unit/fixtures/wave8/system_hardening/, each with a .provenance.txt):
  *   linux/proc_sys_debian12.txt             REAL CAPTURE (docker container)
  *   linux/proc_sys_hostnet_nonroot_kernel6.txt  REAL CAPTURE (uid 65534, host netns)
- *   linux/proc_sys_private_netns_kernel6.txt    REAL CAPTURE (root, private netns)
  *   macos/sysctl_posture_macos26.txt        REAL CAPTURE (this Mac)
  *   linux/proc_sys_malformed.txt            RECONSTRUCTION (malformed values)
  * Line shape: <key>\t<ok|err>\t<value or the tool's error text>.
@@ -120,7 +119,7 @@ TEST_CASE("system_hardening: the Linux allowlist is exactly the specified keys, 
         "kernel.dmesg_restrict",     "kernel.unprivileged_bpf_disabled", "kernel.sysrq",
         "fs.protected_hardlinks",    "fs.protected_symlinks", "fs.protected_fifos",
         "fs.protected_regular",      "fs.suid_dumpable",
-        "kernel.perf_event_paranoid", "net.core.bpf_jit_harden", "kernel.bpf_stats_enabled"};
+        "kernel.perf_event_paranoid", "kernel.bpf_stats_enabled"};
     REQUIRE(kLinuxAllowlist.size() == expected.size());
     for (std::size_t i = 0; i < expected.size(); ++i) {
         CHECK(kLinuxAllowlist[i].key == expected[i]);
@@ -233,8 +232,6 @@ TEST_CASE("system_hardening: evaluate_linux maps every allowlisted key's documen
         {"kernel.perf_event_paranoid", "3", P::enabled},
         {"kernel.perf_event_paranoid", "4", P::enabled},
         {"kernel.perf_event_paranoid", "2147483647", P::enabled},
-        {"net.core.bpf_jit_harden", "0", P::disabled}, {"net.core.bpf_jit_harden", "1", P::partial},
-        {"net.core.bpf_jit_harden", "2", P::enabled},
     };
     for (const auto& c : cases) {
         INFO(c.key << " = " << c.raw);
@@ -258,8 +255,6 @@ TEST_CASE("system_hardening: evaluate_linux returns unmodelled, never a guess, f
     CHECK(evaluate_linux("kernel.not_allowlisted", "1") == PostureState::unmodelled);
     for (const char* raw : {"-2", "2147483648"})
         CHECK(evaluate_linux("kernel.perf_event_paranoid", raw) == PostureState::unmodelled);
-    for (const char* raw : {"3", "-1"})
-        CHECK(evaluate_linux("net.core.bpf_jit_harden", raw) == PostureState::unmodelled);
 }
 
 TEST_CASE("system_hardening: evaluate_macos_int / evaluate_macos_string", "[system_hardening][mapper]") {
@@ -665,8 +660,7 @@ TEST_CASE("system_hardening: kern.bootargs is judged and emitted whole",
 }
 
 namespace {
-constexpr std::string_view kNewKeys[] = {"kernel.perf_event_paranoid", "net.core.bpf_jit_harden",
-                                         "kernel.bpf_stats_enabled"};
+constexpr std::string_view kNewKeys[] = {"kernel.perf_event_paranoid", "kernel.bpf_stats_enabled"};
 
 /// A reader that returns `refused` for one key and a clean "1" for every other.
 auto reader_failing_only(std::string_view key, int err) {
@@ -732,18 +726,6 @@ TEST_CASE("system_hardening: a kernel.bpf_stats_enabled value reads unmodelled w
     const auto s = select_status(acc, any_denied(rows));
     CHECK(s.status == YUZU_RESULT_STATUS_OK);
     CHECK(s.completeness == YUZU_RESULT_COMPLETENESS_FULL);
-}
-
-// Fails under: the net.core key's directory chain being wrong, or a hidden net subtree reading
-// as absent rather than unreadable.
-TEST_CASE("system_hardening: net.core.bpf_jit_harden probes net/core, net, /proc/sys; a hidden "
-          "net subtree is unreadable",
-          "[system_hardening][classify]") {
-    const std::string leaf = "/proc/sys/net/core/bpf_jit_harden";
-    CHECK(surface_probe_dirs(leaf) ==
-          std::vector<std::string>{"/proc/sys/net/core", "/proc/sys/net", "/proc/sys"});
-    FakeStatfs hidden{{{"/proc/sys/net", fs_of(kTmpfsMagic)}}, {}};
-    CHECK(resolve_leaf_errno(ENOENT, surface_is_procfs(leaf, hidden)) == ENODEV);
 }
 
 // Fails under: a hidden /proc/sys (what the Linux leg hands the pure layer after the surface
@@ -923,41 +905,20 @@ TEST_CASE("system_hardening: REAL CAPTURE docker debian:12 /proc/sys reads",
     CHECK(acc.reason().empty());
 }
 
-TEST_CASE("system_hardening: REAL CAPTURE uid 65534 in the host netns: bpf_jit_harden unreadable",
+TEST_CASE("system_hardening: REAL CAPTURE uid 65534 in the host netns: the new keys read clean",
           "[system_hardening][fixture]") {
     ConstraintAccumulator acc;
     const auto rows = collect_linux_posture(
         linux_reader_over(load_fixture("linux", "proc_sys_hostnet_nonroot_kernel6.txt")), acc);
     REQUIRE(rows.size() == kLinuxAllowlist.size());
-    REQUIRE(rows.size() == 14);
+    REQUIRE(rows.size() == 13);
     using P = PostureState;
     CHECK(state_of(rows, "kernel.perf_event_paranoid") == P::enabled); // 2
     CHECK(raw_of(rows, "kernel.perf_event_paranoid") == "2");
     CHECK(state_of(rows, "kernel.bpf_stats_enabled") == P::unmodelled); // an accounting switch
     CHECK(raw_of(rows, "kernel.bpf_stats_enabled") == "0");
-    // The refused read: registered here, mode 0600, EACCES at open() for a non-root uid.
-    CHECK(state_of(rows, "net.core.bpf_jit_harden") == P::unreadable);
-    CHECK(raw_of(rows, "net.core.bpf_jit_harden") == "-");
-    CHECK(acc.reason() == "net.core.bpf_jit_harden:eacces");
-    CHECK(any_denied(rows));
-    const auto s = select_status(acc, any_denied(rows));
-    CHECK(s.status == YUZU_RESULT_STATUS_PERMISSION_DENIED);
-    CHECK(s.completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
-    CHECK(s.provenance == "net.core.bpf_jit_harden:eacces");
-}
-
-TEST_CASE("system_hardening: REAL CAPTURE root in a private netns: bpf_jit_harden absent",
-          "[system_hardening][fixture]") {
-    ConstraintAccumulator acc;
-    const auto rows = collect_linux_posture(
-        linux_reader_over(load_fixture("linux", "proc_sys_private_netns_kernel6.txt")), acc);
-    REQUIRE(rows.size() == kLinuxAllowlist.size());
-    // Registered only in the initial network namespace: ENOENT on procfs is `absent`, no token.
-    CHECK(state_of(rows, "net.core.bpf_jit_harden") == PostureState::absent);
-    CHECK(raw_of(rows, "net.core.bpf_jit_harden") == "-");
-    CHECK_FALSE(has_token_for(acc, "net.core.bpf_jit_harden"));
     CHECK_FALSE(acc.any_failure());
-    CHECK(acc.reason().empty());
+    CHECK_FALSE(any_denied(rows));
     const auto s = select_status(acc, any_denied(rows));
     CHECK(s.status == YUZU_RESULT_STATUS_OK);
     CHECK(s.completeness == YUZU_RESULT_COMPLETENESS_FULL);

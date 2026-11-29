@@ -20,7 +20,7 @@ metadata:
   description: >
     Reports one row per allowlisted exploit-mitigation or kernel-hardening
     key: which OS, which key, the raw value read, and a state token. Linux
-    reads fourteen /proc/sys keys, macOS four sysctl keys, Windows the
+    reads thirteen /proc/sys keys, macOS four sysctl keys, Windows the
     system-wide mitigation registry values plus the agent process's own
     DEP/ASLR/CFG policy. A key that does not exist on this host reads
     `absent`, which is a normal answer and not a failure; a key that exists
@@ -34,11 +34,7 @@ metadata:
     confirmed procfs adds the reason `proc_sys:not_visible` and reports
     CONSTRAINED/PARTIAL with every row still `absent`. In a container the
     Linux keys are those of the kernel the agent runs on (the host's under a
-    shared-kernel runtime). On the kernels measured (7.0.12 and
-    6.18.58.1, 2026-11-28), net.core.bpf_jit_harden needs CAP_SYS_ADMIN and only the
-    initial network namespace registers it: where the kernel exposes it in
-    the agent's namespace and refuses the read, the key reads `unreadable`
-    and the run is PERMISSION_DENIED/PARTIAL. kernel.bpf_stats_enabled is an
+    shared-kernel runtime). kernel.bpf_stats_enabled is an
     accounting switch, not a protection, so it always reads `unmodelled` and
     its raw value is the answer.
   tags: [system_hardening, security, posture]

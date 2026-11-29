@@ -135,8 +135,6 @@ inline constexpr ValueRule kSuidDump[] = {{0, 0, enabled}, {1, 1, disabled}, {2,
 // without CAP_PERFMON (default 2).
 inline constexpr ValueRule kPerfParanoid[] = {
     {-1, -1, disabled}, {0, 1, partial}, {2, 2147483647, enabled}};
-// bpf_jit_harden: 0 off; 1 hardens unprivileged users only; 2 hardens all users.
-inline constexpr ValueRule kBpfJitHarden[] = {{0, 0, disabled}, {1, 1, partial}, {2, 2, enabled}};
 // bpf_stats_enabled: an accounting switch (per-program BPF run statistics), not a protection.
 // Neither documented value is a hardening state, so both read `unmodelled` on purpose and the
 // raw column carries the value. An explicit rule, not an empty span: the allowlist needs a
@@ -160,7 +158,7 @@ struct LinuxKey {
 
 // key -> path in ONE table; there is deliberately no /proc/sys walk and the
 // action takes no parameters, so no request-supplied text reaches a path.
-inline constexpr std::array<LinuxKey, 14> kLinuxAllowlist{{
+inline constexpr std::array<LinuxKey, 13> kLinuxAllowlist{{
     {"kernel.randomize_va_space", "/proc/sys/kernel/randomize_va_space", rules::kAslr},
     {"kernel.kptr_restrict", "/proc/sys/kernel/kptr_restrict", rules::kKptr},
     {"kernel.yama.ptrace_scope", "/proc/sys/kernel/yama/ptrace_scope", rules::kPtrace},
@@ -173,7 +171,6 @@ inline constexpr std::array<LinuxKey, 14> kLinuxAllowlist{{
     {"fs.protected_regular", "/proc/sys/fs/protected_regular", rules::kProtectedFile},
     {"fs.suid_dumpable", "/proc/sys/fs/suid_dumpable", rules::kSuidDump},
     {"kernel.perf_event_paranoid", "/proc/sys/kernel/perf_event_paranoid", rules::kPerfParanoid},
-    {"net.core.bpf_jit_harden", "/proc/sys/net/core/bpf_jit_harden", rules::kBpfJitHarden},
     {"kernel.bpf_stats_enabled", "/proc/sys/kernel/bpf_stats_enabled", rules::kBpfStats},
 }};
 

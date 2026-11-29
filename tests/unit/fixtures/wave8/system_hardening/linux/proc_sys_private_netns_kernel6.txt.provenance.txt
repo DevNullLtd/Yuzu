@@ -1,7 +1,0 @@
-host: WSL2 Linux host (x86_64)
-os: Linux 6.18.58.1-microsoft-standard-WSL2 (Ubuntu 26.04); kernel major 6, hence the kernel6 file name
-identity: root (uid 0, all capabilities) in a private network namespace (unshare -n)
-command: for k in <14 allowlisted keys>; do p=/proc/sys/$(echo $k | tr . /); v=$(cat $p 2>&1) && printf "%s\tok\t%s\n" $k "$v" || printf "%s\terr\t%s\n" $k "$v"; done   (sh cap.sh)
-date: 2026-11-28
-status: REAL CAPTURE. net.core.bpf_jit_harden is registered only in the initial network namespace, so in a private one it is genuinely absent (ENOENT): the real absent case for this key.
-lines: 14 (budget 20)
