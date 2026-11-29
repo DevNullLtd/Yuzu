@@ -391,10 +391,10 @@ template <typename Pred>
 /// is one. Such a link answers as its target once resolved, so no test of the resolved path can see
 /// it. ONE `openat2(O_PATH, RESOLVE_NO_MAGICLINKS)` call: the kernel refuses a magic link anywhere
 /// in the walk with ELOOP, nothing is opened for use and the descriptor is closed at once. Only ELOOP
-/// answers true. ENOSYS (a kernel before 5.6), a seccomp refusal (EPERM) and every other errno
-/// answer false, so on such a host the caller's spelling test is the only guard. It touches `path`
-/// like the open that follows would: call it only where that open is already allowed. False off
-/// Linux.
+/// answers true; a plain symlink loop also answers ELOOP and is refused (fail closed). ENOSYS (a
+/// kernel before 5.6), a seccomp refusal (EPERM) and every other errno answer false, so on such a
+/// host the caller's spelling test is the only guard. It touches `path` like the open that follows
+/// would: call it only where that open is already allowed. False off Linux.
 [[nodiscard]] inline bool crosses_procfs_magic_link(const std::string& path) noexcept {
 #if defined(__linux__) && defined(SYS_openat2)
     struct OpenHow { // declared locally so an old linux-libc-dev still compiles
@@ -405,12 +405,9 @@ template <typename Pred>
     constexpr std::uint64_t kResolveNoMagicLinks = 0x02;
     how.flags = static_cast<std::uint64_t>(O_PATH | O_CLOEXEC);
     how.resolve = kResolveNoMagicLinks;
-    const long fd = ::syscall(SYS_openat2, AT_FDCWD, path.c_str(), &how, sizeof(how));
-    if (fd >= 0) {
-        ::close(static_cast<int>(fd));
-        return false;
-    }
-    return errno == ELOOP;
+    const yuzu::shared::ScopedFile opened{
+        static_cast<int>(::syscall(SYS_openat2, AT_FDCWD, path.c_str(), &how, sizeof(how)))};
+    return !opened.valid() && errno == ELOOP;
 #else
     (void)path;
     return false;

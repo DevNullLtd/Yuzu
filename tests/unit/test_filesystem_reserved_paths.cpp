@@ -229,6 +229,13 @@ TEST_CASE("is_proc_secret_path: the agent's own /proc entries and any pid's secr
     CHECK(rsv::is_proc_secret_path("/proc/77/map_files", 4242));
     CHECK(rsv::is_proc_secret_path("/proc/77/task/78/numa_maps", 4242));
     CHECK(rsv::is_proc_secret_path("/proc/77/map_files/7f00-7f10", 4242));
+    // Entries the kernel serves only after a ptrace access check (ADR-3009): refused for every pid.
+    for (const char* p : {"/proc/77/stat", "/proc/77/io", "/proc/77/personality", "/proc/77/wchan",
+                          "/proc/77/pagemap", "/proc/77/task/78/stat"}) {
+        INFO(p);
+        CHECK(rsv::is_proc_secret_path(p, 4242));
+    }
+    CHECK_FALSE(rsv::is_proc_secret_path("/proc/77/statm", 4242));     // exact-name match
     CHECK_FALSE(rsv::is_proc_secret_path("/proc/77/status", 4242));    // ordinary introspection
     CHECK_FALSE(rsv::is_proc_secret_path("/proc/cpuinfo", 4242));
     CHECK_FALSE(rsv::is_proc_secret_path("/proc/4242x/status", 4242));
@@ -263,7 +270,7 @@ TEST_CASE("is_proc_secret_spelling: the caller's spelling is judged before any r
     CHECK(rsv::is_proc_secret_spelling("/proc//self/status", cwd, 4242));
     // Ordinary introspection stays allowed, however it is spelled.
     for (const char* p : {"/proc/77/status", "/proc//77/./status", "/proc/77/../77/status",
-                          "/proc/cpuinfo", "/home/u/proc/77/exe", "/tmp/../etc/passwd", "/proc/77/stat"}) {
+                          "/proc/cpuinfo", "/home/u/proc/77/exe", "/tmp/../etc/passwd", "/proc/77/statm"}) {
         INFO(p);
         CHECK_FALSE(rsv::is_proc_secret_spelling(p, cwd, 4242));
     }

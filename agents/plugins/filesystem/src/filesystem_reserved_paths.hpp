@@ -144,6 +144,9 @@ struct Set {
 /// guard. A path whose canonical form is `/proc/<digits>/<name>` (or `/proc/<digits>/task/<tid>/<name>`)
 /// is refused when `<digits>` is `own_pid` (the agent: its environ carried the enrolment token) for
 /// EVERY name under it, and for any other pid when `<name>` is one of the secret-bearing files below.
+/// The list also names entries the kernel serves only after a ptrace access check (`stat`, `io`,
+/// `personality`, `wchan`, `pagemap`): the CAP_SYS_PTRACE grant would otherwise open them for other
+/// accounts (ADR-3009).
 /// `/proc/self` and `/proc/thread-self` are symlinks, so a canonicalised path already names the pid;
 /// the literal spellings are refused as well for a caller that passes a non-canonical string.
 /// Pure; non-Linux callers never pass a /proc path (it simply does not match there).
@@ -172,9 +175,10 @@ struct Set {
         tail = tail.substr(s2 + 1);
     }
     const auto first = tail.substr(0, tail.find('/'));
-    for (std::string_view name : {"environ", "mem", "maps", "smaps", "smaps_rollup", "numa_maps",
-                                  "map_files", "cmdline", "fd", "fdinfo", "auxv", "stack", "syscall",
-                                  "mountinfo", "cwd", "root", "exe"})
+    for (std::string_view name :
+         {"environ", "mem", "maps", "smaps", "smaps_rollup", "numa_maps", "map_files", "cmdline",
+          "fd", "fdinfo", "auxv", "stack", "syscall", "mountinfo", "cwd", "root", "exe", "stat", "io",
+          "personality", "wchan", "pagemap"})
         if (first == name)
             return true;
     return false;
