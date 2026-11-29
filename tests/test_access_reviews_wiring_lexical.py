@@ -604,6 +604,17 @@ def owner_problems(server, rest, mcp, settings, model):
         out.append("server.cpp no longer wires &metrics_ into the owner (the degrade counter would go dark)")
     if not re.search(r"access_review_grant_owner_\.reset\(\);.{0,200}access_review_store_\.reset\(\);", server):
         out.append("server.cpp stop() no longer resets the owner before access_review_store_/the pool")
+    # #6969 in-flight budget: the slot is taken BEFORE the grant read, moved into the returned
+    # population, and carried into the Access page view. Dropping any of the three silently
+    # unbounds the memory the budget exists to bound (a plain vector copy compiles and slices the
+    # lease off), so each is pinned.
+    b, r = model.find("begin_population_build()"), model.find("read_all_checked()")
+    if b < 0 or r < 0 or b > r:
+        out.append("build_access_review no longer takes the in-flight slot BEFORE the grant read")
+    if "AccessReviewPopulation out(std::move(*lease))" not in model:
+        out.append("build_access_review no longer moves the in-flight lease into the returned population")
+    if not gf or "rows->lease()" not in gf.group(1):
+        out.append("server.cpp .grants_fn no longer copies the population's lease into the Access page view")
     for module in ("settings_routes_", "rest_api_v1_", "mcp_server_"):
         if f"{module}->set_access_review_grant_owner(access_review_grant_owner_.get());" not in server:
             out.append(f"server.cpp no longer calls {module}->set_access_review_grant_owner(...)")
@@ -617,6 +628,51 @@ def owner_problems(server, rest, mcp, settings, model):
             if not c.rstrip().endswith(arg):
                 out.append(f"{name}: a build_access_review( call does not pass {arg} last")
     return out
+
+
+OWNER_FILES = {"access_review_grant_owner.cpp", "access_review_grant_owner.hpp",
+               "access_review_model.cpp", "access_review_model.hpp"}
+
+
+def stray_population_callers(sources):
+    """`read_all_checked(` and `begin_population_build(` have ONE production caller, build_access_review
+    (access_review_model.cpp), so every surface goes through the in-flight budget. A second caller
+    would build a population outside it. `sources` maps file name -> text; the owner and the model
+    are exempt. Comments are stripped first."""
+    out = []
+    for name, text in sorted(sources.items()):
+        if name in OWNER_FILES:
+            continue
+        code = normalise(strip_block_comments(text))
+        for token in ("read_all_checked(", "begin_population_build("):
+            if token in code:
+                out.append(f"{name}: calls {token[:-1]} outside build_access_review (the in-flight budget)")
+    return out
+
+
+class StrayPopulationCallers(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.sources = {p.name: p.read_text(encoding="utf-8")
+                       for p in sorted(list(SRC_DIR.glob("*.cpp")) + list(SRC_DIR.glob("*.hpp")))}
+
+    def test_no_second_caller(self):
+        p = stray_population_callers(self.sources)
+        for m in p:
+            print(f"\n::error::{TAG}: {m}{HINT}", file=sys.stderr)
+        self.assertEqual(p, [])
+
+    def test_pattern_is_live(self):
+        mutated = dict(self.sources)
+        mutated["rest_api_v1.cpp"] = mutated["rest_api_v1.cpp"] + "\nauto x = access_review_grants->read_all_checked();\n"
+        self.assertTrue(stray_population_callers(mutated))
+        mutated = dict(self.sources)
+        mutated["server.cpp"] = mutated["server.cpp"] + "\nauto l = owner->begin_population_build();\n"
+        self.assertTrue(stray_population_callers(mutated))
+        # A mention in a comment is not a call.
+        mutated = dict(self.sources)
+        mutated["server.cpp"] = mutated["server.cpp"] + "\n/* read_all_checked() */\n"
+        self.assertEqual(stray_population_callers(mutated), [])
 
 
 class GrantOwnerWiring(unittest.TestCase):
@@ -660,6 +716,15 @@ class GrantOwnerWiring(unittest.TestCase):
                 "access_review_store_.reset();\n"
                 "        access_review_grant_owner_.reset(); // #6969: borrows pg_pool_, drop before the pool",
                 1), rest, mcp, settings, model)),
+            ("the slot is taken after the read", (server, rest, mcp, settings,
+                                                  model.replace("begin_population_build()", "@@B@@", 1).replace(
+                                                      "read_all_checked()", "begin_population_build()", 1).replace(
+                                                      "@@B@@", "read_all_checked()", 1))),
+            ("the lease is not moved into the population", (server, rest, mcp, settings,
+                                                            model.replace("AccessReviewPopulation out(std::move(*lease))",
+                                                                          "AccessReviewPopulation out"))),
+            ("the page view stops copying the lease", (server.replace("rows->lease()", "rows_x()"),
+                                                       rest, mcp, settings, model)),
             ("the model stops using the owner", (server, rest, mcp, settings,
                                                  model.replace("grants->read_all_checked()", "grants_x()"))),
         ]

@@ -34,8 +34,12 @@
 /// once a minute per group, the id passed through the log sanitiser): it means the foreign key
 /// was bypassed. It is not a fault.
 ///
+/// A request past the in-flight budget is refused with reason `concurrency_budget` (see
+/// `begin_population_build`), never queued and never served a shortened list.
+///
 /// Read-only, no state written, idempotent per call.
 
+#include "access_review_inflight.hpp"
 #include "access_review_model.hpp" // ScopedGrant (pure; names no store)
 #include "refusal_log_throttle.hpp"
 
@@ -55,8 +59,21 @@ namespace yuzu::server {
 
 class AccessReviewGrantOwner {
 public:
+    /// At most this many access-review populations exist at once on this server process (see
+    /// `access_review_inflight.hpp`). Sized from a measurement at 1.02M grant rows: one export in a
+    /// process that had already served a smaller run peaked at about 2.9 GB resident, and with
+    /// three served and the rest refused the sampled resident peak was 6.2 GB (9.0 GB process
+    /// high-water over the whole run; about 5 GB stays resident afterwards).
+    /// It is a count of builds, not a memory cap, and response bodies held by the HTTP layer are
+    /// outside it. Not an operator setting.
+    static constexpr int kDefaultMaxInflight = 3;
+
+    /// The refusal text (defined with the budget, `access_review_inflight.hpp`).
+    static constexpr const char* kPopulationBusyMessage = yuzu::server::kPopulationBusyMessage;
+
     /// `pool` and `metrics` (optional) are borrowed and must outlive this owner.
-    explicit AccessReviewGrantOwner(pg::PgPool& pool, yuzu::MetricsRegistry* metrics = nullptr);
+    explicit AccessReviewGrantOwner(pg::PgPool& pool, yuzu::MetricsRegistry* metrics = nullptr,
+                                    int max_inflight = kDefaultMaxInflight);
 
     AccessReviewGrantOwner(const AccessReviewGrantOwner&) = delete;
     AccessReviewGrantOwner& operator=(const AccessReviewGrantOwner&) = delete;
@@ -66,11 +83,18 @@ public:
     /// reason (`pool acquire timed out` or `query failed`), naming no subject.
     [[nodiscard]] std::expected<std::vector<ScopedGrant>, std::string> read_all_checked() const;
 
+    /// A slot for building ONE population, or `unexpected` when the budget is spent (reason
+    /// `concurrency_budget`, counted and sample-logged like every other degrade). The error text
+    /// names no subject and is retryable: nothing is built, nothing is truncated.
+    [[nodiscard]] std::expected<AccessReviewInflightBudget::Lease, std::string>
+    begin_population_build() const;
+
 private:
     [[nodiscard]] std::unexpected<std::string> fault(const char* reason, std::string message) const;
 
     pg::PgPool& pool_;
     yuzu::MetricsRegistry* metrics_;
+    AccessReviewInflightBudget inflight_;
     mutable RefusalLogThrottle log_throttle_;
 };
 

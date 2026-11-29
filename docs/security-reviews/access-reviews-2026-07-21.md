@@ -784,6 +784,16 @@ listed; the gate, flag != revoke, append-only history with no prune, and reviewe
   the export and open answer `503` (REST) or an internal error with a retry hint (MCP), and the two pages show
   their unavailable state. It is counted by `yuzu_access_review_grant_read_degrade_total{reason}`. It is never a
   fleet-only or partial list.
+- **Memory bound.** At most three populations are built at once (`access_review_inflight.hpp`); a fourth request is
+  refused with the same `503` or internal error, counted as `concurrency_budget`, and builds nothing. Measured on
+  2026-11-28 on one test server with 1.02 million grant rows (20,000 principals with 50 groups each): a single JSON
+  export, in a process that had already served a smaller run, peaked at about 2.9 GB resident, eight concurrent exports peaked at 12.2 GB without the bound
+  (14.9 GB process high-water over the whole test run), and with the bound (three served, five refused) the sampled
+  resident peak was 6.2 GB and the process high-water 9.0 GB. The export
+  stays unpaginated and complete, so the bound is on how many exist at once, never on how many rows one holds. Three in
+  flight is not a hard memory cap: the response body the HTTP layer holds after the handler returns, and memory the
+  process keeps after a burst, are outside it. One principal can hold all three slots (the work stays within its own
+  privilege and every completed build is attributable), and the Access and Settings pages share the budget with the export.
 - **Row semantics.** `effective_permission_count` is per row (the distinct allow permissions of that row's
   roles). A group row's permissions apply to that group's devices and its descendant groups' devices; the
   export is assignment evidence, not a historical device-reach record, because it freezes neither the hierarchy

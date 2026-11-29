@@ -78,7 +78,7 @@ void fill_orphan(AccessReviewRow& row) {
 
 } // namespace
 
-std::expected<std::vector<AccessReviewRow>, std::string>
+std::expected<AccessReviewPopulation, std::string>
 build_access_review(AuthDB* users, RbacStore* rbac, EnginePrincipalStore* engines,
                     ApiTokenStore* tokens, DirectorySync* dirsync,
                     const AccessReviewGrantOwner* grants) {
@@ -97,6 +97,11 @@ build_access_review(AuthDB* users, RbacStore* rbac, EnginePrincipalStore* engine
     // one snapshot (the owner) — not a per-roster-member fan-out. A roster walk can never see a
     // grant whose principal was deleted, or an OIDC/SSO principal never materialized into a
     // roster; this can't miss any of those, because it reads the grants directly.
+    // Taken BEFORE the read and held by the returned population, so the grants, the rows and the
+    // caller's serialisation of them are all inside the budget (#6969).
+    auto lease = grants->begin_population_build();
+    if (!lease)
+        return std::unexpected(lease.error());
     auto grants_r = grants->read_all_checked();
     if (!grants_r)
         return std::unexpected("failed to read grants: " + grants_r.error());
@@ -188,7 +193,7 @@ build_access_review(AuthDB* users, RbacStore* rbac, EnginePrincipalStore* engine
         b.scope_group_found = b.scope_group_found && g.scope_group_found;
     }
 
-    std::vector<AccessReviewRow> out;
+    AccessReviewPopulation out(std::move(*lease));
     out.reserve(grouped.size());
     for (auto& [key, bucket] : grouped) {
         const auto& [ptype, pid, scope_id] = key;

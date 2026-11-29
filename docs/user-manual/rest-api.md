@@ -5039,7 +5039,13 @@ caller — see the note above). `503` with
 `retry_after_ms` 5000 —
 **fail-loud**: a read across the grants, users, groups, engine-principals, or
 tokens failed, or the grant reader is not wired (the grant read waits at most
-2 seconds for a database connection). This endpoint never returns a silent
+2 seconds for a database connection), or three access-review builds are already
+in flight on this server process (an export, a campaign open, or an Access or
+Settings page load): the message is `too many access reviews are being built at once; retry shortly`, nothing is queued, and no shortened
+list is returned. A refused REST export writes no audit row; the counter
+`yuzu_access_review_grant_read_degrade_total{reason="concurrency_budget"}` is its
+only record. The export is one complete, unpaginated response whose size grows with the number of grants
+(about 356 MB for JSON at 1.02 million grants on one test server). This endpoint never returns a silent
 partial export, and never a list of fleet-wide grants alone — an empty 200
 always means "no grants", never "the read partially failed". If the
 export's own audit row fails to persist, the response carries a
@@ -5160,7 +5166,8 @@ API-token callers are exempt). `415` — `Content-Type` is not
 `application/json`. `503` — the access-review store is unavailable, or
 the grant-population read failed (a failed read of the group-scoped grants is a
 `503` with `retry_after_ms` 5000, never a campaign that froze fleet-wide grants
-alone).
+alone), or three access-review builds are already in flight on this server
+process (the message is `too many access reviews are being built at once; retry shortly`; no campaign is created).
 
 Audited as `access_review.campaign_opened` (`detail` carries
 `grants=<N> rbac_enforcement=<value> group_scoped_grants=<m>` on success;

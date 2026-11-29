@@ -24,6 +24,7 @@ constexpr std::chrono::milliseconds kAcquireTimeout{2000};
 // The same token every sibling read-degrade counter uses for a pool acquire that timed out.
 constexpr const char* kReasonPoolTimeout = "pool_acquire_timeout";
 constexpr const char* kReasonQueryError = "query_error";
+constexpr const char* kReasonConcurrencyBudget = "concurrency_budget";
 
 // ONE statement: both grant tables on one snapshot. Columns: type, id, role, scope id, scope
 // name, whether the group row was found, source table ('f' fleet, 'g' group). Fleet rows carry
@@ -50,12 +51,13 @@ std::string text_at(PGresult* res, int row, int col) {
 
 } // namespace
 
-AccessReviewGrantOwner::AccessReviewGrantOwner(pg::PgPool& pool, yuzu::MetricsRegistry* metrics)
-    : pool_(pool), metrics_(metrics) {
-    // Pre-seed both reasons at zero so the series exist before the first fault: an alert on a
+AccessReviewGrantOwner::AccessReviewGrantOwner(pg::PgPool& pool, yuzu::MetricsRegistry* metrics,
+                                               int max_inflight)
+    : pool_(pool), metrics_(metrics), inflight_(max_inflight) {
+    // Pre-seed every reason at zero so the series exist before the first fault: an alert on a
     // rate needs a series to compute it from, and "never failed" must read as 0, not absent.
     if (metrics_) {
-        for (const char* reason : {kReasonPoolTimeout, kReasonQueryError})
+        for (const char* reason : {kReasonPoolTimeout, kReasonQueryError, kReasonConcurrencyBudget})
             (void)metrics_->counter("yuzu_access_review_grant_read_degrade_total",
                                     {{"reason", reason}});
     }
@@ -73,6 +75,14 @@ std::unexpected<std::string> AccessReviewGrantOwner::fault(const char* reason,
     else
         spdlog::debug("AccessReviewGrantOwner: read degraded: {}", reason);
     return std::unexpected(std::move(message));
+}
+
+std::expected<AccessReviewInflightBudget::Lease, std::string>
+AccessReviewGrantOwner::begin_population_build() const {
+    auto lease = inflight_.try_acquire();
+    if (!lease)
+        return fault(kReasonConcurrencyBudget, kPopulationBusyMessage);
+    return std::move(*lease);
 }
 
 std::expected<std::vector<ScopedGrant>, std::string>

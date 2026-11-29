@@ -591,7 +591,9 @@ timeout, a failed statement or a group role row with an empty group id) is an `u
 partial or fleet-only list; each failure of the pool or the statement counts
 `yuzu_access_review_grant_read_degrade_total{reason}` (`pool_acquire_timeout` or `query_error`), and a null
 owner is not a read, so it does not move the counter. A group
-role row with no group row is kept with an empty name. Nothing about the rule changes: the owner borrows
+role row with no group row is kept with an empty name. The owner also carries one admission counter, an
+in-flight budget (default three) on building the access-review population: a request past it is refused
+(`reason="concurrency_budget"`, built nothing, never queued or shortened). Nothing about the rule changes: the owner borrows
 the pool, issues schema-qualified SQL, and no per-store class gained a cross-schema method. It is correct
 only because `RbacStore` and `ManagementGroupStore` share ONE pool/database (ADR-0006); a split fails the
 statement closed with an undefined-table error, never a half population. It applies no authorization: the

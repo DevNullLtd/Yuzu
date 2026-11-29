@@ -1229,3 +1229,62 @@ TEST_CASE("to_csv: the scope columns follow principal_id and escape a group name
     CHECK(csv.find("user,alice,management_group,grp-1,\"North, \"\"HQ\"\"\",alice,,Viewer,0,0,n/a,,"
                    "active,local\r\n") != std::string::npos);
 }
+
+// #6969: the in-flight budget. A population holds its slot for as long as the caller holds the
+// rows, a refusal builds nothing, and every exit path (success, a failed read, a dropped
+// population) returns the slot.
+TEST_CASE("build_access_review: the population holds an in-flight slot until it is destroyed; a "
+          "second build past the budget is refused and builds nothing (#6969)",
+          "[access_review][model][inflight][pg][6969]") {
+    ModelHarness h;
+    REQUIRE(h.rbac->create_role({.name = "R1", .description = "d"}).has_value());
+    h.add_user("alice");
+    REQUIRE(h.rbac->assign_role({"user", "alice", "R1"}).has_value());
+    AccessReviewGrantOwner tight{*h.rbac_pool, nullptr, 1};
+
+    auto first = build_access_review(h.auth_db.get(), h.rbac.get(), h.engines.get(), nullptr,
+                                     nullptr, &tight);
+    REQUIRE(first.has_value());
+    REQUIRE(first->size() == 1);
+
+    auto second = build_access_review(h.auth_db.get(), h.rbac.get(), h.engines.get(), nullptr,
+                                      nullptr, &tight);
+    REQUIRE_FALSE(second.has_value());
+    CHECK(second.error() == AccessReviewGrantOwner::kPopulationBusyMessage);
+    // Not dressed up as a read failure: the caller must be able to tell "busy" from "broken".
+    CHECK(second.error().find("failed to read grants") == std::string::npos);
+
+    // A view that outlives the population keeps the slot (the Access page copies the lease).
+    auto kept = first->lease();
+    first = std::unexpected(std::string{"dropped"});
+    CHECK_FALSE(build_access_review(h.auth_db.get(), h.rbac.get(), h.engines.get(), nullptr,
+                                    nullptr, &tight)
+                    .has_value());
+
+    kept = {};
+    auto third = build_access_review(h.auth_db.get(), h.rbac.get(), h.engines.get(), nullptr,
+                                     nullptr, &tight);
+    REQUIRE(third.has_value());
+    CHECK(third->size() == 1);
+}
+
+TEST_CASE("build_access_review: a failed grant read returns its in-flight slot (#6969)",
+          "[access_review][model][inflight][pg][6969]") {
+    ModelHarness h;
+    std::optional<yuzu::test::PostgresTestDb> doomed;
+    doomed.emplace(access_review_model_rbac_tpl);
+    REQUIRE(doomed->available());
+    PgPool doomed_pool{{.conninfo = doomed->dsn(), .size = 2}};
+    REQUIRE(doomed_pool.valid());
+    AccessReviewGrantOwner doomed_owner{doomed_pool, nullptr, 1};
+    doomed.reset(); // DROP DATABASE ... WITH (FORCE)
+
+    for (int i = 0; i < 3; ++i) {
+        auto r = build_access_review(h.auth_db.get(), h.rbac.get(), h.engines.get(), nullptr,
+                                     nullptr, &doomed_owner);
+        REQUIRE_FALSE(r.has_value());
+        // A leaked slot would turn the second attempt into a budget refusal.
+        CHECK(r.error().find("failed to read grants") != std::string::npos);
+    }
+    CHECK(doomed_owner.begin_population_build().has_value());
+}

@@ -2,6 +2,7 @@
 
 #include "access_reviews_routes.hpp"
 
+#include "access_review_inflight.hpp" // kPopulationBusyMessage
 #include "access_reviews_render.hpp"
 #include "http_route_sink.hpp"
 #include "rest_a4_envelope_http.hpp"
@@ -10,6 +11,7 @@
 #include <spdlog/spdlog.h>
 
 #include <stdexcept>
+#include <variant>
 
 namespace yuzu::server::access_reviews {
 
@@ -117,7 +119,12 @@ void register_access_reviews_routes(HttpRouteSink& sink, ReviewsDeps deps) {
                      return;
                  auto grants = deps.grants_fn();
                  if (!grants) {
-                     spdlog::warn("/fragments/access/reviews/grants: {}", grants.error());
+                     // A budget refusal is already counted (and its warn sampled) by the owner and
+                     // costs about a millisecond: logging each one at warn would flood the log.
+                     if (grants.error() == kPopulationBusyMessage)
+                         spdlog::debug("/fragments/access/reviews/grants: {}", grants.error());
+                     else
+                         spdlog::warn("/fragments/access/reviews/grants: {}", grants.error());
                      respond_fragment(res, render_grants(access::Unavailable{}));
                      return;
                  }
@@ -126,7 +133,11 @@ void register_access_reviews_routes(HttpRouteSink& sink, ReviewsDeps deps) {
                      "format=view rows=" + std::to_string(grants->rows.size()) +
                          " rbac_enforcement=" + grants->rbac_enforcement + " group_scoped_rows=" +
                          std::to_string(count_group_scoped_rows(grants->rows)));
-                 respond_fragment(res, render_grants(*grants));
+                 // Moved, not copied: the rows (and the lease inside the view) are not needed again,
+                 // and a copy would double the page's row memory inside the in-flight slot.
+                 respond_fragment(
+                     res, render_grants(std::variant<GrantsView, access::Unavailable>{
+                              std::move(*grants)}));
              });
 }
 

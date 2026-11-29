@@ -1075,11 +1075,12 @@ public:
             metrics_.counter("yuzu_access_review_attestations_total", {{"decision", decision}});
         }
         // Failed reads of the grant population (the AccessReviewGrantOwner read behind the export,
-        // the campaign open and both grants tables). Pre-seeded at zero by the owner's constructor.
+        // the campaign open and both grants tables), and requests refused past the in-flight
+        // budget. Pre-seeded at zero by the owner's constructor.
         metrics_.describe("yuzu_access_review_grant_read_degrade_total",
-                          "Failed reads of the access-review grant population (fleet-wide and "
-                          "management-group role grants), by reason (pool_acquire_timeout|"
-                          "query_error)",
+                          "Failed or refused reads of the access-review grant population "
+                          "(fleet-wide and management-group role grants), by reason "
+                          "(pool_acquire_timeout|query_error|concurrency_budget)",
                           "counter");
         // Attestations refused by the reviewer-differs-from-the-subject rule, on BOTH surfaces
         // (counted inside the shared gate in access_review_attest_gate.hpp, so the MCP twin is
@@ -19092,8 +19093,12 @@ private:
                                                     access_review_grant_owner_.get());
                     if (!rows)
                         return std::unexpected(rows.error());
+                    // Copy the slot BEFORE the rows move: the view outlives `rows`, and the move
+                    // below slices only the vector part, never the lease.
+                    auto lease = rows->lease();
                     return yuzu::server::access_reviews::GrantsView{
-                        std::move(*rows), access_review_rbac_enforcement(rbac_store_.get())};
+                        std::move(*rows), access_review_rbac_enforcement(rbac_store_.get()),
+                        std::move(lease)};
                 },
             });
 

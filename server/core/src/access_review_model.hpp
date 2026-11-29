@@ -104,10 +104,12 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include <nlohmann/json_fwd.hpp>
 
+#include "access_review_inflight.hpp" // the lease an AccessReviewPopulation holds
 #include "access_review_store.hpp" // GrantRef, the element type freeze_population builds
 
 namespace yuzu::server {
@@ -181,6 +183,30 @@ struct ScopedGrant {
                                   : std::string_view{"management_group"};
 }
 
+/// The rows `build_access_review` returns, plus the in-flight lease that bounds how many of them
+/// exist at once (`access_review_inflight.hpp`, #6969). It IS a `std::vector<AccessReviewRow>`,
+/// so every reader (`to_csv`, `freeze_population`, iteration) takes it unchanged. Keep the object
+/// alive for as long as the rows are in use: the slot is returned when the last holder of the
+/// lease is destroyed, so a handler that copies the rows out and drops the object early defeats
+/// the bound. A view that outlives it (the Access page) copies `lease()` along with the rows.
+class AccessReviewPopulation : public std::vector<AccessReviewRow> {
+public:
+    AccessReviewPopulation() = default;
+    explicit AccessReviewPopulation(AccessReviewInflightBudget::Lease lease) noexcept
+        : lease_(std::move(lease)) {}
+    /// Move-only on purpose: a copy would duplicate every row under ONE slot and double-count the
+    /// memory the budget exists to bound. A caller that needs the slot to outlive this object
+    /// (the Access page view) copies `lease()` explicitly.
+    AccessReviewPopulation(AccessReviewPopulation&&) noexcept = default;
+    AccessReviewPopulation& operator=(AccessReviewPopulation&&) noexcept = default;
+    AccessReviewPopulation(const AccessReviewPopulation&) = delete;
+    AccessReviewPopulation& operator=(const AccessReviewPopulation&) = delete;
+    [[nodiscard]] const AccessReviewInflightBudget::Lease& lease() const noexcept { return lease_; }
+
+private:
+    AccessReviewInflightBudget::Lease lease_;
+};
+
 /// Build the full cross-principal access-review export. `users`, `rbac`, `engines` and `grants`
 /// are REQUIRED — a null pointer, or a store that reports itself closed, fails the whole call
 /// with `std::unexpected` (this export cannot honestly represent "some principal types
@@ -193,11 +219,16 @@ struct ScopedGrant {
 /// fleet-wide row first. `rbac` is still needed for the role-permission memo, the groups
 /// roster and the enforcement label; the grants no longer come from it.
 ///
+/// In-flight budget (#6969): at most `AccessReviewGrantOwner`'s limit of populations exist at
+/// once; a call past it returns `std::unexpected` (retryable, counted
+/// `yuzu_access_review_grant_read_degrade_total{reason="concurrency_budget"}`) and builds nothing.
+/// The returned object holds the slot until it is destroyed.
+///
 /// R1: returns `std::unexpected(msg)` on the FIRST read failure encountered
 /// (the grant read, the bulk role-permission read, or the
 /// user/group/engine-principal/token roster reads) — never a partial
 /// `vector<AccessReviewRow>`.
-[[nodiscard]] std::expected<std::vector<AccessReviewRow>, std::string>
+[[nodiscard]] std::expected<AccessReviewPopulation, std::string>
 build_access_review(AuthDB* users, RbacStore* rbac, EnginePrincipalStore* engines,
                     ApiTokenStore* tokens, DirectorySync* dirsync,
                     const AccessReviewGrantOwner* grants);

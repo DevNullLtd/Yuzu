@@ -369,7 +369,7 @@ TEST_CASE("AccessReviewGrantOwner: a grant moved from fleet to a group during th
 }
 
 // Both degrade reasons exist at zero before the first fault, so a rate alert has a series.
-TEST_CASE("AccessReviewGrantOwner: the degrade counter is pre-seeded at zero for both reasons "
+TEST_CASE("AccessReviewGrantOwner: the degrade counter is pre-seeded at zero for all three reasons "
           "(#6969)",
           "[access_review][grant_owner][pg][6969]") {
     YUZU_REQUIRE_PG_DB_TPL(db, grant_owner_tpl);
@@ -378,7 +378,7 @@ TEST_CASE("AccessReviewGrantOwner: the degrade counter is pre-seeded at zero for
     yuzu::MetricsRegistry metrics;
     AccessReviewGrantOwner owner{pool, &metrics};
     const std::string text = metrics.serialize();
-    for (const char* reason : {"pool_acquire_timeout", "query_error"})
+    for (const char* reason : {"pool_acquire_timeout", "query_error", "concurrency_budget"})
         CHECK(text.find(std::string("yuzu_access_review_grant_read_degrade_total{reason=\"") + reason +
                         "\"} 0") != std::string::npos);
 }
@@ -403,4 +403,153 @@ TEST_CASE("AccessReviewGrantOwner: a group role row with an empty group id fails
     CHECK(r.error() == "invalid grant row");
     CHECK(metrics.counter("yuzu_access_review_grant_read_degrade_total", {{"reason", "query_error"}})
               .value() == 1);
+}
+
+// ---- The in-flight budget (#6969): no Postgres needed, the budget never touches the pool. ----
+
+TEST_CASE("AccessReviewInflightBudget: grants up to its limit, refuses past it, and a slot returns "
+          "when the last holder is destroyed (#6969)",
+          "[access_review][inflight][6969]") {
+    using yuzu::server::AccessReviewInflightBudget;
+    AccessReviewInflightBudget budget{2};
+    CHECK(budget.limit() == 2);
+    CHECK(budget.in_flight() == 0);
+
+    auto a = budget.try_acquire();
+    auto b = budget.try_acquire();
+    REQUIRE(a.has_value());
+    REQUIRE(b.has_value());
+    CHECK(static_cast<bool>(*a));
+    CHECK(budget.in_flight() == 2);
+    CHECK_FALSE(budget.try_acquire().has_value());
+    CHECK(budget.in_flight() == 2); // a refusal takes nothing
+
+    // A copy shares the slot: it does not take another, and the slot stays taken until the last
+    // copy is gone.
+    auto a_copy = *a;
+    CHECK(budget.in_flight() == 2);
+    a.reset();
+    CHECK(budget.in_flight() == 2);
+    CHECK_FALSE(budget.try_acquire().has_value());
+    a_copy = {};
+    CHECK(budget.in_flight() == 1);
+    CHECK(budget.try_acquire().has_value()); // the temporary is released at once
+    CHECK(budget.in_flight() == 1);
+
+    b.reset();
+    CHECK(budget.in_flight() == 0);
+}
+
+TEST_CASE("AccessReviewInflightBudget: a limit below one is raised to one, and a default lease "
+          "holds nothing (#6969)",
+          "[access_review][inflight][6969]") {
+    using yuzu::server::AccessReviewInflightBudget;
+    AccessReviewInflightBudget zero{0};
+    CHECK(zero.limit() == 1);
+    AccessReviewInflightBudget neg{-5};
+    CHECK(neg.limit() == 1);
+    AccessReviewInflightBudget::Lease empty;
+    CHECK_FALSE(static_cast<bool>(empty));
+    CHECK(zero.in_flight() == 0);
+}
+
+TEST_CASE("AccessReviewInflightBudget: concurrent acquirers never exceed the limit (#6969)",
+          "[access_review][inflight][6969]") {
+    using yuzu::server::AccessReviewInflightBudget;
+    AccessReviewInflightBudget budget{3};
+    std::atomic<int> peak{0}, granted{0}, refused{0}, ready{0};
+    std::atomic<bool> go{false};
+    constexpr int kThreads = 8;
+    std::vector<std::thread> ts;
+    for (int i = 0; i < kThreads; ++i)
+        ts.emplace_back([&] {
+            ++ready;
+            while (!go.load())
+                std::this_thread::yield(); // a start latch: every thread contends from the first try
+            for (int n = 0; n < 2000; ++n) {
+                auto l = budget.try_acquire();
+                if (!l) {
+                    ++refused;
+                    continue;
+                }
+                const int now = budget.in_flight();
+                int p = peak.load();
+                while (now > p && !peak.compare_exchange_weak(p, now)) {
+                }
+                ++granted;
+                // Hold the slot across a few yields so the holders overlap even on one core.
+                for (int y = 0; y < 3; ++y)
+                    std::this_thread::yield();
+            }
+        });
+    while (ready.load() < kThreads)
+        std::this_thread::yield();
+    go = true;
+    for (auto& t : ts)
+        t.join();
+    CHECK(peak.load() <= 3);
+    CHECK(granted.load() > 0);
+    // Eight threads over three slots must have been refused at least once, or the test never
+    // contended and proved nothing about the bound.
+    CHECK(refused.load() > 0);
+    CHECK(budget.in_flight() == 0);
+}
+
+TEST_CASE("AccessReviewInflightBudget: a slot is returned when an exception unwinds past the "
+          "holder (#6969)",
+          "[access_review][inflight][6969]") {
+    using yuzu::server::AccessReviewInflightBudget;
+    AccessReviewInflightBudget budget{1};
+    try {
+        auto held = budget.try_acquire();
+        REQUIRE(held.has_value());
+        CHECK_FALSE(budget.try_acquire().has_value());
+        throw std::runtime_error("handler failed while holding the slot");
+    } catch (const std::runtime_error&) {
+    }
+    CHECK(budget.in_flight() == 0);
+    CHECK(budget.try_acquire().has_value());
+}
+
+TEST_CASE("AccessReviewGrantOwner: the default budget is three populations (#6969)",
+          "[access_review][grant_owner][inflight][6969]") {
+    static_assert(AccessReviewGrantOwner::kDefaultMaxInflight == 3,
+                  "the docs and the sizing note state three: change them with this constant");
+    PgPool pool{{.conninfo = "host=127.0.0.1 port=1 dbname=yuzu_test connect_timeout=1", .size = 1}};
+    AccessReviewGrantOwner owner{pool}; // no explicit limit: the production construction
+    auto a = owner.begin_population_build();
+    auto b = owner.begin_population_build();
+    auto c = owner.begin_population_build();
+    REQUIRE(a.has_value());
+    REQUIRE(b.has_value());
+    REQUIRE(c.has_value());
+    CHECK_FALSE(owner.begin_population_build().has_value());
+}
+
+TEST_CASE("AccessReviewGrantOwner: begin_population_build refuses past the budget with a typed, "
+          "counted, retryable fault, and a released slot is usable again (#6969)",
+          "[access_review][grant_owner][inflight][6969]") {
+    PgPool pool{{.conninfo = "host=127.0.0.1 port=1 dbname=yuzu_test connect_timeout=1", .size = 1}};
+    yuzu::MetricsRegistry metrics;
+    AccessReviewGrantOwner owner{pool, &metrics, 2};
+
+    auto l1 = owner.begin_population_build();
+    auto l2 = owner.begin_population_build();
+    REQUIRE(l1.has_value());
+    REQUIRE(l2.has_value());
+
+    auto refused = owner.begin_population_build();
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error() == AccessReviewGrantOwner::kPopulationBusyMessage);
+    CHECK(refused.error() == "too many access reviews are being built at once; retry shortly");
+    CHECK(metrics.counter("yuzu_access_review_grant_read_degrade_total",
+                          {{"reason", "concurrency_budget"}})
+              .value() == 1);
+    // The other reasons are untouched by a budget refusal.
+    CHECK(metrics.counter("yuzu_access_review_grant_read_degrade_total",
+                          {{"reason", "query_error"}})
+              .value() == 0);
+
+    l1 = yuzu::server::AccessReviewInflightBudget::Lease{};
+    CHECK(owner.begin_population_build().has_value());
 }

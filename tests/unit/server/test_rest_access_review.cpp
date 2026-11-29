@@ -301,7 +301,7 @@ struct AccessReviewHarness {
         AccessReviewStore* ars_ptr = store_available ? access_review_store.get() : nullptr;
         groups = std::make_unique<yuzu::server::ManagementGroupStore>(*pool);
         REQUIRE(groups->is_open());
-        grants = std::make_unique<yuzu::server::AccessReviewGrantOwner>(*pool);
+        grants = std::make_unique<yuzu::server::AccessReviewGrantOwner>(*pool, &metrics);
         const yuzu::server::AccessReviewGrantOwner* grants_ptr =
             grants_wired ? grants.get() : nullptr;
 
@@ -4818,6 +4818,89 @@ TEST_CASE("PR-B: an unwired grant owner makes the export and the open fail close
     auto list = h.access_review_store->list_campaigns();
     REQUIRE(list.has_value());
     CHECK(list->empty()); // nothing was opened
+}
+
+// #6969 in-flight budget: with every slot taken, each surface refuses as a retryable failure and
+// builds nothing; releasing a slot restores service. The refusal is the owner's typed, counted
+// `concurrency_budget`, never dressed up as a failed read, and never a shortened list.
+TEST_CASE("PR-B: a spent in-flight budget refuses the export and the open on both transports, "
+          "builds nothing, and recovers when a slot returns (#6969)",
+          "[pg][access_review][rest][inflight][6969]") {
+    AccessReviewHarness h;
+    REQUIRE(h.rbac->create_role({.name = "R1", .description = "d"}).has_value());
+    REQUIRE(h.auth_db->upsert_user("gina", "hash", "salt", auth::Role::user).has_value());
+    REQUIRE(h.rbac->assign_role({"user", "gina", "R1"}).has_value());
+
+    // Take every slot, exactly as three concurrent builds would.
+    std::vector<yuzu::server::AccessReviewInflightBudget::Lease> held;
+    for (int i = 0; i < yuzu::server::AccessReviewGrantOwner::kDefaultMaxInflight; ++i) {
+        auto l = h.grants->begin_population_build();
+        REQUIRE(l.has_value());
+        held.push_back(std::move(*l));
+    }
+
+    const std::string busy = yuzu::server::AccessReviewGrantOwner::kPopulationBusyMessage;
+    auto exp = h.sink.Get("/api/v1/access-reviews/export");
+    REQUIRE(exp);
+    CHECK(exp->status == 503);
+    CHECK(exp->body.find(busy) != std::string::npos);
+    CHECK(exp->body.find("\"retry_after_ms\":5000") != std::string::npos);
+    CHECK(exp->body.find("failed to read grants") == std::string::npos);
+    // Not a list of any kind: no row, not even a header, came back.
+    CHECK(exp->body.find("gina") == std::string::npos);
+
+    auto csv = h.sink.Get("/api/v1/access-reviews/export?format=csv");
+    REQUIRE(csv);
+    CHECK(csv->status == 503);
+
+    auto open = h.sink.Post("/api/v1/access-reviews", nlohmann::json{{"title", "t"}}.dump());
+    REQUIRE(open);
+    CHECK(open->status == 503);
+    CHECK(open->body.find(busy) != std::string::npos);
+    CHECK(open->body.find("\"retry_after_ms\":5000") != std::string::npos);
+
+    // The docs say a refused REST request writes NO audit row (the counter is its only record)...
+    const auto audit_rows = [&](const char* action, const char* result) {
+        return std::count_if(h.audit_log.begin(), h.audit_log.end(), [&](const auto& a) {
+            return a.action == action && a.result == result;
+        });
+    };
+    CHECK(audit_rows("access_review.exported", "failure") == 0);
+    CHECK(audit_rows("access_review.exported", "success") == 0);
+    CHECK(audit_rows("access_review.campaign_opened", "failure") == 0);
+
+    for (const char* tool : {"export_access_review", "open_access_review"}) {
+        INFO(tool);
+        auto res = h.mcp_call_tool(tool, std::string(tool) == "open_access_review"
+                                             ? nlohmann::json{{"title", "t"}}
+                                             : nlohmann::json::object());
+        REQUIRE(res);
+        auto body = nlohmann::json::parse(res->body);
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] == yuzu::server::mcp::kInternalError);
+        CHECK(body["error"]["message"].get<std::string>().find(busy) != std::string::npos);
+        CHECK(body["error"].dump().find("\"retry_after_ms\":5000") != std::string::npos);
+    }
+    // ...and that an MCP refusal writes one `result=failure` row per tool.
+    CHECK(audit_rows("access_review.exported", "failure") == 1);
+    CHECK(audit_rows("access_review.campaign_opened", "failure") == 1);
+    auto list = h.access_review_store->list_campaigns();
+    REQUIRE(list.has_value());
+    CHECK(list->empty()); // nothing was opened
+
+    // Three REST and two MCP refusals above: five, all counted under the one reason.
+    CHECK(h.metrics.counter("yuzu_access_review_grant_read_degrade_total",
+                            {{"reason", "concurrency_budget"}})
+              .value() == 5);
+    CHECK(h.metrics.counter("yuzu_access_review_grant_read_degrade_total",
+                            {{"reason", "query_error"}})
+              .value() == 0);
+
+    held.pop_back(); // one slot returns: service resumes
+    auto ok = h.sink.Get("/api/v1/access-reviews/export");
+    REQUIRE(ok);
+    CHECK(ok->status == 200);
+    CHECK(ok->body.find("gina") != std::string::npos);
 }
 
 // B15: a group role row with a principal type the attestation table refuses is EXPORTED (clause
