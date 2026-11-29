@@ -6632,18 +6632,17 @@ public:
             }
         }
 
-        // SAM-22: component_inventory's `native` action ships switched off — an operator must
-        // enable it explicitly via PUT /api/v1/plugin-config/component_inventory/kill-switch with
-        // action=native. An ACTION-level seed: `scan` stays on. ON CONFLICT DO NOTHING, so an
-        // operator's own row is never overwritten on a restart.
+        // component_inventory's `native` action is on by default. An earlier release seeded it
+        // switched off; remove exactly that seeded row (set_by system, disabled, this reason) so
+        // upgraded installs match new ones. An operator's own switch is kept.
         if (plugin_config_store_ && !startup_failed_) {
-            if (!plugin_config_store_->seed_action_kill_switch_default_off(
+            if (!plugin_config_store_->drop_seeded_action_default_off(
                     "component_inventory", "native",
                     "default-off: reads every shared library under the application roots; enable per "
                     "PUT /api/v1/plugin-config/component_inventory/kill-switch with action=native")) {
                 spdlog::error(
-                    "[PG] Refusing to start: component_inventory.native default-off kill-switch "
-                    "seed failed");
+                    "[PG] Refusing to start: component_inventory.native seeded kill-switch "
+                    "removal failed");
                 startup_failed_ = true;
             }
         }
@@ -9507,6 +9506,13 @@ public:
                     if (!ks) // a degraded read must never read as every collector off
                         return std::nullopt;
                     killed[std::string{p}] = !ks->enabled;
+                }
+                for (const auto& c : cset::kKillCarried) {
+                    const auto ks = plugin_config_store_->get_kill_switch(c.plugin, c.action);
+                    if (!ks)
+                        return std::nullopt;
+                    auto& slot = killed[std::string{c.key}];
+                    slot = slot || !ks->enabled;
                 }
                 return killed;
             };

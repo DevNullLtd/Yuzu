@@ -400,6 +400,18 @@ Reply effective(const Stores& s, const std::string& agent_id) {
         if (!ks->enabled)
             kill_list.push_back(std::string{p});
     }
+    // Carried switches (the collector key appears twice: plugin-wide and `sweep`; the entries of
+    // one key are ORed, and the key is listed once).
+    for (const auto& c : cs::kKillCarried) {
+        const auto ks = s.plugin_config_store->get_kill_switch(c.plugin, c.action);
+        if (!ks)
+            return unavailable("kill-switch read unavailable");
+        const std::string key{c.key};
+        const bool was_killed = killed[key];
+        killed[key] = was_killed || !ks->enabled;
+        if (killed[key] && !was_killed)
+            kill_list.push_back(key);
+    }
     std::vector<cs::GroupNode> tree;
     tree.reserve(groups->size());
     for (const auto& g : *groups)

@@ -59,6 +59,25 @@ inline constexpr std::array<std::string_view, 6> kCollectionPlugins = {
 /// Registered apps collection is always on (unless kill-switched).
 inline constexpr std::string_view kRegisteredAppsPlugin = "installed_apps";
 
+/// Kill switches carried to the agent beside the six document switches. A key is emitted only
+/// when set (`plugin.<key>=0`), so with no kill the effective settings and their version are
+/// unchanged. `action` is the kill-switch action the key reads (empty = the plugin-wide switch);
+/// the collector key appears twice (plugin-wide and `sweep`, the walk the daily sync calls) and
+/// readers OR the entries of one key together. Sorted by key.
+struct KillCarried {
+    std::string_view key;
+    std::string_view plugin;
+    std::string_view action;
+};
+inline constexpr std::array<KillCarried, 6> kKillCarried = {{
+    {"component_inventory", "component_inventory", ""},
+    {"component_inventory", "component_inventory", "sweep"},
+    {"component_inventory_native", "component_inventory", "native"},
+    {"component_inventory_node", "component_inventory", "node"},
+    {"component_inventory_python", "component_inventory", "python"},
+    {"component_inventory_scan", "component_inventory", "scan"},
+}};
+
 inline constexpr int kMinIntervalS = 3600;        // 1 h
 inline constexpr int kMaxIntervalS = 604800;      // 7 d
 inline constexpr int kDayS = 86400;
@@ -361,6 +380,11 @@ resolve(const std::vector<std::string>& member_group_ids, const std::vector<Grou
             on = it == chosen->plugins.end() || it->second;
         }
         plugins.emplace(name, on && !is_killed);
+    }
+    for (const auto& c : kKillCarried) {
+        const auto k = killed.find(std::string{c.key});
+        if (k != killed.end() && k->second)
+            plugins.emplace(std::string{c.key}, false);
     }
     out.effective.plugins = std::move(plugins);
     auto version = effective_version(out.effective);

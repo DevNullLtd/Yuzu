@@ -364,6 +364,73 @@ TEST_CASE("collection settings resolve: kill switches always win", "[collection_
     }
 }
 
+TEST_CASE("collection settings resolve: carried component kill switches",
+          "[collection_settings][resolve]") {
+    const std::vector<cs::GroupNode> tree{node("aa", "", 1)};
+    const auto text = [&](const std::map<std::string, bool>& killed) {
+        const auto r = cs::resolve({"aa"}, tree, {}, killed);
+        REQUIRE(r.has_value());
+        return cs::canonical_text(r->effective);
+    };
+    const std::string base = cs::canonical_text(cs::kFleetDefault.effective());
+    // The component lines sort before the six document keys ("component_" < "installed_apps").
+    const auto with_lines = [&](const std::string& lines) {
+        const std::string head = "v1\ninterval=86400\nwindow=60-300\ntz=\n";
+        return head + lines + base.substr(head.size());
+    };
+    const auto line = [](const std::string& key) { return "plugin." + key + "=0\n"; };
+
+    SECTION("no component kill: text and version equal the golden values") {
+        CHECK(text(kNoKills) == base);
+        CHECK(text({{"component_inventory", false}, {"component_inventory_native", false}}) == base);
+        const auto r = cs::resolve({"aa"}, tree, {}, kNoKills);
+        REQUIRE(r.has_value());
+        CHECK(r->version == "e27b0298c4ad0aabc3963e6dfa2ca5a3d60b687fa15315557385a020816d1696");
+    }
+    SECTION("the collector key and all four kind keys add exactly those five lines") {
+        CHECK(text({{"component_inventory", true},
+                    {"component_inventory_native", true},
+                    {"component_inventory_node", true},
+                    {"component_inventory_python", true},
+                    {"component_inventory_scan", true}}) ==
+              with_lines(line("component_inventory") + line("component_inventory_native") +
+                         line("component_inventory_node") + line("component_inventory_python") +
+                         line("component_inventory_scan")));
+    }
+    SECTION("the collector key and three kind keys add exactly those four lines") {
+        CHECK(text({{"component_inventory", true},
+                    {"component_inventory_node", true},
+                    {"component_inventory_python", true},
+                    {"component_inventory_scan", true}}) ==
+              with_lines(line("component_inventory") + line("component_inventory_node") +
+                         line("component_inventory_python") + line("component_inventory_scan")));
+    }
+    SECTION("an action=native kill adds exactly the native line") {
+        CHECK(text({{"component_inventory_native", true}}) ==
+              with_lines(line("component_inventory_native")));
+    }
+    SECTION("a sweep kill reads as the collector key alone: one line, never two") {
+        CHECK(text({{"component_inventory", true}}) == with_lines(line("component_inventory")));
+    }
+    SECTION("every carried key is a legal agent name and the table is sorted") {
+        std::string_view prev;
+        for (const auto& c : cs::kKillCarried) {
+            CHECK(c.key >= prev);
+            prev = c.key;
+            CHECK(c.key.size() <= 64);
+            CHECK(std::ranges::all_of(c.key, [](char ch) {
+                return (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_';
+            }));
+            CHECK_FALSE(cs::is_collection_plugin(c.key)); // never a document key
+        }
+    }
+    SECTION("a document carrying a component key is still refused") {
+        auto s = make();
+        s.plugins["component_inventory"] = false;
+        CHECK(invalid(s));
+    }
+}
+
 TEST_CASE("collection settings resolve: registered apps forced on", "[collection_settings][resolve]") {
     auto bad = make();
     bad.plugins["installed_apps"] = false; // a row the validator would have refused

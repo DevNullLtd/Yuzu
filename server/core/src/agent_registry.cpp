@@ -1321,7 +1321,7 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
          "on Windows) shipped inside applications under the machine-wide application roots, "
          "with name, version, version source, path, size and anchor application, at most "
          "5,000 rows (Linux, macOS and Windows; read-only, no subprocess; package-owned trees "
-         "are not read; switched off until an operator enables it)"},
+         "are not read; on by default; the kill switch with action=native switches it off)"},
         {"component_inventory.python",
          "List installed Python distributions (the METADATA, PKG-INFO or .egg-info file of each) "
          "under the machine-wide Python roots, with name, version, version source, path, size "
