@@ -66,6 +66,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -480,6 +481,52 @@ TEST_CASE("component_legs_win: a failed known-folder lookup walks nothing and sa
     CHECK(removable.roots.empty());
     CHECK(removable.roots_network_skipped == 2);
     CHECK_FALSE(removable.mount_table_unreadable);
+}
+
+// ---- the sweep's targets ----
+
+TEST_CASE("component_legs_win: the sweep asks one root lookup for java and native; python and node have no leg",
+          "[component_inventory][fs_win]") {
+    int asked = 0;
+    const std::function<Targets()> lookup = [&asked] {
+        ++asked;
+        Targets t;
+        t.roots = {"C:/Program Files", "C:/Program Files (x86)"};
+        return t;
+    };
+
+    const SweepTargets all = plan_windows_sweep_targets({true, true, true, true}, lookup);
+    CHECK(asked == 1);
+    CHECK(all.all.roots == lookup().roots);
+    REQUIRE(all.kinds[0].has_value()); // java
+    REQUIRE(all.kinds[3].has_value()); // native
+    CHECK(all.kinds[0]->roots == all.all.roots);
+    CHECK(all.kinds[3]->roots == all.all.roots);
+    CHECK_FALSE(all.kinds[1].has_value()); // python
+    CHECK_FALSE(all.kinds[2].has_value()); // node
+
+    const SweepTargets native = plan_windows_sweep_targets({false, false, false, true}, lookup);
+    CHECK_FALSE(native.kinds[0].has_value());
+    CHECK(native.kinds[3].has_value());
+
+    // Only kinds without a leg: nothing is looked up and nothing reads as a failed lookup.
+    asked = 0;
+    const SweepTargets none = plan_windows_sweep_targets({false, true, true, false}, lookup);
+    CHECK(asked == 0);
+    CHECK(none.all.roots.empty());
+    CHECK_FALSE(none.all.mount_table_unreadable);
+    for (const auto& k : none.kinds)
+        CHECK_FALSE(k.has_value());
+
+    // A failed lookup reaches the union and each kind it serves.
+    const SweepTargets failed = plan_windows_sweep_targets({true, false, false, true}, [] {
+        Targets t;
+        t.mount_table_unreadable = true;
+        return t;
+    });
+    CHECK(failed.all.mount_table_unreadable);
+    CHECK(failed.kinds[0]->mount_table_unreadable);
+    CHECK(failed.kinds[3]->mount_table_unreadable);
 }
 
 // ---- the fixed-volume rule ----

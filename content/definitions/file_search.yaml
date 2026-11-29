@@ -40,8 +40,13 @@ metadata:
     only files whose header satisfies every filter are reported. With no filter no file is
     read and no file content is returned or hashed. One call is one slice of the search; repeat the call with the cursor row of the
     previous answer until a slice answers without one. Every answer ends with a search row
-    stating whether the slice ran, and a coverage row stating whether everything under the
-    root was searched, so an empty result is never confusable with a failed or partial one.
+    stating whether the slice ran. An answer whose search row reads ok carries a coverage row
+    stating whether everything under the root was searched, and so does one that reads failed
+    (an internal_error may be the search row alone), so an empty result is never confusable
+    with a failed or partial one. An answer whose search row reads invalid or busy is the
+    search row alone: it searched nothing new and has no coverage or cursor row. A busy answer
+    (another search holds the slot, two workers blocked in volumes are still recorded, or the
+    device is busy) does not end the search: repeat the same call later.
     Only local filesystem types on the allow-list are searched; every other mount in the mount
     table the slice read is named by its own volume row with the reason. A search of more than
     one slice is not a snapshot. On by default on every OS (an operator can switch it off with
@@ -162,12 +167,12 @@ spec:
         platforms: [windows, linux, darwin]
       - name: field_1
         type: string
-        description: 'match: the path, with each byte outside well-formed printable UTF-8 and each % | \ written as %XX. extents and version: the file identity, device:file id in 16 hex digits each, equal to field 3 of the match row of the same file. volume: the mount point, escaped like a path. gap: the path of the directory or entry that was not searched. gaps_dropped and volumes_dropped: how many were left out of the answer. coverage: complete or partial. cursor: the token to pass back as the cursor parameter. search: ok, invalid, busy or failed.'
+        description: 'match: the path, with each byte outside well-formed printable UTF-8 and each % | \ written as %XX. extents and version: the file identity, device:file id in 16 hex digits each, equal to field 3 of the match row of the same file. volume: the mount point, escaped like a path. gap: the path of the directory or entry that was not searched. gaps_dropped and volumes_dropped: how many were left out of the answer. coverage: complete or partial. cursor: the token to pass back as the cursor parameter. search: ok, invalid, busy (another search holds the slot, two workers blocked in volumes are still recorded, or the device is busy) or failed.'
         example: /srv/data/report-2026.pdf
         platforms: [windows, linux, darwin]
       - name: field_2
         type: string
-        description: 'match: file or directory. extents: ok, compressed (the filesystem keeps the file encoded and reports no extents), unsupported or failed, each followed by :<note> when the leg says why or what kind: unsupported:placeholder (a cloud placeholder or offline file, never opened), unsupported:wof_external_backing (a file the filesystem keeps compressed outside its own extents), unsupported:dedup_external_backing, unsupported:app_exec_alias, and ok:cloud (a fully local cloud-synced file, with its real extents). version: where the version came from (pe_fixed, pe_strings when a PE gave a product name and no usable fixed version, macho_dylib, macho_source or elf_soname). volume: the filesystem type, or on Windows a drive-type token for a volume that is not searched. gap: the cause (depth, dir_unreadable, dir_truncated, other_device, memory_cap, permission_denied, dataless, name_too_long, match_cap, reparse_unknown, version_unreadable; network_mount and private_namespace are reserved and never written by this version). coverage: slices=<n>, the slices of this search so far. search: the reason, a closed token (none, a coverage reason, a fault such as busy or timed_out, or a request error such as bad_kinds, bad_version, product_unsupported or root_unc).'
+        description: 'match: file or directory. extents: ok, compressed (the filesystem keeps the file encoded and reports no extents), unsupported or failed, each followed by :<note> when the leg says why or what kind: unsupported:placeholder (a cloud placeholder or offline file, never opened), unsupported:wof_external_backing (a file the filesystem keeps compressed outside its own extents), unsupported:dedup_external_backing, unsupported:app_exec_alias, and ok:cloud (a fully local cloud-synced file, with its real extents). version: where the version came from (pe_fixed, pe_strings when a PE gave a product name and no usable fixed version, macho_dylib, macho_source or elf_soname). volume: the filesystem type, or on Windows a drive-type token for a volume that is not searched. gap: the cause (depth, dir_unreadable, dir_truncated, other_device, memory_cap, permission_denied, dataless, name_too_long, match_cap, reparse_unknown, version_unreadable; network_mount and private_namespace are reserved and never written by this version). coverage: slices=<n>, the slices of this search so far. search: the reason, a closed token (none, a coverage reason such as device_busy (the device is under load: retry with the same cursor, or with the new one when the slice carries one), a fault such as busy or timed_out, or a request error such as bad_kinds, bad_version, product_unsupported or root_unc).'
         example: file
         platforms: [windows, linux, darwin]
       - name: field_3
@@ -177,17 +182,17 @@ spec:
         platforms: [windows, linux, darwin]
       - name: field_4
         type: string
-        description: 'match: the size in bytes, or "-" for a directory, a file that could not be opened or a placeholder that is never opened. extents: the extents, each logical:physical:length:flags joined by commas, or "-" for none; flags are resident, delalloc, shared, compressed, encrypted, unwritten, unallocated and btrfs_logical joined by +, or "-". version: the product version the file declares (PE only), or "-". volume: the reason the volume was not fully searched (none, budget_entries, budget_time, budget_rows, cancelled, fstype_not_allowed, network_mount, private_namespace, stalled, unstable, duplicate_mount, behind_network_mount, max_slices, firmlinks_only; permission_denied, other_device and unsupported are reserved and never written by this version, and mount_table_unreadable and mount_table_changed appear only as the reason of the search row). coverage: consistency=single_pass or not_a_snapshot. search: seq=<n>, the slice number.'
+        description: 'match: the size in bytes, or "-" for a directory, a file that could not be opened or a placeholder that is never opened. extents: the extents, each logical:physical:length:flags joined by commas, or "-" for none; flags are resident, delalloc, shared, compressed, encrypted, unwritten, unallocated and btrfs_logical joined by +, or "-". version: the product version the file declares (PE only), or "-". volume: the reason the volume was not fully searched (none, budget_entries, budget_time, budget_rows, cancelled, fstype_not_allowed, network_mount, private_namespace, stalled, unstable, duplicate_mount, behind_network_mount, max_slices, firmlinks_only, device_busy; permission_denied, other_device and unsupported are reserved and never written by this version, and mount_table_unreadable and mount_table_changed appear only as the reason of the search row). coverage: consistency=single_pass or not_a_snapshot. search: seq=<n>, the slice number.'
         example: '48213'
         platforms: [windows, linux, darwin]
       - name: field_5
         type: string
-        description: 'match: the modification time in seconds since the epoch, or "-" when unknown. version: the product name the file declares (the PE ProductName, escaped like a path; Windows only to filter on), or "-". volume: extents=collected on the row of a unit of the plan (the slice asks for the extents of each matched file there; the answer for each file is its extents row), not_collected on a mount that is refused or not reached; unsupported is reserved and never written by this version. search: q=<8 hex>, a short name for this query that reveals neither the pattern nor the root.'
+        description: 'match: the modification time in seconds since the epoch, or "-" when unknown. version: the product name the file declares (the PE ProductName, escaped like a path; Windows only to filter on), or "-". volume: extents=collected on the row of a unit of the plan (the slice asks for the extents of each matched file there; the answer for each file is its extents row), not_collected on a mount that is refused or not reached; unsupported is reserved and never written by this version. coverage: load_busy=<set>, the device load signals that read busy in this slice (none, all, or names from cpu, disk, memory and battery joined by +). search: q=<8 hex>, a short name for this query that reveals neither the pattern nor the root.'
         example: '1763251200'
         platforms: [windows, linux, darwin]
       - name: field_6
         type: string
-        description: 'match: system, or user for a path under a user profile directory (a rule on the path, so on Linux and macOS a home relocated elsewhere is not tagged). version: signature=not_checked, always: every value is declared by the file and none is verified. volume: entries=<n>, the entries visited on the volume. search: links_skipped=<n>, links seen and never followed.'
+        description: 'match: system, or user for a path under a user profile directory (a rule on the path, so on Linux and macOS a home relocated elsewhere is not tagged). version: signature=not_checked, always: every value is declared by the file and none is verified. volume: entries=<n>, the entries visited on the volume. coverage: load_unchecked=<set>, the load signals that could not be read in this slice, spelled as load_busy is; all when no load check was made. search: links_skipped=<n>, links seen and never followed.'
         example: system
         platforms: [windows, linux, darwin]
     aggregation:

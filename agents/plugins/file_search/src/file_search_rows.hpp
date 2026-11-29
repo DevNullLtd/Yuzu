@@ -12,7 +12,8 @@
  *   volume|<mount>|<fstype>|<state>|<reason>|extents=<..>|entries=<n>   (file_search_coverage.hpp)
  *   gap|<path>|<cause>                                   (file_search_coverage.hpp)
  *   gaps_dropped|<n>, volumes_dropped|<n>                (file_search_coverage.hpp)
- *   coverage|<complete|partial>|slices=<n>|prior_gaps=<n>|consistency=<..>   (file_search_coverage.hpp)
+ *   coverage|<complete|partial>|slices=<n>|prior_gaps=<n>|consistency=<..>|load_busy=<set>
+ *     |load_unchecked=<set>   (file_search_coverage.hpp)
  *   cursor|<token>
  *   search|<status>|<reason>|<semantics id>|seq=<n>|q=<8 hex>|links_skipped=<n>
  * A match row's directory entries carry no size or time (the search never opens a directory), and a
@@ -54,7 +55,8 @@ enum class Os { linux_os, macos, windows };
 
 /// A search ends, with its own reason, when its next cursor would reach this sequence number.
 inline constexpr std::uint64_t kMaxSlices = 5'000;
-/// How long past the slice time the pool thread waits for the worker before it abandons it.
+/// How long past the slice time (and the load check's measuring window, when there is one) the pool thread
+/// waits for the worker before it abandons it.
 inline constexpr std::chrono::milliseconds kSliceGrace{5'000};
 /// Volumes (units, then refused rows) one search plans; the rest are counted, never silently lost.
 inline constexpr std::size_t kMaxVolumes = 64;
@@ -85,7 +87,8 @@ static_assert(8 + 33 + 12 + 2 * (5 * 10 + 4) + 3 * yuzu::shared::binary_version:
               "a version row must fit kMaxVersionRowBytes for every value the reader keeps");
 static_assert(kMaxVersionRowBytes <= kMaxMatchRowBytes, "a version row is never longer than a match row's bound");
 
-/// Reserved for everything after the match rows: gap rows, volume rows, coverage, cursor, trailer.
+/// Reserved for everything after the match rows: gap rows, volume rows, coverage, cursor, trailer. The
+/// coverage row, its load columns included (under 80 bytes), and the trailer sit in the 1,024 bytes of slack.
 inline constexpr std::size_t kTailReserveBytes = 4u * 1024 * 1024;
 static_assert(fsr::kMaxGaps * (3 * kMaxGapPathBytes + 64) +
                       kMaxVolumes * (3 * kMaxVolumePathBytes + 3 * kMaxFstypeBytes + 128) +
@@ -249,7 +252,9 @@ struct MatchInfo {
 
 /// The slice's own outcome. `ok`: the slice ran (a cursor, if one is issued, continues the search);
 /// `invalid`: the request or cursor was refused before anything ran; `busy`: another search slice holds
-/// the agent's one slot; `failed`: the slice or the search ended without a result for the reason named.
+/// the agent's one slot or two workers blocked in volumes are recorded (reason busy), or the device is busy
+/// (reason device_busy: nothing was searched, or the slice made no progress while it read busy), and the same
+/// cursor is retried; `failed`: the slice or the search ended without a result for the reason named.
 enum class Status { ok, invalid, busy, failed };
 
 [[nodiscard]] constexpr const char* to_token(Status s) noexcept {

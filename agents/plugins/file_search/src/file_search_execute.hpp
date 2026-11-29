@@ -13,7 +13,7 @@
  * other answer is the slice's rows, written as the driver made them (the pool thread writes all rows), a
  * typed status and 0:
  *   ok      OK, and FULL when this slice ended the search with a complete verdict, else PARTIAL
- *   busy    UNAVAILABLE, provenance file_search:busy
+ *   busy    UNAVAILABLE, provenance file_search:busy or file_search:device_busy
  *   invalid UNAVAILABLE, provenance file_search:<reason>  (returns 1)
  *   failed  UNAVAILABLE, provenance file_search:<reason>
  * The status is a coarse summary for the host; the trailer and the coverage row are the answer.
@@ -134,6 +134,11 @@ inline int execute_search(yuzu::CommandContext& ctx, std::string_view action, st
 /// the slice's worker), a worker thread per slice, all bound through file_search_os.hpp. Never throws except
 /// for an allocation failure, which the execute seam contains.
 [[nodiscard]] SliceResult run_live_slice(const Request& req);
+
+/// The load reader of one slice: agent core's device load reading over its own rate baseline, which lives as
+/// long as the reader; each reading is one bounded agent-core call. The live slice makes one on its worker.
+/// Exported so its test makes the one the plugin runs.
+[[nodiscard]] fsr::LoadReader make_live_load_reader();
 
 /// Runs `work` on a fresh worker thread for at most `timeout`, inside the OS's worker environment
 /// (os_in_worker_environment). The driver's BoundedRunner in production. Exported so the shell tests run the

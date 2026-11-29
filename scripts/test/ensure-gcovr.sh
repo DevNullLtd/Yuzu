@@ -214,7 +214,7 @@ if [[ -L "$LINK" ]]; then
     fi
 fi
 
-# requirements-ci.txt pins gcovr 8.7, meson 1.12 and jsonschema 4.26, which all need Python 3.10+.
+# requirements-ci.txt pins gcovr 8.8, meson 1.12 and jsonschema 4.26, which all need Python 3.10+.
 # Say so up front: otherwise an older interpreter (RHEL9's 3.9, Ubuntu 20.04's 3.8) reaches pip, which
 # reports "no matching distribution", and the cause reads like a network problem.
 if ! managed_ok; then
