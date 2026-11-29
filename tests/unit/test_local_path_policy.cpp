@@ -61,6 +61,7 @@
 #endif
 
 #include <yuzu/agent/plugin_loader.hpp>
+#include "plugin_pin.hpp"
 #include <yuzu/plugin.h>
 
 #include "local_dispatcher.hpp"
@@ -1228,6 +1229,7 @@ LoadedPlugin load_or_fail(const std::string& name) {
     auto handle = yuzu::agent::PluginHandle::load(path);
     if (!handle.has_value())
         FAIL("plugin '" << name << "' failed to load");
+    yuzu::test::pin_loaded_plugin(*handle); // #7872: bounded helpers can outlive dlclose
     const auto* descriptor = handle->descriptor();
     if (descriptor == nullptr)
         FAIL("plugin '" << name << "' has no descriptor");
