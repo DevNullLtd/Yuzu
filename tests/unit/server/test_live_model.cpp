@@ -119,11 +119,12 @@ TEST_CASE("live kind table: the 22 pinned tokens resolve and listed neighbours d
     }
 }
 
-TEST_CASE("live kind table: escaped_rows is exactly the five kinds whose writers escape",
+TEST_CASE("live kind table: escaped_rows is exactly the six kinds whose writers escape",
           "[live][model]") {
     // hw_memory and hw_processors (#7040: the hardware cpu and dimm rows), smart and volumes
     // (disk_actions' format_*_row) and thermal (power_health's format_thermal_line) write every
-    // free-text field through safe_output_field, which escapes a pipe as `\|`. hw_disks and
+    // free-text field through safe_output_field, which escapes a pipe as `\|`; so does wifi (every
+    // free cell of the connected row goes through `sof` on all three legs, wifi_plugin.cpp). hw_disks and
     // hw_drivers write raw text (a Windows model or driver name is not escaped) and battery has
     // no free text. Any kind on the escape-aware split whose writer does not escape would let a
     // trailing backslash swallow the next separator, so the set is pinned exactly, in both
@@ -135,15 +136,17 @@ TEST_CASE("live kind table: escaped_rows is exactly the five kinds whose writers
         if (d->escaped_rows)
             escaped.insert(k);
     }
+    // adapters, users, netconfig, arp, dns_cache, listening and connections write raw text (an
+    // interface, account, host or alias name is not escaped), so they stay on the plain split.
     CHECK(escaped == std::set<std::string>{"hw_memory", "hw_processors", "thermal", "smart",
-                                           "volumes"});
+                                           "volumes", "wifi"});
     // The escape flag is independent of REST eligibility: the kinds that carry it are served
     // and their rows are split on an unescaped pipe by the shared parser.
-    for (const char* k : {"hw_memory", "hw_processors", "thermal", "smart", "volumes"})
+    for (const char* k : {"hw_memory", "hw_processors", "thermal", "smart", "volumes", "wifi"})
         CHECK(live::resolve_dashboard_kind(k)->rest_v1);
 }
 
-TEST_CASE("live kind table: REST subset is exactly the eleven served kinds", "[live][model]") {
+TEST_CASE("live kind table: REST subset is exactly the nineteen served kinds", "[live][model]") {
     std::set<std::string> rest;
     for (const auto& k : all_kinds())
         if (live::resolve_rest_kind(k))
@@ -152,16 +155,21 @@ TEST_CASE("live kind table: REST subset is exactly the eleven served kinds", "[l
     // (the hazard #8122 raised for `escaped_rows`): a positional `true` after `columns` would
     // silently bind to `rest_v1` and widen the REST surface to a dashboard-only kind, which
     // this check turns into a failure. Do not loosen it to a subset check.
-    CHECK(rest == std::set<std::string>{"uptime", "processes", "disk", "hw_disks", "hw_memory",
-                                        "hw_processors", "hw_drivers", "battery", "thermal", "smart",
-                                        "volumes"});
-    // The token list the surfaces print is the table's own, in table order.
+    CHECK(rest == std::set<std::string>{"uptime", "processes", "users", "netconfig", "arp",
+                                        "dns_cache", "listening", "connections", "disk", "hw_disks",
+                                        "hw_memory", "hw_processors", "hw_drivers", "battery",
+                                        "thermal", "smart", "volumes", "adapters", "wifi"});
+    // The token list the surfaces print is the table's own, in TABLE order (the dashboard's
+    // historical order, which is also the order of kAllKindLabels): the served kinds are not one
+    // contiguous block, so both published kind enums (OpenAPI, MCP) are written in this order.
     CHECK(live::rest_kind_tokens() ==
-          std::vector<std::string>{"uptime", "processes", "disk", "hw_disks", "hw_memory",
+          std::vector<std::string>{"uptime", "processes", "users", "netconfig", "arp", "dns_cache",
+                                   "listening", "connections", "disk", "hw_disks", "hw_memory",
                                    "hw_processors", "hw_drivers", "battery", "thermal", "smart",
-                                   "volumes"});
+                                   "volumes", "adapters", "wifi"});
     CHECK(live::rest_kind_list("|") ==
-          "uptime|processes|disk|hw_disks|hw_memory|hw_processors|hw_drivers|battery|thermal|smart|volumes");
+          "uptime|processes|users|netconfig|arp|dns_cache|listening|connections|disk|hw_disks|hw_memory|"
+          "hw_processors|hw_drivers|battery|thermal|smart|volumes|adapters|wifi");
     // The REST view is the SAME row as the dashboard view, not a second table.
     for (const char* k : {"uptime", "processes", "hw_disks", "volumes"}) {
         const auto d = live::resolve_dashboard_kind(k);
@@ -189,9 +197,8 @@ TEST_CASE("live kind table: unknown or malformed tokens resolve to nothing", "[l
         CHECK_FALSE(live::resolve_dashboard_kind(k));
         CHECK_FALSE(live::resolve_rest_kind(k));
     }
-    // The eleven dashboard kinds that are not served yet stay dashboard-only.
-    for (const char* k : {"process_tree", "services", "users", "netconfig", "arp", "dns_cache",
-                          "listening", "connections", "capture_sources", "adapters", "wifi"}) {
+    // The three dashboard kinds that are not served yet stay dashboard-only.
+    for (const char* k : {"process_tree", "services", "capture_sources"}) {
         CAPTURE(k);
         CHECK(live::resolve_dashboard_kind(k));
         CHECK_FALSE(live::resolve_rest_kind(k));
@@ -641,7 +648,8 @@ TEST_CASE("live kind table: status_rows exist only on generic kinds, and every g
         if (!live::resolve_dashboard_kind(k)->status_rows.empty())
             with.insert(k);
     CHECK(with == std::set<std::string>{"hw_disks", "hw_memory", "hw_processors", "hw_drivers",
-                                        "battery", "thermal", "smart", "volumes"});
+                                        "battery", "thermal", "smart", "volumes", "adapters",
+                                        "wifi"});
 }
 
 TEST_CASE("live kind table: empty_is_normal and the MCP row caps are the recorded per-kind decisions",
@@ -650,14 +658,75 @@ TEST_CASE("live kind table: empty_is_normal and the MCP row caps are the recorde
     for (const auto& k : all_kinds())
         if (live::resolve_dashboard_kind(k)->empty_is_normal)
             normal.insert(k);
-    CHECK(normal == std::set<std::string>{"hw_drivers", "battery", "thermal", "smart", "volumes"});
+    CHECK(normal == std::set<std::string>{"users", "netconfig", "arp", "dns_cache", "listening",
+                                          "connections", "hw_drivers", "battery", "thermal", "smart",
+                                          "volumes", "wifi"});
     const std::map<std::string, std::size_t> caps{
         {"processes", 1000}, {"hw_drivers", 1000}, {"disk", 16},     {"hw_disks", 256},
         {"hw_memory", 256},  {"hw_processors", 256}, {"battery", 64}, {"thermal", 256},
-        {"smart", 128},      {"volumes", 256}};
+        {"smart", 128},      {"volumes", 256},     {"adapters", 256}, {"wifi", 16},
+        {"users", 256},      {"netconfig", 1000},  {"arp", 1000},     {"dns_cache", 1000},
+        {"listening", 1000}, {"connections", 1000}};
     for (const auto& [k, cap] : caps) {
         CAPTURE(k);
         CHECK(live::resolve_dashboard_kind(k)->mcp_max_rows == cap);
+    }
+}
+
+TEST_CASE("live kind table: no_output_is_normal is exactly the five kinds whose legs write nothing when empty",
+          "[live][model][notes]") {
+    // Evidence is the producing plugin source: users (users_plugin.cpp do_logged_on writes one row per
+    // session and nothing else), listening and connections (network_diag_plugin.cpp writes neither a
+    // status nor an `error|` line on any path) and netconfig and arp (an empty table writes nothing;
+    // a failed read declares itself through `error|` or a typed status). Every other kind's leg always
+    // writes at least one line. The set is pinned in both directions: a kind joining it re-opens the
+    // "a silently failed read reads as 200 count 0" residual for that kind.
+    std::set<std::string> no_output;
+    for (const auto& k : all_kinds()) {
+        const auto d = live::resolve_dashboard_kind(k);
+        REQUIRE(d);
+        CAPTURE(k);
+        if (d->no_output_is_normal) {
+            no_output.insert(k);
+            // The flag only relaxes the no-line test: it is meaningless without empty_is_normal.
+            CHECK(d->empty_is_normal);
+        }
+    }
+    CHECK(no_output == std::set<std::string>{"users", "netconfig", "arp", "listening", "connections"});
+}
+
+TEST_CASE("live kind table: each newly served kind declares its recorded row, grant class and retry class",
+          "[live][model][notes]") {
+    struct Row {
+        const char* kind;
+        const char* plugin;
+        const char* action;
+        const char* prefix;
+        std::vector<std::string> columns;
+        bool slow;
+    };
+    const std::vector<Row> rows = {
+        {"users", "users", "logged_on", "user", {"user", "host_or_domain", "logon_type", "session"}, false},
+        {"netconfig", "network_config", "ip_addresses", "ip", {"adapter", "address", "prefix_len", "gateway"}, false},
+        {"arp", "network_config", "arp", "arp", {"iface", "ip", "mac", "type"}, false},
+        {"dns_cache", "network_config", "dns_cache", "cache_entry", {"name", "record_type"}, true},
+        {"listening", "network_diag", "listening", "listen", {"proto", "address", "port", "pid_or_inode"}, false},
+        {"connections", "network_diag", "connections", "conn",
+         {"proto", "local_address", "local_port", "remote_address", "remote_port", "pid_or_inode"}, false},
+        {"adapters", "network_config", "adapters", "adapter", {"name", "mac", "speed_mbps", "status"}, false},
+        {"wifi", "wifi", "connected", "connected",
+         {"ssid", "signal", "security", "bssid", "interface_or_channel"}, true}};
+    for (const auto& r : rows) {
+        CAPTURE(r.kind);
+        const auto lk = live::resolve_rest_kind(r.kind);
+        REQUIRE(lk);
+        CHECK(lk->plugin == r.plugin);
+        CHECK(lk->action == r.action);
+        CHECK(lk->row_prefix == r.prefix);
+        CHECK(lk->columns == r.columns);
+        CHECK(lk->slow == r.slow);
+        CHECK(lk->plugin2.empty());
+        CHECK(lk->audit_action == std::string("device.live.") + r.kind);
     }
 }
 
@@ -877,9 +946,26 @@ TEST_CASE("live kind table: the OpenAPI kind enums and the empty-answer sentence
     REQUIRE(start != std::string::npos);
     CHECK(split_name_list(description.substr(start + lead.size(), end - start - lead.size())) ==
           empty_is_normal_tokens_in_table_order());
+    // The same sentence names the kinds where no line at all is also a normal answer: exactly the
+    // table's `no_output_is_normal` set, in table order.
+    {
+        const std::string no_output_lead = "that is still a 200 with count 0 for ";
+        const std::string no_output_tail = " (their plugins write nothing";
+        const auto e2 = description.find(no_output_tail);
+        REQUIRE(e2 != std::string::npos);
+        const auto s2 = description.rfind(no_output_lead, e2);
+        REQUIRE(s2 != std::string::npos);
+        std::vector<std::string> expected;
+        for (const auto& k : live::rest_kind_tokens())
+            if (live::resolve_rest_kind(k)->no_output_is_normal)
+                expected.push_back(k);
+        CHECK(split_name_list(description.substr(s2 + no_output_lead.size(),
+                                                 e2 - s2 - no_output_lead.size())) == expected);
+    }
     // The 400 text the route answers lists the same kinds.
     CHECK(live::rest_kind_list("|") ==
-          "uptime|processes|disk|hw_disks|hw_memory|hw_processors|hw_drivers|battery|thermal|smart|volumes");
+          "uptime|processes|users|netconfig|arp|dns_cache|listening|connections|disk|hw_disks|hw_memory|"
+          "hw_processors|hw_drivers|battery|thermal|smart|volumes|adapters|wifi");
 }
 
 TEST_CASE("kAllKindLabels: unknown is the last entry and every other entry is a table token",

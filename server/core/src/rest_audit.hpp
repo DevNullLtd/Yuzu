@@ -88,10 +88,11 @@
 ///     written by earlier builds on the lens carry a constant `"success"`
 ///     written BEFORE the read, so a historical lens row can say `success`
 ///     for a read that rendered the degraded placeholder.
-///   * the eleven `device.live.<kind>` verbs, one per kind of the one live kind
-///     table (`live_model.hpp`: uptime, processes, disk and the eight hardware
-///     and disk kinds hw_disks, hw_memory, hw_processors, hw_drivers, battery, thermal, smart and
-///     volumes; the per-device live read: REST `POST /api/v1/dex/devices/{id}/live` and MCP
+///   * the 22 `device.live.<kind>` verbs, one per kind of the one live kind
+///     table (`live_model.hpp`; the nineteen served kinds are uptime, processes, disk, the eight
+///     hardware and disk kinds, adapters, wifi, netconfig, arp, dns_cache, listening, connections
+///     and users; services, capture_sources and process_tree are dashboard-only; the per-device
+///     live read: REST `POST /api/v1/dex/devices/{id}/live` and MCP
 ///     `get_device_live`) audit BEFORE the dispatch with `result="requested"`
 ///     and fail closed: the row says only that the probe was authorised and
 ///     is about to be sent. Nothing is sent when it cannot be stored (while

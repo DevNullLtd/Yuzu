@@ -41,21 +41,105 @@ const std::vector<KindEntry>& kind_table() {
         LiveKind process_tree{"processes", "list_tree", "Processes", "device.live.process_tree",
                               "network_diag", "connections"};
         // list_tree hashes every image under the same 120 s kActionBudget as list_hashed
-        // (processes_plugin.cpp do_list_tree). It is not served on REST or MCP today, so the flag
+        // (processes_plugin.cpp do_list_tree). It is not served on REST or MCP yet, so the flag
         // changes no hint yet; it keeps the table honest for the day it is.
         process_tree.slow = true;
         add("process_tree", std::move(process_tree));
         add("services", LiveKind{"services", "list", "Services", "device.live.services"});
-        add("users", LiveKind{"users", "logged_on", "Logged-in users", "device.live.users"});
-        add("netconfig", LiveKind{"network_config", "ip_addresses", "Adapters & IP",
-                                  "device.live.netconfig"});
-        add("arp", LiveKind{"network_config", "arp", "ARP", "device.live.arp"});
-        add("dns_cache",
-            LiveKind{"network_config", "dns_cache", "DNS cache", "device.live.dns_cache"});
-        add("listening", LiveKind{"network_diag", "listening", "Listening ports",
-                                  "device.live.listening"});
-        add("connections", LiveKind{"network_diag", "connections", "Active connections",
-                                    "device.live.connections"});
+        // The next six kinds (users, netconfig, arp, dns_cache, listening, connections) have their own
+        // typed parsers and renderers on the dashboard (device_routes.cpp tests the kind token BEFORE
+        // the generic branch), and ALSO declare `row_prefix` and `columns` here so the REST and MCP
+        // surfaces render them through the shared generic builder. The two paths read the same wire
+        // text; neither changes the other. The grant each needs is its catalogue pair's own securable
+        // (decided by the dispatch chokepoint, never here): UserManagement:Read for `users`,
+        // Infrastructure:Read for the rest. Cells are the device's text, never redacted here: the data
+        // class of each kind (account names and remote hosts, resolved DNS names, remote endpoints,
+        // neighbour MACs, SSID and BSSID) is stated in the manual and the OpenAPI text.
+        //
+        // NO-OUTPUT RULE: `no_output_is_normal` marks the kinds whose plugin leg writes no line at all
+        // on a healthy empty device (see its comment in live_model.hpp). Evidence per kind is the
+        // producing plugin source named beside the row.
+        // users/logged_on: Linux utmp, macOS `who` and Windows WTS write one `user|` row per session
+        // and nothing else (users_plugin.cpp do_logged_on), so nobody logged on is zero lines. Column
+        // 3 is the remote host on Linux and macOS and the DOMAIN (or `local`) on Windows, hence
+        // `host_or_domain`. Free text is written raw (no safe_output_field), so `escaped_rows` stays
+        // false: a Linux user or host string can hold a pipe. A silently failed read (Linux
+        // nothing, macOS `who` runner failure forwarded with rc 0) also reads as 200 count 0.
+        LiveKind users{"users", "logged_on", "Logged-in users", "device.live.users", "", "",
+                       "user", {"user", "host_or_domain", "logon_type", "session"}};
+        users.empty_is_normal = true;
+        users.no_output_is_normal = true;
+        users.mcp_max_rows = 256; // a Windows RDS host can hold hundreds of sessions
+        users.rest_v1 = true;
+        add("users", std::move(users));
+        // network_config/ip_addresses: `ip|adapter|address|prefix_len|gateway`, one row per ADDRESS
+        // (a container host multiplies them, hence the 1000 cap). Linux and macOS repeat the host
+        // default gateway on every row (or `-`); Windows gives the adapter's first gateway. A table
+        // with no address (a bare network namespace; loopback is excluded) writes nothing, and a
+        // failed read declares itself through `result_status` (CONSTRAINED or UNAVAILABLE) with the
+        // rows it has.
+        LiveKind netconfig{"network_config", "ip_addresses", "Adapters & IP", "device.live.netconfig",
+                           "", "", "ip", {"adapter", "address", "prefix_len", "gateway"}};
+        netconfig.empty_is_normal = true;
+        netconfig.no_output_is_normal = true;
+        netconfig.rest_v1 = true;
+        add("netconfig", std::move(netconfig));
+        // network_config/arp: `arp|iface|ip|mac|type`. A failed read writes `error|...` as the FIRST
+        // line (a device_error before any parsing, live_read_poll.cpp), so an empty table with no
+        // error is the only zero-line case. Windows lists IPv4 and IPv6 neighbours including
+        // incomplete ones (mac `-`); Linux reads /proc/net/arp (IPv4, resolved entries); macOS gives
+        // `-` for iface and type. Third-party addresses: neighbour MACs and IPs on the local network.
+        LiveKind arp{"network_config", "arp", "ARP", "device.live.arp", "", "", "arp",
+                     {"iface", "ip", "mac", "type"}};
+        arp.empty_is_normal = true;
+        arp.no_output_is_normal = true;
+        arp.rest_v1 = true;
+        add("arp", std::move(arp));
+        // network_config/dns_cache: Windows `cache_entry|name|type|0|` (the literal 0 and the empty
+        // fourth cell are placeholders; parse_generic_rows trims them to the two columns), always at
+        // least one line (`dns_cache|empty` or `dns_cache|not_available|...` are sentinels outside the
+        // `cache_entry` prefix, so they surface as raw rows and notes with count 0). A Linux line is
+        // `cache_entry|<raw resolvectl line>` (one cell, the name column; record_type is then empty).
+        // KNOWN AGENT-SIDE DEFECTS, not fixed here (ledger residuals): (1) on a current systemd the
+        // Linux leg runs `resolvectl cache`, which is not a verb ("Unknown command verb"), and the
+        // fallback `systemd-resolve --statistics` no longer exists, so the leg ends in the UNAVAILABLE
+        // sentinel `dns_cache|not_available|no systemd-resolved`: the answer is 200 count 0 with
+        // `result_status` unavailable and that line in the notes: a 200 count 0 that a caller reading
+        // `result_status` first is told is "could not read" (a test pins it), NOT a 502; (2) a Linux
+        // host where only `systemd-resolve --statistics` works writes `dns_stats|...` lines with no
+        // status: a 200 count 0 with the statistics in the notes and `result_status` undeclared, which
+        // carries no signal beyond the notes themselves (a test pins it, a ledger residual); (3) macOS
+        // cannot expose the cache at all and answers `dns_cache|unsupported|...` with status OK, so a
+        // macOS answer is 200 count 0 with the sentinel in the notes and an undeclared status. All
+        // three are documented, not hidden; none is a device_error.
+        // slow: two 15 s tools on Linux and an undeadlined `DnsGetCacheDataTable` on Windows.
+        LiveKind dns_cache{"network_config", "dns_cache", "DNS cache", "device.live.dns_cache", "", "",
+                           "cache_entry", {"name", "record_type"}};
+        dns_cache.empty_is_normal = true;
+        dns_cache.slow = true;
+        dns_cache.rest_v1 = true;
+        add("dns_cache", std::move(dns_cache));
+        // network_diag: no status line, no `error|` line and no typed status on any path
+        // (network_diag_plugin.cpp), so an empty socket table and a failed read are both zero lines.
+        // TCP only. Windows reads IPv4 only; Linux adds IPv6 but writes the address as RAW hex (a
+        // 32-character string, not text); macOS writes `*` for a wildcard listener. KNOWN AGENT-SIDE
+        // DEFECT (ledger residual): the fifth column is the owning PID on Windows and macOS but the
+        // socket INODE on Linux (`pid_or_inode`); it is never a PID there. Remote endpoints in
+        // `connections` are behavioural data.
+        LiveKind listening{"network_diag", "listening", "Listening ports", "device.live.listening",
+                           "", "", "listen", {"proto", "address", "port", "pid_or_inode"}};
+        listening.empty_is_normal = true;
+        listening.no_output_is_normal = true;
+        listening.rest_v1 = true;
+        add("listening", std::move(listening));
+        LiveKind connections{"network_diag", "connections", "Active connections",
+                             "device.live.connections", "", "", "conn",
+                             {"proto", "local_address", "local_port", "remote_address", "remote_port",
+                              "pid_or_inode"}};
+        connections.empty_is_normal = true;
+        connections.no_output_is_normal = true;
+        connections.rest_v1 = true;
+        add("connections", std::move(connections));
         add("capture_sources",
             LiveKind{"echo", "status", "Capture sources", "device.live.capture_sources"});
         // disk_space/free writes exactly one `disk|` row (the platform root volume) or an `error|`
@@ -91,8 +175,9 @@ const std::vector<KindEntry>& kind_table() {
         // inside a still running first command and park agent pool workers. The slow hint price
         // (120000 ms, mcp_retry.hpp) is a conservative figure above the 60 s WMI bound, NOT a
         // measured budget for these kinds. KNOWN LIMIT: Windows smart and volumes never return if
-        // the storage stack wedges, so no hint is fully honest for them. Only `disk` and `uptime`
-        // stay quick.
+        // the storage stack wedges, so no hint is fully honest for them. `wifi` and `dns_cache` are
+        // slow too (C2 default, not measured); `disk`, `uptime`, `users`, `netconfig`, `arp`,
+        // `listening`, `connections` and `adapters` are quick.
         LiveKind hw_disks{"hardware", "disks", "Disks", "device.live.hw_disks", "", "",
                           "disk", {"index", "model", "size_gb", "media_type", "interface"}};
         hw_disks.mcp_max_rows = 256;
@@ -201,11 +286,41 @@ const std::vector<KindEntry>& kind_table() {
         volumes.rest_v1 = true;
         volumes.slow = true; // see RETRY CLASS above
         add("volumes", std::move(volumes));
-        add("adapters", LiveKind{"network_config", "adapters", "Network adapters",
-                                 "device.live.adapters", "", "", "adapter",
-                                 {"name", "mac", "speed_mbps", "status"}});
-        add("wifi", LiveKind{"wifi", "connected", "Wi-Fi", "device.live.wifi", "", "", "connected",
-                             {"ssid", "signal", "security", "bssid", "interface_or_channel"}});
+        // Adapters: `adapter|name|mac|speed_mbps|status` on every OS (the name is written raw, so
+        // `escaped_rows` is false). Windows writes two status rows, matched on the NAME alone because
+        // a Linux tun or wireguard device legitimately reads `-|0|unknown` after its name:
+        // `adapter|No adapters found|-|0|unknown` (rc 0) and `adapter|Error enumerating adapters|-|0|unknown`
+        // (rc 1, so a device_failed before parsing). Every reachable device has an adapter, so no data
+        // row stays a device_error (this also covers a macOS getifaddrs failure, which writes nothing
+        // with rc 0, and a Linux network namespace with only loopback). mcp_max_rows 256: a container
+        // host has hundreds of veth devices.
+        LiveKind adapters{"network_config", "adapters", "Network adapters", "device.live.adapters",
+                          "", "", "adapter", {"name", "mac", "speed_mbps", "status"}};
+        adapters.status_rows = {{{0, "No adapters found", true}},
+                                {{0, "Error enumerating adapters", true}}};
+        adapters.mcp_max_rows = 256;
+        adapters.rest_v1 = true;
+        add("adapters", std::move(adapters));
+        // Wi-Fi: every free-text cell (SSID, security, BSSID, interface description) goes through
+        // safe_output_field on all three legs (wifi_plugin.cpp `sof`, wifi_corewlan.hpp), so the
+        // escape-aware split is valid. Two status rows land under the data prefix with the message in
+        // column 2: `connected|none|Not connected|0|none|none` (a normal answer on a wired desktop)
+        // and `connected|unknown|Wi-Fi connection state could not be determined (...)|0|none|none`
+        // with a typed UNAVAILABLE status. The plugin always writes a line, so the no-line rule
+        // applies. Column 5 is an interface description on Windows and Linux and a channel number on
+        // macOS (`interface_or_channel`); an SSID can read `<ssid-withheld>` on macOS. The BSSID is
+        // the access point's hardware address, a location key in public wardriving databases: treat
+        // the whole row as personal data. mcp_max_rows 16: Windows writes one row per connected radio.
+        LiveKind wifi{"wifi", "connected", "Wi-Fi", "device.live.wifi", "", "", "connected",
+                      {"ssid", "signal", "security", "bssid", "interface_or_channel"}};
+        wifi.escaped_rows = true;
+        wifi.empty_is_normal = true;
+        wifi.status_rows = {{{0, "none", true}, {1, "Not connected", true}},
+                            {{0, "unknown", true}, {2, "0", true}, {3, "none", true}, {4, "none", true}}};
+        wifi.slow = true; // the Linux ladder (D-Bus, nmcli, iwconfig) can exceed the 25 s poll
+        wifi.mcp_max_rows = 16;
+        wifi.rest_v1 = true;
+        add("wifi", std::move(wifi));
         return t;
     }();
     return kTable;

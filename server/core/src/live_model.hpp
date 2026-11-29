@@ -17,7 +17,8 @@
 /// (scripts/ci/check-seam-closure.py), so a store include here fails CI.
 ///
 /// ONE table, two views. All 22 kinds the dashboard offers are rows of the table; the
-/// REST route and the MCP tool accept only the rows flagged `rest_v1`. resolve_dashboard_kind()
+/// REST route and the MCP tool accept only the rows flagged `rest_v1` (nineteen today; services,
+/// capture_sources and process_tree are still dashboard-only). resolve_dashboard_kind()
 /// and resolve_rest_kind() are the only two ways to look a kind up, so widening the REST
 /// surface never needs a second table. Serving a kind takes flipping `rest_v1` on its row
 /// and, for a kind with a bespoke parser, teaching live_result_json (live_result_json.cpp)
@@ -105,8 +106,8 @@ struct LiveFieldTest {
 /// Set new fields BY NAME (designated initialisers or an assignment after
 /// construction), never positionally: a positional bool added after `columns` would
 /// silently bind to `rest_v1` (the hazard raised in review of #8122, which appended a
-/// positional `bool escaped_rows`). The `rest == {the eleven served kinds}` and
-/// `escaped == {hw_memory, hw_processors, thermal, smart, volumes}` pins in
+/// positional `bool escaped_rows`). The `rest == {the served kinds}` and
+/// `escaped == {hw_memory, hw_processors, thermal, smart, volumes, wifi}` pins in
 /// test_live_model.cpp are the tripwires for such a mis-port.
 struct LiveKind {
     std::string plugin;
@@ -119,15 +120,21 @@ struct LiveKind {
     /// serve the multi-card kinds.
     std::string plugin2;
     std::string action2;
-    /// Generic pipe-row rendering (the ten physical-kit panels). A non-empty `columns`
-    /// means the kind's output is a flat `<row_prefix>|field1|field2|...` table with no
-    /// bespoke typed-row struct: parse_generic_rows() + render_device_live_generic()
-    /// handle it. Both stay empty for every kind with a bespoke parser/renderer.
+    /// Generic pipe-row rendering (the ten physical-kit panels, plus every other flat-table kind
+    /// the REST and MCP surfaces serve). A non-empty `columns` means the kind's output is a flat
+    /// `<row_prefix>|field1|field2|...` table: parse_generic_rows() renders it for the JSON
+    /// surfaces, and render_device_live_generic() renders it on the dashboard UNLESS the dashboard
+    /// has its own typed renderer for the kind (device_routes.cpp tests the kind token first:
+    /// users, netconfig, arp, dns_cache, listening and connections keep their bespoke cards). Both
+    /// stay empty for a kind with no generic rendering (uptime, processes, disk and the three
+    /// dashboard-only kinds).
     std::string row_prefix;
     std::vector<std::string> columns;
     /// True iff the REST route /api/v1/dex/devices/{id}/live and the MCP tool get_device_live
     /// accept this kind. Every rest_v1 kind must be one `live::live_result_json`
-    /// (live_result_json.cpp) can render (a test pins it).
+    /// (live_result_json.cpp) can render (a test pins it). The grant a caller needs for the kind's
+    /// own pair (Inventory:Read, Infrastructure:Read or UserManagement:Read) is decided by the
+    /// dispatch chokepoint from the capability catalogue, not by this table.
     bool rest_v1{false};
     /// True only for a kind whose producing action writes every free-text field of the row through
     /// yuzu::util::safe_output_field (a literal pipe becomes `\|`, a literal backslash is folded to
@@ -143,6 +150,16 @@ struct LiveKind {
     /// per kind from the producing plugin; a kind whose every device has data (processors, memory)
     /// stays false, so an answer of only status lines is an error there.
     bool empty_is_normal{false};
+    /// REST and MCP only; meaningful only with `empty_is_normal`. True for a kind whose plugin leg
+    /// writes NO line at all on a healthy device that has nothing to report (users with nobody
+    /// logged on, listening and connections with no socket, an empty ARP or address table): the
+    /// answer is then 200 with `count` 0 instead of the `device_error` an empty output gets for
+    /// every other kind (the "every leg writes at least one line" rule). RESIDUAL: a read that
+    /// failed silently (a failed `GetExtendedTcpTable`, an unreadable `/proc/net/tcp`, a failed
+    /// `who` run) also writes nothing and so also reads as 200 with `count` 0; a caller reads
+    /// `result_status` and `notes` first, exactly as for hw_drivers and battery. Set it from the
+    /// producing plugin's source, never by analogy.
+    bool no_output_is_normal{false};
     /// Generic kinds only. Data-prefix rows that are status rows rather than data (a placeholder
     /// row, an "unavailable" marker); REST and MCP report them as `notes`, never as `rows`. The
     /// dashboard still renders them as rows. A row is a status row when ALL tests of any one entry
@@ -151,7 +168,7 @@ struct LiveKind {
     /// True for a kind whose plugin action can run longer than the 25 s poll (or has no deadline
     /// at all), so a retry is a fresh command that executes for real while the first may still be
     /// working. The retry hints (mcp_retry.hpp `live_kind_class`) price a slow kind at 120 s instead
-    /// of the quick-kind price. Ten kinds are marked: `processes` and `process_tree` (both run under
+    /// of the quick-kind price. Twelve kinds are marked: `processes` and `process_tree` (both run under
     /// the processes plugin's own 120 s action budget) and, by owner decision of 2026-11-28, the
     /// eight hardware and disk kinds hw_disks, hw_memory, hw_processors, hw_drivers, battery,
     /// thermal, smart and volumes. For those eight the 120 s price is CONSERVATIVE, not measured:
@@ -162,8 +179,11 @@ struct LiveKind {
     /// disk_actions_win.cpp), so no hint is fully honest for them (known limit); battery and
     /// thermal are fast on Windows (no WMI; see the banner in power_health_plugin.cpp) and are
     /// priced in the same class so one rule covers every hardware and disk read, conservatively.
-    /// Only `disk` and `uptime` stay quick. A measured budget for a kind is a
-    /// one-line change here and every retry hint follows.
+    /// `wifi` and `dns_cache` are the other two (C2 default, not measured): the Linux Wi-Fi ladder
+    /// is D-Bus, then nmcli, then iwconfig (up to about 40 s of tool deadlines) and the Linux DNS
+    /// cache leg runs two 15 s tools, both above the poll, and the Windows DNS cache read
+    /// (`DnsGetCacheDataTable`) has no deadline. Every other kind is quick. A measured budget for a
+    /// kind is a one-line change here and every retry hint follows.
     bool slow{false};
     /// MCP only: the most `rows` (and `raw_rows`) one answer carries; more are cut and the answer
     /// is flagged `truncated`. The output schema's `maxItems` mirror these values (a test pins
@@ -312,7 +332,9 @@ struct LiveGenericRows {
     std::size_t raw_rows_dropped = 0;
 };
 
-/// The ten physical-kit kinds: flat `<row_prefix>|field...` rows per `kind.columns`. A line
+/// The generic kinds (every kind with `columns`: the physical-kit kinds, adapters, wifi and, for the
+/// JSON surfaces, users, netconfig, arp, dns_cache, listening and connections): flat
+/// `<row_prefix>|field...` rows per `kind.columns`. A line
 /// under any other prefix is kept verbatim in `raw_rows`. Bounds: `rows` never exceeds
 /// kMaxLiveRows (parsing stops at the first further data row, which sets `rows_capped`), and a raw
 /// line is kept only while rows.size() + raw_rows.size() is still below kMaxLiveRows (a dropped

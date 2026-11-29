@@ -13,6 +13,7 @@
 #include <array>
 #include <set>
 #include <string>
+#include <utility>
 
 namespace live = yuzu::server::live;
 using json = nlohmann::json;
@@ -146,7 +147,7 @@ TEST_CASE("live_result_json: a kind with no renderer is refused, never rendered 
     CHECK_FALSE(live::live_result_json("nope", "proc|1|a\n"));
 }
 
-TEST_CASE("live_result_json: every rest_v1 kind renders, and the kinds with no renderer are exactly the typed dashboard kinds",
+TEST_CASE("live_result_json: every rest_v1 kind renders, and the kinds with no renderer are exactly the three dashboard-only kinds",
           "[live][json]") {
     // If a kind is flagged rest_v1 in live_model without teaching the builder, this fails.
     for (const auto& kind : live::dashboard_kind_tokens()) {
@@ -155,14 +156,13 @@ TEST_CASE("live_result_json: every rest_v1 kind renders, and the kinds with no r
             CHECK(live::live_result_json(kind, ""));
     }
     // The renderers: uptime, processes, disk and every generic (`columns`) kind. Exactly these
-    // typed kinds have none yet.
+    // dashboard-only kinds have none yet (the typed dashboard cards of users, netconfig, arp,
+    // dns_cache, listening and connections are unchanged: they declare columns for the JSON side).
     std::set<std::string> none;
     for (const auto& kind : live::dashboard_kind_tokens())
         if (!live::live_result_json(kind, ""))
             none.insert(kind);
-    CHECK(none == std::set<std::string>{"process_tree", "services", "users", "netconfig", "arp",
-                                        "dns_cache", "listening", "connections",
-                                        "capture_sources"});
+    CHECK(none == std::set<std::string>{"process_tree", "services", "capture_sources"});
 }
 
 TEST_CASE("live_result_json: agent bytes that are not valid UTF-8 never make invalid JSON", "[live][json]") {
@@ -360,7 +360,7 @@ TEST_CASE("live_result_json: the per-kind empty rule", "[live][json][generic]") 
     CHECK_FALSE(live::live_result_json("hw_processors", "cpu|0|Intel i7|8|16|3600|-|-\n")->empty);
     // Kinds where no data row is a normal answer: 200 with count 0 when the device wrote at least one
     // line (a status row or a foreign line says why there is no data row).
-    for (const char* kind : {"hw_drivers", "battery", "thermal", "smart", "volumes"}) {
+    for (const char* kind : {"hw_drivers", "battery", "thermal", "smart", "volumes", "wifi", "dns_cache"}) {
         CAPTURE(kind);
         const auto lk = live::resolve_dashboard_kind(kind);
         REQUIRE(lk);
@@ -369,17 +369,200 @@ TEST_CASE("live_result_json: the per-kind empty rule", "[live][json][generic]") 
         CHECK(with_line->count == 0);
         // A device that wrote NO line at all is not a normal empty answer: every plugin leg writes at
         // least one line (a data row, a sentinel or a status row), so a terminal success with no
-        // output did not answer the question. This used to be a 200 with count 0 on these five kinds;
-        // both surfaces now answer it as device_error.
+        // output did not answer the question. This used to be a 200 with count 0 on the first five;
+        // both surfaces now answer it as device_error. (users, netconfig, arp, listening and
+        // connections differ: their legs write nothing when empty, see the no-output case below.)
         CHECK(live::live_result_json(kind, "")->empty);
         CHECK(live::live_result_json(kind, "\n\r\n")->empty);
         CHECK(live::live_result_json(kind, "")->count == 0);
     }
     // The flag is the table's, not a literal here.
-    for (const char* kind : {"hw_drivers", "battery", "thermal", "smart", "volumes"})
+    for (const char* kind : {"hw_drivers", "battery", "thermal", "smart", "volumes", "wifi", "dns_cache"})
         CHECK(live::resolve_dashboard_kind(kind)->empty_is_normal);
-    for (const char* kind : {"hw_disks", "hw_memory", "hw_processors", "disk", "uptime", "processes"})
+    for (const char* kind : {"hw_disks", "hw_memory", "hw_processors", "disk", "uptime", "processes",
+                             "adapters"})
         CHECK_FALSE(live::resolve_dashboard_kind(kind)->empty_is_normal);
+}
+
+TEST_CASE("live_result_json: no_output_is_normal makes a device that wrote no line at all a 200 with count 0",
+          "[live][json][generic][no_output]") {
+    // Mutation check: removing the `no_output_is_normal` handling in render_generic turns every
+    // CHECK_FALSE(...->empty) here into a failure, and CHECK(...->empty) on a kind without the flag
+    // (below) pins that the flag, not the shape of the input, decides.
+    const auto flagged = [](const char* kind) {
+        const auto lk = live::resolve_dashboard_kind(kind);
+        REQUIRE(lk);
+        CHECK(lk->empty_is_normal);
+        CHECK(lk->no_output_is_normal);
+    };
+    for (const char* kind : {"users", "netconfig", "arp", "listening", "connections"}) {
+        CAPTURE(kind);
+        flagged(kind);
+        for (const char* nothing : {"", "\n", "\r\n\n"}) {
+            const auto r = live::live_result_json(kind, nothing);
+            REQUIRE(r);
+            CHECK_FALSE(r->empty);
+            CHECK(r->count == 0);
+            CHECK_FALSE(r->truncated);
+            const auto j = json::parse(r->body);
+            CHECK(j["rows"].empty());
+            CHECK(j["raw_rows"].empty());
+            CHECK(j["notes"].empty());
+            CHECK(j["count"] == 0);
+            CHECK(j["kind"] == kind);
+            // The residual is visible on the wire: nothing in the body says the read was proved.
+            CHECK(j["result_status"] == "undeclared");
+        }
+    }
+    // The same input on every kind WITHOUT the flag is still an error: the rule did not widen.
+    for (const char* kind : {"hw_drivers", "battery", "thermal", "smart", "volumes", "wifi", "dns_cache",
+                             "adapters", "hw_disks", "hw_memory", "hw_processors"}) {
+        CAPTURE(kind);
+        CHECK_FALSE(live::resolve_dashboard_kind(kind)->no_output_is_normal);
+        CHECK(live::live_result_json(kind, "")->empty);
+    }
+    // A foreign line is still a note on a flagged kind (it is a line), and a typed-status degrade
+    // that wrote nothing keeps its status in the body for the caller to read.
+    const auto degraded = live::live_result_json("listening", "", 0, live::LiveResultStatus::kUnavailable);
+    REQUIRE(degraded);
+    CHECK_FALSE(degraded->empty);
+    CHECK(json::parse(degraded->body)["result_status"] == "unavailable");
+}
+
+TEST_CASE("live_result_json: the flat-table kinds render their wire format from the plugin sources",
+          "[live][json][generic][c2]") {
+    const auto render = [](const char* kind, const std::string& out,
+                           live::LiveResultStatus st = live::LiveResultStatus::kUndeclared) {
+        const auto r = live::live_result_json(kind, out, 0, st);
+        REQUIRE(r);
+        return std::make_pair(*r, json::parse(r->body));
+    };
+    SECTION("users: Linux, macOS and Windows rows, column 3 is a host or a domain") {
+        const auto [r, j] = render("users",
+                                   "user|alice|local|console|tty1\n"
+                                   "user|bob|10.0.0.5|remote|pts/0\n"
+                                   "user|carol|CORP|console|2\n");
+        CHECK(r.count == 3);
+        CHECK(j["columns"] == json::array({"user", "host_or_domain", "logon_type", "session"}));
+        CHECK(j["rows"][1] == json::array({"bob", "10.0.0.5", "remote", "pts/0"}));
+        CHECK(j["rows"][2] == json::array({"carol", "CORP", "console", "2"}));
+        // Not an escaping kind: a pipe inside a host shifts the cells after it, as on the dashboard.
+        const auto [r2, j2] = render("users", "user|d|a|b|c|e\n");
+        CHECK(j2["rows"][0] == json::array({"d", "a", "b", "c"})); // a surplus cell is trimmed
+    }
+    SECTION("netconfig, arp and listening/connections rows") {
+        const auto [r, j] = render("netconfig", "ip|eth0|10.0.0.5|24|10.0.0.1\nip|eth0|fe80::1|64|-\n");
+        CHECK(r.count == 2);
+        CHECK(j["columns"] == json::array({"adapter", "address", "prefix_len", "gateway"}));
+        CHECK(j["rows"][1] == json::array({"eth0", "fe80::1", "64", "-"}));
+        const auto [ra, ja] = render("arp",
+                                     "arp|eth0|10.0.0.1|aa:bb:cc:dd:ee:ff|dynamic\n"
+                                     "arp|-|10.0.0.2|11:22:33:44:55:66|-\n"
+                                     "arp|Ethernet 2|fe80::2|-|incomplete\n");
+        CHECK(ra.count == 3);
+        CHECK(ja["rows"][1] == json::array({"-", "10.0.0.2", "11:22:33:44:55:66", "-"}));
+        const auto [rl, jl] = render("listening",
+                                     "listen|tcp|0.0.0.0|22|1234\n"
+                                     "listen|tcp|00000000000000000000000000000000|22|99887\n"
+                                     "listen|tcp|*|443|812\n");
+        CHECK(rl.count == 3);
+        CHECK(jl["columns"] == json::array({"proto", "address", "port", "pid_or_inode"}));
+        // Linux writes the socket INODE in the last column and a raw hex IPv6 address.
+        CHECK(jl["rows"][1] == json::array({"tcp", "00000000000000000000000000000000", "22", "99887"}));
+        const auto [rc, jc] = render("connections",
+                                     "conn|tcp|10.0.0.5|51234|93.184.216.34|443|4321\n");
+        CHECK(rc.count == 1);
+        CHECK(jc["columns"] == json::array({"proto", "local_address", "local_port", "remote_address",
+                                            "remote_port", "pid_or_inode"}));
+        CHECK(jc["rows"][0] ==
+              json::array({"tcp", "10.0.0.5", "51234", "93.184.216.34", "443", "4321"}));
+    }
+    SECTION("arp: a device `error|` line is a note here (the poll decides it as device_error before parsing)") {
+        const auto [r, j] = render("arp", "error|/proc/net/arp unreadable\n");
+        CHECK(r.count == 0);
+        CHECK(j["notes"] == json::array({"error|/proc/net/arp unreadable"}));
+    }
+    SECTION("dns_cache: Windows rows trim the placeholder cells; the sentinels are notes") {
+        const auto [r, j] = render("dns_cache",
+                                   "cache_entry|example.com|A|0|\ncache_entry|example.org|AAAA|0|\n");
+        CHECK(r.count == 2);
+        CHECK(j["columns"] == json::array({"name", "record_type"}));
+        CHECK(j["rows"][1] == json::array({"example.org", "AAAA"}));
+        const auto [re, je] = render("dns_cache", "dns_cache|empty\n");
+        CHECK_FALSE(re.empty);
+        CHECK(re.count == 0);
+        CHECK(je["notes"] == json::array({"dns_cache|empty"}));
+    }
+    SECTION("dns_cache on Linux and macOS is never a device_error and says what it can") {
+        // Linux: `resolvectl cache` is not a verb on a current systemd and `systemd-resolve` is gone,
+        // so the leg ends in the UNAVAILABLE sentinel (network_config_plugin.cpp do_dns_cache). The
+        // answer is a 200 with count 0, the sentinel in the notes and result_status `unavailable`: a
+        // caller reading result_status first is told the cache could not be read.
+        const auto [r, j] = render("dns_cache", "dns_cache|not_available|no systemd-resolved\n",
+                                   live::LiveResultStatus::kUnavailable);
+        CHECK_FALSE(r.empty);
+        CHECK(r.count == 0);
+        CHECK(j["result_status"] == "unavailable");
+        CHECK(j["notes"] == json::array({"dns_cache|not_available|no systemd-resolved"}));
+        CHECK(j["raw_rows"] == json::array({"dns_cache|not_available|no systemd-resolved"}));
+        // A Linux host where only `systemd-resolve --statistics` answers: `dns_stats|` lines, NO status.
+        // A 200 count 0 whose only signal is the notes (a ledger residual: the agent declares nothing).
+        const auto [rs, js] = render("dns_cache", "dns_stats|Current Cache Size: 0\n");
+        CHECK_FALSE(rs.empty);
+        CHECK(rs.count == 0);
+        CHECK(js["result_status"] == "undeclared");
+        CHECK(js["notes"] == json::array({"dns_stats|Current Cache Size: 0"}));
+        // macOS: a permanent capability gap reported with status ok; the sentinel is the only signal.
+        const auto [rm, jm] = render("dns_cache",
+                                     "dns_cache|unsupported|macOS does not expose DNS resolver cache contents\n");
+        CHECK(rm.count == 0);
+        CHECK(jm["result_status"] == "undeclared");
+        CHECK(jm["notes"].size() == 1);
+        // Linux with a working older resolvectl: one raw cell per line, the record type column is empty.
+        const auto [rl, jl] = render("dns_cache", "cache_entry|example.com IN A 93.184.216.34\n");
+        CHECK(jl["rows"][0] == json::array({"example.com IN A 93.184.216.34", ""}));
+    }
+    SECTION("adapters: rows are data; the Windows status rows are notes and leave no data row") {
+        const auto [r, j] = render("adapters",
+                                   "adapter|eth0|aa:bb:cc:dd:ee:ff|1000|up\n"
+                                   "adapter|tun0|-|0|unknown\n"); // a tunnel reads `-|0|unknown`: data
+        CHECK(r.count == 2);
+        CHECK(j["columns"] == json::array({"name", "mac", "speed_mbps", "status"}));
+        CHECK(j["rows"][1] == json::array({"tun0", "-", "0", "unknown"}));
+        const auto [rn, jn] = render("adapters", "adapter|No adapters found|-|0|unknown\n");
+        CHECK(rn.count == 0);
+        CHECK(rn.empty); // every reachable device has an adapter: device_error, not an empty answer
+        CHECK(jn["notes"] == json::array({"adapter|No adapters found|-|0|unknown"}));
+        const auto [re, je] = render("adapters", "adapter|Error enumerating adapters|-|0|unknown\n");
+        CHECK(re.empty);
+        CHECK(je["notes"].size() == 1);
+        // A macOS getifaddrs failure writes nothing with rc 0: device_error, never an empty answer.
+        CHECK(live::live_result_json("adapters", "")->empty);
+    }
+    SECTION("wifi: an escaped pipe in an SSID stays in one cell; both status rows are notes") {
+        const auto [r, j] = render("wifi",
+                                   "connected|Home\\|Net|-52|WPA2|AA:BB:CC:DD:EE:FF|Intel AX201\n");
+        CHECK(r.count == 1);
+        CHECK(j["columns"] == json::array({"ssid", "signal", "security", "bssid", "interface_or_channel"}));
+        CHECK(j["rows"][0] ==
+              json::array({"Home|Net", "-52", "WPA2", "AA:BB:CC:DD:EE:FF", "Intel AX201"}));
+        const auto [rn, jn] = render("wifi", "connected|none|Not connected|0|none|none\n");
+        CHECK_FALSE(rn.empty); // wired desktop: a normal answer
+        CHECK(rn.count == 0);
+        CHECK(jn["notes"] == json::array({"connected|none|Not connected|0|none|none"}));
+        const auto [ru, ju] = render(
+            "wifi",
+            "connected|unknown|Wi-Fi connection state could not be determined (WlanOpenHandle failed)|0|none|none\n",
+            live::LiveResultStatus::kUnavailable);
+        CHECK_FALSE(ru.empty);
+        CHECK(ru.count == 0);
+        CHECK(ju["result_status"] == "unavailable");
+        CHECK(ju["notes"].size() == 1);
+        // macOS: the SSID can be withheld and column 5 is a channel number, both data.
+        const auto [rm, jm] = render("wifi", "connected|<ssid-withheld>|-60|WPA3|-|36\n");
+        CHECK(rm.count == 1);
+        CHECK(jm["rows"][0][4] == "36");
+    }
 }
 
 TEST_CASE("live_result_json: disk renders filesystems in bytes", "[live][json][disk]") {

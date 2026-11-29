@@ -15,7 +15,7 @@
 #include "agent_registry.hpp"          // classify_and_authorize_dispatch: the REAL chokepoint decision
 #include "capability_fragments.hpp"    // the SHIPPED composed catalogue
 #include "dispatch_caller.hpp"
-#include "live_model.hpp"              // the eleven kinds the live read serves
+#include "live_model.hpp"              // the nineteen kinds the live read serves
 
 #include "../test_helpers.hpp"
 #include "test_mgmt_group_pg_helper.hpp"
@@ -25,6 +25,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <map>
 #include <set>
 #include <string>
 
@@ -308,24 +309,39 @@ TEST_CASE("an engine stays empty when the store's probe disagrees with the heade
 // ── The live device read's dispatch authorisation, through the REAL chokepoint decision ─────────
 //
 // REST `POST /api/v1/dex/devices/{id}/live` and MCP `get_device_live` dispatch the kind's own
-// (plugin, action) pair AS THE CALLER, so the global grant each of the eleven pairs needs is decided
-// by `classify_and_authorize_dispatch` against the SHIPPED catalogue (not a stub) with the production
-// binder (`visibility::dispatch_permission`) over a real RbacStore with the seeded roles. All eleven
-// pairs are Inventory:Read, so every role that holds Execution:Execute through a seeded role also
-// holds it; a custom role with Execution:Execute but no Inventory:Read is refused `Forbidden`
-// naming Inventory (the REST answer is the 403 "dispatch denied: reason=forbidden"); with RBAC off
+// (plugin, action) pair AS THE CALLER, so the global grant each of the nineteen pairs needs is
+// decided by `classify_and_authorize_dispatch` against the SHIPPED catalogue (not a stub) with the
+// production binder (`visibility::dispatch_permission`) over a real RbacStore with the seeded roles.
+// The grant is per kind: Inventory:Read for eleven kinds, Infrastructure:Read for adapters, netconfig,
+// arp, dns_cache, listening, connections and wifi, and UserManagement:Read for users. A role that
+// holds Execution:Execute but not the kind's own grant is refused `Forbidden` naming the securable (the
+// REST answer is the 403 "dispatch denied: reason=forbidden"; the MCP answer is -32003); with RBAC off
 // every human is admitted and an engine principal is refused.
-TEST_CASE("live kinds: the real dispatch chokepoint admits the seeded roles and refuses a role without "
-          "Inventory:Read, for every served kind",
+//
+// Seeded roles (rbac_store.cpp seed_defaults): Operator holds Inventory:Read but neither
+// Infrastructure:Read nor UserManagement:Read, so it is refused on the seven Infrastructure kinds and
+// on `users`; ITServiceOwner holds Infrastructure but not UserManagement, so it reads the seven
+// Infrastructure kinds and is refused on `users`; Administrator holds all three.
+TEST_CASE("live kinds: the real dispatch chokepoint admits each role the kind's own grant and refuses a role "
+          "without it, for every served kind",
           "[pg][live][2146][dispatch]") {
     VisRig r;
     const CommandCapabilityRegistry registry{YUZU_ALL_CAPABILITY_FRAGMENTS};
+    // A role that can execute but holds none of the three read grants, and one custom role per grant.
     REQUIRE(r.rbac.create_role({"ExecNoInventory2146", "", false, 0}).has_value());
     REQUIRE(r.rbac.set_permission({"ExecNoInventory2146", "Execution", "Execute", "allow"}).has_value());
+    REQUIRE(r.rbac.create_role({"ExecInfra2146", "", false, 0}).has_value());
+    REQUIRE(r.rbac.set_permission({"ExecInfra2146", "Execution", "Execute", "allow"}).has_value());
+    REQUIRE(r.rbac.set_permission({"ExecInfra2146", "Infrastructure", "Read", "allow"}).has_value());
+    REQUIRE(r.rbac.create_role({"ExecUsers2146", "", false, 0}).has_value());
+    REQUIRE(r.rbac.set_permission({"ExecUsers2146", "Execution", "Execute", "allow"}).has_value());
+    REQUIRE(r.rbac.set_permission({"ExecUsers2146", "UserManagement", "Read", "allow"}).has_value());
     r.grant_user("op-2146", "Operator");
     r.grant_user("itso-2146", "ITServiceOwner");
     r.grant_user("admin-2146", "Administrator");
     r.grant_user("exec-only-2146", "ExecNoInventory2146");
+    r.grant_user("infra-2146", "ExecInfra2146");
+    r.grant_user("users-2146", "ExecUsers2146");
 
     const auto decide = [&](const std::string& user, const live::LiveKind& lk) {
         DispatchCaller caller;
@@ -336,26 +352,57 @@ TEST_CASE("live kinds: the real dispatch chokepoint admits the seeded roles and 
                 return vis::dispatch_permission(&r.rbac, principal, securable, op);
             });
     };
+    // The securable each served kind classifies to (pinned against the catalogue by
+    // test_capability_catalogue.cpp; restated here so a kind moved to another securable fails here too).
+    const std::map<std::string, std::string> securable_of = {
+        {"uptime", "Inventory"},       {"processes", "Inventory"},       {"disk", "Inventory"},
+        {"hw_disks", "Inventory"},     {"hw_memory", "Inventory"},       {"hw_processors", "Inventory"},
+        {"hw_drivers", "Inventory"},   {"battery", "Inventory"},         {"thermal", "Inventory"},
+        {"smart", "Inventory"},        {"volumes", "Inventory"},         {"adapters", "Infrastructure"},
+        {"netconfig", "Infrastructure"}, {"arp", "Infrastructure"},      {"dns_cache", "Infrastructure"},
+        {"listening", "Infrastructure"}, {"connections", "Infrastructure"}, {"wifi", "Infrastructure"},
+        {"users", "UserManagement"}};
     const auto kinds = live::rest_kind_tokens();
-    REQUIRE(kinds.size() == 11);
+    REQUIRE(kinds.size() == 19);
+    REQUIRE(securable_of.size() == kinds.size());
     for (const auto& kind : kinds) {
         DYNAMIC_SECTION(kind) {
             const auto lk = live::resolve_rest_kind(kind);
             REQUIRE(lk);
-            for (const char* who : {"op-2146", "itso-2146", "admin-2146"}) {
-                CAPTURE(who);
-                const auto ok = decide(who, *lk);
-                REQUIRE(ok.has_value());
-                CHECK(ok->securable == "Inventory");
-                CHECK(ok->operation == authz::Operation::Read);
-                CHECK(ok->execute_gate == ExecuteGate::None);
+            const std::string securable = securable_of.at(kind);
+            const bool inventory = securable == "Inventory";
+            const bool infra = securable == "Infrastructure";
+            // Who is admitted: Operator only for Inventory kinds, ITServiceOwner for Inventory and
+            // Infrastructure kinds, Administrator for all, the custom role only for its own grant.
+            const struct {
+                const char* who;
+                bool admitted;
+            } expectations[] = {{"op-2146", inventory},
+                                {"itso-2146", inventory || infra},
+                                {"admin-2146", true},
+                                {"infra-2146", infra},
+                                {"users-2146", securable == "UserManagement"}};
+            for (const auto& e : expectations) {
+                CAPTURE(e.who);
+                const auto d = decide(e.who, *lk);
+                if (e.admitted) {
+                    REQUIRE(d.has_value());
+                    CHECK(d->securable == securable);
+                    CHECK(d->operation == authz::Operation::Read);
+                    CHECK(d->execute_gate == ExecuteGate::None);
+                } else {
+                    REQUIRE_FALSE(d.has_value());
+                    CHECK(d.error().reason == detail::DispatchDenialReason::Forbidden);
+                    CHECK(d.error().securable == securable);
+                    CHECK(d.error().operation == authz::Operation::Read);
+                }
             }
             // The caller holds Execution:Execute and the per-device gates would pass, but the pair
-            // itself needs Inventory:Read.
+            // itself needs its own grant.
             const auto refused = decide("exec-only-2146", *lk);
             REQUIRE_FALSE(refused.has_value());
             CHECK(refused.error().reason == detail::DispatchDenialReason::Forbidden);
-            CHECK(refused.error().securable == "Inventory");
+            CHECK(refused.error().securable == securable);
             CHECK(refused.error().operation == authz::Operation::Read);
             // A principal with no role at all is refused the same way.
             const auto nobody = decide("nobody-2146", *lk);

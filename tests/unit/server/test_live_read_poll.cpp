@@ -1612,22 +1612,26 @@ TEST_CASE("live_read_incomplete_retry_ms: processes is priced at its run budget,
     CHECK(mcp::live_read_incomplete_retry_ms("processes") == mcp::live_read_timeout_retry_ms("processes"));
 }
 
-TEST_CASE("live_kind_class: ten kinds are slow (processes, process_tree and the eight hardware and disk kinds), uptime and disk are quick, and all three hints follow the class",
+TEST_CASE("live_kind_class: twelve kinds are slow (processes, process_tree, the eight hardware and disk kinds, dns_cache and wifi), the rest are quick, and all three hints follow the class",
           "[live][retry][2146]") {
     namespace mcp = yuzu::server::mcp;
     // The eight hardware and disk kinds are slow by owner decision (2026-11-28): a conservative
     // price, not a measured budget, so one rule covers every hardware and disk read. Only
     // hw_disks, hw_memory, hw_processors and hw_drivers can take up to 60 s (WMI) on Windows; smart
     // and volumes have no deadline there, and battery and thermal are fast there.
+    // dns_cache and wifi are slow by the C2 default (not measured): the Linux Wi-Fi ladder is D-Bus,
+    // then nmcli, then iwconfig (up to about 40 s of tool deadlines), the Linux DNS cache leg runs two
+    // 15 s tools and the Windows DNS cache read has no deadline.
     for (const char* k : {"processes", "process_tree", "hw_disks", "hw_memory", "hw_processors",
-                          "hw_drivers", "battery", "thermal", "smart", "volumes"}) {
+                          "hw_drivers", "battery", "thermal", "smart", "volumes", "dns_cache", "wifi"}) {
         CAPTURE(k);
         CHECK(mcp::live_kind_class(k) == mcp::LiveKindClass::kSlow);
         CHECK(mcp::live_read_timeout_retry_ms(k) == mcp::kLiveReadProcessesTimeoutRetryMs);
         CHECK(mcp::live_read_incomplete_retry_ms(k) == mcp::kLiveReadProcessesTimeoutRetryMs);
         CHECK(mcp::live_read_store_degraded_retry_ms(k) == mcp::kLiveReadProcessesTimeoutRetryMs);
     }
-    for (const char* k : {"uptime", "disk", ""}) {
+    for (const char* k : {"uptime", "disk", "users", "netconfig", "arp", "listening", "connections",
+                          "adapters", ""}) {
         CAPTURE(k);
         CHECK(mcp::live_kind_class(k) == mcp::LiveKindClass::kQuick);
         CHECK(mcp::live_read_timeout_retry_ms(k) == mcp::kMcpLiveReadDeviceTimeoutRetryMs);
@@ -1640,7 +1644,7 @@ TEST_CASE("live_kind_class: ten kinds are slow (processes, process_tree and the 
 }
 
 // The class is DERIVED from the kind table's `slow` flag, never typed twice: for every table row the
-// class follows the flag, and the three hints follow the class. Today exactly ten rows are slow.
+// class follows the flag, and the three hints follow the class. Today exactly twelve rows are slow.
 TEST_CASE("live_kind_class: the class is the kind table's slow flag, for every table row",
           "[live][retry][2146]") {
     namespace mcp = yuzu::server::mcp;
@@ -1662,16 +1666,17 @@ TEST_CASE("live_kind_class: the class is the kind table's slow flag, for every t
         if (lk->slow)
             slow.insert(token);
     }
-    // Ten kinds are marked slow: the two under the processes plugin's 120 s action budget, and the
+    // Twelve kinds are marked slow: the two under the processes plugin's 120 s action budget, the
     // eight hardware and disk kinds (hw_disks, hw_memory, hw_processors, hw_drivers, battery,
     // thermal, smart and volumes), marked by owner decision (2026-11-28) as one conservative class:
     // hw_disks, hw_memory, hw_processors and hw_drivers can take up to 60 s through WMI on Windows
     // (above the 25 s poll), smart and volumes have no deadline at all there, and battery and
-    // thermal are fast there. The 120 s price for those eight is conservative, not measured. Only disk and uptime are
-    // quick. Marking or unmarking a kind is a recorded decision that changes this set.
+    // thermal are fast there. The 120 s price for those eight is conservative, not measured. dns_cache
+    // and wifi are the C2 default (not measured). Marking or unmarking a kind is a recorded decision
+    // that changes this set.
     CHECK(slow == std::set<std::string>{"processes", "process_tree", "hw_disks", "hw_memory",
                                         "hw_processors", "hw_drivers", "battery", "thermal",
-                                        "smart", "volumes"});
+                                        "smart", "volumes", "dns_cache", "wifi"});
     // A token that is not a table row is quick, whatever it looks like.
     for (const char* k : {"", "Processes", "processes ", "unknown", "hw_"}) {
         CAPTURE(k);

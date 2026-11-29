@@ -13754,7 +13754,7 @@ TEST_CASE("MCP get_device_live processes: dispatches processes/list_hashed, pars
 // The nine kinds added after uptime and processes: each dispatches its own (plugin, action) as the
 // caller, audits its own per-kind verb, and answers the generic or disk shape with notes.
 namespace {
-// The nine kinds C1 added to the MCP tool: the dispatched pair, one well-formed data row and a cell
+// The kinds C1 and C2 added to the MCP tool: the dispatched pair, one well-formed data row and a cell
 // of it, and an answer that is a status line only with the per-kind rule for it (a count 0 answer
 // carrying the line as a note, or a device_error). The same table is in test_rest_guaranteed_state.cpp.
 struct McpLiveKindCase {
@@ -13787,10 +13787,27 @@ const McpLiveKindCase kMcpLiveKindCases[] = {
      "smart|-|-|unknown|unknown|unsupported|-|-|drive health is not implemented", true},
     {"volumes", "disk_actions", "volumes", "volume|C:|C:/|PhysicalDrive0|NTFS|248158093312|-",
      "/rows/0/0", "C:", "volume|-|-|-|-|-|not implemented", true},
+    // C2: the eight kinds served on the Infrastructure:Read and UserManagement:Read pairs.
+    {"users", "users", "logged_on", "user|alice|HOST-A|console|1", "/rows/0/0", "alice",
+     "warning|no sessions", true},
+    {"netconfig", "network_config", "ip_addresses", "ip|eth0|10.0.0.5|24|10.0.0.1", "/rows/0/1",
+     "10.0.0.5", "warning|gateway unresolved", true},
+    {"arp", "network_config", "arp", "arp|eth0|10.0.0.1|aa:bb:cc:dd:ee:ff|dynamic", "/rows/0/2",
+     "aa:bb:cc:dd:ee:ff", "warning|arp row cap reached", true},
+    {"dns_cache", "network_config", "dns_cache", "cache_entry|example.com|A|0|", "/rows/0/0",
+     "example.com", "dns_cache|empty", true},
+    {"listening", "network_diag", "listening", "listen|tcp|0.0.0.0|22|1234", "/rows/0/2", "22",
+     "warning|nothing listening", true},
+    {"connections", "network_diag", "connections", "conn|tcp|10.0.0.5|51234|93.184.216.34|443|4321",
+     "/rows/0/3", "93.184.216.34", "warning|nothing established", true},
+    {"adapters", "network_config", "adapters", "adapter|eth0|aa:bb:cc:dd:ee:ff|1000|up", "/rows/0/0",
+     "eth0", "adapter|No adapters found|-|0|unknown", false},
+    {"wifi", "wifi", "connected", "connected|Home|-52|WPA2|AA:BB:CC:DD:EE:FF|Intel AX201", "/rows/0/0",
+     "Home", "connected|none|Not connected|0|none|none", true},
 };
 } // namespace
 
-TEST_CASE("MCP get_device_live: each of the nine hardware and disk kinds dispatches its own pair, audits its own "
+TEST_CASE("MCP get_device_live: every served kind but uptime and processes dispatches its own pair, audits its own "
           "verb and answers its own shape",
           "[pg][mcp][integration][live][2146][kinds]") {
     YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
@@ -14037,6 +14054,12 @@ TEST_CASE("MCP get_device_live: every answer carries the plugin's typed result_s
         {"smart", "smart|-|-|unknown|unknown|unsupported|-|-|x", 4, "constrained"},
         {"volumes", "volume|C:|C:/|PhysicalDrive0|NTFS|1|-", 1, "ok"},
         {"hw_disks", "disk|0|Samsung SSD 980|931|nvme|nvme", 0, "undeclared"},
+        // C2: a Linux DNS cache that cannot be read, and a Wi-Fi state that could not be determined,
+        // are 200 count 0 answers carrying `unavailable`, never a clean empty answer.
+        {"dns_cache", "dns_cache|not_available|no systemd-resolved", 2, "unavailable"},
+        {"wifi", "connected|unknown|Wi-Fi connection state could not be determined (x)|0|none|none", 2,
+         "unavailable"},
+        {"listening", "listen|tcp|0.0.0.0|22|1234", 1, "ok"},
     };
     for (const auto& c : cases) {
         DYNAMIC_SECTION(c.kind << " " << c.expected) {
@@ -14063,10 +14086,39 @@ TEST_CASE("MCP get_device_live: every answer carries the plugin's typed result_s
     }
 }
 
+// C2 ruling 2: users, netconfig, arp, listening and connections write NO line on a device with nothing
+// to report, so a terminal success with no output is a normal count 0 answer there (the residual: a
+// read that failed silently reads the same, which is why result_status stays on the body). The REST
+// twin answers the same (test_rest_guaranteed_state.cpp).
+TEST_CASE("MCP get_device_live: a no-output kind answers count 0 when the device wrote no line at all",
+          "[pg][mcp][integration][live][2146][kinds][no_output]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    for (const char* kind : {"users", "netconfig", "arp", "listening", "connections"}) {
+        DYNAMIC_SECTION(kind) {
+            LiveMcpFixture f{db.dsn()};
+            CHECK(yuzu::server::live::resolve_rest_kind(kind)->no_output_is_normal);
+            f.probe.result.command_id = std::string("live-cmd-nooutput-") + kind;
+            f.put_row(f.probe.result.command_id, "WS-1", 1, "", {}, 0, 1);
+            f.start();
+            const auto p = live_payload(f.call("WS-1", kind));
+            CHECK(p["kind"] == kind);
+            CHECK(p["count"] == 0);
+            CHECK(p["rows"].empty());
+            CHECK(p["notes"].empty());
+            CHECK(p["truncated"] == false);
+            CHECK(p["result_status"] == "ok");
+            CHECK(mcp_live_count(f.metrics, kind, "ok") == 1.0);
+            CHECK(mcp_live_count(f.metrics, kind, "device_error") == 0.0);
+            CHECK(f.ts.audit_log.back() == "mcp.get_device_live|success");
+        }
+    }
+}
+
 TEST_CASE("MCP get_device_live: a kind where no data row is normal still refuses an answer with no line at all",
           "[pg][mcp][integration][live][2146][kinds][status]") {
     YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
-    for (const char* kind : {"hw_drivers", "battery", "thermal", "smart", "volumes"}) {
+    for (const char* kind : {"hw_drivers", "battery", "thermal", "smart", "volumes", "wifi", "dns_cache",
+                             "adapters"}) {
         DYNAMIC_SECTION(kind) {
             LiveMcpFixture f{db.dsn()};
             f.probe.result.command_id = std::string("live-cmd-noline-") + kind;
@@ -14195,10 +14247,14 @@ TEST_CASE("MCP get_device_live: the served description states the lease limits t
     REQUIRE(res);
     const auto body = nlohmann::json::parse(res->body);
     std::string description;
+    std::string kind_description; // inputSchema.properties.kind.description: no size pin
     for (const auto& t : body["result"]["tools"])
-        if (t["name"] == "get_device_live")
+        if (t["name"] == "get_device_live") {
             description = t["description"].get<std::string>();
+            kind_description = t["inputSchema"]["properties"]["kind"]["description"].get<std::string>();
+        }
     REQUIRE_FALSE(description.empty());
+    REQUIRE_FALSE(kind_description.empty());
     // "(at most N per principal, M server-wide; ..." is the wording; a changed constant must
     // change the text, and a changed text must change the constant.
     const std::string expected =
@@ -14226,17 +14282,19 @@ TEST_CASE("MCP get_device_live: the served description states the lease limits t
           std::string::npos);
     CHECK(description.find("a retry returns the same") != std::string::npos);
     // The third grant, which is not a scoped gate: the pair's own global grant, decided by the dispatch
-    // chokepoint. All eleven served pairs are Inventory:Read (test_engine_aware_visibility.cpp runs the
-    // real chokepoint over them). The description no longer says the two scoped gates are the whole
-    // requirement.
-    CHECK(description.find("and a global Inventory:Read, decided by the dispatch chokepoint") !=
-          std::string::npos);
+    // chokepoint. It is per kind (Inventory:Read for eleven kinds, Infrastructure:Read for seven,
+    // UserManagement:Read for users; test_engine_aware_visibility.cpp runs the real chokepoint over
+    // all nineteen). The description names the three securables and points at the kind schema, which
+    // carries the per-kind assignment. It no longer says the two scoped gates are the whole requirement.
+    CHECK(description.find("and the kind's own global grant (Inventory:Read, Infrastructure:Read or "
+                           "UserManagement:Read; see the kind schema), decided by the dispatch "
+                           "chokepoint") != std::string::npos);
+    CHECK(description.find("and a global Inventory:Read, decided by the dispatch chokepoint") ==
+          std::string::npos); // the C1 wording, wrong for ten kinds
     CHECK(description.find("Needs BOTH") == std::string::npos);
-    // The kinds the dashboard offers and this tool does not serve.
-    CHECK(description.find("the other " +
-                           std::to_string(yuzu::server::live::dashboard_kind_tokens().size() -
-                                          yuzu::server::live::rest_kind_tokens().size()) +
-                           " dashboard kinds are not served") != std::string::npos);
+    // Three dashboard kinds are still not served, but the description no longer counts them: the
+    // count sat in the 4096-byte budget and the enum is the authority.
+    CHECK(description.find("dashboard kinds are not served") == std::string::npos);
     // The typed result status is described, with its closed vocabulary in severity order.
     CHECK(description.find("'result_status' grades the plugin's answer (undeclared, ok, constrained, "
                            "unavailable, permission_denied, least to most severe)") !=
@@ -14271,37 +14329,78 @@ TEST_CASE("MCP get_device_live: the served description states the lease limits t
     // retry_after_ms), so an agentic worker is never told to retry it.
     CHECK(description.find("Never retry quarantined, plugin_not_found, kill_switched_os, no_targets, ") !=
           std::string::npos);
+    // The budget: the description stays under the 4096-byte pin AND keeps at least 150 bytes of
+    // headroom (owner ruling 2026-11-29); per-kind facts live in inputSchema.properties.kind.description,
+    // which has no size pin.
     CHECK(description.size() < 4096);
-    // A2/CA-5: the sentence that names the kinds where no data row is a normal answer is exactly the
-    // table's `empty_is_normal` set, in table order, and the number of reads is the table's.
+    CHECK(description.size() + 150 <= 4096);
     {
-        const std::string lead = "No data row is count 0 for ";
-        const std::string tail = " (device_error if no line at all)";
-        const auto start = description.find(lead);
-        const auto end = description.find(tail);
-        REQUIRE(start != std::string::npos);
-        REQUIRE(end != std::string::npos);
-        std::string list = description.substr(start + lead.size(), end - start - lead.size());
-        std::vector<std::string> named;
-        for (std::size_t pos = 0; pos < list.size();) {
-            const auto comma = list.find(", ", pos);
-            const auto and_ = list.find(" and ", pos);
-            const auto cut = std::min(comma, and_);
-            if (cut == std::string::npos) {
-                named.push_back(list.substr(pos));
-                break;
-            }
-            named.push_back(list.substr(pos, cut - pos));
-            pos = cut + (cut == comma ? 2 : 5);
-        }
-        std::vector<std::string> expected_named;
-        for (const auto& k : yuzu::server::live::rest_kind_tokens())
-            if (yuzu::server::live::resolve_rest_kind(k)->empty_is_normal)
-                expected_named.push_back(k);
-        CHECK(named == expected_named);
-        CHECK(description.find("kind picks one of " +
-                               std::to_string(yuzu::server::live::rest_kind_tokens().size()) +
+        namespace live = yuzu::server::live;
+        CHECK(description.find("kind picks one of " + std::to_string(live::rest_kind_tokens().size()) +
                                " reads") != std::string::npos);
+        // The description defers to the kind schema for the empty rule and the retry class.
+        CHECK(description.find("depends on the kind (see the kind schema)") != std::string::npos);
+        CHECK(description.find("120000 ms for a slow kind, see the kind schema") != std::string::npos);
+        CHECK(description.find("every kind but uptime and disk") == std::string::npos);
+        CHECK(description.find("No data row is count 0 for") == std::string::npos);
+        // The processes caveat moved to the schema (the pins on its wording follow it there).
+        CHECK(description.find("hash_unavailable") == std::string::npos);
+    }
+    // A2/CA-5: the kind schema's sentences name the kinds by the table's own flags, in table order.
+    {
+        namespace live = yuzu::server::live;
+        const auto named_after = [&](const std::string& lead, const std::string& tail) {
+            const auto start = kind_description.find(lead);
+            REQUIRE(start != std::string::npos);
+            const auto end = kind_description.find(tail, start);
+            REQUIRE(end != std::string::npos);
+            const std::string list = kind_description.substr(start + lead.size(), end - start - lead.size());
+            std::vector<std::string> named;
+            for (std::size_t pos = 0; pos < list.size();) {
+                const auto comma = list.find(", ", pos);
+                const auto and_ = list.find(" and ", pos);
+                const auto cut = std::min(comma, and_);
+                if (cut == std::string::npos) {
+                    named.push_back(list.substr(pos));
+                    break;
+                }
+                named.push_back(list.substr(pos, cut - pos));
+                pos = cut + (cut == comma ? 2 : 5);
+            }
+            return named;
+        };
+        std::vector<std::string> empty_normal, no_output, slow;
+        for (const auto& k : live::rest_kind_tokens()) {
+            const auto lk = live::resolve_rest_kind(k);
+            if (lk->empty_is_normal)
+                empty_normal.push_back(k);
+            if (lk->no_output_is_normal)
+                no_output.push_back(k);
+            if (lk->slow)
+                slow.push_back(k);
+        }
+        CHECK(named_after("No data row is count 0 for ", " (device_error for every other kind)") ==
+              empty_normal);
+        CHECK(named_after("No line at all is also count 0 for ", " (a read that failed silently") ==
+              no_output);
+        CHECK(named_after("Slow kinds (retry_after_ms 120000, others 3000 or 25000): ", ". No data row") ==
+              slow);
+        // The per-kind grant sentences: the three securables each lead a list.
+        for (const char* lead_in : {"Inventory:Read: ", "Infrastructure:Read: ", "UserManagement:Read: "})
+            CHECK(kind_description.find(lead_in) != std::string::npos);
+        for (const auto& k : live::rest_kind_tokens())
+            CHECK(kind_description.find(k) != std::string::npos);
+        // The processes caveat and its pins (PX-1) live in the kind schema now.
+        CHECK(kind_description.find("hash_unavailable:<cause>") != std::string::npos);
+        CHECK(kind_description.find("threads have no executable link even for a privileged agent") !=
+              std::string::npos);
+        CHECK(kind_description.find("hash every row") == std::string::npos);
+        // Personal data is named per kind, with the Linux inode and the DNS limit stated.
+        CHECK(kind_description.find("socket inode on Linux") != std::string::npos);
+        CHECK(kind_description.find("macOS and a current Linux return no names") != std::string::npos);
+        // The residual of the no-output rule is stated where the rule is.
+        CHECK(kind_description.find("a read that failed silently reads the same: read result_status and "
+                                    "notes") != std::string::npos);
     }
     // F2: the reason and retry statements are the ones the handler makes. MCP stamps the denial
     // TOKEN, never `dispatch_denied`, and says which refusals carry no reason; a quick kind's
@@ -14314,9 +14413,6 @@ TEST_CASE("MCP get_device_live: the served description states the lease limits t
     CHECK(description.find("25 second deadline") != std::string::npos);
     CHECK(yuzu::server::mcp::kLiveReadIncompleteRetryMs == 25000);
     // PX-1: the per-OS claim is exact. No OS hashes every row, so the description must not say so.
-    CHECK(description.find("hash every row") == std::string::npos);
-    CHECK(description.find("hash_unavailable:<cause>") != std::string::npos);
-    CHECK(description.find("threads have no executable link even for a privileged agent") != std::string::npos);
 }
 
 TEST_CASE("MCP get_device_live: a kind that is not served (a dashboard-only kind, an unknown name, "
@@ -14329,7 +14425,7 @@ TEST_CASE("MCP get_device_live: a kind that is not served (a dashboard-only kind
     ts.scoped_perm_fn_for_test = [](const httplib::Request&, httplib::Response&, const std::string&,
                                     const std::string&, const std::string&) { return true; };
     ts.start_with_dispatch(probe.fn(), "operator");
-    for (const char* kind : {"services", "adapters", "process_tree", "bogus", "Uptime", "uptime ", ""}) {
+    for (const char* kind : {"services", "capture_sources", "process_tree", "bogus", "Uptime", "uptime ", ""}) {
         INFO(kind);
         auto res = ts.call(live_req(live_args("WS-1", kind)));
         const auto err = live_error(res);
@@ -14344,7 +14440,7 @@ TEST_CASE("MCP get_device_live: a kind that is not served (a dashboard-only kind
     // A text that is one of the 22 kind names but not served yet is counted under its own name
     // (never under the raw text); any other text is `unknown`.
     CHECK(mcp_live_count(metrics, "services", "bad_kind") == 1.0);
-    CHECK(mcp_live_count(metrics, "adapters", "bad_kind") == 1.0);
+    CHECK(mcp_live_count(metrics, "capture_sources", "bad_kind") == 1.0);
     CHECK(mcp_live_count(metrics, "process_tree", "bad_kind") == 1.0);
     CHECK(mcp_live_count(metrics, "unknown", "bad_kind") == 4.0);
 }
@@ -14379,10 +14475,10 @@ TEST_CASE("MCP get_device_live: the served schemas pin the kind enum to the REST
     for (const auto& k : (*tool)["outputSchema"]["properties"]["kind"]["enum"])
         out_enum.push_back(k.get<std::string>());
     CHECK(out_enum == yuzu::server::live::rest_kind_tokens());
-    CHECK(served.size() == 11);
+    CHECK(served.size() == 19);
     for (const auto& k : served)
         CHECK(yuzu::server::live::resolve_rest_kind(k).has_value());
-    for (const char* k : {"services", "process_tree", "adapters", "wifi", "disks"})
+    for (const char* k : {"services", "process_tree", "capture_sources", "disks"})
         CHECK_FALSE(yuzu::server::live::resolve_rest_kind(k).has_value());
     CHECK(in["required"] == nlohmann::json::array({"agent_id", "kind"}));
     // Typed output, bounded.

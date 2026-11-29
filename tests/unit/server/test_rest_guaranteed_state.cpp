@@ -5697,11 +5697,11 @@ TEST_CASE("REST dex/devices/{id}/live processes: parses proc|pid|name|sha256|pat
     CHECK(audited);
 }
 
-// The nine kinds added after uptime and processes: each dispatches its own pair, audits its own
+// The kinds added after uptime and processes (C1: nine, C2: eight more): each dispatches its own pair, audits its own
 // per-kind verb and answers its own shape (generic columns/rows, or disk's filesystems), notes
 // always present.
 namespace {
-// The nine kinds C1 added to the REST surface: the dispatched pair, one well-formed data row and a
+// The kinds C1 and C2 added to the REST surface: the dispatched pair, one well-formed data row and a
 // cell of it, and an answer that is a status line only (what the plugin writes when it read nothing)
 // with the per-kind rule for it: a 200 with count 0 and the line as a note, or a 502 device_error.
 struct LiveKindCase {
@@ -5734,6 +5734,23 @@ const LiveKindCase kLiveKindCases[] = {
      "smart|-|-|unknown|unknown|unsupported|-|-|drive health is not implemented", true},
     {"volumes", "disk_actions", "volumes", "volume|C:|C:/|PhysicalDrive0|NTFS|248158093312|-",
      "/rows/0/0", "C:", "volume|-|-|-|-|-|not implemented", true},
+    // C2: the eight kinds served on the Infrastructure:Read and UserManagement:Read pairs.
+    {"users", "users", "logged_on", "user|alice|HOST-A|console|1", "/rows/0/0", "alice",
+     "warning|no sessions", true},
+    {"netconfig", "network_config", "ip_addresses", "ip|eth0|10.0.0.5|24|10.0.0.1", "/rows/0/1",
+     "10.0.0.5", "warning|gateway unresolved", true},
+    {"arp", "network_config", "arp", "arp|eth0|10.0.0.1|aa:bb:cc:dd:ee:ff|dynamic", "/rows/0/2",
+     "aa:bb:cc:dd:ee:ff", "warning|arp row cap reached", true},
+    {"dns_cache", "network_config", "dns_cache", "cache_entry|example.com|A|0|", "/rows/0/0",
+     "example.com", "dns_cache|empty", true},
+    {"listening", "network_diag", "listening", "listen|tcp|0.0.0.0|22|1234", "/rows/0/2", "22",
+     "warning|nothing listening", true},
+    {"connections", "network_diag", "connections", "conn|tcp|10.0.0.5|51234|93.184.216.34|443|4321",
+     "/rows/0/3", "93.184.216.34", "warning|nothing established", true},
+    {"adapters", "network_config", "adapters", "adapter|eth0|aa:bb:cc:dd:ee:ff|1000|up", "/rows/0/0",
+     "eth0", "adapter|No adapters found|-|0|unknown", false},
+    {"wifi", "wifi", "connected", "connected|Home|-52|WPA2|AA:BB:CC:DD:EE:FF|Intel AX201", "/rows/0/0",
+     "Home", "connected|none|Not connected|0|none|none", true},
 };
 
 // One answered read: the chunk rows (status 0) and the terminal row (status 1) for the command id
@@ -5758,8 +5775,8 @@ void store_live_answer(RestGsHarness& h, const std::string& plugin, const std::v
 }
 } // namespace
 
-TEST_CASE("REST dex/devices/{id}/live: the nine hardware and disk kinds dispatch their own pair, audit "
-          "their own verb and answer their own shape",
+TEST_CASE("REST dex/devices/{id}/live: every served kind but uptime and processes dispatches its own pair, "
+          "audits its own verb and answers its own shape",
           "[pg][rest][dex][device][live][kinds]") {
     YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
     for (const auto& c : kLiveKindCases) {
@@ -5900,8 +5917,8 @@ TEST_CASE("REST dex/devices/{id}/live: the 400 for an unknown kind lists exactly
     CHECK(nlohmann::json::parse(res->body)["error"]["message"].get<std::string>() ==
           "unknown kind (expected " + yuzu::server::live::rest_kind_list("|") + ")");
     CHECK(nlohmann::json::parse(res->body)["error"]["message"].get<std::string>() ==
-          "unknown kind (expected uptime|processes|disk|hw_disks|hw_memory|hw_processors|hw_drivers|"
-          "battery|thermal|smart|volumes)");
+          "unknown kind (expected uptime|processes|users|netconfig|arp|dns_cache|listening|connections|"
+          "disk|hw_disks|hw_memory|hw_processors|hw_drivers|battery|thermal|smart|volumes|adapters|wifi)");
     CHECK(h.last_live_plugin.empty());
 }
 
@@ -5960,6 +5977,13 @@ TEST_CASE("REST dex/devices/{id}/live: every answer carries the plugin's typed r
         {"smart", "disk_actions", "smart|-|-|unknown|unknown|unsupported|-|-|x", 4, "constrained"},
         {"volumes", "disk_actions", "volume|C:|C:/|PhysicalDrive0|NTFS|1|-", 1, "ok"},
         {"hw_disks", "hardware", "disk|0|Samsung SSD 980|931|nvme|nvme", 0, "undeclared"},
+        // C2: a Linux DNS cache that cannot be read is a 200 count 0 carrying `unavailable`, never a
+        // clean empty answer (the sentinel is a note); a Wi-Fi state that could not be determined too.
+        {"dns_cache", "network_config", "dns_cache|not_available|no systemd-resolved", 2, "unavailable"},
+        {"wifi", "wifi",
+         "connected|unknown|Wi-Fi connection state could not be determined (x)|0|none|none", 2,
+         "unavailable"},
+        {"listening", "network_diag", "listen|tcp|0.0.0.0|22|1234", 1, "ok"},
     };
     for (const auto& c : cases) {
         // A fresh harness and database per case: the dispatch stub mints `<plugin>-live`, so cases
@@ -5994,7 +6018,7 @@ TEST_CASE("REST dex/devices/{id}/live: every answer carries the plugin's typed r
 }
 
 TEST_CASE("REST dex/devices/{id}/live: a kind where no data row is normal still answers 502 device_error "
-          "when the device wrote no line at all",
+          "when the device wrote no line at all, unless the kind's plugin writes none on an empty device",
           "[pg][rest][dex][device][live][kinds][status]") {
     YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
     struct Case {
@@ -6003,7 +6027,8 @@ TEST_CASE("REST dex/devices/{id}/live: a kind where no data row is normal still 
     };
     const Case cases[] = {{"hw_drivers", "hardware"}, {"battery", "power_health"},
                           {"thermal", "power_health"}, {"smart", "disk_actions"},
-                          {"volumes", "disk_actions"}};
+                          {"volumes", "disk_actions"}, {"wifi", "wifi"},
+                          {"dns_cache", "network_config"}, {"adapters", "network_config"}};
     for (const auto& c : cases) {
         DYNAMIC_SECTION(c.kind) {
             PgPool pool{{.conninfo = db.dsn(), .size = 4}};
@@ -6023,6 +6048,47 @@ TEST_CASE("REST dex/devices/{id}/live: a kind where no data row is normal still 
             CHECK(j.contains("data") == false);
             CHECK(rest_live_count(h, c.kind, "device_error") == 1.0);
             CHECK(rest_live_count(h, c.kind, "ok") == 0.0);
+        }
+    }
+}
+
+// C2 ruling 2: users, netconfig, arp, listening and connections write NO line on a device with nothing
+// to report, so a terminal success with no output is a normal 200 count 0 there. The residual (a read
+// that failed silently reads the same) is why `result_status` stays on the body.
+TEST_CASE("REST dex/devices/{id}/live: a no-output kind answers 200 count 0 when the device wrote no line at all",
+          "[pg][rest][dex][device][live][kinds][no_output]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    struct Case {
+        const char* kind;
+        const char* plugin;
+    };
+    const Case cases[] = {{"users", "users"},
+                          {"netconfig", "network_config"},
+                          {"arp", "network_config"},
+                          {"listening", "network_diag"},
+                          {"connections", "network_diag"}};
+    for (const auto& c : cases) {
+        DYNAMIC_SECTION(c.kind) {
+            PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+            RestGsHarness h(true, true, true, true, &pool);
+            CHECK(yuzu::server::live::resolve_rest_kind(c.kind)->no_output_is_normal);
+            StoredResponse term;
+            term.instruction_id = std::string(c.plugin) + "-live";
+            term.agent_id = "WS-1";
+            term.status = 1;
+            term.plugin_result_status = 1;
+            h.resp_store->store(term);
+            auto res = h.sink.Post(std::string("/api/v1/dex/devices/WS-1/live?kind=") + c.kind, "");
+            REQUIRE(res);
+            CHECK(res->status == 200);
+            const auto d = nlohmann::json::parse(res->body)["data"];
+            CHECK(d["kind"] == c.kind);
+            CHECK(d["count"] == 0);
+            CHECK(d["rows"].empty());
+            CHECK(d["notes"].empty());
+            CHECK(d["result_status"] == "ok");
+            CHECK(rest_live_count(h, c.kind, "ok") == 1.0);
+            CHECK(rest_live_count(h, c.kind, "device_error") == 0.0);
         }
     }
 }
@@ -6150,7 +6216,7 @@ TEST_CASE("REST dex/devices/{id}/live: dashboard-only kind → 400, no dispatch,
     YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     RestGsHarness h(true, true, true, true, &pool);
-    const std::vector<std::string> dashboard_only = {"process_tree", "services", "adapters", "wifi"};
+    const std::vector<std::string> dashboard_only = {"process_tree", "services", "capture_sources"};
     for (const auto& kind : dashboard_only) {
         CAPTURE(kind);
         auto res = h.sink.Post("/api/v1/dex/devices/WS-1/live?kind=" + kind, "");

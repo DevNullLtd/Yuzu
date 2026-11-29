@@ -2814,8 +2814,9 @@ static const ToolDef kTools[] = {
     // LIVE read. Legacy dispatch branch (the registry lane does not dispatch). The row classifies
     // with the route's FIRST gate (GuaranteedState:Read); the handler enforces both scoped pairs.
     {"get_device_live",
-     "Read ONE device's live state from the agent right now; kind picks one of 11 reads (see its "
-     "schema; the other 11 dashboard kinds are not served). agent_id comes from list_agents; for many devices use execute_instruction, not a loop of this "
+     "Read ONE device's live state from the agent right now; kind picks one of 19 reads (see its "
+     "schema: each kind has its own grant, data class and retry class). agent_id comes from "
+     "list_agents; for many devices use execute_instruction, not a loop of this "
      "tool. THIS IS NOT A PASSIVE READ. Every call DISPATCHES a command to the device ('processes' "
      "hashes every running executable on the endpoint and COSTS DEVICE CPU: do not poll it), writes "
      "audit rows, and the result is stored in the response store for the retention period (90 days by "
@@ -2826,19 +2827,17 @@ static const ToolDef kTools[] = {
      "device has finished: partial output without a final row is never returned, except that an answer "
      "already over the size cap is cut and flagged truncated at once. A chunk the server failed to "
      "store cannot be detected, so surviving rows may read as complete. Needs "
-     "GuaranteedState:Read and Execution:Execute, each scoped to this device, and a global "
-     "Inventory:Read, decided by the dispatch chokepoint (a dispatch denial token otherwise); "
+     "GuaranteedState:Read and Execution:Execute, each scoped to this device, and the kind's own "
+     "global grant (Inventory:Read, Infrastructure:Read or UserManagement:Read; see the kind schema), "
+     "decided by the dispatch chokepoint (a dispatch denial token otherwise); "
      "'readonly' and 'supervised' tokens and server read-only mode are refused. Behavioural "
-     "data: process paths can contain user names; treat output as personal data. A processes row "
-     "can carry an empty sha256 and path (protected, kernel, network, device or non-fixed images) or a "
-     "hash_unavailable:<cause> marker; an unprivileged Linux agent cannot read other users' images, "
-     "and Linux kernel threads have no executable link even for a privileged agent. Every answer has "
+     "data: some kinds return personal data (see the kind schema); treat output accordingly. Every answer has "
      "'notes' (at most 16 of 256 bytes; notes_omitted counts the rest): device lines that are not data "
      "rows (an error line, a battery not present, an OS placeholder). "
      "'result_status' grades the plugin's answer (undeclared, ok, constrained, unavailable, "
      "permission_denied, least to most severe): with empty rows, constrained, unavailable or "
-     "permission_denied means the read failed, not that nothing is there. No data row is count 0 for hw_drivers, battery, "
-     "thermal, smart and volumes (device_error if no line at all), device_error for the rest. Audit: "
+     "permission_denied means the read failed, not that nothing is there. Whether no data row is count 0 "
+     "or device_error depends on the kind (see the kind schema). Audit: "
      "the 'requested' row (device.live.<kind>) is written before anything is sent and is FAIL "
      "CLOSED while the audit store is on: if it cannot be stored nothing is sent. With audit off it "
      "proceeds. A success row lost afterwards is flagged as audit_persisted false. A refusal for "
@@ -2854,17 +2853,17 @@ static const ToolDef kTools[] = {
      "worth retrying (a device timeout, a store fault, a cap, an offline device (no_agents_reached), "
      "or an unreadable gate or route read: gate_unreadable, "
      "containment_unreadable, route_unreadable, os_gate_unreadable). A device that began to answer but "
-     "did not finish (incomplete) is retryable with a longer wait (25000 ms; 120000 ms for every kind "
-     "but uptime and disk). Never retry quarantined, plugin_not_found, "
+     "did not finish (incomplete) is retryable with a longer wait (25000 ms; 120000 ms for a slow "
+     "kind, see the kind schema). Never retry quarantined, plugin_not_found, "
      "kill_switched_os, no_targets, device_failed, device_error (also a device that returned nothing usable), "
      "a dispatch denial token or permission_revoked. shutting_down: the server is stopping, retry "
      "later or elsewhere. Mirrors POST /api/v1/dex/devices/{id}/live.",
      R"j({"type":"object","properties":{)j"
      R"j("agent_id":{"type":"string","minLength":1,"maxLength":256,"description":"Exact agent/device id (never __all__)"},)j"
-     R"j("kind":{"type":"string","enum":["uptime","processes","disk","hw_disks","hw_memory","hw_processors","hw_drivers","battery","thermal","smart","volumes"],"description":"uptime: uptime display text and seconds. processes: running processes with pid, name, path and SHA-256 (hashes executables on the device). disk: total and free bytes of the root volume. hw_disks, hw_memory, hw_processors, hw_drivers, battery, thermal, smart, volumes: hardware and power rows"})j"
+     R"j("kind":{"type":"string","enum":["uptime","processes","users","netconfig","arp","dns_cache","listening","connections","disk","hw_disks","hw_memory","hw_processors","hw_drivers","battery","thermal","smart","volumes","adapters","wifi"],"description":"Each kind is one read-only plugin action, audited as device.live.<kind>, with its own global grant. Inventory:Read: uptime (uptime display text and seconds); processes (running processes with pid, name, path and SHA-256, hashing executables on the device; personal data, as paths can contain user names; a row can carry an empty sha256 and path (protected, kernel, network, device or non-fixed images) or a hash_unavailable:<cause> marker; an unprivileged Linux agent cannot read other users' images, and Linux kernel threads have no executable link even for a privileged agent); disk (total and free bytes of the root volume); hw_disks, hw_memory, hw_processors, hw_drivers, battery, thermal, smart, volumes (hardware and power rows). Infrastructure:Read: adapters (name, MAC, speed, status); netconfig (adapter, address, prefix length, gateway); arp (neighbour IPs and MACs; personal data); listening (open TCP ports; the last column is the owning PID on Windows and macOS but the socket inode on Linux); connections (established TCP flows with remote endpoints, same last column; personal data); dns_cache (resolved names; personal data; macOS and a current Linux return no names: read notes, and on Linux result_status unavailable); wifi (connected SSID and BSSID; personal data). UserManagement:Read: users (logged-in accounts with remote host or domain; personal data). Slow kinds (retry_after_ms 120000, others 3000 or 25000): processes, dns_cache, hw_disks, hw_memory, hw_processors, hw_drivers, battery, thermal, smart, volumes and wifi. No data row is count 0 for users, netconfig, arp, dns_cache, listening, connections, hw_drivers, battery, thermal, smart, volumes and wifi (device_error for every other kind). No line at all is also count 0 for users, netconfig, arp, listening and connections (a read that failed silently reads the same: read result_status and notes), and device_error for the rest."})j"
      R"j(},"required":["agent_id","kind"],"additionalProperties":false})j",
      R"j({"type":"object","properties":{"agent_id":{"type":"string"},)j"
-     R"j("kind":{"type":"string","enum":["uptime","processes","disk","hw_disks","hw_memory","hw_processors","hw_drivers","battery","thermal","smart","volumes"]},)j"
+     R"j("kind":{"type":"string","enum":["uptime","processes","users","netconfig","arp","dns_cache","listening","connections","disk","hw_disks","hw_memory","hw_processors","hw_drivers","battery","thermal","smart","volumes","adapters","wifi"]},)j"
      R"j("result_status":{"type":"string","enum":["undeclared","ok","constrained","unavailable","permission_denied"],"description":"The plugin's own typed status for its answer, the worst over the rows read, least to most severe in enum order. Not an outcome: constrained, unavailable or permission_denied with empty rows means the read failed or covered part, not an empty device."},)j"
      R"j("uptime_display":{"type":"string"},"uptime_seconds":{"type":"integer"},)j"
      R"j("processes":{"type":"array","maxItems":1000,"items":{"type":"object","properties":{)j"
@@ -2879,8 +2878,10 @@ static const ToolDef kTools[] = {
      R"j("notes":{"type":"array","maxItems":16,"items":{"type":"string","maxLength":256}},"notes_omitted":{"type":"integer"},)j"
      R"j("count":{"type":"integer"},"truncated":{"type":"boolean"},)j"
      R"j("audit_persisted":{"type":"boolean"}},"required":["agent_id","kind","result_status","count","truncated"],)j"
-     R"j("allOf":[{"if":{"properties":{"kind":{"enum":["hw_disks","hw_memory","hw_processors","thermal","volumes"]}},"required":["kind"]},)j"
+     R"j("allOf":[{"if":{"properties":{"kind":{"enum":["users","hw_disks","hw_memory","hw_processors","thermal","volumes","adapters"]}},"required":["kind"]},)j"
      R"j("then":{"properties":{"rows":{"maxItems":256},"raw_rows":{"maxItems":256}}}},)j"
+     R"j({"if":{"properties":{"kind":{"const":"wifi"}},"required":["kind"]},)j"
+     R"j("then":{"properties":{"rows":{"maxItems":16},"raw_rows":{"maxItems":16}}}},)j"
      R"j({"if":{"properties":{"kind":{"const":"smart"}},"required":["kind"]},)j"
      R"j("then":{"properties":{"rows":{"maxItems":128},"raw_rows":{"maxItems":128}}}},)j"
      R"j({"if":{"properties":{"kind":{"const":"battery"}},"required":["kind"]},)j"
@@ -7159,7 +7160,7 @@ static const std::unordered_map<std::string, ToolAnnotation> kToolAnnotation = {
     // and NOT idempotent (each call is another device command and another stored result).
     // openWorldHint stays false like execute_instruction: the target is a managed device, not an
     // administrator-registered outside host.
-    {"get_device_live", {ToolEffect::Additive, false, "Probe one device's live state (uptime, processes, disk, hardware)"}},
+    {"get_device_live", {ToolEffect::Additive, false, "Probe one device's live state (uptime, processes, disk, hardware, network, users)"}},
     {"get_dex_app", {ToolEffect::ReadOnly, true, "Get DEX app blast radius"}},
     {"list_dex_apps", {ToolEffect::ReadOnly, true, "List DEX app stability"}},
     {"get_dex_catalogue", {ToolEffect::ReadOnly, true, "Get DEX signal catalogue"}},
@@ -22623,7 +22624,7 @@ McpServer::HandlerFn McpServer::build_handler(
             }
 
             // ── get_device_live (#2146, api-parity PR B): the MCP twin of POST
-            // /api/v1/dex/devices/{id}/live, one device's LIVE read of any of the eleven kinds of the kind table. ──────────
+            // /api/v1/dex/devices/{id}/live, one device's LIVE read of any of the nineteen served kinds of the kind table. ──────────
             //
             // Registry row: the Read pair GuaranteedState:Read (the route's first gate), so the
             // generic C8 gate classifies it; THIS branch enforces. It decides both scoped pairs
@@ -22776,7 +22777,8 @@ McpServer::HandlerFn McpServer::build_handler(
                     return;
                 }
                 // The kind is resolved through the REST kind table, so the two surfaces serve the
-                // same kinds and the dashboard-only kinds are not reachable here.
+                // same kinds and the three dashboard-only kinds (services, capture_sources,
+                // process_tree) are not reachable here.
                 const auto lk = live::resolve_rest_kind(kind);
                 if (!lk) {
                     outcome = live::LiveOutcome::kBadKind;
@@ -22886,9 +22888,10 @@ McpServer::HandlerFn McpServer::build_handler(
                 // #7110: the `requested` row is stored, so decide both scoped gates AGAIN and
                 // re-derive the caller (the one dispatched) from a fresh session: a grant or a
                 // JIT elevation withdrawn, or a credential revoked, while the row was written
-                // dispatches nothing. The pair classifies as Inventory:Read with no execute gate
-                // at the chokepoint, so these two decisions are the only place the named grants
-                // are repeated. The refusal rendered here replaces whatever the gate or the
+                // dispatches nothing. The pair classifies as the kind's own securable (Inventory:Read,
+                // Infrastructure:Read or UserManagement:Read) with no execute gate at the
+                // chokepoint, which decides that grant; these two decisions are the only place the
+                // two named scoped grants are repeated. The refusal rendered here replaces whatever the gate or the
                 // authenticator wrote (and its status: a handler-rendered envelope rides 200).
                 const auto fresh = auth_fn(req, res);
                 // The typed gate (when wired) tells a withdrawn permission from a gate that could

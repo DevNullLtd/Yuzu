@@ -18,7 +18,7 @@
 /// grading, not an outcome: a read that answered stays a 200 whatever it says, and a caller that
 /// treats an empty `rows` as "nothing there" must read it first (a `constrained`, `unavailable` or
 /// `permission_denied` answer with no rows is "could not read", not "none"). `undeclared` means no row carried one. A generic kind is one whose
-/// table row declares `columns` (the physical-kit kinds); every cell is the device's text.
+/// table row declares `columns` (the physical-kit kinds and the flat-table kinds); every cell is the device's text.
 ///
 /// `notes` versus `raw_rows` (the rule):
 ///   - `notes` is the machine-attention channel, present on EVERY kind: the plugin lines that are
@@ -48,11 +48,15 @@
 /// whose table row has `empty_is_normal` is empty only when the device wrote NO output line at all
 /// (every plugin leg writes at least one line, a data row or a status row, so a terminal success
 /// with nothing written did not answer the question); with any line, no data row is a 200 with
-/// `count` 0 and the notes saying why when the plugin did. Every other kind is empty when it has
+/// `count` 0 and the notes saying why when the plugin did. A kind that ALSO has `no_output_is_normal`
+/// (users, netconfig, arp, listening, connections: legs that write nothing on a healthy empty
+/// device) is never empty for want of a line: no output at all is a 200 with `count` 0, at the cost
+/// that a read which failed silently reads the same (callers read `result_status` and `notes`). Every other kind is empty when it has
 /// no data row (`uptime`: neither field). Both surfaces answer an empty result as `device_error`.
 ///
 /// Which kinds render: a kind this unit has a renderer for (uptime, processes, disk and every kind
-/// with `columns`). Which kinds are SERVED is decided by the callers through `resolve_rest_kind`
+/// with `columns`, which includes users, netconfig, arp, dns_cache, listening, connections, adapters
+/// and wifi beside the hardware kinds). Which kinds are SERVED is decided by the callers through `resolve_rest_kind`
 /// (the `rest_v1` flag); a kind with no renderer returns `std::nullopt` here instead of being
 /// rendered as another kind's shape.
 ///

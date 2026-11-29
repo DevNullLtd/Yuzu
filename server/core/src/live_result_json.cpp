@@ -102,12 +102,16 @@ LiveResultJson render_generic(const LiveKind& lk, const std::string& token, cons
     put_notes(o, notes, g.raw_rows_dropped);
     o["count"] = data.size();
     r.count = data.size();
-    // A kind where no data row is normal is still empty when the device wrote nothing at all:
-    // every plugin leg writes at least one line (a data row, a sentinel or a status row), so a
-    // terminal success with no line did not answer the question. "No line" means no line is left
-    // after the empty lines are dropped; a whitespace-only line is a line.
+    // A kind where no data row is normal is still empty when the device wrote nothing at all, UNLESS
+    // the kind says its plugin leg writes nothing on a healthy empty device (`no_output_is_normal`:
+    // users, netconfig, arp, listening, connections). For every other kind every plugin leg writes at
+    // least one line (a data row, a sentinel or a status row), so a terminal success with no line did
+    // not answer the question. "No line" means no line is left after the empty lines are dropped; a
+    // whitespace-only line is a line. The flag only ever relaxes the no-line test and never the
+    // `empty_is_normal` test (a kind needs both to answer 200 count 0 on no output at all).
     const bool no_lines = g.rows.empty() && g.raw_rows.empty();
-    r.empty = data.empty() && (!lk.empty_is_normal || no_lines);
+    const bool no_lines_is_empty = no_lines && !(lk.empty_is_normal && lk.no_output_is_normal);
+    r.empty = data.empty() && (!lk.empty_is_normal || no_lines_is_empty);
     finish(r, o);
     return r;
 }

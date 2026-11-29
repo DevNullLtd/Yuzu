@@ -160,10 +160,12 @@ std::string render_live_result(const std::string& kind, const LiveKind& lk,
         return body;
     }
 
-    // The ten physical-kit panels: each is a flat `<row_prefix>|field1|field2|...` table
-    // with no bespoke parsing, so lk.columns (populated only for these kinds, see the
-    // live_model.cpp kind table) drives one generic parser and one shared renderer instead
-    // of one render_device_live_KIND function per kind.
+    // The generic panels (the ten physical-kit kinds, adapters and wifi): each is a flat
+    // `<row_prefix>|field1|field2|...` table with no bespoke parsing, so lk.columns (see the
+    // live_model.cpp kind table) drives one generic parser and one shared renderer instead of one
+    // render_device_live_KIND function per kind. Six kinds with a typed card above (users, netconfig,
+    // arp, dns_cache, listening, connections) also declare columns, for the REST and MCP builder
+    // only: their kind token is tested before this branch, so the dashboard never reaches it for them.
     if (!lk.columns.empty()) {
         const auto g = live::parse_generic_rows(lk, output);
         std::string body = render_device_live_generic(lk.columns, g.rows, g.raw_rows);
