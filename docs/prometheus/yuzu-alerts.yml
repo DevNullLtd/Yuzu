@@ -7913,7 +7913,7 @@ groups:
             The fleet count is agents reporting SparkEngine running but not listing the file
             mechanism. No endpoint is named: check the {{ $labels.os }} agent logs (the runbook
             lists the log lines and the limits). Legacy Guardian detection is unaffected
-            (prefer_spark is off). A resolved alert is not proof of repair: a server restart, even
+            by this (prefer_spark is off). A resolved alert is not proof of repair: a server restart, even
             with only one server, can reset the 10 minute hold or resolve the alert.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/guaranteed-state.md#diagnosing-an-inert-file-worker-or-registry-sweeper-windows"
       - alert: YuzuSparkRegistryMechanismInert
@@ -7935,7 +7935,7 @@ groups:
             The fleet count is agents reporting SparkEngine running but not listing the registry
             mechanism. No endpoint is named: check the {{ $labels.os }} agent logs (the runbook
             lists the log lines and the limits). Legacy Guardian detection is unaffected
-            (prefer_spark is off). A resolved alert is not proof of repair: a server restart, even
+            by this (prefer_spark is off). A resolved alert is not proof of repair: a server restart, even
             with only one server, can reset the 10 minute hold or resolve the alert.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/guaranteed-state.md#diagnosing-an-inert-file-worker-or-registry-sweeper-windows"
 

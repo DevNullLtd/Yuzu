@@ -109,7 +109,9 @@ history:
     `prefer_spark` flip until it is resolved or explicitly accepted (R5.7 (g)(5)). A second
     ruling: that the fleet series cannot tell an unsupported mechanism from a failed or
     runtime-degraded one does not block the flip and is tracked separately
-    (FOLLOWUP-MECHANISM-STATE).
+    (FOLLOWUP-MECHANISM-STATE). A third ruling: the untuned alert threshold, window and hold and
+    the missing Service, Linux and macOS alerts go to one ordinary, non-blocking follow-up issue
+    (FOLLOWUP-ALERT-TUNING).
 ---
 
 # Spark Stage 2 — Guardian as the first SparkEngine consumer
@@ -1846,7 +1848,8 @@ consumer of `inert` needs and two further recorded limits.
      `pass_failed`, not `inert`, is the complete failure detector, and the #4606 harness must
      read it.
    - Known limit: a blocked or slow log sink delays the agent's log lines and, past the queue
-     bound, loses them; it does not stall the mechanism's own worker thread. Since #4666 PR-2 the
+     bound, loses them; it does not stall the mechanism's own worker thread (read from the code,
+     not measured on the File worker or the Registry sweeper). Since #4666 PR-2 the
      agent's default spdlog logger is an asynchronous hand-off (`LogHandoff`,
      `agents/core/src/log_handoff.cpp`: one `spdlog::async_logger` with `overrun_oldest`, a queue
      of `kLogQueueCapacity` = 8192 messages and one writer thread; `main.cpp` installs it before
@@ -1888,7 +1891,10 @@ consumer of `inert` needs and two further recorded limits.
    `YuzuSparkFileMechanismInert` and `YuzuSparkRegistryMechanismInert` (group
    `yuzu-fleet-spark-mechanism`), each against its one series with `for: 10m`. Against the
    requirement above: they are severity warning, not paging; their threshold and hold are not
-   tuned on fleet data; and they cover neither Service nor another operating system. Their
+   tuned on fleet data; and they cover neither Service nor another operating system. Owner
+   ruling (Dave, 2026-11-29): the untuned threshold, window and hold and the missing Service,
+   Linux and macOS alerts are tracked in one ordinary follow-up issue (FOLLOWUP-ALERT-TUNING),
+   which does not block the flip. Their
    limits are in `docs/user-manual/guaranteed-state.md` ("Diagnosing an inert File worker or
    Registry sweeper (Windows)"). Issue #2084 also asked for the comparison to apply only while
    `yuzu_fleet_spark_unsupported{os,mechanism}` is above zero. That condition is not
@@ -1897,8 +1903,9 @@ consumer of `inert` needs and two further recorded limits.
    runtime-degraded File worker or Registry sweeper lands no rule there (#4685), so the
    condition would hide those episodes. **Owner ruling (Dave, 2026-11-28):** the warning severity
    and leaving that condition out are accepted as satisfying this flip precondition for the
-   per-mechanism alert. The ruling was conditional on a live firing, run the same day (what it
-   covered is in the runbook section named above), and covers this alert precondition only.
+   per-mechanism alert. The ruling was conditional on a live firing, run the same day: it
+   succeeded for the File alert, and the Registry alert reached pending only (what it covered is
+   in the runbook section named above). The ruling covers this alert precondition only.
    **Owner ruling (Dave, 2026-11-29):** the liveness remainder of #2084, a dead or wedged Spark
    worker that is not reported (FOLLOWUP-SERVICE-LIVENESS), still blocks the `prefer_spark` flip:
    it must be resolved or explicitly accepted before the flip.

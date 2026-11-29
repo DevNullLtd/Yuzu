@@ -4365,8 +4365,9 @@ at engine level. That run is a flip-gate line, not a merge gate for #3972.
     precondition has shipped for Windows File and Registry (`YuzuSparkFileMechanismInert` and
     `YuzuSparkRegistryMechanismInert`, severity warning). Those two read the mechanism
     shortfall, not this stuck `unsupported` state. Owner ruling (Dave, 2026-11-28, conditional
-    on a live firing, run the same day; what it covered is in
-    `docs/user-manual/guaranteed-state.md`): their warning severity, and leaving out #2084's
+    on a live firing, run the same day: it succeeded for the File alert, and the Registry alert
+    reached pending only; what it covered is in `docs/user-manual/guaranteed-state.md`): their
+    warning severity, and leaving out #2084's
     "while `yuzu_fleet_spark_unsupported` is above zero" condition, are accepted as satisfying
     that precondition. The ruling covers that alert precondition only. The alerts are not tuned
     on fleet data and cover neither Service nor another operating system. Owner ruling (Dave,
@@ -4436,7 +4437,8 @@ at engine level. That run is a flip-gate line, not a merge gate for #3972.
   flip) author as this entry originally assumed.
 - Milestone: #4685 itself - fixed and merged via PR #5021.
 - Revisit trigger: fired, and resolved. Criterion-10 sign-off and the F14 flip are no longer
-  blocked by this entry, now that PR #5021 has merged. What changed: the pre-fix "capability set
+  blocked by this entry, now that PR #5021 has merged (note added 2026-11-29, #2084: the separate
+  #2084 liveness blocker recorded above, under this entry's "Alerts" item, still applies). What changed: the pre-fix "capability set
   keys off the UNION `inert`" defect (Detection signal/Operator action/Compensating control above)
   is fixed by the additive `boot_inert` split described in the paragraph above - a runtime-degraded
   episode no longer strands a rule `Unsupported` with nothing to re-reconcile it on recovery. The
