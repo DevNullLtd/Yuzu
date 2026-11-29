@@ -130,12 +130,13 @@ spec:
           components given, so 10.0 matches 10.0.19041.1 and not 10.1; the ordered operators
           compare after zero-padding. The version is the fixed file version of a PE (read on
           every OS), a Mach-O dylib's current version or its source version, or the dotted
-          numeric tail of an ELF shared object's SONAME (libssl.so.3 declares 3), so on Linux
-          only versioned shared objects can match; an ELF executable declares none. What a file
-          declares is reported as it says it: the signature is not checked. Needs kinds=files.
-          Every name match is opened and its header read, so a narrow root and pattern matter;
-          a file whose header cannot be read to a verdict is a version_unreadable gap, never a
-          silent miss. A value outside this grammar is refused with bad_version.
+          numeric tail of an ELF shared object's SONAME (libssl.so.3 declares 3), so an ELF
+          matches only through a versioned SONAME and an ELF executable declares none. What a
+          file declares is reported as it says it: the signature is not checked. Needs
+          kinds=files (otherwise filter_kinds). Every name match is opened and its header read,
+          so a narrow root and pattern matter; a file whose header cannot be read to a verdict
+          is a version_unreadable gap, never a silent miss. A value outside this grammar is
+          refused with bad_version.
         validation:
           maxLength: 64
       product:
@@ -144,10 +145,10 @@ spec:
         description: >
           Optional, Windows only. Keep only files whose PE header declares this product name
           (ProductName of the first version string table), compared ASCII-case-insensitively
-          for equality, not as a substring. 1 to 128 bytes of text with no control byte
-          (otherwise bad_product). On Linux and macOS no header declares a product, so the
-          parameter is refused with product_unsupported, never silently matched against
-          nothing. Needs kinds=files and combines with version: a file must satisfy both.
+          for equality, not as a substring. 1 to 128 bytes of well-formed UTF-8 with no control
+          byte (otherwise bad_product). On Linux and macOS the parameter is refused with
+          product_unsupported, never silently matched against nothing. Needs kinds=files
+          (otherwise filter_kinds) and combines with version: a file must satisfy both.
         validation:
           maxLength: 128
 

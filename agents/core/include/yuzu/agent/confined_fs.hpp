@@ -56,12 +56,13 @@
  * actually touching (NUL-truncation being the classic one).
  *
  * ── The one data-right open (Windows) ─────────────────────────────────────
- * Every file handle this primitive hands out was attribute-only (`open_file_attributes_at`: no data right,
- * so it can neither read nor hydrate a file) until `open_file_read_at`, which adds FILE_READ_DATA and is the
- * ONLY open here that can read or recall. It is parent-handle-relative like the rest, has one caller in
- * agent core (binary_version_read.cpp, the bounded header read behind file_search's version filter), and the
- * file_search plugin sources may not name it. A caller judges the file through the attribute-only open first
- * (reparse point, recall and offline bits, identity) and re-checks the data handle before its first read.
+ * Every file handle this primitive hands out is attribute-only (`open_file_attributes_at`: no data right,
+ * so it can neither read nor hydrate a file) except the one `open_file_read_at` returns, which adds
+ * FILE_READ_DATA and is the ONLY open here that can read or recall. It is parent-handle-relative like the
+ * rest, has one caller in agent core (binary_version_read.cpp, the bounded header read behind file_search's
+ * version filter), and no other source under agents/ may name it. A caller judges the file through the
+ * attribute-only open first (reparse point, recall and offline bits, identity) and re-checks the data
+ * handle before its first read.
  *
  * ── Root-authorization contract (PLAN-009) ───────────────────────────────
  * Confinement here applies STRICTLY BELOW the supplied root: everything
@@ -353,7 +354,7 @@ struct OpenFileResult {
 /// unexpected identity from that handle BEFORE this one exists, then check this handle's attributes and
 /// identity again before its first read. A data-right open of an unjudged placeholder is what the attribute-only
 /// open exists to prevent. Its one caller is agents/core/src/binary_version_read.cpp (the bounded header read
-/// behind file_search's version filter); the file_search plugin sources may not name it
+/// behind file_search's version filter); no other source under agents/ may name it
 /// (tests/test_file_search_source_tripwire.py).
 [[nodiscard]] YUZU_EXPORT OpenFileResult open_file_read_at(HANDLE parent, const std::string& name,
                                                             const FileIdentity& root_id);

@@ -29,6 +29,7 @@
 #include <future>
 #include <memory>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #ifdef _WIN32
@@ -240,6 +241,43 @@ TEST_CASE("real file: a link leaf, a link ancestor and a FIFO are not regular fi
     const auto pipe = read(fx.root / "pipe.dll");
     REQUIRE(pipe.status == BoundedStatus::Completed); // not TimedOut: opened O_NONBLOCK
     CHECK(pipe.facts.outcome == Outcome::not_regular);
+    CHECK(read("/dev/null").facts.outcome == Outcome::not_regular); // a device could block or act when read
+}
+
+TEST_CASE("real file: a file, or a directory above it, the account may not open is denied",
+          "[bounded_os_call][agent]") {
+    if (::geteuid() == 0) {
+        WARN("denied case skipped: root opens every file");
+        return;
+    }
+    const yuzu::file_search_test::Fixture fx{"yuzu_test_binver_"};
+    fs::create_directory(fx.root / "closed");
+    write_bytes(fx.root / "closed" / "pe.dll", bhtest::load_fixture("pe_version.bin"));
+    write_bytes(fx.root / "mode000.dll", bhtest::load_fixture("pe_version.bin"));
+    // Declared after the fixture, so the modes are restored before the fixture removes the tree.
+    const yuzu::test::ScopeExit restore{[&] {
+        std::error_code ec;
+        fs::permissions(fx.root / "closed", fs::perms::owner_all, fs::perm_options::replace, ec);
+        fs::permissions(fx.root / "mode000.dll", fs::perms::owner_read | fs::perms::owner_write,
+                        fs::perm_options::replace, ec);
+    }};
+    fs::permissions(fx.root / "mode000.dll", fs::perms::none);
+    fs::permissions(fx.root / "closed", fs::perms::none);
+    CHECK(read(fx.root / "mode000.dll").facts.outcome == Outcome::denied);
+    CHECK(read(fx.root / "closed" / "pe.dll").facts.outcome == Outcome::denied);
+}
+
+TEST_CASE("real file: a path of more than 128 components is refused as absent", "[bounded_os_call][agent]") {
+    const yuzu::file_search_test::Fixture fx{"yuzu_test_binver_"};
+    fs::path deep = fx.root;
+    for (int i = 0; i < 129; ++i)
+        deep /= "d";
+    fs::create_directories(deep);
+    write_bytes(deep / "pe.dll", bhtest::load_fixture("pe_version.bin"));
+    REQUIRE(fs::exists(deep / "pe.dll"));
+    const auto got = read(deep / "pe.dll");
+    REQUIRE(got.status == BoundedStatus::Completed);
+    CHECK(got.facts.outcome == Outcome::absent);
 }
 
 TEST_CASE("real file: an identity that does not match is changed, one that matches reads",
@@ -250,7 +288,9 @@ TEST_CASE("real file: an identity that does not match is changed, one that match
     REQUIRE(::stat((fx.root / "pe.dll").c_str(), &st) == 0);
 
     BinaryVersionRequest r = request_for(fx.root / "pe.dll");
-    r.expected_dev = static_cast<std::uint64_t>(st.st_dev);
+    // widened the way the listing and the reader widen it: macOS's dev_t is signed, never sign-extended
+    r.expected_dev =
+        static_cast<std::uint64_t>(static_cast<std::make_unsigned_t<decltype(st.st_dev)>>(st.st_dev));
     r.expected_id = static_cast<std::uint64_t>(st.st_ino);
     CHECK(read_binary_version(r, kDeadline).facts.outcome == Outcome::ok);
     r.expected_id += 1;
@@ -319,7 +359,7 @@ TEST_CASE("real file: the calling thread's cloud-files view and error mode are u
     const CHAR view_before = query_mode();
     REQUIRE(read(fx.root / "pe.dll").facts.outcome == Outcome::ok);
     ::SetThreadErrorMode(error_before, &error_after);
-    CHECK(error_after == error_before);
+    CHECK(error_after == 0); // the mode this thread set above, not the one it started with
     CHECK(query_mode() == view_before);
 }
 #endif

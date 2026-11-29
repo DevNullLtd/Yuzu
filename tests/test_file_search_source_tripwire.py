@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Tripwire: the file_search plugin's sources spell no call that reads a matched file's bytes, writes,
 syncs or creates a file, except the ONE bounded header read behind the version and product filters, which
-is a single agent-core function called once in each OS shell; and the one-approval cover of a multi-slice
-read keeps its single production caller.
+is a single agent-core function called once in each OS shell; confined_fs's one data-right open keeps its
+single caller; and the one-approval cover of a multi-slice read keeps its single production caller.
 
 PART 1, the plugin sources. "A matched file is read only when a `version` or `product` filter is present,
 and then only through `read_binary_version(`; a search never writes a file" is the plugin's first
@@ -52,7 +52,10 @@ prefix, so the plugin's own `write_output(` and `read_file_extents(` do not coun
     directory policy, the exposed cloud-files view and the dataless guard: the worker is a new thread with
     none of the search worker's per-thread state, and a reader that lost one would read a placeholder or
     miss a protected file. The raise is pinned to open_posix: `ScopedCapRaise` occurs exactly once in the file,
-    as the first statement of open_posix, so the capability is dropped before a byte is read or parsed;
+    as the first statement of open_posix, so the capability is dropped before a byte is read or parsed. The
+    torn-read check is pinned too: the file names `extract_if_unchanged(` exactly twice (the POSIX and the
+    Windows body) and `extract_binary_version(` never, so a body that parses without the second read and the
+    stamp question cannot be added;
   - the extents request is built as `m->fm_flags = want.flags;` and that is the ONLY assignment to
     `fm_flags` in scope (the value is the pure builder's, which is flags 0).
 
@@ -65,6 +68,13 @@ the bare name occurs 1, 2 (the definition, and a log line that names it) and 1 t
 a member pointer or a macro naming it is counted too; the name appears in no other file;
 `approval_covers_continuation` is named only in mcp_server.cpp, declared `false` once and assigned `true`
 once. A second caller is a security decision: see the #1398 row of .claude/routed-concerns-access-control.md.
+
+PART 3, the data-right open. `confined_fs::open_file_read_at` is the ONE data-right open of the primitive: a
+caller judges the file through the attribute-only open first and re-checks the data handle before its first
+read, and its one caller is agent core's reader (binary_version_read.cpp). Pinned lexically over every source
+under `agents/` (comments stripped): the name occurs only in confined_fs.hpp (the declaration),
+confined_fs_win.cpp (the definition) and binary_version_read.cpp. A second caller is an architectural decision
+recorded in the confined_fs row of .claude/routed-concerns.md.
 
 GREP LIMIT: lexical, and the forbidden list is exact spellings, not the whole class: a write, sync or read
 call spelled any other way is not seen. The match open is `PosixFs::match_facts` in component_fs_posix.cpp,
@@ -188,6 +198,8 @@ VERSION_READ_CALL = re.compile(_ID + r"read_binary_version\(")
 VERSION_READ_SITES = {POSIX_CPP: 1, WIN_CPP: 1}
 DATA_RIGHT = re.compile(_ID + r"FILE_READ_DATA\b")
 CAP_RAISE = re.compile(_ID + r"ScopedCapRaise\b")
+TORN_CHECKED = re.compile(_ID + r"extract_if_unchanged\(")
+PARSE_UNCHECKED = re.compile(_ID + r"extract_binary_version\(")
 
 # (id, file, a C++ snippet, why). The snippet is canonicalised like the text it is looked for in.
 SRC_REQUIRED: list[tuple[str, str, str, str]] = [
@@ -252,8 +264,8 @@ def source_problems(texts: dict[str, str]) -> list[tuple[str, str]]:
              for path, text in sorted(texts.items()) for m in READ_CALL.finditer(text)]
     if sites != [(POSIX_CPP, "::")]:
         found.append(("read-call", f"expected exactly one read( call, the `::read(` of the mount table "
-                      f"reader in {POSIX_CPP}; found {sites or 'none'}: a matched file is opened and "
-                      f"never read{SRC_HINT}"))
+                      f"reader in {POSIX_CPP}; found {sites or 'none'}: the plugin spells no read of a "
+                      f"matched file (read_binary_version( is its one bounded read){SRC_HINT}"))
     calls = {path: n for path, text in sorted(texts.items()) if (n := len(IOCTL_CALL.findall(text)))}
     if calls and calls != {WIN_CPP: 2}:
         found.append(("ioctl-count", f"expected DeviceIoControl( nowhere, or exactly twice and only in {WIN_CPP}; "
@@ -282,6 +294,13 @@ def source_problems(texts: dict[str, str]) -> list[tuple[str, str]]:
     if raises != 1:
         found.append(("reader-cap-raise-count", f"{READER_CPP} names ScopedCapRaise {raises} time(s); it must name it "
                       f"exactly once, at the head of open_posix{SRC_HINT}"))
+    reader = pins.get(READER_CPP, "")
+    checked, unchecked = len(TORN_CHECKED.findall(reader)), len(PARSE_UNCHECKED.findall(reader))
+    if checked != 2 or unchecked:
+        found.append(("reader-torn-check", f"{READER_CPP} names extract_if_unchanged( {checked} time(s) and "
+                      f"extract_binary_version( {unchecked}; it must name the first exactly twice (the POSIX and "
+                      f"the Windows body) and the second never: a body that parses without the second read and "
+                      f"the stamp question accepts a torn read{SRC_HINT}"))
     for rid, path, snippet, why in SRC_REQUIRED:
         text = pins.get(path)
         if text is None:
@@ -300,6 +319,19 @@ FLAG_ASSIGN = re.compile(_ID + r"approval_covers_continuation=(?!=)(\w+)")
 CALL_SITES = {APPROVAL_HPP: 1, APPROVAL_CPP: 1, MCP_CPP: 1}
 # The bare name, string literals included (canonical() strips comments only): the cpp also names it in a log line.
 NAME_SITES = {APPROVAL_HPP: 1, APPROVAL_CPP: 2, MCP_CPP: 1}
+
+
+# ---- part 3 ----
+
+OPENER = re.compile(_ID + r"open_file_read_at\b")
+CONFINED_HPP = os.path.join("agents", "core", "include", "yuzu", "agent", "confined_fs.hpp")
+OPENER_SITES = frozenset({CONFINED_HPP, CONFINED_WIN, READER_CPP})
+AGENTS = "agents"
+OPENER_HINT = (" (this gate pins that confined_fs's one data-right open, open_file_read_at, is named only in "
+               "confined_fs.hpp, confined_fs_win.cpp and agents/core/src/binary_version_read.cpp, its one caller: a "
+               "caller judges the file through open_file_attributes_at first and re-checks the data handle before its "
+               "first read; a second caller is an architectural decision recorded in the confined_fs row of "
+               ".claude/routed-concerns.md: update that row first, then tests/test_file_search_source_tripwire.py)")
 
 
 def load_server(root: str = REPO_ROOT) -> dict[str, str]:
@@ -349,8 +381,30 @@ def cover_problems(texts: dict[str, str]) -> list[tuple[str, str]]:
     return found
 
 
-def problems(src: dict[str, str], srv: dict[str, str]) -> list[tuple[str, str]]:
-    return source_problems(src) + cover_problems(srv)
+def load_agents(root: str = REPO_ROOT) -> dict[str, str]:
+    """{path relative to the repo: canonical text} for every source under agents/ that mentions open_file_read_at."""
+    out: dict[str, str] = {}
+    for dirpath, _dirs, files in os.walk(os.path.join(root, AGENTS)):
+        for name in files:
+            if not name.endswith(_SRC_EXTS):
+                continue
+            full = os.path.join(dirpath, name)
+            with open(full, encoding="utf-8", errors="replace") as fh:
+                raw = fh.read()
+            if "open_file_read_at" in raw:
+                out[os.path.relpath(full, root)] = canonical(raw)
+    return out
+
+
+def opener_problems(texts: dict[str, str]) -> list[tuple[str, str]]:
+    """Every violated part-3 rule as (id, message); empty when the gate holds."""
+    return [("opener-outside", f"{path} names open_file_read_at; only confined_fs.hpp, confined_fs_win.cpp and "
+             f"binary_version_read.cpp may{OPENER_HINT}")
+            for path, text in sorted(texts.items()) if path not in OPENER_SITES and OPENER.search(text)]
+
+
+def problems(src: dict[str, str], srv: dict[str, str], agents: dict[str, str]) -> list[tuple[str, str]]:
+    return source_problems(src) + cover_problems(srv) + opener_problems(agents)
 
 
 def selftest() -> int:
@@ -362,8 +416,8 @@ def selftest() -> int:
             failures.append(what)
             print(f"FAIL: {what}", file=sys.stderr)
 
-    src, srv = load_sources(), load_server()
-    base = problems(src, srv)
+    src, srv, agents = load_sources(), load_server(), load_agents()
+    base = problems(src, srv, agents)
     expect(base == [], "the real tree must pass the gate: " + "; ".join(m for _, m in base))
     expect(len(SRC_FORBIDDEN) >= 16 and len(SRC_REQUIRED) >= 1, "the rule lists must not shrink silently")
 
@@ -648,6 +702,17 @@ def selftest() -> int:
     expect("reader-cap-raise-count" not in {r for r, _ in source_problems(dict(src, **{READER_CPP: reader_text + canonical("// ScopedCapRaise")}))},
            "reader-cap-raise-count: a comment must not count")
 
+    # The torn-read check stays at both bodies: one swapped for the unchecked parse, or one more checked call, is named.
+    checked_call, plain_call = canonical("bv::extract_if_unchanged(src,").strip(), canonical("bv::extract_binary_version(src,").strip()
+    expect(len(TORN_CHECKED.findall(reader_text)) == 2 and not PARSE_UNCHECKED.search(reader_text) and checked_call in reader_text,
+           "reader-torn-check: the real reader no longer matches the mutation anchors (stale gate)")
+    expect("reader-torn-check" in {r for r, _ in source_problems(dict(src, **{READER_CPP: reader_text.replace(checked_call, plain_call, 1)}))},
+           "reader-torn-check: a body that parses with extract_binary_version( instead of extract_if_unchanged( was NOT detected")
+    expect("reader-torn-check" in {r for r, _ in source_problems(dict(src, **{READER_CPP: reader_text + canonical("auto f = extract_if_unchanged(s, p);")}))},
+           "reader-torn-check: a third checked call was NOT counted")
+    expect("reader-torn-check" not in {r for r, _ in source_problems(dict(src, **{READER_CPP: reader_text + canonical("// extract_binary_version(src, b)")}))},
+           "reader-torn-check: a comment must not count")
+
     # The attribute-only open of confined_fs: widening its access mask (or dropping SYNCHRONIZE) is named,
     # and the file stays outside the forbidden-list scope (the primitive opens by path and lists directories).
     pin_text = src.get(CONFINED_WIN, "")
@@ -711,6 +776,15 @@ def selftest() -> int:
     expect("#1398" in COVER_HINT and "routed-concerns-access-control.md" in COVER_HINT,
            "the cover hint must point at the #1398 routed row")
 
+    # Part 3: the one data-right open is named only where it is declared, defined and called.
+    expect(all(OPENER.search(agents.get(path, "")) for path in OPENER_SITES),
+           "opener: confined_fs.hpp, confined_fs_win.cpp and binary_version_read.cpp must each still name open_file_read_at (stale gate)")
+    second = os.path.join(AGENTS, "plugins", "other", "src", "other.cpp")
+    expect("opener-outside" in {r for r, _ in opener_problems(dict(agents, **{second: canonical("auto r = cfs::open_file_read_at(parent, n, id);")}))},
+           "opener-outside: a second caller of open_file_read_at under agents/ was NOT detected")
+    expect("opener-outside" not in {r for r, _ in opener_problems(dict(agents, **{second: canonical("// open_file_read_at(parent, n, id)")}))},
+           "opener-outside: a comment mention must not count")
+
     print(f"selftest: {len(failures)} failure(s)")
     return 1 if failures else 0
 
@@ -718,7 +792,7 @@ def selftest() -> int:
 def main() -> int:
     if "--selftest" in sys.argv[1:]:
         return selftest()
-    found = problems(load_sources(), load_server())
+    found = problems(load_sources(), load_server(), load_agents())
     for rid, msg in found:
         print(f"FAIL [{rid}]: {msg}", file=sys.stderr)
     if found:

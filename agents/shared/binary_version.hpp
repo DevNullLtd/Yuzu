@@ -270,15 +270,40 @@ inline void from_elf(const bh::ElfInfo& elf, BinaryVersionFacts& out) {
     return out;
 }
 
-/// extract_binary_version, then ONE question to the caller: was the file unchanged while it was read? False
-/// discards everything and answers `changed` (a torn read declares nothing, #8264); a throw from the question
-/// answers `unreadable`. The question is asked whatever the parse said, so a file rewritten under a failing
-/// parse is `changed`, not `malformed`. The caller's predicate is the OS leg's second look at the file's stamp.
+/// extract_binary_version over a Source that records every range the parse consumed (so at most the default
+/// ReadBudget of bytes is held), then the torn-read checks (#8264), in this order: (1) every recorded range is
+/// read a second time through `src` (so under its deadline) and compared byte for byte, a differing byte
+/// answers `changed` and a second read that fails answers `unreadable`; (2) ONE question to the caller, was the
+/// file unchanged (its size and time) while it was read, false answers `changed`. A `changed` answer discards
+/// everything: a torn read declares nothing. A throw from the Source or the question answers `unreadable`.
+/// Both checks run whatever the parse said, so a file rewritten under a failing parse (a torn magic included,
+/// which reads as not_binary) is `changed`, never `malformed` or a clean skip. Limit: two identical reads show
+/// the bytes stood together at one instant. A file caught half-way through an in-place rewrite is reported as it
+/// stood, and the next search corrects it; closing that needs a deny-write share mode, which would lock the file.
 template <class Unchanged>
-[[nodiscard]] BinaryVersionFacts extract_if_unchanged(const bh::Source& src, Unchanged&& unchanged,
-                                                      const bh::ReadBudget& budget = {}) {
-    BinaryVersionFacts out = extract_binary_version(src, budget);
+[[nodiscard]] BinaryVersionFacts extract_if_unchanged(const bh::Source& src, Unchanged&& unchanged) {
+    struct Range {
+        std::uint64_t offset;
+        std::size_t len;
+        std::string bytes;
+    };
+    std::vector<Range> ranges;
+    const bh::Source recording{[&](std::uint64_t offset, std::size_t len) {
+                                   auto got = src.read_at(offset, len);
+                                   if (got)
+                                       ranges.push_back({offset, len, *got});
+                                   return got;
+                               },
+                               src.size};
+    BinaryVersionFacts out = extract_binary_version(recording);
     try {
+        for (const Range& r : ranges) {
+            const auto again = src.read_at(r.offset, r.len);
+            if (!again)
+                return BinaryVersionFacts{.outcome = Outcome::unreadable};
+            if (*again != r.bytes)
+                return BinaryVersionFacts{.outcome = Outcome::changed};
+        }
         if (!unchanged())
             return BinaryVersionFacts{.outcome = Outcome::changed};
     } catch (...) {

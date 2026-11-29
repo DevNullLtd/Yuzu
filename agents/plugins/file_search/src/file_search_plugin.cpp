@@ -81,9 +81,10 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "gap, and the capability that lets the agent search directories of other accounts is held on the "
          "walking thread only around directory opens, directory listings and the leaf open (hygiene, not a "
          "boundary), and the same capability is raised for the open of a matched file's header when a "
-         "version filter asks; only versioned shared objects (a SONAME with a numeric tail) can match a "
-         "version filter; a product filter is refused (product_unsupported); the verdict reads partial "
-         "when any mount, directory or name was not searched"},
+         "version filter asks; an ELF matches a version filter only through a versioned SONAME (a numeric "
+         "tail), and a PE's file version is read on every OS; a product filter is refused "
+         "(product_unsupported); the verdict reads partial when any mount, directory or name was not "
+         "searched"},
         /* .macos_leg   = */
         {YUZU_SUPPORT_CONSTRAINED, 1,
          "resumable sorted depth-first search of the requested root, one slice per call, through no-follow "
@@ -111,9 +112,10 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "placeholder and offline files and folders are never opened, except that each folder of the "
          "operator-named root's own path is opened (never listed) before any listing decision (tracked in "
          "#8755); file ids are reported on NTFS only; a folder the agent's token is refused is a gap; with "
-         "a filter, a link or other reparse-point file and a placeholder or offline file are never opened for "
-         "data and are a version_unreadable gap; the product filter matches the PE ProductName; the search takes no extra "
-         "privilege; the verdict reads partial when any volume, directory or name was not searched"},
+         "a filter, a link or other reparse-point file and a placeholder or offline file are never opened "
+         "for data and are a version_unreadable gap; the product filter matches the PE ProductName; the "
+         "search takes no extra privilege; the verdict reads partial when any volume, directory or name was "
+         "not searched"},
     },
 };
 

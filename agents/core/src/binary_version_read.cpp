@@ -16,6 +16,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -62,11 +63,13 @@ constexpr std::size_t kMaxComponents = 128;
 }
 
 /// What the worker thread sets up before it opens anything, and keeps for the whole read. Linux's idle I/O
-/// class dies with the thread; its capability is not held here, it is raised around the opens only (open_posix).
+/// class dies with the thread; its capability bit is dropped from the effective set here (whatever the caller's
+/// thread held, so no byte is read or parsed with it) and raised around the opens only (open_posix).
 class ReaderEnvironment {
 public:
     ReaderEnvironment() noexcept {
 #if defined(__linux__)
+        (void)yuzu::shared::thread_caps::drop_effective(yuzu::shared::thread_caps::kCapDacReadSearch);
         // IOPRIO_WHO_PROCESS with who 0 is the calling thread; class IDLE (3) in the class bits.
         (void)::syscall(SYS_ioprio_set, 1, 0, 3 << 13);
 #elif defined(__APPLE__)
@@ -205,8 +208,11 @@ struct Opened {
     struct stat before {};
     if (::fstat(fd, &before) != 0)
         return outcome_only(bv::Outcome::unreadable);
-    // An expected value of 0 is "unknown" (the listing could not say): only a known one is compared.
-    if ((req.expected_dev != 0 && static_cast<std::uint64_t>(before.st_dev) != req.expected_dev) ||
+    // An expected value of 0 is "unknown" (the listing could not say): only a known one is compared. The device
+    // is widened the way the listing widens it (macOS's dev_t is signed: never sign-extended).
+    const auto device = static_cast<std::uint64_t>(
+        static_cast<std::make_unsigned_t<decltype(before.st_dev)>>(before.st_dev));
+    if ((req.expected_dev != 0 && device != req.expected_dev) ||
         (req.expected_id != 0 && static_cast<std::uint64_t>(before.st_ino) != req.expected_id))
         return outcome_only(bv::Outcome::changed);
 

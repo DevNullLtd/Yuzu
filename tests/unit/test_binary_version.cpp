@@ -284,6 +284,31 @@ TEST_CASE("binary_version: a source that fails, throws or runs out of reads is n
     CHECK(spent.version.empty());
 }
 
+// A Source over `bytes` that counts its reads in `calls`. From read number `after` + 1 on it answers as `later`
+// says: the same bytes, the same bytes with the first byte of each non-empty range flipped, or nullopt.
+enum class Later { same, flip, fail };
+
+bh::Source counting(const std::string& bytes, int& calls, int after, Later later) {
+    return {[&bytes, &calls, after, later](std::uint64_t off, std::size_t len) -> std::optional<std::string> {
+                std::string got =
+                    off >= bytes.size() ? std::string{} : bytes.substr(static_cast<std::size_t>(off), len);
+                if (++calls <= after || later == Later::same)
+                    return got;
+                if (later == Later::fail)
+                    return std::nullopt;
+                if (!got.empty())
+                    got[0] = static_cast<char>(got[0] ^ 1);
+                return got;
+            },
+            bytes.size()};
+}
+
+int reads_of_one_parse(const std::string& bytes) {
+    int calls = 0;
+    (void)extract_binary_version(counting(bytes, calls, 0, Later::same));
+    return calls;
+}
+
 TEST_CASE("binary_version: a file that changed while it was read declares nothing (#8264)", "[binary_version]") {
     const std::string pe = bhtest::load_fixture("pe_version.bin");
     const bh::Source src = bh::span_source({reinterpret_cast<const std::byte*>(pe.data()), pe.size()});
@@ -309,4 +334,47 @@ TEST_CASE("binary_version: a file that changed while it was read declares nothin
     const auto threw = extract_if_unchanged(src, []() -> bool { throw std::runtime_error("stamp"); });
     CHECK(threw.outcome == Outcome::unreadable);
     CHECK(threw.version.empty());
+
+    // The question is asked whatever the parse said: a copy cut short fails its parse (malformed), and a file
+    // rewritten under it is `changed`, not `malformed`.
+    const std::string cut = pe.substr(0, 200);
+    const bh::Source cut_src = bh::span_source({reinterpret_cast<const std::byte*>(cut.data()), cut.size()});
+    CHECK(extract_if_unchanged(cut_src, [] { return true; }).outcome == Outcome::malformed);
+    CHECK(extract_if_unchanged(cut_src, [] { return false; }).outcome == Outcome::changed);
+}
+
+TEST_CASE("binary_version: every range the parse read is read again and must match (#8264)", "[binary_version]") {
+    const std::string pe = bhtest::load_fixture("pe_version.bin");
+    const int once = reads_of_one_parse(pe);
+    REQUIRE(once > 1);
+
+    // steady bytes: each range is read twice, and the answer is the plain parse's
+    int steady_reads = 0;
+    const auto steady = extract_if_unchanged(counting(pe, steady_reads, 0, Later::same), [] { return true; });
+    CHECK(steady_reads == 2 * once);
+    CHECK(steady.outcome == Outcome::ok);
+    CHECK(steady.version == Version{1, 2, 3, 4});
+    CHECK(steady.product_name == "Yuzu Fixture");
+
+    // bytes that differ on the second pass: nothing is declared, though the stamp question was never needed
+    int torn_reads = 0;
+    const auto torn = extract_if_unchanged(counting(pe, torn_reads, once, Later::flip), [] { return true; });
+    CHECK(torn.outcome == Outcome::changed);
+    CHECK(torn.version.empty());
+    CHECK(torn.product_name.empty());
+
+    // a second read that fails is unreadable, never "unchanged"
+    int failed_reads = 0;
+    const auto failed = extract_if_unchanged(counting(pe, failed_reads, once, Later::fail), [] { return true; });
+    CHECK(failed.outcome == Outcome::unreadable);
+    CHECK(failed.version.empty());
+
+    // the second pass runs whatever the parse said: a torn magic reads as not_binary, never a clean skip
+    const std::string text = "hello, world\n";
+    int text_reads = 0;
+    CHECK(extract_if_unchanged(counting(text, text_reads, reads_of_one_parse(text), Later::flip), [] { return true; })
+              .outcome == Outcome::changed);
+    int text_steady = 0;
+    CHECK(extract_if_unchanged(counting(text, text_steady, 0, Later::same), [] { return true; }).outcome ==
+          Outcome::not_binary);
 }

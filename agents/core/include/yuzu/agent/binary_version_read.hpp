@@ -19,19 +19,24 @@
  * not_binary, is never a file that declares nothing.
  *
  * THE WORKER'S THREAD ENVIRONMENT. The worker is a NEW thread and has none of the search worker's per-thread
- * state, so it sets its own for the life of the read: Linux, the idle I/O class and CAP_DAC_READ_SEARCH raised
- * around the opens ONLY (the search worker drops the effective bit and a thread it starts inherits the dropped
- * set) and dropped before a byte is read or parsed; macOS, dataless materialisation off and the throttled disk class; Windows,
- * hard-error dialogs off, background mode and the exposed cloud-files view (without which the worker's handles
- * hide the recall and offline bits it must refuse on).
+ * state, so it sets its own for the life of the read. Linux: the idle I/O class, and CAP_DAC_READ_SEARCH
+ * dropped from the effective set at the start (a thread inherits its creator's sets) and raised around the
+ * opens ONLY, so no byte is read or parsed with it. macOS: dataless materialisation off and the throttled
+ * disk class. Windows: hard-error dialogs off, background mode and the exposed cloud-files view (without
+ * which the worker's handles hide the recall and offline bits it must refuse on).
  *
  * THE OPEN. POSIX: from "/", one no-follow directory open per component, then the leaf, O_NONBLOCK, regular
  * files only. Windows: the volume root, then each directory parent-handle-relative with the populated-cloud
  * policy and no recall or offline bit; the leaf is first opened with NO data right (open_file_attributes_at) and
  * judged from that handle (a reparse point, a recall or offline attribute and an unexpected identity are refused
  * before any data-right open exists); only then the one data open (open_file_read_at), whose handle must show
- * the same identity and clean attributes before its first read. After the parse the size and time are read
- * again and a difference is `changed`.
+ * the same identity and clean attributes before its first read.
+ *
+ * THE TORN-READ CHECK (#8264). A file can be rewritten in place while it is read, and its size and time do
+ * not always show it. After the parse every range it read is read a second time and compared byte for byte (a
+ * difference is `changed`, a second read that fails is `unreadable`), then the size and time are read again
+ * (a difference is `changed`). Limit: two identical reads show the bytes stood together at one instant; a
+ * file caught half-way through an in-place rewrite is reported as it stood, and the next search corrects it.
  */
 
 #include <chrono>
