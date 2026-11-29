@@ -12,9 +12,11 @@
 #include <yuzu/install_row_attributes.hpp>
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <string>
@@ -716,6 +718,190 @@ installed_software_actions() {
     return out;
 }
 
+namespace {
+
+// The component facet's one dispatch and its kind table (the `kinds` words, and the status-row
+// action and switch suffix of each).
+constexpr std::string_view kComponentPlugin = "component_inventory";
+constexpr std::string_view kComponentSweep = "sweep";
+// The hard stop of the sync thread for a sweep whose own budget is 45 s (ADR-0028).
+constexpr std::chrono::seconds kComponentLimit{60};
+struct ComponentKind {
+    std::string_view kind;
+    std::string_view action;
+};
+constexpr ComponentKind kComponentKinds[] = {
+    {"java", "scan"}, {"python", "python"}, {"node", "node"}, {"native", "native"}};
+static_assert(std::size(kComponentKinds) == kComponentKindCount);
+
+// A size or mtime: digits only, else 0 (`-` and a negative number included).
+std::int64_t component_count(std::string_view t) {
+    std::int64_t v = 0;
+    const auto [end, ec] = std::from_chars(t.data(), t.data() + t.size(), v);
+    return ec == std::errc{} && end == t.data() + t.size() && v > 0 ? v : 0;
+}
+
+} // namespace
+
+std::tuple<std::string_view, std::string_view, std::chrono::seconds> component_inventory_dispatch() {
+    return {kComponentPlugin, kComponentSweep, kComponentLimit};
+}
+
+std::vector<std::pair<std::string_view, std::string_view>> component_inventory_kinds() {
+    std::vector<std::pair<std::string_view, std::string_view>> out;
+    for (const auto& k : kComponentKinds)
+        out.emplace_back(k.kind, k.action);
+    return out;
+}
+
+ComponentSweepRead parse_component_sweep_output(const std::string& captured,
+                                                const ComponentKindSet& requested) {
+    ComponentSweepRead read;
+    const auto note = [](ComponentStatusRead& into, const yuzu::shared::StatusRow& row) {
+        if (into.found++ == 0) {
+            into.level = row.level;
+            into.tokens = row.tokens;
+        }
+    };
+    std::size_t kept = 0;
+    for_each_line(captured, [&](std::string_view line) {
+        // Ten, not nine: split_tokens drops what is past the max, so a ten-token row would
+        // otherwise pass as nine.
+        const auto tok = split_tokens(line, 10, /*escaped=*/true);
+        if (const auto s = yuzu::shared::parse_status_row(tok, kComponentSweep)) {
+            note(read.sweep, *s);
+            return true;
+        }
+        for (std::size_t i = 0; i < kComponentKindCount; ++i) {
+            if (const auto s = yuzu::shared::parse_status_row(tok, kComponentKinds[i].action)) {
+                note(read.kinds[i].status, *s);
+                return true;
+            }
+        }
+        if (tok[0] != "comp")
+            return true;
+        std::optional<std::size_t> kind;
+        for (std::size_t i = 0; tok.size() > 1 && i < kComponentKindCount; ++i)
+            if (tok[1] == kComponentKinds[i].kind)
+                kind = i;
+        if (kind && requested[*kind] && tok.size() == 9 && !tok[2].empty()) {
+            const auto text = [&tok](std::size_t i) { return unescape_pipes(tok[i]); };
+            SwComponent c;
+            c.kind = std::string(tok[1]);
+            c.name = text(2);
+            c.version = text(3);
+            c.version_source = text(4);
+            c.path = text(5);
+            c.size = component_count(tok[6]);
+            c.mtime = component_count(tok[7]);
+            c.anchor_app = text(8);
+            read.kinds[*kind].rows.push_back(std::move(c));
+            return ++kept <= kV3MaxComponents; // one past the cap is enough for the planner to cut
+        }
+        if (kind && requested[*kind]) {
+            ++read.kinds[*kind].dropped;
+        } else {
+            for (std::size_t i = 0; i < kComponentKindCount; ++i)
+                read.kinds[i].dropped += requested[i];
+        }
+        return true;
+    });
+    return read;
+}
+
+ComponentAnswer compose_component_answer(ComponentSweepRead read, const ComponentKindSet& requested,
+                                         bool limited) {
+    ComponentAnswer a;
+    a.status = AdaptedRows::Status::ok;
+    const auto mark = [&a](std::string_view kind, std::string_view what) {
+        if (!a.token.empty())
+            a.token += ',';
+        a.token += kind;
+        a.token += what;
+    };
+    for (std::size_t i = 0; i < kComponentKindCount; ++i) {
+        ComponentKindRead& k = read.kinds[i];
+        const std::string_view kind = kComponentKinds[i].kind;
+        if (!requested[i]) {
+            mark(kind, "=off");
+        } else if (k.status.level == yuzu::shared::StatusLevel::unsupported) {
+            mark(kind, "=na");
+        } else {
+            std::ranges::move(k.rows, std::back_inserter(a.rows));
+            if (k.status.level != yuzu::shared::StatusLevel::supported || k.dropped != 0)
+                mark(kind, "=part");
+        }
+    }
+    if (limited) {
+        if (!a.token.empty())
+            a.token += ',';
+        a.token += "lim=1";
+    }
+    return a;
+}
+
+ComponentAnswer classify_component_sweep(const LocalDispatcher::Result& call,
+                                         const ComponentKindSet& requested) {
+    using Status = AdaptedRows::Status;
+    using Level = yuzu::shared::StatusLevel;
+    const auto status_only = [](Status s, std::string token) {
+        ComponentAnswer a;
+        a.status = s;
+        a.token = std::move(token);
+        return a;
+    };
+    if (call.rc != 0)
+        return status_only(Status::constrained, "rc=" + std::to_string(call.rc));
+    if (call.truncated)
+        return status_only(Status::constrained, "truncated");
+
+    ComponentSweepRead read = parse_component_sweep_output(call.captured, requested);
+    const auto unreadable = [](const ComponentStatusRead& s) { return s.found != 1 || !s.level; };
+    bool malformed = unreadable(read.sweep) || read.sweep.level == Level::unsupported;
+    for (std::size_t i = 0; i < kComponentKindCount; ++i)
+        malformed = malformed || (requested[i] ? unreadable(read.kinds[i].status)
+                                               : read.kinds[i].status.found != 0);
+    if (malformed)
+        return status_only(Status::constrained, "malformed");
+
+    // The sweep row is constrained for a shared budget (rows kept, `lim=1`) or for another cause
+    // (the unreadable mount table: nothing was walked), which keeps what the server holds.
+    const bool sweep_constrained = read.sweep.level == Level::constrained;
+    bool limited = false;
+    if (sweep_constrained) {
+        const std::string_view tokens = read.sweep.tokens;
+        const std::string_view cause = tokens.substr(tokens.rfind(':') + 1); // npos + 1 == 0
+        limited = cause == kComponentBudgetTime || cause == kComponentBudgetEntries;
+        if (!limited)
+            return status_only(Status::constrained,
+                               cause.empty() || cause == "-" ? "constrained" : std::string(cause));
+    }
+
+    bool any_leg = false;
+    bool any_constrained = sweep_constrained;
+    for (std::size_t i = 0; i < kComponentKindCount; ++i) {
+        if (!requested[i])
+            continue;
+        any_leg = any_leg || read.kinds[i].status.level != Level::unsupported;
+        any_constrained = any_constrained || read.kinds[i].status.level == Level::constrained;
+    }
+    if (!any_leg) // the typed result (UNAVAILABLE, UNKNOWN) is not a failure and is not read
+        return status_only(Status::unsupported, "unsupported");
+
+    if (call.result_completeness == YUZU_RESULT_COMPLETENESS_UNKNOWN) {
+        // Believed at neither level: a constrained component kind sends rows, so an answer that
+        // declares nothing is not taken as the walk's.
+        ComponentAnswer a = status_only(Status::constrained, "unknown");
+        a.completeness_unknown = true;
+        return a;
+    }
+    const bool typed_full = call.result_status == YUZU_RESULT_STATUS_OK &&
+                            call.result_completeness == YUZU_RESULT_COMPLETENESS_FULL;
+    if (typed_full == any_constrained) // the status rows and the typed result disagree
+        return status_only(Status::constrained, "malformed");
+    return compose_component_answer(std::move(read), requested, limited);
+}
+
 void vendor_or_origin(SwEntry& e) {
     if (e.publisher.empty())
         e.publisher =
@@ -773,13 +959,6 @@ bool drain_collector_workers(const CollectorWorkers& workers, std::chrono::milli
 
 namespace {
 
-// Per-call capture cap: the 13-field rows (~200 B each raw) would saturate the shared 2 MiB
-// default around ~14k packages, turning a dense host into a permanently oversize facet. 3.5 MiB
-// re-aligns the capture ceiling with the 3 MiB blob cap (a ~17k-row facet is ~3 MiB; raw rows
-// are larger than their canonical form). The shared default stays 2 MiB. A facet whose rows
-// fill this is `truncated`, and one whose FULL section would exceed the blob is `oversize`.
-constexpr std::size_t kInventoryCaptureCap = 3'670'016; // 3.5 MiB
-
 // One facet's answer for one pass: either rows (status full) or the reason it has none.
 struct Collected {
     V3Status status{V3Status::not_collected};
@@ -818,6 +997,68 @@ struct FacetState {
     std::chrono::steady_clock::time_point cache_at{};
 };
 
+// The component facet's answer for one pass: rows (status `full`) or the reason it has none. Its
+// own type because Collected's rows are SwEntry.
+struct ComponentCollected {
+    V3Status status{V3Status::not_collected};
+    std::string token;
+    std::vector<SwComponent> rows;
+    std::int64_t duration_ms{0};
+    std::int64_t bytes_read{0};
+};
+
+// The stored token is `k:<token>` while the server is known to hold it.
+constexpr std::string_view kTokenKnownMark = "k:";
+
+// The component facet: a FacetState of its own (held outside CollectorState::facets, which is
+// parallel to kInventoryActions) plus what only it has.
+struct ComponentFacet {
+    FacetState f;
+    std::string token_key;
+    // The token the server is KNOWN to hold, mirrored in the KV as `k:<token>`; nullopt = not known
+    // (the planner then never answers `unchanged`). token_stored is the value in the KV.
+    std::optional<std::string> token_known;
+    std::string token_stored;
+    std::string pending_token; // the token of the row-bearing section this collect put in the blob
+    std::optional<ComponentCollected> cache;
+    std::chrono::steady_clock::time_point cache_at{};
+    ComponentKindSet cache_kinds{};
+    ComponentCollected transient; // the answer of a pass that is not cached (switched off, timeout)
+    bool held{false};             // the first-cycle hold was applied and not yet released (logging)
+};
+
+// One bounded single-flight call as it ended; what that means for a section is the caller's.
+struct RawCall {
+    enum class Outcome { not_loaded, busy, rejected, timed_out, completed };
+    Outcome outcome{Outcome::not_loaded};
+    LocalDispatcher::Result result; // completed only
+    std::int64_t duration_ms{0};    // real-clock telemetry, as for a table row
+};
+
+// A call that ended without an answer is a status-only section: its status and token.
+template <class Answer> bool ended_without_answer(const RawCall& call, Answer& a) {
+    switch (call.outcome) {
+    case RawCall::Outcome::not_loaded:
+        a.token = "not_loaded";
+        return true;
+    case RawCall::Outcome::busy:
+        a.status = V3Status::timeout;
+        a.token = "busy";
+        return true;
+    case RawCall::Outcome::rejected:
+        a.status = V3Status::timeout;
+        a.token = "rejected";
+        return true;
+    case RawCall::Outcome::timed_out:
+        a.status = V3Status::timeout;
+        a.token = "timeout";
+        return true;
+    case RawCall::Outcome::completed:
+        break;
+    }
+    return false;
+}
+
 struct CollectorState {
     SyncPluginMap plugins;
     SyncScheduler::KvGetFn kv_get;
@@ -828,6 +1069,7 @@ struct CollectorState {
     std::chrono::milliseconds time_limit_override{0};
     CollectorRunner runner;
     std::vector<FacetState> facets; // parallel to kInventoryActions
+    ComponentFacet component;       // NOT in `facets`: collect() indexes kInventoryActions by it
     // Answers that declared no completeness (UNKNOWN), counted over the agent's life and
     // published as the heartbeat tag yuzu.sync.installed_software.completeness_unknown_total.
     std::string unknown_total_key;
@@ -836,11 +1078,18 @@ struct CollectorState {
     bool emitted{false}; // the last collect() put at least one section in the blob
     bool more{false};    // ...and left a row-bearing section for the next one
 
+    // The table's facets, then the component facet.
+    template <class Fn> void for_each_facet(Fn&& fn) {
+        for (auto& f : facets)
+            fn(f);
+        fn(component.f);
+    }
+
     void ensure_loaded() {
         if (loaded)
             return;
         loaded = true;
-        for (auto& f : facets) {
+        for_each_facet([this](FacetState& f) {
             const std::string v = kv_get(f.acked_key);
             f.acked = acked_decode(v);
             if (!v.empty() && !f.acked)
@@ -849,7 +1098,12 @@ struct CollectorState {
                              f.source);
             f.need_full_persisted = kv_get(f.need_full_key) == "1";
             f.need_full = f.need_full_persisted;
-        }
+        });
+        // Only a value with the `k:` mark is a token the server is known to hold; an absent, empty
+        // or unmarked one reads as not known.
+        component.token_stored = kv_get(component.token_key);
+        if (component.token_stored.starts_with(kTokenKnownMark))
+            component.token_known = component.token_stored.substr(kTokenKnownMark.size());
         unknown_total = std::strtoull(kv_get(unknown_total_key).c_str(), nullptr, 10);
     }
 
@@ -861,30 +1115,33 @@ struct CollectorState {
         }
     }
 
-    // Dispatch one action under its time limit and turn the answer into a Collected.
-    Collected dispatch(std::size_t i) {
-        const InventoryAction& row = kInventoryActions[i];
-        const std::string& source = facets[i].source;
-        Collected c;
-        const auto it = plugins.find(row.plugin);
+    // The bounded single-flight call every dispatch goes through: plugin lookup, the plugin's
+    // admission, the detached worker under `time_limit` (the test override replaces it), the
+    // duration. It logs as it always has and returns the raw outcome. `params` are copied into the
+    // worker's closure, which owns the key and value storage the dispatcher's C-string pairs point
+    // into.
+    RawCall call_plugin(std::string_view plugin, std::string_view action,
+                        std::vector<std::pair<std::string, std::string>> params,
+                        std::chrono::seconds time_limit) {
+        RawCall out;
+        const std::string source = std::string(plugin) + '.' + std::string(action);
+        const auto it = plugins.find(plugin);
         if (it == plugins.end() || it->second == nullptr) {
-            spdlog::warn("sync: {} plugin not loaded — {} is reported not_collected", row.plugin,
+            spdlog::warn("sync: {} plugin not loaded — {} is reported not_collected", plugin,
                          source);
-            c.token = "not_loaded";
-            return c;
+            return out;
         }
         // Single-flight per PLUGIN, not per action: a worker of ANY action of this plugin that
         // outlived its time limit is still inside it, and a plugin is one shared object with
         // shared state. A second dispatch, of the same action or a sibling, would pile another
         // thread into the same wedged plugin. Every facet of a busy plugin reports `busy`.
-        CollectorWorkers::Ticket ticket = CollectorWorkers::admit(workers, row.plugin);
+        CollectorWorkers::Ticket ticket = CollectorWorkers::admit(workers, plugin);
         if (!ticket) {
             spdlog::warn("sync: plugin {} still has a worker running from an earlier pass — {} is "
                          "reported timeout:busy",
-                         row.plugin, source);
-            c.status = V3Status::timeout;
-            c.token = "busy";
-            return c;
+                         plugin, source);
+            out.outcome = RawCall::Outcome::busy;
+            return out;
         }
         const auto t0 = std::chrono::steady_clock::now();
         // The dispatcher is built INSIDE the worker, and the plugin's single-flight ticket rides
@@ -895,11 +1152,16 @@ struct CollectorState {
         // on which the caller has to clear it by hand.
         using Result = LocalDispatcher::Result;
         std::function<Result()> fn = [ticket = std::move(ticket), desc = it->second,
-                                      action = std::string(row.action)]() mutable -> Result {
+                                      action = std::string(action),
+                                      params = std::move(params)]() mutable -> Result {
             const CollectorWorkers::Ticket in_flight = std::move(ticket);
             try {
+                std::vector<YuzuParam> pairs;
+                pairs.reserve(params.size());
+                for (const auto& [k, v] : params)
+                    pairs.push_back({k.c_str(), v.c_str()});
                 LocalDispatcher d;
-                return d.run(desc, action, {}, kInventoryCaptureCap);
+                return d.run(desc, action, pairs, kInventoryCaptureCap);
             } catch (...) {
                 Result failed_run;
                 failed_run.rc = -1;
@@ -908,29 +1170,41 @@ struct CollectorState {
         };
         const auto limit = time_limit_override.count() > 0
                                ? time_limit_override
-                               : std::chrono::duration_cast<std::chrono::milliseconds>(row.time_limit);
+                               : std::chrono::duration_cast<std::chrono::milliseconds>(time_limit);
         auto call = runner ? runner(limit, std::move(fn))
                            : yuzu::shared::bounded_call_ex(limit, std::move(fn));
-        c.duration_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                            std::chrono::steady_clock::now() - t0)
-                            .count();
+        out.duration_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now() - t0)
+                              .count();
         if (call.status == yuzu::shared::BoundedCallStatus::Rejected) {
             spdlog::warn("sync: {} could not start a worker (outstanding-call ceiling or thread "
                          "creation) — reported timeout:rejected",
                          source);
-            c.status = V3Status::timeout;
-            c.token = "rejected";
-            return c;
+            out.outcome = RawCall::Outcome::rejected;
+            return out;
         }
         if (call.status == yuzu::shared::BoundedCallStatus::TimedOut) {
             spdlog::warn("sync: {} did not return within {} ms — reported timeout; the worker is "
                          "left to finish",
                          source, limit.count());
-            c.status = V3Status::timeout;
-            c.token = "timeout";
-            return c;
+            out.outcome = RawCall::Outcome::timed_out;
+            return out;
         }
-        const LocalDispatcher::Result& r = *call.value;
+        out.outcome = RawCall::Outcome::completed;
+        out.result = std::move(*call.value);
+        return out;
+    }
+
+    // Dispatch one action under its time limit and turn the answer into a Collected.
+    Collected dispatch(std::size_t i) {
+        const InventoryAction& row = kInventoryActions[i];
+        const std::string& source = facets[i].source;
+        Collected c;
+        const RawCall call = call_plugin(row.plugin, row.action, {}, row.time_limit);
+        c.duration_ms = call.duration_ms;
+        if (ended_without_answer(call, c))
+            return c;
+        const LocalDispatcher::Result& r = call.result;
         c.bytes_read = static_cast<std::int64_t>(r.captured.size());
         if (r.rc != 0 || r.truncated) {
             // A truncated capture would be a partial roster and a hash that flip-flops: report it,
@@ -1007,6 +1281,177 @@ struct CollectorState {
         c.rows = std::move(rows.entries);
         return c;
     }
+
+    // ── the component facet ──
+
+    // THE FIRST-CYCLE HOLD: a newly enrolled agent holds no settings document, so every switch reads
+    // as on until its first heartbeat, and its first collection could walk native libraries where
+    // `native` is off. No component dispatch until some installed-software section of this agent
+    // has been acknowledged: a facet's acked set (persisted: an upgraded or restarted agent is not
+    // held) or, in this process, an acknowledged status-only section. Both are set only by on_ack.
+    [[nodiscard]] bool awaiting_acknowledgement() const {
+        const auto acknowledged = [](const FacetState& f) { return f.acked || f.last_status; };
+        return !std::ranges::any_of(facets, acknowledged) && !acknowledged(component.f);
+    }
+
+    // One dispatch of `sweep` for the requested kinds, classified.
+    ComponentCollected dispatch_components(const ComponentKindSet& requested) {
+        ComponentCollected c;
+        std::string kinds;
+        for (std::size_t i = 0; i < kComponentKindCount; ++i) {
+            if (!requested[i])
+                continue;
+            if (!kinds.empty())
+                kinds += ',';
+            kinds += kComponentKinds[i].kind;
+        }
+        std::vector<std::pair<std::string, std::string>> params;
+        params.emplace_back("kinds", std::move(kinds));
+        const RawCall call = call_plugin(kComponentPlugin, kComponentSweep, std::move(params),
+                                         kComponentLimit);
+        c.duration_ms = call.duration_ms;
+        if (ended_without_answer(call, c))
+            return c;
+        c.bytes_read = static_cast<std::int64_t>(call.result.captured.size());
+        ComponentAnswer a = classify_component_sweep(call.result, requested);
+        c.token = std::move(a.token);
+        switch (a.status) {
+        case AdaptedRows::Status::ok:
+            c.status = V3Status::full;
+            c.rows = std::move(a.rows);
+            break;
+        case AdaptedRows::Status::unsupported:
+            spdlog::debug("sync: component_inventory unsupported on this OS — reported not_collected");
+            break;
+        default:
+            spdlog::warn("sync: component_inventory.sweep reported constrained ({}) — its stored "
+                         "rows are kept and read as unconfirmed",
+                         c.token);
+            c.status = V3Status::constrained;
+            break;
+        }
+        if (a.completeness_unknown) {
+            kv_set(unknown_total_key, std::to_string(++unknown_total));
+            spdlog::warn("sync: component_inventory.sweep declared no result completeness — never "
+                         "read as full");
+        }
+        return c;
+    }
+
+    // The facet's answer for this pass, in this order: the plugin-wide switch, every kind off, the
+    // cooldown cache, the first-cycle hold, the dispatch. A pass inside the cooldown rebuilds from
+    // the answer already collected; a timeout is never cached, and the cache is dropped when the
+    // set of enabled kinds changes (a settings document arriving is what the hold waits for).
+    const ComponentCollected& component_answer(std::chrono::steady_clock::time_point now) {
+        ComponentFacet& k = component;
+        ComponentKindSet requested{};
+        for (std::size_t i = 0; i < kComponentKindCount; ++i)
+            requested[i] = !enabled || enabled->enabled("component_inventory_" +
+                                                       std::string(kComponentKinds[i].action));
+        if ((enabled && !enabled->enabled(kComponentPlugin)) ||
+            std::ranges::none_of(requested, std::identity{})) {
+            // Nothing is dispatched or cached: a switch back on collects afresh.
+            k.cache.reset();
+            k.transient = {};
+            k.transient.status = V3Status::disabled;
+            k.transient.token = "switched_off";
+            return k.transient;
+        }
+        if (k.cache && k.cache_kinds == requested && now - k.cache_at < kPassCooldown)
+            return *k.cache;
+        k.cache.reset();
+        ComponentCollected c;
+        if (awaiting_acknowledgement()) {
+            if (!std::exchange(k.held, true))
+                spdlog::info("sync: component_inventory is held until an installed-software section "
+                             "is acknowledged — reported not_collected:awaiting_settings");
+            c.token = "awaiting_settings";
+        } else {
+            if (std::exchange(k.held, false))
+                spdlog::info("sync: component_inventory hold released — an installed-software "
+                             "section was acknowledged");
+            c = dispatch_components(requested);
+        }
+        if (c.status == V3Status::timeout) {
+            k.transient = std::move(c);
+            return k.transient;
+        }
+        k.cache = std::move(c);
+        k.cache_at = now;
+        k.cache_kinds = requested;
+        return *k.cache;
+    }
+
+    // The component section for this pass: the planner's, with the token the server is known to
+    // hold, or a status-only one.
+    SectionPlan plan_component_facet(std::chrono::steady_clock::time_point now) {
+        FacetState& f = component.f;
+        // As for a table row: a section sent and never acknowledged proves nothing about the server.
+        if (f.pending_rows || f.pending_status)
+            f.last_status.reset();
+        f.pending_rows = false;
+        f.pending_status.reset();
+        f.pending = AckedSet{};
+        const ComponentCollected& c = component_answer(now);
+        SectionPlan plan;
+        if (c.status == V3Status::full) {
+            ComponentPlan cp = plan_component_section(c.rows, f.acked, f.need_full, c.token,
+                                                      component.token_known);
+            if (cp.path_refused != 0)
+                spdlog::info("sync: component_inventory dropped {} row(s) whose path is outside a "
+                             "machine root",
+                             cp.path_refused);
+            if (cp.duplicate_path != 0)
+                spdlog::info("sync: component_inventory dropped {} row(s) with a repeated kind and "
+                             "path",
+                             cp.duplicate_path);
+            plan = std::move(cp.plan);
+        } else {
+            plan = status_section(f.source, c.status, c.token);
+            if (f.last_status && *f.last_status == FacetState::StatusKey{plan.status, plan.token})
+                plan.unchanged = true;
+        }
+        plan.duration_ms = c.duration_ms;
+        plan.bytes_read = c.bytes_read;
+        return plan;
+    }
+
+    // A row-bearing component section is in the blob. What the server holds stops being KNOWN to be
+    // the stored token as the section leaves (it may be applied and its acknowledgement lost, and
+    // neither hash covers the token): erased here, rewritten by the acknowledgement. One write per
+    // token change, none on a quiet host.
+    void token_leaves_with(const SectionPlan& plan) {
+        ComponentFacet& k = component;
+        k.pending_token = plan.token;
+        if (k.token_known && *k.token_known == plan.token)
+            return;
+        k.token_known.reset();
+        if (k.token_stored.starts_with(kTokenKnownMark)) {
+            kv_set(k.token_key, std::string{});
+            k.token_stored.clear();
+        }
+    }
+
+    // The acknowledgement of the component section: after a row-bearing one the token is known again
+    // (the acked set was written first); after a status-only one the rows are cleared and so is the
+    // token, so the next row-bearing section is a full.
+    void token_acknowledged(bool row_bearing) {
+        ComponentFacet& k = component;
+        if (row_bearing) {
+            const std::string stored = std::string(kTokenKnownMark) + k.pending_token;
+            if (k.token_stored != stored) {
+                kv_set(k.token_key, stored);
+                k.token_stored = stored;
+            }
+            k.token_known = k.pending_token;
+        } else {
+            k.token_known.reset();
+            if (!k.token_stored.empty()) {
+                kv_set(k.token_key, std::string{});
+                k.token_stored.clear();
+            }
+        }
+    }
 };
 
 } // namespace
@@ -1041,22 +1486,27 @@ SyncSource make_installed_software_source(SyncPluginMap plugins, SyncScheduler::
     st->runner = std::move(tuning.runner);
     st->unknown_total_key =
         SyncScheduler::kv_key("installed_software", kCompletenessUnknownTotalKey);
-    for (const auto& row : kInventoryActions) {
+    const auto make_facet = [](std::string source) {
         FacetState f;
-        f.source = std::string(row.plugin) + '.' + std::string(row.action);
+        f.source = std::move(source);
         f.acked_key = SyncScheduler::kv_key("installed_software", (f.source + ".acked").c_str());
         f.need_full_key =
             SyncScheduler::kv_key("installed_software", (f.source + ".need_full").c_str());
-        st->facets.push_back(std::move(f));
-    }
+        return f;
+    };
+    for (const auto& row : kInventoryActions)
+        st->facets.push_back(make_facet(std::string(row.plugin) + '.' + std::string(row.action)));
+    st->component.f = make_facet(std::string(kComponentPlugin));
+    st->component.token_key = SyncScheduler::kv_key(
+        "installed_software", (st->component.f.source + ".token").c_str());
 
     src.on_force_full = [st] {
         st->ensure_loaded();
-        for (auto& f : st->facets) {
+        st->for_each_facet([](FacetState& f) {
             f.need_full = true;    // this send is full for every facet; nothing to persist
             f.last_status.reset(); // ...and carries every status-only section again, so a forced
                                    // blob is never header-only (the server refuses one)
-        }
+        });
     };
 
     src.wants_blob = [st] { return st->emitted; };
@@ -1076,7 +1526,9 @@ SyncSource make_installed_software_source(SyncPluginMap plugins, SyncScheduler::
                      t[kName.size()] == ':') // the hook is public: a foreign token names no facet
                 nacked.insert(t.substr(kName.size() + 1));
         }
-        for (auto& f : st->facets) {
+        enum class Committed { nothing, rows, status };
+        const auto settle = [&](FacetState& f) {
+            Committed committed = Committed::nothing;
             const bool facet_nacked = whole || nacked.contains(f.source);
             if (facet_nacked) {
                 // Nothing of this facet is committed: it is resent in full. A whole-source nack
@@ -1088,6 +1540,7 @@ SyncSource make_installed_software_source(SyncPluginMap plugins, SyncScheduler::
                 st->kv_set(f.acked_key, acked_encode(*f.acked)); // ONE value: hash and set together
                 st->set_need_full(f, false);
                 f.last_status.reset();
+                committed = Committed::rows;
             } else if (f.pending_status) {
                 // The server refuses a delta over any facet whose stored status is not full or
                 // delta, so after a status-only section the next row-bearing one must be full.
@@ -1095,18 +1548,25 @@ SyncSource make_installed_software_source(SyncPluginMap plugins, SyncScheduler::
                 st->kv_set(f.acked_key, std::string{});
                 st->set_need_full(f, false);
                 f.last_status = f.pending_status;
+                committed = Committed::status;
             }
             f.pending_rows = false;
             f.pending_status.reset();
             f.pending = AckedSet{};
-        }
+            return committed;
+        };
+        for (auto& f : st->facets)
+            settle(f);
+        // The component facet's token follows its acked set.
+        if (const auto committed = settle(st->component.f); committed != Committed::nothing)
+            st->token_acknowledged(committed == Committed::rows);
     };
 
     src.collect = [st]() -> std::optional<std::pair<std::string, std::string>> {
         st->ensure_loaded();
         const auto now = st->clock();
         std::vector<SectionPlan> plans;
-        plans.reserve(st->facets.size());
+        plans.reserve(st->facets.size() + 1);
         for (std::size_t i = 0; i < st->facets.size(); ++i) {
             FacetState& f = st->facets[i];
             // A section sent and never acknowledged (the response was lost) leaves the server's
@@ -1154,26 +1614,34 @@ SyncSource make_installed_software_source(SyncPluginMap plugins, SyncScheduler::
             plan.bytes_read = c->bytes_read;
             plans.push_back(std::move(plan));
         }
+        // LAST: after every table row, so the first-cycle hold reads the state they have just settled.
+        plans.push_back(st->plan_component_facet(now));
         V3Blob out = write_v3_blob(plans);
         st->emitted = !out.sent.empty();
         st->more = !out.deferred.empty();
         std::vector<std::pair<std::string, std::string>> held;
-        for (std::size_t i = 0; i < st->facets.size(); ++i) {
-            FacetState& f = st->facets[i];
-            const SectionPlan& plan = plans[i];
+        // Records what this call put in the blob for `f`; true when it was a row-bearing section.
+        const auto record = [&](FacetState& f, const SectionPlan& plan) {
             const bool sent =
                 std::find(out.sent.begin(), out.sent.end(), plan.facet) != out.sent.end();
             if (sent && v3_status_carries_rows(plan.status)) {
                 f.pending_rows = true;
                 f.pending = AckedSet{plan.section_hash, plan.row_hashes};
                 held.emplace_back(f.source, plan.section_hash);
-            } else if (sent) {
+                return true;
+            }
+            if (sent) {
                 // held no longer: the server drops it from its report hash
                 f.pending_status = FacetState::StatusKey{plan.status, plan.token};
             } else if (f.acked) {
                 held.emplace_back(f.source, f.acked->section_hash); // unchanged or deferred
             }
-        }
+            return false;
+        };
+        for (std::size_t i = 0; i < st->facets.size(); ++i)
+            record(st->facets[i], plans[i]);
+        if (record(st->component.f, plans.back()))
+            st->token_leaves_with(plans.back());
         std::string hash = v3_report_hash(std::move(held));
         return std::make_pair(std::move(out.blob), std::move(hash));
     };
