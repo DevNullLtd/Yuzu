@@ -551,7 +551,7 @@ int main(int argc, char* argv[]) {
                    "Windows only (accepted and ignored elsewhere): how often, in seconds, the "
                    "File spark re-opens each idle watched directory by path to confirm it is "
                    "still the directory the watch follows (otherwise a directory renamed, "
-                   "moved or replaced stays healthy and silent). Default 5. 0 = OFF: no "
+                   "moved or replaced stays healthy with no fault reported). Default 5. 0 = OFF: no "
                    "verification of any kind, so a renamed, moved or replaced watched "
                    "directory is not detected and a directory that cannot be verified is not "
                    "faulted; the setting covers every File watch on this agent. Each check "

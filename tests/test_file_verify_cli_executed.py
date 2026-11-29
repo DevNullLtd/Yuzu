@@ -41,7 +41,8 @@ def clean_env(extra=None):
 def probe(agent, cli=(), env=None):
     """Run the utility-mode probe; return (rc, combined output)."""
     p = subprocess.run([agent, *cli, "--verify-plugin-signature", "x"], capture_output=True,
-                       text=True, env=clean_env(env), timeout=60)
+                       text=True, encoding="utf-8", errors="replace", env=clean_env(env),
+                       timeout=60)
     return p.returncode, p.stdout + p.stderr
 
 
@@ -77,7 +78,7 @@ def boot_line(agent, tmp, cli=(), env=None, wait=8, liveness="Server address", e
     args = [agent, "--server", "127.0.0.1:1", "--no-tls", "--data-dir", str(tmp / "data"),
             "--plugin-dir", str(tmp / "plugins"), "--log-level", "info", *cli]
     p = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                         env=clean_env(env))
+                         encoding="utf-8", errors="replace", env=clean_env(env))
     lines, alive, found = [], threading.Event(), threading.Event()
 
     def reader():
@@ -158,7 +159,9 @@ def main():
             # An empty variable is "unset" (the default, ON), never 0 (OFF).
             ("env empty", [], {ENV: ""}, ["every 5000 ms"], ["every 5000 ms"]),
             # CLI11 quirks, pinned by their EFFECTIVE value so a parser upgrade that changes
-            # one turns this red. None of them lands a non-zero-looking string on OFF.
+            # one turns this red. None of them lands a non-zero-looking string on OFF. If a
+            # legitimate CLI11 upgrade breaks a row, re-measure and re-pin the row (and revisit
+            # the manual's plain-decimal-digits advice); do not weaken the test.
             ("env 0,5 (comma list reads as 5)", [], {ENV: "0,5"}, ["every 5000 ms"], ["every 5000 ms"]),
             ("env 5,0 (comma list reads as 50)", [], {ENV: "5,0"}, ["every 50000 ms"], ["every 50000 ms"]),
             ("env 010 (octal prefix reads as 8)", [], {ENV: "010"}, ["every 8000 ms"], ["every 8000 ms"]),
@@ -176,9 +179,10 @@ def main():
                     errs.append(f"boot {label}: line lacks {n!r}: {text[-300:]}")
             if label == "7" and "raised" in text:
                 errs.append(f"boot {label}: a value above the floor must not claim a raise")
-        # --spark-disable instantiates no SparkEngine, so no line is logged (the agent is
-        # proven alive by its liveness line first).
-        got = boot_line(agent, tmp, ["--spark-disable"], expect_line=False)
+        # --spark-disable instantiates no SparkEngine, so no File line is logged. The agent is
+        # proven to have made THAT decision by the line the disable branch itself logs.
+        got = boot_line(agent, tmp, ["--spark-disable"], expect_line=False,
+                        liveness="SparkEngine: disabled by --spark-disable")
         if got:
             errs.append(f"boot --spark-disable: expected no File line from a live agent, got {got}")
 
