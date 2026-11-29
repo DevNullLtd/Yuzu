@@ -415,6 +415,7 @@ agent_test_exe = executable(
                                               # same pattern as test_users_posix_actions.cpp
     'unit/test_interaction_parsers.cpp',
     'unit/test_hardware_disks_macos.cpp',
+    'unit/test_hardware_disks_win.cpp',  # portable half of the Windows disks leg: tokens, row, the drive read (fake reader or a stub that did not complete), the re-check of its answers and the written answer with its typed status; runs on every host
     'unit/test_certificates_macos.cpp',  # A-1.11 (INT-2 handoff): existed unregistered on the branch;
                                           # macos_console_user.hpp already reachable via the agents/shared
                                           # include_directories entry below.
@@ -569,6 +570,7 @@ agent_test_exe = executable(
     'unit/test_win_join_registry.cpp',          # agent-core bounded join-information and registry reads
     'unit/test_device_identity_win.cpp',        # device_identity Windows decisions
     'unit/test_win_adapter_list.cpp',           # agent-core bounded network adapter list
+    'unit/test_win_physical_drives.cpp',        # agent-core bounded physical-drive bus and seek-penalty read
     'unit/test_msi_packages_actions.cpp',     # Wave 4 PR4.3a remediation: real msi_packages.dylib driven
                                                 # end to end via LocalDispatcher (macOS and Windows, self-gated)
     'unit/test_msi_packages_inventory.cpp',   # pure list_inventory builder over the committed Kingsley REAL CAPTURE (fixture via YUZU_TEST_FIXTURE_DIR; runs on every OS)
