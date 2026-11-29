@@ -9,6 +9,7 @@
 #include <chrono>
 #include <map>
 #include <mutex>
+#include <set>
 #include <stdexcept>
 #include <memory>
 #include <string>
@@ -26,6 +27,7 @@
 #include "analytics_event_store.hpp"
 #include "execution_tracker.hpp"
 #include "forensics_error_detail.hpp"
+#include "live_model.hpp" // the live kind table: every plugin the live read can dispatch
 #include "notification_store.hpp"
 #include "pg/pg_exec.hpp"
 #include "pg/pg_pool.hpp"
@@ -1401,6 +1403,33 @@ TEST_CASE("the plugins behind the frozen internal-consumer reads are not Forensi
     for (const auto& check : yuzu::server::preflight::kPreflightChecks) {
         INFO(check.plugin);
         CHECK_FALSE(set.contains(check.plugin));
+    }
+}
+
+// The per-device live read (REST POST /api/v1/dex/devices/{id}/live and MCP get_device_live)
+// dispatches the plugin of each kind and reads the result back under the fixed-plugin tier filter,
+// which excludes every Forensics-tier plugin. That is only sound while none of those plugins is
+// Forensics-tier, so pin the plugin (and secondary plugin) of EVERY row of the live kind table (all
+// 22 kinds, served or not: 12 plugins) against the catalogue-derived set.
+TEST_CASE("the plugins behind the live device read are not Forensics-tier",
+          "[server][forensics_tier][security][live]") {
+    const auto& set = test::forensics_plugin_set();
+    std::set<std::string> plugins;
+    const auto tokens = yuzu::server::live::dashboard_kind_tokens();
+    CHECK(tokens.size() == 22);
+    for (const auto& token : tokens) {
+        const auto lk = yuzu::server::live::resolve_dashboard_kind(token);
+        REQUIRE(lk);
+        plugins.insert(lk->plugin);
+        if (!lk->plugin2.empty())
+            plugins.insert(lk->plugin2);
+    }
+    CHECK(plugins == std::set<std::string>{"os_info", "processes", "network_diag", "services",
+                                           "users", "network_config", "echo", "disk_space",
+                                           "hardware", "power_health", "disk_actions", "wifi"});
+    for (const auto& plugin : plugins) {
+        INFO(plugin);
+        CHECK_FALSE(set.contains(plugin));
     }
 }
 

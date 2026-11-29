@@ -548,6 +548,26 @@ int main(int argc, char* argv[]) {
                  "unaffected. Not a server-side runtime toggle.")
         ->envname("YUZU_AGENT_SPARK_DISABLE");
 
+    app.add_option("--spark-file-path-verify-interval", cfg.spark_file_path_verify_interval_s,
+                   "Windows only (accepted and ignored elsewhere): how often, in seconds, the "
+                   "File spark re-opens each idle watched directory by path to confirm it is "
+                   "still the directory the watch follows (otherwise a directory renamed, "
+                   "moved or replaced stays healthy with no fault reported). Default 5. 0 = OFF: "
+                   "no verification of any kind, so a renamed, moved or replaced watched "
+                   "directory is not detected and a directory that cannot be verified is not "
+                   "faulted; the setting covers every File watch on this agent. Each check "
+                   "opens every idle watched directory by path, and on a directory with an "
+                   "auditing SACL an open can write a Security-log event. 1..4 is raised to 5; "
+                   "maximum 86400; refused otherwise, also with --spark-disable. Boot-time "
+                   "only; rollback is to set it back or unset it and restart (nothing "
+                   "persists). An empty environment value means the default (on), not off. "
+                   "Env: YUZU_AGENT_SPARK_FILE_PATH_VERIFY_INTERVAL.")
+        ->default_val(5)
+        // The range is checked after the parse, NOT with ->check(CLI::Range): CLI11 runs
+        // an option's validators on an ENVIRONMENT value and silently drops a value that
+        // fails them, so an out-of-range env setting would be ignored without a word.
+        ->envname("YUZU_AGENT_SPARK_FILE_PATH_VERIFY_INTERVAL");
+
     app.add_option("--spark-registry-path-verify-interval",
                    cfg.spark_registry_path_verify_interval_s,
                    "Windows only (accepted and ignored elsewhere): how often, in seconds, the "
@@ -603,6 +623,16 @@ int main(int argc, char* argv[]) {
     cfg.tls_allow_system_trust = yuzu::agent::env_truthy(std::getenv("YUZU_TLS_SYSTEM_ROOTS"));
 
     CLI11_PARSE(app, argc, argv);
+
+    // See the File option's comment: refuse an out-of-range value from either source loudly.
+    if (cfg.spark_file_path_verify_interval_s < 0 ||
+        cfg.spark_file_path_verify_interval_s > 86400) {
+        std::cerr << "--spark-file-path-verify-interval (or "
+                     "YUZU_AGENT_SPARK_FILE_PATH_VERIFY_INTERVAL) must be between 0 and "
+                     "86400 seconds, got "
+                  << cfg.spark_file_path_verify_interval_s << '\n';
+        return EXIT_FAILURE;
+    }
 
     // See the option's comment: refuse an out-of-range value from either source loudly.
     if (cfg.spark_registry_path_verify_interval_s < 0 ||

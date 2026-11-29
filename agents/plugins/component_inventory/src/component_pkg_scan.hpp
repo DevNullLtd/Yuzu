@@ -106,14 +106,69 @@ inline constexpr std::string_view kDistPackages = "dist-packages";
 namespace pkg_detail {
 
 /**
- * The shared body: walk under `policy`, keep the candidates `keep(path)` accepts, and for each read at
- * most `read_cap` bytes through the one open FileView and let `fill(path, bytes, row)` set name,
- * version and version_source. `bytes` is nullopt when the file could not be opened or read in full.
+ * Reads one candidate: nothing is opened and no row given when `keep(path)` refuses it. Else at most
+ * `read_cap` bytes are read through the one open FileView, `fill(path, bytes, row)` sets name, version
+ * and version_source (`bytes` is nullopt when the file could not be opened or read in full) and the row
+ * goes to `add(Row&&)`. `record(Stop)` takes a file that changed while it was read.
  */
-template <class Keep, class Fill>
-[[nodiscard]] inline ScanResult scan_pkg(std::string_view kind, std::span<const std::string> roots,
-                                         const WalkLimits& limits, const FsOps& fs, const WalkPolicy& policy,
-                                         std::size_t read_cap, Keep&& keep, Fill&& fill) {
+template <class Keep, class Fill, class Record, class Add>
+inline void read_pkg(std::string_view kind, const Candidate& c, const FsOps& fs, std::size_t read_cap, Keep&& keep,
+                     Fill&& fill, Record&& record, Add&& add) {
+    if (!keep(c.path))
+        return; // not the shape of a real owner: nothing is opened
+
+    Row row;
+    row.kind = std::string(kind);
+    row.path = c.path;
+    row.anchor_app = c.anchor_app;
+
+    std::optional<std::string> bytes;
+    if (const auto fv = fs.open_file(c.path)) {
+        row.size = fv->size;
+        row.mtime = fv->mtime;
+        const auto len = static_cast<std::size_t>(std::min<std::uint64_t>(fv->size, read_cap));
+        bytes = len == 0 ? std::optional<std::string>{std::string{}} : scan_detail::read_exact(*fv, 0, len);
+        if (!fv->unchanged())
+            record(Stop::archive_changed);
+    }
+    fill(c.path, bytes, row);
+    add(std::move(row));
+}
+
+/// The `python` reader of one candidate (read_pkg's contract).
+inline constexpr auto read_python = [](const Candidate& c, const FsOps& fs, auto&& record, auto&& add) {
+    read_pkg(
+        "python", c, fs, kMaxPythonMetadataBytes,
+        [](const std::string& path) { return python_metadata_owner(path).has_value(); },
+        [](const std::string& path, const std::optional<std::string>& bytes, Row& row) {
+            auto comp = python_component(path, bytes ? std::optional<std::string_view>{*bytes} : std::nullopt);
+            row.name = std::move(comp.name);
+            row.version = std::move(comp.version);
+            row.version_source = std::move(comp.version_source);
+        },
+        record, add);
+};
+
+/// The `node` reader of one candidate (read_pkg's contract).
+inline constexpr auto read_node = [](const Candidate& c, const FsOps& fs, auto&& record, auto&& add) {
+    read_pkg(
+        "node", c, fs, kMaxPackageJsonBytes + 1,
+        [](const std::string& path) { return node_package_from_path(path).has_value(); },
+        [](const std::string& path, const std::optional<std::string>& bytes, Row& row) {
+            auto comp = node_component(path, bytes);
+            row.name = std::move(comp.name);
+            row.version = std::move(comp.version);
+            row.version_source = std::string(to_token(comp.version_source));
+        },
+        record, add);
+};
+
+/**
+ * The shared body: walk under `policy`, then give each candidate to `read` (read_python or read_node).
+ */
+template <class Read>
+[[nodiscard]] inline ScanResult scan_pkg(std::span<const std::string> roots, const WalkLimits& limits,
+                                         const FsOps& fs, const WalkPolicy& policy, const Read& read) {
     ScanResult out;
     const auto started = fs.now();
     const auto deadline = started + limits.max_wall;
@@ -128,36 +183,15 @@ template <class Keep, class Fill>
 
     // At most one row per candidate, and the walk already holds its candidates to the section and
     // per-anchor caps: this loop keeps no quota of its own. The caps therefore count candidates
-    // before `keep` runs (the walk sees only the leaf name), so same-named files of the wrong shape
-    // use the quota and a noisy tree can end `anchor_rows` or `section_rows` with fewer rows than
-    // the cap; the answer is still honestly constrained.
+    // before the reader judges the path (the walk sees only the leaf name), so same-named files of the
+    // wrong shape use the quota and a noisy tree can end `anchor_rows` or `section_rows` with fewer
+    // rows than the cap; the answer is still honestly constrained.
     for (const auto& c : walked.candidates) {
         if (fs.now() >= deadline) {
             record(Stop::budget_time);
             break;
         }
-        if (!keep(c.path))
-            continue; // not the shape of a real owner: nothing is opened
-
-        Row row;
-        row.kind = std::string(kind);
-        row.path = c.path;
-        row.anchor_app = c.anchor_app;
-
-        std::optional<std::string> bytes;
-        if (const auto fv = fs.open_file(c.path)) {
-            row.size = fv->size;
-            row.mtime = fv->mtime;
-            const auto len = static_cast<std::size_t>(std::min<std::uint64_t>(fv->size, read_cap));
-            bytes = len == 0 ? std::optional<std::string>{std::string{}}
-                             : scan_detail::read_exact(*fv, 0, len);
-            if (!fv->unchanged())
-                record(Stop::archive_changed);
-        }
-        fill(c.path, bytes, row);
-        if (row.version_source == kSourceUnreadable)
-            ++out.version_unreadable;
-        out.rows.push_back(std::move(row));
+        read(c, fs, record, [&out](Row&& row) { scan_detail::keep_row(out, std::move(row)); });
     }
 
     const auto finished = fs.now();
@@ -177,15 +211,7 @@ template <class Keep, class Fill>
  */
 [[nodiscard]] inline ScanResult scan_python(std::span<const std::string> roots, const WalkLimits& limits,
                                             const FsOps& fs) {
-    return pkg_detail::scan_pkg(
-        "python", roots, limits, fs, python_policy(), kMaxPythonMetadataBytes,
-        [](const std::string& path) { return python_metadata_owner(path).has_value(); },
-        [](const std::string& path, const std::optional<std::string>& bytes, Row& row) {
-            auto c = python_component(path, bytes ? std::optional<std::string_view>{*bytes} : std::nullopt);
-            row.name = std::move(c.name);
-            row.version = std::move(c.version);
-            row.version_source = std::move(c.version_source);
-        });
+    return pkg_detail::scan_pkg(roots, limits, fs, python_policy(), pkg_detail::read_python);
 }
 
 /**
@@ -194,15 +220,7 @@ template <class Keep, class Fill>
  */
 [[nodiscard]] inline ScanResult scan_node(std::span<const std::string> roots, const WalkLimits& limits,
                                           const FsOps& fs) {
-    return pkg_detail::scan_pkg(
-        "node", roots, limits, fs, node_policy(), kMaxPackageJsonBytes + 1,
-        [](const std::string& path) { return node_package_from_path(path).has_value(); },
-        [](const std::string& path, const std::optional<std::string>& bytes, Row& row) {
-            auto c = node_component(path, bytes);
-            row.name = std::move(c.name);
-            row.version = std::move(c.version);
-            row.version_source = std::string(to_token(c.version_source));
-        });
+    return pkg_detail::scan_pkg(roots, limits, fs, node_policy(), pkg_detail::read_node);
 }
 
 /**
