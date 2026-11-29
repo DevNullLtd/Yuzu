@@ -1070,8 +1070,8 @@ struct CollectorState {
     std::uint64_t unknown_total{0};
     bool loaded{false};
     bool emitted{false}; // the last collect() put at least one section in the blob
-    bool section_acknowledged{false}; // on_ack committed a section in this process (the hold)
     bool more{false};    // ...and left a row-bearing section for the next one
+    bool section_acknowledged{false}; // on_ack committed a section in this process (the hold)
 
     // The table's facets, then the component facet.
     template <class Fn> void for_each_facet(Fn&& fn) {

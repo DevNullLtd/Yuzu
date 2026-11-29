@@ -19,7 +19,7 @@
 /// replacing it agree on the hash equally; what must not happen is a raw separator or NUL
 /// reaching the wire (the first re-frames the record, the second refuses the section).
 
-#include "sync_source_installed_software.hpp" // SwEntry
+#include "sync_source_installed_software.hpp" // SwEntry, SwComponent
 
 #include <yuzu/install_row_attributes.hpp>
 #include <yuzu/plugin.h> // YUZU_EXPORT
