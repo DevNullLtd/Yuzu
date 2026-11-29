@@ -7,19 +7,19 @@
       ],
       "legs": {
         "linux": {
-          "fallback": "versioned shared libraries inside applications only: package-owned trees (/usr/lib and friends) are not walked; machine roots only; the server refuses it until an operator switches it on; any budget, unreadable directory or changed file answers constrained",
+          "fallback": "versioned shared libraries inside applications only: package-owned trees (/usr/lib and friends) are not walked; machine roots only; on by default; the kill switch with action=native switches it off; any budget, unreadable directory or changed file answers constrained",
           "mechanism": "bounded read-only walk of /opt and /usr/local/lib for .so and .so.<version> files, at most 5,000 rows; no link followed at any path component; the ELF program headers, dynamic section and SONAME read in-process within fixed bounds; network mounts skipped via /proc/<pid>/mountinfo",
           "rung": "1",
           "support": "supported"
         },
         "macos": {
-          "fallback": "versioned dynamic libraries inside applications only: extension-less framework binaries are not read; machine roots only; the server refuses it until an operator switches it on; any budget, unreadable directory or changed file answers constrained",
+          "fallback": "versioned dynamic libraries inside applications only: extension-less framework binaries are not read; machine roots only; on by default; the kill switch with action=native switches it off; any budget, unreadable directory or changed file answers constrained",
           "mechanism": "bounded read-only walk of /Applications, /usr/local and /opt/homebrew for .dylib files, at most 5,000 rows; no link followed at any path component; the Mach-O header, load commands and LC_ID_DYLIB (thin, fat or fat64) read in-process within fixed bounds; /usr/local/Cellar and /opt/homebrew/Cellar excluded and counted; network mounts skipped via getmntinfo_r_np",
           "rung": "1",
           "support": "supported"
         },
         "windows": {
-          "fallback": "measured on one host (Windows 11 build 26200, elevated administrator session), where a system directory whose access list excludes Administrators was refused and the walk returned exactly 5,000 rows, the row limit, so the action answered constrained; libraries inside applications only; machine roots only; the server refuses it until an operator switches it on; a reparse point is counted and never read; any budget, unreadable directory or changed file answers constrained",
+          "fallback": "measured on one host (Windows 11 build 26200, elevated administrator session), where a system directory whose access list excludes Administrators was refused and the walk returned exactly 5,000 rows, the row limit, so the action answered constrained; libraries inside applications only; machine roots only; on by default; the kill switch with action=native switches it off; a reparse point is counted and never read; any budget, unreadable directory or changed file answers constrained",
           "mechanism": "bounded read-only walk of the Program Files and Program Files (x86) directories for .dll files, at most 5,000 rows; every directory and file opened relative to its volume root with no reparse point followed at any path component (NtCreateFile, OBJ_DONT_REPARSE); the PE fixed file version read in-process within fixed bounds; WindowsApps under each root excluded and counted",
           "rung": "1",
           "support": "supported"
