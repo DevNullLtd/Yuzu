@@ -121,7 +121,7 @@ All shapes carry enough information to **re-evaluate the query against the curre
 
 Each server process caches immutable member IDs for materialized result sets. The cache
 charges estimated bytes for the IDs, string capacities, hash buckets and entry overhead
-against a 16 MiB budget. It evicts the oldest inserted sets first. A set larger than the
+against an approximate 16 MiB memory budget. It evicts the oldest inserted sets first. A set larger than the
 budget serves the current evaluation without entering the cache. An in-flight evaluation
 keeps its snapshot through eviction, so the budget covers retained entries only.
 
@@ -159,7 +159,7 @@ restore or repair".
 |---|---|
 | Default creation | `ttl_at = now + 3600` (1 hour) — enough for an active operator session, short enough that abandoned sets do not accumulate |
 | Pin | `pinned = 1`, `ttl_at = INT64_MAX`. Audit row written. Pin is reversible — unpinning sets `ttl_at = now + 3600` (the pinned value was `INT64_MAX`, so there is no original to restore) |
-| Use as input scope | Touching a set as the scope of a new query or action extends `ttl_at` to `max(ttl_at, now + 3600)` so an operator working a chain does not lose the head of the chain mid-investigation |
+| Use as input scope | Touching an unexpired, unpinned set as the scope of a new query or action extends `ttl_at` to `max(ttl_at, now + 3600)` so an operator working a chain does not lose the head of the chain mid-investigation |
 | Pin storm guard | Per-operator cap of 50 pinned result sets; further pins return `409 PIN_LIMIT`. Operator must unpin or delete before pinning more |
 | Expiry before GC | From the moment `ttl_at` passes, an unpinned set is refused as a `from_result_set:` scope (not found, `404`), before the sweep deletes it. Using it as a scope no longer extends it. Pin a set that a recurring job targets; pinning an expired set the sweep has not yet removed makes it usable again |
 | GC | Background sweep every 5 minutes deletes rows where `ttl_at < now AND pinned = 0`. Cascades via `ON DELETE CASCADE` to `result_set_members`. Counted in `yuzu_result_set_gc_total` and logged at info; no audit row is written. Post-ADR-0036: one replica sweeps per pass (Postgres advisory lock); a retention-clock anomaly (unusable prior reading, big step, would-wipe) declines the pass once per distinct anomaly fact-set (routed-concern "Clock-guarded retention"); every accepted pass is capped (5,000 sets, and within those the oldest-first prefix whose summed `device_count` stays within 5,000,000 member rows; the first set always goes), so one pass's cascade of server-filled sets stays well inside the 30 s statement timeout instead of rolling back and retrying the same sets forever (best-effort for member rows written out of band, which `device_count` does not count) |
