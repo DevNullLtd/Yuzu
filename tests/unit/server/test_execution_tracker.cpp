@@ -3407,15 +3407,18 @@ TEST_CASE("ExecutionTracker: #3844 a device result that has since been replaced 
     AgentExecStatus made_up;
     made_up.agent_id = "agent-1";
     made_up.status = "failure";
+    made_up.exit_code = -1;
     made_up.server_outcome = "not_delivered";
+    made_up.error_detail = "made-up delivery failure";
     made_up.completed_at = 1001;
     tracker.report_commits_as_failed_for_test(2);
     CHECK_FALSE(tracker.update_agent_status(*id, made_up));
 
-    AgentExecStatus answer; // the device's own answer replaces the made-up one
-    answer.agent_id = "agent-1";
-    answer.status = "success";
-    answer.completed_at = 1002;
+    // The device's own answer replaces the made-up one. Everything but the error text is the
+    // same, as when a device fails with exit code -1 in the same second.
+    AgentExecStatus answer = made_up;
+    answer.server_outcome.clear();
+    answer.error_detail = "the device's own error";
     REQUIRE(tracker.update_agent_status(*id, answer));
     const auto before = bus.snapshot(*id);
     wait_until_settled(tracker_bundle.pool(), *id);
@@ -3425,7 +3428,7 @@ TEST_CASE("ExecutionTracker: #3844 a device result that has since been replaced 
     CHECK(*got == 0);
     CHECK(bus.snapshot(*id).size() == before.size());
     for (const auto& ev : bus.snapshot(*id))
-        CHECK(ev.data.find("\"failure\"") == std::string::npos);
+        CHECK(ev.data.find("made-up delivery failure") == std::string::npos);
 }
 
 TEST_CASE("ExecutionTracker: #3844 a device result is not published late once the run "
@@ -3477,10 +3480,14 @@ TEST_CASE("ExecutionTracker: #3844 a late finish event carries the counts stored
     tracker.report_commits_as_failed_for_test(1);
     tracker.refresh_counts(*id); // finishes the run with 1 success, 0 failures
 
-    AgentExecStatus extra = as; // an extra reply after the finish moves the counts
-    extra.agent_id = "agent-2";
-    extra.status = "failure";
-    REQUIRE(tracker.update_agent_status(*id, extra));
+    // Extra replies after the finish move the counts, to four values that all differ.
+    int next_agent = 2;
+    for (const char* status : {"failure", "failure", "success", "failure"}) {
+        AgentExecStatus extra = as;
+        extra.agent_id = "agent-" + std::to_string(next_agent++);
+        extra.status = status;
+        REQUIRE(tracker.update_agent_status(*id, extra));
+    }
     wait_until_settled(tracker_bundle.pool(), *id);
 
     const auto before = bus.snapshot(*id).size();
@@ -3492,13 +3499,188 @@ TEST_CASE("ExecutionTracker: #3844 a late finish event carries the counts stored
 
     const auto progress = nlohmann::json::parse(snap[before].data);
     CHECK(snap[before].event_type == "execution-progress");
-    CHECK(progress.at("agents_responded") == 2);
-    CHECK(progress.at("agents_failure") == 1);
+    CHECK(progress.at("agents_targeted") == 1);
+    CHECK(progress.at("agents_responded") == 5);
+    CHECK(progress.at("agents_success") == 2);
+    CHECK(progress.at("agents_failure") == 3);
     const auto completed = nlohmann::json::parse(snap[before + 1].data);
     CHECK(snap[before + 1].event_type == "execution-completed");
-    CHECK(completed.at("agents_success") == 1);
-    CHECK(completed.at("agents_failure") == 1);
+    CHECK(completed.at("agents_success") == 2);
+    CHECK(completed.at("agents_failure") == 3);
     CHECK_FALSE(completed.contains("agents_responded")); // no field is added
+}
+
+namespace {
+AgentExecStatus failed_device_result() {
+    AgentExecStatus as;
+    as.agent_id = "agent-1";
+    as.status = "failure";
+    as.exit_code = 3;
+    as.completed_at = 1002;
+    as.error_detail = "boom"; // no plugin result status: the common payload
+    return as;
+}
+/// A new two-target run holding `as`, whose write and retry were both reported failed.
+std::string run_with_unconfirmed_result(ExecutionTracker& tracker, const AgentExecStatus& as) {
+    auto id = tracker.create_execution(make_execution());
+    REQUIRE(id.has_value());
+    REQUIRE(tracker.set_agents_targeted(*id, 2));
+    tracker.report_commits_as_failed_for_test(2);
+    CHECK_FALSE(tracker.update_agent_status(*id, as));
+    return *id;
+}
+/// Changes what is stored for one run, and requires that something changed.
+void change_stored(pg::PgPool& pool, const std::string& sql, const std::string& execution_id) {
+    auto lease = pool.acquire();
+    REQUIRE(lease);
+    pg::PgResult r =
+        pg::exec_params(lease.get(), sql.c_str(), std::vector<std::string>{execution_id});
+    INFO(sql << ": " << PQresultErrorMessage(r.get()));
+    REQUIRE(r.status() == PGRES_COMMAND_OK);
+    REQUIRE(std::string(PQcmdTuples(r.get())) != "0");
+}
+} // namespace
+
+TEST_CASE("ExecutionTracker: #3844 a late device result is sent only while every compared "
+          "value still matches",
+          "[pg][execution_tracker][outbox]") {
+    yuzu::test::ExecutionTrackerPg tracker_bundle;
+    ExecutionTracker& tracker = *tracker_bundle;
+    ExecutionEventBus bus;
+    tracker.set_event_bus(&bus);
+
+    // 7 runs of 2 attempts each: all within one pass (kUnconfirmedXidsPerPass is 16).
+    const auto unchanged = run_with_unconfirmed_result(tracker, failed_device_result());
+    std::vector<std::string> changed;
+    for (const char* assignment :
+         {"status = 'timeout'", "exit_code = 7", "completed_at = 1003",
+          "plugin_result_status = 9", "error_detail = 'other'",
+          "server_outcome = 'not_delivered'"}) {
+        const auto id = run_with_unconfirmed_result(tracker, failed_device_result());
+        change_stored(tracker_bundle.pool(),
+                      std::string("UPDATE execution_tracker.agent_exec_status SET ") +
+                          assignment + " WHERE execution_id = $1",
+                      id);
+        changed.push_back(id);
+    }
+    wait_until_settled(tracker_bundle.pool(), unchanged);
+    for (const auto& id : changed)
+        wait_until_settled(tracker_bundle.pool(), id);
+
+    auto got = tracker.poll_event_outbox_once();
+    REQUIRE(got.has_value());
+    CHECK(*got == 2); // the unchanged run's two copies and nothing else
+    CHECK(bus.snapshot(unchanged).size() == 2);
+    for (std::size_t i = 0; i < changed.size(); ++i) {
+        INFO("changed value number " << i);
+        CHECK(bus.snapshot(changed[i]).empty());
+    }
+}
+
+TEST_CASE("ExecutionTracker: #3844 no late device result for a finished run, a running or "
+          "made-up result, or an unreadable payload",
+          "[pg][execution_tracker][outbox]") {
+    yuzu::test::ExecutionTrackerPg tracker_bundle;
+    ExecutionTracker& tracker = *tracker_bundle;
+    ExecutionEventBus bus;
+    tracker.set_event_bus(&bus);
+
+    std::vector<std::pair<std::string, std::string>> silent; // what, execution id
+    for (const char* status : {"succeeded", "completed", "cancelled"}) {
+        const auto id = run_with_unconfirmed_result(tracker, failed_device_result());
+        change_stored(tracker_bundle.pool(),
+                      std::string("UPDATE execution_tracker.executions SET status = '") + status +
+                          "' WHERE id = $1",
+                      id);
+        silent.emplace_back(status, id);
+    }
+    AgentExecStatus running;
+    running.agent_id = "agent-1";
+    running.status = "running";
+    silent.emplace_back("running", run_with_unconfirmed_result(tracker, running));
+    AgentExecStatus made_up = failed_device_result();
+    made_up.server_outcome = "not_delivered"; // still stored when the poll looks
+    silent.emplace_back("made-up", run_with_unconfirmed_result(tracker, made_up));
+    const auto unreadable = run_with_unconfirmed_result(tracker, failed_device_result());
+    change_stored(tracker_bundle.pool(),
+                  "UPDATE execution_tracker.event_outbox SET data = 'not json' "
+                  "WHERE execution_id = $1",
+                  unreadable);
+    silent.emplace_back("unreadable payload", unreadable);
+    for (const auto& [what, id] : silent)
+        wait_until_settled(tracker_bundle.pool(), id);
+
+    auto got = tracker.poll_event_outbox_once();
+    REQUIRE(got.has_value());
+    CHECK(*got == 0);
+    for (const auto& [what, id] : silent) {
+        INFO(what);
+        CHECK(bus.snapshot(id).empty());
+    }
+    auto again = tracker.poll_event_outbox_once();
+    REQUIRE(again.has_value());
+    CHECK(*again == 0);
+}
+
+TEST_CASE("ExecutionTracker: #3844 a late device result matches the reduced form of the "
+          "stored error text",
+          "[pg][execution_tracker][outbox]") {
+    yuzu::test::ExecutionTrackerPg tracker_bundle;
+    ExecutionTracker& tracker = *tracker_bundle;
+    ExecutionEventBus bus;
+    tracker.set_event_bus(&bus);
+
+    AgentExecStatus as = failed_device_result();
+    as.error_detail = "forensics_error"; // what a Forensics-tier plugin's text is reduced to
+    const auto id = run_with_unconfirmed_result(tracker, as);
+    change_stored(tracker_bundle.pool(),
+                  "UPDATE execution_tracker.agent_exec_status SET error_detail = "
+                  "'a raw, unreduced error text' WHERE execution_id = $1",
+                  id);
+    wait_until_settled(tracker_bundle.pool(), id);
+
+    auto got = tracker.poll_event_outbox_once();
+    REQUIRE(got.has_value());
+    CHECK(*got == 2);
+    for (const auto& ev : bus.snapshot(id))
+        CHECK(ev.data.find("raw, unreduced") == std::string::npos);
+}
+
+TEST_CASE("ExecutionTracker: #3844 a failed device result read publishes nothing and keeps "
+          "every unconfirmed commit",
+          "[pg][execution_tracker][outbox]") {
+    yuzu::test::ExecutionTrackerPg tracker_bundle;
+    ExecutionTracker& tracker = *tracker_bundle;
+    ExecutionEventBus bus;
+    tracker.set_event_bus(&bus);
+
+    // The cancel has the lower xid, so it is read before the query that fails.
+    auto cancelled = tracker.create_execution(make_execution());
+    REQUIRE(cancelled.has_value());
+    tracker.report_commits_as_failed_for_test(1);
+    CHECK(tracker.mark_cancelled_checked(*cancelled, "admin") ==
+          ExecutionTracker::MarkCancelledOutcome::kFailed);
+    const auto id = run_with_unconfirmed_result(tracker, failed_device_result());
+    wait_until_settled(tracker_bundle.pool(), *cancelled);
+    wait_until_settled(tracker_bundle.pool(), id);
+
+    const auto rename = [&](const char* sql) {
+        auto lease = tracker_bundle.pool().acquire();
+        REQUIRE(lease);
+        exec_ok(lease.get(), sql);
+    };
+    // Only the device result read uses this column.
+    rename("ALTER TABLE execution_tracker.agent_exec_status RENAME COLUMN exit_code TO exit_away");
+    CHECK_FALSE(tracker.poll_event_outbox_once().has_value());
+    CHECK(bus.snapshot(*cancelled).empty());
+    CHECK(bus.snapshot(id).empty());
+    rename("ALTER TABLE execution_tracker.agent_exec_status RENAME COLUMN exit_away TO exit_code");
+
+    auto got = tracker.poll_event_outbox_once();
+    REQUIRE(got.has_value());
+    CHECK(*got == 3);
+    CHECK(bus.snapshot(*cancelled).size() == 1);
+    CHECK(bus.snapshot(id).size() == 2);
 }
 
 TEST_CASE("ExecutionTracker: #3844 a failed poll leaves the cursor where it was",
@@ -3860,7 +4042,7 @@ TEST_CASE("ExecutionTracker: #3844 a changed timeline rewinds over recent rows o
     REQUIRE(bus.snapshot("exec-far").size() == 1);
     REQUIRE(bus.snapshot("exec-new").size() == 1);
 
-    // The horizon is now past both rows. A promotion changes the timeline; its reused
+    // The horizon is now past all four rows. A promotion changes the timeline; its reused
     // transaction ids can lie below the horizon even though xmin is above it.
     tracker.set_poll_timeline_for_test("999");
     REQUIRE(tracker.poll_event_outbox_once().has_value());

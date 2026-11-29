@@ -685,8 +685,8 @@ const std::vector<pg::PgMigration>& migrations() {
 // (see the call sites in upsert_agent_status_once, refresh_counts_in_txn,
 // mark_cancelled_checked and reap_stuck_running_executions). `origin_replica` is
 // the appending process's instance id, stamped so a replica's cross-replica poll
-// loop skips its OWN rows (already published in-process) and re-publishes only
-// other processes'. `outbox_xid` receives the appending transaction's xid, which
+// loop skips its OWN rows (already published in-process; the exception is
+// publish_unconfirmed_commits). `outbox_xid` receives the appending transaction's xid, which
 // `with_outbox_txn` (the only caller-side way an appending transaction is meant
 // to run) needs when the COMMIT is reported failed. The durable `event_id`
 // (BIGINT IDENTITY assigned at INSERT) and `w_xid` are for the poll's cursor and
@@ -4226,11 +4226,12 @@ ExecutionTracker::reap_stuck_running_executions() {
 
 namespace {
 
-/// #3844: whether the device result carried by a LATE "agent-transition" payload is still what
-/// the database stores. False for a status that is not a device's final one, for a result that
-/// has since been replaced, and for a payload that cannot be read (never an error: one bad row
-/// must not stop the poll). Only a failed query is an error. The error text is not compared:
-/// the stored payload may hold a reduced form of it.
+/// #3844: whether a LATE "agent-transition" payload is a device's OWN final result that the
+/// database still stores: status, exit code, completion time, plugin result status and error
+/// text (the stored text, or its reduced Forensics form). A stored delivery failure that the
+/// server or gateway made up (`server_outcome` set) never qualifies, because the device's
+/// answer may still replace it; a device's own final result is never replaced. False also for
+/// a non-final status and for a payload that cannot be read. Only a failed query is an error.
 std::expected<bool, std::string> late_result_is_current(PGconn* conn,
                                                         const std::string& execution_id,
                                                         const std::string& data) {
@@ -4253,11 +4254,19 @@ std::expected<bool, std::string> late_result_is_current(PGconn* conn,
             return false;
         plugin_status = it->get<std::int64_t>();
     }
+    // Written into the payload only when non-empty.
+    std::string error_detail;
+    if (const auto it = payload.find("error_detail"); it != payload.end()) {
+        if (!it->is_string())
+            return false;
+        error_detail = it->get<std::string>();
+    }
     pg::PgResult res = pg::exec_params(
         conn,
-        "SELECT 1 FROM execution_tracker.agent_exec_status "
+        "SELECT error_detail FROM execution_tracker.agent_exec_status "
         "WHERE execution_id = $1 AND agent_id = $2 AND status = $3 AND exit_code = $4::bigint "
-        "  AND completed_at = $5::bigint AND plugin_result_status = $6::bigint",
+        "  AND completed_at = $5::bigint AND plugin_result_status = $6::bigint "
+        "  AND server_outcome = ''",
         std::vector<std::string>{execution_id, agent->get<std::string>(),
                                  status->get<std::string>(),
                                  std::to_string(exit_code->get<std::int64_t>()),
@@ -4266,7 +4275,11 @@ std::expected<bool, std::string> late_result_is_current(PGconn* conn,
     if (res.status() != PGRES_TUPLES_OK)
         return std::unexpected(std::string("event_outbox unconfirmed device result: ") +
                                PQerrorMessage(conn));
-    return PQntuples(res.get()) > 0;
+    if (PQntuples(res.get()) == 0)
+        return false;
+    // Compared here, not in SQL: the payload may hold the reduced form of the stored text.
+    const std::string stored = col_str(res.get(), 0, 0);
+    return stored == error_detail || sanitize_forensics_error_detail(stored) == error_detail;
 }
 
 /// #3844: `data` (a LATE finish payload) with every run count it carries replaced by the value
@@ -4285,7 +4298,9 @@ std::string with_stored_counts(std::string data, PGresult* res, int row, int fir
         payload[kCounts[i]] = to_i64(col(res, row, first_column + static_cast<int>(i)));
         replaced = true;
     }
-    return replaced ? payload.dump() : data;
+    if (!replaced)
+        return data;
+    return payload.dump();
 }
 
 } // namespace
@@ -4345,8 +4360,8 @@ std::string with_stored_counts(std::string data, PGresult* res, int row, int fir
 // that was NOT published at append time is from a transaction whose COMMIT was
 // reported failed but landed: with_outbox_txn remembers its xid and
 // publish_unconfirmed_commits delivers, once that xid is below xmin and whether
-// or not the horizon has passed it, its finish events and any device final
-// result that still stands. Nothing else of it is re-sent.
+// or not the horizon has passed it, its finish events and any device's own final
+// result that still stands on an unfinished run. Nothing else of it is re-sent.
 //
 // FAILOVER / RESTORE. xmin only rises on ONE primary history. A promotion starts a
 // new WAL timeline, and if it was lossy (or the data was restored) transaction ids
@@ -4394,13 +4409,15 @@ std::expected<int, std::string> ExecutionTracker::publish_unconfirmed_commits(PG
     // may already be on the bus, and a subscriber applies what arrives last. So:
     //   - FINISH events (`is_terminal`) are sent, with the run's counts as stored NOW: a device
     //     answer after the finish can have moved them. A finished run's status does not change.
-    //   - a DEVICE FINAL RESULT ("agent-transition") is sent only while the database still
-    //     stores that result and the run is unfinished. After a finish it is skipped: a
-    //     non-terminal publish would recreate a collected bus channel that nothing collects.
+    //   - a DEVICE'S OWN FINAL RESULT ("agent-transition") is sent only while the database
+    //     still stores it (see late_result_is_current) and the run is unfinished. After a
+    //     finish it is skipped: a non-terminal publish would recreate a collected bus channel
+    //     that nothing collects. A made-up delivery failure is never sent late.
     //   - progress and 'running' updates are not re-sent.
-    // Both checks are reads before the publish, so a write that commits and publishes between
-    // them and the publish can still be overtaken. The row filters stay in ON: a settled xid
-    // with no matching row must still come back, or it is never forgotten.
+    // The checks are reads made before the publish. A stored device result is never replaced,
+    // but a recount that commits and publishes in between can still be overtaken, and the run
+    // can finish in between. The row filters stay in ON: a settled xid with no matching row
+    // must still come back, or it is never forgotten.
     pg::PgResult res = pg::exec_params(
         conn,
         "WITH settled AS (SELECT u.x FROM unnest($1::text[]::xid8[]) AS u(x) "

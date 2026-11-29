@@ -659,17 +659,23 @@ than letting them go silent.
     `execution-completed`), with every run count they carry replaced by the
     count stored at the time of sending, because a device answer after the
     finish can move the counts (the final status does not change);
-  - a device's final **`agent-transition`**, only while `agent_exec_status`
-    still stores that status, exit code, completion time and plugin result
-    status, and the run is unfinished. After a finish it is not sent: a
-    non-terminal publish would recreate a collected bus channel that nothing
-    collects. A subscriber learns of the finish and reads the run.
+  - a device's OWN final **`agent-transition`**, only while `agent_exec_status`
+    still stores that status, exit code, completion time, plugin result status
+    and error text (or the reduced form of the stored text), and the run is
+    unfinished. A delivery failure the server or gateway made up is never sent
+    late, because the device's answer may replace it; a device's own final
+    result is never replaced. After a finish it is not sent: a non-terminal
+    publish would recreate a collected bus channel that nothing collects. A
+    subscriber learns of the finish from the finish event and should read the
+    run (the dashboard's Instructions drawer cancels its own final re-read
+    today, an open defect).
   Nothing else is re-sent (progress and `running` updates): this publish is
-  late and a subscriber applies what arrives last. Both checks are reads made
-  just before the publish, so a write that commits and publishes in between can
-  still be overtaken. The memory is per process and bounded (1024 ids, oldest
-  forgotten with an error log), so a restart forgets it, and rows past the
-  24 h retention are forgotten without a message.
+  late and a subscriber applies what arrives last. The stored counts and the
+  device result are read just before the publish, so a recount that commits and
+  publishes in between can still be overtaken, and the run can finish in
+  between. The memory is per process and bounded (1024 ids, oldest forgotten
+  with an error log), so a restart forgets it, and rows past the 24 h retention
+  are forgotten without a message.
 - **Failover and restore (#3844).** The poll also reads the WAL timeline. If it
   changed, or the database's xmin is below the cursor, the cursor moves back to
   cover rows created since 300 s before the last good pass, and those written by

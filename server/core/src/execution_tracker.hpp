@@ -1116,9 +1116,8 @@ public:
     /// replicas and re-publishes each event onto THIS replica's in-memory
     /// `ExecutionEventBus` (which assigns its own per-channel id) — so a live SSE
     /// subscriber on this replica sees events produced on any replica. It also
-    /// publishes this replica's OWN finish events and still-standing device results
-    /// from a transaction whose COMMIT was reported failed (see
-    /// `publish_unconfirmed_commits`). It counts each event it
+    /// publishes some of this replica's OWN events from a transaction whose COMMIT
+    /// was reported failed (which ones: `publish_unconfirmed_commits`). It counts each event it
     /// publishes in `yuzu_exec_outbox_poll_published_total`. Meant to be called on a tight
     /// cadence (~2s) from the maint thread; it is the SOLE caller, so the
     /// in-memory cursor below needs no lock.
@@ -1137,8 +1136,8 @@ public:
     /// Returns the count of events re-published this pass (0 on an empty window /
     /// no bus attached / closed store / the first init pass), or `unexpected` on
     /// a pool-acquire timeout or query failure — a failure does NOT advance the
-    /// horizon, so the window is re-read next pass (a duplicate, never a gap;
-    /// ADR-2002 §5 is at-least-once). The caller counts a degrade metric.
+    /// horizon, so the window is re-read next pass (a duplicate, not a gap, unless the
+    /// failures outlast the outbox's 24 h retention). The caller counts a degrade metric.
     [[nodiscard]] std::expected<int, std::string> poll_event_outbox_once();
 
     /// Test seam: the next `n` outbox transactions that commit are reported as failed,
@@ -1361,8 +1360,8 @@ private:
     /// the writer will not publish: the xid is remembered for `publish_unconfirmed_commits`.
     bool with_outbox_txn(const std::function<bool(pg_conn*, std::string& outbox_xid)>& body);
     /// For remembered xids that have settled (committed or rolled back): publishes their
-    /// finish events, with the run's stored counts, and any device final result the database
-    /// still stores for an unfinished run, then forgets those xids.
+    /// finish events, with the run's stored counts, and any device's own final result the
+    /// database still stores for an unfinished run, then forgets those xids.
     std::expected<int, std::string> publish_unconfirmed_commits(pg_conn* conn);
     /// Counts one event published by the poll.
     void note_published();
