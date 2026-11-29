@@ -520,24 +520,44 @@ TEST_CASE_METHOD(StepUpFixture,
 TEST_CASE_METHOD(StepUpFixture,
                  "require_mfa_step_up: window boundary — age == window passes, age > window fails",
                  "[pg][mfa][stepup]") {
-    // The comparison is inclusive (`age <= window_secs`). A local enrolled
-    // session proven exactly `window_secs` ago passes; one second past
-    // fails. Guards the boundary against an off-by-one regression.
+    // The comparison is inclusive: a proof exactly `window` old passes, one millisecond more
+    // fails. The boundary is pinned on the DURABLE row, whose age `db_now_ms - mfa_verified_ms`
+    // is on a fixed synthetic database clock and so is exact. The fixture's shared `durable`
+    // provider derives that age from the live steady clock, so anchoring the session exactly at
+    // the window let the row read a millisecond or more past it by the time the gate ran, common
+    // under TSan (#8095). decide_step_up also ages the cached monotonic anchor, in whole seconds;
+    // here it sits well inside the window, so the durable row alone decides each case. The cached
+    // anchor's own inclusive boundary is pinned in test_step_up_gate.cpp.
     httplib::Request req;
     const auto now = std::chrono::system_clock::now();
+    constexpr std::int64_t kDbNowMs = 4'000'000'000'000;
+    constexpr std::int64_t kWindowMs = 300'000;
+    const auto row_aged = [this](std::int64_t age_ms) {
+        return DurableProofFn([this, age_ms](const httplib::Request&, const auth::Session& s) {
+            auth::DurableMfaProof d;
+            d.source = auth::DurableMfaProof::Source::kRow;
+            d.db_now_ms = kDbNowMs;
+            d.mfa_verified_ms = kDbNowMs - age_ms;
+            const auto status = db->mfa_status(s.username);
+            d.mfa_factor_gen = status ? status->factor_gen : 0;
+            return d;
+        });
+    };
 
     httplib::Response res_at;
     res_at.status = 200;
-    auto at = make_session("alice", "local", now - std::chrono::seconds(300));
+    auto at = make_session("alice", "local", now - std::chrono::seconds(240));
+    const auto durable_at = row_aged(kWindowMs);
     CHECK(require_mfa_step_up(req, res_at, at, *db, /*window_secs=*/300, audit_fn, "X", "optional",
-                              nullptr, &durable, nullptr));
+                              nullptr, &durable_at, nullptr));
     CHECK(res_at.status == 200);
 
     httplib::Response res_past;
     res_past.status = 200;
-    auto past = make_session("alice", "local", now - std::chrono::seconds(301));
+    auto past = make_session("alice", "local", now - std::chrono::seconds(240));
+    const auto durable_past = row_aged(kWindowMs + 1);
     CHECK_FALSE(require_mfa_step_up(req, res_past, past, *db, /*window_secs=*/300, audit_fn, "X",
-                                    "optional", nullptr, &durable, nullptr));
+                                    "optional", nullptr, &durable_past, nullptr));
     CHECK(res_past.status == 401);
 }
 

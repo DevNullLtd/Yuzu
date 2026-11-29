@@ -384,9 +384,9 @@ here.
 | **Legacy** | A full_sync stops every legacy guard (`stop_all_guards_locked`) and a delta push reconstructs the guard of each rule it reconciles. A fresh guard instance starts with an unset `last_compliant`, so its first evaluation emits `guard.compliant` or `drift.detected` again (the mechanism D11 describes for File). An identical re-push therefore re-arms and re-emits for every rule. |
 | **Spark** | `GuardianSparkRuntime::attach_core` skips a rule that is attached, committed, healthy and unchanged (`reuse_existing_locked`: same key, spec and content id; not in an Unknown episode; key not faulted or dead by the recorded bit or by the backend's own health, asked at decision time; no other claim on the key except this rule's own identical in-flight arm, which is re-observed; for `FileHashEquals` a non-empty pushed hash equal to the live baseline). A committed, healthy skipped rule gets no new incarnation, lifecycle record or receipt, and re-sends no `guard.compliant`; an identical in-flight arm that is re-observed registers its existing claim's receipt and stays pending. A full_sync detaches only the rules the push omits (`detach_rules_except`, plus a kept rule on a faulted or dead key), and the persisted `rule:` rows are updated in place (only omitted rows deleted, unchanged rows not rewritten). |
 | **Why deliberate** | #4415: a full_sync used to tear down and re-arm every rule from one stuck key, which is R-proportional work per push. The operator accepted AC-18 losses (1)-(7) (loss (6) ratified on 2026-10-12 after an architect review; for loss (1) see also #5674 and the #5667 residual (a) on the census); the two that change observable behaviour here are that an identical re-push no longer repairs a lost recovery event in the server census by accident, and no longer restarts the `pending_initial` demotion clock. |
-| **Operator symptom** | On a Spark-enforced agent an identical re-push produces no new `guard.armed`/`guard.disarmed` or `guard.compliant` rows for a healthy rule, where the same push on a legacy agent does. A census row that depended on that repeat is refreshed only by the rule's next real transition or rebuild. |
+| **Operator symptom** | On a Spark-enforced agent an identical re-push produces no new `guard.armed`/`guard.disarmed` or `guard.compliant` rows for a healthy rule, where the same push on a legacy agent does. A census row that depended on that repeat is refreshed only by the rule's next real transition or rebuild, or on request: a push with `emit_verdicts` set (REST `POST /api/v1/guaranteed-state/push`, MCP `push_guardian_rules`; #5718) marks each healthy, unchanged, committed rule so that its next evaluation pass sends one fresh `guard.compliant` or `drift.detected` verdict, with nothing torn down or re-armed. That is the supported way to get the legacy re-emission back for a chosen push, and it is per push, operator-only and never sent by the heartbeat reconcile or a Baseline deploy. It is a no-op on the legacy path (a legacy agent already re-arms every carried rule on every push), it needs an agent that carries the field, and no feedback reaches the server, so verify with the rule-status read; the runbook and its limits are "Resyncing the compliance census" in `docs/user-manual/guaranteed-state.md`. On legacy Linux the systemd Service guard re-emits drift but never `guard.compliant`, so no push resyncs a compliant Linux Service rule there. |
 | **Verify at** | `agents/core/src/guardian_spark_runtime.cpp` (`reuse_existing_locked`, `attach_core`, `detach_rules_except`); `agents/core/src/guardian_engine.cpp` (`apply_rules`' full_sync branch, `put_rule_locked`); tests tagged `[4415prA]`; flip gate AC-18. |
-| **Epistemic** | reasoned-from-code and fake-mechanism unit tests on the #4415 branch, not yet a merged SHA; re-stamp `verified <SHA>` once it merges. |
+| **Epistemic** | reasoned-from-code and fake-mechanism unit tests on the #4415 branch, not yet a merged SHA; re-stamp `verified <SHA>` once it merges. The `emit_verdicts` sentences (#5718) rest on code reading and fake-mechanism unit tests too; no rig run of the flag is recorded as committed evidence (a one-off local run on 2026-11-24, with `prefer_spark` flipped locally and never committed, has no committed transcript), and legacy re-emission of a verdict (compliant, drift or unhealthy) is a Windows code-read claim, not measured. |
 
 ## E. Cadence / resource
 
@@ -588,6 +588,16 @@ doc just makes sure they're findable rather than rediscovered from scratch.
   "Guardian baseline-persistence fleet gauges" section of `docs/user-manual/metrics.md` say so.
   The alert's 15-minute `for:` and 5-minute window are untuned and are revisited at the flip
   (`docs/spark-flip-gate.md`, section 3a).
+- **#2084's mechanism-alert sentence about legacy detection.** The `description` annotations of
+  `YuzuSparkFileMechanismInert` and `YuzuSparkRegistryMechanismInert` in
+  `docs/prometheus/yuzu-alerts.yml` say "Legacy Guardian detection is unaffected by this
+  (prefer_spark is off).", and the "What it means" bullet under "Diagnosing an inert File worker or Registry
+  sweeper (Windows)" in `docs/user-manual/guaranteed-state.md` says "Guardian does not enforce
+  through Spark in production (`prefer_spark` is off), so legacy detection is unaffected by
+  this." True today; false post-flip: a rule Spark takes over has no legacy guard (A2), and one
+  whose mechanism failed at start or was never registered is `Unsupported`, withdrawn from both
+  backends (C1). Cases SM15a and SM15b in `tests/prometheus/yuzu-alerts.test.yml` assert the
+  annotation text verbatim, so a rewording of the annotations changes them too.
 
 ---
 

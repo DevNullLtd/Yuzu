@@ -18,7 +18,8 @@
  * identity-verification thread per watched directory per path_verify_interval),
  * so its steady-state CPU and thread-creation cost is not O(mechanism). That
  * verification is deadline-driven, not notification-driven: each watched
- * directory is sampled on its own 5 s schedule (path_verify_interval), run by the
+ * directory is sampled on its own schedule (5 s by default, operator-settable at
+ * boot, 0 = off; path_verify_interval), run by the
  * File mechanism itself and NOT coalesced onto the SparkEngine's timer wheel.
  * The Windows Registry mechanism does the same per idle, healthy watch of either mode (an
  * Ancestor-mode watch since #7877 item 33; not the empty-subkey root-key watch, which has no
@@ -328,6 +329,36 @@ public:
     [[nodiscard]] virtual bool set_established_sink(SparkEstablishedFn /*sink*/) { return false; }
 };
 
+/// The File mechanism's periodic directory-identity verification (#5719 item 5) is ON
+/// by default, every 5 s, and the operator can set the interval at boot with
+/// --spark-file-path-verify-interval SECONDS (#7877 item 48); the value reaches the
+/// factory below through this pure helper. The default does NOT change here: 5 s.
+/// Zero is OFF, with no verification of any kind: a renamed, moved or replaced watched
+/// directory stays healthy with no fault reported, and a directory that cannot be verified
+/// is no longer faulted. A value of 1..4 is raised to the 5 s floor, a value above the ceiling
+/// is lowered to it. A NEGATIVE value maps to the default (verification stays ON): that
+/// is defence for a direct caller of this helper, because the command-line check refuses
+/// a negative value before it can reach here. Unlike the Registry helper below, where a
+/// negative value means off, a mistaken negative here must not silently remove
+/// detection.
+inline constexpr std::chrono::milliseconds kFilePathVerifyDefault{5'000};
+inline constexpr std::chrono::milliseconds kFilePathVerifyFloor{5'000};
+inline constexpr std::int64_t kFilePathVerifyMaxSeconds = 86'400;
+
+[[nodiscard]] constexpr std::chrono::milliseconds
+clamp_file_path_verify(std::int64_t seconds) noexcept {
+    if (seconds == 0)
+        return std::chrono::milliseconds{0};
+    if (seconds < 0)
+        return kFilePathVerifyDefault;
+    if (seconds > kFilePathVerifyMaxSeconds)
+        seconds = kFilePathVerifyMaxSeconds;
+    const std::chrono::milliseconds requested{seconds * 1000};
+    return requested < kFilePathVerifyFloor ? kFilePathVerifyFloor : requested;
+}
+static_assert(clamp_file_path_verify(5) == kFilePathVerifyDefault,
+              "an operator who sets 5 s gets exactly the default, so the default is expressible");
+
 /// Platform factory: a real IOCP + ReadDirectoryChangesW file-change mechanism
 /// on Windows, `nullptr` on every other platform. This zero-argument form
 /// constructs the mechanism with NO shared F3 counter (its detached discovery
@@ -342,10 +373,15 @@ public:
 /// that guardian_active_io_workers() sums, so a probe still parked at
 /// shutdown is visible to the F3 hard-exit decision (spark_detached_call.hpp,
 /// "F3 / §24"). Same platform contract as the zero-argument form: real on
-/// Windows, `nullptr` elsewhere (the argument is ignored off Windows). A null
+/// Windows, `nullptr` elsewhere (the arguments are ignored off Windows). A null
 /// counter is accepted and behaves like the zero-argument form.
+/// `path_verify` (#7877 item 48) is the directory-identity verification interval,
+/// normally clamp_file_path_verify(cfg seconds): zero is OFF. The default argument is
+/// the 5 s default and must NEVER be zero, so a caller that passes only the counter
+/// keeps verification on; production passes the clamped operator value explicitly.
 [[nodiscard]] YUZU_EXPORT std::unique_ptr<ISparkMechanism>
-make_file_mechanism(std::shared_ptr<std::atomic<std::size_t>> f3_counter);
+make_file_mechanism(std::shared_ptr<std::atomic<std::size_t>> f3_counter,
+                    std::chrono::milliseconds path_verify = kFilePathVerifyDefault);
 
 /// The Registry mechanism's periodic path verification (#5719 item 5, #7836) is OFF
 /// by default: each verification opens the watched key by path, which on a key
@@ -639,9 +675,12 @@ struct FileMechanismTestControls {
     /// How often an idle, healthy watch re-opens its directory PATH and compares
     /// the identity of what it finds with the identity its handle was opened on
     /// (#5719 item 5: a renamed or replaced parent directory is otherwise silent).
-    /// Production default 5 s. Zero leaves the current value unchanged; a
-    /// shortened value takes effect at the next wake (the control call nudges the
-    /// worker), so a test can hold it long, change the world, then shorten it.
+    /// Production default 5 s (operator-settable at boot, #7877 item 48). Zero leaves
+    /// the current value unchanged: it can NOT switch verification off (a mechanism
+    /// built with an interval of zero, via make_file_mechanism's second argument, is
+    /// off, and a positive value here turns it on). A shortened value takes effect at
+    /// the next wake (the control call nudges the worker), so a test can hold it long,
+    /// change the world, then shorten it.
     std::chrono::milliseconds path_verify_interval{0};
     /// How long a lost path may wait for its cancelled read's completion before
     /// the stuck-drain observation (a counter and one warn) is made. Production
@@ -719,6 +758,9 @@ struct FileMechanismDebugCounters {
     std::uint64_t verify_same{0};
     std::uint64_t verify_lost{0};
     std::uint64_t verify_unverifiable{0};
+    std::uint64_t verify_launched{0};      ///< verify launches that started a worker (stays 0 with the
+                                           ///< interval off; counted before the publish-or-stale decision)
+    std::int64_t path_verify_ms{0};        ///< the effective verification interval, ms; 0 = off
     std::uint64_t verify_refused{0};       ///< verify launches refused by a full lane (expected 0:
                                            ///< admission is room-aware, so a nonzero value is a tripwire)
     std::uint64_t verify_launch_failed{0}; ///< verify launches attempted and failed to start a thread

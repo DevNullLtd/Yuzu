@@ -46,6 +46,7 @@
 #include <network_fstype.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
@@ -1192,6 +1193,120 @@ TEST_CASE("component_legs: read_mount_entries_stream fails closed, never returni
     // entries the filter drops do not count either
     const MountKeep only_root = [](const shared_mount& e) { return e.mount_point == "/"; };
     CHECK(read_mount_entries_stream(serve(table, 4096), only_root, kMaxMountTable, 1).has_value());
+}
+
+// ---- the sweep's targets ----
+
+TEST_CASE("component_legs: sweep_targets reads the mount table once and plans each kind as scan_targets would alone",
+          "[runtime][component_inventory][legs]") {
+    Tree tree;
+    for (const char* d : {"shared/nfs_a", "own/nfs_b", "py"})
+        REQUIRE(fs::create_directories(tree.root / d));
+    const std::string shared = (tree.root / "shared").string();
+    const std::string own = (tree.root / "own").string();
+    const std::string py = (tree.root / "py").string();
+    const std::string table = kLocalMount + "41 22 0:41 / " + shared + "/nfs_a rw - nfs4 srv:/a rw\n" +
+                              "42 22 0:42 / " + own + "/nfs_b rw - nfs4 srv:/b rw\n";
+    const std::array<std::optional<std::vector<std::string>>, 4> candidates{
+        std::vector<std::string>{shared, own}, std::vector<std::string>{py, (tree.root / "absent").string()},
+        std::vector<std::string>{shared}, std::nullopt};
+
+    int reads = 0;
+    const auto t = sweep_targets(candidates, [&] {
+        ++reads;
+        return read_mountinfo_stream(serve(table, 4096));
+    });
+
+    CHECK(reads == 1);
+    CHECK_FALSE(t.all.mount_table_unreadable);
+    for (std::size_t k = 0; k < 3; ++k) {
+        INFO("kind " << k);
+        REQUIRE(t.kinds[k].has_value());
+        const auto alone = scan_targets(*candidates[k], table_of(serve(table, 4096)));
+        CHECK(t.kinds[k]->roots == alone.roots);
+        CHECK(t.kinds[k]->network_mounts == alone.network_mounts);
+        CHECK(t.kinds[k]->roots_link_skipped == alone.roots_link_skipped);
+        CHECK(t.kinds[k]->roots_network_skipped == alone.roots_network_skipped);
+    }
+    CHECK_FALSE(t.kinds[3].has_value()); // not requested
+    CHECK(t.all.roots == std::vector<std::string>{shared, own, py});
+    CHECK(t.all.network_mounts == std::vector<std::string>{shared + "/nfs_a", own + "/nfs_b"});
+}
+
+TEST_CASE("component_legs: a sweep root on a network mount or behind a link is counted for its own kinds only",
+          "[runtime][component_inventory][legs]") {
+    Tree tree;
+    REQUIRE(fs::create_directories(tree.root / "real"));
+    REQUIRE(fs::create_directories(tree.root / "remote"));
+    fs::create_directory_symlink(tree.root / "real", tree.root / "linked");
+    const std::string real = (tree.root / "real").string();
+    const std::string remote = (tree.root / "remote").string();
+    const std::string linked = (tree.root / "linked").string();
+    const std::string table = kLocalMount + "41 22 0:41 / " + remote + " rw - nfs4 srv:/y rw\n";
+
+    const auto t = sweep_targets({std::vector<std::string>{real, linked}, std::vector<std::string>{real, remote},
+                                  std::vector<std::string>{real}, std::vector<std::string>{linked, remote}},
+                                 table_of(serve(table, 4096)));
+    const auto counts = [&](std::size_t k) {
+        return std::pair{t.kinds[k]->roots_link_skipped, t.kinds[k]->roots_network_skipped};
+    };
+    CHECK(counts(0) == std::pair<std::size_t, std::size_t>{1, 0});
+    CHECK(counts(1) == std::pair<std::size_t, std::size_t>{0, 1});
+    CHECK(counts(2) == std::pair<std::size_t, std::size_t>{0, 0});
+    CHECK(counts(3) == std::pair<std::size_t, std::size_t>{1, 1});
+    CHECK(t.all.roots == std::vector<std::string>{real});
+}
+
+TEST_CASE("component_legs: an unreadable mount table gives the sweep no roots for any kind and says so",
+          "[runtime][component_inventory][legs]") {
+    Tree tree;
+    const std::vector<std::string> roots{tree.root.string()};
+    std::vector<std::string> log;
+    const auto t = sweep_targets({roots, roots, roots, roots}, table_of(serve(kLocalMount, 4096, EIO)),
+                                 [&log](const std::string& p) { log.push_back(p); });
+    CHECK(t.all.mount_table_unreadable);
+    CHECK(t.all.roots.empty());
+    for (const auto& k : t.kinds) {
+        REQUIRE(k.has_value());
+        CHECK(k->mount_table_unreadable);
+        CHECK(k->roots.empty());
+    }
+    CHECK(log.empty()); // no candidate root was opened
+}
+
+TEST_CASE("component_legs: no kind's root list nests, and the sweep order names every top-level root",
+          "[runtime][component_inventory][legs]") {
+    // A lister that answers every parent with two interpreter directories.
+    const ChildLister pythons = [](const std::string&) -> std::optional<std::vector<std::string>> {
+        return std::vector<std::string>{"python3", "python3.12"};
+    };
+    const std::vector<std::vector<std::string>> kinds{candidate_roots(), python_candidate_roots(pythons),
+                                                      node_candidate_roots(), native_candidate_roots()};
+    const auto under = [](const std::string& a, const std::string& b) { return a == b || a.starts_with(b + "/"); };
+    std::vector<std::string> every;
+    for (const auto& roots : kinds) {
+        for (std::size_t i = 0; i < roots.size(); ++i)
+            for (std::size_t j = 0; j < roots.size(); ++j) {
+                INFO(roots[i] << " under " << roots[j]);
+                CHECK((i == j || !under(roots[i], roots[j])));
+            }
+        every.insert(every.end(), roots.begin(), roots.end());
+    }
+
+    const auto order = sweep_root_order();
+#if defined(__APPLE__)
+    CHECK(order == std::vector<std::string>{"/Library/Java", "/Library/Frameworks/Python.framework/Versions",
+                                            "/usr/local", "/opt/homebrew", "/Applications"});
+#else
+    CHECK(order == std::vector<std::string>{"/usr/lib/jvm", "/usr/share/java", "/usr/share/maven",
+                                            "/usr/lib/node_modules", "/usr/local/lib", "/usr/local/share",
+                                            "/opt"});
+#endif
+    for (const auto& root : every) {
+        const bool top = std::ranges::none_of(every, [&](const std::string& o) { return o != root && under(root, o); });
+        INFO(root);
+        CHECK((!top || std::ranges::find(order, root) != order.end()));
+    }
 }
 
 #endif // !_WIN32

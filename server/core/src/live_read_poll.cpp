@@ -45,6 +45,8 @@ LiveRowsVerdict reduce_rows(std::span<const StoredResponse> rows, std::string_vi
     std::ranges::sort(mine, [](const StoredResponse* a, const StoredResponse* b) { return a->id < b->id; });
 
     LiveRowsVerdict v;
+    for (const auto* r : mine)
+        v.result_status = worse(v.result_status, live_result_status_from_wire(r->plugin_result_status));
     bool failed = false;
     bool terminal = false; // ANY row with status >= 1 (a success or a failure)
     std::string failure_text;
@@ -187,6 +189,7 @@ LivePollOutcome poll_live_output(const LiveRowsFn& read_rows, std::string_view a
         case LiveOutcome::kOk:
             out.outcome = LiveOutcome::kOk;
             out.output = std::move(verdict.output);
+            out.result_status = verdict.result_status;
             if (!apply_output_cap(out, limits, read->capped))
                 return too_large();
             return out;
@@ -205,6 +208,7 @@ LivePollOutcome poll_live_output(const LiveRowsFn& read_rows, std::string_view a
             if (read->capped || verdict.output.size() > limits.max_output_bytes) {
                 out.outcome = LiveOutcome::kOk;
                 out.output = std::move(verdict.output);
+                out.result_status = verdict.result_status;
                 if (!apply_output_cap(out, limits, read->capped))
                     return too_large();
                 return out;
