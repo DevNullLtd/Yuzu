@@ -349,7 +349,7 @@ TEST_CASE("DELETE /management-groups/{id}/roles: a row over the assign cap is st
     REQUIRE(h.audits.size() == 1);
     CHECK(h.audits[0].action == "management_group.unassign_role");
     CHECK(h.audits[0].detail ==
-          std::string(1024, 'x') + "~:" + std::string(1024, 'r') + "~");
+          std::string(1024, 'x') + "~:" + std::string(1024, 'r') + "~; removed=false");
 
     // A value that fits is recorded whole, byte for byte, as before.
     h.audits.clear();
@@ -357,7 +357,7 @@ TEST_CASE("DELETE /management-groups/{id}/roles: a row over the assign cap is st
                                  "application/json");
     REQUIRE(small);
     REQUIRE(h.audits.size() == 1);
-    CHECK(h.audits[0].detail == "jane:Viewer");
+    CHECK(h.audits[0].detail == "jane:Viewer; removed=false");
 
     // The cut never splits a multi-byte character: 1023 ASCII bytes then a 2-byte character puts
     // byte 1024 inside the character, so the cut backs up to 1023.
@@ -368,7 +368,35 @@ TEST_CASE("DELETE /management-groups/{id}/roles: a row over the assign cap is st
                                  "application/json");
     REQUIRE(split);
     REQUIRE(h.audits.size() == 1);
-    CHECK(h.audits[0].detail == std::string(1023, 'x') + "~:Viewer");
+    CHECK(h.audits[0].detail == std::string(1023, 'x') + "~:Viewer; removed=false");
+
+    // A 3-byte character (U+20AC) and a 4-byte one (U+1F600) straddling the cap back up over
+    // two and three continuation bytes, and a character that ends exactly at the cap is kept
+    // whole with the cut after it. A value of exactly 1024 bytes is recorded whole, no marker.
+    struct CutCase {
+        std::string value;
+        std::string expected;
+        const char* what;
+    };
+    const std::vector<CutCase> cut_cases = {
+        {std::string(1022, 'x') + "\xE2\x82\xAC" + "yy", std::string(1022, 'x') + "~",
+         "3-byte character straddling the cap"},
+        {std::string(1021, 'x') + "\xF0\x9F\x98\x80" + "yy", std::string(1021, 'x') + "~",
+         "4-byte character straddling the cap"},
+        {std::string(1022, 'x') + "\xC3\xA9" + "yy", std::string(1022, 'x') + "\xC3\xA9" + "~",
+         "2-byte character ending exactly at the cap"},
+        {std::string(1024, 'x'), std::string(1024, 'x'), "exactly 1024 bytes, whole"},
+    };
+    for (const auto& c : cut_cases) {
+        INFO(c.what);
+        h.audits.clear();
+        auto r = h.sink.dispatch("DELETE", path,
+                                 R"({"principal_id":")" + c.value + R"(","role_name":"Viewer"})",
+                                 "application/json");
+        REQUIRE(r);
+        REQUIRE(h.audits.size() == 1);
+        CHECK(h.audits[0].detail == c.expected + ":Viewer; removed=false");
+    }
 }
 
 TEST_CASE("POST /management-groups/{id}/roles: ForensicsAnalyst is refused at group scope exactly "
@@ -986,7 +1014,7 @@ TEST_CASE("DELETE /management-groups/{id}/roles: a control byte in a field is re
     CHECK(h.mgmt_bundle->get_group_roles(gid).empty());
     REQUIRE(h.audits.size() == 1);
     CHECK(h.audits[0].result == "success");
-    CHECK(h.audits[0].detail == "someone:Viewer");
+    CHECK(h.audits[0].detail == "someone:Viewer; removed=true");
 }
 
 TEST_CASE("DELETE /management-groups/{id}/roles: a store error answers 503 with a failure row, "
@@ -1433,5 +1461,59 @@ TEST_CASE("POST /management-groups/{id}/roles: a wrong-typed or non-object body 
         REQUIRE(res);
         CHECK(res->status == 201);
         CHECK(h.mgmt_bundle->get_group_roles(gid).size() == 1);
+    }
+}
+
+TEST_CASE("DELETE /management-groups/{id}/roles: the response and the audit row tell a removal "
+          "from a no-op (#6969)",
+          "[pg][rest][mgmt_group][6969]") {
+    GroupRolesHarness h;
+    const std::string gid = make_group(h, "mg-unassign-removed-flag");
+    const std::string path = "/api/v1/management-groups/" + gid + "/roles";
+    REQUIRE(h.sink.Post(path, R"({"principal_id":"someone","role_name":"Viewer"})")->status == 201);
+
+    // A grant that is not held: still a success (idempotent), but it says nothing was removed and
+    // the held grant is untouched.
+    h.audits.clear();
+    auto noop = h.sink.dispatch("DELETE", path, R"({"principal_id":"nobody","role_name":"Viewer"})",
+                                "application/json");
+    REQUIRE(noop);
+    CHECK(noop->status == 200);
+    CHECK(noop->body.find("\"unassigned\":true") != std::string::npos);
+    CHECK(noop->body.find("\"removed\":false") != std::string::npos);
+    CHECK(h.mgmt_bundle->get_group_roles(gid).size() == 1);
+    REQUIRE(h.audits.size() == 1);
+    CHECK(h.audits[0].result == "success");
+    CHECK(h.audits[0].detail == "nobody:Viewer; removed=false");
+
+    // The held grant: removed.
+    h.audits.clear();
+    auto gone = h.sink.dispatch("DELETE", path, R"({"principal_id":"someone","role_name":"Viewer"})",
+                                "application/json");
+    REQUIRE(gone);
+    CHECK(gone->status == 200);
+    CHECK(gone->body.find("\"removed\":true") != std::string::npos);
+    CHECK(h.mgmt_bundle->get_group_roles(gid).empty());
+    REQUIRE(h.audits.size() == 1);
+    CHECK(h.audits[0].detail == "someone:Viewer; removed=true");
+}
+
+TEST_CASE("DELETE /management-groups/{id}/roles: a body that is not an object of strings answers "
+          "400, not a bare 500, and writes no row (#6969)",
+          "[pg][rest][mgmt_group][6969]") {
+    GroupRolesHarness h;
+    const std::string gid = make_group(h, "mg-unassign-body-shape");
+    const std::string path = "/api/v1/management-groups/" + gid + "/roles";
+    for (const char* body : {R"([])", R"("x")", R"(7)", R"({"principal_id":1,"role_name":"Viewer"})",
+                             R"({"principal_id":"a","role_name":null})",
+                             R"({"principal_type":5,"principal_id":"a","role_name":"Viewer"})"}) {
+        INFO(body);
+        h.audits.clear();
+        auto res = h.sink.dispatch("DELETE", path, body, "application/json");
+        REQUIRE(res);
+        CHECK(res->status == 400);
+        CHECK(res->body.find("principal_type, principal_id and role_name are strings") !=
+              std::string::npos);
+        CHECK(h.audits.empty());
     }
 }

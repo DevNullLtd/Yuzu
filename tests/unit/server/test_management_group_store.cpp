@@ -616,7 +616,15 @@ TEST_CASE("ManagementGroupStore: group role assignments", "[pg][management_group
     CHECK(roles[0].principal_id == "alice");
     CHECK(roles[0].role_name == "Operator");
 
-    store.unassign_role(*group_id, "user", "alice", "Operator");
+    // A grant that is not held is a success that removed nothing; the held one is untouched.
+    auto none = store.unassign_role(*group_id, "user", "nobody", "Operator");
+    REQUIRE(none.has_value());
+    CHECK_FALSE(*none);
+    CHECK(store.get_group_roles(*group_id).size() == 1);
+
+    auto removed = store.unassign_role(*group_id, "user", "alice", "Operator");
+    REQUIRE(removed.has_value());
+    CHECK(*removed);
     auto roles2 = store.get_group_roles(*group_id);
     CHECK(roles2.empty());
 }
@@ -683,7 +691,15 @@ TEST_CASE("ManagementGroupStore: assign_role bounds the three key fields (#6969)
                             make("user", "alice", "Operator\x01"),
                             make("user", "al\x7F" "ice", "Operator"),
                             make("user", "al\xC3", "Operator"),
-                            make("user", "al\xC0\x80" "ice", "Operator")}) {
+                            make("user", "al\xC0\x80" "ice", "Operator"),
+                            // The same three (DEL, truncated, overlong) in principal_type and
+                            // role_name, so dropping the clean-text check on one field is caught.
+                            make("user\x7F", "alice", "Operator"),
+                            make("user\xC3", "alice", "Operator"),
+                            make("user\xC0\x80", "alice", "Operator"),
+                            make("user", "alice", "Operator\x7F"),
+                            make("user", "alice", "Operator\xC3"),
+                            make("user", "alice", "Operator\xC0\x80")}) {
         auto r = store.assign_role(bad);
         REQUIRE_FALSE(r.has_value());
         CHECK(r.error() == text); // a fixed text, never an echo of the value
@@ -784,6 +800,7 @@ TEST_CASE("ManagementGroupStore: assign_role refuses a group-scoped ITServiceOwn
         CHECK_FALSE(store.assign_role(planted).has_value());
         auto d = store.unassign_role(*group_id, "user", "carol", "ITServiceOwner");
         REQUIRE(d.has_value());
+        CHECK(*d);
         CHECK(store.get_group_roles(*group_id).empty());
     }
 }

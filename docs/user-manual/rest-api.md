@@ -1306,12 +1306,14 @@ Remove a role assignment from this management group.
 
 ```json
 {
-  "data": { "unassigned": true },
+  "data": { "unassigned": true, "removed": true },
   "meta": { "api_version": "v1" }
 }
 ```
 
-**Errors:** `400` if `role_name`, `principal_id` or `principal_type` contains a NUL or other control byte, or is not valid UTF-8 (audited `management_group.unassign_role`, `result=denied`, `detail=invalid_role_name`, `invalid_principal_id` or `invalid_principal_type`); a grant whose stored `principal_id` or `role_name` already carries a control byte therefore cannot be removed through this route (see the upgrade note in `upgrading.md`). `503` if the store could not apply the removal (audited `result=failure`, `detail=store_error`). `unassigned: true` and the success audit row are only produced after the store reports the removal.
+`unassigned` is always `true` on success: the call is idempotent, and removing a grant that is not held is not an error. `removed` is `true` when a grant row was removed and `false` when none matched, so a mistyped `principal_id` or `role_name` can be told from a removal; the audit row records the same as `removed=true` or `removed=false`.
+
+**Errors:** `400` if the body is not a JSON object whose `principal_type`, `principal_id` and `role_name` are strings (no audit row); `400` if `role_name`, `principal_id` or `principal_type` contains a NUL or other control byte, or is not valid UTF-8 (audited `management_group.unassign_role`, `result=denied`, `detail=invalid_role_name`, `invalid_principal_id` or `invalid_principal_type`); a grant whose stored `principal_id` or `role_name` already carries a control byte therefore cannot be removed through this route (see the upgrade note in `upgrading.md`). `503` if the store could not apply the removal (audited `result=failure`, `detail=store_error`). The success response and the success audit row are produced only after the store has answered, and a `503` writes neither.
 
 ---
 

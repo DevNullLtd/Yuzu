@@ -410,10 +410,12 @@ Returns `200 OK`:
 
 ```json
 {
-  "data": { "unassigned": true },
+  "data": { "unassigned": true, "removed": true },
   "meta": { "api_version": "v1" }
 }
 ```
+
+`removed` is `false` when no such assignment existed (the call is idempotent and still answers `200`).
 
 The caller must hold global `ManagementGroup:Write` or `ITServiceOwner` on the target group. A caller admitted only as `ITServiceOwner` of the group can remove only `Operator` and `Viewer` assignments (`403` otherwise); removing an `ITServiceOwner` assignment needs the global `ManagementGroup:Write` permission.
 

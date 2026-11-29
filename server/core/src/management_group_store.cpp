@@ -850,7 +850,7 @@ ManagementGroupStore::assign_role(const GroupRoleAssignment& assignment) {
     return {};
 }
 
-std::expected<void, std::string>
+std::expected<bool, std::string>
 ManagementGroupStore::unassign_role(const std::string& group_id, const std::string& principal_type,
                                     const std::string& principal_id, const std::string& role_name) {
     if (!open_)
@@ -865,7 +865,9 @@ ManagementGroupStore::unassign_role(const std::string& group_id, const std::stri
         std::vector<std::string>{group_id, principal_type, principal_id, role_name});
     if (r.status() != PGRES_COMMAND_OK)
         return std::unexpected(std::string("unassign_role failed: ") + PQerrorMessage(lease.get()));
-    return {};
+    // true only when a row was actually deleted: a DELETE that matched nothing is still a
+    // success (the call is idempotent) but must not read as a removal.
+    return std::string_view(PQcmdTuples(r.get())) != "0";
 }
 
 std::vector<GroupRoleAssignment>

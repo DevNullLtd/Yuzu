@@ -1229,7 +1229,7 @@ const std::string& openapi_spec() {
       "MgmtGroupRoleAssignment": {"type": "object", "required": ["group_id", "principal_type", "principal_id", "role_name"], "properties": {"group_id": {"type": "string"}, "principal_type": {"type": "string", "description": "user, group or engine."}, "principal_id": {"type": "string"}, "role_name": {"type": "string"}}},
       "MgmtGroupRoleListResponse": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"type": "array", "items": {"$ref": "#/components/schemas/MgmtGroupRoleAssignment"}}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}},
       "MgmtGroupRoleAssignedResponse": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"type": "object", "required": ["assigned"], "properties": {"assigned": {"type": "boolean"}}}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}},
-      "MgmtGroupRoleUnassignedResponse": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"type": "object", "required": ["unassigned"], "properties": {"unassigned": {"type": "boolean", "description": "Always true; unassigning a role that is not held is not an error."}}}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}},
+      "MgmtGroupRoleUnassignedResponse": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"type": "object", "required": ["unassigned"], "properties": {"unassigned": {"type": "boolean", "description": "Always true; unassigning a role that is not held is not an error."}, "removed": {"type": "boolean", "description": "True when a grant row was removed, false when none matched (the call changed nothing)."}}}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}},
 )json"
         R"json(
       "MgmtGroupAgentCountPreviewResponse": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"type": "object", "required": ["agent_count", "unindexed_filter_keys"], "properties": {"agent_count": {"type": "integer", "description": "Visible agents matching the filters; 0 when no filter is supplied."}, "unindexed_filter_keys": {"type": "array", "items": {"type": "string"}, "description": "Mangled column keys of filters whose value exceeds the ingest bound, so the count can be 0 or an undercount; empty when none."}}}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}},
@@ -2073,7 +2073,7 @@ const std::string& openapi_spec() {
     "/management-groups/{id}/roles": {
       "get": {"operationId": "getManagementGroupsByIdRoles", "summary": "List roles assigned to a management group", "tags": ["Management Groups"], "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}], "responses": {"200": {"description": "List of role assignments", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/MgmtGroupRoleListResponse"}}}}}},
       "post": {"operationId": "postManagementGroupsByIdRoles", "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["principal_id", "role_name"], "properties": {"principal_type": {"type": "string", "default": "user"}, "principal_id": {"type": "string"}, "role_name": {"type": "string", "enum": ["Operator", "Viewer"], "description": "Only these two roles can be delegated; any other value is a 403."}}}}}}, "summary": "Assign a role on a management group", "tags": ["Management Groups"], "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}], "responses": {"201": {"description": "Role assigned", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/MgmtGroupRoleAssignedResponse"}}}}, "400": {"description": "Invalid JSON, a body that is not an object, a field of the wrong type, a missing field, a control byte or invalid UTF-8 in a field, a principal_id longer than 1024 bytes, or the store refuses the assignment as invalid"}, "404": {"description": "No management group has that id; nothing is written and no audit row is added"}, "503": {"description": "Store fault: nothing was assigned (retryable; envelope includes retry_after_ms)"}}},
-      "delete": {"operationId": "deleteManagementGroupsByIdRoles", "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "description": "The body, not the URL, names the grant to remove.", "properties": {"principal_type": {"type": "string", "default": "user"}, "principal_id": {"type": "string"}, "role_name": {"type": "string"}}}}}}, "summary": "Unassign a role from a management group", "tags": ["Management Groups"], "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}], "responses": {"200": {"description": "Role unassigned", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/MgmtGroupRoleUnassignedResponse"}}}}, "400": {"description": "Invalid JSON, or a control byte or invalid UTF-8 in a field"}, "503": {"description": "Store fault: nothing was unassigned (retryable; envelope includes retry_after_ms)"}}}
+      "delete": {"operationId": "deleteManagementGroupsByIdRoles", "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "description": "The body, not the URL, names the grant to remove.", "properties": {"principal_type": {"type": "string", "default": "user"}, "principal_id": {"type": "string"}, "role_name": {"type": "string"}}}}}}, "summary": "Unassign a role from a management group", "tags": ["Management Groups"], "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}], "responses": {"200": {"description": "Role unassigned", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/MgmtGroupRoleUnassignedResponse"}}}}, "400": {"description": "Invalid JSON, a body that is not an object, a field that is not a string, or a control byte or invalid UTF-8 in a field"}, "503": {"description": "Store fault: nothing was unassigned (retryable; envelope includes retry_after_ms)"}}}
     },
     "/management-groups/agent-count-preview": {
       "get": {"operationId": "getManagementGroupsAgentCountPreview", "summary": "Preview the agent count a would-be management group would match", "tags": ["Management Groups"], "description": "MCP twin: preview_management_group_agent_count. REST/MCP twin of the dashboard's /fragments/create-group-form live scoped count; this route and the MCP twin return the same result; the dashboard fragment computes its own equivalent count, except that for an over-bound filter it hides the count and shows a static sentence. Used before POST /api/v1/management-groups to preview how many currently-visible agents would match. Requires ManagementGroup:Write, matching the fragment's permission check exactly (only an operator who could create the group may preview it), not ManagementGroup:Read, even though this route performs no mutation. filters are supplied as repeated query params using the SAME mangling the fragment applies to a column name (lowercase, spaces/dashes -> underscore, e.g. Local Addr -> local_addr) but WITHOUT the fragment's f_ key prefix (supply local_addr, not f_local_addr); an empty filter set returns a genuine 0 (no scoped count to report), never a store read. Scope is the set of agents visible to the caller under Response:Read, with an elevated session getting the JIT full-fleet view. The response also carries unindexed_filter_keys (always present; empty when none): the mangled keys of any filter whose value is longer than 2048 bytes as ingest stores it (a NUL or invalid UTF-8 byte counts as 3), in a stable order (sorted by key) without duplicates. Such a value is not indexed in newly stored responses, so when this list is non-empty agent_count can be 0 or an undercount. Forensics-tier rows (those written by a plugin with an action on the Forensics securable) are counted only for a caller who also holds Forensics:Read: a global grant (there is no management-group-scoped read tier for these rows, so a grant scoped to a management group does not admit them), and with RBAC off Forensics:Read is administrator-only. For any other caller those rows are absent from the count, with no marker, so a low or zero count does NOT prove that no matching data exists. If the caller's Forensics authority cannot be determined the route answers a retryable 503 (retry_after_ms) instead of a partial count.", "parameters": [{"name": "command_id", "in": "query", "schema": {"type": "string"}, "description": "The response set's instruction/command id to count against"}, {"name": "plugin", "in": "query", "schema": {"type": "string"}, "description": "Plugin name whose response columns the filter keys are matched against"}], "responses": {"200": {"description": "{data: {agent_count, unindexed_filter_keys}, meta}", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/MgmtGroupAgentCountPreviewResponse"}}}}, "401": {"description": "Not authenticated"}, "403": {"description": "Caller lacks ManagementGroup:Write"}, "503": {"description": "Response store degraded (preview unavailable), or the caller's Forensics authority could not be determined (retryable); envelope includes retry_after_ms."}}}
@@ -5689,6 +5689,22 @@ void RestApiV1::register_routes(
                 return;
             }
 
+            // The body must be an object whose three fields, when present, are strings: checked
+            // here, before the accessors below can throw (a bare 500). Not defaulted either: a
+            // numeric principal_type must not read as "user".
+            const auto is_string_or_absent = [&body](const char* key) {
+                return !body.contains(key) || body[key].is_string();
+            };
+            if (!body.is_object() || !is_string_or_absent("principal_type") ||
+                !is_string_or_absent("principal_id") || !is_string_or_absent("role_name")) {
+                res.status = 400;
+                res.set_content(detail::a4_error(res, "the body must be a JSON object whose "
+                                                      "principal_type, principal_id and role_name "
+                                                      "are strings"),
+                                "application/json");
+                return;
+            }
+
             auto principal_type = body.value("principal_type", "user");
             auto principal_id = body.value("principal_id", "");
             auto role_name = body.value("role_name", "");
@@ -5737,9 +5753,9 @@ void RestApiV1::register_routes(
                 return;
             }
 
-            if (auto unassigned =
-                    mgmt_store->unassign_role(group_id, principal_type, principal_id, role_name);
-                !unassigned) {
+            const auto unassigned =
+                mgmt_store->unassign_role(group_id, principal_type, principal_id, role_name);
+            if (!unassigned) {
                 spdlog::warn("management_group.unassign_role store failure: {}",
                              unassigned.error());
                 audit_fn(req, "management_group.unassign_role", "failure", "ManagementGroup",
@@ -5749,20 +5765,27 @@ void RestApiV1::register_routes(
             }
             // Bounded: this route has no length cap (a row over the assign cap, written some other
             // way, must stay removable), so the audit detail is cut here rather than carrying a
-            // multi-MiB body into the audit store.
+            // multi-MiB body into the audit store. Each value is cut at the cap of its own field.
             // The values passed `mgmt_text_ok` (valid UTF-8), so backing the cut up over
             // continuation bytes ends it on a character boundary.
-            const auto cut = [](const std::string& v) {
-                if (v.size() <= kMgmtGroupPrincipalIdMaxBytes)
+            const auto cut = [](const std::string& v, std::size_t cap) {
+                if (v.size() <= cap)
                     return v;
-                std::size_t n = kMgmtGroupPrincipalIdMaxBytes;
+                std::size_t n = cap;
                 while (n > 0 && (static_cast<unsigned char>(v[n]) & 0xC0) == 0x80)
                     --n;
                 return v.substr(0, n) + "~";
             };
+            // removed=<bool> (the convention of the sibling unassign routes) tells an actual
+            // removal from an idempotent no-op in the audit log alone.
             audit_fn(req, "management_group.unassign_role", "success", "ManagementGroup", group_id,
-                     cut(principal_id) + ":" + cut(role_name));
-            res.set_content(ok_json(JObj().add("unassigned", true).str()), "application/json");
+                     cut(principal_id, kMgmtGroupPrincipalIdMaxBytes) + ":" +
+                         cut(role_name, kMgmtGroupRoleNameMaxBytes) +
+                         "; removed=" + (*unassigned ? "true" : "false"));
+            // `unassigned` stays true (the call is idempotent); `removed` says whether a row went.
+            res.set_content(
+                ok_json(JObj().add("unassigned", true).add("removed", *unassigned).str()),
+                "application/json");
         });
 
     // GET /api/v1/management-groups/agent-count-preview (#4033, #2146 Batch

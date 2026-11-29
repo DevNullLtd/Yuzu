@@ -33646,7 +33646,10 @@ TEST_CASE("MCP assign_management_group_role: an over-long principal_type reaches
     CHECK(body["error"]["code"] == yuzu::server::mcp::kInvalidParams);
     CHECK(body["error"]["message"] == "principal_type, principal_id and role_name must be 1-1024 bytes");
     CHECK(body["error"]["message"].get<std::string>().find("xxxx") == std::string::npos); // no echo
-    // A client error is not retryable: the hint is present and null (no retry delay).
+    // A client error is not retryable: the hint is present and null (no retry delay). `contains`
+    // first, because indexing a non-const json inserts a null for a missing key.
+    REQUIRE(body["error"].contains("data"));
+    REQUIRE(body["error"]["data"].contains("retry_after_ms"));
     CHECK(body["error"]["data"]["retry_after_ms"].is_null());
     CHECK(store.get_group_roles(*created).empty());
 }
