@@ -160,13 +160,12 @@ inline constexpr int kV3MaxCanonicalPasses = 8;
 v3_report_hash(std::vector<std::pair<std::string, std::string>> held);
 
 // ── Components (the `component_inventory` facet) ─────────────────────────────────────────
-// No plugin produces component rows yet (the evidence collector is a later change); the
-// records and hashes are pinned to the server recipe now so that change cannot drift.
-// component_normal_form clamps `path` and `anchor_app` but applies NO machine-root allowlist to
-// them (ADR-0016 holds the component writer to the slot-13 precondition: the server stores both
-// as sent). The producer (SAM-40) must canonicalise each row ONCE, apply the allowlist there,
-// and pin planner-vs-wire equality for component sections the way the installed-software tests
-// below do; nothing reaches the wire until it exists.
+// The records and hashes are pinned to the server recipe. v3_component_record and the hash
+// functions below normalise by the recipe only (clamp_field, the closed version_source set) and
+// apply NO machine-root allowlist to `path` or `anchor_app` (the server stores both as sent, and
+// ADR-0016 holds the component writer to the slot-13 precondition). The allowlist is applied once,
+// in v3_component_wire_form, and plan_component_section (below) is the one producer of a component
+// section: the record the section hash and row hashes are taken over is the record on the wire.
 
 struct SwComponent {
     std::string kind;
@@ -189,6 +188,23 @@ struct SwComponent {
 /// server refuses the section that carries one).
 [[nodiscard]] YUZU_EXPORT std::string v3_component_section_hash(std::vector<SwComponent> rows);
 
+/// The one stored form of a component row for the wire, or nullopt when the row cannot be sent.
+/// `path` is the component path rule applied to the clamped path. A plain path is
+/// machine_install_location (the slot-13 machine-root allowlist: a row whose path is blank after
+/// it is refused). A nested path `<archive>!<member>` (the first `!` with a name byte on each side)
+/// has the allowlist applied to the archive half alone; the member name is the archive's own text
+/// and is kept byte for byte, and only when it is plain (not empty, no control byte, no `\`, no
+/// empty, `.` or `..` segment), so a member name can never move a row to another folder. The whole
+/// path, read as one location, must also sit under a machine root. Known limit: a folder or file
+/// name holding a `!` with a name byte on each side (`Big! Tool`) is read as an archive from there
+/// on, so on the Windows shape the rest of that path keeps the plugin's `/`, and the same path
+/// spelt with `\` after the `!` is refused; the plugin writes `/` on every OS, and the rule is
+/// lexical because the `comp` record carries one path field. `anchor_app` is one folder name and is
+/// emptied when it holds a `/` or a `\`, then the closed-set normal form of v3_component_record
+/// applies; a row whose kind or name is empty after clamping is refused (the server refuses the
+/// section that carries one).
+[[nodiscard]] YUZU_EXPORT std::optional<SwComponent> v3_component_wire_form(const SwComponent& c);
+
 // ── Planning a section ───────────────────────────────────────────────────────────────────
 
 /// What the server holds for a facet as far as the agent knows: the section hash it last
@@ -202,12 +218,12 @@ struct AckedSet {
 struct SectionPlan {
     std::string facet;
     V3Status status{V3Status::not_collected};
-    std::string token;  ///< bounded reason (sanitised by the writer); empty for full/delta
+    std::string token;  ///< bounded reason (sanitised by the writer); a component plan sets it on every outcome
     std::string base;   ///< delta: the acked section hash the delta applies on
     std::string expect; ///< delta: the section hash after the delta; empty otherwise
     std::vector<SwEntry> adds;          ///< full: every row; delta: the `+` rows
     std::vector<std::string> deletes;   ///< delta: row hashes of the `-` records
-    std::vector<SwComponent> components; ///< full component_inventory only
+    std::vector<SwComponent> components; ///< component_inventory only: the wire-form rows (full: every row; delta: the `comp` rows)
     std::int64_t duration_ms{0};
     std::int64_t bytes_read{0};
     // Planner facts, not on the wire.
@@ -231,6 +247,35 @@ struct SectionPlan {
                                                    const std::optional<AckedSet>& acked,
                                                    bool need_full);
 
+/// A component section and what the planner dropped to make it.
+struct ComponentPlan {
+    SectionPlan plan; ///< facet `component_inventory`; never `oversize`
+    /// Rows dropped for a path the component path rule refused: outside a machine root, or a nested
+    /// member name that is not plain.
+    std::size_t path_refused{0};
+    /// Rows dropped because their (kind, path) was already kept.
+    std::size_t duplicate_path{0};
+    /// What the tail cut: rows past kV3MaxComponents, or rows past kV3SectionByteBudget.
+    enum class Cut { none, rows, bytes } cut{Cut::none};
+};
+
+/// Plan the `component_inventory` section from the current rows. Every row goes through
+/// v3_component_wire_form; the rows are sorted in the server's comparator order, whole-record
+/// duplicates are dropped, and the first row of each (kind, path) is kept (the server answers a
+/// repeated pair `mismatch` for ever). The sorted tail is cut to kV3MaxComponents and then until
+/// the FULL form fits kV3SectionByteBudget, so the planner never answers `oversize`.
+/// `caller_token` is the caller's own section token (its markers are copied, never parsed);
+/// `cut=rows` or `cut=bytes` is appended to it (comma-joined) when the tail was cut, and the
+/// result is `plan.token`, set on every outcome. `acked_token` is the token the server is KNOWN to
+/// hold, nullopt when it is not known. The decision is plan_section's, with the token as part of
+/// the state: a set whose hash is acked but whose final token differs from `acked_token` (or
+/// whose `acked_token` is unknown) is an empty `delta` (base == expect == section_hash) that
+/// delivers the token, never `unchanged`; an acked hash that differs from the new one with no row
+/// changed is a resync, `full`.
+[[nodiscard]] YUZU_EXPORT ComponentPlan plan_component_section(
+    std::vector<SwComponent> rows, const std::optional<AckedSet>& acked, bool need_full,
+    std::string_view caller_token, const std::optional<std::string>& acked_token);
+
 /// A status-only section (constrained, timeout, oversize, not_collected, disabled).
 [[nodiscard]] YUZU_EXPORT SectionPlan status_section(std::string facet, V3Status status,
                                                      std::string token);
@@ -247,8 +292,9 @@ struct V3Blob {
 /// section count within kV3MaxSections. A row-bearing section that would cross a cap (it fits
 /// alone, the planner guarantees it) is deferred: not written and not claimed held, so the
 /// next collection sends it. An `unchanged` plan is skipped (it is in neither list).
-/// `adds` are written byte for byte as planned: plan_section is the ONE normalisation point, so
-/// the record the section hash and row hashes were taken over is the record on the wire.
+/// `adds` and `components` are written byte for byte as planned: plan_section and
+/// plan_component_section are the ONE normalisation point of their facets, so the record the
+/// section hash and row hashes were taken over is the record on the wire.
 [[nodiscard]] YUZU_EXPORT V3Blob write_v3_blob(const std::vector<SectionPlan>& plans);
 
 // ── The persisted acked set ──────────────────────────────────────────────────────────────
