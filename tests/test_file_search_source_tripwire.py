@@ -209,6 +209,10 @@ SRC_REQUIRED: list[tuple[str, str, str, str]] = [
      "the FIEMAP request carries the flags of the pure request builder (flags 0, no sync)"),
     ("attr-only-open", CONFINED_WIN, "nt_open_relative(parent, wide, FILE_READ_ATTRIBUTES | SYNCHRONIZE,",
      "the attribute-only file open asks for FILE_READ_ATTRIBUTES | SYNCHRONIZE and no data right"),
+    ("shell-header-limit", os.path.join(PLUGIN_SRC, "file_search_shell.cpp"),
+     "b.header_read_limit = yuzu::agent::kBinaryVersionDeadline;",
+     "a filtered slice's bound must add the limit both shells give the header read, or a slow healthy filtered "
+     "slice answers timed_out and counts toward stalled"),
     # The reader's thread environment: each name is the one use that sets it up.
     ("reader-cap-raise", READER_CPP,
      "Opened open_posix(const std::vector<std::string>& parts) {\n#if defined(__linux__)\n"

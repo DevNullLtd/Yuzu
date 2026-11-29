@@ -39,9 +39,9 @@
  * The slot is released ONLY by the pool thread of the slice that took it, through one RAII guard.
  *
  * A SLICE GIVEN UP ON. When the bound passes, the pool thread tells the worker through a shared flag: one that
- * comes back makes no leg after its load check, and a walk under way ends at its next entry or listing. The
- * worker given up on is recorded against the unit's volume (file_search_state.hpp). A load reading itself does
- * not hold a worker past its time limit (agents/core/src/device_load_read.hpp).
+ * comes back makes no leg after its load check, and a walk under way starts no header read and ends at its next
+ * entry or listing. The worker given up on is recorded against the unit's volume (file_search_state.hpp). A load
+ * reading itself does not hold a worker past its time limit (agents/core/src/device_load_read.hpp).
  *
  * ROWS. Matches and their extents rows first (with a version or product filter each match is followed by its
  * version row, and only a match whose header satisfied every filter is reported at all), then the coverage
@@ -200,8 +200,8 @@ struct WorkInput {
     Os os{Os::linux_os};
     DoneFlag done;
     // Raised by the pool thread when the bound passed: nobody reads this result. The worker reads it after its
-    // load check and before every entry and listing, so one that returns late from making its leg, the root check
-    // or the profile read starts no walk.
+    // load check, before every entry and listing and before a header read, so one that returns late from making its
+    // leg, the root check or the profile read starts no walk, and one late from a file's facts reads no header.
     std::shared_ptr<std::atomic<bool>> given_up;
 };
 
@@ -392,6 +392,9 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
                 // the version first (and the extents only for a match) is the upgrade if a filtered walk over
                 // a large tree measures the extra opens.
                 if (filtering) {
+                    // Discarded result: take no read slot. Never on a stop or yield, whose cursor passes this entry.
+                    if (in.given_up->load())
+                        return false;
                     const VersionFacts v = leg.version(dir, e, m.id);
                     switch (judge_version(in.version, in.product, v)) {
                     case VersionVerdict::skip:

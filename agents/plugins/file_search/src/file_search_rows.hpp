@@ -55,8 +55,8 @@ enum class Os { linux_os, macos, windows };
 
 /// A search ends, with its own reason, when its next cursor would reach this sequence number.
 inline constexpr std::uint64_t kMaxSlices = 5'000;
-/// How long past the slice time (and the load check's measuring window, when there is one) the pool thread
-/// waits for the worker before it abandons it.
+/// How long past the slice time (and the load check's measuring window, when there is one, and one header read's
+/// time limit when the search carries a filter) the pool thread waits for the worker before it abandons it.
 inline constexpr std::chrono::milliseconds kSliceGrace{5'000};
 /// Volumes (units, then refused rows) one search plans; the rest are counted, never silently lost.
 inline constexpr std::size_t kMaxVolumes = 64;

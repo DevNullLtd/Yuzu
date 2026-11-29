@@ -1013,6 +1013,8 @@ TEST_CASE("file_search driver: a timeout abandons its worker, the volume reads s
     filtered.b.header_read_limit = rig.b.header_read_limit;
     static_cast<void>(checked_slice(make_filtered(kCtl, ">=1"), filtered.b));
     CHECK(filtered.last_timeout == filtered.b.limits.slice + filtered.b.header_read_limit + kSliceGrace);
+    static_cast<void>(checked_slice(make_filtered(kCtl, "", "YUZU fixture"), filtered.b)); // a product alone too
+    CHECK(filtered.last_timeout == filtered.b.limits.slice + filtered.b.header_read_limit + kSliceGrace);
     CHECK(rig.state.abandoned_count() == 1);
     CHECK(rig.state.is_stalled(key0));
     CHECK_FALSE(rig.slot.load());
@@ -2717,6 +2719,8 @@ TEST_CASE("file_search driver: a busy device refuses the slice before any search
     check_device_busy(checked_slice(make_filtered(kCtl, ">=1"), rig.b));
     CHECK(rig.last_timeout ==
           rig.b.limits.slice + rig.b.limits.load.precheck_window + rig.b.header_read_limit + kSliceGrace);
+    CHECK(rig.legs.empty()); // refused too: no leg, and no header read
+    CHECK(rig.version_calls.empty());
 }
 
 TEST_CASE("file_search driver: refused attempts keep the cursor and its sequence and record no stall",
@@ -2806,6 +2810,7 @@ TEST_CASE("file_search driver: with a filter a slice the load check ends early d
     CHECK(first.reason == "device_busy");
     CHECK(first.load.yielded);
     REQUIRE_FALSE(first.cursor.empty());
+    CHECK(coverage_says(first, "|load_busy=cpu|load_unchecked=none"));
     const std::size_t matches = count_rows(Run{{first}}, "match|");
     REQUIRE(matches > 0);
     CHECK(matches < found(unpaced).size());
@@ -2824,6 +2829,7 @@ TEST_CASE("file_search driver: with a filter a slice the load check ends early d
     Run all{{first}};
     while (!all.last().cursor.empty() && all.slices.size() < 50)
         all.slices.push_back(checked_slice(make_filtered(kCtl, ">=3", "", "/r", all.last().cursor), rig.b));
+    CHECK(all.last().cursor.empty());    // the search ended, not the loop's cap
     CHECK(found(all) == found(unpaced)); // every satisfying file, once
     CHECK(count_rows(all, "version|") == count_rows(all, "match|"));
     CHECK(count_rows(all, "gap|") == 1);
@@ -3193,4 +3199,21 @@ TEST_CASE("file_search driver: a worker blocked in a listing after clear load re
 
     hang.release(); // the listing returns: the worker was given up on, so it lists nothing further
     CHECK(asked.size() == 2); // the root and the directory it was blocked in
+}
+
+TEST_CASE("file_search driver: a worker given up on while opening a file's facts starts no header read",
+          "[file_search][file_search_driver]") {
+    Rig rig;
+    rig.fs.add_file("/r/yuzu-fs-control-1.bin", "");
+    rig.fs.add_file("/r/yuzu-fs-control-2.bin", "");
+    Hang hang;
+    rig.facts_hook = [&hang](const std::string&) { hang.hang(); };
+    const yuzu::test::ScopeExit let_go{[&hang] { hang.release(); }}; // a failed case must not block on the worker
+    rig.b.run_bounded = hang.runner();
+    const SliceResult r = checked_slice(make_filtered(kCtl, ">=1"), rig.b);
+    CHECK(r.reason == "timed_out");
+
+    hang.release(); // the facts open returns: nobody reads this result, so no header is read for it
+    CHECK(rig.facts_calls.size() == 1); // and the walk ends before the next entry
+    CHECK(rig.version_calls.empty());
 }
