@@ -1077,7 +1077,8 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
         {"file_search.search",
          "On-demand, resumable search of the local disks of one device under an absolute root, by "
          "leaf-name pattern: names, types, sizes, times and the extents of every matched file; "
-         "matched files are opened and never read and no file content is read or hashed. One call is one slice: "
+         "matched files are opened, and a bounded header read happens only when a version or product "
+         "filter is present; no file content is returned or hashed. One call is one slice: "
          "repeat with the cursor row until a slice answers without one, and read the coverage row "
          "(an empty result is never confusable with a partial or failed one). Linux, macOS and "
          "Windows (fixed volumes, walk and extents only); read-only, on by default, AdminOrApproval; stored results are "
