@@ -14,7 +14,9 @@
  * are answered Abandoned until the blocked worker returns. Every field of a result other than
  * `status` is meaningful only when status == Completed.
  *
- * WHAT THEY MAY DO (pinned by tests/test_win_ntfs_enum_lexical.py)
+ * WHAT THEY MAY DO. tests/test_win_ntfs_enum_lexical.py pins the control codes, the path opens and
+ * the rights over win_ntfs_enum.cpp. The name grammar and the non-Windows answer are held by unit
+ * tests; the sharing mode of the opens is pinned by neither.
  *   - The volume argument must pass ntfs::valid_volume_name ("C:" or "Volume{guid}") or the answer
  *     is win_error 87 with no call.
  *   - read_ntfs_volume and read_usn_enum_page open the volume device GENERIC_READ with full
@@ -23,9 +25,15 @@
  *     it. That open needs an administrator: an unprivileged caller is answered Completed with
  *     win_error 5 and decides for itself what that means.
  *   - read_file_names_by_id never opens the volume device. It opens the volume root directory as
- *     the OpenFileById hint, and each by-id open asks FILE_READ_ATTRIBUTES only and opens a reparse
- *     point as itself. No privilege is enabled or adjusted, so an ACL refusal stays a refusal (that
- *     id's win_error is 5).
+ *     the OpenFileById hint (and sends it FSCTL_GET_NTFS_VOLUME_DATA, a code that needs no access
+ *     right, for the volume's serial), and each by-id open asks FILE_READ_ATTRIBUTES only and
+ *     opens a reparse point as itself.
+ *   - This code enables and adjusts no privilege (pinned). But the by-id opens carry backup
+ *     semantics on the process token, so while SeBackupPrivilege is enabled on it (the service
+ *     account, or another agent thread inside a PrivilegeScope) a file's ACL does not refuse them.
+ *     Names are NOT access-controlled by this call: the enumeration already gives every name to the
+ *     same caller. An id's win_error 5 is that token refused at that moment, never a statement
+ *     about who may see the name.
  *   - Non-Windows builds answer Completed with win_error 120 (ERROR_CALL_NOT_IMPLEMENTED).
  * The worker opens, uses and closes every handle itself; its arguments are copies; the result is
  * plain data.
@@ -62,8 +70,8 @@ struct NtfsFileId {
     std::uint64_t hi = 0;
 };
 
-/// Whether a device pays a seek penalty. `unknown` is a device that did not answer, never `none`
-/// (solid state).
+/// Whether a device pays a seek penalty. `unknown` is a device that did not answer or was not asked
+/// (a volume that is not NTFS returns before the storage queries), never `none` (solid state).
 enum class SeekPenalty { unknown, none, incurs };
 
 /// The facts of one volume. win_error is 0 when every fact was read, else the first failing
@@ -79,14 +87,24 @@ struct NtfsVolume {
     bool journal_active = false;
     std::uint64_t journal_id = 0;     ///< 0 when the journal is not active
     SeekPenalty seek_penalty = SeekPenalty::unknown;
-    std::uint32_t bus_type = 0;       ///< STORAGE_BUS_TYPE; 0 unknown
+    std::uint32_t bus_type = 0;       ///< STORAGE_BUS_TYPE; 0 unknown (not answered or not asked)
 };
 
-/// One FSCTL_ENUM_USN_DATA call.
+/// VOLUME IDENTITY. Every call re-opens the volume by name, and a start id or an id list means
+/// something only on the volume that produced it. Each page and each names result therefore
+/// carries `volume_serial`, read with FSCTL_GET_NTFS_VOLUME_DATA from the handle its data came
+/// from, and a serial that cannot be read fails the call. A caller joins pages and names batches
+/// only while every volume_serial equals the first; on a change the listing is incomplete. Two
+/// volumes cloned from one image share a serial, so equal serials are necessary, not sufficient.
+
+/// One FSCTL_ENUM_USN_DATA call. A page with win_error or parse_error set carries no records and no
+/// next_frn and ends the walk as incomplete: a caller never restarts it from FRN 0 or resumes it
+/// from a next_frn of 0. An `end` page carries its volume_serial.
 struct UsnEnumPage {
     BoundedStatus status = BoundedStatus::Rejected;
     std::uint32_t win_error = 0;
     bool end = false;                 ///< ERROR_HANDLE_EOF: there is no page past the start id
+    std::uint64_t volume_serial = 0;  ///< of the volume the page was read from (see above)
     std::uint64_t next_frn = 0;       ///< the start id to pass for the next page
     std::optional<yuzu::shared::ntfs::UsnParseError> parse_error; ///< the buffer was refused: no records
     std::vector<yuzu::shared::ntfs::UsnRecord> records;
@@ -96,8 +114,9 @@ struct UsnEnumPage {
 struct FileNameEntry {
     std::uint32_t win_error = 0;      ///< 0 resolved; else the id's own code, or the unattempted code
     bool truncated = false;           ///< a name is missing: more links than the cap or than the
-                                      ///< read buffer held, or a parent directory this token cannot
-                                      ///< open
+                                      ///< read buffer held, a link whose parent directory's open
+                                      ///< was refused or whose path could not be read, or the
+                                      ///< time budget ended between two links
     std::vector<std::u16string> paths; ///< one per hard link, volume-relative UTF-16
 };
 
@@ -109,16 +128,23 @@ struct FileNameEntry {
 /// the result size cap was reached. An attempted id keeps its own win_error (0 on success). A
 /// caller can therefore never read a short answer as a full one: it resumes from ids[processed].
 /// When status is not Completed, `entries` is empty and every id is unprocessed. When a whole
-/// call fails (the volume root cannot be opened, the volume name or id count is refused), every
-/// entry carries that code and processed is 0.
+/// call fails (the volume root cannot be opened or its serial read, the volume name or id count
+/// is refused), every entry carries that code and processed is 0.
 ///
-/// The worker stops taking new ids once three quarters of the call's deadline has elapsed, so the
-/// partial answer returns inside the caller's wait instead of being discarded as TimedOut. One
-/// by-id open that itself blocks past the whole deadline still ends the call as TimedOut.
+/// The first id is always attempted, so a Completed answer to a non-empty batch has processed of
+/// at least 1 unless win_error is set; a first id that itself runs past the deadline is an honest
+/// TimedOut. After the first, the worker stops taking new ids once three quarters of the call's
+/// deadline has elapsed, so the partial answer returns inside the caller's wait instead of being
+/// discarded as TimedOut; the same budget ends the links of one file (FileNameEntry::truncated).
+/// One by-id open that itself blocks past the whole deadline still ends the call as TimedOut.
+///
+/// `volume_serial` is the volume the names were read from (see UsnEnumPage); 0 when the call
+/// failed.
 struct FileNames {
     BoundedStatus status = BoundedStatus::Rejected;
     std::uint32_t win_error = 0;      ///< the whole-call failure code, else 0
     std::uint32_t processed = 0;      ///< ids handed to the resolver
+    std::uint64_t volume_serial = 0;  ///< of the volume the names were read from
     std::vector<FileNameEntry> entries;
 };
 

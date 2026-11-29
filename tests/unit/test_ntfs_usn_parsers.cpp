@@ -193,6 +193,18 @@ TEST_CASE("a bad RecordLength is refused with no records", "[ntfs_usn]") {
         REQUIRE_FALSE(r.has_value());
         CHECK(r.error() == UsnParseError::malformed);
     }
+    SECTION("RecordLength under the V3 header is malformed") {
+        // A V3 record is 76 bytes of header; 64 and 72 are multiples of 8 that clear the V2 header
+        // (60) and lie inside the buffer, so only the V3 size check refuses them.
+        for (const std::uint64_t len : {64u, 72u}) {
+            INFO("RecordLength " << len);
+            Bytes b = page(0, {v3(1, 0, 5, 0, 0, u"ab")});
+            put_at(b, 8, len, 4);
+            const auto r = ntfs::parse_usn_enum_output(as_span(b));
+            REQUIRE_FALSE(r.has_value());
+            CHECK(r.error() == UsnParseError::malformed);
+        }
+    }
     SECTION("a trailing fragment too short to hold a record length is truncated") {
         Bytes b = page(0, {v2(1, 5, 0, u"ab")});
         b.resize(b.size() + 3);
@@ -343,6 +355,17 @@ TEST_CASE("file links: a broken chain is refused", "[ntfs_usn]") {
             as_span(links(1, {{5, std::u16string(256, u'a')}})));
         REQUIRE_FALSE(r.has_value());
         CHECK(r.error() == UsnParseError::malformed);
+    }
+    SECTION("an entry cut inside its fixed header is truncated") {
+        // One entry claimed, with fewer than the 20 bytes of header (next, parent, name length).
+        for (const std::size_t entry_bytes : {4u, 19u}) {
+            INFO("entry bytes " << entry_bytes);
+            Bytes b(8 + entry_bytes);
+            put_at(b, 4, 1, 4);
+            const auto r = ntfs::parse_file_links_information(as_span(b));
+            REQUIRE_FALSE(r.has_value());
+            CHECK(r.error() == UsnParseError::truncated);
+        }
     }
     SECTION("a buffer under 8 bytes is truncated") {
         const Bytes b(7);

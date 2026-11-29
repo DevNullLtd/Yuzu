@@ -5,8 +5,9 @@
  * The injected-reader cases run on every OS and share the production process-wide slots, so each
  * one that blocks a reader opens its gate with a ScopeExit and waits for the slot to recover.
  * Ordering comes from promises; anything an abandonable reader touches is captured BY VALUE.
- * The names loop is tested directly: its completeness contract (one entry per id, in order, the
- * unattempted codes, `processed`) must hold on every OS, with fake stop and resolve callables.
+ * The names loop and the link-path join are tested directly: the completeness contract (one entry
+ * per id, in order, the unattempted codes, `processed`, the first id and the first link always
+ * attempted) must hold on every OS, with fake stop and resolve callables.
  *
  * TEST-EFFICIENCY JUSTIFICATION (runtime depends on a clock, thread creation and, on Windows, the
  * OS): the deadline on a detached worker is the property under test (one 200 ms wait per
@@ -46,6 +47,8 @@
 #include <set>
 #include <string_view>
 #include <utility>
+
+#include "guard_win_handle.hpp" // agents/core/src
 #endif
 
 using namespace std::chrono_literals;
@@ -133,6 +136,7 @@ TEST_CASE("the _for_test seams pass the request and the injected result through"
                 UsnEnumPage out;
                 out.win_error = 38;
                 out.end = true;
+                out.volume_serial = 0x1234'5678'9abc'def0 + volume.size();
                 out.next_frn = start + volume.size();
                 out.parse_error = yuzu::shared::ntfs::UsnParseError::truncated;
                 return out;
@@ -140,6 +144,7 @@ TEST_CASE("the _for_test seams pass the request and the injected result through"
         REQUIRE(r.status == BoundedStatus::Completed);
         CHECK(r.win_error == 38);
         CHECK(r.end);
+        CHECK(r.volume_serial == 0x1234'5678'9abc'def2); // the base plus "D:".size()
         CHECK(r.next_frn == 79);
         REQUIRE(r.parse_error.has_value());
         CHECK(*r.parse_error == yuzu::shared::ntfs::UsnParseError::truncated);
@@ -151,6 +156,7 @@ TEST_CASE("the _for_test seams pass the request and the injected result through"
             [](const std::string& volume, const std::vector<NtfsFileId>& copied) {
                 FileNames out;
                 out.processed = static_cast<std::uint32_t>(copied.size());
+                out.volume_serial = 0x0fed'cba9'8765'4321;
                 out.entries.resize(copied.size());
                 for (std::size_t i = 0; i < copied.size(); ++i)
                     out.entries[i].paths.push_back(std::u16string(1, static_cast<char16_t>(volume[0])) +
@@ -159,6 +165,7 @@ TEST_CASE("the _for_test seams pass the request and the injected result through"
             });
         REQUIRE(r.status == BoundedStatus::Completed);
         CHECK(r.processed == 2);
+        CHECK(r.volume_serial == 0x0fed'cba9'8765'4321);
         REQUIRE(r.entries.size() == 2);
         CHECK(r.entries[0].paths.at(0) == u"C\x05");
         CHECK(r.entries[1].paths.at(0) == u"C\x06");
@@ -260,8 +267,32 @@ TEST_CASE("more than kMaxFileNameIds ids is refused with win_error 87 and no cal
         });
     CHECK(r.status == BoundedStatus::Completed);
     CHECK(r.win_error == 87);
-    CHECK(r.entries.size() == ids.size());
+    CHECK(r.processed == 0);
+    REQUIRE(r.entries.size() == ids.size());
+    for (const FileNameEntry& entry : r.entries) {
+        CHECK(entry.win_error == 87);
+        CHECK(entry.paths.empty());
+    }
     CHECK(calls->load() == 0);
+}
+
+TEST_CASE("exactly kMaxFileNameIds ids is accepted and reaches the reader once",
+          "[bounded_os_call][agent]") {
+    auto calls = std::make_shared<std::atomic<int>>(0);
+    const std::vector<NtfsFileId> ids(win::kMaxFileNameIds, NtfsFileId{5, 0});
+    const auto r = win::read_file_names_by_id_for_test(
+        kVolume, ids, 5000ms, [calls](const std::string&, const std::vector<NtfsFileId>& copied) {
+            ++*calls;
+            FileNames out;
+            out.processed = static_cast<std::uint32_t>(copied.size());
+            out.entries.resize(copied.size());
+            return out;
+        });
+    CHECK(r.status == BoundedStatus::Completed);
+    CHECK(r.win_error == 0);
+    CHECK(r.processed == win::kMaxFileNameIds);
+    CHECK(r.entries.size() == win::kMaxFileNameIds);
+    CHECK(calls->load() == 1);
 }
 
 // ---- the names loop (portable) -------------------------------------------------------------
@@ -328,8 +359,10 @@ TEST_CASE("names loop: stop_now turning true after k ids leaves n-k unattempted 
           "[bounded_os_call][agent]") {
     const auto ids = ids_of(5);
     std::size_t asked = 0;
+    // The first id is attempted without asking, so the first answer comes before the second id and
+    // the second answer, true, before the third: two ids are attempted.
     const auto r = win::detail::resolve_names(
-        ids, [&asked] { return asked++ >= 2; }, [](const NtfsFileId& id) { return entry_for(id); },
+        ids, [&asked] { return asked++ >= 1; }, [](const NtfsFileId& id) { return entry_for(id); },
         kNoCap);
     CHECK(r.processed == 2);
     REQUIRE(r.entries.size() == 5);
@@ -339,7 +372,7 @@ TEST_CASE("names loop: stop_now turning true after k ids leaves n-k unattempted 
         CHECK(r.entries[i].win_error == 1460);
         CHECK(r.entries[i].paths.empty());
     }
-    CHECK(asked == 3); // asked before each attempted id and once more, then never again
+    CHECK(asked == 2); // before each id after the first, until it said stop, then never again
 }
 
 TEST_CASE("names loop: the size cap reached after k ids leaves n-k unattempted with 234",
@@ -358,7 +391,7 @@ TEST_CASE("names loop: the size cap reached after k ids leaves n-k unattempted w
     }
 }
 
-TEST_CASE("names loop: stop_now true before the first id leaves every id unattempted",
+TEST_CASE("names loop: the first id is attempted even when stop_now is already true",
           "[bounded_os_call][agent]") {
     const auto ids = ids_of(3);
     int resolved = 0;
@@ -369,13 +402,30 @@ TEST_CASE("names loop: stop_now true before the first id leaves every id unattem
             return entry_for(id);
         },
         kNoCap);
-    CHECK(resolved == 0);
-    CHECK(r.processed == 0);
+    // A Completed answer to a non-empty batch has processed >= 1, so a retry makes progress.
+    CHECK(resolved == 1);
+    CHECK(r.processed == 1);
     REQUIRE(r.entries.size() == 3);
-    for (const auto& entry : r.entries) {
-        CHECK(entry.win_error == 1460);
-        CHECK(entry.paths.empty());
+    CHECK(r.entries[0].win_error == 0);
+    CHECK(r.entries[0].paths.size() == 1);
+    for (std::size_t i = 1; i < 3; ++i) {
+        CHECK(r.entries[i].win_error == 1460);
+        CHECK(r.entries[i].paths.empty());
     }
+}
+
+TEST_CASE("names loop: a 1 ms deadline still attempts the first id", "[bounded_os_call][agent]") {
+    // The old budget was deadline * 3 / 4 in integer milliseconds: 0 for 1 ms, spent before the
+    // first id on every retry.
+    const auto started = std::chrono::steady_clock::now();
+    CHECK_FALSE(win::detail::names_budget_spent(started, 1ms, started));
+    const auto r = win::detail::resolve_names(
+        ids_of(2), [&] { return win::detail::names_budget_spent(started, 1ms, started + 1h); },
+        [](const NtfsFileId& id) { return entry_for(id); }, kNoCap);
+    CHECK(r.processed == 1);
+    REQUIRE(r.entries.size() == 2);
+    CHECK(r.entries[0].win_error == 0);
+    CHECK(r.entries[1].win_error == 1460);
 }
 
 TEST_CASE("names loop: an empty id list gives no entries", "[bounded_os_call][agent]") {
@@ -393,6 +443,23 @@ TEST_CASE("names loop: the time budget is spent at exactly three quarters of the
     CHECK_FALSE(win::detail::names_budget_spent(started, 4000ms, started + 3000ms - 1ns));
     CHECK(win::detail::names_budget_spent(started, 4000ms, started + 3000ms));
     CHECK(win::detail::names_budget_spent(started, 4000ms, started + 4000ms));
+    CHECK_FALSE(win::detail::names_budget_spent(started, 5000ms, started + 3750ms - 1ns));
+    CHECK(win::detail::names_budget_spent(started, 5000ms, started + 3750ms));
+}
+
+// The largest deadline overflowed deadline * 3 / 4. The rule multiplies nothing and converts nothing
+// to a finer period, and constant evaluation refuses an overflow, so these compile only if it holds.
+static_assert(!win::detail::names_budget_spent(std::chrono::steady_clock::time_point{},
+                                               std::chrono::milliseconds::max(),
+                                               std::chrono::steady_clock::time_point{}));
+static_assert(!win::detail::names_budget_spent(std::chrono::steady_clock::time_point{},
+                                               std::chrono::milliseconds::max(),
+                                               std::chrono::steady_clock::time_point::max()));
+
+TEST_CASE("names loop: the largest deadline never spends the budget", "[bounded_os_call][agent]") {
+    const auto started = std::chrono::steady_clock::now();
+    CHECK_FALSE(win::detail::names_budget_spent(started, std::chrono::milliseconds::max(),
+                                                started + 24h * 365 * 100));
 }
 
 TEST_CASE("names loop: the budget rule stops the loop after three quarters of the deadline",
@@ -416,6 +483,76 @@ TEST_CASE("names loop: the budget rule stops the loop after three quarters of th
         CHECK(r.entries[i].win_error == 1460);
         CHECK(r.entries[i].paths.empty());
     }
+}
+
+// ---- the link-path join of one entry (portable) --------------------------------------------
+
+namespace {
+
+using yuzu::shared::ntfs::FileLink;
+
+/// Parent 5 is the volume root, 7 is "\dir", every other id is a directory whose path could not
+/// be read.
+const std::u16string& parent_of(std::uint64_t id) {
+    static const std::u16string root = u"\\";
+    static const std::u16string dir = u"\\dir";
+    static const std::u16string unreadable;
+    return id == 5 ? root : id == 7 ? dir : unreadable;
+}
+
+} // namespace
+
+TEST_CASE("link paths: the root and a deeper parent each join with one separator",
+          "[bounded_os_call][agent]") {
+    FileNameEntry entry;
+    const std::vector<FileLink> links{{5, u"a.txt"}, {7, u"b.txt"}};
+    win::detail::append_link_paths(links, [] { return false; }, parent_of, entry);
+    CHECK_FALSE(entry.truncated);
+    REQUIRE(entry.paths.size() == 2);
+    CHECK(entry.paths[0] == u"\\a.txt");
+    CHECK(entry.paths[1] == u"\\dir\\b.txt");
+}
+
+TEST_CASE("link paths: the budget spent after k links leaves k paths and truncated",
+          "[bounded_os_call][agent]") {
+    FileNameEntry entry;
+    const std::vector<FileLink> links{{7, u"1"}, {7, u"2"}, {7, u"3"}, {7, u"4"}};
+    std::size_t asked = 0;
+    // Asked before each link after the first: false before the second, true before the third.
+    win::detail::append_link_paths(links, [&asked] { return asked++ >= 1; }, parent_of, entry);
+    CHECK(entry.truncated);
+    REQUIRE(entry.paths.size() == 2);
+    CHECK(entry.paths[0] == u"\\dir\\1");
+    CHECK(entry.paths[1] == u"\\dir\\2");
+    CHECK(asked == 2);
+}
+
+TEST_CASE("link paths: a spent budget still resolves the first link and asks nothing of one link",
+          "[bounded_os_call][agent]") {
+    const std::vector<FileLink> many{{7, u"1"}, {7, u"2"}, {7, u"3"}};
+    FileNameEntry spent;
+    win::detail::append_link_paths(many, [] { return true; }, parent_of, spent);
+    CHECK(spent.truncated);
+    REQUIRE(spent.paths.size() == 1);
+    CHECK(spent.paths[0] == u"\\dir\\1");
+
+    const std::vector<FileLink> one{{7, u"1"}};
+    std::size_t asked = 0;
+    FileNameEntry alone;
+    win::detail::append_link_paths(one, [&asked] { return ++asked > 0; }, parent_of, alone);
+    CHECK_FALSE(alone.truncated);
+    CHECK(alone.paths.size() == 1);
+    CHECK(asked == 0);
+}
+
+TEST_CASE("link paths: a parent whose path could not be read drops its link and sets truncated",
+          "[bounded_os_call][agent]") {
+    FileNameEntry entry;
+    const std::vector<FileLink> links{{99, u"lost"}, {7, u"kept"}};
+    win::detail::append_link_paths(links, [] { return false; }, parent_of, entry);
+    CHECK(entry.truncated);
+    REQUIRE(entry.paths.size() == 1);
+    CHECK(entry.paths[0] == u"\\dir\\kept");
 }
 
 // ---- this OS's answer ----------------------------------------------------------------------
@@ -510,14 +647,14 @@ struct LinkedFile {
             INFO("link " << i << ": " << ec.message());
             REQUIRE(!ec);
         }
-        const HANDLE h = ::CreateFileW((dir.path / names[0]).c_str(), FILE_READ_ATTRIBUTES,
-                                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                       nullptr, OPEN_EXISTING, 0, nullptr);
-        REQUIRE(h != INVALID_HANDLE_VALUE);
+        // Closed on every exit, a failing REQUIRE included.
+        const yuzu::agent::detail::ScopedWinHandle<&yuzu::agent::detail::close_handle_> h{
+            ::CreateFileW((dir.path / names[0]).c_str(), FILE_READ_ATTRIBUTES,
+                          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                          OPEN_EXISTING, 0, nullptr)};
+        REQUIRE(h.get() != nullptr);
         BY_HANDLE_FILE_INFORMATION info{};
-        const BOOL ok = ::GetFileInformationByHandle(h, &info);
-        ::CloseHandle(h);
-        REQUIRE(ok);
+        REQUIRE(::GetFileInformationByHandle(h.get(), &info));
         id = {(std::uint64_t{info.nFileIndexHigh} << 32) | info.nFileIndexLow, 0};
     }
 
@@ -533,6 +670,18 @@ struct LinkedFile {
         return out;
     }
 };
+
+/// The serial read_ntfs_volume reports for `volume`, or 0 when this caller may not read it (the
+/// device open needs an administrator).
+std::uint64_t device_serial(const std::string& volume) {
+    const auto v = win::read_ntfs_volume(volume, win::kNtfsVolumeDeadline);
+    REQUIRE(v.status == BoundedStatus::Completed);
+    if (v.win_error == 5)
+        return 0;
+    REQUIRE(v.win_error == 0);
+    REQUIRE(v.ntfs);
+    return v.volume_serial;
+}
 
 std::set<std::u16string> paths_of(const FileNameEntry& entry) {
     return {entry.paths.begin(), entry.paths.end()};
@@ -554,8 +703,11 @@ TEST_CASE("read_usn_enum_page from FRN 0 answers with this host's rights",
           "[bounded_os_call][agent]") {
     const auto r = win::read_usn_enum_page(system_drive(), 0, win::kUsnEnumDeadline);
     REQUIRE(r.status == BoundedStatus::Completed);
-    CHECK((r.win_error == 5 || (!r.records.empty() && r.next_frn > 0)));
+    CHECK((r.win_error == 5 || (!r.records.empty() && r.next_frn > 0 && r.volume_serial != 0)));
     CHECK_FALSE(r.parse_error.has_value());
+    // Where this caller may read the device, the page names the volume read_ntfs_volume names.
+    if (r.win_error == 0)
+        CHECK(r.volume_serial == device_serial(system_drive()));
 }
 
 TEST_CASE("read_usn_enum_page resumes from the next_frn of the page before it",
@@ -576,6 +728,7 @@ TEST_CASE("read_usn_enum_page resumes from the next_frn of the page before it",
     REQUIRE_FALSE(second.end);
     REQUIRE_FALSE(second.records.empty());
     CHECK(second.next_frn > first.next_frn);
+    CHECK(second.volume_serial == first.volume_serial);
     CHECK((second.records.front().frn_lo != first.records.front().frn_lo ||
            second.records.front().frn_hi != first.records.front().frn_hi));
 }
@@ -590,6 +743,7 @@ TEST_CASE("read_usn_enum_page past the last record answers end with no records",
     REQUIRE(r.win_error == 0);
     CHECK(r.end);
     CHECK(r.records.empty());
+    CHECK(r.volume_serial != 0); // an end page still names its volume
 }
 
 TEST_CASE("read_file_names_by_id returns every hard link of a scratch file",
@@ -602,6 +756,11 @@ TEST_CASE("read_file_names_by_id returns every hard link of a scratch file",
     REQUIRE(r.status == BoundedStatus::Completed);
     CHECK(r.win_error == 0);
     CHECK(r.processed == 1);
+    // Read from the volume root handle, which needs no administrator; equal to the device's where
+    // this caller may read that.
+    CHECK(r.volume_serial != 0);
+    if (const std::uint64_t device = device_serial(file.volume); device != 0)
+        CHECK(r.volume_serial == device);
     REQUIRE(r.entries.size() == 1);
     CHECK(r.entries[0].win_error == 0);
     CHECK_FALSE(r.entries[0].truncated);

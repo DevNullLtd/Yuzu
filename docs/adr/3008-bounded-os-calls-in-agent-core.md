@@ -103,7 +103,14 @@ covers the wait for the slot and the call together.
 - `read_file_names_by_id` reports a partial batch per id, not with a flag: when it is `Completed`
   there is one entry per input id, an id it did not attempt carries 1460 (time budget) or 234
   (result size cap), and `processed` is the number attempted, so a caller resumes from
-  `ids[processed]`. `read_usn_enum_page` answers one page and carries neither flag.
+  `ids[processed]`. The first id is always attempted, so a `Completed` answer to a non-empty batch
+  has `processed` of at least 1 unless `win_error` is set. `read_usn_enum_page` answers one page and
+  carries neither flag.
+- Every call re-opens its volume by name, so `read_usn_enum_page` and `read_file_names_by_id` each
+  return `volume_serial`, read with `FSCTL_GET_NTFS_VOLUME_DATA` from the handle their data came
+  from (a serial that cannot be read fails the call). A caller joins pages and names batches only
+  while every `volume_serial` equals the first; otherwise the listing is incomplete. Two volumes
+  cloned from one image share a serial.
 - How a plugin reports an OS error that a call answered with is not decided here.
 
 ### D5. The plugin boundary
@@ -135,14 +142,14 @@ covers the wait for the slot and the call together.
 | `read_local_group_members` | `win_account_enum.hpp` | `kGroupMembersDeadline` | 5000 ms | `g_members_slot` | all pages, up to 16,384 members |
 | `read_adapters` | `win_adapter_list.hpp` | `kAdapterListDeadline` | 5000 ms | `g_adapter_slot` | the adapter list |
 | `read_join_info` | `win_join_info.hpp` | `kJoinInfoDeadline` | 5000 ms | `g_join_slot` | one call |
+| `read_ntfs_volume` | `win_ntfs_enum.hpp` | `kNtfsVolumeDeadline` | 5000 ms | `g_volume_slot` | the volume open and the four control calls of one volume's facts |
+| `read_usn_enum_page` | `win_ntfs_enum.hpp` | `kUsnEnumDeadline` | 5000 ms | `g_usn_slot` | one `FSCTL_GET_NTFS_VOLUME_DATA` call for the serial and one `FSCTL_ENUM_USN_DATA` call into a 1 MiB buffer |
+| `read_file_names_by_id` | `win_ntfs_enum.hpp` | `kFileNamesDeadline` | 5000 ms | `g_names_slot` | up to 1,024 ids and all their names, and the volume serial; the first id is always attempted, then the worker stops taking ids at three quarters of it and answers each remaining id as unattempted (1460, or 234 past the 8 MiB result cap) |
 | `read_hklm_values` | `win_registry_read.hpp` | `kRegistryReadDeadline` | 5000 ms | `g_registry_slot` | one request |
 | `read_smb_sessions` | `win_session_enum.hpp` | `kSmbSessionsDeadline` | 5000 ms | `g_smb_slot` | all pages at one level |
 | `read_share_page` | `win_share_enum.hpp` | `kShareEnumDeadline` | 5000 ms | `g_share_slot` | one page |
 | `read_vss_snapshots` | `win_vss_snapshots.hpp` | `kVssDeadline` | 15000 ms | `g_vss_slot` | the whole walk, up to 1,024 entries |
 | `read_wts_sessions` | `win_wts_sessions.hpp` | `kWtsSessionsDeadline` | 5000 ms | `g_wts_slot` | the list and its queries, up to 4,096 sessions |
-| `read_ntfs_volume` | `win_ntfs_enum.hpp` | `kNtfsVolumeDeadline` | 5000 ms | `g_volume_slot` | the volume open and the four control calls of one volume's facts |
-| `read_usn_enum_page` | `win_ntfs_enum.hpp` | `kUsnEnumDeadline` | 5000 ms | `g_usn_slot` | one `FSCTL_ENUM_USN_DATA` call into a 1 MiB buffer |
-| `read_file_names_by_id` | `win_ntfs_enum.hpp` | `kFileNamesDeadline` | 5000 ms | `g_names_slot` | up to 1,024 ids and all their names; the worker stops taking ids at three quarters of it and answers each remaining id as unattempted (1460, or 234 past the 8 MiB result cap) |
 
 ### D7. Not covered; stays in #3925
 

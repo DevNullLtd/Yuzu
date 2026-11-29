@@ -5,11 +5,13 @@
 // of range, never throw) and all-or-nothing, and what it accepts must stay inside its limits (the
 // harness aborts otherwise).
 //
-// The first input byte picks the decoder, the rest is its input: 0 the enumeration page, 1 the
-// hard-link buffer, anything else the volume-name grammar.
+// The first input byte modulo 3 picks the decoder, the rest is its input: 0 the enumeration page,
+// 1 the hard-link buffer, 2 the volume-name grammar.
 //
 // Registered in tests/fuzz/meson.build AND .clusterfuzzlite/build.sh - keep the two in sync when
-// adding sources.
+// adding sources. A source outside agents/shared/ntfs_usn_* also needs the path filter of both
+// cflite workflows (cflite-pr.yml, cflite-batch.yml); the .clusterfuzzlite/README.md targets table
+// carries this target's row.
 
 #include "../../agents/shared/ntfs_usn_parsers.hpp"
 

@@ -233,7 +233,9 @@ parse_file_links_information(std::span<const std::byte> bytes, const Limits& lim
 
 /// True for exactly a drive letter and colon ("C:") or a volume GUID name
 /// ("Volume{8-4-4-4-12 hex digits}"). The grammar is the whole check: no path, no device path, no
-/// UNC name, no trailing separator, so what a caller opens is always a volume.
+/// UNC name, no trailing separator. It proves the shape of the name, not what it resolves to: what
+/// a caller names is a drive letter or a volume GUID name, or whatever an administrator mapped that
+/// letter to (subst, DefineDosDevice).
 [[nodiscard]] constexpr bool valid_volume_name(std::string_view s) noexcept {
     const auto ascii_letter = [](char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); };
     if (s.size() == 2)
