@@ -115,8 +115,9 @@
  *     stamp; any change inside the roster directory refuses (a refusal, never a wrong list). That
  *     ordering is read from the dpkg source; the concurrent-upgrade run at the gates is its proof. A busy
  *     host fails the call (locked or changed_during_read); the caller reports it and the operator
- *     retries; no retry loop is built here. A same-size rewrite inside one timestamp tick is the
- *     documented residual of every stamp in this file.
+ *     retries; no retry loop is built here. A change made inside one timestamp tick of the first
+ *     stamp (a same-size rewrite, or an entry created and removed again) is the documented residual
+ *     of every stamp in this file; the Linux directory clock is coarse.
  *   - dpkg diversions (dpkg-divert) are not applied: a diverted file is listed where dpkg recorded
  *     it for the package.
  */
@@ -1082,7 +1083,8 @@ struct StatusStamp {
 /// every entry the status.d listing names, whatever its type (one the read then skips included), by name in
 /// sorted order. The directory is stamped from its own handle before the listing: creating or removing an
 /// entry of any name moves its mtime and ctime, so an entry that appears and is gone between two stamps
-/// changes the stamp, which two listings could not show. A list file that changed since the roster was
+/// changes the stamp (unless both happen inside one timestamp tick of the first stamp: Linux directory
+/// times come from a coarse clock), which two listings could not show. A list file that changed since the roster was
 /// read leaves a journal record or a different roster identity (see the file comment).
 struct RosterStamp {
     StatusStamp status;
