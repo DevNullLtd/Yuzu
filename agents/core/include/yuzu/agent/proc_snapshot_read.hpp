@@ -9,13 +9,13 @@
  * proc_pidinfo takes a reference on the target through proc_find, which waits uninterruptibly
  * while the target is inside the kernel exec switch; the call has no deadline and cannot be
  * cancelled. On Windows no document bounds OpenProcess (driver object callbacks run inside it)
- * or the queries on the handle. Bounding the WAIT needs a detached thread (`yuzu::shared::bounded_call_ex`), and a
- * detached thread whose code lives in a plugin shared object is killed by dlclose() of that
- * plugin. Same argument, and same answer, as bundle_id_read.hpp / passwd_lookup.hpp /
- * dism_bounded_call.hpp: the bounded body lives here, in agent-core, which is never unloaded.
- * The plugin calls the exported functions ONLY and never instantiates the template: an
- * instantiation inside a plugin image puts the detached worker's text back in a dlclose()-able
- * object.
+ * or the queries on the handle. Bounding the WAIT needs a detached thread
+ * (`yuzu::shared::bounded_call_ex`), and a detached thread whose code lives in a plugin shared
+ * object is killed by dlclose() of that plugin. Same argument, and same answer, as
+ * bundle_id_read.hpp / passwd_lookup.hpp / dism_bounded_call.hpp: the bounded body lives here, in
+ * agent-core, which is never unloaded. The plugin calls the exported functions ONLY and never
+ * instantiates the template: an instantiation inside a plugin image puts the detached worker's
+ * text back in a dlclose()-able object.
  *
  * ONE READ, ONE THREAD, ONE IN FLIGHT
  * -----------------------------------
@@ -37,7 +37,7 @@
  * port.
  *
  * Windows: one OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE), never inherited and
- * never with another right or an enabled privilege; on that handle GetProcessId,
+ * never with another right; the code enables or adjusts no privilege. On that handle GetProcessId,
  * WaitForSingleObject(0), GetProcessTimes, GetPriorityClass, GetProcessAffinityMask and
  * WaitForSingleObject(0) again.
  */

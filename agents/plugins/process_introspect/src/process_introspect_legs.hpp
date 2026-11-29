@@ -609,10 +609,10 @@ struct WinSource {
         return refuse(StatusState::unavailable, "identity_unreadable", kWinTok);
     if (s.win_exited_before)
         return refuse(StatusState::unavailable, "no_such_process", kWinTok);
-    const auto start = win_start_number(s.win_creation_filetime);
-    if (!start)
+    // 0 is GetProcessTimes failing: the creation FILETIME is the token's number.
+    if (s.win_creation_filetime == 0)
         return refuse(StatusState::unavailable, "identity_unreadable", kWinTok);
-    const std::string token = start_time_token(kWinBootPart, *start);
+    const std::string token = start_time_token(kWinBootPart, s.win_creation_filetime);
 
     if (!req.start_time.empty() && req.start_time != token)
         return refuse(StatusState::unavailable, "pid_reused", kWinTok);

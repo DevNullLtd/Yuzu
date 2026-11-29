@@ -781,15 +781,11 @@ TEST_CASE("process_introspect: win_cpu_list writes the Linux list shape", "[proc
     CHECK(win_cpu_list(0).empty());
 }
 
-TEST_CASE("process_introspect: win_start_number refuses 0 and fits the token",
+TEST_CASE("process_introspect: a Windows creation FILETIME fits the start-time token",
           "[process_introspect]") {
-    CHECK_FALSE(win_start_number(0).has_value());
     for (const std::uint64_t ft : {std::uint64_t{1}, std::uint64_t{133000000000000001ULL},
-                                   ~std::uint64_t{0}}) {
-        const auto n = win_start_number(ft);
-        REQUIRE(n == std::optional<std::uint64_t>{ft});
-        CHECK(valid_start_time_token(start_time_token(kWinBootPart, *n)));
-    }
+                                   ~std::uint64_t{0}})
+        CHECK(valid_start_time_token(start_time_token(kWinBootPart, ft)));
     CHECK(start_time_token(kWinBootPart, 133000000000000001ULL) == "00000000.133000000000000001");
 }
 

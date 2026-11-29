@@ -213,14 +213,6 @@ static_assert(kFacetNames.size() == 6, "rule every new facet for Windows in win_
 /// The boot part of a Windows token: Windows documents no per-boot identifier.
 inline constexpr std::string_view kWinBootPart = "00000000";
 
-/// The creation FILETIME as the token's number; 0 (GetProcessTimes failed) is refused.
-[[nodiscard]] constexpr std::optional<std::uint64_t>
-win_start_number(std::uint64_t creation_filetime) noexcept {
-    if (creation_filetime == 0)
-        return std::nullopt;
-    return creation_filetime;
-}
-
 /// Priority class to the policy token; prefixed so Linux `idle` is never confused with it.
 [[nodiscard]] constexpr std::optional<std::string_view>
 win_priority_token(std::uint32_t priority_class) noexcept {

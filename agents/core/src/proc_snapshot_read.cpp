@@ -77,7 +77,7 @@ static_assert(kWinRealtimePriorityClass == REALTIME_PRIORITY_CLASS);
 ProcSnapshot read_snapshot(int pid) {
     ProcSnapshot out;
     const DWORD target = static_cast<DWORD>(pid);
-    // The one open: the limited pair, never inheritable, no privilege enabled.
+    // The one open: the limited pair, never inheritable; the code enables or adjusts no privilege.
     const detail::ScopedWinHandle<&detail::close_handle_> process{
         ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, target)};
     if (!process) {
