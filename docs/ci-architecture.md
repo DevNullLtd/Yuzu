@@ -5169,9 +5169,9 @@ directly for a targeted run (`build-*/tests/yuzu_agent_tests '[tag]'`, see
 the 2026-10-04 re-balance; A's did not; D did not exist yet).
 Shard D (#8852) is the dedicated `[7877]` shard: the Spark Registry verification cases
 (#7877 items 31 to 33: rename-plus-recreate, the undecided-check strike gate and the
-walk-level cases), 82 of them at the final-tip rig run, mostly Windows-only but compiled on every
+walk-level cases), 84 of them at the last rig run, mostly Windows-only but compiled on every
 platform, so D is non-empty on Linux and macOS and the checker's `matched ZERO cases` guard
-holds there. They took about 98 s of case time on the Windows rig, 41% of D's 240 s, against 189 s
+holds there. They took about 105 s of case time on the Windows rig, 44% of D's 240 s, against 189 s
 for shard A with them in (140 s standalone before R2's cases; 80% of A's limit, past
 `flake-retry.py`'s 192 s mark in one of five standalone samples). With `[7877]` out, A is
 about 98 s over 987 cases. All figures are one rig, standalone or 3-wide, author-reported, not a CI
