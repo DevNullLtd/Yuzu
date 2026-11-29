@@ -4449,9 +4449,9 @@ test('prometheus alert rules',
 # Pure-logic selftest for the harness above (version-banner parsing, docker argv
 # construction, the pin's own shape). No promtool, no docker, no network, so it
 # runs everywhere -- mirroring the flake-retry and plugin-spawn selftests below.
-# 60 s: the sharding, slicing, sliced-gate and run_gates rows launch 169
-# short Python children as a fake promtool: measured about 4.7 s on an idle
-# Linux box and 3.9 s pinned to 2 CPUs, 7.2 s on 2 CPUs kept busy by two
+# 60 s: the sharding, slicing, sliced-gate and run_gates rows launch 181
+# short Python children as a fake promtool: measured about 4.8 s on an idle
+# Linux box and 4.1 s pinned to 2 CPUs, 8.2 s on 2 CPUs kept busy by two
 # spinning processes. CI runs this entry on the Linux leg only (the Windows
 # and macOS legs exclude the docs suite); the margin covers a local run on a
 # slow box.

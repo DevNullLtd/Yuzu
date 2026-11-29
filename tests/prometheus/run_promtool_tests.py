@@ -293,6 +293,12 @@ def _signature(yaml, node):
                                  for k, v in node.value))
 
 
+# Two of `plan_shards`' refusal reasons that `slice_refusal` treats differently
+# from the rest; shared constants so the two functions cannot drift apart.
+_PLAN_TOO_FEW_CASES = "it has fewer than two cases, or only one shard is allowed"
+_PLAN_NO_PYYAML = "PyYAML is not installed"
+
+
 class _Refuse(Exception):
     """`plan_shards` cannot split the file safely; the message says why."""
 
@@ -335,7 +341,7 @@ def plan_shards(text: str, max_shards: int) -> tuple[list[str] | None, str]:
     try:
         import yaml
     except ImportError:
-        return None, "PyYAML is not installed"
+        return None, _PLAN_NO_PYYAML
 
     class Strict(yaml.SafeLoader):
         def construct_mapping(self, node, deep=False):
@@ -368,7 +374,7 @@ def plan_shards(text: str, max_shards: int) -> tuple[list[str] | None, str]:
         key_node, seq = root.value[index]
         n = min(max_shards, len(cases))
         if n <= 1:
-            raise _Refuse("it has fewer than two cases, or only one shard is allowed")
+            raise _Refuse(_PLAN_TOO_FEW_CASES)
         if (not isinstance(seq, yaml.SequenceNode) or len(seq.value) != len(cases)
                 or seq.flow_style):
             raise _Refuse("`tests` is not a block sequence")
@@ -462,11 +468,13 @@ def cut_slice(text: str, part: tuple[int, int]) -> tuple[str | None, list[int] |
 
 def slice_refusal(part: tuple[int, int], tests_rel: str | None = None) -> str | None:
     """The FAIL message for a CI slice whose test file the shard planner will
-    not cut at all, else None. A file with fewer cases than slices - including
-    zero or one, which the planner itself will not split - is NOT a refusal:
-    each leg runs all of it, which is cheap for a file that small, and the
-    gate's own vacuity check judges an empty one. Without PyYAML nothing can be
-    cut and the message says to install it.
+    not cut at all, else None. A file too small to split is NOT a refusal: one
+    with fewer cases than slices (the planner cuts it into fewer pieces), or
+    with zero or one cases, when that is the planner's ONLY objection - each
+    leg runs all of it, cheap at that size, and the gate's own vacuity check
+    judges an empty one. A small file the planner refuses for its shape (an
+    anchor, say) is still refused, as the test file's header says. Without
+    PyYAML nothing can be cut and the message says to install it.
 
     Why fail rather than fall back: run unsplit, the whole suite times out in
     every leg, and the reason the planner gave scrolls past above four
@@ -483,18 +491,11 @@ def slice_refusal(part: tuple[int, int], tests_rel: str | None = None) -> str | 
         return f"FAIL: --slice {part[0]}/{part[1]}: cannot read {rel} ({ex})"
     slices, why = plan_shards(text, part[1])
     if slices is None:
-        try:
-            import yaml
-        except ImportError:
+        if why == _PLAN_NO_PYYAML:
             return (f"FAIL: --slice {part[0]}/{part[1]} needs PyYAML to cut {rel} into "
                     f"slices; install it (requirements-ci.txt)")
-        try:
-            doc = yaml.safe_load(text)
-            if isinstance(doc, dict) and isinstance(doc.get("tests"), list) \
-                    and len(doc["tests"]) < 2:
-                return None  # too small to split: every leg runs all of it
-        except yaml.YAMLError:
-            pass  # unparseable: the planner's reason below says so
+        if why == _PLAN_TOO_FEW_CASES:
+            return None  # too small to split: every leg runs all of it
         return (f"FAIL: --slice {part[0]}/{part[1]}: {rel} cannot be cut into "
                 f"slices: {why}. Running it whole would exceed the per-call limit in "
                 f"every leg. Restructure the file, or run "
@@ -1853,6 +1854,15 @@ def run_gates_selftest(failures: list[str]) -> None:
             if rc != 1 or "FAILED" not in added or "covered all" in added:
                 fail(f"verify_main with slice 3's report gone: rc {rc}, summary "
                      f"added {added!r}; want rc 1 and a FAILED line only")
+            # An unsliced run never writes a report, even if handed a path: a
+            # report claims a slice, and only `--slice` runs one.
+            report = root / "reports" / "unsliced.json"
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = run_gates(argv, lambda rel, base=None: str((base or REPO_ROOT) / rel),
+                               lambda base: argv, part=None, report=report)
+            if rc != 0 or report.exists():
+                fail(f"an unsliced run_gates: rc {rc}, report written {report.exists()}")
+            calls()
             # A leg whose shipped gate, or whose extracted gate, genuinely fails
             # writes NO report - a report is the leg's claim that both passed.
             good_rules = (root / RULES).read_text()
@@ -1900,6 +1910,19 @@ def run_gates_selftest(failures: list[str]) -> None:
                                       + case_block(["POS0", "c1"]), encoding="utf-8")
             if slice_refusal((1, 3)) is not None:
                 fail("slice_refusal refused a file with fewer cases than slices")
+            (root / TESTS).write_text("rule_files: [../r/rules.yml]\ntests:\n"
+                                      "- name: &a x\n", encoding="utf-8")
+            if not (slice_refusal((1, 3)) or "").count("anchor"):
+                fail("slice_refusal let a 1-case file the planner refuses for its "
+                     "shape (an anchor) through")
+            saved_yaml = sys.modules.get("yaml")
+            sys.modules["yaml"] = None  # `import yaml` raises ImportError
+            try:
+                msg = slice_refusal((1, 3))
+            finally:
+                sys.modules["yaml"] = saved_yaml
+            if not msg or "needs PyYAML" not in msg:
+                fail(f"slice_refusal without PyYAML: {msg!r}")
             for cases, body in ((1, "tests:\n" + case_block(["only"])),
                                 (0, "tests: []\n")):
                 (root / TESTS).write_text("rule_files: [../r/rules.yml]\n" + body,
@@ -2114,6 +2137,46 @@ def slice_verify_selftest(failures: list[str]) -> None:
     bad("another test file", reps, "covers")
     bad("not a dict", ["x", *reports()[1:]], "exactly the keys")
     bad("one slice", reports(n=1), "at least 2", n=1)
+
+    # write_step_summary: nothing without GITHUB_STEP_SUMMARY, a note (not an
+    # exception) when it cannot write; gh_warning prints nothing outside Actions.
+    saved_env = {k: os.environ.get(k) for k in ("GITHUB_STEP_SUMMARY", "GITHUB_ACTIONS")}
+    try:
+        with tempfile.TemporaryDirectory(prefix="yuzu_test_promtool_summary_") as td:
+            os.environ.pop("GITHUB_STEP_SUMMARY", None)
+            out = io.StringIO()
+            cwd = os.getcwd()
+            os.chdir(td)  # a relative stray write would land here
+            try:
+                with contextlib.redirect_stdout(out):
+                    write_step_summary("x")
+            finally:
+                os.chdir(cwd)
+            check("summary with no GITHUB_STEP_SUMMARY", (out.getvalue(),
+                                                          os.listdir(td)), ("", []))
+            os.environ["GITHUB_STEP_SUMMARY"] = td  # a directory: open() fails
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                write_step_summary("x")
+            if "could not write the step summary" not in out.getvalue():
+                failures.append(f"write_step_summary on an unwritable path: "
+                                f"{out.getvalue()!r}")
+            os.environ.pop("GITHUB_ACTIONS", None)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                gh_warning("x")
+            check("gh_warning outside Actions", out.getvalue(), "")
+            os.environ["GITHUB_ACTIONS"] = "true"
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                gh_warning("x")
+            check("gh_warning in Actions", out.getvalue(), "::warning::x\n")
+    finally:
+        for k, v in saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
 
     with tempfile.TemporaryDirectory(prefix="yuzu_test_promtool_reports_") as td:
         d = Path(td)
@@ -2384,7 +2447,8 @@ def verify_main(directory: Path, slices: int) -> int:
         gh_error(p)
     if problems:
         write_step_summary(f"Prometheus alert rules: FAILED - {len(problems)} problem(s) "
-                           f"with the slice reports; the first: {problems[0]}")
+                           f"with the slice reports (all listed in this job's log); "
+                           f"the first: {problems[0]}")
         return 1
     verdict = (f"slices: {slices} legs covered all {total} cases of {TESTS}"
                f"{' at ' + sha[:12] if sha else ''} and at least one canary reddened")

@@ -778,8 +778,8 @@ jobs:
   # 143. Cases differ widely in cost (a few simulate 25-48 hours) and the cut
   # is by case position, not cost: the costliest of the 16 shards holds about
   # 13% of the evaluation work against 29% before, so the slowest call drops
-  # by roughly 2.2x, not 4x. A call past half its limit raises a warning
-  # annotation; when `test rules` calls start raising it, add slices. This
+  # by roughly 2.2x, not 4x. In CI a `test rules` call past half its limit
+  # raises a warning annotation; when that appears, add slices. This
   # follows the docs-lint shards above (split for run time, joined by
   # an aggregator) with one difference that needs the verifier: the legs split
   # ONE test file, so no single leg sees the whole suite, and a leg that never
