@@ -55,6 +55,9 @@
 
 #include <yuzu/agent/spark.hpp>
 
+#include "spark_file_sentinel.hpp"
+
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -485,6 +488,15 @@ make_service_mechanism(std::shared_ptr<std::atomic<std::size_t>> f3_counter);
 [[nodiscard]] YUZU_EXPORT bool
 set_file_retire_fault_hook_for_test(ISparkMechanism& mech, std::function<void()> hook);
 
+/// The steps of arming or keeping a File parent-directory watch (the "sentinel", #7877 F2)
+/// that FileMechanismTestControls::sentinel_fail_hook can fail.
+enum class FileSentinelStage : std::uint8_t {
+    Allocate,  ///< allocating the slot or its notify buffer (reads as std::bad_alloc)
+    Associate, ///< associating the parent handle with the completion port
+    Issue,     ///< issuing the slot's first read
+    Reissue    ///< issuing the next read after a completion
+};
+
 /// Test controls for the Windows File mechanism (#2012/#3840 PR-B2 - the
 /// off-lock discovery/open restructure, mirroring RegistryMechanismTestControls
 /// below for the same reason: WindowsFileMechanism lives in spark_file.cpp's
@@ -725,6 +737,45 @@ struct FileMechanismTestControls {
     /// for a watch that has since been retired to the drain list is dropped, not
     /// replayed.
     bool release_suppressed_completions{false};
+
+    // ── Parent-directory watch, the "sentinel" (#7877 F2) ────────────────────────────────────
+    // DECLARED AHEAD OF THE MECHANISM CODE THAT READS THEM: until that code lands,
+    // spark_file.cpp ignores every field in this group. Each comment below is the contract the
+    // mechanism code implements.
+
+    /// Forces the unarmed state for every probe built after the call: no parent directory is
+    /// opened and the member records the reason `disabled`. Replaced on every call, like the
+    /// hooks (false clears it). A watch held this way behaves as every watch did before the
+    /// parent watch existed, which is also what production does where a parent cannot be
+    /// watched, so a case that sets it pins a production state.
+    bool parent_sentinel_off{false};
+    /// The minimum spacing between two sentinel-driven identity checks of one directory, and
+    /// between two sentinel-driven invalidations of one shelter. Production value
+    /// file_sentinel::kSentinelFloor (5 s). Zero leaves the current value unchanged, so no
+    /// control can make the floor zero; a negative value is ignored the same way.
+    std::chrono::milliseconds sentinel_floor{0};
+    /// Size of the notify buffer of sentinel slots armed after the call. Production value
+    /// file_sentinel::kSentinelBufBytes. Zero leaves the current value unchanged; any other
+    /// value is raised to at least file_sentinel::kSentinelBufMinBytes. A small buffer is how
+    /// a test forces an overflow.
+    std::size_t sentinel_buffer_bytes{0};
+    /// Runs on the detached probe worker, with no lock, before the open of a PARENT directory
+    /// (in a discovery probe and in a standalone re-arm job). Returns 0 to run the real open,
+    /// or a Win32 error to fail it with (ERROR_ACCESS_DENIED reads as the reason `denied`).
+    /// May park (a hung parent open); the test must release it before stopping. The worker is
+    /// detached and never joined, and the hook is copied into it: capture shared state by
+    /// value, never a test local by reference. Null clears it.
+    std::function<unsigned long(std::wstring_view parent_dir)> sentinel_open_hook;
+    /// Runs under the mechanism's lock (it must not call back into the mechanism) at each
+    /// named stage of a sentinel slot, with the parent directory. Returning true fails that
+    /// stage. A failed stage must leave the member unarmed with a reason and must never fail a
+    /// worker pass or the commit of the watched directory. Null clears it.
+    std::function<bool(FileSentinelStage stage, std::wstring_view parent_dir)> sentinel_fail_hook;
+    /// Lowers the identity-check lane's own cap below its production value, so a staged check
+    /// is refused: the only deterministic route to the refused-launch branch. Zero leaves the
+    /// current value unchanged. Like probe_lane_cap, a lowered value stays lowered until a
+    /// later call raises it.
+    std::size_t verify_lane_cap{0};
 };
 
 /// Mechanism-internal counters the public SparkMechanismStats does not carry.
@@ -776,6 +827,47 @@ struct FileMechanismDebugCounters {
                                            ///< A second entry for the same watch id (swallow, re-arm, swallow
                                            ///< again) is legitimately dropped after the first replay re-arms it,
                                            ///< so a test asserting an exact count must allow for it
+
+    // ── Parent-directory watch, the "sentinel" (#7877 F2) ────────────────────────────────────
+    // DECLARED AHEAD OF THE MECHANISM CODE THAT FILLS THEM: until that code lands every field
+    // in this group reads zero. Test-visible only; nothing here is exported as a metric.
+    // "Sentinel-driven" checks are counted apart from verify_launched and its siblings above,
+    // which keep meaning "periodic".
+
+    std::size_t live_sentinels{0};    ///< gauge: sentinel slots armed (one per distinct parent directory)
+    std::size_t sentinel_members{0};  ///< gauge: members attached across all slots
+    std::size_t sentinel_retiring{0}; ///< gauge: slots waiting for their cancelled read to drain
+    std::uint64_t sentinel_armed{0};  ///< slots armed, in a commit or by a re-arm job
+    /// Arms refused, by reason (index: file_sentinel::UnarmedReason).
+    std::array<std::uint64_t, file_sentinel::kUnarmedReasonCount> sentinel_unarmed{};
+    std::size_t sentinel_unarmed_now_target{0};  ///< gauge: watched directories with no sentinel (they
+                                                 ///< rest on the periodic check, or on nothing when it is off)
+    std::size_t sentinel_unarmed_now_shelter{0}; ///< gauge: shelters with no sentinel (they rest on the
+                                                 ///< slow re-confirmation only)
+    std::uint64_t sentinel_gate_deferred{0};     ///< due items a gate refused and restamped
+    std::uint64_t sentinel_shelter_reconfirms{0}; ///< slow re-confirmations staged for an unarmed shelter
+    std::uint64_t sentinel_freed_with_read_outstanding{0}; ///< process-global: slots destroyed while their
+                                                           ///< read was still outstanding (expected 0)
+    std::size_t sentinel_name_only{0};           ///< gauge: slots matching by name only (no file ids)
+    std::uint64_t sentinel_records{0};           ///< records read from sentinel buffers
+    std::uint64_t sentinel_records_matched{0};   ///< of those, records that named a member
+    std::uint64_t sentinel_overflows{0};         ///< completions with zero bytes, or a malformed buffer
+    std::uint64_t sentinel_debt_created{0};      ///< debt-creating facts noted on members
+    std::uint64_t sentinel_debt_starved{0};      ///< due debt unlaunched for three floors (once per episode)
+    std::uint64_t sentinel_verify_launched{0};   ///< sentinel-driven checks that started a worker
+    std::uint64_t sentinel_verify_same{0};
+    std::uint64_t sentinel_verify_lost{0};
+    std::uint64_t sentinel_verify_unverifiable{0};
+    std::uint64_t sentinel_same_resync{0};       ///< resync fires staged from a Same
+    std::uint64_t sentinel_retry_pulled{0};      ///< lost-directory retries pulled forward by a record
+    std::uint64_t sentinel_shelter_invalidations{0}; ///< sentinel-driven shelter invalidations
+    std::uint64_t sentinel_completion_failed{0}; ///< sentinel reads that completed in error or could not be reissued
+    std::uint64_t sentinel_rearm_launched{0};    ///< standalone re-arm jobs launched (never in probe_launched)
+    std::uint64_t sentinel_rearm_failed{0};      ///< re-arm jobs or in-commit arms that failed
+    std::uint64_t sentinel_stale_slot{0};        ///< members found on a slot that is no longer their parent
+    std::uint64_t sentinel_stray_completion{0};  ///< completions for an unknown sentinel id (expected 0)
+    std::uint64_t sentinel_refcount_mismatch{0}; ///< computed at read time: slots whose member count
+                                                 ///< differs from a recount (expected 0)
 };
 
 /// Returns true if `mech` is the Windows File mechanism and the controls were

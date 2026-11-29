@@ -53,10 +53,11 @@ fixtures and asserts nothing about real shard state, so it is harmless to
 leave in place while this checker itself is being fixed or reverted.
 
 AGENT FAMILY (`--family agent`, #5073): the same check_partition() set-math also
-proves the agent unit-test suite's four tag-partitioned shards ('agent unit
-tests shard A..D', suite label `agent-shard`; D is the dedicated [7877] shard,
-#8852, carved before A, so the checker keys on suite membership and never on a
-shard letter or count) partition the reference spec
+proves the agent unit-test suite's five tag-partitioned shards ('agent unit
+tests shard A..E', suite label `agent-shard`; D is the dedicated [7877] shard,
+#8852, and E the dedicated [f2sentinel] shard, #7877 F2, both carved before A,
+so the checker keys on suite membership and never on a shard letter or count)
+partition the reference spec
 `~[.]~[tsan-heavy]~[flaky-4086]` exactly against the real `yuzu_agent_tests`
 binary. The default family stays `server`, so the existing meson invocation of
 this script ('server pg shard partition invariant') is unchanged. The agent
