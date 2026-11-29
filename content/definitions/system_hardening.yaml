@@ -34,8 +34,8 @@ metadata:
     confirmed procfs adds the reason `proc_sys:not_visible` and reports
     CONSTRAINED/PARTIAL with every row still `absent`. In a container the
     Linux keys are those of the kernel the agent runs on (the host's under a
-    shared-kernel runtime). On the one kernel measured (7.0.12,
-    2026-11-28), net.core.bpf_jit_harden needs CAP_SYS_ADMIN and only the
+    shared-kernel runtime). On the kernels measured (7.0.12 and
+    6.18.58.1, 2026-11-28), net.core.bpf_jit_harden needs CAP_SYS_ADMIN and only the
     initial network namespace registers it: where the kernel exposes it in
     the agent's namespace and refuses the read, the key reads `unreadable`
     and the run is PERMISSION_DENIED/PARTIAL. kernel.bpf_stats_enabled is an
