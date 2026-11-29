@@ -472,8 +472,11 @@ def slice_refusal(part: tuple[int, int], tests_rel: str | None = None) -> str | 
     with fewer cases than slices (the planner cuts it into fewer pieces), or
     with zero or one cases, when that is the planner's ONLY objection - each
     leg runs all of it, cheap at that size, and the gate's own vacuity check
-    judges an empty one. A small file the planner refuses for its shape (an
-    anchor, say) is still refused, as the test file's header says. Without
+    judges an empty one. Below two cases only the planner's LOAD-level
+    refusals still apply - an anchor or alias, or a repeated key - because it
+    checks the case count before the layout ones; a one-case file with a merge
+    key or a flow-style `tests:` therefore runs whole, as written, which is
+    harmless (nothing is cut, so promtool sees the original bytes). Without
     PyYAML nothing can be cut and the message says to install it.
 
     Why fail rather than fall back: run unsplit, the whole suite times out in
@@ -1920,7 +1923,10 @@ def run_gates_selftest(failures: list[str]) -> None:
             try:
                 msg = slice_refusal((1, 3))
             finally:
-                sys.modules["yaml"] = saved_yaml
+                if saved_yaml is None:
+                    sys.modules.pop("yaml", None)
+                else:
+                    sys.modules["yaml"] = saved_yaml
             if not msg or "needs PyYAML" not in msg:
                 fail(f"slice_refusal without PyYAML: {msg!r}")
             for cases, body in ((1, "tests:\n" + case_block(["only"])),
