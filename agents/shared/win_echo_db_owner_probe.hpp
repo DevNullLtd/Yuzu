@@ -14,6 +14,9 @@
  * FILE_FLAG_OPEN_REPARSE_POINT, so a planted link is examined as the link, never its target, and
  * with READ_CONTROL | FILE_READ_ATTRIBUTES only, so no share mode held on the file can refuse it.
  *
+ * win_owner_only_db_dacl.hpp builds on this probe, and through it the same test guards the agent's
+ * kv_store.db (KvStore::open) as well as echo.db.
+ *
  * Windows-only and header-only (empty elsewhere); pure Win32, no dependency on the echo plugin.
  */
 

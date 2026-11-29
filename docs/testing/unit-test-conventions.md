@@ -44,6 +44,8 @@ For server tests that need a live `ExecutionTracker` in `AgentServiceImpl`, use 
 
 ## Exception-safe test cleanup — `ScopeExit`
 
+`tests/unit/win_acl_test_helpers.hpp` (Windows-only body, namespace `yuzu::test::win_acl`; shared by `test_echo_store.cpp` and `test_kv_store.cpp`) holds the Windows ACL helpers: read a file's DACL and owner, seed an inheritable `BUILTIN\Users` ACE on a directory, and hand a file to another owner, shut the test's account out of it and give it back. Use `set_foreign_owner` / `shut_out` / `hand_back` (they hold `SeRestorePrivilege` only for the call) in new cases, never `enable_restore_privilege`, which leaves it on for the rest of the process; declare a `ShutOutGuard` after the directory fixture so a shut-out file can be removed.
+
 `yuzu::test::ScopeExit` (`tests/unit/test_helpers.hpp`) is a generic RAII cleanup
 that runs on ANY scope exit, including a failing `REQUIRE` or an exception from
 tested code — declare it after whatever it releases/reads so it destructs

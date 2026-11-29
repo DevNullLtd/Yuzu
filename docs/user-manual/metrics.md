@@ -2203,6 +2203,12 @@ every dedup count; the gateway counts this as
 `yuzu_gw_heartbeat_buffer_dropped_total{reason="heartbeat_oversize"}`, which no shipped alert
 watches yet (#6934).
 
+**`yuzu.kv_store_reset`.** A Windows agent whose `kv_store.db` was not its own, or denied it all access, moves
+that file aside at start and opens an empty store (see [upgrading](upgrading.md)). It reports the per-process
+`yuzu.kv_store_reset` tag with value 1 only while the agent process that did so is running; the tag is absent
+otherwise and gone at the next agent restart. The server stores it with the agent's heartbeat status tags and
+derives no gauge, alert or audit row from it yet.
+
 ## Fleet performance gauges (DEX)
 
 Published on every fleet-health sweep (~15 s). A metric nobody reported is

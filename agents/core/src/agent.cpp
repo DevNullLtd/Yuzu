@@ -3250,6 +3250,13 @@ public:
                                     std::memory_order_relaxed);
                                 dropped != 0)
                                 tags["yuzu.output_dropped"] = std::to_string(dropped);
+                            // A kv_store.db that was not ours, or that shut the agent account
+                            // out, was moved aside at THIS process start and the store opened
+                            // empty (Windows, kv_store.cpp). Carried on the heartbeat because the
+                            // agent has no /metrics endpoint; absent otherwise, and gone at the
+                            // next restart. The server stores it and derives nothing from it yet.
+                            if (kv_store_ && kv_store_->moved_aside_at_open())
+                                tags["yuzu.kv_store_reset"] = "1";
                             // #5249: the OTA update-signature mode this process
                             // enforces (off / bundle / bundle+require), so a fleet
                             // view CAN find agents that are NOT verifying update

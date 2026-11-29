@@ -1056,7 +1056,9 @@ Known limits of the boot epoch:
   within the same second also pushes the epoch ahead of a correct clock until the clock catches
   up (n boots in one second give clock + n - 1). A lost or corrupt row after such a pin
   re-claims from the clock and can land below epochs already issued. A deleted or
-  restored-from-backup `kv_store.db` likewise loses the ordering history; restoring an older
+  restored-from-backup `kv_store.db` likewise loses the ordering history, as does the Windows
+  agent's own move-aside of a `kv_store.db` it does not own or cannot open (see
+  `docs/agent-privilege-model.md`); restoring an older
   copy is normally safe because the clock term wins, unless the agent restarted repeatedly
   within a few seconds before the restore or the epoch had been pinned ahead of the clock. A VM
   memory-snapshot revert continues with the same epoch and a lower `emit_seq` and involves no

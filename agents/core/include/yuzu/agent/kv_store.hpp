@@ -132,10 +132,25 @@ public:
      * Open (or create) the KV store database at the given path.
      * Sets WAL mode and installs the busy handler with its initial budget
      * (kKvStoreBusyTimeout, 5 s). See set_busy_timeout().
+     *
+     * On Windows the four files (kv_store.db, -wal, -shm, -journal) carry the owner-only protected
+     * DACL (SYSTEM, Administrators, the agent's account), created or re-applied on every open. A
+     * kv_store.db that is owned by another account, has a second hard link, or denies the agent
+     * account all access is NOT read: it is moved aside to kv_store.db.planted-<epoch>[-n] (error
+     * log; the newest 3 are kept) and the store opens EMPTY. The open fails, with the file, the
+     * reason and the remedy in the error, when that file cannot be moved aside (the account may not
+     * delete it, or another process holds it open). Planted sidecars are replaced; a planted
+     * sidecar that can be neither removed nor re-created fails the open and moves nothing, also
+     * when kv_store.db itself shuts the agent account out. A sharing violation, a busy database or
+     * any other failure never moves a file. Other platforms are unchanged.
      */
     static std::expected<KvStore, KvStoreError> open(const std::filesystem::path& db_path);
 
     ~KvStore();
+
+    /// True when THIS open moved a kv_store.db aside and opened an empty store (Windows only,
+    /// always false elsewhere). The agent reports it as the yuzu.kv_store_reset heartbeat tag.
+    [[nodiscard]] bool moved_aside_at_open() const noexcept { return moved_aside_at_open_; }
 
     KvStore(KvStore&& other) noexcept;
     KvStore& operator=(KvStore&& other) noexcept;
@@ -340,10 +355,11 @@ private:
     /// The busy handler's context (kv_store.cpp). Heap-owned: SQLite keeps this raw pointer for
     /// the life of the connection and KvStore itself IS moved (open() returns by value, agent.cpp
     /// moves it into place), so a context at a member address would dangle after the move.
-    KvStore(sqlite3* db, std::unique_ptr<KvBusyState> busy);
+    KvStore(sqlite3* db, std::unique_ptr<KvBusyState> busy, bool moved_aside_at_open);
 
     sqlite3* db_{nullptr};
     std::unique_ptr<KvBusyState> busy_;
+    bool moved_aside_at_open_{false};
     /// Every public method except open() takes this through CallLock (kv_store.cpp), never a bare
     /// lock_guard, so the busy handler's wait chain restarts on every call.
     std::mutex mu_;

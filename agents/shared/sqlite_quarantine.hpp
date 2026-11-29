@@ -2,8 +2,10 @@
 
 /// @file sqlite_quarantine.hpp
 /// The one filesystem primitive for setting a SQLite database file aside as evidence: used by the
-/// command-dedup store (a corrupt `command_dedup.db`), the Echo store (a corrupt `echo.db`) and
-/// the legacy-adoption step (a planted `echo.db`). Header-only, no sqlite dependency, no logging
+/// command-dedup store (a corrupt `command_dedup.db`), the Echo store (a corrupt `echo.db`), the
+/// legacy-adoption step (a planted `echo.db`) and the agent's KvStore on Windows (a `kv_store.db`
+/// that is not the agent's own, suffix `.planted-`, with its sidecars; its main file is moved by
+/// one rename through `FsOps::claim`, so it is never under two names). Header-only, no sqlite dependency, no logging
 /// and no windows.h (agents/shared convention): every function RETURNS notes and the caller logs
 /// them.
 ///
@@ -163,8 +165,10 @@ inline bool is_regular_file_no_follow(const std::filesystem::path& p) noexcept {
     return !ec && std::filesystem::is_regular_file(st);
 }
 
-/// Test seam for the filesystem steps whose failure is hard to provoke on a real disk. An empty
-/// member means the real `std::filesystem` call; production never sets one.
+/// Seam for the filesystem steps. An empty member means the real `std::filesystem` call. Tests set
+/// members to provoke failures; production sets none EXCEPT KvStore on Windows (kv_store.cpp), which
+/// sets `claim`, `move` and `remove` so a file the account has no entry on can still be moved and
+/// removed.
 struct FsOps {
     /// Claim `to` as a new name for `from` (default: `std::filesystem::create_hard_link`).
     std::function<void(const std::filesystem::path& from, const std::filesystem::path& to,
@@ -174,8 +178,8 @@ struct FsOps {
     std::function<void(const std::filesystem::path& from, const std::filesystem::path& to,
                        std::error_code&)>
         move;
-    /// Drop a name: the original after a claim, or the claim itself when it is given back
-    /// (default: `std::filesystem::remove`).
+    /// Drop a name: the original after a claim, or the claim itself when it is given back, or a live
+    /// sidecar that is empty, cannot be examined or was copied (default: `std::filesystem::remove`).
     std::function<void(const std::filesystem::path& name, std::error_code&)> remove;
     /// Copy a sidecar when it could not be moved. Default on POSIX: a copy by descriptor (the source
     /// opened `O_NOFOLLOW`, the bytes written at mode 0600 to a temporary beside the destination,
@@ -189,6 +193,17 @@ struct FsOps {
     std::function<void(const std::filesystem::path& from, const std::filesystem::path& to,
                        std::error_code&)>
         copy;
+    /// When set, replaces the whole hard-link claim of the MAIN file: move `from` to `to` in one
+    /// step and never replace. Fail with `std::errc::file_exists` when `to` is taken (the next name
+    /// is then tried); fail with any other error when the file cannot be moved, leaving nothing at
+    /// `to`. The checks that follow a hard-link claim (the claimed name and the original must both
+    /// still be the judged file) do not run, because after a rename there is no original name left
+    /// to compare. Whoever sets it owns the binding (see BINDING above): KvStore on Windows, where
+    /// `file_identity` is nullopt and the regular-file check is the whole binding anyway. A POSIX
+    /// caller that sets it gets an unbound move and must bind it itself.
+    std::function<void(const std::filesystem::path& from, const std::filesystem::path& to,
+                       std::error_code&)>
+        claim;
 };
 
 namespace detail {
@@ -457,6 +472,18 @@ claim_quarantine_name(const std::filesystem::path& file, std::int64_t epoch_seco
         fs::path dest = file;
         dest += n == 0 ? std::format("{}{}", suffix, epoch)
                        : std::format("{}{}-{}", suffix, epoch, n);
+        if (ops.claim) {
+            std::error_code cec;
+            ops.claim(file, dest, cec);
+            if (cec == std::errc::file_exists)
+                continue; // taken: try the next suffix
+            if (cec) {
+                note(std::format("could not move {} to {} ({}); the file was left in place",
+                                 file.string(), dest.string(), cec.message()));
+                return std::nullopt;
+            }
+            return dest;
+        }
         std::error_code lec;
         if (ops.link)
             ops.link(file, dest, lec);
@@ -526,7 +553,8 @@ claim_quarantine_name(const std::filesystem::path& file, std::int64_t epoch_seco
     return std::nullopt;
 }
 
-/// Move a corrupt database aside to `<path>.corrupt-<epoch>[-n]` and carry its non-empty
+/// Move a corrupt database aside to `<path><suffix><epoch>[-n]` (`suffix` defaults to `.corrupt-`;
+/// KvStore passes `.planted-`) and carry its non-empty
 /// -wal/-shm/-journal sidecars with it (`<that name>-wal`, ...). `dest` nullopt = the main file
 /// was NOT quarantined and the caller MUST fail closed. In every case but one the original is
 /// untouched; the one exception is `claim_quarantine_name`'s keep outcome (schedules A and D),
@@ -550,22 +578,31 @@ claim_quarantine_name(const std::filesystem::path& file, std::int64_t epoch_seco
 /// copy fallback creates its file with the directory's inherited ACL (`secure` there is only the
 /// read-only attribute; a rename keeps the source's DACL), so a copied sidecar is as readable as
 /// the directory's inherited ACL makes it. A caller that protects its database with its own DACL
-/// re-applies it to the quarantine set itself, as the Echo caller does (echo_db.cpp,
-/// secure_quarantined_sidecars); this header does not. A sidecar that is a link is never copied
+/// re-applies it to the quarantine set itself, as the Echo and KvStore callers do
+/// (win_owner_only_db_dacl.hpp, secure_quarantined_sidecars); this header does not. A sidecar that is a link is never copied
 /// (its target is not the evidence): it is removed and its content not kept, like a failed
 /// copy. `judged` is the main file's identity the caller read at the name right after it opened
 /// the file (BINDING above); nullopt reads it here.
 [[nodiscard]] inline QuarantineResult
 quarantine_corrupt_db(const std::filesystem::path& path, std::int64_t epoch_seconds,
                       const FsOps& ops = {},
-                      const std::optional<FileIdentity>& judged = std::nullopt) {
+                      const std::optional<FileIdentity>& judged = std::nullopt,
+                      std::string_view suffix = ".corrupt-") {
     namespace fs = std::filesystem;
     QuarantineResult result;
-    result.dest =
-        claim_quarantine_name(path, epoch_seconds, ".corrupt-", &result.notes, ops, judged);
+    result.dest = claim_quarantine_name(path, epoch_seconds, suffix, &result.notes, ops, judged);
     if (!result.dest)
         return result;
     const fs::path& dest = *result.dest;
+    // The removal of a LIVE sidecar goes through ops.remove when set (KvStore on Windows: a file
+    // the account has no entry on is removed by DeleteFileW, which std::filesystem::remove cannot
+    // do), else std::filesystem::remove, as `rm` in claim_quarantine_name does.
+    const auto rm_live = [&](const fs::path& name, std::error_code& rec) {
+        if (ops.remove)
+            ops.remove(name, rec);
+        else
+            fs::remove(name, rec);
+    };
     // Only a regular file, examined and changed without following a link: a sidecar that was a
     // symlink travels as a link and its target's mode is never touched. POSIX opens the name
     // O_NOFOLLOW and changes the mode through that handle (fchmodat's AT_SYMLINK_NOFOLLOW is
@@ -609,7 +646,7 @@ quarantine_corrupt_db(const std::filesystem::path& path, std::int64_t epoch_seco
             // Cannot tell whether it is there: drop it rather than leave a possibly stale sidecar
             // beside the fresh database. Best effort, and the caller is told.
             std::error_code rm;
-            fs::remove(side, rm);
+            rm_live(side, rm);
             result.notes.push_back(std::format(
                 "could not examine {} ({}); removed best effort so the fresh database cannot "
                 "replay it{}",
@@ -621,7 +658,7 @@ quarantine_corrupt_db(const std::filesystem::path& path, std::int64_t epoch_seco
             continue;
         std::error_code size_ec;
         if (fs::file_size(side, size_ec) == 0 && !size_ec) {
-            fs::remove(side, ec);
+            rm_live(side, ec);
             continue;
         }
         fs::path side_dest = dest;
@@ -715,7 +752,7 @@ quarantine_corrupt_db(const std::filesystem::path& path, std::int64_t epoch_seco
                                                sync_note));
         }
         std::error_code rm;
-        fs::remove(side, rm);
+        rm_live(side, rm);
         if (rm) {
             result.notes.push_back(std::format("could not remove {} ({}); a stale sidecar may "
                                                "remain beside the fresh database",
@@ -740,7 +777,7 @@ inline bool parse_digits(std::string_view s, long long& out) {
 }
 
 /// `<stem><epoch>[-<n>]` with an optional -wal/-shm/-journal suffix -> (epoch, n); `stem` is
-/// `<db filename>.corrupt-`. Digits only: no sign, no '+', no whitespace, no overflow. Leading
+/// `<db filename><suffix>` (`.corrupt-` or `.planted-`). Digits only: no sign, no '+', no whitespace, no overflow. Leading
 /// zeros are accepted and fold into the canonical key.
 inline std::optional<std::pair<long long, long long>> parse_quarantine_name(std::string_view stem,
                                                                            std::string_view name) {
@@ -774,17 +811,23 @@ struct PruneResult {
 /// plus sidecars) in the database's own directory. COUNT-based, not a wall-clock cutoff. Groups are
 /// ordered by the (epoch, n) parsed from the NAME, which a backward clock step can mis-order, so
 /// `just_created` (the file this very recovery made) is never a candidate. Only names of the exact
-/// form `<db filename>.corrupt-<digits>[-<digits>][-wal|-shm|-journal]` are touched (`.planted-`
-/// files and look-alikes are not). Best effort and NEVER throws: removal is per file, so a file
+/// form `<db filename><suffix><digits>[-<digits>][-wal|-shm|-journal]` are touched (`suffix`
+/// defaults to `.corrupt-`, so the default call leaves `.planted-` files and look-alikes alone;
+/// KvStore passes `.planted-`). `remove`, when set, replaces `std::filesystem::remove` (KvStore on
+/// Windows). Best effort and NEVER throws: removal is per file, so a file
 /// that cannot be removed is a note and stays while the group's other files are still removed (a
 /// group can be left partial; the stuck file still parses as its group, so the next recovery
 /// counts it and tries again). An unlistable directory deletes nothing.
 inline PruneResult prune_old_quarantines(const std::filesystem::path& db_path,
                                          const std::filesystem::path& just_created,
-                                         std::size_t keep) noexcept {
+                                         std::size_t keep,
+                                         std::string_view suffix = ".corrupt-",
+                                         const std::function<void(const std::filesystem::path&,
+                                                                  std::error_code&)>& remove =
+                                             {}) noexcept {
     PruneResult result;
     try {
-        const std::string stem = db_path.filename().string() + ".corrupt-";
+        const std::string stem = db_path.filename().string() + std::string{suffix};
         const auto keep_key = parse_quarantine_name(stem, just_created.filename().string());
         auto dir = db_path.parent_path();
         if (dir.empty())
@@ -813,7 +856,10 @@ inline PruneResult prune_old_quarantines(const std::filesystem::path& db_path,
                 continue;
             for (const auto& f : files) {
                 std::error_code rec;
-                std::filesystem::remove(f, rec);
+                if (remove)
+                    remove(f, rec);
+                else
+                    std::filesystem::remove(f, rec);
                 if (rec) {
                     result.notes.push_back(std::format(
                         "could not remove old quarantined store {}: {}", f.string(),

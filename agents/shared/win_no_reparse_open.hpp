@@ -34,13 +34,15 @@
 // The header never logs (agents/shared headers do not pull spdlog into consumers); a consumer
 // that wants the `unsupported` cause in its log reads the status.
 //
-// TWO OPENS, ONE MECHANISM. `open_file_no_reparse` opens a regular file for reading (the read
+// THREE OPENS, ONE MECHANISM. `open_file_no_reparse` opens a regular file for reading (the read
 // primitive behind the runtimes plugin's JVM `release` read); `open_dir_no_reparse` opens a
-// directory for listing (the component_inventory Windows leg), through the same root handle, the
-// same `drive_relative_name` filter and the same OBJ_DONT_REPARSE | FILE_OPEN_REPARSE_POINT
+// directory for listing (the component_inventory Windows leg); `open_file_for_delete_no_reparse`
+// opens a file asking DELETE and nothing else (the agent's KvStore, to move a store aside that the
+// agent account has no entry on). All three go through the same root handle, the same
+// `drive_relative_name` filter and the same OBJ_DONT_REPARSE | FILE_OPEN_REPARSE_POINT
 // NtCreateFile call, with the same status mapping. The directory variant adds one by-handle check
 // of its own (below) because a leaf reparse point is opened as itself, not followed. The file open
-// is unchanged by it.
+// is unchanged by both.
 //
 // The Windows body is `#ifdef _WIN32`; `drive_relative_name` is pure and above the guard so every
 // OS tests it.
@@ -318,6 +320,79 @@ open_file_no_reparse(const std::wstring& path,
             result.file = std::move(owned);
             result.status = NoReparseOpen::ok;
         } // else refused: a leaf reparse point opened as itself, or not a directory; closed here
+    } else if (status == kStatusObjectNameNotFound || status == kStatusObjectPathNotFound) {
+        result.status = NoReparseOpen::absent;
+    } else if (status == kStatusInvalidParameter) {
+        result.status = NoReparseOpen::unsupported;
+    } // else refused (STATUS_REPARSE_POINT_ENCOUNTERED, access denied, ...)
+    return result;
+}
+
+/// Open the file `path` (`X:\...` or `X:/...`) asking DELETE and nothing else, with no reparse point
+/// followed below the drive root: the file open's mechanism with a DELETE-only access mask. It is
+/// for renaming or deleting a file whose DACL has no entry for the caller. Of the rights an open
+/// can ask, only DELETE and FILE_READ_ATTRIBUTES can come from the parent directory (delete-child),
+/// and CreateFileW adds SYNCHRONIZE to every request, which the directory cannot grant. Measured on
+/// a Windows host (P0 of the KvStore change): an ordinary CreateFileW(DELETE) and MoveFileExW on
+/// such a file answer error 5, while this open succeeds and SetFileInformationByHandle
+/// (FileRenameInfo) then renames the file.
+/// The handle is NOT synchronous and carries no right but DELETE: it is good for
+/// SetFileInformationByHandle rename or disposition calls and nothing else. A leaf reparse point is
+/// opened as itself and this handle cannot be used to tell, so the caller checks the name first; a
+/// rename or delete through it acts on the link, never its target. ShareAccess is all three
+/// FILE_SHARE_* bits. The status mapping is the file open's; `*nt_status`, when given, receives the
+/// NtCreateFile status (0 when the call was not reached).
+[[nodiscard]] inline NoReparseOpenResult
+open_file_for_delete_no_reparse(const std::wstring& path, NTSTATUS* nt_status = nullptr) {
+    using namespace no_reparse_detail;
+    NoReparseOpenResult result;
+    if (nt_status != nullptr)
+        *nt_status = 0;
+
+    const auto relative = drive_relative_name(path);
+    if (!relative)
+        return result; // refused: a name the NT open would resolve differently
+
+    const NtCreateFileFn nt_create_file = resolve_ntcreatefile();
+    if (nt_create_file == nullptr) {
+        result.status = NoReparseOpen::unsupported;
+        return result;
+    }
+
+    // UNICODE_STRING::Length is a USHORT byte count.
+    const std::size_t bytes = relative->size() * sizeof(wchar_t);
+    if (bytes > (std::numeric_limits<USHORT>::max)())
+        return result;
+
+    const NoReparseHandle root = open_volume_root(path[0]);
+    if (root.get() == INVALID_HANDLE_VALUE)
+        return result;
+
+    UNICODE_STRING name{};
+    name.Length = static_cast<USHORT>(bytes);
+    name.MaximumLength = name.Length;
+    // const_cast proof: as in open_file_no_reparse, the Buffer is an input NtCreateFile never writes
+    // through, borrowing `*relative`, a local that outlives the call below.
+    name.Buffer = const_cast<PWSTR>(relative->c_str());
+
+    OBJECT_ATTRIBUTES attrs{};
+    attrs.Length = sizeof(attrs);
+    attrs.RootDirectory = root.get();
+    attrs.ObjectName = &name;
+    attrs.Attributes = kObjCaseInsensitive | kObjDontReparse;
+
+    HANDLE raw = INVALID_HANDLE_VALUE;
+    IO_STATUS_BLOCK iosb{};
+    // No SYNCHRONIZE and no kFileSynchronousIoNonalert (which would need it).
+    const NTSTATUS status = nt_create_file(
+        &raw, DELETE, &attrs, &iosb, /*AllocationSize=*/nullptr, /*FileAttributes=*/0,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, kFileOpen,
+        kFileNonDirectoryFile | kFileOpenReparsePoint, /*EaBuffer=*/nullptr, /*EaLength=*/0);
+    if (nt_status != nullptr)
+        *nt_status = status;
+    if (status >= 0) {
+        result.file = NoReparseHandle(raw); // owned at the statement it is produced
+        result.status = NoReparseOpen::ok;
     } else if (status == kStatusObjectNameNotFound || status == kStatusObjectPathNotFound) {
         result.status = NoReparseOpen::absent;
     } else if (status == kStatusInvalidParameter) {

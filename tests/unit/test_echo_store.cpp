@@ -61,6 +61,8 @@
 #include <sddl.h>   // ConvertSidToStringSidW, ConvertStringSidToSidW
 
 #include <win_str.hpp>
+
+#include "win_acl_test_helpers.hpp"
 #endif
 
 namespace fs = std::filesystem;
@@ -2331,203 +2333,14 @@ TEST_CASE("EchoDatabase: open() sets echo.db and its WAL sidecars owner-only (06
 // The directory carries an INHERITABLE BUILTIN\Users read ACE (as C:\ProgramData does), so a
 // sidecar SQLite creates itself WOULD inherit it: every case fails unless open() pre-creates or
 // re-secures the file before SQLite does.
+using namespace yuzu::test::win_acl; // the ACL helpers shared with test_kv_store.cpp
+
 namespace {
 
-using LocalPtr = std::unique_ptr<void, decltype(&::LocalFree)>;
-
-constexpr const char* kUsers = "S-1-5-32-545";
-constexpr const char* kSystem = "S-1-5-18";
-constexpr const char* kAdministrators = "S-1-5-32-544";
-
-std::string sid_string(PSID sid) {
-    LPWSTR raw = nullptr;
-    REQUIRE(::ConvertSidToStringSidW(sid, &raw));
-    const LocalPtr guard{raw, ::LocalFree};
-    return yuzu::win::from_wide(raw);
-}
-
-std::string token_user_sid() {
-    HANDLE token = nullptr;
-    REQUIRE(::OpenProcessToken(::GetCurrentProcess(), TOKEN_QUERY, &token));
-    DWORD len = 0;
-    ::GetTokenInformation(token, TokenUser, nullptr, 0, &len);
-    std::vector<BYTE> buf(len);
-    const BOOL got = ::GetTokenInformation(token, TokenUser, buf.data(), len, &len);
-    ::CloseHandle(token);
-    REQUIRE(got);
-    // Aligned cast: vector<BYTE>::data() is a heap block aligned to the default new alignment.
-    return sid_string(reinterpret_cast<TOKEN_USER*>(buf.data())->User.Sid);
-}
-
-// What a file's DACL says: whether it is protected, and the SIDs of its ALLOW aces.
-struct DaclFacts {
-    bool dacl_protected{false};
-    std::vector<std::string> allowed;
-    [[nodiscard]] bool allows(const std::string& sid) const {
-        return std::find(allowed.begin(), allowed.end(), sid) != allowed.end();
-    }
-};
-
-DaclFacts dacl_facts(const fs::path& p) {
-    DaclFacts out;
-    PACL dacl = nullptr;
-    PSECURITY_DESCRIPTOR sd = nullptr;
-    REQUIRE(::GetNamedSecurityInfoW(p.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr,
-                                    nullptr, &dacl, nullptr, &sd) == ERROR_SUCCESS);
-    const LocalPtr sd_guard{sd, ::LocalFree};
-    SECURITY_DESCRIPTOR_CONTROL control = 0;
-    DWORD revision = 0;
-    REQUIRE(::GetSecurityDescriptorControl(sd, &control, &revision));
-    out.dacl_protected = (control & SE_DACL_PROTECTED) != 0;
-    for (WORD i = 0; dacl != nullptr && i < dacl->AceCount; ++i) { // a NULL DACL lists nothing
-        void* ace = nullptr;
-        if (::GetAce(dacl, i, &ace) &&
-            static_cast<const ACE_HEADER*>(ace)->AceType == ACCESS_ALLOWED_ACE_TYPE) {
-            auto* allow = static_cast<ACCESS_ALLOWED_ACE*>(ace);
-            out.allowed.push_back(sid_string(reinterpret_cast<PSID>(&allow->SidStart)));
-        }
-    }
-    return out;
-}
-
-std::string owner_sid(const fs::path& p) {
-    PSID owner = nullptr;
-    PSECURITY_DESCRIPTOR sd = nullptr;
-    REQUIRE(::GetNamedSecurityInfoW(p.c_str(), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION,
-                                    &owner, nullptr, nullptr, nullptr, &sd) == ERROR_SUCCESS);
-    const LocalPtr sd_guard{sd, ::LocalFree};
-    return sid_string(owner);
-}
-
-void assert_owner_only(const fs::path& p) {
-    INFO("file=" << p.filename().string());
-    REQUIRE(fs::exists(p));
-    const DaclFacts f = dacl_facts(p);
-    CHECK(f.dacl_protected);
-    for (const char* wide_group : {kUsers, "S-1-1-0" /*Everyone*/, "S-1-5-11" /*Authenticated*/})
-        CHECK_FALSE(f.allows(wide_group));
-    CHECK(f.allows(kSystem));
-    CHECK(f.allows(kAdministrators));
-    CHECK(f.allows(token_user_sid()));
-}
-
-// Adds an allow-read ACE for BUILTIN\Users and leaves the DACL UNPROTECTED -- which also strips
-// a protected file back to the pre-upgrade shape. `inheritable` is for a directory.
-void seed_users_ace(const fs::path& p, bool inheritable) {
-    PSID users = nullptr;
-    REQUIRE(::ConvertStringSidToSidW(L"S-1-5-32-545", &users));
-    const LocalPtr users_guard{users, ::LocalFree};
-    PACL old_dacl = nullptr;
-    PSECURITY_DESCRIPTOR sd = nullptr;
-    REQUIRE(::GetNamedSecurityInfoW(p.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr,
-                                    nullptr, &old_dacl, nullptr, &sd) == ERROR_SUCCESS);
-    const LocalPtr sd_guard{sd, ::LocalFree};
-    EXPLICIT_ACCESS_W ea{};
-    ea.grfAccessPermissions = FILE_GENERIC_READ;
-    ea.grfAccessMode = GRANT_ACCESS;
-    ea.grfInheritance = inheritable ? (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE) : NO_INHERITANCE;
-    ea.Trustee.TrusteeForm = TRUSTEE_IS_SID;
-    ea.Trustee.TrusteeType = TRUSTEE_IS_WELL_KNOWN_GROUP;
-    ea.Trustee.ptstrName = reinterpret_cast<LPWSTR>(users);
-    PACL new_dacl = nullptr;
-    REQUIRE(::SetEntriesInAclW(1, &ea, old_dacl, &new_dacl) == ERROR_SUCCESS);
-    const LocalPtr acl_guard{new_dacl, ::LocalFree};
-    std::wstring name = p.wstring(); // SetNamedSecurityInfoW takes a mutable LPWSTR
-    REQUIRE(::SetNamedSecurityInfoW(
-                name.data(), SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION, nullptr,
-                nullptr, new_dacl, nullptr) == ERROR_SUCCESS);
-    REQUIRE(dacl_facts(p).allows(kUsers)); // the seed took
-}
-
-// Lets this process hand a file to another owner; false when the privilege is not held.
-bool enable_restore_privilege() {
-    HANDLE token = nullptr;
-    if (!::OpenProcessToken(::GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &token))
-        return false;
-    TOKEN_PRIVILEGES tp{};
-    tp.PrivilegeCount = 1;
-    tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
-    const bool ok =
-        ::LookupPrivilegeValueW(nullptr, L"SeRestorePrivilege", &tp.Privileges[0].Luid) &&
-        ::AdjustTokenPrivileges(token, FALSE, &tp, 0, nullptr, nullptr) &&
-        ::GetLastError() != ERROR_NOT_ALL_ASSIGNED;
-    ::CloseHandle(token);
-    return ok;
-}
-
-void set_owner(const fs::path& p, const std::string& sid_text) {
-    PSID sid = nullptr;
-    REQUIRE(::ConvertStringSidToSidW(yuzu::win::to_wide(sid_text).c_str(), &sid));
-    const LocalPtr sid_guard{sid, ::LocalFree};
-    std::wstring name = p.wstring();
-    REQUIRE(::SetNamedSecurityInfoW(name.data(), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, sid,
-                                    nullptr, nullptr, nullptr) == ERROR_SUCCESS);
-    REQUIRE(owner_sid(p) == sid_text); // the owner change took
-}
-
-// Gives ONLY the token user and SYSTEM read/write on `p` (protected, no WRITE_DAC, no DELETE):
-// what a planting user would set so the service can use the file but not re-secure it. Call it
-// while the test still owns `p`.
-void set_read_write_only_dacl(const fs::path& p) {
-    PSID system_sid = nullptr;
-    REQUIRE(::ConvertStringSidToSidW(L"S-1-5-18", &system_sid));
-    const LocalPtr system_guard{system_sid, ::LocalFree};
-    PSID user_sid = nullptr;
-    REQUIRE(::ConvertStringSidToSidW(yuzu::win::to_wide(token_user_sid()).c_str(), &user_sid));
-    const LocalPtr user_guard{user_sid, ::LocalFree};
-    PSID sids[] = {system_sid, user_sid};
-    EXPLICIT_ACCESS_W ea[2]{};
-    for (int i = 0; i < 2; ++i) {
-        ea[i].grfAccessPermissions = FILE_GENERIC_READ | FILE_GENERIC_WRITE;
-        ea[i].grfAccessMode = GRANT_ACCESS;
-        ea[i].grfInheritance = NO_INHERITANCE;
-        ea[i].Trustee.TrusteeForm = TRUSTEE_IS_SID;
-        ea[i].Trustee.TrusteeType = TRUSTEE_IS_UNKNOWN;
-        ea[i].Trustee.ptstrName = reinterpret_cast<LPWSTR>(sids[i]);
-    }
-    PACL acl = nullptr;
-    REQUIRE(::SetEntriesInAclW(2, ea, nullptr, &acl) == ERROR_SUCCESS);
-    const LocalPtr acl_guard{acl, ::LocalFree};
-    std::wstring name = p.wstring();
-    REQUIRE(::SetNamedSecurityInfoW(
-                name.data(), SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, nullptr,
-                nullptr, acl, nullptr) == ERROR_SUCCESS);
-}
-
-std::string read_file(const fs::path& p) {
-    std::ifstream in(p, std::ios::binary);
-    return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
-}
-
 // A directory carrying the inheritable Users ACE, and the echo.db path inside it.
-struct AclDir {
-    yuzu::test::TempDir dir{"yuzu_test_echo_acl_"};
-    fs::path db;
-    AclDir() {
-        fs::create_directories(dir.path);
-        seed_users_ace(dir.path, true);
-        db = dir.path / "echo.db";
-    }
-    [[nodiscard]] fs::path file(const char* suffix) const { return fs::path{db.string() + suffix}; }
+struct AclDir : AclDbDir {
+    AclDir() : AclDbDir{"yuzu_test_echo_acl_", "echo.db"} {}
 };
-
-constexpr const char* kFiles[] = {"", "-wal", "-shm", "-journal"};
-
-// True when `dir` is on NTFS or ReFS. Hard links need one of them, so a hard-link case run from a
-// temp dir on FAT/exFAT or a network share would fail at its set-up, not in the code it tests.
-bool volume_has_hard_links(const fs::path& dir) {
-    wchar_t root[MAX_PATH] = {};
-    if (!::GetVolumePathNameW(dir.c_str(), root, MAX_PATH))
-        return false;
-    wchar_t fs_name[MAX_PATH] = {};
-    DWORD flags = 0;
-    if (!::GetVolumeInformationW(root, nullptr, 0, nullptr, nullptr, &flags, fs_name, MAX_PATH))
-        return false;
-    const std::wstring name = fs_name;
-    return name == L"NTFS" || name == L"ReFS";
-}
 
 } // namespace
 
@@ -2608,9 +2421,61 @@ TEST_CASE("EchoDatabase (Windows): a foreign-owned echo.db refuses the open",
     CHECK(refused.error().find("owner") != std::string::npos);
     CHECK(refused.error().find("move it aside or remove it") != std::string::npos);
     CHECK(refused.error().find("grant the agent account full access") != std::string::npos);
+    // The label is threaded through the shared pass, and the remedy names the Administrators group
+    // as owner (an administrator's own account as owner is refused too).
+    CHECK(refused.error().find("echo.db at ") != std::string::npos);
+    CHECK(refused.error().find("set the owner of echo.db, echo.db-wal, echo.db-shm and "
+                               "echo.db-journal to the Administrators group") !=
+          std::string::npos);
 
     set_owner(d.db, token_user_sid()); // reversible: back to ours, the next open works
     CHECK(EchoDatabase::open(d.db).has_value());
+}
+
+// The counterpart of the mode-000 case (#7470): KvStore moves a kv_store.db that denies the agent
+// account all access aside, but echo.db is never moved. The shared pass reports it as
+// `main_access_denied`, echo ignores that, and the open fails at SQLite as before.
+TEST_CASE("EchoDatabase (Windows): an echo.db that denies the agent account all access is not "
+          "moved and fails the open as before",
+          "[echo][store][lifecycle][hardening]") {
+    AclDir d;
+    ShutOutGuard guard{d.dir.path}; // after AclDir: runs first, gives the files back
+    { REQUIRE(EchoDatabase::open(d.db).has_value()); } // created, then closed
+    std::error_code size_ec;
+    const auto size = fs::file_size(d.db, size_ec);
+    REQUIRE_FALSE(size_ec);
+    if (!shut_out(d.db))
+        SKIP("SeRestorePrivilege unavailable");
+    {
+        const HANDLE h = ::CreateFileW(d.db.c_str(), READ_CONTROL,
+                                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                       nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT,
+                                       nullptr);
+        const DWORD err = h == INVALID_HANDLE_VALUE ? ::GetLastError() : ERROR_SUCCESS;
+        if (h != INVALID_HANDLE_VALUE)
+            ::CloseHandle(h);
+        REQUIRE(err == ERROR_ACCESS_DENIED); // premise
+    }
+
+    // Slow by SQLite's own Windows open retry.
+    auto refused = EchoDatabase::open(d.db);
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error().find("failed to open echo.db") != std::string::npos);
+
+    // Still at its name, the same size (read from the listing: a shut-out file refuses an open),
+    // and nothing was moved aside.
+    std::optional<std::uintmax_t> listed;
+    bool moved_aside = false;
+    for (const auto& e : fs::directory_iterator(d.dir.path)) {
+        const std::string name = e.path().filename().string();
+        if (name == "echo.db")
+            listed = e.file_size();
+        if (name.starts_with("echo.db.planted-") || name.starts_with("echo.db.corrupt-"))
+            moved_aside = true;
+    }
+    REQUIRE(listed.has_value());
+    CHECK(*listed == size);
+    CHECK_FALSE(moved_aside);
 }
 
 // A hard link shares its target's owner and security descriptor, so the owner test passes it:
