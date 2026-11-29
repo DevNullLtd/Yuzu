@@ -157,6 +157,8 @@ public:
         if (nul == nullptr)
             return std::unexpected(PkgDbCause::corrupt);
         const auto len = static_cast<std::size_t>(static_cast<const std::uint8_t*>(nul) - rest_.data());
+        // uint8_t -> char is a permitted aliasing cast; len is bounded by the memchr over rest_ above,
+        // so the view stays inside the region.
         const std::string_view out(reinterpret_cast<const char*>(rest_.data()), len);
         rest_ = rest_.subspan(len + 1);
         --left_;

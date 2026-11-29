@@ -97,22 +97,26 @@
  *     number, or a `format-new` beside it, which dpkg leaves while it upgrades the layout, is
  *     dpkg_list:unsupported_format), forms the one leaf, and a missing leaf is dpkg_list:unreadable.
  *   - dpkg, the bracket: because the list is a separate file from the status text, the two can disagree
- *     while dpkg runs. The read is therefore bracketed: the roster's identity (the status file and every
- *     status.d file the status read would read, each by a no-follow stat of dev, ino, size, mtime and
- *     ctime) is taken before the status read and again after the last list file, and the update journal
- *     (var/lib/dpkg/updates) is checked empty before and again after. A journal record at the end is
- *     dpkg_updates:locked; a different status identity is dpkg_status:changed_during_read, and a different
- *     status.d identity dpkg_status_d:changed_during_read; either way no instances are returned, never old
- *     status metadata beside new file lists. Why that is enough: dpkg notes a package in the update journal
- *     (lib/dpkg/dbmodify.c, modstatdb_note) BEFORE it replaces that package's list file
- *     (src/main/archives.c), and removes the record only when it rewrites the status file by rename
- *     (modstatdb_checkpoint). So a list file that changed after the first check leaves, at the second check,
- *     either a journal record or a new status identity. dpkg never writes status.d; it is bracketed
- *     anyway, because the roster read is the status file plus status.d and the bracket should hold the whole
- *     of it. That ordering is read from the dpkg source; the concurrent-upgrade run at the gates is its
- *     proof. A busy host fails the call (locked or changed_during_read); the caller reports it and the
- *     operator retries; no retry loop is built here. A same-size rewrite inside one timestamp tick is
- *     the documented residual of every stamp in this file.
+ *     while dpkg runs. The read is therefore bracketed: the roster's identity (the status file, or its
+ *     absence; the status.d directory itself, stamped from its own handle; and every entry its listing
+ *     names, whatever its type, including one the status read then skips; each by a no-follow stat of dev,
+ *     ino, size, mtime and ctime) is taken before the status read and again after the last list file, and
+ *     the update journal (var/lib/dpkg/updates) is checked empty before and again after. A journal record
+ *     at the end is dpkg_updates:locked; a different status identity is dpkg_status:changed_during_read,
+ *     and a different status.d identity dpkg_status_d:changed_during_read; either way no instances are
+ *     returned, never old status metadata beside new file lists. Why that is enough: dpkg notes a package
+ *     in the update journal (lib/dpkg/dbmodify.c, modstatdb_note) BEFORE it replaces that package's list
+ *     file (src/main/archives.c), and removes the record only when it rewrites the status file by rename
+ *     (modstatdb_checkpoint). So a list file that changed after the first check leaves, at the second
+ *     check, either a journal record or a new status identity. dpkg never writes status.d; it is
+ *     bracketed anyway, because the roster read is the status file plus status.d and the bracket should
+ *     hold the whole of it. Creating or removing an entry of any name changes the directory's own mtime
+ *     and ctime, so an entry that appears and is gone again between the two stamps still changes the
+ *     stamp; any change inside the roster directory refuses (a refusal, never a wrong list). That
+ *     ordering is read from the dpkg source; the concurrent-upgrade run at the gates is its proof. A busy
+ *     host fails the call (locked or changed_during_read); the caller reports it and the operator
+ *     retries; no retry loop is built here. A same-size rewrite inside one timestamp tick is the
+ *     documented residual of every stamp in this file.
  *   - dpkg diversions (dpkg-divert) are not applied: a diverted file is listed where dpkg recorded
  *     it for the package.
  */
@@ -186,7 +190,9 @@ struct Limits {
     std::chrono::milliseconds wall{20000};                    ///< milliseconds so a test can use a short wall
     int sqlite_busy_ms = 2000;
     std::size_t max_files = 100000;   ///< files one package may list (read_package_files)
-    std::size_t max_instances = 64;   ///< installed instances of one package name (read_package_files)
+    /// Instances of one package name that have files on disk, in any state and across both databases
+    /// (read_package_files).
+    std::size_t max_instances = 64;
 };
 
 /// The answer for one host. `failure` set means NOTHING was returned (ecosystem none and both
@@ -1072,18 +1078,22 @@ struct StatusStamp {
     friend bool operator==(const StatusStamp&, const StatusStamp&) = default;
 };
 
-/// What read_dpkg reads, identified: the status file and every status.d entry it would read (the same
-/// listing), by name in sorted order. A list file that changed since the roster was read leaves a journal
-/// record or a different roster identity (see the file comment).
+/// What read_dpkg reads, identified: the status file (or its absence), the status.d directory itself, and
+/// every entry the status.d listing names, whatever its type (one the read then skips included), by name in
+/// sorted order. The directory is stamped from its own handle before the listing: creating or removing an
+/// entry of any name moves its mtime and ctime, so an entry that appears and is gone between two stamps
+/// changes the stamp, which two listings could not show. A list file that changed since the roster was
+/// read leaves a journal record or a different roster identity (see the file comment).
 struct RosterStamp {
     StatusStamp status;
+    Stamp status_d_dir; ///< all zero when status.d is absent
     std::vector<std::pair<std::string, Stamp>> status_d;
     friend bool operator==(const RosterStamp&, const RosterStamp&) = default;
 };
 
 /// Takes the roster stamp, or the failure token of why it cannot be taken: only ENOENT is an absent
 /// file or directory, any other stat error is a failure. An entry that vanishes between the listing and
-/// its stat is left out (the other stamp shows it).
+/// its stat is left out (the directory stamp shows it).
 [[nodiscard]] inline std::expected<RosterStamp, std::string>
 stamp_dpkg_roster(const std::string& root, const Limits& lim, const std::function<bool()>& expired) {
     RosterStamp out;
@@ -1101,6 +1111,10 @@ stamp_dpkg_roster(const std::string& root, const Limits& lim, const std::functio
             return out;
         return std::unexpected(failure_token(kSource, dir_open_cause(path, dir.err)));
     }
+    const auto dir_stamp = stamp_of(dir.dir.fd()); // before the listing
+    if (!dir_stamp)
+        return std::unexpected(failure_token(kSource, PkgDbCause::unreadable));
+    out.status_d_dir = *dir_stamp;
     PkgDbBudget clock{.expired = expired};
     std::vector<std::string> names;
     if (const auto stopped = list_status_d(dir.dir.get(), lim, clock, names))
@@ -1233,7 +1247,7 @@ dpkg_package_files(const std::string& root, const DpkgQuery& query, const std::v
         return after.error();
     if (after->status != before.status)
         return failure_token("dpkg_status", PkgDbCause::changed_during_read);
-    if (after->status_d != before.status_d)
+    if (after->status_d_dir != before.status_d_dir || after->status_d != before.status_d)
         return failure_token("dpkg_status_d", PkgDbCause::changed_during_read);
     return {};
 }

@@ -42,6 +42,7 @@
 #include <sqlite3.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -944,8 +945,8 @@ TEST_CASE("file list, dpkg: a status file rewritten in place between the status 
     CHECK(got.instances.empty());
 }
 
-TEST_CASE("file list, dpkg: a status.d file rewritten, added or removed between the stamps is "
-          "dpkg_status_d:changed_during_read",
+TEST_CASE("file list, dpkg: a status.d file rewritten, added, removed or made and removed again between the "
+          "stamps is dpkg_status_d:changed_during_read",
           "[pkgdb][file_list]") {
     const std::string control = "Package: extra-pkg\nVersion: 1.0\nArchitecture: all\n"; // HAND-BUILT, no Status
     const auto make = [&](const Root& root) {
@@ -999,6 +1000,20 @@ TEST_CASE("file list, dpkg: a status.d file rewritten, added or removed between 
         Root root;
         make(root);
         const auto got = run(root, [](const Root& r) { fs::remove(r.at("var/lib/dpkg/status.d/extra-pkg")); });
+        CHECK(got.failure == "dpkg_status_d:changed_during_read");
+        CHECK(got.instances.empty());
+    }
+    SECTION("a control file made and removed again between the stamps") {
+        Root root;
+        make(root);
+        // The directory's mtime goes into the past, so the entry's creation moves it whatever the
+        // timestamp granularity.
+        fs::last_write_time(root.at("var/lib/dpkg/status.d"),
+                            fs::file_time_type::clock::now() - std::chrono::hours(1));
+        const auto got = run(root, [](const Root& r) {
+            fs::remove(r.put_text("var/lib/dpkg/status.d/gone-pkg",
+                                  "Package: gone-pkg\nVersion: 1\nArchitecture: all\n"));
+        });
         CHECK(got.failure == "dpkg_status_d:changed_during_read");
         CHECK(got.instances.empty());
     }

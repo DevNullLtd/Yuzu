@@ -74,8 +74,10 @@ struct DpkgPackage {
     std::string want;   ///< unknown | install | hold | deinstall | purge
     std::string flag;   ///< ok | reinstreq
     std::string status; ///< installed | not-installed | config-files | half-installed | ...
-    /// Multi-Arch is exactly `same`. It decides the name of the package's info/*.list file in a
-    /// multiarch info database (dpkg_list_parsers.hpp, dpkg_list_leaf); no other value is kept.
+    /// Multi-Arch is `same`, compared without regard to case as dpkg does (f_multiarch in
+    /// lib/dpkg/fields.c reads it through parse_nv in lib/dpkg/namevalue.c, which uses strncasecmp). It
+    /// decides the name of the package's info/*.list file in a multiarch info database
+    /// (dpkg_list_parsers.hpp, dpkg_list_leaf); no other value is kept.
     bool multi_arch_same = false;
 };
 
@@ -251,7 +253,7 @@ parse_dpkg_status(std::string_view text, PkgDbBudget& budget,
             case 2: st.pkg.architecture.assign(value); break;
             case 3: st.pkg.maintainer.assign(value); break;
             case 4: st.status_raw.assign(value); break;
-            default: st.pkg.multi_arch_same = value == "same"; break;
+            default: st.pkg.multi_arch_same = iequals(value, "same"); break;
             }
             break;
         }

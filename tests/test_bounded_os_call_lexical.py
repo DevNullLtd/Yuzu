@@ -15,13 +15,16 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
       and end-of-run status on the per-account tools; the status device_identity and network_config
       forward; and the cause filesystem_posture puts on its VSS marks;
   (e) no `.detach(`: a thread detached by plugin code can outlive the plugin;
-  (f) no spelling of `read_package_files` (agents/core/include/yuzu/agent/pkgdb_read.hpp): that
-      reader has no wall-clock bound of its own, so a plugin reaches it only through the bounded
-      agent-core function that wraps it.
+  (f) no spelling of `read_package_files` or `read_host_packages`
+      (agents/core/include/yuzu/agent/pkgdb_read.hpp): neither reader has a wall-clock bound of its
+      own, so a plugin reaches them only through a bounded agent-core function. The one spelling
+      allowed is the HostReader default of read_host_packages_bounded in installed_apps, and a
+      WIRED row keeps it to that one.
 
 Stated limits: a wrapper whose name does not start with `bounded_call` is not seen, nor is a call
 with explicit template arguments (`bounded_call_ex<F>(`); (a) matches the listed spellings only;
-(b) sees a direct include, not a transitive one; (e) does not see `->detach(`. Lexical only; the
+(b) sees a direct include, not a transitive one; (e) does not see `->detach(`; (f) sees the two public names only, not the `detail::` readers
+beneath them (read_dpkg, read_rpm_host). Lexical only; the
 self-test plants each violation in memory and requires it flagged.
 """
 import functools
@@ -38,7 +41,8 @@ BANNED = (
     "NetGetJoinInformation", "WTSEnumerateSessions(?:Ex)?[AW]?",
     "WTSQuerySessionInformation(?:Ex)?[AW]?", "CreateVssBackupComponents", "GetAdaptersAddresses",
 )
-ALLOWED = {("firewall/src/firewall_plugin.cpp", "GetAdaptersAddresses")}
+ALLOWED = {("firewall/src/firewall_plugin.cpp", "GetAdaptersAddresses"),
+           ("installed_apps/src/installed_apps_pkgdb_read.hpp", "read_host_packages")}
 
 # Frozen plugin-local sites, relative to agents/plugins: definitions of bounded_call* wrappers
 # count too. Lower a number when a site moves to agent-core; never raise one (ADR-3008 D7 repeats
@@ -107,12 +111,15 @@ WIRED = (
      1),
     ("filesystem_posture/src/filesystem_posture_win.cpp", r"\bread_vss_snapshots\s*\(",
      r"[\s\S]*?\bprovenance\.append\s*\(\s*\)\s*\.append\s*\(\s*mark\.cause\s*\)\s*;", 1),
+    # The one allowed spelling of read_host_packages (see ALLOWED) is the HostReader default.
+    ("installed_apps/src/installed_apps_pkgdb_read.hpp", r"\bread_host_packages\b",
+     r"\s*\)\s*\{", 1),
 )
 
 SITE = re.compile(r"\bbounded_call\w*\s*\(")
 BANNED_CALL = re.compile(r"\b(" + "|".join(BANNED) + r")\s*\(")
 DETACH = re.compile(r"\.\s*detach\s*\(")
-UNBOUNDED_PKGDB = re.compile(r"\bread_package_files\b")
+UNBOUNDED_PKGDB = re.compile(r"\b(read_package_files|read_host_packages)\b")
 INCLUDE = re.compile(r"^[ \t]*#[ \t]*include\b", re.M)
 DRIVER = re.compile(r'[ \t]*[<"][^<>"\n]*\bbounded_single_flight\.hpp[>"]')
 TOKEN = re.compile(
@@ -157,9 +164,10 @@ def scan(name, raw, seam):
         found.append(f"{name}: names {m[1]}, a seam for test binaries")
     if DETACH.search(code):
         found.append(f"{name}: detaches a thread, which can outlive the plugin (ADR-3008)")
-    if UNBOUNDED_PKGDB.search(code):
-        found.append(f"{name}: names read_package_files, which has no wall-clock bound: reach it "
-                     "through a bounded agent-core function (ADR-3008)")
+    for m in UNBOUNDED_PKGDB.finditer(code):
+        if (name, m[1]) not in ALLOWED:
+            found.append(f"{name}: names {m[1]}, which has no wall-clock bound: reach it "
+                         "through a bounded agent-core function (ADR-3008)")
     return tuple(found), len(SITE.findall(code))
 
 
@@ -212,6 +220,7 @@ class BoundedOsCall(unittest.TestCase):
         new = "shares/src/planted.cpp"
         processes = "processes/src/processes_plugin.cpp"
         power = "power_health/src/power_health_plugin.cpp"
+        wrapper = "installed_apps/src/installed_apps_pkgdb_read.hpp"
         for name, line, needle in (
             (new, "void f() { ::NetShareEnum (nullptr); }", "calls NetShareEnum"),
             (new, "void f() { GetAdaptersAddresses(0); }", "calls GetAdaptersAddresses"),
@@ -222,6 +231,9 @@ class BoundedOsCall(unittest.TestCase):
             (new, "void f(std::thread t) { t.detach(); }", "detaches a thread"),
             (new, "auto r = yuzu::agent::pkgdb::read_package_files(root, n, lim, {});",
              "names read_package_files"),
+            (new, "auto r = yuzu::agent::pkgdb::read_host_packages(root, lim, {});",
+             "names read_host_packages"),
+            (wrapper, "auto p = read_host_packages(r, l, {});", "1 of 2"),
             (new, "void f() { WTSEnumerateSessions(0); }", "calls WTSEnumerateSessions"),
             (new, "void f() { ::WTSEnumerateSessionsExW(0); }", "calls WTSEnumerateSessionsExW"),
             (new, "void f() { WTSQuerySessionInformationA(0); }",
@@ -281,7 +293,9 @@ class BoundedOsCall(unittest.TestCase):
                 'auto t = "#include <bounded_single_flight.hpp>";\n'
                 'void f() { dism_bounded_call(); }\n'
                 '// read_package_files(r, n, l, e)\nauto u = "read_package_files(";\n'
-                'void g() { read_package_files_bounded(); }\n')
+                'void g() { read_package_files_bounded(); }\n'
+                '// read_host_packages(r, l, e)\nauto v = "read_host_packages(";\n'
+                'void h() { read_host_packages_bounded(); }\n')
         self.assertEqual(self.run_gate(edits={"shares/src/planted.cpp": text}), [])
 
 

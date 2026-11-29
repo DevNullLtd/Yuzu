@@ -273,14 +273,19 @@ opens on a host with none). What it adds is below. Every handle is created and c
 - **Site:** `stamp_dpkg_roster`, taken in `read_package_files` before the status read and again at the end of
   `dpkg_package_files`.
 - **Allocated by:** one `fstatat(AT_FDCWD, ..., AT_SYMLINK_NOFOLLOW)` for the status file, then (when
-  `var/lib/dpkg/status.d` exists) ONE directory handle (`open_dir_no_follow`) listed through `list_status_d`, the
-  same capped, deadline-polled walk `read_dpkg_status_d` uses (names only, sorted, at most `max_packages`), and one
-  `fstatat(AT_SYMLINK_NOFOLLOW)` per name on that handle. No file inside status.d is opened.
-- **Owner type:** the `ScopedDir` for the directory (closed on return) and a `RosterStamp` value: a `StatusStamp`
-  plus a vector of (name, `Stamp`), copied by the caller; the names are bounded by `max_packages`.
+  `var/lib/dpkg/status.d` exists) ONE directory handle (`open_dir_no_follow`), ONE `fstat` of that handle before
+  the listing (the directory's own stamp, so an entry made or removed between two stamps changes it), the listing
+  through `list_status_d`, the same capped, deadline-polled walk `read_dpkg_status_d` uses (names only, sorted, at
+  most `max_packages`), and one `fstatat(AT_SYMLINK_NOFOLLOW)` per name on that handle. No file inside status.d is
+  opened.
+- **Owner type:** the `ScopedDir` for the directory (closed on return) and a `RosterStamp` value: a `StatusStamp`,
+  the directory's `Stamp` and a vector of (name, `Stamp`), copied by the caller; the names are bounded by
+  `max_packages`.
 - **Failure cleanup:** only ENOENT is an absent file or directory (a valid stamp: a `status.d`-only tree has no
-  status file); any other stat error is `dpkg_status:unreadable` or the mapped `dpkg_status_d` cause. A different
-  status stamp is `dpkg_status:changed_during_read`, a different status.d part `dpkg_status_d:changed_during_read`.
+  status file); any other stat error is `dpkg_status:unreadable` (the status file) or a `dpkg_status_d` cause (a
+  failed `fstat` of the directory handle is `dpkg_status_d:unreadable`). A different status stamp is
+  `dpkg_status:changed_during_read`, a different status.d part (the directory's stamp or any entry's)
+  `dpkg_status_d:changed_during_read`.
 
 #### List-phase budget (a second `PkgDbBudget`)
 - **Site:** the `budget` local in `dpkg_package_files`. The status read's own budget lives inside `read_dpkg` and is
