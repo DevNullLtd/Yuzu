@@ -319,6 +319,7 @@ agent_test_exe = executable(
     'unit/test_net_quality_sampler.cpp',
     'unit/test_dex_linux_proc.cpp',
     'unit/test_dex_macos_perf.cpp',
+    'unit/test_device_load_read.cpp',        # agent core device load reading: test seam, per-signal containment, real read, sysfs battery leg (Linux)
     'unit/test_dex_linux_journal.cpp',
     'unit/test_session_log_fingerprint.cpp', # #8159: session id never logged raw
     'unit/test_dex_linux_kmsg.cpp',
@@ -343,6 +344,7 @@ agent_test_exe = executable(
     'unit/test_spark_key_rule_index.cpp',
     'unit/test_spark_mechanism.cpp',
     'unit/test_guardian_spark_bridge.cpp',
+    'unit/test_guardian_spark_pairs_crosscheck.cpp', # #5718: kKnownGuardPairs (server/core/src/guardian_spark_pairs.hpp) == the pairs the agent's Spark-bridge parser accepts
     'unit/test_guardian_spark_backend.cpp',
     'unit/test_guardian_emit_decider.cpp',
     'unit/test_guardian_rule_eval.cpp',
@@ -720,6 +722,7 @@ agent_test_exe = executable(
     'unit/test_file_search_query.cpp',           # file search core: leaf-name pattern + query hash (agents/shared/file_search_query.hpp), portable
     'unit/test_file_search_coverage.cpp',        # file search core: coverage envelope rows (agents/shared/file_search_coverage.hpp), portable
     'unit/test_file_search_governor.cpp',        # file search core: slice governor with injected clock and sleep (agents/shared/file_search_governor.hpp), portable
+    'unit/test_file_search_load.cpp',            # file search core: device load limits, judgement and tracker (agents/shared/file_search_load.hpp), pure
     'unit/test_file_search_resume_contract.cpp', # file search core: walk_ordered + cursor transitions + governor + coverage composed over MemTree (the resume contract), portable
     'unit/test_file_search_volumes.cpp',         # file search plugin: volume plan, units and refused rows, fsv1 cursor and its transition rule (agents/plugins/file_search/src), portable
     'unit/test_file_search_driver.cpp',          # file search plugin: request parsing, in-memory state and the one-slice driver over fakes (MemTree, fake clock, fake runner), portable
@@ -731,6 +734,7 @@ agent_test_exe = executable(
     'unit/test_component_scan.cpp',              # component_inventory: portable scan over an in-memory tree and a fake clock, archives built as bytes; one POSIX-only case through the real leg
     'unit/test_component_native_scan.cpp',       # component_inventory: native-library scan over an in-memory tree and a fake clock; one POSIX-only case through the real leg and parsers (SAM-22)
     'unit/test_component_pkg_scan.cpp',          # component_inventory: Python and Node scans over an in-memory tree and a fake clock (SAM-49)
+    'unit/test_component_sweep.cpp',             # component_inventory: the shared walk and the sweep action over an in-memory tree and a fake clock
     'unit/test_component_fs_posix.cpp',          # component_inventory: POSIX filesystem leg (body POSIX-only)
     'unit/test_component_fs_win.cpp',            # SAM-49: Windows filesystem leg (reparse refusal, read_at, unchanged) over a salted real tree; root planning portable
     'unit/test_component_inventory_local_dispatcher.cpp',  # component_inventory: real plugin via LocalDispatcher, unguarded on every OS (scan and native are dispatched on Windows only, as a hidden host-walk entry)
@@ -1223,7 +1227,8 @@ endif
 # partition rule above, and sum per shard. Count is not time: use the sums, not the counts.
 #
 # RE-BALANCE 2026-11-26 (#7877 item 31, R1): tag [7877] (the Spark Registry rename-plus-recreate
-# cases, 39 of them, all also tagged [mechanism]) is placed in shard A. The [mechanism] tag had
+# cases, 39 of them when it was placed, and since #7877 item 48 the File interval cases, all also
+# tagged [mechanism]) is placed in shard A. The [mechanism] tag had
 # put them in shard B, which on Windows then ran past its 50% budget
 # (docs/testing/unit-test-conventions.md); [7877] is in A's tag list, so they run there instead
 # and B drops back. A dedicated shard is the longer-term answer; a follow-up issue is filed when
@@ -1337,9 +1342,9 @@ foreach shard, spec : agent_shard_specs
 endforeach
 
 # The component_inventory dispatcher's Windows host walk (SAM-49). The case dispatches the real plugin's
-# `scan` and `native` over this host's own Program Files; each walk ends only at the plugin's own
-# budget (WalkLimits: 400,000 entries, 45 s), so two walks bound the case at about 90 s, under 50% of
-# this entry's 240 s (docs/testing/unit-test-conventions.md "Budget rule"). No shard has that room (A
+# `scan`, `native` and `sweep` over this host's own Program Files; each walk ends only at the plugin's own
+# budget (400,000 entries, 45 s), so three walks bound the case at about 135 s, under 50% of this
+# entry's 300 s (docs/testing/unit-test-conventions.md "Budget rule"). No shard has that room (A
 # measures 98-102 s on the Windows MSVC debug leg, above), so the case is hidden from every shard by
 # its [.] tag and runs here alone. Windows only: the case does not exist elsewhere. No
 # --allow-running-no-tests, so a renamed tag fails loudly, as on 'agent tsan-heavy checkpoints'.
@@ -1349,7 +1354,7 @@ if host_machine.system() == 'windows'
     agent_test_exe,
     args: ['[component_inventory_host_walk]', '--durations=yes'],
     suite: 'agent',
-    timeout: 240,
+    timeout: 300,
     depends: agent_shard_deps,
   )
 endif
@@ -4434,8 +4439,9 @@ test('firewall sample shape gate',
 # 225 + 720x2 = 1665s; 2000 keeps ~335s of margin over that, the same
 # methodology run_promtool_tests.py's own pull_with_retry() comment uses for
 # its ladder ("must fit inside the timeouts that enclose it") - see that
-# comment for the full arithmetic and how it composes with the CI job's own
-# `timeout-minutes` in docs-lint.yml.
+# comment for the full arithmetic and how it composes with the CI jobs' own
+# `timeout-minutes` in docs-lint.yml. This entry runs the WHOLE suite in one
+# invocation; only CI splits it into slices (`--slice`).
 test('prometheus alert rules',
   _python3_test,
   args: [files('prometheus/run_promtool_tests.py')],
@@ -4446,10 +4452,12 @@ test('prometheus alert rules',
 # Pure-logic selftest for the harness above (version-banner parsing, docker argv
 # construction, the pin's own shape). No promtool, no docker, no network, so it
 # runs everywhere -- mirroring the flake-retry and plugin-spawn selftests below.
-# 60 s: the sharding rows launch 42 short Python children as a fake
-# promtool, about 2 s in total on an idle Linux box and about 6 s on a 2-CPU box
-# kept busy. CI runs this entry on the Linux leg only (the Windows and macOS
-# legs exclude the docs suite); the margin covers a local run on a slow box.
+# 60 s: the sharding, slicing, sliced-gate and run_gates rows launch 181
+# short Python children as a fake promtool: measured about 4.8 s on an idle
+# Linux box and 4.1 s pinned to 2 CPUs, 8.2 s on 2 CPUs kept busy by two
+# spinning processes. CI runs this entry on the Linux leg only (the Windows
+# and macOS legs exclude the docs suite); the margin covers a local run on a
+# slow box.
 test('prometheus harness selftest',
   _python3_test,
   args: [files('prometheus/run_promtool_tests.py'), '--selftest'],
@@ -4505,7 +4513,7 @@ test('gateway private epmd selftest',
 # SKIP-vs-FAIL contract as the entry above -- no CI leg here sets
 # YUZU_TEST_ENABLE_PROMTOOL_DOCKER and none carries a 3.x native promtool, so
 # the realistic local/CI-matrix outcome is SKIP (77); the authoritative run is
-# the docs-lint.yml `prometheus-rules` job, which does set the opt-in.
+# the docs-lint.yml `prometheus-rules-sweep` job, which does set the opt-in.
 # Timeout sized to the sweep's own worst-case ceiling, not typical runtime:
 # with both scenarios' alerts shipped (#2854 rung D) all 6 (scenario,
 # interval) measure() calls run for real -- pull ladder ~195s plus 6 x
@@ -4979,6 +4987,18 @@ test('agent guardian sender-refusal wiring lexical gate (#5690)',
 test('registry path-verification default-off wiring lexical gate (REG-15-I2, #7836)',
   _python3_test,
   args: [files('test_registry_verify_default_wiring_lexical.py')],
+  suite: 'agent',
+  timeout: 30,
+)
+
+# File path verification stays ON at 5 s unless the operator sets it (#7877 item 48): the Catch2
+# cases observe the factory default, the Config field and the clamp, but nothing unit-tests that
+# main.cpp defaults the option to 5 with a post-parse range check (not a CLI11 validator, which
+# drops an env value silently) or that agent.cpp passes the clamped operator value to the
+# two-argument factory. Carries its own in-memory mutation self-test. No build required.
+test('file path-verification default-on wiring lexical gate (#7877 item 48)',
+  _python3_test,
+  args: [files('test_file_verify_wiring_lexical.py')],
   suite: 'agent',
   timeout: 30,
 )
@@ -5516,9 +5536,13 @@ test('guardian heartbeat generation wiring lexical gate (#5513)',
 # (test_guardian_reconcile_flow.cpp); the wiring lives inside ServerImpl, which no unit test
 # constructs. Carries its own in-memory mutation self-test. No build required. Suite 'docs', like the
 # gateway-upstream gate above: assert-suite-cover.py has no bare 'server' entry for no-build gates.
-# Run as two halves (LEXICAL_GATE_PART) so each stays inside the 30 s budget on the slowest CI
-# host: 'heavy' is the sweep over every server.cpp wiring mutation (about 11 s of the 17 s),
-# 'light' is everything else. A new test method defaults to 'light'.
+# Run as three parts (LEXICAL_GATE_PART) so each stays under 50% of the 30 s budget on the slowest CI
+# host (docs/testing/unit-test-conventions.md budget rule): 'heavy' and 'heavy2' are the two halves of
+# the sweep over every server.cpp wiring mutation (about 8 s each of 16 s), 'light' is everything else
+# (about 7 s). The file's _PART_TESTS table assigns every test method to exactly one part and fails
+# every part when a test is in none, so a new test method must be added to the table by hand.
+# test_meson_blocks_match_the_parts (light) also fails when a block below names a part that is not a
+# table key, or a table key has no block here, so a mistyped LEXICAL_GATE_PART cannot drop a part from CI.
 test('guardian reconcile wiring lexical gate (#5513)',
   _python3_test,
   args: [files('test_guardian_reconcile_wiring_lexical.py')],
@@ -5530,6 +5554,13 @@ test('guardian reconcile wiring lexical gate, server.cpp mutations (#5513)',
   _python3_test,
   args: [files('test_guardian_reconcile_wiring_lexical.py')],
   env: {'LEXICAL_GATE_PART': 'heavy'},
+  suite: 'docs',
+  timeout: 30,
+)
+test('guardian reconcile wiring lexical gate, server.cpp mutations part 2 (#5513)',
+  _python3_test,
+  args: [files('test_guardian_reconcile_wiring_lexical.py')],
+  env: {'LEXICAL_GATE_PART': 'heavy2'},
   suite: 'docs',
   timeout: 30,
 )
@@ -5590,6 +5621,24 @@ if (_bash_test.found() and meson.can_run_host_binaries() and build_agent
   )
 endif
 
+# #2181: boot-window SIGTERM fuzz - Agent::stop() on the watcher thread vs run()'s boot block.
+# The race is only VISIBLE to ThreadSanitizer (the sanitizer legs run this entry with their
+# TSAN_OPTIONS; raise YUZU_BOOT_SIGTERM_FUZZ_ITERS there or for a soak); on a plain build it
+# only asserts the bounded, exit-code-0 shutdown that must hold wherever the signal lands.
+# Linux-only (/proc/<pid>/status). Default 4 iterations per mode, 2 modes, 2-6 s per iteration
+# (the agent's uninterruptible cloud-identity probes dominate): far under the timeout.
+# Depends on the plugins too: the script symlinks every built plugin into its farm.
+if (_bash_test.found() and meson.can_run_host_binaries() and build_agent
+    and host_machine.system() == 'linux')
+  test('agent boot-window SIGTERM fuzz (#2181)',
+    _bash_test,
+    args: [files('shell/test_agent_boot_window_sigterm.sh'), meson.project_build_root()],
+    suite: 'agent',
+    timeout: 300,
+    depends: [yuzu_agent_exe] + yuzu_plugin_libs,
+  )
+endif
+
 # WP13/F52 EXECUTED refusal: the real yuzu-agent with a missing/empty/junk --plugin-allowlist must
 # log the refusal and exit non-zero without loading a plugin (the lexical test cannot see a lost
 # async log line or an exit code).
@@ -5600,6 +5649,22 @@ if (_python3_test.found() and meson.can_run_host_binaries() and build_agent
     args: [files('test_agent_allowlist_refusal_executed.py'), yuzu_agent_exe],
     suite: 'agent',
     timeout: 180,
+    depends: [yuzu_agent_exe],
+  )
+endif
+
+# #7877 item 48 EXECUTED test: the real yuzu-agent must accept 0..86400 for
+# --spark-file-path-verify-interval / its env var, refuse -1 and 86401 from either source, treat an
+# empty env value as unset, let the command line beat the environment, report a malformed value as a
+# parser error, and log one effective-state line. The lexical test pins the source text and cannot
+# see how CLI11 reads an environment value.
+if (_python3_test.found() and meson.can_run_host_binaries() and build_agent
+    and host_machine.system() == 'linux')
+  test('file path-verification flag executed (#7877 item 48)',
+    _python3_test,
+    args: [files('test_file_verify_cli_executed.py'), yuzu_agent_exe],
+    suite: 'agent',
+    timeout: 240,
     depends: [yuzu_agent_exe],
   )
 endif

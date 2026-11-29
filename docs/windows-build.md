@@ -158,7 +158,7 @@ ladder step 3 the release install is agent-only, so the server ports' DLLs
 `jsoncpp`, `libxmlsec1`, `libxmlsec1-openssl`) are not installed and not
 shipped, and `release.yml`'s `build-windows` step "Verify the agent runs from
 the packaged archive" fails if any of them appears in the archive. That step
-has not yet run on a real release tag.
+first ran on a release tag in v0.16.0-rc1, which passed it (#7597).
 
 Both the release zip and `YuzuAgentSetup` also carry the Microsoft Visual C++
 runtime app-local in `bin`: `release.yml`'s "Package archive" step runs
