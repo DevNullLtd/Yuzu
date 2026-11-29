@@ -51,6 +51,7 @@
 #ifdef _WIN32
 
 #include <yuzu/agent/plugin_loader.hpp>
+#include "plugin_pin.hpp"
 #include <yuzu/plugin.h>
 
 #include "local_dispatcher.hpp"
@@ -97,6 +98,7 @@ std::optional<LoadedPlugin> load_windows_updates_plugin() {
     auto handle = yuzu::agent::PluginHandle::load(plugin_path);
     if (!handle.has_value())
         return std::nullopt;
+    yuzu::test::pin_loaded_plugin(*handle); // #7872: bounded helpers can outlive dlclose
     const auto* descriptor = handle->descriptor();
     if (!descriptor)
         return std::nullopt;

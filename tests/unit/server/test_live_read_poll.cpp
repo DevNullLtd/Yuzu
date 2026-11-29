@@ -24,8 +24,10 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace yuzu::server;
@@ -84,6 +86,71 @@ TEST_CASE("reduce_rows: the answer is decided once ANY row is terminal, in eithe
         const std::vector<StoredResponse> rows{row(1, 100, 0, "proc|1|a\n"), row(2, 100, 1, "proc|2|b\n")};
         CHECK(live::reduce_rows(rows, "agent-1").outcome == live::LiveOutcome::kOk);
     }
+}
+
+// The typed plugin status (`plugin_result_status`) rides with the answer: the WORST over this agent's
+// rows read, in the order undeclared < ok < constrained < unavailable < permission_denied. The wire
+// values are 0 undeclared, 1 ok, 2 unavailable, 3 permission_denied, 4 constrained, so the order is
+// NOT the wire order.
+TEST_CASE("reduce_rows: the typed plugin status is the worst over the rows read", "[live][poll][status]") {
+    using S = live::LiveResultStatus;
+    const auto typed = [](std::int64_t id, int status, int wire, std::string agent = "agent-1") {
+        auto r = row(id, 100, status, "x|1\n", std::move(agent));
+        r.plugin_result_status = wire;
+        return r;
+    };
+    SECTION("no row typed one: undeclared") {
+        const std::vector<StoredResponse> rows{row(1, 100, 1, "x|1\n")};
+        CHECK(live::reduce_rows(rows, "agent-1").result_status == S::kUndeclared);
+    }
+    SECTION("a typed terminal row is not hidden by untyped chunk rows") {
+        const std::vector<StoredResponse> rows{typed(1, 0, 0), typed(2, 0, 0), typed(3, 1, 4)};
+        const auto v = live::reduce_rows(rows, "agent-1");
+        CHECK(v.outcome == live::LiveOutcome::kOk);
+        CHECK(v.result_status == S::kConstrained);
+    }
+    SECTION("each wire value maps to its token") {
+        for (const auto& [wire, expected] : std::vector<std::pair<int, S>>{
+                 {0, S::kUndeclared}, {1, S::kOk}, {2, S::kUnavailable},
+                 {3, S::kPermissionDenied}, {4, S::kConstrained}, {7, S::kConstrained}, {-3, S::kConstrained}}) {
+            CAPTURE(wire);
+            const std::vector<StoredResponse> rows{typed(1, 1, wire)};
+            CHECK(live::reduce_rows(rows, "agent-1").result_status == expected);
+        }
+    }
+    SECTION("the worst of several rows wins, whatever the order they arrived in") {
+        const std::vector<StoredResponse> a{typed(1, 0, 1), typed(2, 1, 4)};  // ok, constrained
+        CHECK(live::reduce_rows(a, "agent-1").result_status == S::kConstrained);
+        const std::vector<StoredResponse> b{typed(1, 0, 4), typed(2, 1, 2)};  // constrained, unavailable
+        CHECK(live::reduce_rows(b, "agent-1").result_status == S::kUnavailable);
+        const std::vector<StoredResponse> c{typed(1, 0, 3), typed(2, 1, 2)};  // permission_denied, unavailable
+        CHECK(live::reduce_rows(c, "agent-1").result_status == S::kPermissionDenied);
+        const std::vector<StoredResponse> d{typed(1, 0, 2), typed(2, 1, 1)};  // unavailable, ok
+        CHECK(live::reduce_rows(d, "agent-1").result_status == S::kUnavailable);
+    }
+    SECTION("another agent's typed row never counts") {
+        const std::vector<StoredResponse> rows{typed(1, 1, 1), typed(2, 1, 3, "agent-2")};
+        CHECK(live::reduce_rows(rows, "agent-1").result_status == S::kOk);
+    }
+    SECTION("the status changes no outcome: a constrained or unavailable answer is still kOk") {
+        const std::vector<StoredResponse> rows{typed(1, 1, 2)};
+        const auto v = live::reduce_rows(rows, "agent-1");
+        CHECK(v.outcome == live::LiveOutcome::kOk);
+        CHECK(v.result_status == S::kUnavailable);
+    }
+}
+
+TEST_CASE("poll_live_output: the typed plugin status reaches the outcome of an answered read", "[live][poll][status]") {
+    const auto out = live::poll_live_output(
+        []() -> std::optional<live::LiveRowsRead> {
+            auto a = row(1, 1, 0, "thermal|unavailable|pdh_open_failed\n");
+            auto b = row(2, 1, 1, "");
+            b.plugin_result_status = 2; // unavailable
+            return live::LiveRowsRead{{a, b}};
+        },
+        "agent-1", live::LivePollLimits{}, [](std::chrono::milliseconds) {});
+    CHECK(out.outcome == live::LiveOutcome::kOk);
+    CHECK(out.result_status == live::LiveResultStatus::kUnavailable);
 }
 
 TEST_CASE("reduce_rows: a RUNNING row with output plus a terminal failure row is a failure", "[live][poll]") {
@@ -651,6 +718,25 @@ TEST_CASE("poll_live_output: output past the cap decides at once, without waitin
         const auto out = live::poll_live_output(read, "agent-1", fast_limits(3), no_sleep);
         CHECK(out.outcome == live::LiveOutcome::kIncomplete);
     }
+}
+
+// The over-size PARTIAL branch decides the answer before any terminal row arrives; the worst typed
+// status over the rows read must ride with it, not be left at undeclared.
+TEST_CASE("poll_live_output: an over-size partial answer still carries the typed plugin status",
+          "[live][poll][status]") {
+    const std::string big = "aaaa\nbbbb\ncccc\n"; // 15 bytes, over the 12-byte cap below
+    auto limits = fast_limits();
+    limits.max_output_bytes = 12;
+    limits.over_cap = live::OverCapPolicy::kTruncateAtNewline;
+    const auto read = [&]() -> Rows {
+        auto chunk = row(1, 1, 0, big); // status 0: running, so no terminal row has arrived
+        chunk.plugin_result_status = 2; // unavailable
+        return std::vector<StoredResponse>{chunk};
+    };
+    const auto out = live::poll_live_output(read, "agent-1", limits, no_sleep);
+    CHECK(out.outcome == live::LiveOutcome::kOk);
+    CHECK(out.truncated);
+    CHECK(out.result_status == live::LiveResultStatus::kUnavailable);
 }
 
 TEST_CASE("poll_live_output: a read the store cut (its head is missing) is over the cap", "[live][poll]") {
@@ -1490,7 +1576,7 @@ TEST_CASE("ResponseStore::query_bounded [pg]: order_by_id keeps the scope and ti
     CHECK(tiny->rows[0].output == "second");
 }
 
-TEST_CASE("live_read_timeout_retry_ms: processes is priced at the plugin's action budget, other kinds at 3 s",
+TEST_CASE("live_read_timeout_retry_ms: processes and the slow kinds are priced at the plugin's action budget, uptime and disk at 3 s",
           "[live][retry][2146]") {
     namespace mcp = yuzu::server::mcp;
     CHECK(mcp::live_read_timeout_retry_ms("uptime") == mcp::kMcpLiveReadDeviceTimeoutRetryMs);
@@ -1524,6 +1610,74 @@ TEST_CASE("live_read_incomplete_retry_ms: processes is priced at its run budget,
     // A processes read that finished its first run is never told to retry sooner than a read that
     // sent nothing at all: the two hints agree for it.
     CHECK(mcp::live_read_incomplete_retry_ms("processes") == mcp::live_read_timeout_retry_ms("processes"));
+}
+
+TEST_CASE("live_kind_class: ten kinds are slow (processes, process_tree and the eight hardware and disk kinds), uptime and disk are quick, and all three hints follow the class",
+          "[live][retry][2146]") {
+    namespace mcp = yuzu::server::mcp;
+    // The eight hardware and disk kinds are slow by owner decision (2026-11-28): a conservative
+    // price, not a measured budget, so one rule covers every hardware and disk read. Only
+    // hw_disks, hw_memory, hw_processors and hw_drivers can take up to 60 s (WMI) on Windows; smart
+    // and volumes have no deadline there, and battery and thermal are fast there.
+    for (const char* k : {"processes", "process_tree", "hw_disks", "hw_memory", "hw_processors",
+                          "hw_drivers", "battery", "thermal", "smart", "volumes"}) {
+        CAPTURE(k);
+        CHECK(mcp::live_kind_class(k) == mcp::LiveKindClass::kSlow);
+        CHECK(mcp::live_read_timeout_retry_ms(k) == mcp::kLiveReadProcessesTimeoutRetryMs);
+        CHECK(mcp::live_read_incomplete_retry_ms(k) == mcp::kLiveReadProcessesTimeoutRetryMs);
+        CHECK(mcp::live_read_store_degraded_retry_ms(k) == mcp::kLiveReadProcessesTimeoutRetryMs);
+    }
+    for (const char* k : {"uptime", "disk", ""}) {
+        CAPTURE(k);
+        CHECK(mcp::live_kind_class(k) == mcp::LiveKindClass::kQuick);
+        CHECK(mcp::live_read_timeout_retry_ms(k) == mcp::kMcpLiveReadDeviceTimeoutRetryMs);
+        CHECK(mcp::live_read_incomplete_retry_ms(k) == mcp::kLiveReadIncompleteRetryMs);
+        CHECK(mcp::live_read_store_degraded_retry_ms(k) == mcp::kMcpStoreFaultShortRetryMs);
+    }
+    CHECK(mcp::live_read_timeout_retry_ms("processes") == mcp::kLiveReadProcessesTimeoutRetryMs);
+    CHECK(mcp::live_read_incomplete_retry_ms("processes") == mcp::kLiveReadProcessesTimeoutRetryMs);
+    CHECK(mcp::live_read_store_degraded_retry_ms("processes") == mcp::kLiveReadProcessesTimeoutRetryMs);
+}
+
+// The class is DERIVED from the kind table's `slow` flag, never typed twice: for every table row the
+// class follows the flag, and the three hints follow the class. Today exactly ten rows are slow.
+TEST_CASE("live_kind_class: the class is the kind table's slow flag, for every table row",
+          "[live][retry][2146]") {
+    namespace mcp = yuzu::server::mcp;
+    namespace live = yuzu::server::live;
+    std::set<std::string> slow;
+    for (const auto& token : live::dashboard_kind_tokens()) {
+        CAPTURE(token);
+        const auto lk = live::resolve_dashboard_kind(token);
+        REQUIRE(lk);
+        CHECK(live::kind_is_slow(token) == lk->slow);
+        CHECK(mcp::live_kind_class(token) ==
+              (lk->slow ? mcp::LiveKindClass::kSlow : mcp::LiveKindClass::kQuick));
+        CHECK(mcp::live_read_timeout_retry_ms(token) ==
+              (lk->slow ? mcp::kLiveReadProcessesTimeoutRetryMs : mcp::kMcpLiveReadDeviceTimeoutRetryMs));
+        CHECK(mcp::live_read_incomplete_retry_ms(token) ==
+              (lk->slow ? mcp::kLiveReadProcessesTimeoutRetryMs : mcp::kLiveReadIncompleteRetryMs));
+        CHECK(mcp::live_read_store_degraded_retry_ms(token) ==
+              (lk->slow ? mcp::kLiveReadProcessesTimeoutRetryMs : mcp::kMcpStoreFaultShortRetryMs));
+        if (lk->slow)
+            slow.insert(token);
+    }
+    // Ten kinds are marked slow: the two under the processes plugin's 120 s action budget, and the
+    // eight hardware and disk kinds (hw_disks, hw_memory, hw_processors, hw_drivers, battery,
+    // thermal, smart and volumes), marked by owner decision (2026-11-28) as one conservative class:
+    // hw_disks, hw_memory, hw_processors and hw_drivers can take up to 60 s through WMI on Windows
+    // (above the 25 s poll), smart and volumes have no deadline at all there, and battery and
+    // thermal are fast there. The 120 s price for those eight is conservative, not measured. Only disk and uptime are
+    // quick. Marking or unmarking a kind is a recorded decision that changes this set.
+    CHECK(slow == std::set<std::string>{"processes", "process_tree", "hw_disks", "hw_memory",
+                                        "hw_processors", "hw_drivers", "battery", "thermal",
+                                        "smart", "volumes"});
+    // A token that is not a table row is quick, whatever it looks like.
+    for (const char* k : {"", "Processes", "processes ", "unknown", "hw_"}) {
+        CAPTURE(k);
+        CHECK_FALSE(live::kind_is_slow(k));
+        CHECK(mcp::live_kind_class(k) == mcp::LiveKindClass::kQuick);
+    }
 }
 
 // S3: the helper the REST and MCP error text goes through. Invalid bytes cannot reach those sites
