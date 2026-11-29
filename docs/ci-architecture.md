@@ -1799,8 +1799,8 @@ shape, statement, expiry and approval rules; only the scope differs, because gry
 package rather than a path or a purl: `package_name` and `package_version` are both required
 (exactly as grype reports them, the NAME and INSTALLED columns of its table), `package_type` is
 optional, and none may hold whitespace or a glob character, so an entry never hides a
-vulnerability in every package or in every version of one. grype reads the package NAME as an
-anchored regular expression (checked with grype 0.121.3: `er+lang`, `erl[a]ng` and `erlang|zzz`
+vulnerability in every package or in every version of one. grype compares the package NAME by equality, and as an
+anchored regular expression when it holds regular-expression syntax (checked with grype 0.121.3: `er+lang`, `erl[a]ng` and `erlang|zzz`
 each suppressed package `erlang`), so a name may also hold no regular-expression character: no
 `+`, brackets, `|`, `\`, `^`, `$`, `*`, `?`, parentheses or braces (`.` is read literally). A
 package whose name needs one, such as `libstdc++`, cannot be accepted: its finding fails the gate

@@ -593,7 +593,7 @@ def grype_scope_errors(tag, e, errors):
             errors.append(f"{tag}: no `{k}` ({what}; never a bare id: an entry is one package version)")
         elif not rx.match(v):
             errors.append(f"{tag}: {k} {v!r} must be {what}, with no whitespace, glob or regular-expression "
-                          f"character (grype reads a package name as a regular expression)")
+                          f"character (grype reads a name holding such a character as a regular expression)")
     t = e.get("package_type")
     if t is not None and not GRYPE_PACKAGE_TYPE.match(t):
         errors.append(f"{tag}: package_type {t!r} must be a grype package type (lower-case, e.g. apk, binary)")
