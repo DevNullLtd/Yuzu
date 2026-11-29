@@ -2137,10 +2137,11 @@ private:
         // does this); a pending HKU root notify also signalled on a hive load (12 of 12), which
         // a user logon causes. For HKLM and HKCR this was not measured: it is inferred that
         // they drain rarely, so the registration may live until process exit. The cost is
-        // bounded per arm or retire cycle, not capped in aggregate. A verification never opens, arms or closes the root handle
-        // itself, but a RootHeld x FA re-commit found by a verification also retires a root
-        // registration (ancestor_verdict answers Recommit and resolve_ancestor_verify_locked
-        // calls this function), as do policy pushes, retries and abandoned probe results.
+        // bounded per arm or retire cycle, not capped in aggregate. A verification never opens,
+        // arms or closes the root handle itself, but a RootHeld x FA re-commit found by a
+        // verification also retires a root registration (ancestor_verdict answers Recommit and
+        // resolve_ancestor_verify_locked calls this function), as do policy pushes, retries and
+        // abandoned probe results.
         // Round 2 rig, build 26100.2605, RESULTS.md.
         if (w.event)
             work.old_events.push_back(std::move(w.event));
@@ -2162,8 +2163,8 @@ private:
         // so the next blind result after a recovery warns again and a repeated delete race on a
         // long-lived watch cannot walk it to a false fault. The lines item 32 and 33 add to
         // commit_locked cannot throw out of it: scalar writes plus stage_warn_locked, whose
-        // staging allocation is try-guarded (a failure drops the line). commit_locked as a whole is NOT nothrow: the Emit staging below (under a
-        // pending resync debt) copies spark_key into a std::string and can throw bad_alloc.
+        // staging allocation is try-guarded (a failure drops the line). commit_locked as a whole
+        // is NOT nothrow: the Emit staging below (under a pending resync debt) copies spark_key into a std::string and can throw bad_alloc.
         // The push precedes the needs_resync clear, so the debt is kept, and the sweep pass
         // unwinds (unwind_pass_locked); the sweeper re-stages the debt on a later pass.
         w.undecided_warned = false;
@@ -2347,8 +2348,8 @@ private:
     ///      (spark_engine.cpp). One rule for both modes (D13): an
     ///      Ancestor watch with a deleted held shelter is excused once only beside a DECIDED
     ///      constrained or root fresh walk (the sole indecision); beside a clean readable walk it
-    ///      re-commits (the Deleted row: the shelter is re-resolved), beside an appeared target it stages the
-    ///      re-arm (A3), and beside an unreadable fresh name or no result it strikes.
+    ///      re-commits (the Deleted row: the shelter is re-resolved), beside an appeared target
+    ///      it stages the re-arm (A3), and beside an unreadable fresh name or no result it strikes.
     ///   6. Otherwise a Target result: healthy; the path still resolves to the held key.
     /// Any other name-query failure (invalid handle, access-denied, no memory, an unstable
     /// length, no duplicate; a name past the cap on the held side with NO recorded C, or on the
