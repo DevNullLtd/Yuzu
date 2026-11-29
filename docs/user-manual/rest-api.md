@@ -5159,7 +5159,9 @@ below.
 
 **Responses:** `201` — `{campaign_id, grant_count}`. `400` — invalid JSON,
 or `title` missing, empty, longer than 256 bytes or containing a NUL byte (neither an over-long nor a
-NUL-bearing title writes an audit row). `403` without `AccessReview:Attest` (or an
+NUL-bearing title writes an audit row), or a grant in the population that could never be attested (an
+empty or over-long `principal_type`, `principal_id` or `role_name`, or an over-long `scope_group_id`; the message
+is the attest text, no campaign is created, and a `failure` `access_review.campaign_opened` row is written). `403` without `AccessReview:Attest` (or an
 engine-classed caller), or for a browser (session-cookie) request that
 carries no `Origin`/`Referer` naming this site (audited as `csrf.denied`;
 API-token callers are exempt). `415` — `Content-Type` is not
@@ -5371,9 +5373,9 @@ decision. `400`, one cause each:
   message is `principal_type, principal_id and role_name must be 1-1024 bytes without NUL`. It is decided
   before any lookup, so it holds for all three principal types, and it writes no audit row (the schema
   `maxLength` values are discovery metadata; the handler enforces the limit). The limit bounds the
-  audit rows and no known creation path produces a longer id, but a frozen grant whose `principal_id` or
-  `role_name` exceeds 1024 bytes cannot be attested: it stays `pending` and is reported as an incomplete
-  review when the campaign closes.
+  audit rows and no known creation path produces a longer id. Opening a campaign refuses a grant with an
+  empty or longer field (`400`, the same message), so a campaign never holds a grant that cannot be
+  attested.
 - `justification` is present and not a string (a number, boolean, array or object; `null` counts as
   absent). It is refused before the gate and writes no audit row: an entry cannot be corrected once
   recorded, so a note is never read as empty and dropped.

@@ -4880,9 +4880,11 @@ that are not valid UTF8 and may need cleaning before it loads; that step was not
 with a single-byte encoding `left()` counts bytes, so a cut can fall inside a multibyte sequence; what that does to
 the validity of the JSON response was not verified.
 
-**Frozen grants whose ids exceed 1024 bytes.** No known creation path produces an id longer than the limit, but a
-frozen grant whose `principal_id` or `role_name` exceeds 1024 bytes cannot be attested (`400`); it stays pending
-and is reported as an incomplete review when the campaign closes.
+**Grants whose ids are empty or exceed 1024 bytes.** No known creation path produces an id longer than the limit.
+If a grant held one, opening a campaign is refused with `400` (the attest text, `principal_type, principal_id and
+role_name must be 1-1024 bytes without NUL`) and no campaign is created, because a frozen grant like that could
+never be attested. The grant is never dropped or shortened, and the export still lists it, so it can be found
+there and corrected.
 
 **Lost COMMIT.** One history event is one committed decision transaction. When the connection drops after
 COMMIT was sent, the server cannot tell whether the decision was recorded and answers a write failure (503 on

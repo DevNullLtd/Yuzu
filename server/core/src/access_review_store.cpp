@@ -557,6 +557,15 @@ AccessReviewStore::open_campaign(std::string title, std::string created_by,
         if (!scope_group_id_within_bounds(g.scope_group_id))
             return std::unexpected(std::string(kBadRequestPrefix) +
                                    std::string(kScopeGroupIdInvalidMessage));
+        // The same rule for the other three key fields: `record_attestation` refuses an empty one,
+        // one over its cap or one holding a NUL, so a grant frozen with such a field would sit
+        // pending for good and the campaign could never be complete. Refuse the open instead,
+        // loudly, and never drop or shorten the grant (completeness is grant-table-driven).
+        if (g.principal_type.empty() || g.principal_id.empty() || g.role_name.empty() ||
+            !attest_grant_fields_within_bounds(g.principal_type, g.principal_id, g.role_name,
+                                               g.scope_group_id))
+            return std::unexpected(std::string(kBadRequestPrefix) +
+                                   std::string(kGrantFieldInvalidMessage));
         ptypes.emplace_back(g.principal_type);
         pids.emplace_back(g.principal_id);
         rnames.emplace_back(g.role_name);

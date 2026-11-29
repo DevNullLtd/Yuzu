@@ -524,6 +524,68 @@ TEST_CASE("access-review list fragment: the grants table has a Scope column and 
     CHECK_THAT(b, !ContainsSubstring("Access review data unavailable"));
 }
 
+TEST_CASE("access-review list fragment: the grants table writes one access_review.exported row "
+          "(format=view), and a failed read writes none",
+          "[pg][settings][access_review][audit][6969]") {
+    YUZU_REQUIRE_PG_DB_TPL(db_, ar_engine_tpl);
+    Rig r{db_.dsn(), /*rbac_enabled=*/false};
+    ManagementGroup g;
+    g.id = "g-ops";
+    g.name = "Ops";
+    g.created_by = "test";
+    REQUIRE(r.groups.create_group(g).has_value());
+    REQUIRE(r.rbac.assign_role({"user", "alice", "Viewer"}).has_value());
+    REQUIRE(r.groups.assign_role({"g-ops", "user", "alice", "Operator"}).has_value());
+    const auto root = r.cookie("root", auth::Role::admin);
+
+    SECTION("no user store: the table is unavailable and no row is written") {
+        const auto res = r.cookie_get(kListFragment, root);
+        REQUIRE(res);
+        REQUIRE(res->status == 200);
+        CHECK_THAT(res->body, ContainsSubstring("Access review data unavailable"));
+        CHECK(r.success_rows("access_review.exported") == 0);
+        CHECK(r.fragment_audits.empty());
+    }
+
+    SECTION("a served table writes the row, with the group-scoped count") {
+        yuzu::test::AuthDbPgShared adb;
+        REQUIRE(adb->upsert_user("root", "hash", "salt", auth::Role::admin).has_value());
+        REQUIRE(adb->upsert_user("alice", "hash", "salt", auth::Role::user).has_value());
+        r.auth_mgr.set_auth_db(adb.get());
+        struct Detach {
+            auth::AuthManager& m;
+            ~Detach() { m.set_auth_db(nullptr); }
+        } detach{r.auth_mgr};
+
+        const auto res = r.cookie_get(kListFragment, root);
+        REQUIRE(res);
+        REQUIRE(res->status == 200);
+        CHECK_THAT(res->body, !ContainsSubstring("Access review data unavailable"));
+        CHECK(r.success_rows("access_review.exported") == 1);
+        REQUIRE(r.fragment_audits.size() == 1);
+        const auto& row = r.fragment_audits[0];
+        CHECK_THAT(row, ContainsSubstring("access_review.exported/success/format=view rows="));
+        CHECK_THAT(row, ContainsSubstring(" rbac_enforcement="));
+        CHECK_THAT(row, ContainsSubstring(" group_scoped_rows=1|AccessReview:"));
+    }
+
+    SECTION("a dropped audit write never turns the served table into an error") {
+        yuzu::test::AuthDbPgShared adb;
+        REQUIRE(adb->upsert_user("root", "hash", "salt", auth::Role::admin).has_value());
+        r.auth_mgr.set_auth_db(adb.get());
+        struct Detach {
+            auth::AuthManager& m;
+            ~Detach() { m.set_auth_db(nullptr); }
+        } detach{r.auth_mgr};
+        r.audit_mode = Rig::AuditMode::Drop;
+
+        const auto res = r.cookie_get(kListFragment, root);
+        REQUIRE(res);
+        CHECK(res->status == 200);
+        CHECK_THAT(res->body, ContainsSubstring("<th>Principal</th>"));
+    }
+}
+
 TEST_CASE("access-review campaign fragment: an empty campaign's placeholder row spans every "
           "column of the table, Scope included",
           "[pg][settings][access_review][6969]") {

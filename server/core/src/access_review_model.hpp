@@ -313,9 +313,9 @@ inline constexpr std::string_view kCampaignIdInvalidMessage =
 /// `<source>:<external_id>` with an external id up to 512 bytes (`kMaxExternalIdLength` in
 /// `rbac_store.cpp`). `RbacStore::create_role` and the engine principal id carry no length cap of
 /// their own, so 1024 is a bound on what is attestable, not a proven upper bound of every store.
-/// No known creation path produces a longer id. A frozen grant whose `principal_id` or `role_name`
-/// is longer cannot be attested (400); it stays pending and is reported as an incomplete review
-/// when the campaign closes.
+/// No known creation path produces a longer id. `open_campaign` refuses a grant whose
+/// `principal_id` or `role_name` is longer (or any key field empty), so a campaign never holds a
+/// grant that cannot be attested.
 /// A row carries at most three such fields (`audit_token` neutralises bytes but does not shorten
 /// them), so an audit row stays under about 3.3 KiB.
 inline constexpr std::size_t kPrincipalIdMaxLen = 1024;

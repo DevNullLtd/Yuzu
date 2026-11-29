@@ -468,7 +468,12 @@ private:
     /// `httplib::Response`, mirroring `dex_routes.cpp`'s `can_execute`
     /// pattern — never gates the whole route on Attest, since a read-only
     /// auditor must still see the table). `req` is needed for that probe.
-    std::string render_access_review_fragment(const httplib::Request& req);
+    ///
+    /// `export_audit_detail`, when non-null, receives the `detail` of the `access_review.exported`
+    /// row this read owes (set ONLY when the grant read succeeded, so a refused or failed read
+    /// writes no row, as on every sibling surface); the route writes the row.
+    std::string render_access_review_fragment(const httplib::Request& req,
+                                              std::string* export_audit_detail);
 
     /// Render one review campaign's evidentiary state (metadata + frozen
     /// attestation rows) as a sub-fragment — used both for the initial

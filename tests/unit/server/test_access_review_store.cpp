@@ -2537,6 +2537,56 @@ TEST_CASE("schema v4: a wrong scope is not_found; an over-long or NUL scope is b
     CHECK(view->attestations[0].history.empty());
 }
 
+TEST_CASE("open_campaign refuses a grant whose principal, role or type could never be attested, "
+          "and writes nothing",
+          "[access_review][store][pg][6969]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, access_review_store_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    AccessReviewStore store{pool};
+    REQUIRE(store.is_open());
+
+    // Each of these freezes today and then answers 400 at every attest, so the campaign could never
+    // reach pending_count 0. They are refused at the open, with the same text the attest endpoints
+    // use, and the whole open fails (a grant is never dropped or shortened).
+    const std::string at_cap(yuzu::server::kPrincipalIdMaxLen, 'x');
+    const std::string over(yuzu::server::kPrincipalIdMaxLen + 1, 'x');
+    const std::string nul("a\0b", 3);
+    struct Bad {
+        const char* what;
+        GrantRef grant;
+    };
+    const std::vector<Bad> bad = {
+        {"empty principal_id", GrantRef{"user", "", "Viewer", "{}", ""}},
+        {"empty role_name", GrantRef{"user", "bob", "", "{}", ""}},
+        {"empty principal_type", GrantRef{"", "bob", "Viewer", "{}", ""}},
+        {"over-long principal_id", GrantRef{"user", over, "Viewer", "{}", ""}},
+        {"over-long role_name", GrantRef{"user", "bob", over, "{}", ""}},
+        {"NUL in principal_id", GrantRef{"user", nul, "Viewer", "{}", ""}},
+    };
+    const auto before = store.list_campaigns();
+    REQUIRE(before.has_value());
+    for (const auto& b : bad) {
+        INFO(b.what);
+        // One good grant beside the bad one: the open still fails whole.
+        auto r = store.open_campaign("Unattestable", "admin",
+                                     {GrantRef{"user", "alice", "Viewer", "{}", ""}, b.grant},
+                                     "enabled");
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error() ==
+              "bad_request: " + std::string(yuzu::server::kGrantFieldInvalidMessage));
+    }
+    const auto after = store.list_campaigns();
+    REQUIRE(after.has_value());
+    CHECK(after->size() == before->size());
+
+    // The cap itself is attestable: a grant at 1024 bytes freezes and attests.
+    auto ok = store.open_campaign("At cap", "admin",
+                                  {GrantRef{"user", at_cap, "Viewer", "{}", ""}}, "enabled");
+    REQUIRE(ok.has_value());
+    CHECK(store.record_attestation(*ok, "user", at_cap, "Viewer", "", "attested", "carol", "")
+              .has_value());
+}
+
 TEST_CASE("schema v4: the reviewer-differs-from-subject rule holds on a group row, in the store "
           "and in the database",
           "[access_review][store][pg][6969]") {

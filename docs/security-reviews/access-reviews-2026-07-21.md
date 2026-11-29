@@ -815,6 +815,7 @@ listed; the gate, flag != revoke, append-only history with no prune, and reviewe
 - **One malformed grant row blocks opening a campaign.** A grant row whose principal type is outside `user`,
   `group` and `engine` cannot be frozen (the attestation tables check the type), so opening a campaign
   fails until the row is corrected. The export lists the row, so it can be found there.
-- **A grant whose ids are empty or too long cannot be attested.** A role or principal id that is empty or longer
-  than 1024 bytes is frozen, but `record_attestation` refuses it, so such a grant stays pending. This holds for
-  a fleet-wide grant as well.
+- **A grant whose ids are empty or too long blocks opening a campaign.** A role or principal id that is empty or
+  longer than 1024 bytes cannot be attested, so `open_campaign` refuses the whole open with `400` (the attest text)
+  instead of freezing a grant that would stay pending for good. This holds for a fleet-wide grant as well. The
+  grant is never dropped or shortened; the export lists it, so it can be found there.

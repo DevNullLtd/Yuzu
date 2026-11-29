@@ -1706,7 +1706,8 @@ function arCloseCampaign(btn) {
 
 } // namespace
 
-std::string SettingsRoutes::render_access_review_fragment(const httplib::Request& req) {
+std::string SettingsRoutes::render_access_review_fragment(const httplib::Request& req,
+                                                           std::string* export_audit_detail) {
     // Periodic Access Reviews (SOC 2 CC6.2). This dashboard fragment is a
     // CONVENIENCE surface only — GET /api/v1/access-reviews/export and the
     // full /api/v1/access-reviews* campaign lifecycle (rest_api_v1.cpp) plus
@@ -1748,6 +1749,15 @@ std::string SettingsRoutes::render_access_review_fragment(const httplib::Request
     }
 
     const auto& rows = *rows_res;
+    // The table is a read of the same population as the grant export, so it owes the same row
+    // (the route writes it, after the response is composed). Same `detail` shape as the Access
+    // page's current-grants panel, `format=view`.
+    if (export_audit_detail) {
+        *export_audit_detail =
+            "format=view rows=" + std::to_string(rows.size()) +
+            " rbac_enforcement=" + access_review_rbac_enforcement(rbac_store_) +
+            " group_scoped_rows=" + std::to_string(count_group_scoped_rows(rows));
+    }
     if (rows.empty()) {
         html += "<tr><td colspan=\"8\" class=\"muted\">No grants found</td></tr>";
     } else {
@@ -3775,7 +3785,15 @@ void SettingsRoutes::register_routes(
                                            "AccessReview"))
                      return;
                  no_store_private(res);
-                 res.set_content(render_access_review_fragment(req), "text/html; charset=utf-8");
+                 std::string export_audit_detail;
+                 res.set_content(render_access_review_fragment(req, &export_audit_detail),
+                                 "text/html; charset=utf-8");
+                 // Set-and-proceed, as the Access page's grants panel: a refused or failed read
+                 // leaves the detail empty and writes no row.
+                 if (!export_audit_detail.empty())
+                     (void)detail::emit_behavioral_audit(audit_read_fn_, req, res,
+                                                         "access_review.exported", "success",
+                                                         "AccessReview", "", export_audit_detail);
              });
 
     // Campaign-view sub-fragment — used both for the `?campaign_id=` deep
