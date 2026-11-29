@@ -1062,8 +1062,8 @@ migration lock and then refuses to start. Avoid long-running
 starting that one: a replica still running the old version queues its
 `installed_software` reads and writes behind the lock, holding a pooled
 connection for up to 10 s each before erroring, and a custom `options` in the
-database connection string turns off the pool's timeouts, so they then wait for
-the whole migration. If you are unsure of the row count, stop every replica
+database connection string that names its own `lock_timeout`, such as 0, replaces the pool's,
+so they then wait for the whole migration. If you are unsure of the row count, stop every replica
 first.
 
 The migration is one transaction and logs nothing until `migrated to v7`; watch

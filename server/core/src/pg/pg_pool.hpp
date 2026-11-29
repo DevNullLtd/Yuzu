@@ -85,15 +85,16 @@ public:
         /// acquiring thread indefinitely.
         int connect_timeout_s = 10;
         /// Server-side per-statement timeout (ms), injected as a startup GUC
-        /// (`-c statement_timeout=`) via the `options` keyword unless the
-        /// conninfo's `options` (or PGOPTIONS) already names `statement_timeout`:
-        /// with other `options` set the pool appends this to them, it does not
-        /// skip it. Bounds a wedged query — including
+        /// (`-c statement_timeout=`) via the `options` keyword, placed BEFORE any
+        /// `options` (or PGOPTIONS) text the operator set: the server keeps the
+        /// last value of a setting, so an operator who names `statement_timeout`
+        /// themselves wins, and other options leave this in place. Bounds a
+        /// wedged query, including
         /// the `PgTxn`-dtor ROLLBACK on a half-open connection. 0 disables
         /// (libpq default = no timeout). (#1368 UP-2/4)
         int statement_timeout_ms = 30000;
-        /// Server-side lock-acquisition timeout (ms), injected the same way (unless
-        /// `options` already names `lock_timeout`).
+        /// Server-side lock-acquisition timeout (ms), injected the same way (the
+        /// operator's own `lock_timeout` in `options` wins).
         /// Bounds the migration-runner advisory-lock wait so a wedged
         /// lock-holder fails the boot closed instead of hanging forever — the
         /// runner inherits this from its pooled lease. 0 disables. (#1368 CH-10)
@@ -449,5 +450,19 @@ private:
     /// fixed seed gives every instance the identical sequence (gov fjarvis L1).
     std::minstd_rand jitter_rng_{std::random_device{}()};
 };
+
+/// The `options` startup parameter for a connection that must carry the pool's timeouts: the two
+/// `-c` settings first (each only when its value is above 0), then `operator_options` unchanged.
+/// The server keeps the last value of a setting, so an operator who names a timeout themselves, in
+/// any spelling and also as 0, wins without any parsing of their text; the pool's text ends in a
+/// space, so an operator value ending in a backslash swallows nothing. Empty when both timeouts are
+/// off (the caller then passes no `options` keyword at all and the DSN's own text and PGOPTIONS
+/// apply as they are). Shared by `PgPool` and the leader elector's own connection.
+[[nodiscard]] std::string merge_pool_timeout_options(int statement_timeout_ms, int lock_timeout_ms,
+                                                     const std::string& operator_options);
+
+/// The `options` the DSN sets, else PGOPTIONS, else empty (a DSN that does not parse reads as
+/// empty). Never log the result: it can carry an operator's settings.
+[[nodiscard]] std::string operator_options_of(const std::string& conninfo);
 
 } // namespace yuzu::server::pg

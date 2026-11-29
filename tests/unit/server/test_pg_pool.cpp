@@ -6,6 +6,7 @@
 #include "pg/pg_pool.hpp"
 #include "pg/pg_raii.hpp"
 
+#include "../scoped_env.hpp"
 #include "../test_helpers.hpp"
 #include "../test_log_capture.hpp"
 
@@ -145,54 +146,99 @@ std::string show_setting(PgPool& pool, const char* name) {
 
 // A DSN `options` that sets OTHER settings used to switch the pool's two timeouts off, so a store on such a
 // DSN waited on a lock or a statement for as long as the holder cared to (chaos run 8, #8842). The pool now
-// appends its timeouts to the operator's options and leaves alone any timeout the options already name.
-// Kills: skipping the timeouts when `options` is set, dropping the operator's own options when merging, and
-// overriding a timeout the operator named.
+// puts its timeouts FIRST and the operator's `options` text AFTER them, unparsed: the server keeps the last
+// value of a setting, so the operator's own timeout wins in any spelling and nothing is guessed from names.
+// Kills: skipping the timeouts when `options` is set, dropping or reordering the operator's text, a name
+// check that mistakes a lookalike (`deadlock_timeout`, `application_name=lock_timeout_x`) for the setting,
+// and a merge that loses a trailing backslash or the hyphen spelling.
+TEST_CASE("PgPool: merge_pool_timeout_options puts the pool's timeouts first and the operator's text last",
+          "[pool][options-merge]") {
+    using yuzu::server::pg::merge_pool_timeout_options;
+    CHECK(merge_pool_timeout_options(30000, 10000, "") == "-c statement_timeout=30000 -c lock_timeout=10000 ");
+    CHECK(merge_pool_timeout_options(30000, 10000, "-c search_path=a") ==
+          "-c statement_timeout=30000 -c lock_timeout=10000 -c search_path=a");
+    CHECK(merge_pool_timeout_options(0, 10000, "-c x=y") == "-c lock_timeout=10000 -c x=y");
+    CHECK(merge_pool_timeout_options(30000, 0, "") == "-c statement_timeout=30000 ");
+    // Both off: nothing to add, so the caller passes no `options` keyword and the operator's text stands.
+    CHECK(merge_pool_timeout_options(0, 0, "-c x=y").empty());
+    // A trailing backslash stays the last character of the operator's own text and swallows nothing.
+    CHECK(merge_pool_timeout_options(30000, 10000, "-c application_name=x\\") ==
+          "-c statement_timeout=30000 -c lock_timeout=10000 -c application_name=x\\");
+}
+
 TEST_CASE("PgPool: a DSN options string keeps its own settings and still gets the pool's timeouts",
           "[pg][pool][options-merge]") {
     YUZU_REQUIRE_PG_DB(db);
-    SECTION("other settings in options: both pool timeouts are appended, the operator's setting survives") {
-        PgPool pool{{.conninfo = db.dsn() + " options='-c application_name=pool_merge_test'", .size = 2,
-                     .statement_timeout_ms = 7000, .lock_timeout_ms = 3000}};
+    const auto pool_with = [&](const std::string& dsn) {
+        return PgPool{{.conninfo = dsn, .size = 2, .statement_timeout_ms = 7000, .lock_timeout_ms = 3000}};
+    };
+    SECTION("other settings in options: both pool timeouts apply, the operator's setting survives") {
+        auto pool = pool_with(db.dsn() + " options='-c application_name=pool_merge_test'");
         REQUIRE(pool.valid());
         CHECK(show_setting(pool, "application_name") == "pool_merge_test");
         CHECK(show_setting(pool, "statement_timeout") == "7s");
         CHECK(show_setting(pool, "lock_timeout") == "3s");
     }
-    SECTION("a timeout the options already name is the operator's, the other is the pool's") {
-        PgPool pool{{.conninfo = db.dsn() + " options='-c lock_timeout=2500 -c application_name=pool_merge_test'",
-                     .size = 2, .statement_timeout_ms = 7000, .lock_timeout_ms = 3000}};
+    SECTION("a timeout the operator names wins, the other stays the pool's") {
+        auto pool = pool_with(db.dsn() + " options='-c lock_timeout=2500 -c application_name=pool_merge_test'");
         REQUIRE(pool.valid());
         CHECK(show_setting(pool, "lock_timeout") == "2500ms");
         CHECK(show_setting(pool, "statement_timeout") == "7s");
         CHECK(show_setting(pool, "application_name") == "pool_merge_test");
     }
     SECTION("an operator who named a timeout as 0 keeps it") {
-        PgPool pool{{.conninfo = db.dsn() + " options='-c statement_timeout=0 -c lock_timeout=0'", .size = 2,
-                     .statement_timeout_ms = 7000, .lock_timeout_ms = 3000}};
+        auto pool = pool_with(db.dsn() + " options='-c statement_timeout=0 -c lock_timeout=0'");
         REQUIRE(pool.valid());
         CHECK(show_setting(pool, "statement_timeout") == "0");
         CHECK(show_setting(pool, "lock_timeout") == "0");
     }
-    SECTION("PGOPTIONS counts the same way") {
-        const char* old = std::getenv("PGOPTIONS");
-        const std::string saved = old ? old : "";
-        const bool had = old != nullptr;
-        setenv("PGOPTIONS", "-c application_name=pool_env_test", 1);
-        {
-            PgPool pool{{.conninfo = db.dsn(), .size = 2, .statement_timeout_ms = 7000, .lock_timeout_ms = 3000}};
-            REQUIRE(pool.valid());
-            CHECK(show_setting(pool, "application_name") == "pool_env_test");
-            CHECK(show_setting(pool, "statement_timeout") == "7s");
-            CHECK(show_setting(pool, "lock_timeout") == "3s");
-        }
-        if (had)
-            setenv("PGOPTIONS", saved.c_str(), 1);
-        else
-            unsetenv("PGOPTIONS");
+    SECTION("the long and hyphen spellings and any letter case count as the operator's setting") {
+        auto pool = pool_with(db.dsn() + " options='--lock-timeout=0 -c STATEMENT_TIMEOUT=2500'");
+        REQUIRE(pool.valid());
+        CHECK(show_setting(pool, "lock_timeout") == "0");
+        CHECK(show_setting(pool, "statement_timeout") == "2500ms");
     }
-    SECTION("no options at all: unchanged, the pool's timeouts only") {
-        PgPool pool{{.conninfo = db.dsn(), .size = 2, .statement_timeout_ms = 7000, .lock_timeout_ms = 3000}};
+    SECTION("a lookalike name is not the operator's timeout and does not suppress the pool's") {
+        auto pool = pool_with(db.dsn() + " options='-c deadlock_timeout=2s -c application_name=lock_timeout_probe'");
+        REQUIRE(pool.valid());
+        CHECK(show_setting(pool, "lock_timeout") == "3s");
+        CHECK(show_setting(pool, "statement_timeout") == "7s");
+        CHECK(show_setting(pool, "deadlock_timeout") == "2s");
+        CHECK(show_setting(pool, "application_name") == "lock_timeout_probe");
+    }
+    SECTION("options ending in a backslash still connect, with the timeouts applied") {
+        auto pool = pool_with(db.dsn() + " options='-c application_name=pool_bs\\\\'");
+        REQUIRE(pool.valid());
+        CHECK(show_setting(pool, "lock_timeout") == "3s");
+        CHECK(show_setting(pool, "statement_timeout") == "7s");
+    }
+    SECTION("an escaped space in a value survives") {
+        auto pool = pool_with(db.dsn() + " options='-c application_name=pool\\\\ merge'");
+        REQUIRE(pool.valid());
+        CHECK(show_setting(pool, "application_name") == "pool merge");
+        CHECK(show_setting(pool, "lock_timeout") == "3s");
+    }
+    SECTION("PGOPTIONS counts the same way") {
+        yuzu::test::ScopedEnv env{"PGOPTIONS", "-c application_name=pool_env_test"};
+        auto pool = pool_with(db.dsn());
+        REQUIRE(pool.valid());
+        CHECK(show_setting(pool, "application_name") == "pool_env_test");
+        CHECK(show_setting(pool, "statement_timeout") == "7s");
+        CHECK(show_setting(pool, "lock_timeout") == "3s");
+    }
+    SECTION("a URI options parameter is carried over too") {
+        const std::string uri = db.dsn();
+        if (uri.rfind("postgresql://", 0) == 0 || uri.rfind("postgres://", 0) == 0) {
+            const std::string sep = uri.find('?') == std::string::npos ? "?" : "&";
+            auto pool = pool_with(uri + sep + "options=-c%20application_name%3Dpool_uri_test");
+            REQUIRE(pool.valid());
+            CHECK(show_setting(pool, "application_name") == "pool_uri_test");
+            CHECK(show_setting(pool, "lock_timeout") == "3s");
+            CHECK(show_setting(pool, "statement_timeout") == "7s");
+        }
+    }
+    SECTION("no options at all: the pool's timeouts only") {
+        auto pool = pool_with(db.dsn());
         REQUIRE(pool.valid());
         CHECK(show_setting(pool, "statement_timeout") == "7s");
         CHECK(show_setting(pool, "lock_timeout") == "3s");

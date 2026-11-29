@@ -103,10 +103,11 @@ fi
 # below; the native Windows service via deploy/windows/Provision-Windows-Runner
 # .ps1 or a one-off `ALTER SYSTEM SET fsync/synchronous_commit/full_page_writes
 # = off` + reload). Do NOT inject it into the emitted DSN via the libpq
-# `options` keyword: PgPool only injects its statement_timeout/lock_timeout
-# GUCs "unless the conninfo sets its own `options`" (pg_pool.hpp), so a DSN-level
-# `options=` silently disables those safety bounds — the [pg][hardening] test
-# "PgPool injects statement_timeout and lock_timeout GUCs" catches it.
+# `options` keyword: it could name statement_timeout or lock_timeout and so
+# replace PgPool's safety bounds (the pool puts its own settings first and the
+# operator's text after them, so the operator's value wins; pg_pool.cpp), and a
+# CI database should run under the pool's bounds. The [pg][hardening] test
+# "PgPool injects statement_timeout and lock_timeout GUCs" covers the injection.
 emit_dsn() {
   local dsn="$1" how="$2"
   if [[ -n "${GITHUB_ENV:-}" ]]; then
@@ -130,18 +131,19 @@ tcp_probe() { # host port — pure-bash, works in MSYS2 too
 # never see a caller-supplied DSN - so this runs unconditionally, before
 # path selection, not only inside the pre-set-DSN branch (path 1 below).
 if [[ -n "${PGOPTIONS:-}" ]]; then
-  echo "::error::ensure-postgres: PGOPTIONS must not be set in the job or runner machine environment (disables PgPool statement_timeout/lock_timeout safety bounds) - put durability settings in postgresql.conf via ALTER SYSTEM instead. See docs/ci-architecture.md 'Postgres for server tests'." >&2
+  echo "::error::ensure-postgres: PGOPTIONS must not be set in the job or runner machine environment (could replace PgPool's statement_timeout/lock_timeout safety bounds) - put durability settings in postgresql.conf via ALTER SYSTEM instead. See docs/ci-architecture.md 'Postgres for server tests'." >&2
   exit "$SOFT_EXIT"
 fi
 
 # ── 1. Pre-set DSN wins ──────────────────────────────────────────────────
 if [[ -n "${YUZU_TEST_POSTGRES_DSN:-}" ]]; then
-  # PgPool (pg_pool.cpp) only injects its statement_timeout/lock_timeout
-  # safety-bound GUCs when PQconninfoParse finds no `options` keyword (the
-  # PGOPTIONS half of that same gate is checked unconditionally above). An
-  # `options=` in a pre-set DSN (URI query form OR keyword form) silently
-  # disables those bounds (the [pg][hardening] test "PgPool injects
-  # statement_timeout and lock_timeout GUCs"). This is the one path that
+  # PgPool (pg_pool.cpp) injects its statement_timeout/lock_timeout safety
+  # bounds ahead of any `options` text, so an `options=` in a pre-set DSN (URI
+  # query form OR keyword form) can only replace them by naming them itself
+  # (the PGOPTIONS half is checked unconditionally above); CI keeps the rule as
+  # a plain guard so the database runs under the pool's bounds (the
+  # [pg][hardening] test "PgPool injects statement_timeout and lock_timeout
+  # GUCs" covers the injection). This is the one path that
   # takes a caller-supplied DSN (paths 2-4 build DSNs from constants), so
   # gate it before the per-agent derivation below, which would otherwise
   # carry an unsafe `options=` straight into PA_DSN. DSN-literal match
@@ -155,7 +157,7 @@ if [[ -n "${YUZU_TEST_POSTGRES_DSN:-}" ]]; then
   # in front, not a bare `=` - adversarial review v2 F1', reproduced
   # empirically against `options = '-c statement_timeout=0'`.
   if [[ "${YUZU_TEST_POSTGRES_DSN}" =~ (^|[?&[:space:]])options[[:space:]]*= ]]; then
-    echo "::error::ensure-postgres: pre-set YUZU_TEST_POSTGRES_DSN must not set options= (disables PgPool statement_timeout/lock_timeout safety bounds) - put durability settings in postgresql.conf via ALTER SYSTEM instead. See docs/ci-architecture.md 'Postgres for server tests'." >&2
+    echo "::error::ensure-postgres: pre-set YUZU_TEST_POSTGRES_DSN must not set options= (could replace PgPool statement_timeout/lock_timeout safety bounds) - put durability settings in postgresql.conf via ALTER SYSTEM instead. See docs/ci-architecture.md 'Postgres for server tests'." >&2
     exit "$SOFT_EXIT"
   fi
   # Per-agent derivation (#2094): on a multi-agent box the pre-set DSN

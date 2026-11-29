@@ -149,3 +149,7 @@ Three refinements from the grill-with-docs session that fixed the author-facing 
   `!is_open()` — is extracted **once** before the 28-store fan-out, so the fail-closed wiring is
   not hand-written 28 times. Non-virtual, no backend abstraction (ADR-0007/0008 compliant). This
   is an implementation follow-up.
+
+## Update (2026-11-29): the pool's timeouts beside a DSN's own `options`
+
+Until this update the pool injected its `statement_timeout` and `lock_timeout` only when the connection string and `PGOPTIONS` carried no `options`, so any `options` string (a `search_path`, an `application_name`) switched both bounds off and a held lock could wait for as long as its holder liked (found by chaos run 8 on the device removals prune, #8842). The pool now puts its two settings first in the `options` startup parameter and the operator's own `options` text after them; the server keeps the last value of a setting, so an operator who names a timeout themselves, in any spelling and also as 0, keeps theirs. The same merge (`pg::merge_pool_timeout_options`) bounds the leader elector's dedicated connection. Not a change to the substrate decision: the contract is still one shared pool with server-side bounds, now without a way to lose them by naming an unrelated setting.

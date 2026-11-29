@@ -111,6 +111,25 @@ TEST_CASE("LeaderElector migrates schema and starts non-leader", "[pg][store][le
     CHECK_FALSE(e.epoch().has_value());
 }
 
+// The coordination connection used to skip its statement and lock timeouts whenever the DSN carried `options`
+// (chaos run 8, #8842). It now carries them in its own `options`, ahead of the operator's text, exactly as the
+// pool does, so the operator's own setting still wins. Proof the options reach the backend: its
+// application_name shows in pg_stat_activity. Kills: skipping the merge, and losing the operator's text.
+TEST_CASE("LeaderElector: a DSN with options still connects, keeps its options and acquires leadership",
+          "[pg][store][leader-elector][options-merge]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, leader_elector_tpl);
+    LeaderElector e(cfg(db.dsn() + " options='-c application_name=elector_options_probe'", "holder-opts"));
+    REQUIRE(e.is_open());
+    REQUIRE(e.try_acquire());
+    CHECK(e.is_leader());
+    yuzu::server::pg::PgConn probe{PQconnectdb(db.dsn().c_str())};
+    REQUIRE(PQstatus(probe.get()) == CONNECTION_OK);
+    yuzu::server::pg::PgResult r{PQexec(
+        probe.get(), "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'elector_options_probe'")};
+    REQUIRE(r.status() == PGRES_TUPLES_OK);
+    CHECK(std::string(PQgetvalue(r.get(), 0, 0)) == "1");
+}
+
 TEST_CASE("LeaderElector acquires leadership and mints an epoch", "[pg][store][leader-elector]") {
     YUZU_REQUIRE_PG_DB_TPL(db, leader_elector_tpl);
     LeaderElector e(cfg(db.dsn(), "holder-a"));

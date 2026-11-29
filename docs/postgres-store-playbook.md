@@ -638,7 +638,10 @@ Design facts every store author inherits (previously recorded only in CLAUDE.md 
 2026-06-18 conformance register; #1368 readiness items marked †):
 
 - **Pool connection setup†**: `statement_timeout`/`lock_timeout` GUCs injected on every pooled
-  connection; TCP keepalives enabled.
+  connection (also beside a DSN's other `options` or `PGOPTIONS`: the pool's two settings go FIRST
+  and the operator's text after them, so the server keeps the operator's own value for a timeout they
+  name; `merge_pool_timeout_options`, shared with the leader elector's dedicated connection);
+  TCP keepalives enabled.
 - **Connect-failure circuit breaker†**: exponential backoff + jitter; while open, acquires
   fail fast (no connection storm against a down Postgres).
 - **Observability†**: `PgPool::Observer` hooks feed `yuzu_pg_pool_{in_use,open,size}` gauges,

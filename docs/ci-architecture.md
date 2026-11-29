@@ -4733,10 +4733,10 @@ Resolution order inside the script:
    `::warning` — no flag day. Runners without a `-<n>` suffix use the DSN
    as-is. **The DSN must not set `options=`, and `PGOPTIONS` must be unset
    in the job environment** (checked unconditionally, before path
-   selection) — either could name `statement_timeout` or `lock_timeout` and so replace
-   PgPool's safety-bound value for that setting (the pool appends its own
-   timeouts to other `options`, and leaves a timeout the options name to the
-   operator; `pg_pool.cpp`), so the rule is kept as a plain guard. The `[pg][hardening]` test "PgPool injects
+   selection): either could name `statement_timeout` or `lock_timeout` and so replace
+   PgPool's safety-bound value for that setting (the pool puts its own
+   timeouts before the operator's `options` text, so a timeout the options name
+   wins; `pg_pool.cpp`), so the rule is kept as a plain guard. The `[pg][hardening]` test "PgPool injects
    statement_timeout and lock_timeout GUCs" and `[options-merge]` cover the
    injection. Put durability tuning in
    `postgresql.conf` via `ALTER SYSTEM` instead (#2167).

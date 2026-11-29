@@ -7,7 +7,6 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
-#include <cctype>
 #include <cstdlib>
 #include <string>
 #include <string_view>
@@ -40,24 +39,36 @@ std::string conninfo_value(PQconninfoOption* opts, const char* keyword) {
     return {};
 }
 
-/// True when an `options` string names the GUC anywhere (`-c name=`, `--name=`, `-cname=`), compared
-/// without regard to case. Deliberately loose: an operator who named the setting, even to 0, keeps
-/// their value, and the pool never adds a second one.
-bool options_name_guc(const std::string& options, std::string_view guc) {
-    if (options.size() < guc.size())
-        return false;
-    for (std::size_t i = 0; i + guc.size() <= options.size(); ++i) {
-        std::size_t j = 0;
-        while (j < guc.size() && std::tolower(static_cast<unsigned char>(options[i + j])) ==
-                                     std::tolower(static_cast<unsigned char>(guc[j])))
-            ++j;
-        if (j == guc.size())
-            return true;
-    }
-    return false;
+} // namespace
+
+std::string merge_pool_timeout_options(int statement_timeout_ms, int lock_timeout_ms,
+                                       const std::string& operator_options) {
+    std::string options;
+    if (statement_timeout_ms > 0)
+        options += "-c statement_timeout=" + std::to_string(statement_timeout_ms) + " ";
+    if (lock_timeout_ms > 0)
+        options += "-c lock_timeout=" + std::to_string(lock_timeout_ms) + " ";
+    if (options.empty())
+        return {};
+    return options + operator_options;
 }
 
-} // namespace
+std::string operator_options_of(const std::string& conninfo) {
+    std::string out;
+    char* errmsg = nullptr;
+    if (PQconninfoOption* parsed = PQconninfoParse(conninfo.c_str(), &errmsg)) {
+        out = conninfo_value(parsed, "options");
+        PQconninfoFree(parsed);
+    }
+    if (errmsg != nullptr)
+        PQfreemem(errmsg);
+    if (out.empty()) {
+        const char* env = std::getenv("PGOPTIONS");
+        if (env != nullptr)
+            out = env;
+    }
+    return out;
+}
 
 PgPool::PgPool(Options opts)
     : conninfo_(std::move(opts.conninfo)), size_(opts.size > 0 ? opts.size : 1),
@@ -91,12 +102,14 @@ PgPool::PgPool(Options opts)
     // keepalives via `keepalives*`; never clobber an operator who set their
     // own (conninfo wins). PGOPTIONS is the env analogue of `options`. An
     // `options` that sets OTHER settings (a search_path, an application_name)
-    // no longer switches the pool's timeouts off: they are appended to it,
-    // and only a timeout the options already name is left to the operator.
+    // no longer switches the pool's timeouts off: the pool puts its own two
+    // settings FIRST and the operator's text AFTER them, and the server honours
+    // the last occurrence of a setting, so an operator who names a timeout
+    // (in any spelling, also as 0) wins without the pool parsing their text.
     const char* env_options = std::getenv("PGOPTIONS");
     conninfo_options_ = conninfo_value(parsed, "options");
     if (conninfo_options_.empty() && env_options != nullptr)
-        conninfo_options_ = env_options;
+        conninfo_options_ = env_options; // same rule as operator_options_of
     conninfo_has_keepalives_ = conninfo_sets(parsed, "keepalives");
     // No dedicated PG* env var exists for tcp_user_timeout (unlike
     // connect_timeout/options above) — conninfo is the only source to check.
@@ -321,21 +334,14 @@ PGconn* PgPool::connect_one() {
     const std::string timeout = std::to_string(connect_timeout_s_);
     const std::string keepalives_idle = std::to_string(keepalives_idle_s_);
     const std::string tcp_user_timeout = std::to_string(tcp_user_timeout_ms_);
-    // The operator's own `options` (or PGOPTIONS) first, then whichever of the pool's two timeouts it
-    // does not already name. An explicit `options` keyword below overrides the string's own and the
-    // environment's, which is why the existing text is carried over here.
-    std::string options = conninfo_options_;
-    bool options_extended = false;
-    const auto append = [&](const std::string& setting) {
-        if (!options.empty())
-            options += " ";
-        options += setting;
-        options_extended = true;
-    };
-    if (statement_timeout_ms_ > 0 && !options_name_guc(conninfo_options_, "statement_timeout"))
-        append("-c statement_timeout=" + std::to_string(statement_timeout_ms_));
-    if (lock_timeout_ms_ > 0 && !options_name_guc(conninfo_options_, "lock_timeout"))
-        append("-c lock_timeout=" + std::to_string(lock_timeout_ms_));
+    // The pool's own settings first, then the operator's `options` (or PGOPTIONS) text unchanged: the
+    // server keeps the last value of a setting, so the operator's wins. An explicit `options` keyword
+    // below overrides the DSN's own and the environment's, which is why the operator's text is carried
+    // over here. The pool's text ends in a space, so an operator value that ends in a backslash cannot
+    // swallow a separator (nothing follows it).
+    const std::string options =
+        merge_pool_timeout_options(statement_timeout_ms_, lock_timeout_ms_, conninfo_options_);
+    const bool options_extended = !options.empty();
 
     std::vector<const char*> keys;
     std::vector<const char*> vals;

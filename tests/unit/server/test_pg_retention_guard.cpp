@@ -846,7 +846,8 @@ TEST_CASE("retention guard every-pass: empty (the default) changes nothing",
 }
 
 // The optional lock wait bound (`ClockGuardedPruneSpec::lock_timeout_ms`, chaos run 8, NEW-2). The pool
-// here sets no lock timeout of its own (a DSN with `options` has the same effect), so only the
+// here sets no lock timeout of its own (an operator naming `lock_timeout=0` in `options` has the same
+// effect), so only the
 // spec's own bound can end a wait on a row an operator transaction holds. Each case runs the pass on
 // a thread with a 30 s watchdog that ends the operator's transaction, so a regression FAILS instead of
 // hanging the shard.

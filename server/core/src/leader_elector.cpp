@@ -1,6 +1,7 @@
 #include "leader_elector.hpp"
 
 #include "pg/pg_exec.hpp"
+#include "pg/pg_pool.hpp"
 
 #include <libpq-fe.h>
 #include <spdlog/spdlog.h>
@@ -13,28 +14,6 @@
 namespace yuzu::server {
 
 namespace {
-
-/// True if the DSN (or the PGOPTIONS env) already sets libpq `options` — the only
-/// route to a server-side statement_timeout/lock_timeout. Mirrors pg_pool's
-/// operator-wins rule (PR #4134): when the operator set their own, the elector does
-/// not override them.
-bool dsn_sets_options(const std::string& dsn) {
-    bool has = false;
-    char* errmsg = nullptr;
-    if (PQconninfoOption* parsed = PQconninfoParse(dsn.c_str(), &errmsg)) {
-        for (PQconninfoOption* o = parsed; o && o->keyword; ++o) {
-            if (std::strcmp(o->keyword, "options") == 0 && o->val && o->val[0] != '\0') {
-                has = true;
-                break;
-            }
-        }
-        PQconninfoFree(parsed);
-    }
-    if (errmsg != nullptr)
-        PQfreemem(errmsg);
-    const char* env = std::getenv("PGOPTIONS");
-    return has || (env != nullptr && env[0] != '\0');
-}
 
 /// A leadership lock name must be a strict lowercase identifier so it can be
 /// embedded in the advisory-key SQL expression without an injection risk (the
@@ -243,38 +222,29 @@ bool LeaderElector::connect_locked() {
     if (!name_valid_ || cfg_.dsn.empty() || cfg_.holder_id.empty())
         return false;
 
-    conn_ = pg::PgConn{PQconnectdb(cfg_.dsn.c_str())};
+    // Bound this dedicated connection server-side so a wedged lock-holder or a
+    // stalled-but-LIVE backend (TCP healthy: the connect_timeout/keepalive/
+    // tcp_user_timeout knobs never fire) fails fast instead of hanging the election
+    // loop and stop() indefinitely (PR #4134 review). The same merge the pool uses:
+    // the two timeouts go in `options` BEFORE the operator's own `options`/PGOPTIONS
+    // text, so the server honours the operator's value if they named one and the
+    // timeouts apply from the first protocol message, ahead of the schema migration
+    // below, whose blocking pg_advisory_xact_lock inherits lock_timeout.
+    const std::string bound_options =
+        pg::merge_pool_timeout_options(30000, 10000, pg::operator_options_of(cfg_.dsn));
+    if (bound_options.empty()) {
+        conn_ = pg::PgConn{PQconnectdb(cfg_.dsn.c_str())};
+    } else {
+        const char* keys[] = {"dbname", "options", nullptr};
+        const char* vals[] = {cfg_.dsn.c_str(), bound_options.c_str(), nullptr};
+        conn_ = pg::PgConn{PQconnectdbParams(keys, vals, /*expand_dbname=*/1)};
+    }
     if (conn_.get() == nullptr || PQstatus(conn_.get()) != CONNECTION_OK) {
         // Fixed cause only: the raw text can quote DSN fragments (F56).
         spdlog::warn("leader_elector: dedicated connection failed: {}",
                      pg::connect_failure_cause(conn_.get() != nullptr ? PQerrorMessage(conn_.get())
                                                                       : "out of memory"));
         return false;
-    }
-    // Bound this dedicated connection server-side so a wedged lock-holder or a
-    // stalled-but-LIVE backend (TCP healthy — the connect_timeout/keepalive/
-    // tcp_user_timeout knobs never fire) fails fast instead of hanging the election
-    // loop and stop() indefinitely (PR #4134 review; the pg_pool statement/
-    // lock-timeout pattern, same constants). SET as SESSION GUCs BEFORE the schema
-    // migration below, so its blocking pg_advisory_xact_lock inherits lock_timeout.
-    // Best-effort. Skipped when the operator set their own options=/PGOPTIONS —
-    // their GUCs win, matching pg_pool's operator-override rule.
-    if (dsn_sets_options(cfg_.dsn)) {
-        // The operator set options=/PGOPTIONS; leave the timeouts to their config
-        // (matching pg_pool), but say so — otherwise the absence of the bound is
-        // invisible if they did NOT set statement_timeout/lock_timeout (K3).
-        spdlog::debug("leader_elector: operator options=/PGOPTIONS present; not injecting "
-                      "statement/lock timeouts on the coordination connection");
-    } else {
-        // Best-effort but OBSERVABLE (K4): a swallowed SET failure would silently
-        // leave this connection UNBOUNDED, re-opening the very wedge fix #2 closes.
-        for (const char* stmt : {"SET statement_timeout = 30000", "SET lock_timeout = 10000"}) {
-            pg::PgResult r = pg::exec_params(conn_.get(), stmt, std::vector<std::string>{});
-            if (r.status() != PGRES_COMMAND_OK)
-                spdlog::warn("leader_elector: '{}' failed ({}); the coordination connection is "
-                             "UNBOUNDED — a wedged lock-holder could stall the election loop + stop()",
-                             stmt, r.get() != nullptr ? PQresultErrorMessage(r.get()) : "no result");
-        }
     }
     if (!pg::PgMigrationRunner::run(conn_.get(), kLeaderElectorStore, migrations())) {
         spdlog::error("leader_elector: schema migration failed; elector non-open");

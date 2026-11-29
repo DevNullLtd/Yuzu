@@ -77,7 +77,8 @@ constexpr const char* kRemovalsRaiseClaimSql =
 // (`kRemovalsRaiseClaimSql`) of a pass that deleted tombstones must write the row in the same
 // transaction as the delete, so it can wait for the operator's lock. Each lock wait is bounded by
 // `kRemovalsPruneLockTimeoutMs` (the guard sets `lock_timeout` for the pass, so a DSN with
-// `options`, where the pool injects none, no longer leaves it unbounded); a wait over the bound
+// `options` no longer leaves it unbounded: the pool now keeps its own bound beside other options,
+// and this one holds even when an operator names `lock_timeout=0`); a wait over the bound
 // undoes the whole pass (`DEVREM-CLAIM-ROW-LOCK`). The command tag counts the rows
 // inserted or updated, which the guard logs. The regex is matched with `!~` on the text, so a
 // non-numeric value cannot raise a cast error. A repair means the consumers' kept watermarks may
