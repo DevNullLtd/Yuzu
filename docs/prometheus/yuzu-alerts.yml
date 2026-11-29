@@ -7908,11 +7908,12 @@ groups:
           severity: warning
           mechanism: file
         annotations:
-          summary: "SparkEngine file mechanism missing on some {{ $labels.os }} agents in job {{ $labels.job }} (fleet count {{ $value }})"
+          summary: "SparkEngine file mechanism missing on about {{ $value }} {{ $labels.os }} agent(s) in job {{ $labels.job }} (last computed)"
           description: >-
-            The fleet count is agents reporting SparkEngine running but not listing the file
-            mechanism. No endpoint is named: check the {{ $labels.os }} agent logs (the runbook
-            lists the log lines and the limits). Legacy Guardian detection is unaffected
+            As last computed, about {{ $value }} agent(s) reported SparkEngine running without listing
+            the file mechanism. That can include a double count or a value carried after reporting
+            stops. No endpoint is named: check the {{ $labels.os }} agent logs (the runbook lists
+            the log lines and the limits). Legacy Guardian detection is unaffected
             by this (prefer_spark is off). A resolved alert is not proof of repair: a server restart, even
             with only one server, can reset the 10 minute hold or resolve the alert.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/guaranteed-state.md#diagnosing-an-inert-file-worker-or-registry-sweeper-windows"
@@ -7930,11 +7931,12 @@ groups:
           severity: warning
           mechanism: registry
         annotations:
-          summary: "SparkEngine registry mechanism missing on some {{ $labels.os }} agents in job {{ $labels.job }} (fleet count {{ $value }})"
+          summary: "SparkEngine registry mechanism missing on about {{ $value }} {{ $labels.os }} agent(s) in job {{ $labels.job }} (last computed)"
           description: >-
-            The fleet count is agents reporting SparkEngine running but not listing the registry
-            mechanism. No endpoint is named: check the {{ $labels.os }} agent logs (the runbook
-            lists the log lines and the limits). Legacy Guardian detection is unaffected
+            As last computed, about {{ $value }} agent(s) reported SparkEngine running without listing
+            the registry mechanism. That can include a double count or a value carried after reporting
+            stops. No endpoint is named: check the {{ $labels.os }} agent logs (the runbook lists
+            the log lines and the limits). Legacy Guardian detection is unaffected
             by this (prefer_spark is off). A resolved alert is not proof of repair: a server restart, even
             with only one server, can reset the 10 minute hold or resolve the alert.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/guaranteed-state.md#diagnosing-an-inert-file-worker-or-registry-sweeper-windows"
