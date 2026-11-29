@@ -290,6 +290,10 @@ message-construction time (accurate), but the underlying bytes can sit in the si
 seconds under this rig's ambient log volume - before becoming visible to ANY external reader,
 this diagnostic's own polling included.
 
+**Later note (2026-11-28):** this describes the agent as measured then. The agent now sets
+`flush_on(warn)` on its logger (`agents/core/src/log_handoff.cpp`), so a warn or error line
+flushes the file; info lines with no later warn or error line can still lag (#4608).
+
 **Correction (Sol/`gpt-5.6-sol` opine, 2026-09-07)**: "this was never a bug in the driver's
 window/timestamp-matching logic" and "only its timeout was too short" overstate what was
 actually established. The flush-lag mechanism is real and is a strong explanation for MANY of
@@ -546,7 +550,8 @@ than just this one.
 `flush_level_=off`, `main.cpp`) - filed
 as [#4608](https://github.com/Tr3kkR/Yuzu/issues/4608), after a later re-measurement round on
 this same diagnostic's methodology hit the identical gap a second time. Fixing it here remained
-out of scope (it would alter the executable under measurement).
+out of scope (it would alter the executable under measurement). (Later note, 2026-11-28: the
+agent now sets `flush_on(warn)`, in `log_handoff.cpp`; `info` lines can still lag.)
 
 ## Does NOT claim
 

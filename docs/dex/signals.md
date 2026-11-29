@@ -20,7 +20,7 @@ server stores them in a read model and offers these views:
 - the **signal rollup and scope**: counts per type, and which signals each
   operating system collects;
 - **drill-downs** into one signal type, one device and one observation;
-- **Get live info**: a read-only live uptime or process list from one device.
+- **Get live info**: a read-only live reading from one device, such as its uptime, running processes, disk, hardware or power state.
 
 The signals are ruleless: no Guardian rule produced them, and no rule acts on
 them. This is observation, not enforcement. The wire and read-model shape is in
@@ -50,8 +50,8 @@ what the switch does and does not stop, are in
 [collectors and plugins](collectors-and-plugins.md#the-dex-observer).
 
 On the REST route and the MCP tool, "Get live info" does not read stored signals. It dispatches
-the `os_info` plugin (`uptime`) or the `processes` plugin (`list_hashed`) to the
-device; see
+a read-only action of the `os_info`, `processes`, `disk_space`, `hardware`, `power_health` or
+`disk_actions` plugin to the device, by the `kind` you ask for (eleven kinds); see
 [collectors and plugins](collectors-and-plugins.md#plugins-a-dex-drill-dispatches).
 
 ## Using it in the dashboard
@@ -81,9 +81,10 @@ The same history is available from the device page's DEX tab.
 
 **Get live info.** On a device page, **Get live info** asks the device for live
 readings. Viewing a device page never dispatches anything on its own; the read
-happens only when you click. The REST route supports two kinds, uptime and
-running processes. The device page offers more, each with its own
-`device.live.<kind>` audit verb; see
+happens only when you click. The REST route and the MCP tool support eleven kinds
+(uptime, processes, disk and the eight hardware and disk kinds `hw_disks`, `hw_memory`,
+`hw_processors`, `hw_drivers`, `battery`, `thermal`, `smart` and `volumes`). The device page
+offers more, each with its own `device.live.<kind>` audit verb; see
 [device management](../user-manual/device-management.md#get-live-info).
 
 ## REST
@@ -107,8 +108,9 @@ running processes. The device page offers more, each with its own
 - `GET /api/v1/dex/devices/{id}/observations/{event_id}` returns one
   observation. An unknown event id, or one that belongs to another device, is
   a `404`.
-- `POST /api/v1/dex/devices/{id}/live` takes `kind=uptime` or `kind=processes`,
-  dispatches a read-only instruction to the device and waits for the answer, up
+- `POST /api/v1/dex/devices/{id}/live` takes `kind` (one of `uptime`, `processes`,
+  `disk`, `hw_disks`, `hw_memory`, `hw_processors`, `hw_drivers`, `battery`,
+  `thermal`, `smart` or `volumes`), dispatches a read-only instruction to the device and waits for the answer, up
   to about 20 seconds when the store answers quickly and never longer than the
   25 second poll deadline plus one 0.5 second interval and one store read. It answers `429` when the caller already has 2 live
   queries running, or the server already has 4 (the MCP tool and the
@@ -134,17 +136,17 @@ running processes. The device page offers more, each with its own
 | `get_dex_device_score` | One device's score and signal summary. |
 | `get_dex_device_history` | One device's signal history. |
 | `get_dex_observation` | One observation in detail. |
-| `get_device_live` | One device's live uptime or process list (`kind` `uptime` or `processes`), up to about 20 seconds when the store answers quickly (never longer than the 25 second poll deadline plus one 0.5 second interval and one store read), at most 1000 process rows. |
+| `get_device_live` | One device's live state (`kind` one of `uptime`, `processes`, `disk`, `hw_disks`, `hw_memory`, `hw_processors`, `hw_drivers`, `battery`, `thermal`, `smart` or `volumes`), up to about 20 seconds when the store answers quickly (never longer than the 25 second poll deadline plus one 0.5 second interval and one store read), with a per-kind row cap (at most 1000 rows). |
 
-`get_device_live` is the MCP tool for live info; it takes `agent_id` and `kind`, and refuses a `readonly` or `supervised` token, `--mcp-read-only` and a draining server, because it sends a probe to the device. It is labelled as an action, not a passive read: it is served not read-only and not idempotent, each call writes audit rows and stores the result in the response store for the retention period, and a client must not retry it blindly or loop over it. It answers only after the device has finished (partial output without a final row is never returned, except an answer already over the size cap, which MCP cuts and flags `truncated` at once and REST refuses; a chunk the server failed to store cannot be detected). On every OS a process row can carry an empty SHA-256 and path (protected or kernel processes, network, device or non-fixed images) or a `hash_unavailable:<cause>` marker in the SHA-256 field; an unprivileged Linux agent additionally cannot read other users' images, and Linux kernel threads have no executable link even for a privileged agent. Arguments match the REST parameters above,
+`get_device_live` is the MCP tool for live info; it takes `agent_id` and `kind`, and refuses a `readonly` or `supervised` token, `--mcp-read-only` and a draining server, because it sends a probe to the device. It is labelled as an action, not a passive read: it is served not read-only and not idempotent, each call writes audit rows and stores the result in the response store for the retention period, and a client must not retry it blindly or loop over it. It answers only after the device has finished (partial output without a final row is never returned, except an answer already over the size cap, which MCP cuts and flags `truncated` at once and REST refuses; a chunk the server failed to store cannot be detected). On every OS a process row can carry an empty SHA-256 and path (protected or kernel processes, network, device or non-fixed images) or a `hash_unavailable:<cause>` marker in the SHA-256 field; an unprivileged Linux agent additionally cannot read other users' images, and Linux kernel threads have no executable link even for a privileged agent. Every answer, on REST and MCP, carries `result_status` (the typed status the plugin reported for its own answer) and a bounded `notes` array of the device lines that are not data rows; an answer with no rows and a `constrained`, `unavailable` or `permission_denied` status is a read that failed, not an empty device (see [REST API](../user-manual/rest-api.md)). Arguments match the REST parameters above,
 except that the per-device tools take the device as `agent_id` where the REST
 routes carry it in the path as `{id}`.
 
 ## Permissions and audit
 
 All reads need `GuaranteedState:Read`. The live-info route additionally needs
-`Execution:Execute`, on REST and MCP alike; both are checked against the device you target. The two
-actions it dispatches (`os_info` `uptime` and `processes` `list_hashed`) are
+`Execution:Execute`, on REST and MCP alike; both are checked against the device you target. The
+actions it dispatches (all eleven kinds, for example `os_info` `uptime` and `processes` `list_hashed`) are
 `Inventory:Read` actions, and that permission is checked when the command is
 dispatched, after the request's audit row is written. A custom role needs all
 three.
@@ -154,7 +156,7 @@ three.
 | Signal drill-down by type | `dex.signal.view` |
 | Device score, device history | `dex.device.view` |
 | One observation | `dex.observation.view` |
-| Live uptime or processes | `device.live.uptime` or `device.live.processes`, written before the dispatch, on REST and on the MCP tool |
+| Live read of one device | the kind's own `device.live.<kind>` verb (for example `device.live.uptime` or `device.live.battery`), written before the dispatch, on REST and on the MCP tool |
 | Catalogue, rollup and scope | Not audited |
 
 On REST, an audited read refuses to answer if its audit row cannot be stored

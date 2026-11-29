@@ -834,8 +834,8 @@ fi
 # No `--branches`: in gcovr 8.6 it is a deprecated alias of `--txt-branches`
 # and only changes the TEXT report, which this gate does not produce; the
 # JSON/XML/HTML branch data is the same with or without it. gcovr 8.7 removed
-# the flag, so passing it there is a hard error. (nightly.yml still passes it;
-# it pins gcovr 8.6.)
+# the flag, so passing it there is a hard error. nightly.yml's coverage job
+# dropped it too (#7298); both get gcovr from requirements-ci.txt.
 
 echo "coverage-gate: running gcovr" | tee -a "$GATE_LOG"
 GCOVR_JSON="$BUILD_DIR/coverage-summary.json"

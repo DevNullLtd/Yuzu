@@ -36,6 +36,9 @@
 ///     direct Subscribe path inserts a separate (possibly empty) terminal row, and the
 ///     gateway/proxy path updates the existing RUNNING rows in place when the terminal frame
 ///     carries no output, so the stored rows then show status 1 with no extra row;
+///   - the typed plugin status of the answer is the WORST `plugin_result_status` over this agent's
+///     rows read (`LiveResultStatus`, live_outcome.hpp: undeclared < ok < constrained < unavailable
+///     < permission_denied); it rides with a kOk answer and changes no outcome;
 ///   - once a terminal row exists, an `error|` prefix on the joined output is a device-reported
 ///     error, and a terminal row with no output at all is an empty success. When the store's cut
 ///     left the oldest rows out, the test reads the true head chunk from the decision facts (a
@@ -100,6 +103,11 @@ struct LiveRowsVerdict {
     std::string detail;  ///< kDeviceFailed / kDeviceError: device text, at most kLiveDetailMaxBytes
     /// Undecided because output has arrived but no terminal row has: a partial answer.
     bool partial = false;
+    /// The worst typed plugin status over this agent's rows READ (`worse`, live_outcome.hpp):
+    /// `plugin_result_status` of each row, mapped through `live_result_status_from_wire`. It is read
+    /// from the rows the poll holds, not from the store's decision facts, so a row the row limit or
+    /// the byte cut left out does not count. Meaningful for kOk; kUndeclared when no row typed one.
+    LiveResultStatus result_status = LiveResultStatus::kUndeclared;
 };
 
 /// Pure reduction of one poll's rows (no store, no clock). Rows whose `agent_id` is not
@@ -137,8 +145,10 @@ struct LivePollLimits {
 };
 
 // The quick-kind `incomplete` retry hint is the poll's own wall deadline (see mcp_retry.hpp): a
-// caller told to retry sooner could land inside a first run that is still hashing. `processes` has
-// its own, longer price (`live_read_incomplete_retry_ms`).
+// caller told to retry sooner could land inside a first run that is still hashing. The slow kinds (ten
+// in the kind table: `processes`, `process_tree` and the eight hardware and disk kinds `hw_disks`,
+// `hw_memory`, `hw_processors`, `hw_drivers`, `battery`, `thermal`, `smart` and `volumes`) have
+// their own, longer price (`live_read_incomplete_retry_ms`).
 static_assert(std::chrono::milliseconds{yuzu::server::mcp::kLiveReadIncompleteRetryMs} ==
                   LivePollLimits{}.deadline,
               "the incomplete retry hint must equal the poll's wall deadline");
@@ -150,6 +160,8 @@ struct LivePollOutcome {
     std::string output;         ///< kOk: the joined device output (possibly empty)
     std::string detail;         ///< kDeviceFailed / kDeviceError: bounded device text; kIncomplete: kLiveIncompleteDetail
     bool truncated = false;     ///< kOk under kTruncateAtNewline: the output was cut or incomplete
+    /// kOk: the worst typed plugin status over the rows read (see LiveRowsVerdict::result_status).
+    LiveResultStatus result_status = LiveResultStatus::kUndeclared;
 };
 
 /// One poll's read: this agent's rows, plus whether the store left rows out (the row limit or the
