@@ -23457,7 +23457,7 @@ TEST_CASE("Registry spark (real mechanism): a shelter constrained at establishme
         CHECK(h.counters().verify_ancestor_recommitted == 0);
         CHECK(eventually([&] { return h.counters().warns_claimed_shelter_constrained >= 1; },
                          kDeafBound));
-        CHECK(h.counters().warns_claimed_shelter_constrained == 1); // once per episode
+        CHECK(h.counters().warns_claimed_shelter_constrained == 1); // at most once per commit
         CHECK(stays_sheltered(h, 0, 200ms));
 
         const auto fired0 = h.fired(0);

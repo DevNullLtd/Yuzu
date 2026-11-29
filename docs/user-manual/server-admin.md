@@ -6962,8 +6962,8 @@ the boot-time opt-in for the Windows Registry spark mechanism's rename check. A 
 including where the setting is ignored, and `--spark-disable` does not bypass that validation. Enabling it re-opens every watched
 registry key every interval, duplicates the held handle and reads canonical names (a watch whose target key does not exist yet
 holds its nearest existing ancestor and re-walks the path instead, one open per level; the Security-log cost of that walk is not
-measured), which on keys with an auditing SACL writes Security-log events (measured once on one key, for a single open: 1 per
-check with Registry auditing alone, 6 with Handle Manipulation also on;
+measured), which on keys with an auditing SACL writes Security-log events (measured once on one key, per check: 1 with
+Registry auditing alone, 6 with Handle Manipulation also on;
 leave it at `0` where SACLs audit object access). With it on, three checks in a row that cannot decide fault the watch
 (reason `registry watch unverifiable`), and every establishment, re-arm and retry of a non-root Target
 watch whose first name read succeeds also opens the key a second time to confirm its name (derived from the

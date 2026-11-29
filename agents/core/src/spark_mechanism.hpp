@@ -935,7 +935,7 @@ struct RegistryMechanismDebugCounters {
     /// Commits that installed a shelter after the ancestor walk had been refused at a level
     /// (the shelter is then possibly shallower than the path allows).
     std::uint64_t commit_shelter_constrained{0};
-    /// The warning for such a constrained shelter (once per blind episode between commits),
+    /// The warning for such a constrained shelter (at most once per commit),
     /// counted when the per-watch flag was claimed and the log call returned without throwing
     /// (as the other `warns_claimed_*`).
     std::uint64_t warns_claimed_shelter_constrained{0};

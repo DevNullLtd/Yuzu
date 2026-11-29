@@ -182,14 +182,15 @@ bool write_value(HKEY key, const std::string& value_name, const std::string& val
 }
 
 // RAII owner for an HKEY obtained from RegOpenKeyExW. Closes on reset/destruction.
-// Only ever holds opened handles (never a predefined hive-root constant) — the
-// resolver below always goes through RegOpenKeyExW, even for the hive root (via a
-// null subkey) — so RegCloseKey is always the correct teardown. Leak/double-close
-// proof for the repeated open/close churn of the reconcile loop (Gate-3 ownership).
+// The resolver below always goes through RegOpenKeyExW, so this guard holds opened handles,
+// with ONE exception: in the hive-root-ancestor case (open_nearest_ancestor, an empty path)
+// RegOpenKeyExW(root, nullptr) returns the predefined root value itself, which this
+// RegKeyHandle then closes with RegCloseKey. Leak/double-close proof for the repeated
+// open/close churn of the reconcile loop (Gate-3 ownership).
 // Caveat: R2's rig measurement (docs/spark-legacy-delta-registry.md, Windows build 26100.2605)
-// found that opening or closing a predefined root pseudo-handle completes every notify pending
-// on it; this guard opens the root with a null subkey (open_nearest_ancestor) and closes it, and
-// the effect on this guard is NOT measured (tracked as a follow-up to #7877 R2).
+// found that the open and the close of a predefined root pseudo-handle completes every notify
+// pending on it, including other watches' root registrations (for example a Spark root-held
+// watch). The effect on this guard is NOT measured (tracked as a follow-up to #7877 R2).
 class RegKeyHandle {
 public:
     RegKeyHandle() = default;

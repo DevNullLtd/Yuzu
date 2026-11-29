@@ -16,14 +16,21 @@ agents/core/src/spark_registry.cpp:
      `is_predefined_hkey(` BEFORE it, so a predefined value is never closed. The `if` condition
      that guards the close must contain the NEGATED call `!is_predefined_hkey(` (an inverted
      polarity would close only the predefined value) and must not contain `||` (a disjunction
-     such as `|| true` makes the guard vacuous).
+     such as `|| true` makes the guard vacuous) and must contain it with the handle being closed
+     as its argument, `!is_predefined_hkey(h_)` (whitespace ignored), so a guard that tests some
+     other handle, such as `!is_predefined_hkey(h)` or `(nullptr)`, is reported.
 
 Robustness: `//` and `/* */` comments are blanked (the text of a string or character literal is
 blanked too, so a log or stage string that names an API cannot count as a call) and whitespace is
 collapsed, so a commented-out guard cannot satisfy a pin. Lexical only. Stated limits: an aliased
 root (`HKEY r = root; RegOpenKeyExW(r, ...)`) still passes the subkey test because the test is on
 the subkey argument, and a null subkey written through a named constant or a helper call evades
-it; a guard that is present but not reached (dead branch) is not seen. The self-test plants each
+it; a guard that is present but not reached (dead branch) is not seen. Known survivors, also
+not seen: a double negation `!!is_predefined_hkey(h_)` (it still contains the negated call), a
+vacuous ternary such as `!is_predefined_hkey(h_) ? true : true` in the condition, `#if 0` around
+only the operand (the `//` and `/* */` blanking does not model the preprocessor), and a replaced
+body of `is_predefined_hkey` itself: no unit test covers the predicate on any OS (rig cases N15 and
+N15c do). The self-test plants each
 violation in a small in-memory source that is first shown to pass, and requires it flagged; a
 mutation whose pattern no longer matches fails loudly rather than passing vacuously.
 
@@ -45,6 +52,7 @@ OPEN = "RegOpenKeyExW("
 CLOSE = "RegCloseKey("
 PREDEFINED = "is_predefined_hkey("
 NEGATED = "!is_predefined_hkey("
+NEGATED_ARG = "!is_predefined_hkey(h_)"  # the member the reset() guard tests, argument included
 HINT = (" (this gate pins the hive pseudo-handle guards of the Registry mechanism; if the code"
         " was legitimately restructured, update tests/test_registry_root_guard_lexical.py)")
 
@@ -171,6 +179,10 @@ def problems(src):
                     out.append(f"{SOURCE}: the condition guarding {CLOSE} in RegKeyHandle::reset"
                                f" must contain the negated call {NEGATED} (guard 1 polarity),"
                                f" found `{cond}`")
+                elif NEGATED_ARG not in re.sub(r"\s+", "", cond):
+                    out.append(f"{SOURCE}: the condition guarding {CLOSE} in RegKeyHandle::reset"
+                               f" must test the handle it is about to close, {NEGATED_ARG}"
+                               f" (a different argument guards another handle), found `{cond}`")
                 if "||" in cond:
                     out.append(f"{SOURCE}: the condition guarding {CLOSE} in RegKeyHandle::reset"
                                f" must not contain `||` (a disjunction such as `|| true` makes"
@@ -261,6 +273,10 @@ class RegistryRootGuardPin(unittest.TestCase):
                        "::RegCloseKey(h_);\n        if (" + guard + ") {}"),
             "the guard polarity inverted":
                 mutate(GOOD, guard, "is_predefined_hkey(h_)"),
+            "the guard tests another handle":
+                mutate(GOOD, guard, "!is_predefined_hkey(h)"),
+            "the guard tests a null handle":
+                mutate(GOOD, guard, "!is_predefined_hkey(nullptr)"),
             "the guard made vacuous with || true":
                 mutate(GOOD, guard, guard + " || true"),
             "the guard made vacuous with || 1":
@@ -287,6 +303,7 @@ class RegistryRootGuardPin(unittest.TestCase):
             "inverted polarity": mutate(src, guard, "h_ != h && is_predefined_hkey(h_)"),
             "|| true appended": mutate(src, guard, guard + " || true"),
             "guard removed": mutate(src, " && " + "!is_predefined_hkey(h_)", ""),
+            "guard tests another handle": mutate(src, guard, "h_ != h && !is_predefined_hkey(h)"),
         }
         for name, mutated in cases.items():
             with self.subTest(mutation=name):

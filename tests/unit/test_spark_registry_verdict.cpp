@@ -305,7 +305,7 @@ constexpr F kFresh[] = {F::FT, F::FA, F::FAc, F::FAr, F::FAu, F::FX};
 constexpr Relation kRelations[] = {Relation::NotComparable, Relation::Equal, Relation::FreshDeeper,
                                    Relation::FreshShallower, Relation::Unrelated};
 
-/// The design record's table, restated cell by cell and independently of ancestor_verdict:
+/// The expected() model's table, restated cell by cell and independently of ancestor_verdict:
 /// columns FT FA FAc FAr FAu FX; rows by held kind (a proven loss is its own row).
 constexpr A kLostRow[6] = {A::Appeared, A::Recommit,   A::FaultHeldLost,
                            A::FaultHeldLost, A::FaultHeldLost, A::FaultHeldLost};

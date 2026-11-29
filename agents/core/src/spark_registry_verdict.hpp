@@ -269,7 +269,8 @@ enum class AncestorAction : std::uint8_t {
     Recommit,         ///< A1: a proven loss with a clean readable walk; commit the fresh shelter
     RecommitDeeper,   ///< A4: the walk reaches a deeper shelter than the held one; commit it
     FaultHeldLost,    ///< A2: a proven loss with nothing committable; fault with the held reason
-    FaultRepointed,   ///< A5f: the fresh result is shallower or unrelated with no refusal; fault
+    FaultRepointed,   ///< A5f: the fresh result is shallower or unrelated with no refusal, or the
+                      ///< walk reached the hive root (FAr) while the held shelter is readable; fault
     Discard,          ///< A6: the same shelter (or the forced root outcome); keep the live notify
     SteadyConstrained, ///< A6c: the same shelter, constrained at commit and again now; decided
     ExcusedDeleted,   ///< a deleted held key as the sole indecision, first time per handle
