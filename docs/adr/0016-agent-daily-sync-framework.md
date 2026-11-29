@@ -2034,8 +2034,8 @@ change, migration or parser change.
 status text (and the `status.d` directory minimal images use), and the rpm database in whichever format the
 host keeps, sqlite (Fedora, RHEL 9 and later), ndb (SUSE) or Berkeley DB hash (RHEL 7 and 8). All three rpm
 formats store the same rpm header blob, so one header parser serves them. `pacman` and `apk` keep their
-subprocess legs. The readers live in `agents/shared` (`dpkg_status_parsers.hpp`, `rpmdb_parsers.hpp`,
-`pkgdb_budget.hpp`) and the POSIX shell is `agents/core/include/yuzu/agent/pkgdb_read.hpp` (the plugin's
+subprocess legs. The readers live in `agents/shared` (`dpkg_status_parsers.hpp`, `dpkg_list_parsers.hpp`,
+`rpmdb_parsers.hpp`, `pkgdb_budget.hpp`) and the POSIX shell is `agents/core/include/yuzu/agent/pkgdb_read.hpp` (the plugin's
 `installed_apps_pkgdb_read.hpp` keeps only the bounded wrapper).
 
 **What did not change.** The rows, the wire and the section hash. Every `inv|` and `app|` row the readers

@@ -1394,13 +1394,29 @@ TEST_CASE("rpm file list: a refused kept-bytes charge is byte_cap and an expired
           "[rpmdb][pkgdb]") {
     const Bytes blob = file_header({"/usr/bin/"}, {"abc"}, {0});
     auto small = file_budget();
-    small.kept_left = 11; // "/usr/bin/abc" is 12 bytes
+    small.kept_left = sizeof(std::string) + 11; // "/usr/bin/abc" is 12 bytes, charged with its string object
     CHECK(files_of(blob, small).error() == PkgDbCause::byte_cap);
     auto exact = file_budget();
-    exact.kept_left = 12;
+    exact.kept_left = sizeof(std::string) + 12;
     CHECK(files_of(blob, exact).has_value());
 
     auto expired = file_budget();
     expired.expired = [] { return true; };
     CHECK(files_of(blob, expired).error() == PkgDbCause::timeout);
+}
+
+TEST_CASE("rpm file list: very short paths are each charged the string object, so the budget ends at the "
+          "expected count",
+          "[rpmdb][pkgdb]") {
+    // Without the per-string charge a header of many one-byte paths holds a vector of string objects far
+    // larger than the bytes the budget counted.
+    constexpr std::uint64_t kPer = sizeof(std::string) + 2; // "/a": two bytes and the string object
+    const Bytes blob = file_header({"/"}, {"a", "b", "c", "d"}, {0, 0, 0, 0});
+    auto three = file_budget();
+    three.kept_left = 3 * kPer;
+    CHECK(files_of(blob, three).error() == PkgDbCause::byte_cap); // the fourth is refused
+    CHECK(three.kept_left == 0);
+    auto four = file_budget();
+    four.kept_left = 4 * kPer;
+    CHECK(files_of(blob, four).value().size() == 4);
 }

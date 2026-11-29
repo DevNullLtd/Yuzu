@@ -8,12 +8,14 @@
  * Moved from agents/plugins/installed_apps/src/installed_apps_pkgdb_read.hpp so a second plugin can
  * read the same databases with no dependency on installed_apps. It is in agent-core, not
  * agents/shared, because it links sqlite (docs/cpp-conventions.md: agents/shared is zero-dependency
- * header-only leaves only). The wall-clock bound on the whole read
+ * header-only leaves only): a target that includes this header must carry sqlite itself (sqlite3_dep;
+ * installed_apps/meson.build does), because the header is header-only and includes sqlite3.h. The
+ * wall-clock bound on the whole read
  * (read_host_packages_bounded, the one frozen plugin-local bounded site, ADR-3008) stays in
  * installed_apps_pkgdb_read.hpp; every reader here takes `expired` and polls it. A new consumer
  * bounds its own call in agent-core; nothing here spawns a thread.
  *
- * The parsers are pure leaves in agents/shared (dpkg_status_parsers.hpp,
+ * The parsers are pure leaves in agents/shared (dpkg_status_parsers.hpp, dpkg_list_parsers.hpp,
  * rpmdb_parsers.hpp, pkgdb_budget.hpp) and tested without a filesystem; this
  * header is the part that touches one: no-follow opens under an injected root
  * (a unit test passes a temporary directory, production passes "/"), format
@@ -57,8 +59,9 @@
  *     (sqlite needs the path to find its -wal/-shm siblings), a documented residual for root-owned
  *     directories;
  *   - the RPM database file's size, mtime and ctime are stamped from the OPENED descriptor before and
- *     after the read; a difference is changed_during_read whatever else happened. (dpkg has no
- *     stamp: a text file read whole in one pass.) For the ndb and Berkeley DB files the stamp is
+ *     after the read; a difference is changed_during_read whatever else happened. (read_host_packages's
+ *     dpkg read has no stamp: text files read whole in one pass; read_package_files stamps the dpkg
+ *     roster, see below.) For the ndb and Berkeley DB files the stamp is
  *     not enough on its own, because rpm rewrites them in place, so the reader also refuses to read
  *     while rpm's transaction lock is held: see rpm_transaction_refusal;
  *   - sqlite is opened read-only with the untrusted-database posture (defensive, no trusted
@@ -69,26 +72,47 @@
  *     committed page is already in the main file. A rollback-journal database is NOT opened
  *     immutable: it is read under a shared lock, exactly as `rpm -qa` read it.
  *
- * read_package_files (the file list of one package): same detection order, the answer is every
- * INSTALLED instance of the named package (a multi-arch dpkg pair, an rpm installed in two versions)
- * with its file list, all-or-nothing on any failure.
+ * read_package_files (the file lists of one package name): the answer is every instance of the name
+ * that has files on disk, with its file list, all-or-nothing on any failure in either database.
+ * Detection differs from read_host_packages in one respect: BOTH databases are queried. dpkg is read
+ * first and is consulted when a stanza is installed (the test above); the rpm database is then ALWAYS
+ * read, so a stray installed dpkg stanza on an rpm host cannot hide the rpm packages. Instances come back
+ * dpkg's first, each naming its ecosystem, and `database_found` says whether either database exists; no
+ * instance with `database_found` set is "not installed" and with it clear is "no database".
+ * max_instances counts across both.
  *   - rpm: the same containers and the same hostile-input rules; the list comes from the header
  *     blob that names the package (DIRNAMES, BASENAMES, DIRINDEXES), so it is as consistent as the
- *     name and version beside it and needs no second check.
- *   - dpkg: the package's list lives in a SEPARATE file (var/lib/dpkg/info/<pkg>[:<arch>].list)
- *     from its status stanza, so the two can disagree while dpkg runs. The read is therefore
- *     bracketed: the status file's identity (no-follow stat: dev, ino, size, mtime, ctime) is taken
- *     before the status read and again after the last list file, and the update journal
+ *     name and version beside it and needs no second check. A header with no NAME, or an empty one, is
+ *     corrupt, as in read_host_packages.
+ *   - dpkg, which states: a stanza is an instance in every state in which dpkg -L lists files: installed,
+ *     unpacked, half-configured, triggers-awaited, triggers-pending and half-installed (files are partly
+ *     on disk). PackageInstance::state carries the state word, so nothing is passed off as installed.
+ *     config-files is NOT an instance: the package is removed and only its leftover configuration remains.
+ *     (Detection, the any_installed test, is unchanged and still wants an `installed` stanza.)
+ *   - dpkg, which file: the package's list lives in a SEPARATE file from its status stanza. dpkg opens ONE
+ *     path for it (lib/dpkg/db-ctrl-format.c, pkg_infodb_get_file): var/lib/dpkg/info/<pkg>:<arch>.list
+ *     only for a package whose stanza says Multi-Arch: same in an info database of format 1 (the
+ *     info/format file), else <pkg>.list, and never falls back to the other name. So does this reader: it
+ *     reads info/format through the info directory (absent or 0 is the legacy layout, 1 multiarch; any other
+ *     number, or a `format-new` beside it, which dpkg leaves while it upgrades the layout, is
+ *     dpkg_list:unsupported_format), forms the one leaf, and a missing leaf is dpkg_list:unreadable.
+ *   - dpkg, the bracket: because the list is a separate file from the status text, the two can disagree
+ *     while dpkg runs. The read is therefore bracketed: the roster's identity (the status file and every
+ *     status.d file the status read would read, each by a no-follow stat of dev, ino, size, mtime and
+ *     ctime) is taken before the status read and again after the last list file, and the update journal
  *     (var/lib/dpkg/updates) is checked empty before and again after. A journal record at the end is
- *     dpkg_updates:locked; a different status identity is dpkg_status:changed_during_read; either way
- *     no instances are returned, never old status metadata beside new file lists.
- *     Why that is enough: dpkg notes a package in the update journal (lib/dpkg/dbmodify.c,
- *     modstatdb_note) BEFORE it replaces that package's list file (src/main/archives.c), and removes
- *     the record only when it rewrites the status file by rename (modstatdb_checkpoint). So a list
- *     file that changed after the first check leaves, at the second check, either a journal record
- *     or a new status identity. That ordering is read from the dpkg source; the concurrent-upgrade
- *     run at the gates is its proof. A busy host fails the call (locked or changed_during_read); the
- *     caller reports it and the operator retries; no retry loop is built here.
+ *     dpkg_updates:locked; a different status identity is dpkg_status:changed_during_read, and a different
+ *     status.d identity dpkg_status_d:changed_during_read; either way no instances are returned, never old
+ *     status metadata beside new file lists. Why that is enough: dpkg notes a package in the update journal
+ *     (lib/dpkg/dbmodify.c, modstatdb_note) BEFORE it replaces that package's list file
+ *     (src/main/archives.c), and removes the record only when it rewrites the status file by rename
+ *     (modstatdb_checkpoint). So a list file that changed after the first check leaves, at the second check,
+ *     either a journal record or a new status identity. dpkg never writes status.d; it is bracketed
+ *     anyway, because the roster read is the status file plus status.d and the bracket should hold the whole
+ *     of it. That ordering is read from the dpkg source; the concurrent-upgrade run at the gates is its
+ *     proof. A busy host fails the call (locked or changed_during_read); the caller reports it and the
+ *     operator retries; no retry loop is built here. A same-size rewrite inside one timestamp tick is
+ *     the documented residual of every stamp in this file.
  *   - dpkg diversions (dpkg-divert) are not applied: a diverted file is listed where dpkg recorded
  *     it for the package.
  */
@@ -141,7 +165,9 @@ struct Limits {
     std::size_t max_packages = 50000;
     /// 32 MiB of dpkg text IN TOTAL: the status file and every status.d file share one budget. A
     /// single file over it is `oversized`; files that each fit but sum over it are `byte_cap`.
-    /// read_package_files reads its package list files under a second budget of the same size.
+    /// read_package_files reads its package list files under a second budget of the same size, each
+    /// list read with this cap and then charged to that budget, so one file over it is `oversized`
+    /// and lists that each fit but sum over it are `byte_cap`.
     std::uint64_t dpkg_max_bytes = 32ull * 1024 * 1024;
     std::uint64_t rpm_max_header_bytes = 32ull * 1024 * 1024; ///< one rpm header blob
     std::uint64_t rpm_max_total_bytes = 1ull << 30;           ///< all rpm headers of one read: bytes READ
@@ -151,6 +177,12 @@ struct Limits {
     /// of the `rpm -qa` call (kToolOutputCap in installed_apps_plugin.cpp), above the collector's
     /// 3.5 MiB outer cap, so no host the old path could report is newly refused.
     std::uint64_t rpm_max_kept_bytes = 8ull * 1024 * 1024;
+    /// The most text a FILE-LIST read (read_package_files) keeps, in total, in either ecosystem: every
+    /// path is charged its length plus sizeof(std::string) before it is copied. Larger than the rpm
+    /// roster figure above, which was sized for a roster's strings: a package of 60,000 files at about 90
+    /// bytes and the per-string charge is about 7 MiB, near that bound. The rpm read of
+    /// read_package_files takes this as its kept bound; read_host_packages keeps 8 MiB.
+    std::uint64_t file_list_max_kept_bytes = 32ull * 1024 * 1024;
     std::chrono::milliseconds wall{20000};                    ///< milliseconds so a test can use a short wall
     int sqlite_busy_ms = 2000;
     std::size_t max_files = 100000;   ///< files one package may list (read_package_files)
@@ -295,6 +327,44 @@ struct DpkgRead {
     return name.empty() || name.front() == '.' || name.ends_with(".md5sums");
 }
 
+/// The names of the packages in an open status.d directory, sorted (readdir order is arbitrary; the answer
+/// must not be): the capped listing read_dpkg_status_d reads from and the roster stamp walks, so both see
+/// the same entries. Hidden files and `.md5sums` files are skipped; the walk is bounded in entries
+/// (dir_entry_bound) and in names (max_packages, row_cap) and polls the deadline on every entry, skipped or
+/// not. Returns why it stopped, or nothing when `names` is the whole listing.
+template <typename ReadDirFn = yuzu::shared::detail::DefaultReadDirFn>
+[[nodiscard]] inline std::optional<PkgDbCause>
+list_status_d(DIR* dir, const Limits& lim, PkgDbBudget& budget, std::vector<std::string>& names,
+              ReadDirFn&& readdir_fn = &yuzu::shared::detail::default_readdir) {
+    std::optional<PkgDbCause> stopped; // why the callback ended the walk early
+    const auto walk = yuzu::shared::walk_dir_capped(
+        dir, dir_entry_bound(lim),
+        [&](const struct dirent* e) {
+            if (auto t = budget.check_time(); !t) {
+                stopped = t.error();
+                return false;
+            }
+            const std::string_view name{e->d_name};
+            if (status_d_skips(name))
+                return true;
+            if (names.size() >= lim.max_packages) {
+                stopped = PkgDbCause::row_cap;
+                return false;
+            }
+            names.emplace_back(name);
+            return true;
+        },
+        std::forward<ReadDirFn>(readdir_fn));
+    if (stopped)
+        return stopped;
+    if (walk.enumeration_error)
+        return PkgDbCause::unreadable;
+    if (walk.truncated)
+        return PkgDbCause::row_cap;
+    std::sort(names.begin(), names.end());
+    return std::nullopt;
+}
+
 /// status.d: a directory of single-stanza control files (the layout minimal images with no shell
 /// and no package manager use in place of one status file; dpkg-query itself does not read it).
 /// Each package is one control file named for it, plus a `<package>.md5sums` sibling that is
@@ -324,33 +394,10 @@ read_dpkg_status_d(const std::string& root, const Limits& lim, PkgDbBudget& budg
     }
 
     std::vector<std::string> names;
-    std::optional<PkgDbCause> stopped; // why the callback ended the walk early
-    const std::size_t entry_bound = dir_entry_bound(lim);
-    const auto walk = yuzu::shared::walk_dir_capped(
-        dir.dir.get(), entry_bound,
-        [&](const struct dirent* e) {
-            if (auto t = budget.check_time(); !t) {
-                stopped = t.error();
-                return false;
-            }
-            const std::string_view name{e->d_name};
-            if (status_d_skips(name))
-                return true;
-            if (names.size() >= lim.max_packages) {
-                stopped = PkgDbCause::row_cap;
-                return false;
-            }
-            names.emplace_back(name);
-            return true;
-        },
-        std::forward<ReadDirFn>(readdir_fn));
-    if (stopped || walk.enumeration_error || walk.truncated) {
-        out.failure = failure_token(kSource, stopped                ? *stopped
-                                             : walk.enumeration_error ? PkgDbCause::unreadable
-                                                                      : PkgDbCause::row_cap);
+    if (const auto stopped = list_status_d(dir.dir.get(), lim, budget, names, std::forward<ReadDirFn>(readdir_fn))) {
+        out.failure = failure_token(kSource, *stopped);
         return out;
     }
-    std::sort(names.begin(), names.end()); // readdir order is arbitrary; the answer must not be
 
     // Merged once after the loop: the merge indexes every package already collected, so a per-file
     // merge is quadratic in the file count. A failure returns no rows (the readers' contract).
@@ -982,20 +1029,36 @@ template <typename Visit>
 
 // ── the file list of one package ────────────────────────────────────────────
 
-/// One installed instance of a package name.
+/// One instance of a package name that has files on disk, in one database.
 struct PackageInstance {
+    HostPackages::Ecosystem ecosystem = HostPackages::Ecosystem::none; ///< the database it came from
     std::string version; ///< dpkg: the Version field; rpm: [epoch:]version-release
     std::string arch;
-    std::vector<std::string> files; ///< absolute paths, in the order the database lists them
+    /// dpkg: the Status state word, which is `installed` or one of unpacked, half-configured,
+    /// triggers-awaited, triggers-pending and half-installed (dpkg -L lists the files of all of them; in
+    /// the last five the package is not fully installed). rpm: `installed`. A package whose files were
+    /// removed (dpkg's config-files) is not an instance.
+    std::string state;
+    /// The paths as the database holds them: raw bytes, not validated as UTF-8 (a path is split on
+    /// newline only, as dpkg splits it, so a CR or an odd byte is kept). A caller that puts them on a
+    /// wire encodes them.
+    std::vector<std::string> files;
 };
 
-/// The answer for one package name. `failure` set means NOTHING was returned (ecosystem none, no
-/// instances). No failure and no instances: the host has a database and the package is not in it (or
-/// there is no dpkg or rpm database at all, ecosystem none).
+/// The answer for one package name. `failure` set means NOTHING was returned (no instances,
+/// `database_found` clear). Otherwise `database_found` says a package database exists (a dpkg roster
+/// holding an installed stanza, or an rpm database holding a package) and `instances` are the name's
+/// instances in it, dpkg's first, empty when the package is not installed: found with no instances is
+/// "not installed", not found is "no package database".
+/// Which limit a `row_cap` failure names: dpkg, `dpkg_status:row_cap` is max_instances or the roster's own
+/// row cap (max_packages) and `dpkg_list:row_cap` is max_files; rpm, `<container>:row_cap` (rpm_sqlite,
+/// rpm_ndb or rpm_bdb) is max_instances (counted across both databases), max_files or the database's own
+/// row cap, one token for all three because the container reader adds the source to the cause the visitor
+/// returns. The remedy is the same, so no finer token exists.
 struct PackageFiles {
-    HostPackages::Ecosystem ecosystem = HostPackages::Ecosystem::none;
+    bool database_found = false;
     std::vector<PackageInstance> instances;
-    std::string failure; ///< "<source>:<cause>"; dpkg_list, dpkg_status, dpkg_updates and the HostPackages sources
+    std::string failure; ///< "<source>:<cause>"; dpkg_list, dpkg_status, dpkg_status_d, dpkg_updates and the HostPackages sources
 };
 
 namespace detail {
@@ -1009,137 +1072,212 @@ struct StatusStamp {
     friend bool operator==(const StatusStamp&, const StatusStamp&) = default;
 };
 
-[[nodiscard]] inline StatusStamp stamp_dpkg_status(const std::string& root) {
+/// What read_dpkg reads, identified: the status file and every status.d entry it would read (the same
+/// listing), by name in sorted order. A list file that changed since the roster was read leaves a journal
+/// record or a different roster identity (see the file comment).
+struct RosterStamp {
+    StatusStamp status;
+    std::vector<std::pair<std::string, Stamp>> status_d;
+    friend bool operator==(const RosterStamp&, const RosterStamp&) = default;
+};
+
+/// Takes the roster stamp, or the failure token of why it cannot be taken: only ENOENT is an absent
+/// file or directory, any other stat error is a failure. An entry that vanishes between the listing and
+/// its stat is left out (the other stamp shows it).
+[[nodiscard]] inline std::expected<RosterStamp, std::string>
+stamp_dpkg_roster(const std::string& root, const Limits& lim, const std::function<bool()>& expired) {
+    RosterStamp out;
     struct stat st {};
-    if (::fstatat(AT_FDCWD, join(root, "var/lib/dpkg/status").c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0)
-        return {};
-    return StatusStamp{true, stamp_from(st)};
+    if (::fstatat(AT_FDCWD, join(root, "var/lib/dpkg/status").c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0)
+        out.status = StatusStamp{true, stamp_from(st)};
+    else if (errno != ENOENT)
+        return std::unexpected(failure_token("dpkg_status", PkgDbCause::unreadable));
+
+    constexpr std::string_view kSource = "dpkg_status_d";
+    const std::string path = join(root, "var/lib/dpkg/status.d");
+    auto dir = yuzu::shared::open_dir_no_follow(path);
+    if (!dir.opened()) {
+        if (dir.err == ENOENT)
+            return out;
+        return std::unexpected(failure_token(kSource, dir_open_cause(path, dir.err)));
+    }
+    PkgDbBudget clock{.expired = expired};
+    std::vector<std::string> names;
+    if (const auto stopped = list_status_d(dir.dir.get(), lim, clock, names))
+        return std::unexpected(failure_token(kSource, *stopped));
+    for (const auto& name : names) {
+        if (auto t = clock.check_time(); !t)
+            return std::unexpected(failure_token(kSource, t.error()));
+        if (::fstatat(dir.dir.fd(), name.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0) {
+            if (errno == ENOENT)
+                continue;
+            return std::unexpected(failure_token(kSource, PkgDbCause::unreadable));
+        }
+        out.status_d.emplace_back(name, stamp_from(st));
+    }
+    return out;
 }
 
-/// "<name>" or "<name>:<arch>" as a caller names a dpkg package.
+/// "<name>" or "<name>:<arch>" as a caller names a dpkg package. Names are compared exactly with the
+/// roster's, with no case folding (dpkg stores them lowercase and the caller passes roster names). The
+/// architecture is present only when the argument has a colon: `pkg:` carries an EMPTY architecture, which
+/// matches only a stanza whose Architecture is empty (in practice no stanza).
 struct DpkgQuery {
     std::string_view name;
-    std::string_view arch; ///< empty: every architecture
-    [[nodiscard]] bool valid() const noexcept {
-        return yuzu::shared::valid_dpkg_package_name(name) &&
-               (arch.empty() || yuzu::shared::valid_dpkg_architecture(arch));
-    }
+    std::optional<std::string_view> arch;
 };
 
 [[nodiscard]] inline DpkgQuery split_dpkg_query(std::string_view arg) noexcept {
     const auto colon = arg.find(':');
-    return colon == std::string_view::npos ? DpkgQuery{arg, {}}
+    return colon == std::string_view::npos ? DpkgQuery{arg, std::nullopt}
                                            : DpkgQuery{arg.substr(0, colon), arg.substr(colon + 1)};
 }
 
-/// The dpkg branch of read_package_files: `status` is the installed-stanza roster read_dpkg returned
-/// for the stamp `before`. See the file comment for the bracket.
-template <typename ReadList>
-[[nodiscard]] inline PackageFiles
-dpkg_package_files(const std::string& root, const DpkgQuery& query, const std::vector<DpkgPackage>& status,
-                   const StatusStamp& before, const Limits& lim, const std::function<bool()>& expired,
-                   ReadList& read_list) {
-    constexpr std::string_view kSource = "dpkg_list";
-    PackageFiles out;
-    out.ecosystem = HostPackages::Ecosystem::dpkg;
-    if (!query.valid())
-        return out; // no installed package has this name: nothing is opened
+/// A package in this dpkg state has files on disk, so `dpkg -L` lists them: every state but config-files
+/// (the package is removed and only configuration remains) and not-installed (which the status parser
+/// never returns).
+[[nodiscard]] inline bool dpkg_state_has_files(std::string_view state) noexcept {
+    return state != "config-files" && state != "not-installed";
+}
 
-    const auto fail = [&out](std::string token) {
-        out.instances.clear();
-        out.ecosystem = HostPackages::Ecosystem::none;
-        out.failure = std::move(token);
-        return out;
-    };
+/// info/format is a number and a newline; this much is more than any real one.
+inline constexpr std::size_t kInfodbFormatCap = 64;
+
+/// Which layout the info directory `info_fd` is in: the `format` file (absent is the legacy layout),
+/// refused with unsupported_format while a `format-new` entry exists (dpkg's marker for a layout upgrade
+/// that has not committed). Read no-follow through the directory descriptor, outside the injected list
+/// reader.
+[[nodiscard]] inline std::expected<yuzu::shared::DpkgInfodbFormat, PkgDbCause> read_infodb_format(int info_fd) {
+    auto format = yuzu::shared::DpkgInfodbFormat::legacy;
+    auto file = yuzu::shared::read_file_no_follow_at(info_fd, "format", kInfodbFormatCap);
+    if (file.ok()) {
+        const auto parsed = yuzu::shared::parse_dpkg_infodb_format(file.data);
+        if (!parsed)
+            return std::unexpected(parsed.error());
+        format = *parsed;
+    } else if (!(file.error == yuzu::shared::ReadError::io && file.err == ENOENT)) {
+        return std::unexpected(cause_of(file.error));
+    }
+    struct stat st {};
+    if (::fstatat(info_fd, "format-new", &st, AT_SYMLINK_NOFOLLOW) == 0)
+        return std::unexpected(PkgDbCause::unsupported_format);
+    if (errno != ENOENT)
+        return std::unexpected(PkgDbCause::unreadable);
+    return format;
+}
+
+/// The dpkg branch of read_package_files: `status` is the roster read_dpkg returned for the roster
+/// stamp `before`; the instances of the queried name are appended to `instances`. Returns the failure
+/// token, empty on success (the caller then discards every instance on a failure). See the file comment
+/// for the bracket.
+template <typename ReadList>
+[[nodiscard]] inline std::string
+dpkg_package_files(const std::string& root, const DpkgQuery& query, const std::vector<DpkgPackage>& status,
+                   const RosterStamp& before, const Limits& lim, const std::function<bool()>& expired,
+                   ReadList& read_list, std::vector<PackageInstance>& instances) {
+    constexpr std::string_view kSource = "dpkg_list";
 
     std::vector<const DpkgPackage*> selected;
     for (const auto& p : status) {
-        if (p.status != "installed" || p.name != query.name || (!query.arch.empty() && p.architecture != query.arch))
+        if (!dpkg_state_has_files(p.status) || p.name != query.name ||
+            (query.arch && p.architecture != *query.arch))
             continue;
         if (selected.size() >= lim.max_instances)
-            return fail(failure_token("dpkg_status", PkgDbCause::row_cap));
+            return failure_token("dpkg_status", PkgDbCause::row_cap);
         selected.push_back(&p);
     }
 
     PkgDbBudget budget{.rows_left = lim.max_packages,
                        .bytes_left = lim.dpkg_max_bytes,
-                       .kept_left = lim.dpkg_max_bytes,
+                       .kept_left = lim.file_list_max_kept_bytes,
                        .max_item_bytes = lim.dpkg_max_bytes,
                        .expired = expired};
     if (auto t = budget.check_time(); !t)
-        return fail(failure_token(kSource, t.error()));
+        return failure_token(kSource, t.error());
 
     if (!selected.empty()) {
-        auto info = yuzu::shared::open_dir_no_follow(join(root, "var/lib/dpkg/info"));
+        const std::string info_path = join(root, "var/lib/dpkg/info");
+        auto info = yuzu::shared::open_dir_no_follow(info_path);
         if (!info.opened())
-            return fail(failure_token(kSource, info.err == ENOENT
-                                                   ? PkgDbCause::unreadable
-                                                   : dir_open_cause(join(root, "var/lib/dpkg/info"), info.err)));
+            return failure_token(kSource, info.err == ENOENT ? PkgDbCause::unreadable
+                                                             : dir_open_cause(info_path, info.err));
+        const auto format = read_infodb_format(info.dir.fd());
+        if (!format)
+            return failure_token(kSource, format.error());
         for (const DpkgPackage* p : selected) {
-            if (!yuzu::shared::valid_dpkg_architecture(p->architecture))
-                return fail(failure_token(kSource, PkgDbCause::corrupt));
-            std::optional<yuzu::shared::FileRead> file;
-            for (const auto& leaf : yuzu::shared::dpkg_list_leaves(p->name, p->architecture)) {
-                const std::uint64_t cap = std::min(lim.dpkg_max_bytes, budget.bytes_left);
-                auto r = read_list(info.dir.fd(), leaf.c_str(), static_cast<std::size_t>(cap));
-                if (r.error == yuzu::shared::ReadError::io && r.err == ENOENT)
-                    continue; // try the next leaf
-                file = std::move(r);
-                break;
-            }
-            if (!file)
-                return fail(failure_token(kSource, PkgDbCause::unreadable)); // installed, no list file
-            if (!file->ok())
-                return fail(failure_token(kSource, cause_of(file->error)));
-            if (auto r = budget.charge_bytes(file->data.size()); !r)
-                return fail(failure_token(kSource, r.error()));
-            auto files = yuzu::shared::parse_dpkg_list(file->data, budget, lim.max_files);
+            // The path is formed from the matched stanza's own text, so it is checked here.
+            const auto leaf = yuzu::shared::dpkg_list_leaf(
+                p->name, p->architecture,
+                p->multi_arch_same && *format == yuzu::shared::DpkgInfodbFormat::multiarch);
+            if (!leaf)
+                return failure_token(kSource, PkgDbCause::corrupt);
+            auto file = read_list(info.dir.fd(), leaf->c_str(), static_cast<std::size_t>(lim.dpkg_max_bytes));
+            if (!file.ok()) // an absent leaf too: the status says the files are on disk
+                return failure_token(kSource, cause_of(file.error));
+            if (auto r = budget.charge_bytes(file.data.size()); !r)
+                return failure_token(kSource, r.error());
+            auto files = yuzu::shared::parse_dpkg_list(file.data, budget, lim.max_files);
             if (!files)
-                return fail(failure_token(kSource, files.error()));
-            out.instances.push_back(PackageInstance{p->version, p->architecture, std::move(*files)});
+                return failure_token(kSource, files.error());
+            instances.push_back(PackageInstance{HostPackages::Ecosystem::dpkg, p->version, p->architecture,
+                                                p->status, std::move(*files)});
         }
     }
 
-    // The closing half of the bracket: a journal record, or a different status identity, means dpkg ran
+    // The closing half of the bracket: a journal record, or a different roster identity, means dpkg ran
     // since the status read and a list above may not belong to it.
     if (auto journal = dpkg_updates_failure(root, lim, budget); !journal.empty())
-        return fail(std::move(journal));
-    if (stamp_dpkg_status(root) != before)
-        return fail(failure_token("dpkg_status", PkgDbCause::changed_during_read));
-    return out;
+        return journal;
+    const auto after = stamp_dpkg_roster(root, lim, expired);
+    if (!after)
+        return after.error();
+    if (after->status != before.status)
+        return failure_token("dpkg_status", PkgDbCause::changed_during_read);
+    if (after->status_d != before.status_d)
+        return failure_token("dpkg_status_d", PkgDbCause::changed_during_read);
+    return {};
 }
 
 } // namespace detail
 
-/// The installed instances of package `name` with their file lists, under `root` ("/" in production).
-/// Detection is read_host_packages's (dpkg first, only when a stanza is installed, then rpm). A name
-/// that is empty or holds '/' or NUL answers no instances and opens nothing. On a dpkg host a name that
-/// is not a dpkg package name (`name` may carry a ":<arch>" suffix there to select one architecture)
-/// also answers no instances and no list file is opened; the status read has already happened by then.
-/// `read_list` reads one dpkg list leaf under the info directory descriptor and is overridable only for
-/// tests (the consistency bracket is exercised by acting between two of its calls).
+/// The instances of package `name` that have files on disk, with their file lists, under `root` ("/" in
+/// production). Unlike read_host_packages this queries BOTH databases: dpkg when a stanza is installed
+/// (every instance of the name, by exact comparison with the roster; `name` may carry a ":<arch>" suffix
+/// there to select one architecture), then the rpm database always, so a stale installed dpkg stanza on
+/// an rpm host hides nothing. `name` is only ever COMPARED with names in the databases (dpkg's roster, the
+/// header's NAME); it forms no path, query or command, so a name that is empty or holds '/' or NUL, or is
+/// in no grammar at all, is just a miss: found, no instances. The dpkg list path is formed from the matched
+/// stanza and checked there (dpkg_list_leaf). Answers: no database found; database found and no instance of
+/// that name; or a named failure (see PackageFiles). `read_list` reads one dpkg list leaf under the info
+/// directory descriptor and is overridable only for tests (the consistency bracket is exercised by acting
+/// between its calls).
 template <typename ReadList = decltype(&yuzu::shared::read_file_no_follow_at)>
 [[nodiscard]] inline PackageFiles
 read_package_files(const std::string& root, std::string_view name, const Limits& lim,
                    const std::function<bool()>& expired, ReadList&& read_list = &yuzu::shared::read_file_no_follow_at) {
     PackageFiles out;
-    if (name.empty() || name.find('/') != std::string_view::npos || name.find('\0') != std::string_view::npos)
-        return out;
+    const auto failed = [](std::string token) { return PackageFiles{.failure = std::move(token)}; };
 
-    const auto before = detail::stamp_dpkg_status(root);
+    const auto before = detail::stamp_dpkg_roster(root, lim, expired);
+    if (!before)
+        return failed(before.error());
     auto dpkg = detail::read_dpkg(root, lim, expired);
-    if (!dpkg.failure.empty()) {
-        out.failure = std::move(dpkg.failure);
-        return out;
+    if (!dpkg.failure.empty())
+        return failed(std::move(dpkg.failure));
+    if (detail::any_installed(dpkg.packages)) {
+        out.database_found = true;
+        if (auto failure = detail::dpkg_package_files(root, detail::split_dpkg_query(name), dpkg.packages,
+                                                      *before, lim, expired, read_list, out.instances);
+            !failure.empty())
+            return failed(std::move(failure));
     }
-    if (detail::any_installed(dpkg.packages))
-        return detail::dpkg_package_files(root, detail::split_dpkg_query(name), dpkg.packages, before, lim,
-                                          expired, read_list);
 
-    // rpm names may carry any character but '/' and NUL, ':' included, so the name is compared whole.
-    std::vector<PackageInstance> instances;
+    // rpm names may carry any character, ':' included, so the name is compared whole. The file-list kept
+    // bound replaces the roster one for this read.
+    Limits rpm_lim = lim;
+    rpm_lim.rpm_max_kept_bytes = lim.file_list_max_kept_bytes;
     const auto rpm = detail::read_rpm_host(
-        root, lim, expired,
+        root, rpm_lim, expired,
         [&](std::span<const std::uint8_t> blob, PkgDbBudget& budget) -> yuzu::shared::PkgDbVoid {
             auto header = yuzu::shared::RpmHeader::parse(blob);
             if (!header)
@@ -1147,9 +1285,15 @@ read_package_files(const std::string& root, std::string_view name, const Limits&
             const auto n = header->text(yuzu::shared::rpm_tag::kName);
             if (!n)
                 return std::unexpected(n.error());
-            if (!*n || **n != name)
+            // A header with no NAME, or an empty one, is a damaged record, as in rpm_package_from_header:
+            // it is never "some other package".
+            if (!*n || (*n)->empty())
+                return std::unexpected(PkgDbCause::corrupt);
+            // A header that does not name the package is parsed and its NAME read; its file tags are not
+            // decoded.
+            if (**n != name)
                 return {};
-            if (instances.size() >= lim.max_instances)
+            if (out.instances.size() >= lim.max_instances)
                 return std::unexpected(PkgDbCause::row_cap);
             auto pkg = yuzu::shared::rpm_package_from_header(*header, budget);
             if (!pkg)
@@ -1159,15 +1303,14 @@ read_package_files(const std::string& root, std::string_view name, const Limits&
                 return std::unexpected(files.error());
             std::string version = pkg->epoch ? std::to_string(*pkg->epoch) + ":" : std::string{};
             version += pkg->version + "-" + pkg->release;
-            instances.push_back(PackageInstance{std::move(version), std::move(pkg->arch), std::move(*files)});
+            out.instances.push_back(PackageInstance{HostPackages::Ecosystem::rpm, std::move(version),
+                                                    std::move(pkg->arch), "installed", std::move(*files)});
             return {};
         });
     if (!rpm.failure.empty())
-        out.failure = rpm.failure;
-    else if (rpm.has_packages) {
-        out.ecosystem = HostPackages::Ecosystem::rpm;
-        out.instances = std::move(instances);
-    }
+        return failed(rpm.failure);
+    if (rpm.has_packages)
+        out.database_found = true;
     return out;
 }
 

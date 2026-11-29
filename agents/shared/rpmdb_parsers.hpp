@@ -374,8 +374,9 @@ rpm_package_from_header(const RpmHeader& h, PkgDbBudget& budget) {
 /// unequal BASENAMES and DIRINDEXES counts, an index past DIRNAMES or a string with no NUL in the data
 /// is corrupt. Order: the three COUNTS are judged first (more than `max_files` files, or directories, is
 /// row_cap) so no container is sized and no string walked on a count the caller refuses; each path is
-/// charged to `budget.charge_kept` BEFORE it is copied (byte_cap), and the clock is polled every 1,024
-/// entries. A failure yields no partial list. The legacy OLDFILENAMES tag (rpm before 4.0) is not read:
+/// charged to `budget.charge_kept` BEFORE it is copied (byte_cap), as its length plus sizeof(std::string)
+/// (the string object each path becomes, so a header of many empty paths cannot hold a large vector
+/// under a small budget), and the clock is polled every 1,024 entries. A failure yields no partial list. The legacy OLDFILENAMES tag (rpm before 4.0) is not read:
 /// such a header reads as an empty list.
 [[nodiscard]] inline std::expected<std::vector<std::string>, PkgDbCause>
 rpm_file_list_from_header(const RpmHeader& h, PkgDbBudget& budget, std::size_t max_files) {
@@ -415,7 +416,7 @@ rpm_file_list_from_header(const RpmHeader& h, PkgDbBudget& budget, std::size_t m
         auto base = (*bn)->next();
         if (!base)
             return std::unexpected(base.error());
-        if (auto c = budget.charge_kept(dirs[idx].size() + base->size()); !c)
+        if (auto c = budget.charge_kept(sizeof(std::string) + dirs[idx].size() + base->size()); !c)
             return std::unexpected(c.error());
         std::string path;
         path.reserve(dirs[idx].size() + base->size());

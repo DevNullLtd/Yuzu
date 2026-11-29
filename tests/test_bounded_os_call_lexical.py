@@ -14,7 +14,10 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
       cut read, its return on a refused session listing, and the tool budget's deadline, settlement
       and end-of-run status on the per-account tools; the status device_identity and network_config
       forward; and the cause filesystem_posture puts on its VSS marks;
-  (e) no `.detach(`: a thread detached by plugin code can outlive the plugin.
+  (e) no `.detach(`: a thread detached by plugin code can outlive the plugin;
+  (f) no spelling of `read_package_files` (agents/core/include/yuzu/agent/pkgdb_read.hpp): that
+      reader has no wall-clock bound of its own, so a plugin reaches it only through the bounded
+      agent-core function that wraps it.
 
 Stated limits: a wrapper whose name does not start with `bounded_call` is not seen, nor is a call
 with explicit template arguments (`bounded_call_ex<F>(`); (a) matches the listed spellings only;
@@ -109,6 +112,7 @@ WIRED = (
 SITE = re.compile(r"\bbounded_call\w*\s*\(")
 BANNED_CALL = re.compile(r"\b(" + "|".join(BANNED) + r")\s*\(")
 DETACH = re.compile(r"\.\s*detach\s*\(")
+UNBOUNDED_PKGDB = re.compile(r"\bread_package_files\b")
 INCLUDE = re.compile(r"^[ \t]*#[ \t]*include\b", re.M)
 DRIVER = re.compile(r'[ \t]*[<"][^<>"\n]*\bbounded_single_flight\.hpp[>"]')
 TOKEN = re.compile(
@@ -153,6 +157,9 @@ def scan(name, raw, seam):
         found.append(f"{name}: names {m[1]}, a seam for test binaries")
     if DETACH.search(code):
         found.append(f"{name}: detaches a thread, which can outlive the plugin (ADR-3008)")
+    if UNBOUNDED_PKGDB.search(code):
+        found.append(f"{name}: names read_package_files, which has no wall-clock bound: reach it "
+                     "through a bounded agent-core function (ADR-3008)")
     return tuple(found), len(SITE.findall(code))
 
 
@@ -213,6 +220,8 @@ class BoundedOsCall(unittest.TestCase):
             (new, "auto r = read_vss_snapshots_for_test(d, f);", "seam for test binaries"),
             (new, "auto r = read_proc_snapshot_bounded_for_test(p, d, f);", "seam for test binaries"),
             (new, "void f(std::thread t) { t.detach(); }", "detaches a thread"),
+            (new, "auto r = yuzu::agent::pkgdb::read_package_files(root, n, lim, {});",
+             "names read_package_files"),
             (new, "void f() { WTSEnumerateSessions(0); }", "calls WTSEnumerateSessions"),
             (new, "void f() { ::WTSEnumerateSessionsExW(0); }", "calls WTSEnumerateSessionsExW"),
             (new, "void f() { WTSQuerySessionInformationA(0); }",
@@ -270,7 +279,9 @@ class BoundedOsCall(unittest.TestCase):
                 'auto s = "bounded_call(\\" NetShareEnum(";\n'
                 'auto r = R"x(bounded_call(")x";\n// #include <bounded_single_flight.hpp>\n'
                 'auto t = "#include <bounded_single_flight.hpp>";\n'
-                'void f() { dism_bounded_call(); }\n')
+                'void f() { dism_bounded_call(); }\n'
+                '// read_package_files(r, n, l, e)\nauto u = "read_package_files(";\n'
+                'void g() { read_package_files_bounded(); }\n')
         self.assertEqual(self.run_gate(edits={"shares/src/planted.cpp": text}), [])
 
 

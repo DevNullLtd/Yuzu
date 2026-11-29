@@ -53,7 +53,10 @@ inline std::string cfdate_to_unix_epoch_string(CFDateRef date) {
     return std::to_string(static_cast<long long>(unix_secs));
 }
 
-// An optional string value: empty when absent, of another type, or longer than `max_bytes`.
+// An optional string value: empty when absent, of another type, or longer than `max_bytes`. A value that
+// holds a NUL is kept up to the NUL, not refused (the buffer is cut to the C string's length). Receipts
+// are written by the system installer under a root-owned directory and a NUL in an identifier or prefix
+// is not a shape it produces; refusing one would need a different CoreFoundation call.
 inline std::string optional_string(CFDictionaryRef dict, CFStringRef key, std::size_t max_bytes) {
     const auto v = static_cast<CFStringRef>(CFDictionaryGetValue(dict, key)); // Get Rule: borrowed
     if (!v || CFGetTypeID(v) != CFStringGetTypeID())

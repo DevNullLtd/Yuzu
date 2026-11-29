@@ -207,37 +207,59 @@ worker. Where a path is not covered, the entry says so.
 ### File-list reads (`read_package_files`, `yuzu/agent/pkgdb_read.hpp`)
 
 `read_package_files` runs on the caller's thread (it has no bounded wrapper in this change; the consumer binds
-it under ADR-3008) and reuses every handle above for its status read, its rpm walk and its updates listing. What
-it adds is below. Every handle is created and closed inside the one call.
+it under ADR-3008) and reuses every handle above for its status read, its rpm walk and its updates listing. It
+queries both databases: dpkg when a stanza is installed, then the rpm database always (three failed directory
+opens on a host with none). What it adds is below. Every handle is created and closed inside the one call.
 
 #### dpkg info directory (`var/lib/dpkg/info`)
-- **Site:** `dpkg_package_files`, the `info` local; opened only when at least one installed stanza names the
-  package.
+- **Site:** `dpkg_package_files`, the `info` local; opened only when at least one stanza in a state that has files
+  on disk names the package.
 - **Allocated by:** `open_dir_no_follow` and `finish_dir_open` (`posix_secure_read.hpp`, `fdopendir`).
 - **Owner type:** `ScopedDir` (`info.dir`), move-only.
-- **Release point:** function exit, on every `return fail(...)` and on the normal return.
-- **Transfer:** borrowed. `info.dir.fd()` is the base of each list-file open, for that call only. The directory
-  is never listed: it is opened and used as an `openat` base, nothing more.
+- **Release point:** function exit, on every early return and on the normal return.
+- **Transfer:** borrowed. `info.dir.fd()` is the base of the `format` read, the `format-new` stat and each
+  list-file open, for that call only. The directory is never listed: it is opened and used as an `openat` base,
+  nothing more.
 - **Failure cleanup:** RAII. ENOENT is `dpkg_list:unreadable`; a link or any other open error maps through
   `dir_open_cause`.
 - **Not covered / limitation:** the path open applies `O_NOFOLLOW` to the leaf only (ancestors are followed), as
   for `status.d`; the open has no deadline of its own.
 
+#### dpkg info format (`info/format`, `info/format-new`)
+- **Site:** `read_infodb_format`, once per call, after the info directory is opened and before the first list.
+- **Allocated by:** `openat_retry` inside `read_file_no_follow_at`, relative to the info descriptor, the same
+  flags as a list file; the regular-file check is an fstat on the descriptor. The `format-new` check is one
+  `fstatat(AT_SYMLINK_NOFOLLOW)` on the info descriptor.
+- **Owner type:** the `ScopedFile` inside the read; only bytes leave it, as the `std::string` in `FileRead`,
+  capped at 64 bytes (`kInfodbFormatCap`). The fstat opens nothing and owns nothing. Not charged to the list
+  budget (a fixed 64-byte cap).
+- **Release point / transfer:** the read's return; `file.data` is lent to `parse_dpkg_infodb_format` as a
+  `string_view` and only the two-valued result is kept.
+- **Failure cleanup:** an absent `format` is the legacy layout; a number other than 0 or 1, or any `format-new`
+  entry, is `dpkg_list:unsupported_format`; text that is not a number is `corrupt`; a link, a non-regular file,
+  a file over the cap or any other read or stat error maps through `cause_of` (`unreadable` for the rest).
+  Any failure clears every instance.
+- **Not covered / limitation:** none.
+
 #### dpkg list file (`info/<package>[:<arch>].list`)
 - **Site:** `dpkg_package_files`, one read per selected package, through the injectable `read_list` (default
-  `read_file_no_follow_at`, `posix_secure_read.hpp`), trying each leaf of `dpkg_list_leaves` in order.
+  `read_file_no_follow_at`, `posix_secure_read.hpp`), of the ONE leaf `dpkg_list_leaf` forms (the arch-qualified
+  name only for a Multi-Arch: same package in a format-1 info database, else the bare name; no second try).
 - **Allocated by:** `openat_retry` inside `read_file_no_follow_at`, relative to the info descriptor, flags
   `O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_NOCTTY|O_CLOEXEC` (`kFileFlags`); the regular-file check is an fstat on the
   descriptor.
 - **Owner type:** the `ScopedFile` inside the read (`read_open_fd`). The descriptor is closed INSIDE the read; only
-  bytes leave it, as the `std::string` in `FileRead`, capped at the smaller of `dpkg_max_bytes` and the list
-  budget's bytes left.
+  bytes leave it, as the `std::string` in `FileRead`, capped at `dpkg_max_bytes` per file and then charged to the
+  list budget's bytes (one file over the cap is `oversized`; files that each fit but sum over the budget are
+  `byte_cap`).
 - **Release point:** the read's return.
-- **Transfer:** `file->data` is lent to `parse_dpkg_list` as a `string_view`; every kept line is charged to the
-  list budget (`charge_kept`) and then copied. The `FileRead` dies at the end of the loop iteration.
-- **Failure cleanup:** an absent leaf tries the next leaf; no leaf for an installed package is
-  `dpkg_list:unreadable`; a link is `symlink_refused`, a non-regular file `not_regular`, a file over the cap
-  `oversized`, a refused byte charge `byte_cap`. Any failure clears every instance.
+- **Transfer:** `file.data` is lent to `parse_dpkg_list` as a `string_view`; every kept line is charged to the
+  list budget (`charge_kept`: its length plus `sizeof(std::string)`) and then copied. The `FileRead` dies at the
+  end of the loop iteration.
+- **Failure cleanup:** a missing leaf for a selected package is `dpkg_list:unreadable`; a leaf that cannot be
+  formed (a name holding '/' or NUL, or an architecture that is not a plain word when it is part of the leaf) is
+  `corrupt` and nothing is opened; a link is `symlink_refused`, a non-regular file `not_regular`, a file over the
+  cap `oversized`, a refused byte charge `byte_cap`. Any failure clears every instance.
 - **Not covered / limitation:** none beyond the info-directory entry.
 
 #### dpkg update journal, second listing
@@ -247,19 +269,25 @@ it adds is below. Every handle is created and closed inside the one call.
 - **Failure cleanup:** a journal record is `dpkg_updates:locked`, a failed listing is named, and either clears every
   instance. The deadline is polled per entry on the list-phase budget below.
 
-#### dpkg status identity stamp
-- **Site:** `stamp_dpkg_status`, taken in `read_package_files` before the status read and again at the end of
+#### dpkg roster identity stamp
+- **Site:** `stamp_dpkg_roster`, taken in `read_package_files` before the status read and again at the end of
   `dpkg_package_files`.
-- **Allocated by:** one `fstatat(AT_FDCWD, ..., AT_SYMLINK_NOFOLLOW)`. It opens nothing and owns nothing; the
-  `StatusStamp` is a plain value copied by the caller.
-- **Failure cleanup:** a different stamp is `dpkg_status:changed_during_read`; an absent file is a valid stamp (a
-  `status.d`-only tree).
+- **Allocated by:** one `fstatat(AT_FDCWD, ..., AT_SYMLINK_NOFOLLOW)` for the status file, then (when
+  `var/lib/dpkg/status.d` exists) ONE directory handle (`open_dir_no_follow`) listed through `list_status_d`, the
+  same capped, deadline-polled walk `read_dpkg_status_d` uses (names only, sorted, at most `max_packages`), and one
+  `fstatat(AT_SYMLINK_NOFOLLOW)` per name on that handle. No file inside status.d is opened.
+- **Owner type:** the `ScopedDir` for the directory (closed on return) and a `RosterStamp` value: a `StatusStamp`
+  plus a vector of (name, `Stamp`), copied by the caller; the names are bounded by `max_packages`.
+- **Failure cleanup:** only ENOENT is an absent file or directory (a valid stamp: a `status.d`-only tree has no
+  status file); any other stat error is `dpkg_status:unreadable` or the mapped `dpkg_status_d` cause. A different
+  status stamp is `dpkg_status:changed_during_read`, a different status.d part `dpkg_status_d:changed_during_read`.
 
 #### List-phase budget (a second `PkgDbBudget`)
 - **Site:** the `budget` local in `dpkg_package_files`. The status read's own budget lives inside `read_dpkg` and is
   gone before the list phase, so one `read_package_files` call reads at most twice `dpkg_max_bytes` of dpkg text:
   the status text under the first and the list text under the second. This is deliberate (`read_dpkg` is shared
-  unchanged with the `installed_apps` path); the `Limits::dpkg_max_bytes` comment says so.
+  unchanged with the `installed_apps` path); the `Limits::dpkg_max_bytes` comment says so. The kept bound of the
+  list text is `Limits::file_list_max_kept_bytes` (32 MiB), the same figure the rpm read of this function takes.
 - **Owner type:** a local value (counters plus the `expired` closure).
 - **Release point:** function exit. **Transfer:** by `PkgDbBudget&` to `parse_dpkg_list` and
   `dpkg_updates_failure`; never copied.
@@ -277,12 +305,15 @@ it adds is below. Every handle is created and closed inside the one call.
 
 #### File-list results (`PackageFiles`, `PackageInstance`)
 - **Site:** `read_package_files` and `PackageFiles` in `yuzu/agent/pkgdb_read.hpp`.
-- **Owner type:** `std::vector<PackageInstance>`, each holding owning `std::string` version and arch and a
-  `std::vector<std::string>` of paths.
-- **Bound:** at most `max_instances` (64) instances and `max_files` (100,000) paths per instance. rpm text kept is
-  under the rpm kept-text budget of the database read, dpkg list text under the list-phase budget above.
+- **Owner type:** `std::vector<PackageInstance>`, each holding its ecosystem tag, owning `std::string` version,
+  arch and state, and a `std::vector<std::string>` of paths (the database's raw bytes, not validated as UTF-8).
+- **Bound:** at most `max_instances` (64) instances across both databases and `max_files` (100,000) paths per
+  instance. Kept text is under `Limits::file_list_max_kept_bytes` (32 MiB), in total per database read, in
+  either ecosystem: each path is charged its length plus `sizeof(std::string)` before it is copied. The rpm read
+  of this function passes `read_rpm_host` a `Limits` copy carrying that figure as `rpm_max_kept_bytes`;
+  `read_host_packages` keeps 8 MiB.
 - **Release point / transfer:** moved to the caller; no consumer is wired in this change.
-- **Failure cleanup:** any failure returns no instances and no ecosystem.
+- **Failure cleanup:** any failure, in either database, returns no instances and `database_found` clear.
 
 ## Test code
 
