@@ -7,20 +7,27 @@
  * WHY: plugins call yuzu::shared::bounded_call / bounded_call_ex (agents/shared/bounded_wait.hpp),
  * whose helper thread can still be returning through plugin code (after its condition_variable
  * notify_all()) when the test that loaded the plugin finishes. ~PluginHandle then dlcloses the DSO;
- * on a loader that unmaps at the last dlclose (glibc, for ioc, disk_space, procfetch, processes,
- * windows_updates, power_health, printing, process_introspect) the straggler faults in unmapped
- * text, an intermittent SIGSEGV that only shows under load.
+ * glibc keeps only the FIRST object that adds a unique symbol mapped, so the rest unmap at their
+ * last dlclose (seen in the #7872 diagnosis: ioc, disk_space, procfetch, processes,
+ * windows_updates, power_health, process_introspect) and a straggler faults in unmapped text, an
+ * intermittent SIGSEGV that only shows under load. dyld unmaps at the last dlclose too.
  *
  * Call pin_loaded_plugin(handle) once, right after a successful PluginHandle::load, in any test that
- * loads a plugin that runs bounded helpers. The pin is deliberately never released.
+ * loads a plugin that runs bounded helpers (also pinned, defensively: printing, http_client,
+ * installed_apps, certificates and windows_optional_features). The pin is deliberately never
+ * released: a pinned plugin's statics survive across test cases, as they do in production.
  *
- * TEST-ONLY. It does not change what the agent does in production; a product-side self-pin (the
- * plugin pinning itself at init, as file_search does) is tracked separately.
+ * TEST-ONLY, by owner decision. The race stays open in the product (agent shutdown with a helper
+ * still in plugin code); its fix, a product-side self-pin as file_search does at init, is #8983.
+ * A green agent shard C with these pins is therefore NOT evidence that the product race is fixed.
+ * Remove these pins (and this header) once #8983 lands, so its regression test is not masked.
  *
  * Platform notes: POSIX re-opens the already-loaded image with RTLD_NOLOAD | RTLD_NODELETE and
- * never dlcloses the returned handle (the retained reference plus NODELETE is the pin). Windows
- * uses GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN). The Windows branch is unverified: it has
- * been checked by reading only, not compiled or run.
+ * never dlcloses the returned handle (the retained reference plus NODELETE is the pin). Windows pins
+ * the module that contains the plugin's descriptor (GetModuleHandleExW with
+ * GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN), so no path string is
+ * converted. The Windows branch is unverified: it has been checked by reading only, not compiled or
+ * run.
  */
 
 #include <catch2/catch_test_macros.hpp>
@@ -63,7 +70,19 @@ namespace yuzu::test {
 
 /// Pin the plugin behind `handle`; FAIL the current test if the pin fails.
 inline void pin_loaded_plugin(const yuzu::agent::PluginHandle& handle) {
-    if (!pin_plugin_by_path(handle.path()))
+#if defined(_WIN32)
+    // The descriptor is a static inside the plugin DLL, so its address names that module exactly:
+    // no path round trip through the ANSI code page, no separator question. With FROM_ADDRESS the
+    // "name" argument is an address, never read as a string.
+    HMODULE mod = nullptr;
+    const bool pinned =
+        handle.descriptor() != nullptr &&
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                           reinterpret_cast<LPCWSTR>(handle.descriptor()), &mod) != 0;
+#else
+    const bool pinned = pin_plugin_by_path(handle.path());
+#endif
+    if (!pinned)
         FAIL("could not pin plugin '" << std::string{handle.path()} << "' (#7872)");
 }
 
