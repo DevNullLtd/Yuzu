@@ -21,15 +21,13 @@
  * system_hardening, emits a name only through its allowlist (trace::listed_name).
  *
  * WHO SEES EVERY SESSION. The query answers with the sessions the calling token may query, and
- * says nothing when it hides some. Measured on one reference host (Windows 11, 2026-11-28): the
- * LocalSystem account and an elevated administrator each read all 32 sessions; a virtual service
- * account in Performance Log Users, Event Log Readers and Performance Monitor Users read 25 of
- * them (7 missing, 0 extra); a virtual account with no group read none, return code 0.
- * Microsoft's documented query class (Performance Log Users and the service principals) is
- * therefore not sufficient on that host. `caller_unrestricted` is true only for LocalSystem or an
- * enabled BUILTIN\Administrators SID, the identities measured as complete; a read by any other
- * token is a subset of unknown size. LocalService and NetworkService are unmeasured and read as
- * restricted.
+ * says nothing when it hides some. `caller_unrestricted` is true only for LocalSystem or an
+ * enabled BUILTIN\Administrators SID, the identities measured as complete. Microsoft's documented
+ * query class (Performance Log Users and the service principals) is deliberately not in that
+ * rule: a virtual service account in Performance Log Users (with Event Log Readers and
+ * Performance Monitor Users) read a strict subset, and an account in no group read none, return
+ * code 0. LocalService and NetworkService are unmeasured and read as restricted. The counts are
+ * in the system_hardening README, "Privileges and prerequisites".
  */
 
 #include <chrono>

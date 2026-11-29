@@ -30,14 +30,15 @@
  * elsewhere and is itself only Proposed. This is capability-gap reasoning,
  * not evidenced demand.
  *
- * This TU is portable except for its single dispatch #if; all three
- * descriptor legs are declared unconditionally so the capability-matrix
- * generator (#2204) sees a stable shape on every host.
+ * This TU is portable except for its two dispatch #if blocks (the trace_sessions branch and
+ * the posture legs); all three descriptor legs are declared unconditionally so the
+ * capability-matrix generator (#2204) sees a stable shape on every host.
  */
 
 #include <yuzu/plugin.hpp>
 
 #include "system_hardening_legs.hpp"
+#include "system_hardening_trace_parsers.hpp"
 
 #include <yuzu/string_utils.hpp>
 
@@ -138,7 +139,12 @@ public:
 #if defined(_WIN32)
                 return yuzu::system_hardening::collect_trace_sessions_win(ctx);
 #else
-                return yuzu::system_hardening::report_trace_sessions_unsupported(ctx);
+                // Linux and macOS have no ETW: one `unsupported` row, never a failure.
+                ctx.write_output(std::string{yuzu::system_hardening::trace::kUnsupportedRow});
+                ctx.set_result_status(YUZU_RESULT_STATUS_UNAVAILABLE,
+                                      YUZU_RESULT_COMPLETENESS_UNKNOWN,
+                                      "trace_sessions:windows_only");
+                return 0;
 #endif
             }
             if (action != "posture") {

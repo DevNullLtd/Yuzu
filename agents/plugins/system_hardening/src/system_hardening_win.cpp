@@ -59,17 +59,6 @@
  * bounded read_etw_sessions (QueryAllTracesW has no deadline of its own); the allowlist, the
  * row grammar and the status are the pure system_hardening_trace_parsers.hpp. This TU includes
  * no <evntrace.h>.
- *
- * REFERENCE-HOST PROBE (native Windows 11, 2026-11-28, three runs each, identical every run; the
- * transcript is in the PR body). Session counts by identity: LocalSystem 32 (all five allowlisted
- * built-ins that run there, 9 with the secure-mode bit 0x80); an elevated administrator 32, the
- * same names as LocalSystem in three back-to-back runs; a virtual service account in Performance
- * Log Users, Event Log Readers and Performance Monitor Users 25 (7 missing, 0 extra; 1 of the 5
- * allowlisted names, 3 secure-mode); a virtual account with no group 0 sessions, return code 0.
- * The kernel limit (TraceMaxLoggersQuery) was 128 under every identity; return code 0 at 64, 128
- * and 256 entries; worst healthy call 35.15 ms. With a 4-entry array the call answered 234 with
- * the true total and four entries filled. The only spelling correction is `Eventlog-Security`.
- * NT Kernel Logger and GlobalLogger were not running there (unmeasured spelling).
  */
 
 #if defined(_WIN32)
