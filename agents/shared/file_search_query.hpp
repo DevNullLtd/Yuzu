@@ -216,6 +216,10 @@ inline constexpr std::size_t kMaxProductFilterBytes = 128;
 
 enum class VersionOp { eq, ge, le, gt, lt };
 
+/// The one spelling of each operator, two-character ones first so a prefix scan reads ">=" before ">".
+inline constexpr std::array<std::pair<std::string_view, VersionOp>, 5> kVersionOps{
+    {{">=", VersionOp::ge}, {"<=", VersionOp::le}, {"=", VersionOp::eq}, {">", VersionOp::gt}, {"<", VersionOp::lt}}};
+
 struct VersionFilter {
     VersionOp op{VersionOp::eq};
     std::vector<std::uint32_t> components; // 1 to kMaxVersionFilterComponents
@@ -226,12 +230,10 @@ struct VersionFilter {
         if (text.empty() || text.size() > kMaxVersionFilterBytes)
             return std::nullopt;
         VersionFilter f;
-        for (const auto& [spelling, op] : {std::pair{">=", VersionOp::ge}, std::pair{"<=", VersionOp::le},
-                                           std::pair{"=", VersionOp::eq}, std::pair{">", VersionOp::gt},
-                                           std::pair{"<", VersionOp::lt}})
+        for (const auto& [spelling, op] : kVersionOps)
             if (text.starts_with(spelling)) {
                 f.op = op;
-                text.remove_prefix(std::string_view{spelling}.size());
+                text.remove_prefix(spelling.size());
                 break;
             }
         for (std::size_t at = 0; at <= text.size();) {
@@ -285,23 +287,9 @@ struct VersionFilter {
     /// The one spelling of the filter (the operator always explicit): what the query hash binds.
     [[nodiscard]] std::string canonical() const {
         std::string out;
-        switch (op) {
-        case VersionOp::eq:
-            out = "=";
-            break;
-        case VersionOp::ge:
-            out = ">=";
-            break;
-        case VersionOp::le:
-            out = "<=";
-            break;
-        case VersionOp::gt:
-            out = ">";
-            break;
-        case VersionOp::lt:
-            out = "<";
-            break;
-        }
+        for (const auto& [spelling, o] : kVersionOps)
+            if (o == op)
+                out = spelling;
         for (std::size_t i = 0; i < components.size(); ++i) {
             if (i != 0)
                 out += '.';

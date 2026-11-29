@@ -37,6 +37,9 @@
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#endif
 #endif
 
 namespace yuzu::agent {
@@ -58,12 +61,15 @@ constexpr std::size_t kMaxComponents = 128;
     return f;
 }
 
-/// What the worker thread sets up before it opens anything, and keeps for the whole read. Linux has nothing
-/// to hold here: its capability is raised around the opens only (open_posix).
+/// What the worker thread sets up before it opens anything, and keeps for the whole read. Linux's idle I/O
+/// class dies with the thread; its capability is not held here, it is raised around the opens only (open_posix).
 class ReaderEnvironment {
 public:
     ReaderEnvironment() noexcept {
-#if defined(__APPLE__)
+#if defined(__linux__)
+        // IOPRIO_WHO_PROCESS with who 0 is the calling thread; class IDLE (3) in the class bits.
+        (void)::syscall(SYS_ioprio_set, 1, 0, 3 << 13);
+#elif defined(__APPLE__)
         (void)::setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD, IOPOL_THROTTLE);
 #elif defined(_WIN32)
         background_ = ::SetThreadPriority(::GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) != 0;
@@ -207,12 +213,10 @@ struct Opened {
     const yuzu::shared::binary_header::Source src{
         [fd, until](std::uint64_t offset, std::size_t len) { return pread_range(fd, until, offset, len); },
         static_cast<std::uint64_t>(before.st_size)};
-    bv::BinaryVersionFacts facts = bv::extract_binary_version(src);
-
-    struct stat after {};
-    if (::fstat(fd, &after) != 0 || !same_stamp(before, after))
-        return outcome_only(bv::Outcome::changed); // a torn read declares nothing (#8264)
-    return facts;
+    return bv::extract_if_unchanged(src, [fd, &before] {
+        struct stat after {};
+        return ::fstat(fd, &after) == 0 && same_stamp(before, after);
+    });
 }
 
 #else
@@ -372,12 +376,7 @@ struct Stamp {
     const yuzu::shared::binary_header::Source src{
         [file, until](std::uint64_t offset, std::size_t len) { return read_range(file, until, offset, len); },
         before->size};
-    bv::BinaryVersionFacts facts = bv::extract_binary_version(src);
-
-    const auto after = stamp_of(file);
-    if (!after || !(*after == *before))
-        return outcome_only(bv::Outcome::changed); // a torn read declares nothing (#8264)
-    return facts;
+    return bv::extract_if_unchanged(src, [file, &before] { return stamp_of(file) == before; });
 }
 
 #endif

@@ -44,8 +44,8 @@ inline constexpr std::size_t kMaxVersionComponents = 5;
 /// A product name over this is not kept (it can equal no product filter, which is at most 128 bytes).
 inline constexpr std::size_t kMaxProductNameBytes = 256;
 
-/// How one read of one file ended. The adapter produces ok, not_binary, unreadable, limit_exceeded and
-/// malformed; the rest are the opener's (binary_version_read.cpp).
+/// How one read of one file ended. The adapter produces ok, not_binary, unreadable, limit_exceeded, malformed
+/// and (extract_if_unchanged) changed; the rest are the opener's (binary_version_read.cpp).
 enum class Outcome {
     ok,
     not_binary,
@@ -163,8 +163,9 @@ enum class Kind { pe, elf, macho, other };
     const auto be = static_cast<std::uint32_t>(
         (static_cast<unsigned char>(magic[0]) << 24) | (static_cast<unsigned char>(magic[1]) << 16) |
         (static_cast<unsigned char>(magic[2]) << 8) | static_cast<unsigned char>(magic[3]));
-    // MH_MAGIC, MH_MAGIC_64, MH_CIGAM, MH_CIGAM_64, FAT_MAGIC, FAT_MAGIC_64
-    for (const std::uint32_t m : {0xFEEDFACEu, 0xFEEDFACFu, 0xCEFAEDFEu, 0xCFFAEDFEu, 0xCAFEBABEu, 0xCAFEBABFu})
+    namespace md = bh::macho_detail;
+    for (const std::uint32_t m : {md::kMhMagic, md::kMhMagic64, md::kMhCigam, md::kMhCigam64, md::kFatMagic,
+                                  md::kFatMagic64})
         if (be == m)
             return Kind::macho;
     return Kind::other;
@@ -265,6 +266,23 @@ inline void from_elf(const bh::ElfInfo& elf, BinaryVersionFacts& out) {
             out = BinaryVersionFacts{.outcome = out.outcome}; // nothing declared is kept from a failed parse
     } catch (...) {
         out = BinaryVersionFacts{.outcome = Outcome::unreadable};
+    }
+    return out;
+}
+
+/// extract_binary_version, then ONE question to the caller: was the file unchanged while it was read? False
+/// discards everything and answers `changed` (a torn read declares nothing, #8264); a throw from the question
+/// answers `unreadable`. The question is asked whatever the parse said, so a file rewritten under a failing
+/// parse is `changed`, not `malformed`. The caller's predicate is the OS leg's second look at the file's stamp.
+template <class Unchanged>
+[[nodiscard]] BinaryVersionFacts extract_if_unchanged(const bh::Source& src, Unchanged&& unchanged,
+                                                      const bh::ReadBudget& budget = {}) {
+    BinaryVersionFacts out = extract_binary_version(src, budget);
+    try {
+        if (!unchanged())
+            return BinaryVersionFacts{.outcome = Outcome::changed};
+    } catch (...) {
+        return BinaryVersionFacts{.outcome = Outcome::unreadable};
     }
     return out;
 }

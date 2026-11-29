@@ -19,9 +19,9 @@
  * not_binary, is never a file that declares nothing.
  *
  * THE WORKER'S THREAD ENVIRONMENT. The worker is a NEW thread and has none of the search worker's per-thread
- * state, so it sets its own for the life of the read: Linux, CAP_DAC_READ_SEARCH raised around the opens ONLY
- * (the search worker drops the effective bit and a thread it starts inherits the dropped set) and dropped
- * before a byte is read or parsed; macOS, dataless materialisation off and the throttled disk class; Windows,
+ * state, so it sets its own for the life of the read: Linux, the idle I/O class and CAP_DAC_READ_SEARCH raised
+ * around the opens ONLY (the search worker drops the effective bit and a thread it starts inherits the dropped
+ * set) and dropped before a byte is read or parsed; macOS, dataless materialisation off and the throttled disk class; Windows,
  * hard-error dialogs off, background mode and the exposed cloud-files view (without which the worker's handles
  * hide the recall and offline bits it must refuse on).
  *

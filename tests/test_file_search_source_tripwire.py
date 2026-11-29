@@ -51,7 +51,8 @@ prefix, so the plugin's own `write_output(` and `read_file_extents(` do not coun
     for the forbidden list: it opens and reads by design) still holds the capability raise, the populated-cloud
     directory policy, the exposed cloud-files view and the dataless guard: the worker is a new thread with
     none of the search worker's per-thread state, and a reader that lost one would read a placeholder or
-    miss a protected file;
+    miss a protected file. The raise is pinned to open_posix: `ScopedCapRaise` occurs exactly once in the file,
+    as the first statement of open_posix, so the capability is dropped before a byte is read or parsed;
   - the extents request is built as `m->fm_flags = want.flags;` and that is the ONLY assignment to
     `fm_flags` in scope (the value is the pure builder's, which is flags 0).
 
@@ -186,6 +187,7 @@ FM_FLAGS_WRITE = re.compile(_ID + r"fm_flags(?:<<|>>|[|&^+\-])?=(?!=)")
 VERSION_READ_CALL = re.compile(_ID + r"read_binary_version\(")
 VERSION_READ_SITES = {POSIX_CPP: 1, WIN_CPP: 1}
 DATA_RIGHT = re.compile(_ID + r"FILE_READ_DATA\b")
+CAP_RAISE = re.compile(_ID + r"ScopedCapRaise\b")
 
 # (id, file, a C++ snippet, why). The snippet is canonicalised like the text it is looked for in.
 SRC_REQUIRED: list[tuple[str, str, str, str]] = [
@@ -194,9 +196,12 @@ SRC_REQUIRED: list[tuple[str, str, str, str]] = [
     ("attr-only-open", CONFINED_WIN, "nt_open_relative(parent, wide, FILE_READ_ATTRIBUTES | SYNCHRONIZE,",
      "the attribute-only file open asks for FILE_READ_ATTRIBUTES | SYNCHRONIZE and no data right"),
     # The reader's thread environment: each name is the one use that sets it up.
-    ("reader-cap-raise", READER_CPP, "thread_caps::ScopedCapRaise",
-     "the reader raises the directory-search capability around its opens (the search worker drops it, and the "
-     "reader's thread inherits the dropped set)"),
+    ("reader-cap-raise", READER_CPP,
+     "Opened open_posix(const std::vector<std::string>& parts) {\n#if defined(__linux__)\n"
+     "const yuzu::shared::thread_caps::ScopedCapRaise raise;",
+     "the reader raises the directory-search capability as the FIRST statement of open_posix, around its opens "
+     "only (the search worker drops it, the reader's thread inherits the dropped set, and a raise held over the "
+     "reads or the parse would read attacker-chosen bytes with it)"),
     ("reader-cloud-policy", READER_CPP, "ReparseDirs::allow_populated_cloud",
      "the reader opens each directory under the populated-cloud policy, as the search leg does"),
     ("reader-placeholder-view", READER_CPP, "win::ScopedExposedPlaceholderView",
@@ -273,6 +278,10 @@ def source_problems(texts: dict[str, str]) -> list[tuple[str, str]]:
     if data_rights != 1:
         found.append(("data-right-count", f"{CONFINED_WIN} names FILE_READ_DATA {data_rights} time(s); it must name it "
                       f"exactly once, in open_file_read_at, the one data-right open{SRC_HINT}"))
+    raises = len(CAP_RAISE.findall(pins.get(READER_CPP, "")))
+    if raises != 1:
+        found.append(("reader-cap-raise-count", f"{READER_CPP} names ScopedCapRaise {raises} time(s); it must name it "
+                      f"exactly once, at the head of open_posix{SRC_HINT}"))
     for rid, path, snippet, why in SRC_REQUIRED:
         text = pins.get(path)
         if text is None:
@@ -622,6 +631,22 @@ def selftest() -> int:
             expect("fm-flags-write" in ids, "fm-flags-write: deleting the only fm_flags write was NOT detected")
         ids = {r for r, _ in source_problems(dict(src, **{path: canonical("// " + snippet + "\n")}))}
         expect(rid in ids, f"{rid}: a comment mentioning its statement satisfied it")
+
+    # The capability raise stays at the head of open_posix, once: moved over the reads, or doubled, is named.
+    reader_text = src.get(READER_CPP, "")
+    raise_stmt = canonical("const yuzu::shared::thread_caps::ScopedCapRaise raise;").strip()
+    read_os_head = canonical("bv::BinaryVersionFacts read_os(const BinaryVersionRequest& req, Clock::time_point until) {").strip()
+    expect(len(CAP_RAISE.findall(reader_text)) == 1 and raise_stmt in reader_text and read_os_head in reader_text,
+           "reader-cap-raise: the real reader no longer matches the mutation anchors (stale gate)")
+    moved = reader_text.replace(raise_stmt, "", 1).replace(read_os_head, read_os_head + raise_stmt, 1)
+    moved_ids = {r for r, _ in source_problems(dict(src, **{READER_CPP: moved}))}
+    expect("reader-cap-raise" in moved_ids,
+           "reader-cap-raise: moving the raise from open_posix into read_os was NOT detected")
+    doubled_ids = {r for r, _ in source_problems(dict(src, **{READER_CPP: reader_text.replace(read_os_head, read_os_head + raise_stmt, 1)}))}
+    expect("reader-cap-raise-count" in doubled_ids and "reader-cap-raise" not in doubled_ids,
+           f"reader-cap-raise-count: a second raise beside the one in open_posix was NOT named by the count rule: {sorted(doubled_ids)}")
+    expect("reader-cap-raise-count" not in {r for r, _ in source_problems(dict(src, **{READER_CPP: reader_text + canonical("// ScopedCapRaise")}))},
+           "reader-cap-raise-count: a comment must not count")
 
     # The attribute-only open of confined_fs: widening its access mask (or dropping SYNCHRONIZE) is named,
     # and the file stays outside the forbidden-list scope (the primitive opens by path and lists directories).

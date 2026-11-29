@@ -283,3 +283,30 @@ TEST_CASE("binary_version: a source that fails, throws or runs out of reads is n
     CHECK(spent.outcome == Outcome::limit_exceeded);
     CHECK(spent.version.empty());
 }
+
+TEST_CASE("binary_version: a file that changed while it was read declares nothing (#8264)", "[binary_version]") {
+    const std::string pe = bhtest::load_fixture("pe_version.bin");
+    const bh::Source src = bh::span_source({reinterpret_cast<const std::byte*>(pe.data()), pe.size()});
+    int asked = 0;
+
+    const auto torn = extract_if_unchanged(src, [&] {
+        ++asked;
+        return false;
+    });
+    CHECK(asked == 1);
+    CHECK(torn.outcome == Outcome::changed);
+    CHECK(torn.version.empty());
+    CHECK(torn.product_name.empty());
+
+    const auto steady = extract_if_unchanged(src, [&] {
+        ++asked;
+        return true;
+    });
+    CHECK(asked == 2);
+    CHECK(steady.outcome == Outcome::ok);
+    CHECK(steady.version == Version{1, 2, 3, 4});
+
+    const auto threw = extract_if_unchanged(src, []() -> bool { throw std::runtime_error("stamp"); });
+    CHECK(threw.outcome == Outcome::unreadable);
+    CHECK(threw.version.empty());
+}
