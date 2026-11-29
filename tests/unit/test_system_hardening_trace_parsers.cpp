@@ -272,6 +272,14 @@ TEST_CASE("a failed limit query leaves slots_max '-' and adds its token", "[syst
     read.win_error = kErrorMoreData;
     r = build_trace_report(read);
     CHECK(r.status.provenance == "trace_sessions:session_array_full,slots_max:win32_1");
+
+    // A query that answered a zero limit is no limit: same dash, same token with n == 0.
+    read = ok_read({session("DiagLog")});
+    read.max_loggers = 0;
+    r = build_trace_report(read);
+    CHECK(r.rows[1] == "summary|-|-|-|-|-|0|1|-");
+    CHECK(r.status.status == YUZU_RESULT_STATUS_CONSTRAINED);
+    CHECK(r.status.provenance == "slots_max:win32_0");
 }
 
 TEST_CASE("slots_used is never below the sessions returned", "[system_hardening][trace_sessions]") {

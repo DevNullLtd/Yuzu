@@ -31,7 +31,8 @@
  *   trace_sessions:win32_<n>         any other Win32 error
  *   trace_sessions:<cause>           the read did not complete: deadline_exceeded,
  *                                    call_in_progress, abandoned_call_pending
- *   slots_max:win32_<n>              the logger-limit query failed (slots_max is `-`)
+ *   slots_max:win32_<n>              the logger-limit query failed, or answered a zero limit (n is
+ *                                    then 0); slots_max is `-`
  * The restricted_view token is added only to a read that returned data; a stronger cause stands
  * alone.
  */
@@ -180,7 +181,7 @@ namespace detail {
 
     if (read.win_error == kErrorMoreData)
         acc.add_failure("trace_sessions:session_array_full");
-    if (read.max_loggers_error != 0)
+    if (!limit_known)
         acc.add_failure("slots_max:win32_" + std::to_string(read.max_loggers_error));
     if (!read.caller_unrestricted)
         acc.add_failure("trace_sessions:restricted_view");
