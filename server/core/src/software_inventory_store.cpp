@@ -493,9 +493,9 @@ const std::vector<pg::PgMigration>& migrations() {
          // software_components_name_idx serves the exact-name component lookups and the totals
          // aggregate (a prefix match uses it only under the C collation; otherwise it is a
          // sequential scan under the 5 s bound, see add_name_predicate). software_components is
-         // EMPTY in every deployment until the component producer ships (no agent emits
-         // component rows before SAM-40; the server apply
-         // path is live, so a v3 fixture can fill it), so this plain CREATE INDEX inside the ladder
+         // EMPTY when this step runs (agents send components with the daily software sync; a
+         // device whose section is flagged partial lists what the walk reached and reads
+         // `unconfirmed`), so this plain CREATE INDEX inside the ladder
          // transaction holds ACCESS EXCLUSIVE on an empty table for no measurable time and needs no
          // CONCURRENTLY, exactly like software_components_row_hash_idx in v11.
          "ALTER TABLE catalog_rollup ADD COLUMN IF NOT EXISTS row_count BIGINT NOT NULL DEFAULT 0;"
@@ -3457,7 +3457,7 @@ SoftwareInventoryStore::query_components(const SoftwareComponentQuery& q) {
 
     std::string sql =
         "SELECT c.agent_id, c.kind, c.path_hash, c.name, c.version, c.version_source, c.path, "
-        "c.anchor_app, c.first_seen, fs.status, fs.enabled, fs.last_confirmed_at "
+        "c.anchor_app, c.first_seen, fs.status, fs.enabled, fs.last_confirmed_at, fs.token "
         "FROM software_inventory_store.software_components c "
         "LEFT JOIN software_inventory_store.software_facet_state fs "
         "ON fs.agent_id = c.agent_id AND fs.facet = '" +
@@ -3529,6 +3529,8 @@ SoftwareInventoryStore::query_components(const SoftwareComponentQuery& q) {
             row.facet_enabled = PQgetisnull(res.get(), i, 10) ||
                                 std::string_view(PQgetvalue(res.get(), i, 10)) == "t";
             row.last_confirmed_at = PQgetisnull(res.get(), i, 11) ? 0 : result_i64(res, i, 11);
+            if (!PQgetisnull(res.get(), i, 12))
+                row.facet_token = PQgetvalue(res.get(), i, 12);
             out.push_back(std::move(row));
         }
         return out;
@@ -4180,7 +4182,7 @@ std::optional<std::vector<FacetHealth>> SoftwareInventoryStore::facet_health(
     const std::string measured(kFacetMeasuredSql);
 
     // Statement 1: one row per facet. Columns: facet, 7 status counts (kV3AllStatuses order),
-    // duration p50/p95/max, bytes p50/p95/max.
+    // devices at limit, duration p50/p95/max, bytes p50/p95/max.
     std::string sql = "SELECT facet";
     for (const auto st : kV3AllStatuses) {
         const std::string name(v3_status_name(st));
@@ -4189,6 +4191,10 @@ std::optional<std::vector<FacetHealth>> SoftwareInventoryStore::facet_health(
                    ? ", count(*) FILTER (WHERE NOT enabled OR status = 'disabled')"
                    : ", count(*) FILTER (WHERE enabled AND status = '" + name + "')";
     }
+    // `lim=1` is written by the agent's software sync (a collection bound was reached); a section
+    // that still reported full | delta carries it.
+    sql += ", count(*) FILTER (WHERE enabled AND status IN ('full', 'delta') "
+           "AND position('lim=1' in token) > 0)";
     for (const char* col : {"duration_ms", "bytes_read"}) {
         const std::string c(col);
         sql += ", coalesce(percentile_disc(0.5) WITHIN GROUP (ORDER BY " + c + ") FILTER (WHERE " +
@@ -4212,6 +4218,7 @@ std::optional<std::vector<FacetHealth>> SoftwareInventoryStore::facet_health(
             int col = 1;
             for (const auto st : kV3AllStatuses)
                 h.devices_by_status[std::string(v3_status_name(st))] = result_i64(res, i, col++);
+            h.devices_at_limit = result_i64(res, i, col++);
             h.duration_ms_p50 = result_i64(res, i, col++);
             h.duration_ms_p95 = result_i64(res, i, col++);
             h.duration_ms_max = result_i64(res, i, col++);

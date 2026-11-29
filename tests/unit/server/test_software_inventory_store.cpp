@@ -7912,6 +7912,132 @@ TEST_CASE("query_software: selects the install_* columns and facet state; the st
     CHECK(store.query_software(q)->size() == 17);
 }
 
+namespace {
+// One software_facet_state row with a token, written straight to the table.
+void put_facet_token(PgPool& pool, const std::string& agent, const std::string& facet,
+                     const std::string& status, bool enabled, const std::string& token) {
+    REQUIRE(sql_ok(pool,
+                   "INSERT INTO software_inventory_store.software_facet_state (agent_id, facet, "
+                   "status, token, enabled, last_confirmed_at) VALUES ($1, $2, $3, $4, $5::boolean, "
+                   "77)",
+                   {agent, facet, status, token, enabled ? "true" : "false"}));
+}
+// A hand-made component row for one agent.
+void put_component(PgPool& pool, const std::string& agent) {
+    REQUIRE(sql_ok(pool,
+                   "INSERT INTO software_inventory_store.software_components (agent_id, kind, "
+                   "path_hash, path, name, version, row_hash, first_seen) VALUES ($1, 'jar', 'ph', "
+                   "'/p', 'libfoo', '1.0', 'rh', 1)",
+                   {agent}));
+}
+} // namespace
+
+TEST_CASE("kRowStatusCaseSql: the component facet reads its token; an installed facet never does",
+          "[pg][software_inventory][lookup]") {
+    SWINV_SHARED(store, pool);
+    namespace swl = yuzu::server::software_list;
+    const std::vector<std::string> statuses{"full", "delta", "constrained", "timeout", "oversize",
+                                            "not_collected", "disabled", ""};
+    const std::vector<std::string> tokens{"",          "native=part",       "java=part,lim=1",
+                                          "cut=rows",  "native=off,cut=bytes", "native=off",
+                                          "python=na,node=na", "lim=1",     "awaiting_settings"};
+    int n = 0;
+    for (const bool enabled : {true, false})
+        for (const auto& st : statuses)
+            for (const auto& tok : tokens) {
+                const std::string agent = "c" + std::to_string(n++);
+                put_component(pool, agent);
+                put_facet_token(pool, agent, "component_inventory", st, enabled, tok);
+            }
+    // An installed facet stored with a partial-looking token stays `current`.
+    REQUIRE(sql_ok(pool,
+                   "INSERT INTO software_inventory_store.installed_software (agent_id, name, "
+                   "version, source) VALUES ('inst', 'truth', '1', 'src.x')"));
+    put_facet_token(pool, "inst", "src.x", "full", true, "x=part");
+
+    std::map<std::string, std::string> sql_status;
+    for (const auto& r : sql_rows(pool,
+                                  "SELECT c.agent_id, " + std::string(kRowStatusCaseSql) +
+                                      " FROM software_inventory_store.software_components c LEFT "
+                                      "JOIN software_inventory_store.software_facet_state fs ON "
+                                      "fs.agent_id = c.agent_id AND fs.facet = 'component_inventory'"))
+        sql_status[r[0]] = r[1];
+    REQUIRE(sql_status.size() == static_cast<std::size_t>(n));
+
+    SoftwareComponentQuery q;
+    q.limit = 1000;
+    const auto rows = store.query_components(q);
+    REQUIRE(rows.has_value());
+    REQUIRE(rows->size() == static_cast<std::size_t>(n));
+    for (const auto& r : *rows) {
+        CAPTURE(r.agent_id, r.facet_status, r.facet_enabled, r.facet_token);
+        CHECK(std::string(swl::derive_component_status(r.facet_status, r.facet_enabled,
+                                                       r.facet_token)) == sql_status.at(r.agent_id));
+    }
+    // The installed facet: the SQL and derive_status agree, and the token is not read.
+    const auto inst = sql_rows(pool, "SELECT " + std::string(kRowStatusCaseSql) +
+                                         " FROM software_inventory_store.installed_software i "
+                                         "LEFT JOIN software_inventory_store.software_facet_state "
+                                         "fs ON fs.agent_id = i.agent_id AND fs.facet = i.source "
+                                         "WHERE i.agent_id = 'inst'");
+    REQUIRE(inst.size() == 1);
+    CHECK(inst[0][0] == "current");
+    CHECK(swl::derive_status("full", true) == "current");
+}
+
+TEST_CASE("query_components: the status filter, rollup and totals read a partial token as unconfirmed",
+          "[pg][software_inventory][lookup]") {
+    SWINV_SHARED(store, pool);
+    const std::vector<std::pair<std::string, std::string>> devices{
+        {"d-part", "native=part"}, {"d-empty", ""}, {"d-off", "native=off"},
+        {"d-na", "python=na,node=na"}};
+    for (const auto& [agent, tok] : devices) {
+        put_component(pool, agent);
+        put_facet_token(pool, agent, "component_inventory", "full", true, tok);
+    }
+    auto agents_with = [&](const char* status) {
+        SoftwareComponentQuery q;
+        q.limit = 100;
+        q.status = status;
+        const auto got = store.query_components(q);
+        REQUIRE(got.has_value());
+        std::set<std::string> out;
+        for (const auto& r : *got)
+            out.insert(r.agent_id);
+        return out;
+    };
+    CHECK(agents_with("current") == std::set<std::string>{"d-empty", "d-off", "d-na"});
+    CHECK(agents_with("unconfirmed") == std::set<std::string>{"d-part"});
+
+    REQUIRE(store.refresh_component_rollup());
+    const auto rolled = store.component_totals("jar", "libfoo", std::nullopt);
+    REQUIRE(rolled.has_value());
+    CHECK(rolled->devices == 4);
+    CHECK(rolled->devices_unconfirmed == 1);
+    const auto live = store.component_totals("", "libfoo", std::nullopt); // the live aggregate
+    REQUIRE(live.has_value());
+    CHECK(live->devices_unconfirmed == 1);
+}
+
+TEST_CASE("facet_health: devices_at_limit counts enabled full | delta sections carrying lim=1",
+          "[pg][software_inventory][lookup]") {
+    SWINV_SHARED(store, pool);
+    put_facet_token(pool, "a", "component_inventory", "full", true, "lim=1");
+    put_facet_token(pool, "b", "component_inventory", "delta", true, "java=part,lim=1");
+    put_facet_token(pool, "c", "component_inventory", "full", true, "");
+    put_facet_token(pool, "d", "component_inventory", "constrained", true, "lim=1");
+    put_facet_token(pool, "e", "component_inventory", "full", false, "lim=1");
+    put_facet_token(pool, "f", "component_inventory", "not_collected", true, "awaiting_settings");
+    put_facet_token(pool, "a", "installed_software.dpkg", "full", true, "");
+    const auto health = store.facet_health(std::nullopt);
+    REQUIRE(health.has_value());
+    std::map<std::string, std::int64_t> at_limit;
+    for (const auto& h : *health)
+        at_limit[h.facet] = h.devices_at_limit;
+    CHECK(at_limit.at("component_inventory") == 2);
+    CHECK(at_limit.at("installed_software.dpkg") == 0);
+}
+
 // WP07 gate-8 CH-21: a constrained / timeout / oversize section (what the agent ships when a
 // capture was truncated by a dropped output write) must be status-only: no row is deleted or
 // inserted, NO change-ledger row (a fabricated "uninstall") is written, and the section hash and

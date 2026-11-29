@@ -229,6 +229,25 @@ TEST_CASE("host_row_json: row_status equals derive_status for every combination"
         }
 }
 
+TEST_CASE("host_row_json: only the component facet's row_status follows its token",
+          "[server][software_hosts_model]") {
+    for (const auto& [token, current] :
+         std::vector<std::pair<std::string, bool>>{{"", true},
+                                                   {"native=part", false},
+                                                   {"cut=rows", false},
+                                                   {"native=off", true},
+                                                   {"lim=1", true}}) {
+        CAPTURE(token);
+        auto r = host_row("a");
+        r.facets.push_back({.facet = "component_inventory", .status = "full", .token = token});
+        // Any other facet with the same token keeps derive_status.
+        r.facets.push_back({.facet = "installed_software.dpkg", .status = "full", .token = token});
+        const auto j = host_row_json(r, {});
+        CHECK(j["facets"][0]["row_status"] == (current ? "current" : "unconfirmed"));
+        CHECK(j["facets"][1]["row_status"] == "current");
+    }
+}
+
 TEST_CASE("hosts_response_json and host_detail_json shapes", "[server][software_hosts_model]") {
     const std::vector<SoftwareHostRow> rows{host_row("a"), host_row("b")};
     auto j = hosts_response_json(rows, {}, "", 4, false);

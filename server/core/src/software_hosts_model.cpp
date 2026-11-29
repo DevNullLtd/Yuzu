@@ -1,6 +1,7 @@
 #include "software_hosts_model.hpp"
 
 #include "ascii_fold.hpp"
+#include "inventory_blob_v3.hpp"
 #include "list_keyset.hpp"
 #include "model_param_helpers.hpp"
 #include "offline_endpoint_types.hpp"
@@ -152,9 +153,14 @@ read_hosts_page(const HostsReader& read, const HostsRequest& rq, const authz::Vi
 nlohmann::json host_row_json(const SoftwareHostRow& r, const software_list::DeviceFacts& facts) {
     nlohmann::json facets = nlohmann::json::array();
     for (const auto& f : r.facets) {
+        // The component facet's row status reads its token (a partial walk is never `current`).
+        const auto row_status = f.facet == kComponentInventoryFacet
+                                    ? software_list::derive_component_status(f.status, f.enabled,
+                                                                             f.token)
+                                    : software_list::derive_status(f.status, f.enabled);
         facets.push_back({{"facet", f.facet},
                           {"status", f.status},
-                          {"row_status", software_list::derive_status(f.status, f.enabled)},
+                          {"row_status", row_status},
                           {"token", f.token},
                           {"enabled", f.enabled},
                           {"last_confirmed_at",

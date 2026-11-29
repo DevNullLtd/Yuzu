@@ -64,7 +64,8 @@ struct SoftwareFleetRow {
     /// The row's facet state (`software_facet_state` for the row's own `source`), filled by
     /// `query_software` only. facet_status is the raw status ('' = no state row); facet_enabled
     /// is TRUE when there is no state row. The wire `status` is derived from the pair by ONE
-    /// rule, kRowStatusCaseSql (SQL) and its C++ twin software_list_model.hpp derive_status.
+    /// rule, kRowStatusCaseSql (SQL) and its C++ twin software_list_model.hpp derive_status
+    /// (the component facet's twin is derive_component_status).
     std::string facet_status;
     bool facet_enabled{true};
     std::int64_t last_confirmed_at{0}; ///< facet last_confirmed_at; 0 = never confirmed / no row
@@ -252,8 +253,8 @@ struct SoftwareFleetQuery {
 };
 
 /// One component row (`software_components`, SAM-14) with its facet state
-/// (`component_inventory`). No agent emits component rows until SAM-40; the server apply path is
-/// live, so the read surface is too.
+/// (`component_inventory`). Agents send components with the daily software sync; a device whose
+/// section is flagged partial lists what the walk reached and reads `unconfirmed`.
 struct SoftwareComponentRow {
     std::string agent_id;
     std::string kind;
@@ -267,6 +268,9 @@ struct SoftwareComponentRow {
     std::string facet_status; ///< as SoftwareFleetRow::facet_status, for `component_inventory`
     bool facet_enabled{true};
     std::int64_t last_confirmed_at{0};
+    /// software_facet_state.token of `component_inventory` ('' = no state row): the partial
+    /// markers `<kind>=part` / `cut=` the status derivation reads (derive_component_status).
+    std::string facet_token;
 };
 
 /// Keyset position for `SoftwareComponentQuery::after`.
@@ -390,6 +394,8 @@ struct FacetSlowDevice {
 struct FacetHealth {
     std::string facet;
     std::map<std::string, std::int64_t> devices_by_status;
+    /// Devices whose enabled full | delta section's token carries `lim=1` (a bound was reached).
+    std::int64_t devices_at_limit{0};
     std::int64_t duration_ms_p50{0};
     std::int64_t duration_ms_p95{0};
     std::int64_t duration_ms_max{0};
@@ -417,10 +423,18 @@ struct SoftwareSummary {
 
 /// The row-status rule, ONE SQL fragment shared by every read and the rollup. Needs the facet
 /// state joined as `fs` (LEFT JOIN: a missing row is unconfirmed). Its C++ twin is
-/// software_list_model.hpp derive_status; a [pg] case materialises every (status, enabled) pair.
+/// software_list_model.hpp derive_status (derive_component_status for the component facet); a
+/// [pg] case materialises every (status, enabled, token) triple.
+/// A component_inventory section whose token carries a partial marker (`=part`: a kind's walk
+/// stopped at a bound; `cut=`: the section was cut by rows or bytes) is never `current`. The two
+/// literals are mirrored in software_list_model.cpp derive_component_status; `=off`, `=na` and
+/// `lim=1` are not partial markers.
 inline constexpr std::string_view kRowStatusCaseSql =
     "CASE WHEN fs.enabled IS FALSE OR fs.status = 'disabled' THEN 'disabled' "
-    "WHEN fs.status IN ('full', 'delta') THEN 'current' ELSE 'unconfirmed' END";
+    "WHEN fs.status IN ('full', 'delta') "
+    "AND NOT (fs.facet = 'component_inventory' "
+    "AND (position('=part' in fs.token) > 0 OR position('cut=' in fs.token) > 0)) "
+    "THEN 'current' ELSE 'unconfirmed' END";
 
 /// The cadence of the background catalogue refresh (server.cpp constructs SoftwareCatalogRollup
 /// with it).
