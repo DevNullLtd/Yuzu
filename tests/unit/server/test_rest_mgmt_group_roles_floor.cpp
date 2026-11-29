@@ -298,6 +298,33 @@ TEST_CASE("POST /management-groups/{id}/roles: fleet-wide ManagementGroup:Write 
     CHECK(res->status == 201);
 }
 
+TEST_CASE("POST /management-groups/{id}/roles: an over-long principal_id is a 400 and writes no "
+          "grant (#6969)",
+          "[pg][rest][mgmt_group][6969]") {
+    GroupRolesHarness h;
+    ManagementGroup g;
+    g.name = "floor-test-cap";
+    g.membership_type = "static";
+    g.created_by = "tester";
+    auto grp = h.mgmt_bundle->create_group(g);
+    REQUIRE(grp.has_value());
+    const std::string gid = *grp;
+    const std::string path = "/api/v1/management-groups/" + gid + "/roles";
+
+    auto over = h.sink.Post(path, R"({"principal_id":")" + std::string(1025, 'x') +
+                                      R"(","role_name":"Viewer"})");
+    REQUIRE(over);
+    CHECK(over->status == 400);
+    CHECK(over->body.find("principal_type, principal_id and role_name must be 1-1024 bytes") !=
+          std::string::npos);
+    CHECK(h.mgmt_bundle->get_group_roles(gid).empty());
+
+    auto at_cap = h.sink.Post(path, R"({"principal_id":")" + std::string(1024, 'x') +
+                                        R"(","role_name":"Viewer"})");
+    REQUIRE(at_cap);
+    CHECK(at_cap->status == 201);
+}
+
 TEST_CASE("POST /management-groups/{id}/roles: ForensicsAnalyst is refused at group scope exactly "
           "like the other fleet-only roles (#4990)",
           "[pg][rest][mgmt_group][authz][security_scope][forensics_analyst]") {

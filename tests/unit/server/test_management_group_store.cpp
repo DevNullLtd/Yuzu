@@ -20,6 +20,7 @@
 #include "management_group_store.hpp"
 
 #include "mgmt_group_error.hpp"
+#include "mgmt_group_limits.hpp"
 
 #include "pg/pg_pool.hpp"
 #include "pg/pg_raii.hpp"
@@ -639,6 +640,48 @@ TEST_CASE("ManagementGroupStore: engine principals cannot hold scoped role assig
     a.role_name = "Viewer";
     auto r = store.assign_role(a);
     REQUIRE(!r.has_value());
+}
+
+TEST_CASE("ManagementGroupStore: assign_role bounds the three key fields (#6969)",
+          "[pg][management_group][roles][6969]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mgmt_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    ManagementGroupStore store{pool};
+
+    ManagementGroup g;
+    g.name = "CapGroup";
+    g.membership_type = "static";
+    auto group_id = store.create_group(g);
+    REQUIRE(group_id.has_value());
+
+    // The access review freezes and attests a group role row by exactly these three fields and
+    // refuses one over 1024 bytes, so the write refuses it first: a delegated writer cannot make
+    // every campaign open fail.
+    STATIC_REQUIRE(yuzu::server::kMgmtGroupPrincipalIdMaxBytes == 1024);
+    const std::string at_cap(yuzu::server::kMgmtGroupPrincipalIdMaxBytes, 'x');
+    const std::string over(yuzu::server::kMgmtGroupPrincipalIdMaxBytes + 1, 'x');
+    const auto make = [&](std::string type, std::string id, std::string role) {
+        GroupRoleAssignment a;
+        a.group_id = *group_id;
+        a.principal_type = std::move(type);
+        a.principal_id = std::move(id);
+        a.role_name = std::move(role);
+        return a;
+    };
+    const std::string text(yuzu::server::kMgmtGroupRoleFieldsInvalidText);
+    for (const auto& bad : {make("user", over, "Operator"), make("user", "", "Operator"),
+                            make("user", "alice", over), make("user", "alice", ""),
+                            make("", "alice", "Operator"), make(over, "alice", "Operator")}) {
+        auto r = store.assign_role(bad);
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error() == text); // a fixed text, never an echo of the value
+        CHECK_FALSE(yuzu::server::mgmt_group_error_is_store_fault(r.error())); // a 400, not a 503
+    }
+    CHECK(store.get_group_roles(*group_id).empty()); // nothing was written
+    // The cap itself is accepted, in both the principal and the role name.
+    CHECK(store.assign_role(make("user", at_cap, "Operator")).has_value());
+    CHECK(store.assign_role(make("user", "bob", at_cap)).has_value());
+    CHECK(store.get_group_roles(*group_id).size() == 2);
 }
 
 // PR-1a: the store refuses a group-scoped ITServiceOwner grant. EXACT byte match (no case

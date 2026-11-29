@@ -566,7 +566,23 @@ TEST_CASE("access-review list fragment: the grants table writes one access_revie
         const auto& row = r.fragment_audits[0];
         CHECK_THAT(row, ContainsSubstring("access_review.exported/success/format=view rows="));
         CHECK_THAT(row, ContainsSubstring(" rbac_enforcement="));
-        CHECK_THAT(row, ContainsSubstring(" group_scoped_rows=1|AccessReview:"));
+        CHECK_THAT(row, ContainsSubstring(" group_scoped_rows=1 surface=settings|AccessReview:"));
+        // The row the audit store persisted carries the same detail the hook was handed, and is
+        // attributed to the caller.
+        const auto persisted = r.audit_store.query({});
+        REQUIRE(persisted.has_value());
+        int found = 0;
+        for (const auto& pr : *persisted) {
+            if (pr.action != "access_review.exported" || pr.result != "success")
+                continue;
+            ++found;
+            CHECK(pr.target_type == "AccessReview");
+            CHECK(pr.principal == "root");
+            CHECK(pr.detail.starts_with("format=view rows="));
+            CHECK_THAT(pr.detail, ContainsSubstring(" rbac_enforcement=disabled "));
+            CHECK(row.find(pr.detail) != std::string::npos);
+        }
+        CHECK(found == 1);
     }
 
     SECTION("a dropped audit write never turns the served table into an error") {
@@ -583,6 +599,10 @@ TEST_CASE("access-review list fragment: the grants table writes one access_revie
         REQUIRE(res);
         CHECK(res->status == 200);
         CHECK_THAT(res->body, ContainsSubstring("<th>Principal</th>"));
+        // The emit was attempted (a deleted call would also serve a 200), and the lost write is
+        // made visible, never silent.
+        CHECK(r.fragment_audits.size() == 1);
+        CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
     }
 }
 

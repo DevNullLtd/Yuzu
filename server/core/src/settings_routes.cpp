@@ -1751,12 +1751,14 @@ std::string SettingsRoutes::render_access_review_fragment(const httplib::Request
     const auto& rows = *rows_res;
     // The table is a read of the same population as the grant export, so it owes the same row
     // (the route writes it, after the response is composed). Same `detail` shape as the Access
-    // page's current-grants panel, `format=view`.
+    // page's current-grants panel (`format=view`), plus ` surface=settings` so the two panels can
+    // be told apart (the Settings panel loads with the Settings page; the Access panel on a click).
     if (export_audit_detail) {
         *export_audit_detail =
             "format=view rows=" + std::to_string(rows.size()) +
             " rbac_enforcement=" + access_review_rbac_enforcement(rbac_store_) +
-            " group_scoped_rows=" + std::to_string(count_group_scoped_rows(rows));
+            " group_scoped_rows=" + std::to_string(count_group_scoped_rows(rows)) +
+            " surface=settings";
     }
     if (rows.empty()) {
         html += "<tr><td colspan=\"8\" class=\"muted\">No grants found</td></tr>";

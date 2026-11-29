@@ -27,6 +27,9 @@ namespace yuzu::server {
 // The scope id cap is the management-group id contract (see kScopeGroupIdMaxLen), so a group id the
 // group store accepts can always be frozen and attested.
 static_assert(kScopeGroupIdMaxLen == kMgmtGroupIdMaxBytes);
+// Likewise the other three key fields: what the group role write accepts is what an attest accepts.
+static_assert(kPrincipalIdMaxLen == kMgmtGroupPrincipalIdMaxBytes &&
+              kRoleNameMaxLen == kMgmtGroupRoleNameMaxBytes);
 
 namespace {
 

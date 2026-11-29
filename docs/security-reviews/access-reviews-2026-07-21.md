@@ -816,6 +816,9 @@ listed; the gate, flag != revoke, append-only history with no prune, and reviewe
   `group` and `engine` cannot be frozen (the attestation tables check the type), so opening a campaign
   fails until the row is corrected. The export lists the row, so it can be found there.
 - **A grant whose ids are empty or too long blocks opening a campaign.** A role or principal id that is empty or
-  longer than 1024 bytes cannot be attested, so `open_campaign` refuses the whole open with `400` (the attest text)
-  instead of freezing a grant that would stay pending for good. This holds for a fleet-wide grant as well. The
-  grant is never dropped or shortened; the export lists it, so it can be found there.
+  longer than 1024 bytes cannot be attested, so `open_campaign` refuses the whole open with `400` (the attest text,
+  with the position and fields of the first such grant, each cut to 64 bytes) instead of freezing a grant that would
+  stay pending for good. This holds for a fleet-wide grant as well. The grant is never dropped or shortened; the
+  export lists it, so it can be found there. The group role assignment write bounds the three fields at 1024
+  bytes where it is written (a delegated `ManagementGroup:Write` holder could otherwise have made every open fail),
+  so the remaining sources are a role created with a longer name and an engine principal id, both Administrator-only.

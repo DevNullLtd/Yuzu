@@ -1,4 +1,5 @@
 #include "management_group_store.hpp"
+#include "mgmt_group_limits.hpp" // kMgmtGroupRoleFieldsInvalidText, mgmt_group_role_fields_ok
 
 #include "pg/pg_exec.hpp"
 #include "pg/pg_migration_runner.hpp"
@@ -820,6 +821,13 @@ ManagementGroupStore::assign_role(const GroupRoleAssignment& assignment) {
     for (const auto refused : kRefusedGroupScopedRoles)
         if (assignment.role_name == refused)
             return std::unexpected("this role cannot be assigned at management-group scope");
+    // The three key fields are bounded where they are written: the access review freezes this row
+    // and attests it by exactly these fields (kMgmtGroupPrincipalIdMaxBytes), so a longer or empty
+    // one could never be reviewed and would make a campaign impossible to open. A fixed message,
+    // BEFORE validate_assignment (whose messages echo caller text) and the pool acquire.
+    if (!mgmt_group_role_fields_ok(assignment.principal_type, assignment.principal_id,
+                                   assignment.role_name))
+        return std::unexpected(std::string(kMgmtGroupRoleFieldsInvalidText));
     // Shared engine-principal assignment guard — see RbacStore::validate_assignment.
     if (auto v = RbacStore::validate_assignment(assignment.principal_type, assignment.principal_id,
                                                 assignment.role_name);

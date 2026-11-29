@@ -2562,6 +2562,8 @@ TEST_CASE("open_campaign refuses a grant whose principal, role or type could nev
         {"over-long principal_id", GrantRef{"user", over, "Viewer", "{}", ""}},
         {"over-long role_name", GrantRef{"user", "bob", over, "{}", ""}},
         {"NUL in principal_id", GrantRef{"user", nul, "Viewer", "{}", ""}},
+        {"NUL in role_name", GrantRef{"user", "bob", nul, "{}", ""}},
+        {"over-long principal_type", GrantRef{over, "bob", "Viewer", "{}", ""}},
     };
     const auto before = store.list_campaigns();
     REQUIRE(before.has_value());
@@ -2572,8 +2574,28 @@ TEST_CASE("open_campaign refuses a grant whose principal, role or type could nev
                                      {GrantRef{"user", "alice", "Viewer", "{}", ""}, b.grant},
                                      "enabled");
         REQUIRE_FALSE(r.has_value());
-        CHECK(r.error() ==
-              "bad_request: " + std::string(yuzu::server::kGrantFieldInvalidMessage));
+        // The fixed text leads (every surface classifies and pins it by prefix), then the first
+        // offending grant is named: its position, and each field cut to 64 bytes.
+        const std::string head =
+            "bad_request: " + std::string(yuzu::server::kGrantFieldInvalidMessage);
+        CHECK(r.error().starts_with(head + " (grant 2 of 2: principal_type "));
+        CHECK(r.error().size() < 500); // a 1025-byte id is not echoed whole
+        CHECK(r.error().find(std::string(65, 'x')) == std::string::npos);
+        CHECK(r.error().find('\0') == std::string::npos);
+    }
+    {
+        // The pointer shows what to look for, and is neutralised: an id holding a separator,
+        // an '=' or a newline cannot forge a field or a log line.
+        auto r = store.open_campaign(
+            "Named", "admin",
+            {GrantRef{"user", "alice", "Viewer", "{}", ""},
+             GrantRef{"user", "evil id=1\nx", std::string(1025, 'r'), "{}", ""}},
+            "enabled");
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error().find("principal_id evil_id_1_x (11 bytes)") != std::string::npos);
+        CHECK(r.error().find("role_name " + std::string(64, 'r') + " (1025 bytes)") !=
+              std::string::npos);
+        CHECK(r.error().find('\n') == std::string::npos);
     }
     const auto after = store.list_campaigns();
     REQUIRE(after.has_value());
@@ -2584,6 +2606,13 @@ TEST_CASE("open_campaign refuses a grant whose principal, role or type could nev
                                   {GrantRef{"user", at_cap, "Viewer", "{}", ""}}, "enabled");
     REQUIRE(ok.has_value());
     CHECK(store.record_attestation(*ok, "user", at_cap, "Viewer", "", "attested", "carol", "")
+              .has_value());
+    // Likewise a role name at the cap (a principal type is one of user, group and engine, so it
+    // has no cap case to freeze).
+    auto ok2 = store.open_campaign("At cap role", "admin",
+                                   {GrantRef{"user", "bob", at_cap, "{}", ""}}, "enabled");
+    REQUIRE(ok2.has_value());
+    CHECK(store.record_attestation(*ok2, "user", "bob", at_cap, "", "attested", "carol", "")
               .has_value());
 }
 

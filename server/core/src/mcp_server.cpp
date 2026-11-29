@@ -4171,7 +4171,10 @@ static const ToolDef kTools[] = {
      "row cannot be saved the campaign is still open and the result carries "
      "audit_persisted:false. If the grant read fails, or three access-review builds are already "
      "running on the server, it returns a retryable internal error and creates no campaign: call "
-     "again after about 5 seconds. This records "
+     "again after about 5 seconds. If a grant in the population could never be attested (an "
+     "empty, over-long or NUL-bearing principal_type, principal_id or role_name, or an over-long "
+     "scope_group_id) it returns invalid-params naming the first such grant, creates no campaign "
+     "and is not retryable: find that grant in export_access_review and correct it. This records "
      "evidence and does not itself change any access grant — destructiveHint:false. "
      "Requires AccessReview:Attest.",
      R"j({"type":"object","properties":{)j"
@@ -7904,7 +7907,8 @@ int mcp_error_for_store_msg(const std::string& msg) {
 // population, or an already-closed campaign: client input, not a server
 // fault, so it maps to kInvalidParams like the REST twin's 404. The
 // "bad_request: " prefix (campaign_id shape, an embedded NUL, an oversized
-// justification or scope_group_id) is client input the store refused before touching the pool,
+// justification or scope_group_id, and, at open_campaign, a grant whose principal_type,
+// principal_id or role_name is empty, over-long or NUL-bearing) is client input the store refused before touching the pool,
 // so it is kInvalidParams too, like the REST twin's 400. The "forbidden: "
 // prefix (the reviewer is the subject of the grant) is kPermissionDenied, like
 // the REST twin's 403. Any other message is a genuine read/write failure ->

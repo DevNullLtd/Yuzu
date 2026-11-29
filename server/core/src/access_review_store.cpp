@@ -24,6 +24,24 @@ namespace yuzu::server {
 
 namespace {
 
+/// The refusal text of a grant that could never be attested, naming the FIRST such grant so an
+/// operator can find the row without diffing the export: its position in the population and each
+/// key field cut to its first 64 bytes and neutralised (`log_id_token`: pure ASCII, structural
+/// bytes folded, CWE-117). The fixed text leads, so every surface that matches or pins the
+/// constant (`starts_with`) still holds. The values are ones an `AccessReview:Attest` caller can
+/// read in the export, and bounded here so a 4 MiB id cannot become a 4 MiB response or audit row.
+std::string unattestable_grant_message(const GrantRef& g, std::size_t index, std::size_t total) {
+    constexpr std::size_t kShown = 64;
+    const auto tok = [](const std::string& v) {
+        return yuzu::log_id_token(std::string_view(v).substr(0, kShown));
+    };
+    return std::string(kGrantFieldInvalidMessage) + " (grant " + std::to_string(index) + " of " +
+           std::to_string(total) + ": principal_type " + tok(g.principal_type) +
+           ", principal_id " + tok(g.principal_id) + " (" + std::to_string(g.principal_id.size()) +
+           " bytes), role_name " + tok(g.role_name) + " (" +
+           std::to_string(g.role_name.size()) + " bytes))";
+}
+
 // Log a failed write with its SQLSTATE and return the fixed text the caller gets: the libpq message
 // can carry schema, constraint and value fragments, so it stays in the server log (bounded and
 // neutralised by log_key_token) and never reaches the REST or MCP client. The campaign id has
@@ -551,7 +569,9 @@ AccessReviewStore::open_campaign(std::string title, std::string created_by,
     rnames.reserve(frozen_population.size());
     snapshots.reserve(frozen_population.size());
     scopes.reserve(frozen_population.size());
+    std::size_t grant_index = 0;
     for (const auto& g : frozen_population) {
+        ++grant_index;
         // The one bound shared with the attest endpoints (access_review_model.hpp): a grant whose
         // scope could never be attested must not be frozen into a campaign.
         if (!scope_group_id_within_bounds(g.scope_group_id))
@@ -565,7 +585,8 @@ AccessReviewStore::open_campaign(std::string title, std::string created_by,
             !attest_grant_fields_within_bounds(g.principal_type, g.principal_id, g.role_name,
                                                g.scope_group_id))
             return std::unexpected(std::string(kBadRequestPrefix) +
-                                   std::string(kGrantFieldInvalidMessage));
+                                   unattestable_grant_message(g, grant_index,
+                                                              frozen_population.size()));
         ptypes.emplace_back(g.principal_type);
         pids.emplace_back(g.principal_id);
         rnames.emplace_back(g.role_name);

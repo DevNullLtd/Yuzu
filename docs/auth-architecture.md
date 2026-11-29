@@ -4880,11 +4880,13 @@ that are not valid UTF8 and may need cleaning before it loads; that step was not
 with a single-byte encoding `left()` counts bytes, so a cut can fall inside a multibyte sequence; what that does to
 the validity of the JSON response was not verified.
 
-**Grants whose ids are empty or exceed 1024 bytes.** No known creation path produces an id longer than the limit.
-If a grant held one, opening a campaign is refused with `400` (the attest text, `principal_type, principal_id and
-role_name must be 1-1024 bytes without NUL`) and no campaign is created, because a frozen grant like that could
-never be attested. The grant is never dropped or shortened, and the export still lists it, so it can be found
-there and corrected.
+**Grants whose ids are empty or exceed 1024 bytes.** The group role assignment write (REST and MCP) refuses a
+`principal_type`, `principal_id` or `role_name` that is empty or longer than 1024 bytes, so that route cannot
+produce one. Other sources carry no cap of their own (a role created with a long name, an engine principal id). If
+a grant held one, opening a campaign is refused with `400` (`bad_request: principal_type, principal_id and
+role_name must be 1-1024 bytes without NUL`, followed by the position of the first such grant and its fields, each
+cut to 64 bytes) and no campaign is created, because a frozen grant like that could never be attested. The grant is
+never dropped or shortened, and the export still lists it, so it can be found there and corrected.
 
 **Lost COMMIT.** One history event is one committed decision transaction. When the connection drops after
 COMMIT was sent, the server cannot tell whether the decision was recorded and answers a write failure (503 on

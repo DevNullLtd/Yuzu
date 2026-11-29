@@ -1282,7 +1282,7 @@ Assign a role to a principal within this management group. Only the `Operator` a
 }
 ```
 
-**Other errors:** `400` if `role_name`, `principal_id` or `principal_type` contains a NUL or other control byte (audited `management_group.assign_role`, `result=denied`, `detail=invalid_role_name`, `invalid_principal_id` or `invalid_principal_type`), or if any of the three is not valid UTF-8; `400` (no audit row) if `principal_type` is anything other than `user` or `group` (`engine` is refused by the store with its own `400`, since engine principals cannot hold scoped role assignments); once the body is a JSON object whose `principal_type`, `principal_id` and `role_name`, where present, are strings, with `principal_id` and `role_name` present (`400`, no row, otherwise), the permission check comes first, so a caller without rights on the group gets `403` and no `management_group.*` audit row whatever the field values hold (the permission check writes its own `auth.*` denied row); `404` if the group does not exist (no audit row, no retry hint); `503` if the store could not apply the assignment (audited `result=failure`, `detail=store_error`, with a retry hint). `assigned: true` and the success audit row are only produced after the store reports the assignment.
+**Other errors:** `400` if `role_name`, `principal_id` or `principal_type` contains a NUL or other control byte (audited `management_group.assign_role`, `result=denied`, `detail=invalid_role_name`, `invalid_principal_id` or `invalid_principal_type`), or if any of the three is not valid UTF-8; `400` (no audit row) if `principal_type`, `principal_id` or `role_name` is empty or longer than 1024 bytes (`principal_type, principal_id and role_name must be 1-1024 bytes`; the access review freezes and attests this row by exactly those fields, so a longer one could never be reviewed); `400` (no audit row) if `principal_type` is anything other than `user` or `group` (`engine` is refused by the store with its own `400`, since engine principals cannot hold scoped role assignments); once the body is a JSON object whose `principal_type`, `principal_id` and `role_name`, where present, are strings, with `principal_id` and `role_name` present (`400`, no row, otherwise), the permission check comes first, so a caller without rights on the group gets `403` and no `management_group.*` audit row whatever the field values hold (the permission check writes its own `auth.*` denied row); `404` if the group does not exist (no audit row, no retry hint); `503` if the store could not apply the assignment (audited `result=failure`, `detail=store_error`, with a retry hint). `assigned: true` and the success audit row are only produced after the store reports the assignment.
 
 ---
 
@@ -5160,8 +5160,10 @@ below.
 **Responses:** `201` — `{campaign_id, grant_count}`. `400` — invalid JSON,
 or `title` missing, empty, longer than 256 bytes or containing a NUL byte (neither an over-long nor a
 NUL-bearing title writes an audit row), or a grant in the population that could never be attested (an
-empty or over-long `principal_type`, `principal_id` or `role_name`, or an over-long `scope_group_id`; the message
-is the attest text, no campaign is created, and a `failure` `access_review.campaign_opened` row is written). `403` without `AccessReview:Attest` (or an
+empty, over-long or NUL-bearing `principal_type`, `principal_id` or `role_name`, with the message `bad_request: principal_type,
+principal_id and role_name must be 1-1024 bytes without NUL` followed by the position of the first such grant and its fields, each cut to 64
+bytes; or an over-long `scope_group_id`, with `bad_request: scope_group_id must be at most 256 bytes without NUL`). No campaign is created and a
+`failure` `access_review.campaign_opened` row is written. Find the grant in `GET /api/v1/access-reviews/export` and correct it. `403` without `AccessReview:Attest` (or an
 engine-classed caller), or for a browser (session-cookie) request that
 carries no `Origin`/`Referer` naming this site (audited as `csrf.denied`;
 API-token callers are exempt). `415` — `Content-Type` is not
@@ -5373,9 +5375,10 @@ decision. `400`, one cause each:
   message is `principal_type, principal_id and role_name must be 1-1024 bytes without NUL`. It is decided
   before any lookup, so it holds for all three principal types, and it writes no audit row (the schema
   `maxLength` values are discovery metadata; the handler enforces the limit). The limit bounds the
-  audit rows and no known creation path produces a longer id. Opening a campaign refuses a grant with an
-  empty or longer field (`400`, the same message), so a campaign never holds a grant that cannot be
-  attested.
+  audit rows. The group role assignment routes refuse a longer or empty field where it is written, and a
+  grant that still has one (a role created with a longer name, an engine principal id) makes
+  `POST /api/v1/access-reviews` refuse the open (`400`, the same text with a pointer to the first such
+  grant), so a campaign never holds a grant that cannot be attested.
 - `justification` is present and not a string (a number, boolean, array or object; `null` counts as
   absent). It is refused before the gate and writes no audit row: an entry cannot be corrected once
   recorded, so a note is never read as empty and dropped.
@@ -5567,7 +5570,7 @@ Audited as `access_review.closed`.
 
 | Action | Description |
 |---|---|
-| `access_review.exported` | Cross-principal grant export pulled via `GET /api/v1/access-reviews/export`, the MCP `export_access_review` tool or the dashboard's Current grants panel (`GET /fragments/access/reviews/grants`). `target_type=AccessReview`, `detail=format=<json\|csv\|view> rows=<N> rbac_enforcement=<value> group_scoped_rows=<m>`, where `<m>` is the number of export rows at management-group scope; the MCP tool's `detail` has no `format=` token (`rows=<N> rbac_enforcement=<value> group_scoped_rows=<m>`). `result=success`. |
+| `access_review.exported` | Cross-principal grant export pulled via `GET /api/v1/access-reviews/export`, the MCP `export_access_review` tool the dashboard's Current grants panel (`GET /fragments/access/reviews/grants`) or the Settings Access reviews grants table (`GET /fragments/settings/access-reviews`, `format=view`, with ` surface=settings` appended to the `detail`). `target_type=AccessReview`, `detail=format=<json\|csv\|view> rows=<N> rbac_enforcement=<value> group_scoped_rows=<m>`, where `<m>` is the number of export rows at management-group scope; the MCP tool's `detail` has no `format=` token (`rows=<N> rbac_enforcement=<value> group_scoped_rows=<m>`). `result=success`. |
 | `access_review.list` | Campaign list pulled via `GET /api/v1/access-reviews` or the dashboard fragment `GET /fragments/access/reviews/campaigns`. `target_type=AccessReview`. `result=success`. |
 | `access_review.campaign_opened` | Review campaign opened via `POST /api/v1/access-reviews`. `target_id=<campaign_id>`, `detail=grants=<N> rbac_enforcement=<value> group_scoped_grants=<m>` on success (`<m>` is the number of frozen grants at management-group scope). `result` ∈ {`success`, `failure`}. |
 | `access_review.attested` | Reviewer recorded `decision=attested` via `POST /api/v1/access-reviews/{id}/attestations` (or MCP `record_attestation`). `target_id=<campaign_id>` alone; the grant is in `detail` (see the attestations route for the `detail` shapes). `result` ∈ {`success`, `failure`, `denied`}: `denied` when the reviewer is the subject of the grant (`sod_self_subject`, `sod_engine_owner`, `sod_group_member`), `failure` when the lookup behind that check was unavailable (`sod_check_unavailable store=engine\|rbac`) or the store failed. |
@@ -5582,7 +5585,9 @@ engine session refused by an MCP twin writes only the `mcp.<tool>` wrapper row a
 `access_review.*` row.
 The Settings Access reviews fragments (`GET /fragments/settings/access-reviews` and its
 `/campaign` view) write the same denied rows, under `access_review.list` and
-`access_review.get`, with an empty `target_id`.
+`access_review.get`, with an empty `target_id`; a successful view of the grants table also writes one
+`access_review.exported` success row (the table loads with the Settings page and again after each open,
+decision or close made from it, so one visit can write several).
 `access_review.campaign_opened` and `access_review.attested` also record
 `result=denied`, `detail=content_type_not_json` (empty `target_id`) when a
 request is refused with `415`.

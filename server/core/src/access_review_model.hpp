@@ -311,11 +311,13 @@ inline constexpr std::string_view kCampaignIdInvalidMessage =
 /// `oidc:<iss>#<sub>` with `iss` and `sub` each capped at 255 bytes by `oidc_provider.cpp` (about
 /// 516 bytes), a SAML principal caps each component the same way, and an IdP group is stored as
 /// `<source>:<external_id>` with an external id up to 512 bytes (`kMaxExternalIdLength` in
-/// `rbac_store.cpp`). `RbacStore::create_role` and the engine principal id carry no length cap of
-/// their own, so 1024 is a bound on what is attestable, not a proven upper bound of every store.
-/// No known creation path produces a longer id. `open_campaign` refuses a grant whose
-/// `principal_id` or `role_name` is longer (or any key field empty), so a campaign never holds a
-/// grant that cannot be attested.
+/// `rbac_store.cpp`). A group role assignment is bounded to the same 1024 where it is written
+/// (`ManagementGroupStore::assign_role`, `kMgmtGroupPrincipalIdMaxBytes` in `mgmt_group_limits.hpp`,
+/// pinned equal in access_review_model.cpp). `RbacStore::create_role` and the engine principal id
+/// carry no length cap of their own, so 1024 is a bound on what is attestable, not a proven upper
+/// bound of every store. `open_campaign` refuses a grant whose `principal_id` or `role_name` is
+/// longer (or any key field empty) and names the first one, so a campaign never holds a grant that
+/// cannot be attested.
 /// A row carries at most three such fields (`audit_token` neutralises bytes but does not shorten
 /// them), so an audit row stays under about 3.3 KiB.
 inline constexpr std::size_t kPrincipalIdMaxLen = 1024;
@@ -323,7 +325,9 @@ inline constexpr std::size_t kRoleNameMaxLen = 1024;
 
 /// The refusal text REST (400) and MCP (invalid-params) return for an attestation grant field that
 /// is over its cap or holds a NUL byte, so the two transports (and the store backstop, which
-/// prefixes `bad_request: `) cannot drift. An EMPTY field keeps its own "required" refusal. The
+/// prefixes `bad_request: `) cannot drift. At an attest an EMPTY field keeps its own "required"
+/// refusal; `open_campaign` answers an empty key field with this text too, followed by a bounded
+/// pointer to the first offending grant, so it never starts a campaign it could not complete. The
 /// number is spelled out in the text, so the `static_assert`s below pin it to the constants:
 /// change the text and the asserts together with `kPrincipalIdMaxLen`/`kRoleNameMaxLen`.
 inline constexpr std::string_view kGrantFieldInvalidMessage =
