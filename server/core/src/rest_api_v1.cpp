@@ -5750,10 +5750,15 @@ void RestApiV1::register_routes(
             // Bounded: this route has no length cap (a row over the assign cap, written some other
             // way, must stay removable), so the audit detail is cut here rather than carrying a
             // multi-MiB body into the audit store.
+            // The values passed `mgmt_text_ok` (valid UTF-8), so backing the cut up over
+            // continuation bytes ends it on a character boundary.
             const auto cut = [](const std::string& v) {
-                return v.size() > kMgmtGroupPrincipalIdMaxBytes
-                           ? v.substr(0, kMgmtGroupPrincipalIdMaxBytes) + "~"
-                           : v;
+                if (v.size() <= kMgmtGroupPrincipalIdMaxBytes)
+                    return v;
+                std::size_t n = kMgmtGroupPrincipalIdMaxBytes;
+                while (n > 0 && (static_cast<unsigned char>(v[n]) & 0xC0) == 0x80)
+                    --n;
+                return v.substr(0, n) + "~";
             };
             audit_fn(req, "management_group.unassign_role", "success", "ManagementGroup", group_id,
                      cut(principal_id) + ":" + cut(role_name));

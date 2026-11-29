@@ -676,7 +676,14 @@ TEST_CASE("ManagementGroupStore: assign_role bounds the three key fields (#6969)
                             // becomes 3 bytes), so the cap holds only if the store refuses it.
                             make("user", std::string("al\xFF" "ice"), "Operator"),
                             make("user", std::string("al\0ice", 6), "Operator"),
-                            make("user", "al\x01" "ice", "Operator")}) {
+                            make("user", "al\x01" "ice", "Operator"),
+                            // The bad byte in the other two fields, DEL, a truncated and an
+                            // overlong UTF-8 sequence.
+                            make("user\xFF", "alice", "Operator"),
+                            make("user", "alice", "Operator\x01"),
+                            make("user", "al\x7F" "ice", "Operator"),
+                            make("user", "al\xC3", "Operator"),
+                            make("user", "al\xC0\x80" "ice", "Operator")}) {
         auto r = store.assign_role(bad);
         REQUIRE_FALSE(r.has_value());
         CHECK(r.error() == text); // a fixed text, never an echo of the value

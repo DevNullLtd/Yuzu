@@ -651,6 +651,7 @@ TEST_CASE("access-review campaign view: a served campaign writes one access_revi
             r.cookie_get(std::string(kListFragment) + "?campaign_id=" + r.campaign_id, bob);
         REQUIRE(res);
         CHECK_THAT(res->body, ContainsSubstring("Access review data unavailable"));
+        CHECK_THAT(res->body, !ContainsSubstring(kCampaignTitle));
         CHECK(r.success_rows("access_review.get") == 0);
     }
     SECTION("an unknown campaign and a malformed id write no row") {

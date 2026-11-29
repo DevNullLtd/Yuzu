@@ -817,8 +817,8 @@ listed; the gate, flag != revoke, append-only history with no prune, and reviewe
   fails until the row is corrected. The export lists the row, so it can be found there.
 - **A grant whose ids are empty or too long blocks opening a campaign.** A role or principal id that is empty or
   longer than 1024 bytes cannot be attested, so `open_campaign` refuses the whole open with `400` (the attest text,
-  with the position and fields of the first such grant, each cut to 64 bytes) instead of freezing a grant that would
+  with the first such grant: its position among the frozen grants, its fields and scope each cut to 64 bytes, and how many there are) instead of freezing a grant that would
   stay pending for good. This holds for a fleet-wide grant as well. The grant is never dropped or shortened; the
   export lists it, so it can be found there. The group role assignment write bounds the three fields at 1024
   bytes where it is written (a delegated `ManagementGroup:Write` holder could otherwise have made every open fail),
-  so the remaining sources are dormant: no route creates a role (`RbacStore::create_role` has no production caller) and an engine principal id (unbounded on MCP, 128 bytes on REST) cannot hold a non-system role, so it never reaches the grant table. A grant that still holds one, through a bypassed write, is found in the export and a group role is removed with `DELETE /api/v1/management-groups/{id}/roles`.
+  so the remaining sources are dormant: no route creates a role (`RbacStore::create_role` has no production caller) and an engine principal id (unbounded on MCP, a slug of 128 bytes on REST) cannot hold a non-system role, so it never reaches the grant table. A grant that still holds one, through a bypassed write, is found in the export and a group role is removed with `DELETE /api/v1/management-groups/{id}/roles`.

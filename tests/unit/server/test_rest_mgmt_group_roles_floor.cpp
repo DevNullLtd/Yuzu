@@ -342,14 +342,33 @@ TEST_CASE("DELETE /management-groups/{id}/roles: a row over the assign cap is st
     h.audits.clear();
     auto res = h.sink.dispatch("DELETE", path,
                                R"({"principal_id":")" + std::string(5000, 'x') +
-                                   R"(","role_name":"Viewer"})",
+                                   R"(","role_name":")" + std::string(3000, 'r') + R"("})",
                                "application/json");
     REQUIRE(res);
     CHECK(res->status == 200);
     REQUIRE(h.audits.size() == 1);
     CHECK(h.audits[0].action == "management_group.unassign_role");
-    CHECK(h.audits[0].detail.size() <= 1024 + 1 + 1 + sizeof("Viewer"));
-    CHECK(h.audits[0].detail.find(std::string(1024, 'x') + "~:Viewer") == 0);
+    CHECK(h.audits[0].detail ==
+          std::string(1024, 'x') + "~:" + std::string(1024, 'r') + "~");
+
+    // A value that fits is recorded whole, byte for byte, as before.
+    h.audits.clear();
+    auto small = h.sink.dispatch("DELETE", path, R"({"principal_id":"jane","role_name":"Viewer"})",
+                                 "application/json");
+    REQUIRE(small);
+    REQUIRE(h.audits.size() == 1);
+    CHECK(h.audits[0].detail == "jane:Viewer");
+
+    // The cut never splits a multi-byte character: 1023 ASCII bytes then a 2-byte character puts
+    // byte 1024 inside the character, so the cut backs up to 1023.
+    h.audits.clear();
+    auto split = h.sink.dispatch("DELETE", path,
+                                 R"({"principal_id":")" + std::string(1023, 'x') + "\xC3\xA9" +
+                                     std::string(10, 'y') + R"(","role_name":"Viewer"})",
+                                 "application/json");
+    REQUIRE(split);
+    REQUIRE(h.audits.size() == 1);
+    CHECK(h.audits[0].detail == std::string(1023, 'x') + "~:Viewer");
 }
 
 TEST_CASE("POST /management-groups/{id}/roles: ForensicsAnalyst is refused at group scope exactly "

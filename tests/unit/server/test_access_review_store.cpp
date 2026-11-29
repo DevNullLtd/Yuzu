@@ -2582,6 +2582,20 @@ TEST_CASE("open_campaign refuses a grant whose principal, role or type could nev
         CHECK(r.error().size() < 500); // a 1025-byte id is not echoed whole
         CHECK(r.error().find(std::string(65, 'x')) == std::string::npos);
         CHECK(r.error().find('\0') == std::string::npos);
+        CHECK(r.error().find("such grants") == std::string::npos); // one offender: no count
+    }
+    {
+        // A key-field offender first and a bad scope later: the lead is the first one's cause.
+        const std::string long_scope(yuzu::server::kScopeGroupIdMaxLen + 1, 's');
+        auto r = store.open_campaign("Order", "admin",
+                                     {GrantRef{"user", "", "Viewer", "{}", ""},
+                                      GrantRef{"user", "b", "Viewer", "{}", long_scope}},
+                                     "enabled");
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error().starts_with("bad_request: " +
+                                    std::string(yuzu::server::kGrantFieldInvalidMessage) +
+                                    " (grant 1 of 2: "));
+        CHECK(r.error().ends_with("; 2 such grants in all"));
     }
     {
         // The pointer shows what to look for, and is neutralised: an id holding a separator,
