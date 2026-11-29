@@ -408,8 +408,8 @@ int exec_ddl_batch(sqlite3* db, const char* ddl, char** err_msg) {
 //
 // The mechanism (the protected DACL, the create/re-secure/planted-file pass, the owner and
 // hard-link tests, the access-denied look) is yuzu::win::secure_db_files in
-// agents/shared/win_owner_only_db_dacl.hpp, shared with KvStore::open (kv_store.db). What stays
-// here is what is Echo's own:
+// agents/shared/win_owner_only_db_dacl.hpp, shared with KvStore::open (kv_store.db). It is the
+// Windows counterpart of the 0600 pass in open(). What stays here is what is Echo's own:
 //  - -journal is on the list because SQLite replays a HOT rollback journal found beside the
 //    database BEFORE it looks at the WAL, as the agent: a journal planted by a local user would
 //    otherwise rewrite echo_config (the #559 class).

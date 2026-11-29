@@ -1904,8 +1904,10 @@ TEST_CASE("KvStore (Windows): a foreign-owned kv_store.db is moved aside and a f
         *other = std::move(constructed);
         CHECK(other->moved_aside_at_open()); // and by the move assignment
         CHECK_FALSE(other->get("p", "k").has_value()); // the store opens empty
-        REQUIRE(other->set("p", "k2", "v2"));
+        REQUIRE(other->set("p", "k2", "v2")); // the WAL is live
         CHECK(other->get("p", "k2").value_or("") == "v2");
+        for (const char* sfx : kFiles) // the live four, while the recovered store is open
+            assert_owner_only(d.file(sfx));
     }
 
     const auto asides = aside_main_names(d.dir.path);
@@ -1919,10 +1921,6 @@ TEST_CASE("KvStore (Windows): a foreign-owned kv_store.db is moved aside and a f
     CHECK(facts_after.allowed == facts_before.allowed);
 
     CHECK(token_or_system_or_admin(owner_sid(d.db)));
-    for (const char* sfx : {"", "-wal", "-shm", "-journal"}) {
-        if (sfx[0] == '\0' || fs::exists(d.file(sfx)))
-            assert_owner_only(d.file(sfx));
-    }
 
     auto second = KvStore::open(d.db); // the fresh store is ours: nothing more to move
     REQUIRE(second.has_value());
@@ -2077,8 +2075,10 @@ TEST_CASE("KvStore (Windows): a kv_store.db that denies the agent account all ac
         REQUIRE(opened.has_value());
         CHECK(opened->moved_aside_at_open());
         CHECK_FALSE(opened->get("p", "k").has_value());
-        REQUIRE(opened->set("p", "k2", "v2"));
+        REQUIRE(opened->set("p", "k2", "v2")); // the WAL is live
         CHECK(opened->get("p", "k2").value_or("") == "v2");
+        for (const char* sfx : kFiles) // the live four, while the recovered store is open
+            assert_owner_only(d.file(sfx));
     }
     const auto asides = aside_main_names(d.dir.path);
     REQUIRE(asides.size() == 1);
@@ -2089,10 +2089,6 @@ TEST_CASE("KvStore (Windows): a kv_store.db that denies the agent account all ac
     // The agent did not touch their permissions (asserted before any hand-back).
     CHECK(open_error(aside, READ_CONTROL) == ERROR_ACCESS_DENIED);
     CHECK(open_error(aside_wal, READ_CONTROL) == ERROR_ACCESS_DENIED);
-    for (const char* sfx : kFiles) {
-        if (sfx[0] == '\0' || fs::exists(d.file(sfx)))
-            assert_owner_only(d.file(sfx));
-    }
     {
         auto second = KvStore::open(d.db); // the fresh store is ours: nothing more to move
         REQUIRE(second.has_value());
@@ -2221,6 +2217,7 @@ TEST_CASE("KvStore (Windows): a read-only kv_store.db that is not ours never lea
         const bool still_read_only = attrs != INVALID_FILE_ATTRIBUTES &&
                                      (attrs & FILE_ATTRIBUTE_READONLY) != 0;
         CAPTURE(still_read_only);
+        SUCCEED("the read-only attribute of the aside file is recorded above (run with -s)");
     } else {
         CHECK(asides.empty());
         CHECK(read_file(d.db) == before); // refused: kv_store.db keeps its bytes
