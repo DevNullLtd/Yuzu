@@ -1225,7 +1225,8 @@ endif
 # partition rule above, and sum per shard. Count is not time: use the sums, not the counts.
 #
 # RE-BALANCE 2026-11-26 (#7877 item 31, R1): tag [7877] (the Spark Registry rename-plus-recreate
-# cases, 39 of them, all also tagged [mechanism]) is placed in shard A. The [mechanism] tag had
+# cases, 39 of them when it was placed, and since #7877 item 48 the File interval cases, all also
+# tagged [mechanism]) is placed in shard A. The [mechanism] tag had
 # put them in shard B, which on Windows then ran past its 50% budget
 # (docs/testing/unit-test-conventions.md); [7877] is in A's tag list, so they run there instead
 # and B drops back. A dedicated shard is the longer-term answer; a follow-up issue is filed when

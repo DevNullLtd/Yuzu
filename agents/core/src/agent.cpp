@@ -1694,7 +1694,7 @@ public:
                         const auto configured_s = cfg_.spark_file_path_verify_interval_s;
                         // 1..4 s was configured and raised to the floor.
                         const char* note = (configured_s >= 1 &&
-                                            file_path_verify.count() > configured_s * 1000)
+                                            file_path_verify.count() > std::int64_t{configured_s} * 1000)
                                                ? "; the configured value was raised to the floor"
                                                : "";
                         spdlog::info("SparkEngine: File path verification: every {} ms "

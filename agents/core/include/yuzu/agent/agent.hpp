@@ -115,8 +115,8 @@ struct Config {
     // schedules no verification of any kind, so a renamed, moved or replaced watched
     // directory stays healthy and silent, and a directory that cannot be verified is no
     // longer faulted. The setting is per agent and covers every File watch on it. Each
-    // check re-opens every idle watched directory by path; on a directory with an auditing
-    // SACL that can write Security-log events. A value of 1..4 is raised to 5 s; the CLI
+    // check re-opens every idle watched directory by path, and on a directory with an auditing
+    // SACL an open can write a Security-log event. A value of 1..4 is raised to 5 s; the CLI
     // refuses a negative or a value above 86400 on every OS (also under --spark-disable).
     // Rollback: set it back or unset it and restart the agent, nothing persists. Windows
     // only: accepted and ignored on Linux and macOS, where there is no File mechanism.

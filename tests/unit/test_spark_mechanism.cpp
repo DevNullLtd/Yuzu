@@ -16211,6 +16211,8 @@ TEST_CASE("File spark (real mechanism): with interval 0 a renamed parent directo
     CHECK(faulted);
     CHECK(verify_counter(*raw, &FileMechanismDebugCounters::verify_launched) >= 1);
     CHECK(verify_counter(*raw, &FileMechanismDebugCounters::verify_lost) >= 1);
+    // The hook is the secondary observer of the silence above: show that it counts.
+    CHECK(hook_calls->load(std::memory_order_relaxed) >= 1);
     engine.disarm(*sub);
     engine.stop();
 }
@@ -16256,7 +16258,15 @@ TEST_CASE("File spark (real mechanism): with interval 0 a parent directory held 
     CHECK(verify_counter(*raw, &FileMechanismDebugCounters::verify_launched) == 0);
 
     holder.reset();
-    std::filesystem::create_directories(tree.parent, ec);
+    // The mechanism's own handle may still hold the delete pending for a moment: retry the
+    // recreate instead of ignoring a failure.
+    REQUIRE(eventually(
+        [&] {
+            std::error_code create_ec;
+            std::filesystem::create_directories(tree.parent, create_ec);
+            return !create_ec && std::filesystem::exists(tree.parent, create_ec);
+        },
+        kDeafBound));
     { std::ofstream(tree.file) << "recreated"; }
     expect_fire_after_repair(*raw, engine, got, *sub, spec, tree.file);
     engine.disarm(*sub);
@@ -16285,8 +16295,19 @@ TEST_CASE("File spark (real mechanism): with interval 0 a deleted and recreated 
     std::error_code ec;
     std::filesystem::remove(tree.file, ec);
     std::filesystem::remove(tree.parent, ec);
-    REQUIRE_FALSE(std::filesystem::exists(tree.parent));
-    std::filesystem::create_directories(tree.parent, ec);
+    REQUIRE(eventually(
+        [&] {
+            std::error_code probe_ec;
+            return !std::filesystem::exists(tree.parent, probe_ec) && !probe_ec;
+        },
+        kDeafBound));
+    REQUIRE(eventually(
+        [&] {
+            std::error_code create_ec;
+            std::filesystem::create_directories(tree.parent, create_ec);
+            return !create_ec && std::filesystem::exists(tree.parent, create_ec);
+        },
+        kDeafBound));
     { std::ofstream(tree.file) << "recreated"; }
     expect_fire_after_repair(*raw, engine, got, *sub, spec, tree.file);
     CHECK(verify_counter(*raw, &FileMechanismDebugCounters::verify_launched) == 0);

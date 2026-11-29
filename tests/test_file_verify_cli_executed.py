@@ -5,8 +5,8 @@ usage: test_file_verify_cli_executed.py <path-to-yuzu-agent>
 
 tests/test_file_verify_wiring_lexical.py pins the SOURCE TEXT of the option; it cannot see how
 the CLI11 parser treats an environment value. This runs the built agent, so a validator that
-silently drops an out-of-range env value, an empty value read as 0, or a lost range check is
-caught here. Two probes:
+silently drops an out-of-range env value, a lost range check, or an empty value read as 0
+(the empty-env boot case reads the EFFECTIVE value from the log line) is caught here. Two probes:
 
   1. Value handling. `--verify-plugin-signature x` makes the agent stop right after the range
      checks (utility mode), so a value that passes the checks ends with the "requires
@@ -22,6 +22,8 @@ import pathlib
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 
 ENV = "YUZU_AGENT_SPARK_FILE_PATH_VERIFY_INTERVAL"
 REG_ENV = "YUZU_AGENT_SPARK_REGISTRY_PATH_VERIFY_INTERVAL"
@@ -45,36 +47,62 @@ def probe(agent, cli=(), env=None):
 
 def expect_accepted(errs, label, agent, cli=(), env=None):
     rc, out = probe(agent, cli, env)
-    if PROBE_MSG not in out or RANGE_MSG in out or rc != 1:
-        errs.append(f"{label}: expected accepted (probe line, rc 1), got rc={rc}: {out[-300:]}")
+    if PROBE_MSG not in out or RANGE_MSG in out or rc == 0:
+        errs.append(f"{label}: expected accepted (probe line, rc non-zero), got rc={rc}: {out[-300:]}")
 
 
 def expect_range_refused(errs, label, agent, got, cli=(), env=None):
     rc, out = probe(agent, cli, env)
-    if rc != 1 or RANGE_MSG not in out or f"got {got}" not in out or PROBE_MSG in out:
-        errs.append(f"{label}: expected range refusal (rc 1, 'got {got}'), got rc={rc}: {out[-300:]}")
+    if rc == 0 or RANGE_MSG not in out or f"got {got}" not in out or PROBE_MSG in out:
+        errs.append(f"{label}: expected range refusal (rc non-zero, 'got {got}'), got rc={rc}: {out[-300:]}")
     if "--spark-file-path-verify-interval" not in out or ENV not in out:
         errs.append(f"{label}: refusal does not name the flag and the env var: {out[-300:]}")
 
 
 def expect_parse_error(errs, label, agent, cli=(), env=None):
     rc, out = probe(agent, cli, env)
-    if rc in (0, 1) or PROBE_MSG in out or RANGE_MSG in out:
-        errs.append(f"{label}: expected a parser error (rc not 0/1, no probe/range line), "
-                    f"got rc={rc}: {out[-300:]}")
+    # A parser error is a clean exit with CLI11's message: never a signal (rc < 0 on POSIX),
+    # never the probe line and never the range line.
+    if rc == 0 or rc < 0 or "Could not convert" not in out or PROBE_MSG in out or RANGE_MSG in out:
+        errs.append(f"{label}: expected a CLI11 conversion error, got rc={rc}: {out[-300:]}")
 
 
-def boot_line(agent, tmp, cli=(), env=None, wait=8):
+def boot_line(agent, tmp, cli=(), env=None, wait=8, liveness="Server address", expect_line=True):
+    """Boot the agent against an unreachable server and return its File effective-state lines.
+
+    With expect_line the agent is killed as soon as the line is logged (cap 60 s: a slow
+    sanitizer build must not turn into a false red); without it (--spark-disable: no line is
+    the expected outcome) the agent runs for `wait` seconds once the always-logged liveness
+    line has appeared, so "no line" cannot be an agent that never started."""
     args = [agent, "--server", "127.0.0.1:1", "--no-tls", "--data-dir", str(tmp / "data"),
             "--plugin-dir", str(tmp / "plugins"), "--log-level", "info", *cli]
     p = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                          env=clean_env(env))
+    lines, alive, found = [], threading.Event(), threading.Event()
+
+    def reader():
+        for ln in p.stdout:
+            lines.append(ln)
+            if liveness in ln:
+                alive.set()
+            if "File path verification" in ln:
+                found.set()
+
+    th = threading.Thread(target=reader, daemon=True)
+    th.start()
     try:
-        out, _ = p.communicate(timeout=wait)
-    except subprocess.TimeoutExpired:
+        if expect_line:
+            found.wait(timeout=60)
+        else:
+            alive.wait(timeout=60)
+            time.sleep(wait)
+    finally:
         p.kill()
-        out, _ = p.communicate()
-    return [ln for ln in out.splitlines() if "File path verification" in ln]
+        p.wait()
+        th.join(timeout=10)
+    if not alive.is_set() and not found.is_set():
+        lines.append("NOT-ALIVE: the agent never logged its liveness line\n")
+    return [ln for ln in lines if "File path verification" in ln or ln.startswith("NOT-ALIVE")]
 
 
 def main():
@@ -127,6 +155,14 @@ def main():
              ["every 5000 ms", "raised to the floor"], ["every 5000 ms"]),
             ("7", ["--spark-file-path-verify-interval", "7"], {},
              ["every 7000 ms"], ["every 7000 ms"]),
+            # An empty variable is "unset" (the default, ON), never 0 (OFF).
+            ("env empty", [], {ENV: ""}, ["every 5000 ms"], ["every 5000 ms"]),
+            # CLI11 quirks, pinned by their EFFECTIVE value so a parser upgrade that changes
+            # one turns this red. None of them lands a non-zero-looking string on OFF.
+            ("env 0,5 (comma list reads as 5)", [], {ENV: "0,5"}, ["every 5000 ms"], ["every 5000 ms"]),
+            ("env 5,0 (comma list reads as 50)", [], {ENV: "5,0"}, ["every 50000 ms"], ["every 50000 ms"]),
+            ("env 010 (octal prefix reads as 8)", [], {ENV: "010"}, ["every 8000 ms"], ["every 8000 ms"]),
+            ("env -0 (zero)", [], {ENV: "-0"}, ["OFF (interval 0)"], ["off (Windows only; ignored)"]),
         ]
         for label, cli, env, win, other in cases:
             lines = boot_line(agent, tmp, cli, env)
@@ -140,9 +176,11 @@ def main():
                     errs.append(f"boot {label}: line lacks {n!r}: {text[-300:]}")
             if label == "7" and "raised" in text:
                 errs.append(f"boot {label}: a value above the floor must not claim a raise")
-        # --spark-disable instantiates no SparkEngine, so no line is logged.
-        if boot_line(agent, tmp, ["--spark-disable"]):
-            errs.append("boot --spark-disable: a File effective-state line was logged")
+        # --spark-disable instantiates no SparkEngine, so no line is logged (the agent is
+        # proven alive by its liveness line first).
+        got = boot_line(agent, tmp, ["--spark-disable"], expect_line=False)
+        if got:
+            errs.append(f"boot --spark-disable: expected no File line from a live agent, got {got}")
 
     if errs:
         print("FAIL:\n" + "\n".join(errs))
