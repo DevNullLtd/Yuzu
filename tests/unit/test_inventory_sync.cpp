@@ -7362,6 +7362,31 @@ TEST_CASE("component facet: every answer that is not a usable read is status-onl
     }
 }
 
+TEST_CASE("component facet: a sweep that ended without an answer is never cached",
+          "[sync][collector][component]") {
+    fake_all_supported();
+    using yuzu::shared::BoundedCallStatus;
+    Collector base(apps_and_component(), must_complete_tuning());
+    baseline(base);
+    for (const auto outcome : {BoundedCallStatus::TimedOut, BoundedCallStatus::Rejected}) {
+        g_comp.reset();
+        standard_rows();
+        Collector c(apps_and_component(), component_call_ends(outcome));
+        c.kv = base.kv;
+        const auto first = run_cycle(c, true);
+        REQUIRE(first.comp.has_value());
+        CHECK(first.comp->status == "timeout");
+        CHECK(g_comp.calls == 0); // the runner ended the call without running it
+        c.ack();
+        // Inside the cooldown the table facets answer from their cache; the component's answer was
+        // not cached, so its dispatch is the runner's next call, and it completes.
+        const auto second = run_cycle(c, true);
+        CHECK(g_comp.calls == 1);
+        REQUIRE(second.comp.has_value());
+        CHECK(second.comp->status == "full");
+    }
+}
+
 TEST_CASE("component facet: a status-only acknowledgement clears the acked set and the token, "
           "and the next usable cycle is full, restart or not",
           "[sync][collector][component]") {
@@ -7829,6 +7854,19 @@ TEST_CASE("component facet: an acknowledged status-only section releases the hol
     CHECK(g_comp.calls == 1);
     REQUIRE(next.comp.has_value());
     CHECK(next.comp->status == "full");
+    // Sync now after that acknowledgement does not hold it again: a forced send clears the
+    // status bookkeeping, not the fact that the server has answered.
+    Collector sync_now({{"component_inventory", &kFakeComponentDesc}}, must_complete_tuning());
+    REQUIRE(run_cycle(sync_now, true).comp.has_value());
+    sync_now.ack();
+    sync_now.pass_cooldown();
+    const int calls_before = g_comp.calls;
+    const auto forced = sync_now.collect_forced();
+    REQUIRE(forced.has_value());
+    CHECK(g_comp.calls == calls_before + 1);
+    const V3Sec* forced_comp = find_sec(sections_of(forced->first), kFacetComp);
+    REQUIRE(forced_comp != nullptr);
+    CHECK(forced_comp->status == "full");
     // A nacked first report releases nothing.
     Collector nacked({{"component_inventory", &kFakeComponentDesc}}, must_complete_tuning());
     REQUIRE(run_cycle(nacked, true).comp.has_value());

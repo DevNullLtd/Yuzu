@@ -588,6 +588,68 @@ SectionPlan status_section(std::string facet, V3Status status, std::string token
     return p;
 }
 
+namespace {
+
+/// The delta tail both planners share: `full` when there is no acked set, one is forced or the
+/// delta would not fit; `unchanged` when nothing moved; else a `delta` of `cur` rows whose hash is
+/// not acked (into `p.*rows`) and acked hashes no longer current (`p.deletes`). A same-set answer
+/// whose token moved is an empty delta (`token_changed`), so the server learns the token.
+template <class Row>
+void plan_delta(SectionPlan& p, const std::vector<Row>& cur, const std::vector<std::string>& hashes,
+                const std::optional<AckedSet>& acked, bool need_full,
+                std::vector<Row> SectionPlan::*rows, std::size_t max_adds, bool token_changed) {
+    const auto make_full = [&] {
+        p.status = V3Status::full;
+        p.base.clear();
+        p.expect.clear();
+        p.*rows = cur;
+        p.deletes.clear();
+    };
+    if (!acked || need_full) {
+        make_full();
+        return;
+    }
+
+    // A delta against the acked set: both sides are sorted, so the two differences are linear.
+    std::vector<std::string> gone;
+    std::set_difference(acked->row_hashes.begin(), acked->row_hashes.end(), p.row_hashes.begin(),
+                        p.row_hashes.end(), std::back_inserter(gone));
+    std::vector<Row> added;
+    for (std::size_t i = 0; i < cur.size(); ++i) {
+        if (!std::binary_search(acked->row_hashes.begin(), acked->row_hashes.end(), hashes[i]))
+            added.push_back(cur[i]);
+    }
+    if (added.empty() && gone.empty()) {
+        if (acked->section_hash != p.section_hash) {
+            // The same rows under a different hash: the acked pair is not self-consistent. Resync.
+            make_full();
+        } else if (!token_changed) {
+            p.status = V3Status::full; // not sent
+            p.unchanged = true;
+        } else {
+            // Nothing to apply, but the server must learn the token: an empty delta stores it.
+            p.status = V3Status::delta;
+            p.base = p.expect = p.section_hash;
+        }
+        return;
+    }
+    if (added.size() > max_adds || gone.size() > kV3MaxDeletions) {
+        make_full();
+        return;
+    }
+    p.status = V3Status::delta;
+    p.base = acked->section_hash;
+    p.expect = p.section_hash;
+    p.*rows = std::move(added);
+    p.deletes = std::move(gone);
+    // A delta carries the `-` records too, so a near-total replacement can outgrow the full form;
+    // one that no longer fits the blob alone could never ship, so it falls back to the full section.
+    if (serialise_section(p).size() > kV3SectionByteBudget)
+        make_full();
+}
+
+} // namespace
+
 SectionPlan plan_section(std::string facet, std::vector<SwEntry> rows,
                          const std::optional<AckedSet>& acked, bool need_full) {
     SectionPlan p;
@@ -622,50 +684,7 @@ SectionPlan plan_section(std::string facet, std::vector<SwEntry> rows,
         return p;
     }
 
-    const auto make_full = [&] {
-        p.status = V3Status::full;
-        p.base.clear();
-        p.expect.clear();
-        p.adds = cur;
-        p.deletes.clear();
-    };
-    if (!acked || need_full) {
-        make_full();
-        return p;
-    }
-
-    // A delta against the acked set: both sides are sorted, so the two differences are linear.
-    std::vector<std::string> gone;
-    std::set_difference(acked->row_hashes.begin(), acked->row_hashes.end(), p.row_hashes.begin(),
-                        p.row_hashes.end(), std::back_inserter(gone));
-    std::vector<SwEntry> added;
-    for (std::size_t i = 0; i < cur.size(); ++i) {
-        if (!std::binary_search(acked->row_hashes.begin(), acked->row_hashes.end(), hashes[i]))
-            added.push_back(cur[i]);
-    }
-    if (added.empty() && gone.empty()) {
-        if (acked->section_hash == p.section_hash) {
-            p.status = V3Status::full; // not sent
-            p.unchanged = true;
-            return p;
-        }
-        // The same rows under a different hash: the acked pair is not self-consistent. Resync.
-        make_full();
-        return p;
-    }
-    if (added.size() > kV3MaxRows || gone.size() > kV3MaxDeletions) {
-        make_full();
-        return p;
-    }
-    p.status = V3Status::delta;
-    p.base = acked->section_hash;
-    p.expect = p.section_hash;
-    p.adds = std::move(added);
-    p.deletes = std::move(gone);
-    // A delta carries the `-` records too, so a near-total replacement can outgrow the full form;
-    // one that no longer fits the blob alone could never ship, so it falls back to the full section.
-    if (serialise_section(p).size() > kV3SectionByteBudget)
-        make_full();
+    plan_delta(p, cur, hashes, acked, need_full, &SectionPlan::adds, kV3MaxRows, false);
     return p;
 }
 
@@ -735,52 +754,8 @@ ComponentPlan plan_component_section(std::vector<SwComponent> rows,
     }
     const bool token_changed = !acked_token || p.token != *acked_token;
 
-    const auto make_full = [&] {
-        p.status = V3Status::full;
-        p.base.clear();
-        p.expect.clear();
-        p.components = cur;
-        p.deletes.clear();
-    };
-    if (!acked || need_full) {
-        make_full();
-        return out;
-    }
-
-    std::vector<std::string> gone;
-    std::set_difference(acked->row_hashes.begin(), acked->row_hashes.end(), p.row_hashes.begin(),
-                        p.row_hashes.end(), std::back_inserter(gone));
-    std::vector<SwComponent> added;
-    for (std::size_t i = 0; i < cur.size(); ++i) {
-        if (!std::binary_search(acked->row_hashes.begin(), acked->row_hashes.end(), hashes[i]))
-            added.push_back(cur[i]);
-    }
-    if (added.empty() && gone.empty()) {
-        if (acked->section_hash != p.section_hash) {
-            make_full(); // the acked pair is not self-consistent: resync
-            return out;
-        }
-        if (!token_changed) {
-            p.status = V3Status::full; // not sent
-            p.unchanged = true;
-            return out;
-        }
-        // Nothing to apply, but the server must learn the token: an empty delta stores it.
-        p.status = V3Status::delta;
-        p.base = p.expect = p.section_hash;
-        return out;
-    }
-    if (gone.size() > kV3MaxDeletions) {
-        make_full();
-        return out;
-    }
-    p.status = V3Status::delta;
-    p.base = acked->section_hash;
-    p.expect = p.section_hash;
-    p.components = std::move(added);
-    p.deletes = std::move(gone);
-    if (serialise_section(p).size() > kV3SectionByteBudget)
-        make_full();
+    plan_delta(p, cur, hashes, acked, need_full, &SectionPlan::components, kV3MaxComponents,
+               token_changed);
     return out;
 }
 

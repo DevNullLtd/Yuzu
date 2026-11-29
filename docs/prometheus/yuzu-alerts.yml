@@ -9248,9 +9248,8 @@ groups:
             release), then switch the kind off fleet-wide with the action-level kill switch,
             native first (PUT /api/v1/plugin-config/component_inventory/kill-switch?action=native
             with enabled false in the body). List the devices with
-            GET /api/v1/inventory/software/hosts?component_coverage=incomplete (add
-            component_kind to narrow it) and read each device's token: lim=1 beside a kind marked
-            part is a walk the budget ended.
+            GET /api/v1/inventory/software/hosts?component_coverage=incomplete and read each
+            device's token: lim=1 beside a kind marked part is a walk the budget ended.
 
   - name: yuzu-delivery
     # Webhook and offload-target delivery backlog. Each store hands deliveries to its own

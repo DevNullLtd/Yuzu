@@ -46,6 +46,7 @@
 #include <array>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <map>
 #include <memory>
@@ -92,6 +93,19 @@ struct SwEntry {
     std::string attributes;
     std::string package_id;
     std::string source; // "<plugin>.<action>" that produced the row
+};
+
+/// One component row of the component facet. Member order == the wire/hash field order; the wire
+/// form, the record and the hashes are in installed_software_v3.hpp.
+struct SwComponent {
+    std::string kind;
+    std::string name;
+    std::string version;
+    std::string version_source; ///< filename|pom|manifest|metadata|package_json|pe|elf|macho|unreadable
+    std::string path;
+    std::int64_t size{0};
+    std::int64_t mtime{0};
+    std::string anchor_app;
 };
 
 /// Loaded plugins by `descriptor->name`, as the collector consumes them.
@@ -236,9 +250,6 @@ installed_software_actions();
 // ONE more section beside the table's: built from ONE dispatch of the plugin's `sweep` action per
 // collection, never from its scan / native / python / node actions. It is not a table row (its
 // answer is a set of SwComponent rows, not SwEntry rows), so it has its own accessors below.
-
-struct SwComponent; // installed_software_v3.hpp, which includes this header; the pure functions below
-                    // are used only where both are included
 
 /// The component kinds the sweep walks, in wire order; each has a switch of its own.
 inline constexpr std::size_t kComponentKindCount = 4;
@@ -510,12 +521,13 @@ struct CollectorTuning {
 /// FIRST-CYCLE HOLD: a newly enrolled agent holds no settings document, so an absent switch reads as
 /// on and its first collection could walk native libraries on an endpoint where `native` is off. The
 /// component facet therefore dispatches nothing until some installed-software section of this agent
-/// has been acknowledged (a table row or the facet's own has an acknowledged set, or a status-only
-/// section was acknowledged in this process): it sends `not_collected`, `awaiting_settings`, cached
-/// like any answer for kPassCooldown, so the components arrive at the device's SECOND cycle. LIMIT:
-/// that covers the window only when one heartbeat reaches a healthy server between the first
-/// acknowledgement and the second cycle; the root fix (the switches delivered at registration) is a
-/// protocol change, deferred. The plugin-wide switch and an all-kinds-off state come before the hold.
+/// has been acknowledged (a facet has an acknowledged set, or a section was acknowledged in this
+/// process, a status-only one included; Sync now and a nack do not undo it): it sends
+/// `not_collected`, `awaiting_settings`, cached like any answer for kPassCooldown, so the
+/// components arrive at the device's SECOND cycle. LIMIT: that covers the window only when one
+/// heartbeat reaches a healthy server between the first acknowledgement and the second cycle; the
+/// root fix (the switches delivered at registration) is a protocol change, deferred. The
+/// plugin-wide switch and an all-kinds-off state come before the hold.
 YUZU_EXPORT SyncSource make_installed_software_source(
     SyncPluginMap plugins, SyncScheduler::KvGetFn kv_get, SyncScheduler::KvSetFn kv_set,
     std::shared_ptr<CollectorWorkers> workers, CollectorTuning tuning = {},

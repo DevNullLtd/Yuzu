@@ -167,17 +167,6 @@ v3_report_hash(std::vector<std::pair<std::string, std::string>> held);
 // in v3_component_wire_form, and plan_component_section (below) is the one producer of a component
 // section: the record the section hash and row hashes are taken over is the record on the wire.
 
-struct SwComponent {
-    std::string kind;
-    std::string name;
-    std::string version;
-    std::string version_source; ///< filename|pom|manifest|metadata|package_json|pe|elf|macho|unreadable
-    std::string path;
-    std::int64_t size{0};
-    std::int64_t mtime{0};
-    std::string anchor_app;
-};
-
 /// `kind US name US version US version_source US path US size US mtime US anchor_app RS`, text
 /// fields through clamp_field, size and mtime decimal (a negative reads as 0), a version_source
 /// outside the server's closed set written `unreadable`.

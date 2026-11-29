@@ -959,14 +959,18 @@ bool drain_collector_workers(const CollectorWorkers& workers, std::chrono::milli
 
 namespace {
 
-// One facet's answer for one pass: either rows (status full) or the reason it has none.
-struct Collected {
+// One facet's answer for one pass: either rows (status full, not yet in normal form) or the reason
+// it has none.
+template <class Row>
+struct CollectedOf {
     V3Status status{V3Status::not_collected};
     std::string token;
-    std::vector<SwEntry> rows; // stamped with the source, not yet in normal form
+    std::vector<Row> rows;
     std::int64_t duration_ms{0};
     std::int64_t bytes_read{0};
 };
+using Collected = CollectedOf<SwEntry>;
+using ComponentCollected = CollectedOf<SwComponent>;
 
 struct FacetState {
     std::string source;
@@ -995,16 +999,6 @@ struct FacetState {
     // The cooldown cache (kPassCooldown).
     std::optional<Collected> cache;
     std::chrono::steady_clock::time_point cache_at{};
-};
-
-// The component facet's answer for one pass: rows (status `full`) or the reason it has none. Its
-// own type because Collected's rows are SwEntry.
-struct ComponentCollected {
-    V3Status status{V3Status::not_collected};
-    std::string token;
-    std::vector<SwComponent> rows;
-    std::int64_t duration_ms{0};
-    std::int64_t bytes_read{0};
 };
 
 // The stored token is `k:<token>` while the server is known to hold it.
@@ -1076,6 +1070,7 @@ struct CollectorState {
     std::uint64_t unknown_total{0};
     bool loaded{false};
     bool emitted{false}; // the last collect() put at least one section in the blob
+    bool section_acknowledged{false}; // on_ack committed a section in this process (the hold)
     bool more{false};    // ...and left a row-bearing section for the next one
 
     // The table's facets, then the component facet.
@@ -1288,10 +1283,13 @@ struct CollectorState {
     // as on until its first heartbeat, and its first collection could walk native libraries where
     // `native` is off. No component dispatch until some installed-software section of this agent
     // has been acknowledged: a facet's acked set (persisted: an upgraded or restarted agent is not
-    // held) or, in this process, an acknowledged status-only section. Both are set only by on_ack.
+    // held) or an acknowledgement in this process of any section, status-only included (memory
+    // only: a restarted status-only device is held one cycle). Both are set only by on_ack, and
+    // neither is undone by Sync now or a nack.
     [[nodiscard]] bool awaiting_acknowledgement() const {
-        const auto acknowledged = [](const FacetState& f) { return f.acked || f.last_status; };
-        return !std::ranges::any_of(facets, acknowledged) && !acknowledged(component.f);
+        const auto has_acked = [](const FacetState& f) { return f.acked.has_value(); };
+        return !section_acknowledged && !std::ranges::any_of(facets, has_acked) &&
+               !has_acked(component.f);
     }
 
     // One dispatch of `sweep` for the requested kinds, classified.
@@ -1553,6 +1551,8 @@ SyncSource make_installed_software_source(SyncPluginMap plugins, SyncScheduler::
             f.pending_rows = false;
             f.pending_status.reset();
             f.pending = AckedSet{};
+            if (committed != Committed::nothing)
+                st->section_acknowledged = true;
             return committed;
         };
         for (auto& f : st->facets)
