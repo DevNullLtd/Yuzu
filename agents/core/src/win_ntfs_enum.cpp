@@ -1,16 +1,18 @@
 // win_ntfs_enum.cpp -- bounded NTFS metadata reads. See yuzu/agent/win_ntfs_enum.hpp for why this
 // lives in agent-core and what these calls may do.
 //
-// CONTRACT, pinned by tests/test_win_ntfs_enum_lexical.py over this file with comments stripped:
+// CONTRACT, pinned by tests/test_win_ntfs_enum_lexical.py over this file with line splices undone and
+// comments stripped:
 //   - exactly four control codes: FSCTL_GET_NTFS_VOLUME_DATA, FSCTL_QUERY_USN_JOURNAL,
 //     IOCTL_STORAGE_QUERY_PROPERTY and FSCTL_ENUM_USN_DATA. The first three and the fourth go to
 //     ONE volume device handle per call, opened with the one read right this file names and never
 //     read from; the names read sends FSCTL_GET_NTFS_VOLUME_DATA (it needs no access right) to its
 //     root-directory handle, for the volume's serial;
 //   - each control code is sent by one DeviceIoControl( call that names it (four call sites; no code
-//     held in a variable or spelled as a number), no NtFsControlFile, NtDeviceIoControlFile or Zw*
-//     form is spelled, and ntdll supplies this file exactly NtQueryInformationFile and
-//     RtlNtStatusToDosError, each by a string literal;
+//     held in a variable or spelled as a number), none of NtFsControlFile, NtDeviceIoControlFile or
+//     their Zw forms is spelled, no Ldr* loader function is spelled, ntdll supplies this file exactly
+//     NtQueryInformationFile and RtlNtStatusToDosError, each by a string literal, and no macro is
+//     defined or undefined beyond the two include guards, so none can rebind or assemble these names;
 //   - exactly two path opens: that volume device and the volume root directory (the by-id hint);
 //   - every by-id open asks for the attribute-read right and nothing else, and opens a reparse
 //     point as itself (never follows it); no write, delete or data-read call or right is spelled.

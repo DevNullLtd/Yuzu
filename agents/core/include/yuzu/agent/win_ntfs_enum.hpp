@@ -117,6 +117,11 @@ struct FileNameEntry {
     /// an id whose high half is non-zero (no open made), and it is NOT reserved to that refusal: an
     /// attempted id keeps whatever its open or query answered. A per-id 87 is therefore read
     /// against the id the caller passed (a non-zero `hi` is the refusal), never by its value alone.
+    /// When the whole call failed (FileNames::win_error set, processed 0) every entry carries the
+    /// call's code and no id was attempted, 87 included for a refused volume name or id count, so a
+    /// per-id 87 is read against FileNames::win_error first and only then against the id's `hi`.
+    /// 13 (ERROR_INVALID_DATA) is the code this call gives an id whose link list the decoder
+    /// refused; like 87 it is not reserved to that cause.
     std::uint32_t win_error = 0;
     bool truncated = false;           ///< a name is missing: more links than the cap or than the
                                       ///< read buffer held, a link whose parent directory's open

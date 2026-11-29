@@ -309,6 +309,19 @@ TEST_CASE("file links: one entry and three chained entries", "[ntfs_usn]") {
     CHECK(three->links[2].name == u"c.dat");
 }
 
+TEST_CASE("file links: a NextEntryOffset exactly at the end of its name is accepted", "[ntfs_usn]") {
+    // A 2-unit name ends at entry byte 24, so the first entry's NextEntryOffset (24) equals
+    // 20 + 2 * units: the boundary of the overlap refusal. The next entry starts at the first
+    // byte after the name, not inside it, so both links decode.
+    const auto r = ntfs::parse_file_links_information(as_span(links(2, {{5, u"ab"}, {6, u"b"}})));
+    REQUIRE(r.has_value());
+    REQUIRE(r->links.size() == 2);
+    CHECK(r->links[0].parent_id == 5);
+    CHECK(r->links[0].name == u"ab");
+    CHECK(r->links[1].parent_id == 6);
+    CHECK(r->links[1].name == u"b");
+}
+
 TEST_CASE("file links: a buffer that returns no entries is no links", "[ntfs_usn]") {
     const auto r = ntfs::parse_file_links_information(as_span(links(0, {})));
     REQUIRE(r.has_value());

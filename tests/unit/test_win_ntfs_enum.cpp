@@ -625,11 +625,14 @@ std::vector<std::string> link_names(std::size_t count, std::size_t units) {
 
 /// The NTFS file id of `path`, a file or a directory. A failure here fails the case.
 NtfsFileId file_id_of(const std::filesystem::path& path) {
-    // Closed on every exit, a failing REQUIRE included. Backup semantics so a directory opens.
+    // Closed on every exit, a failing REQUIRE included. Backup semantics so a directory opens, and
+    // the path is opened as itself (a mount point or junction is not followed), the rule the
+    // production by-id open follows (win_ntfs_enum.cpp, open_by_id).
     const yuzu::agent::detail::ScopedWinHandle<&yuzu::agent::detail::close_handle_> h{
         ::CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                      OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr)};
+                      OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                      nullptr)};
     REQUIRE(h.get() != nullptr);
     BY_HANDLE_FILE_INFORMATION info{};
     REQUIRE(::GetFileInformationByHandle(h.get(), &info));

@@ -3,8 +3,9 @@
 
 The NTFS volume reads are new agent-core code. They sit outside the file_search plugin's source
 tripwire (tests/test_file_search_source_tripwire.py), and no plugin calls them yet. The privileged
-calls live in this one TU, so this gate keeps its contract reviewable. Over the TU with comments
-stripped (the comment scanner the sibling gates use):
+calls live in this one TU, so this gate keeps its contract reviewable. Over the TU with backslash-
+newline splices undone and comments stripped (the comment scanner the sibling gates use), so a
+splice hides neither a token nor a directive:
 
   - the set of FSCTL_ and IOCTL_ names is exactly FSCTL_GET_NTFS_VOLUME_DATA,
     FSCTL_QUERY_USN_JOURNAL, IOCTL_STORAGE_QUERY_PROPERTY and FSCTL_ENUM_USN_DATA;
@@ -16,7 +17,14 @@ stripped (the comment scanner the sibling gates use):
     reach the same codes without DeviceIoControl (a name in a string literal counts, so a lookup
     by name is refused too);
   - every GetProcAddress takes a string literal, and the names are exactly NtQueryInformationFile
-    and RtlNtStatusToDosError: ntdll hands this file nothing else;
+    and RtlNtStatusToDosError: no other ntdll lookup is made, and no loader-family name (an
+    identifier of Ldr and an uppercase letter, LdrGetProcedureAddress and its kin) is spelled, by
+    call or in a string;
+  - the words define and undef (matched as whole words, so `# define` and the `%:` digraph count)
+    occur exactly twice, and each of the two include guards, WIN32_LEAN_AND_MEAN and NOMINMAX,
+    appears once in its exact canonical spelling (`#ifndef X #define X #endif`): no macro is
+    defined, redefined or undefined beyond them, so none can rebind a name the pins below read
+    (a control code, a right) and none can assemble one by token pasting;
   - read_file_names_by_id reads the clock as the statement right before the driver call and hands
     the value to read_names_raw, so the names budget counts the slot wait (ADR-3008 D2);
   - CreateFileW( occurs exactly twice, once with exactly GENERIC_READ (the volume device: a handle
@@ -39,13 +47,17 @@ What this gate does NOT say: the file enables no privilege, but the by-id opens 
 semantics on the process token, so a file's ACL does not refuse them while SeBackupPrivilege is
 enabled there. Names are not access-controlled by this call.
 
-GREP LIMIT: lexical. A call built at run time, a right spelled as a numeric mask, an access mask
-held in a variable, a function reached by an ordinal or by a module other than the two pinned
-GetProcAddress literals, or a system call made without a named API is not seen, and a name in a
-string literal counts. A control code spelled as a number is seen only at a DeviceIoControl( site,
-where the site pin refuses it. The budget pin sees the statement order of one function, not what
-the worker does with the value. The unit tests of the TU's result types and the real-NTFS cases pin
-the behaviour. `--selftest` plants each violation in memory and requires the gate to name it.
+GREP LIMIT: lexical, over this one file's text, and the preprocessor is not run. A name that a
+macro from an included header rebinds or assembles is not seen (measured:
+`_CRT_CONCATENATE(Device, IoControl)(...)` passes), and anything an included file or another TU
+does is not seen. An ntdll function reached by a direct import is seen only when it is a name banned
+above. A call built at run time, a right spelled as a numeric mask, an access mask held in a
+variable, a function reached by an ordinal or by a module other than the two pinned GetProcAddress
+literals, or a system call made without a named API is not seen, and a name in a string literal
+counts. A control code spelled as a number is seen only at a DeviceIoControl( site, where the site
+pin refuses it. The budget pin sees the statement order of one function, not what the worker does
+with the value. The unit tests of the TU's result types and the real-NTFS cases pin the behaviour.
+`--selftest` plants each violation in memory and requires the gate to name it.
 
 Usage: python3 -I tests/test_win_ntfs_enum_lexical.py [--selftest]
 """
@@ -94,6 +106,12 @@ NAMES_CLOCK = re.compile(
     _ID + r"started=std::chrono::steady_clock::now\(\);return detail::run_bounded_read<FileNames>\(g_names_slot,"
     r"[^;{}]*\[[^\]]*" + _ID + r"started" + _END + r"[^\]]*\]\{return read_names_raw\([^;]*"
     + _ID + r"started" + _END + r"[^;]*\);\}\);")
+# Every macro definition or removal, as whole words: `#define`, `# define`, `%:define`, `#undef`. The two
+# include guards the TU opens with, in their canonical spelling; a name-only allow-list would pass
+# `#define NOMINMAX(a, b) a##b`, so the whole block is matched.
+MACRO_WORD = re.compile(_ID + r"(?:define|undef)" + _END)
+INCLUDE_GUARDS = ("#ifndef WIN32_LEAN_AND_MEAN #define WIN32_LEAN_AND_MEAN #endif",
+                  "#ifndef NOMINMAX #define NOMINMAX #endif")
 # CreateFileW(<path>, <mask>,: the path argument holds a call, so it is matched as anything up to the comma.
 CREATE_FILE_DEVICE = re.compile(_ID + r"CreateFileW\([^,]+,GENERIC_READ,")
 CREATE_FILE_ROOT = re.compile(_ID + r"CreateFileW\([^,]+,FILE_READ_ATTRIBUTES,")
@@ -122,14 +140,22 @@ FORBIDDEN: list[tuple[str, str, str]] = [
      "the three path or id opens are CreateFileW( twice and OpenFileById(: no other open is spelled"),
     ("native-control", _ID + r"(?:NtFsControlFile|NtDeviceIoControlFile|ZwFsControlFile|ZwDeviceIoControlFile)\w*",
      "control codes are sent by DeviceIoControl( only: no native control-file form is spelled, by call or by name"),
+    ("native-lookup", _ID + r"Ldr[A-Z]\w*",
+     "ntdll functions are looked up through the two pinned GetProcAddress literals only: no loader-family "
+     "(Ldr*) function is spelled, by call or by name"),
 ]
+
+
+def unsplice(raw: str) -> str:
+    """Undo backslash-newline line splices, which the compiler does before it lexes a token."""
+    return raw.replace("\\\r\n", "").replace("\\\n", "")
 
 
 def problems(raw: str | None) -> list[tuple[str, str]]:
     """Every violated rule as (id, message) over raw source text; empty when the gate holds."""
     if raw is None:
         return [("missing", f"{TARGET} is missing{HINT}")]
-    text = canonical(raw)
+    text = canonical(unsplice(raw))
     found: list[tuple[str, str]] = []
     codes = frozenset(CODE.findall(text))
     if codes != ALLOWED_CODES:
@@ -145,6 +171,12 @@ def problems(raw: str | None) -> list[tuple[str, str]]:
         found.append(("get-proc-address", f"{TARGET} may call GetProcAddress only with a string literal, for exactly "
                       f"{sorted(ALLOWED_PROCS)}; found {sorted(procs)} among {len(GET_PROC.findall(text))} "
                       f"occurrence(s){HINT}"))
+    macros = len(MACRO_WORD.findall(text))
+    if macros != len(INCLUDE_GUARDS) or any(text.count(guard) != 1 for guard in INCLUDE_GUARDS):
+        found.append(("macro-definition", f"{TARGET} must define no macro and undefine none beyond its two include "
+                      f"guards, each once as `#ifndef X #define X #endif` for WIN32_LEAN_AND_MEAN and NOMINMAX; "
+                      f"found {macros} define/undef word(s): a macro can rebind a control code or a right the "
+                      f"pins here read, or assemble a banned name by token pasting{HINT}"))
     creates = len(CREATE_FILE.findall(text))
     if creates != 2:
         found.append(("create-file-count", f"{TARGET} holds {creates} CreateFileW( occurrence(s); it must hold "
@@ -242,6 +274,28 @@ def selftest() -> int:
     expect(ids(planted("(void)&GetProcAddress;")) == {"get-proc-address"}, "GetProcAddress named without a call is named")
     expect(ids(raw.replace('"RtlNtStatusToDosError"', '"RtlNtStatusToDosErrorW"')) == {"get-proc-address"},
            "one of the two pinned ntdll names changed is named")
+    # Routes the name pins cannot see on their own: a macro that rebinds or assembles a name, a
+    # line splice inside a token, and a loader-family lookup.
+    guard = "#define NOMINMAX\n"
+    expect(guard in raw, "the real NOMINMAX guard must keep the spelling the selftest plants macros after")
+    rebind = ("#undef {0}\n#define {0} {1}\n")
+    expect(ids(raw.replace(guard, guard + rebind.format("FSCTL_ENUM_USN_DATA", "0x000980c8"), 1)) == {"macro-definition"},
+           "a rebinding of an allowed control code is named")
+    expect(ids(raw.replace(guard, guard + rebind.format("FILE_READ_ATTRIBUTES", "0x10000000"), 1)) == {"macro-definition"},
+           "a rebinding of the attribute-read right is named")
+    expect(ids(planted("\n#define DIO Device##IoControl\nDIO(h, 0x000980c8, nullptr, 0, nullptr, 0, &n, nullptr);"))
+           == {"macro-definition"}, "a token-pasting macro is named")
+    expect(ids(raw.replace(guard, "#define NOMINMAX(a, b) a##b\n", 1)) == {"macro-definition"},
+           "a parameter list on an allowed macro name is named")
+    expect(ids(planted("\n%:define DIO Device%:%:IoControl\nDIO(h, 0x000980c8, nullptr, 0, nullptr, 0, &n, nullptr);"))
+           == {"macro-definition"}, "a %:define digraph is named")
+    expect(ids(planted("DeviceIo\\\nControl(h, 0x000980c8, nullptr, 0, nullptr, 0, &n, nullptr);")) == {"device-io-control"},
+           "a spliced DeviceIoControl call is named")
+    expect(ids(planted('(void)"NtFsCont\\\nrolFile";')) == {"native-control"}, "a spliced NtFsControlFile literal is named")
+    expect(ids(planted("LdrGetProcedureAddress(m, &name, 0, &fn);")) == {"native-lookup"},
+           "an LdrGetProcedureAddress call is named")
+    expect(ids(planted(proc.format('"LdrGetProcedureAddress"'))) == {"get-proc-address", "native-lookup"},
+           "a lookup of LdrGetProcedureAddress is named")
     expect("create-file-count" in ids(planted("CreateFileW(p, FILE_READ_ATTRIBUTES, 0, nullptr, OPEN_EXISTING, 0, nullptr);")),
            "a third CreateFileW is named")
     expect("create-file-count" in ids(planted("CreateFileW(p, FILE_READ_ATTRIBUTES, 0, nullptr, OPEN_EXISTING, 0, nullptr);"))
