@@ -6,7 +6,8 @@
  * lifetime. This header holds only the parts of that work that are functions of plain values:
  * the policy constants, the tagged completion key, a bounds-checked walker over a directory
  * change-notification buffer, the reconciliation-debt state machine with its retry pull-forward
- * and flap-run predicate, the check-lane pick order, and the admission gates. It names no OS type,
+ * and flap-run predicate, the check-lane pick order, the admission gates, the unarmed reasons, the
+ * attach decision, and the member index and id table of a sentinel slot. It names no OS type,
  * takes no lock and makes no OS call, so it compiles on every platform and is exercised on Linux
  * and macOS by tests/unit/test_spark_file_sentinel.cpp (cases tagged [f2sentinel]). The same shape
  * as spark_registry_verdict.hpp: a header the Windows-only translation unit includes inside
@@ -28,7 +29,12 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <optional>
 #include <span>
+#include <string_view>
+#include <unordered_map>
+#include <utility>
+#include <vector>
 
 namespace yuzu::agent::file_sentinel {
 
@@ -497,5 +503,365 @@ enum class ShelterGate : std::uint8_t {
         return ShelterGate::PerPassCap;
     return ShelterGate::Admit;
 }
+
+// ── Unarmed reasons ──────────────────────────────────────────────────────────────────────────
+//
+// A sentinel that cannot be armed is state on the member, never a failed pass: a reason and a
+// retry time. The enum's values index the per-reason counter array.
+
+enum class UnarmedReason : std::uint8_t {
+    None,       ///< armed, or never asked
+    Denied,     ///< the parent could not be opened: access refused
+    NotFound,   ///< the parent vanished between the classify and the open
+    NoIdentity, ///< the parent, or the member's own directory, has no usable identity
+    Root,       ///< the directory is a volume root: it has no parent
+    Remote,     ///< the parent is on a remote filesystem: not armed, named not covered
+    Budget,     ///< the ancestor walk ran out of budget before the parent open
+    Backlog,    ///< too many sentinel slots wait for their drain, or one still holds the path key
+    ReadFailed, ///< the sentinel's read completed in error or could not be reissued
+    Stale,      ///< a check found the slot is no longer on the member's parent
+    Error,      ///< association, first read or allocation failed at the attach
+    Disabled    ///< a test control forced the unarmed state
+};
+inline constexpr std::size_t kUnarmedReasonCount = 12;
+static_assert(static_cast<std::size_t>(UnarmedReason::Disabled) + 1 == kUnarmedReasonCount);
+
+[[nodiscard]] constexpr std::string_view unarmed_reason_token(UnarmedReason r) noexcept {
+    switch (r) {
+    case UnarmedReason::None:
+        return "none";
+    case UnarmedReason::Denied:
+        return "denied";
+    case UnarmedReason::NotFound:
+        return "not_found";
+    case UnarmedReason::NoIdentity:
+        return "no_identity";
+    case UnarmedReason::Root:
+        return "root";
+    case UnarmedReason::Remote:
+        return "remote";
+    case UnarmedReason::Budget:
+        return "budget";
+    case UnarmedReason::Backlog:
+        return "backlog";
+    case UnarmedReason::ReadFailed:
+        return "read_failed";
+    case UnarmedReason::Stale:
+        return "stale";
+    case UnarmedReason::Error:
+        return "error";
+    case UnarmedReason::Disabled:
+        return "disabled";
+    }
+    return "none";
+}
+
+/// How a Target member's standalone re-arm is scheduled after each reason. (A shelter member is
+/// never re-armed by a job of its own: only through a dependent's re-confirmation probe.)
+enum class RearmRetry : std::uint8_t {
+    Never,                 ///< structural; decided again at the next establishment
+    FlatTenBase,           ///< every ten times the backend retry base, flat
+    Doubling,              ///< the backend retry base, doubling to its cap
+    ImmediateThenDoubling, ///< at once, then the doubling schedule
+    Admission              ///< the admission schedule: a refusal, not an attempt
+};
+
+[[nodiscard]] constexpr RearmRetry rearm_retry_class(UnarmedReason r) noexcept {
+    switch (r) {
+    case UnarmedReason::Denied:
+        return RearmRetry::FlatTenBase;
+    case UnarmedReason::NotFound:
+    case UnarmedReason::Budget:
+    case UnarmedReason::ReadFailed:
+    case UnarmedReason::Error:
+        return RearmRetry::Doubling;
+    case UnarmedReason::Stale:
+        return RearmRetry::ImmediateThenDoubling;
+    case UnarmedReason::Backlog:
+        return RearmRetry::Admission;
+    case UnarmedReason::None:
+    case UnarmedReason::NoIdentity:
+    case UnarmedReason::Root:
+    case UnarmedReason::Remote:
+    case UnarmedReason::Disabled:
+        return RearmRetry::Never;
+    }
+    return RearmRetry::Never;
+}
+
+// ── Attach decision ──────────────────────────────────────────────────────────────────────────
+//
+// One slot per distinct parent directory, keyed by the folded parent path AND carrying the
+// identity of the directory its handle was opened on. Every attach brings a parent handle opened
+// fresh on the detached worker, with its identity. The path alone is not enough: while nothing
+// below the parent is held, the parent can be renamed and replaced at the same path, and a
+// path-keyed slot would then watch the moved directory.
+
+struct AttachInputs {
+    bool fresh_identity_valid{false}; ///< the freshly opened parent has a usable identity
+    bool has_slot{false};             ///< a slot occupies the folded parent path
+    bool slot_removing{false};        ///< that slot is retired in place, waiting for its drain
+    bool same_identity{false};        ///< slot identity and fresh identity are both valid and equal
+    bool backlog{false};              ///< !sentinel_arm_admitted(retiring slots)
+};
+
+enum class AttachAction : std::uint8_t {
+    Reuse,   ///< join the live slot; the fresh parent handle is discarded
+    Replace, ///< retire the slot at this path and arm a new one from the fresh handle
+    Create,  ///< arm a new slot from the fresh handle
+    Refuse   ///< the member stays unarmed, with `reason`
+};
+
+struct AttachDecision {
+    AttachAction action{AttachAction::Refuse};
+    UnarmedReason reason{UnarmedReason::None};
+};
+
+[[nodiscard]] constexpr AttachDecision attach_decision(const AttachInputs& in) noexcept {
+    if (!in.fresh_identity_valid)
+        return {AttachAction::Refuse, UnarmedReason::NoIdentity};
+    if (in.has_slot && in.slot_removing)
+        return {AttachAction::Refuse, UnarmedReason::Backlog};
+    if (in.has_slot && in.same_identity)
+        return {AttachAction::Reuse, UnarmedReason::None}; // arms nothing new: no backlog test
+    if (in.backlog)
+        return {AttachAction::Refuse, UnarmedReason::Backlog};
+    return {in.has_slot ? AttachAction::Replace : AttachAction::Create, UnarmedReason::None};
+}
+
+// ── Member index ─────────────────────────────────────────────────────────────────────────────
+//
+// The members of one slot, indexed by folded leaf name and by 64-bit file id. A member is a
+// watched directory (Target) or an ancestor shelter (Shelter) directly under the slot's parent;
+// both kinds can share one leaf. A member is named by {leaf, kind, map key}, where the map key
+// is the member's key in the mechanism's own container.
+//
+// Lookups allocate nothing and cannot throw (the completion handler that calls them is
+// noexcept): the leaf lookup is a transparent find by string view. attach() allocates and may
+// throw; detach() cannot.
+//
+// The index compares leaves exactly. Folding to the mechanism's case-insensitive form is the
+// caller's job, on both the attach side and the lookup side.
+
+enum class MemberKind : std::uint8_t { Target, Shelter };
+
+template <class Str> class SentinelMemberIndex {
+public:
+    using Char = typename Str::value_type;
+    using View = std::basic_string_view<Char>;
+
+    /// Add a member, or refresh the file id of one already present. Returns true when a member
+    /// was added (the refcount moved). `file_id` is the member's held 64-bit file id, or nullopt
+    /// when there is none to match by (an id wider than 64 bits, or records without ids).
+    /// May throw std::bad_alloc. A throw while ADDING leaves the index unchanged; a throw while
+    /// refreshing an id leaves the member detached. Either way the caller records the member as
+    /// unarmed.
+    bool attach(View leaf, MemberKind kind, View map_key, std::optional<std::uint64_t> file_id) {
+        if (auto lit = by_leaf_.find(leaf); lit != by_leaf_.end()) {
+            for (const Entry& e : lit->second) {
+                if (e.kind != kind || View(e.map_key) != map_key)
+                    continue;
+                if (e.has_id == file_id.has_value() && (!e.has_id || e.id == *file_id))
+                    return false; // already a member, same id
+                detach(leaf, kind, map_key);
+                add(leaf, kind, map_key, file_id);
+                return false; // same member, new id: the refcount is where it was
+            }
+        }
+        add(leaf, kind, map_key, file_id);
+        return true;
+    }
+
+    /// Remove a member. Idempotent: returns false when it was not a member.
+    bool detach(View leaf, MemberKind kind, View map_key) noexcept {
+        const auto lit = by_leaf_.find(leaf);
+        if (lit == by_leaf_.end())
+            return false;
+        auto& entries = lit->second;
+        for (auto it = entries.begin(); it != entries.end(); ++it) {
+            if (it->kind != kind || View(it->map_key) != map_key)
+                continue;
+            const bool has_id = it->has_id;
+            const std::uint64_t id = it->id;
+            entries.erase(it);
+            if (entries.empty())
+                by_leaf_.erase(lit); // `leaf` may alias the erased key: not used below
+            if (has_id)
+                erase_id(id, kind, map_key);
+            --count_;
+            return true;
+        }
+        return false;
+    }
+
+    /// Members attached. The slot retires when this reaches 0.
+    [[nodiscard]] std::size_t refcount() const noexcept { return count_; }
+    [[nodiscard]] bool empty() const noexcept { return count_ == 0; }
+
+    [[nodiscard]] bool contains(View leaf, MemberKind kind, View map_key) const noexcept {
+        const auto lit = by_leaf_.find(leaf);
+        if (lit == by_leaf_.end())
+            return false;
+        for (const Entry& e : lit->second)
+            if (e.kind == kind && View(e.map_key) == map_key)
+                return true;
+        return false;
+    }
+
+    /// Call `fn(MemberKind, View map_key)` for each member under `leaf`. Returns the count.
+    /// `fn` must not throw and must not modify the index.
+    template <class Fn> std::size_t for_leaf(View leaf, Fn&& fn) const noexcept {
+        const auto lit = by_leaf_.find(leaf);
+        if (lit == by_leaf_.end())
+            return 0;
+        for (const Entry& e : lit->second)
+            fn(e.kind, View(e.map_key));
+        return lit->second.size();
+    }
+
+    /// The same for each member whose held file id is `id`.
+    template <class Fn> std::size_t for_file_id(std::uint64_t id, Fn&& fn) const noexcept {
+        const auto iit = by_id_.find(id);
+        if (iit == by_id_.end())
+            return 0;
+        for (const IdEntry& e : iit->second)
+            fn(e.kind, View(e.map_key));
+        return iit->second.size();
+    }
+
+    /// The members one record names: by leaf, OR by file id when the record carries one. Each
+    /// member is visited once even when both match. Returns the count.
+    template <class Fn>
+    std::size_t for_match(View leaf, std::optional<std::uint64_t> id, Fn&& fn) const noexcept {
+        std::size_t n = for_leaf(leaf, fn);
+        if (!id)
+            return n;
+        const auto iit = by_id_.find(*id);
+        if (iit == by_id_.end())
+            return n;
+        for (const IdEntry& e : iit->second) {
+            if (View(e.leaf) == leaf)
+                continue; // already visited through the leaf
+            fn(e.kind, View(e.map_key));
+            ++n;
+        }
+        return n;
+    }
+
+    /// Every member (an overflow, a dead read, a record that could not be attributed).
+    template <class Fn> std::size_t for_each(Fn&& fn) const noexcept {
+        for (const auto& [leaf, entries] : by_leaf_)
+            for (const Entry& e : entries)
+                fn(e.kind, View(e.map_key));
+        return count_;
+    }
+
+private:
+    struct Entry {
+        MemberKind kind;
+        Str map_key;
+        bool has_id;
+        std::uint64_t id;
+    };
+    struct IdEntry {
+        MemberKind kind;
+        Str map_key;
+        Str leaf;
+    };
+    struct Hash {
+        using is_transparent = void;
+        [[nodiscard]] std::size_t operator()(View v) const noexcept { return std::hash<View>{}(v); }
+    };
+    struct Eq {
+        using is_transparent = void;
+        [[nodiscard]] bool operator()(View a, View b) const noexcept { return a == b; }
+    };
+
+    void add(View leaf, MemberKind kind, View map_key, std::optional<std::uint64_t> file_id) {
+        // Build everything that allocates before the index is touched.
+        Entry entry{kind, Str(map_key), file_id.has_value(), file_id.value_or(0)};
+        IdEntry id_entry{kind, Str(map_key), Str(leaf)};
+        const auto [lit, leaf_new] = by_leaf_.try_emplace(Str(leaf));
+        try {
+            lit->second.push_back(std::move(entry));
+        } catch (...) {
+            if (leaf_new)
+                by_leaf_.erase(lit);
+            throw;
+        }
+        if (file_id) {
+            try {
+                by_id_[*file_id].push_back(std::move(id_entry));
+            } catch (...) {
+                if (const auto iit = by_id_.find(*file_id);
+                    iit != by_id_.end() && iit->second.empty())
+                    by_id_.erase(iit);
+                lit->second.pop_back();
+                if (lit->second.empty())
+                    by_leaf_.erase(lit);
+                throw;
+            }
+        }
+        ++count_;
+    }
+
+    void erase_id(std::uint64_t id, MemberKind kind, View map_key) noexcept {
+        const auto iit = by_id_.find(id);
+        if (iit == by_id_.end())
+            return;
+        auto& entries = iit->second;
+        for (auto it = entries.begin(); it != entries.end(); ++it) {
+            if (it->kind == kind && View(it->map_key) == map_key) {
+                entries.erase(it);
+                break;
+            }
+        }
+        if (entries.empty())
+            by_id_.erase(iit);
+    }
+
+    std::unordered_map<Str, std::vector<Entry>, Hash, Eq> by_leaf_;
+    std::unordered_map<std::uint64_t, std::vector<IdEntry>> by_id_;
+    std::size_t count_{0};
+};
+
+// ── Id table ─────────────────────────────────────────────────────────────────────────────────
+//
+// Sentinel id -> slot, covering live and retiring slots. Non-owning. This is what makes a
+// completion for a slot that no longer exists, and a member's back-reference to a slot that was
+// freed, resolve to nothing instead of to a stale pointer: ids are never reused, and an entry is
+// erased where its slot is freed. An entry is reserved BEFORE the slot's read is issued, so
+// nothing that can throw runs once the read is live.
+
+template <class Slot> class SentinelIdTable {
+public:
+    /// Reserve the entry for a new slot. Returns false (and changes nothing) for id 0, a null
+    /// slot, an id past the largest that survives the key shift, or an id already present.
+    /// May throw std::bad_alloc, with the table unchanged.
+    bool reserve_entry(std::uint64_t id, Slot* slot) {
+        if (id == 0 || id > kMaxSentinelId || slot == nullptr)
+            return false;
+        return map_.try_emplace(id, slot).second;
+    }
+
+    void erase(std::uint64_t id) noexcept { map_.erase(id); }
+
+    /// The slot for `id`, or null. Id 0 is a member's "no slot" and never resolves.
+    [[nodiscard]] Slot* find(std::uint64_t id) const noexcept {
+        const auto it = map_.find(id);
+        return it == map_.end() ? nullptr : it->second;
+    }
+
+    /// The slot a completion key names, or null when the key is not a sentinel key or its id is
+    /// unknown (a stray completion: counted and dropped by the caller).
+    [[nodiscard]] Slot* resolve_key(std::uint64_t completion_key) const noexcept {
+        return is_sentinel_key(completion_key) ? find(sentinel_id_of(completion_key)) : nullptr;
+    }
+
+    [[nodiscard]] std::size_t size() const noexcept { return map_.size(); }
+
+private:
+    std::unordered_map<std::uint64_t, Slot*> map_;
+};
 
 } // namespace yuzu::agent::file_sentinel

@@ -22,10 +22,12 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <random>
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 using namespace yuzu::agent::file_sentinel;
@@ -1030,4 +1032,360 @@ TEST_CASE("File sentinel gates: shelter invalidation is capped per pass and held
     // A test-sized cap of 2: one undrained read holds the gate.
     CHECK(shelter_invalidation_gate(0, 0, 2) == ShelterGate::Admit);
     CHECK(shelter_invalidation_gate(0, 1, 2) == ShelterGate::RetiringHalfFull);
+}
+
+// ── Member index, id table and attach decision (L7) ──────────────────────────────────────────
+
+namespace {
+
+using Index = SentinelMemberIndex<std::u16string>;
+using Hit = std::pair<MemberKind, std::u16string>;
+
+/// The members a lookup visited, as owned copies (the views die with the callback).
+struct Hits {
+    std::vector<Hit> v;
+    void operator()(MemberKind k, std::u16string_view key) noexcept {
+        v.emplace_back(k, std::u16string(key));
+    }
+    [[nodiscard]] bool has(MemberKind k, std::u16string_view key) const {
+        return std::find(v.begin(), v.end(), Hit{k, std::u16string(key)}) != v.end();
+    }
+};
+
+} // namespace
+
+TEST_CASE("File sentinel members: attach and detach move the refcount, and both are idempotent",
+          "[spark][mechanism][f2sentinel]") {
+    Index idx;
+    CHECK(idx.refcount() == 0);
+    CHECK(idx.empty());
+
+    CHECK(idx.attach(u"alpha", MemberKind::Target, u"c:\\p\\alpha", 0x11));
+    CHECK(idx.refcount() == 1);
+    CHECK(idx.contains(u"alpha", MemberKind::Target, u"c:\\p\\alpha"));
+    // A second attach of the same member is not a second reference. Mutation: counted twice ->
+    // the slot never retires (M17's shape from the other side).
+    CHECK_FALSE(idx.attach(u"alpha", MemberKind::Target, u"c:\\p\\alpha", 0x11));
+    CHECK(idx.refcount() == 1);
+
+    CHECK(idx.attach(u"beta", MemberKind::Target, u"c:\\p\\beta", 0x22));
+    CHECK(idx.refcount() == 2);
+
+    // Mutation M17: the refcount never decremented -> the slot is never retired.
+    CHECK(idx.detach(u"alpha", MemberKind::Target, u"c:\\p\\alpha"));
+    CHECK(idx.refcount() == 1);
+    CHECK_FALSE(idx.contains(u"alpha", MemberKind::Target, u"c:\\p\\alpha"));
+    // Mutation M16: the slot emptied at the first detach -> the surviving sibling is dropped.
+    CHECK(idx.contains(u"beta", MemberKind::Target, u"c:\\p\\beta"));
+    // Detach is idempotent: a second call, and a call for a member never attached, do nothing.
+    CHECK_FALSE(idx.detach(u"alpha", MemberKind::Target, u"c:\\p\\alpha"));
+    CHECK_FALSE(idx.detach(u"gamma", MemberKind::Shelter, u"c:\\p\\gamma"));
+    CHECK(idx.refcount() == 1);
+
+    CHECK(idx.detach(u"beta", MemberKind::Target, u"c:\\p\\beta"));
+    CHECK(idx.refcount() == 0);
+    CHECK(idx.empty());
+    // Nothing lingers in either lookup after the last detach.
+    Hits h;
+    CHECK(idx.for_leaf(u"alpha", h) == 0);
+    CHECK(idx.for_leaf(u"beta", h) == 0);
+    CHECK(idx.for_file_id(0x11, h) == 0);
+    CHECK(idx.for_file_id(0x22, h) == 0);
+    CHECK(idx.for_each(h) == 0);
+    CHECK(h.v.empty());
+}
+
+TEST_CASE("File sentinel members: two kinds can share one leaf and are told apart",
+          "[spark][mechanism][f2sentinel]") {
+    // P\a is watched, and P\a also shelters an absent P\a\b: a Target and a Shelter under "a".
+    Index idx;
+    CHECK(idx.attach(u"a", MemberKind::Target, u"c:\\p\\a", 0x77));
+    CHECK(idx.attach(u"a", MemberKind::Shelter, u"c:\\p\\a", 0x77));
+    CHECK(idx.refcount() == 2);
+
+    Hits h;
+    CHECK(idx.for_leaf(u"a", h) == 2);
+    CHECK(h.has(MemberKind::Target, u"c:\\p\\a"));
+    CHECK(h.has(MemberKind::Shelter, u"c:\\p\\a"));
+
+    // Detaching one kind leaves the other. Mutation: detach matches on the map key alone.
+    CHECK(idx.detach(u"a", MemberKind::Target, u"c:\\p\\a"));
+    CHECK(idx.refcount() == 1);
+    CHECK_FALSE(idx.contains(u"a", MemberKind::Target, u"c:\\p\\a"));
+    CHECK(idx.contains(u"a", MemberKind::Shelter, u"c:\\p\\a"));
+    Hits after;
+    CHECK(idx.for_file_id(0x77, after) == 1);
+    CHECK(after.has(MemberKind::Shelter, u"c:\\p\\a"));
+
+    // The other order: with both present, detaching the Shelter (attached second) must not
+    // take the Target that shares its leaf and map key.
+    Index other;
+    REQUIRE(other.attach(u"a", MemberKind::Target, u"c:\\p\\a", 0x77));
+    REQUIRE(other.attach(u"a", MemberKind::Shelter, u"c:\\p\\a", 0x77));
+    CHECK(other.detach(u"a", MemberKind::Shelter, u"c:\\p\\a"));
+    CHECK(other.contains(u"a", MemberKind::Target, u"c:\\p\\a"));
+    CHECK_FALSE(other.contains(u"a", MemberKind::Shelter, u"c:\\p\\a"));
+    Hits left;
+    CHECK(other.for_file_id(0x77, left) == 1);
+    CHECK(left.has(MemberKind::Target, u"c:\\p\\a"));
+}
+
+TEST_CASE("File sentinel members: a record resolves by leaf name or by file id, each member once",
+          "[spark][mechanism][f2sentinel]") {
+    Index idx;
+    REQUIRE(idx.attach(u"watched", MemberKind::Target, u"c:\\p\\watched", 0xA1));
+    REQUIRE(idx.attach(u"other", MemberKind::Target, u"c:\\p\\other", 0xB2));
+    REQUIRE(idx.attach(u"noid", MemberKind::Shelter, u"c:\\p\\noid", std::nullopt));
+
+    SECTION("by leaf") {
+        Hits h;
+        CHECK(idx.for_leaf(u"watched", h) == 1);
+        CHECK(h.has(MemberKind::Target, u"c:\\p\\watched"));
+        Hits none;
+        // The index compares exactly: folding is the caller's job, before the lookup.
+        CHECK(idx.for_leaf(u"WATCHED", none) == 0);
+        CHECK(idx.for_leaf(u"watche", none) == 0);
+        CHECK(idx.for_leaf(u"", none) == 0);
+    }
+    SECTION("by file id") {
+        Hits h;
+        CHECK(idx.for_file_id(0xB2, h) == 1);
+        CHECK(h.has(MemberKind::Target, u"c:\\p\\other"));
+        Hits none;
+        CHECK(idx.for_file_id(0xFFFF, none) == 0);
+        // A member with no usable id is never an id match, even for id 0.
+        CHECK(idx.for_file_id(0, none) == 0);
+    }
+    SECTION("a record under an alias matches by id although the name matches nothing") {
+        // Mutation M29 (pure half): the id match removed -> a rename made through a short name
+        // resolves no member.
+        Hits h;
+        CHECK(idx.for_match(u"watche~1", std::uint64_t{0xA1}, h) == 1);
+        CHECK(h.has(MemberKind::Target, u"c:\\p\\watched"));
+    }
+    SECTION("a record matching by name AND by id visits the member once") {
+        // Mutation: the two lookups simply concatenated -> the member's debt is bumped twice.
+        Hits h;
+        CHECK(idx.for_match(u"watched", std::uint64_t{0xA1}, h) == 1);
+        CHECK(h.v.size() == 1);
+    }
+    SECTION("a record whose name is one member and whose id is another visits both") {
+        // The held object of `other` was moved onto the name `watched`.
+        Hits h;
+        CHECK(idx.for_match(u"watched", std::uint64_t{0xB2}, h) == 2);
+        CHECK(h.has(MemberKind::Target, u"c:\\p\\watched"));
+        CHECK(h.has(MemberKind::Target, u"c:\\p\\other"));
+    }
+    SECTION("a plain record (no id) matches by name only") {
+        Hits h;
+        CHECK(idx.for_match(u"noid", std::nullopt, h) == 1);
+        CHECK(h.has(MemberKind::Shelter, u"c:\\p\\noid"));
+        Hits none;
+        CHECK(idx.for_match(u"unrelated", std::nullopt, none) == 0);
+    }
+    SECTION("an unrelated record matches nobody") {
+        // Mutation M9: every record matches -> unrelated children of the parent create debt.
+        Hits none;
+        CHECK(idx.for_match(u"sibling", std::uint64_t{0xC3}, none) == 0);
+        CHECK(none.v.empty());
+    }
+    SECTION("an overflow reaches every member") {
+        Hits h;
+        CHECK(idx.for_each(h) == 3);
+        CHECK(h.has(MemberKind::Target, u"c:\\p\\watched"));
+        CHECK(h.has(MemberKind::Target, u"c:\\p\\other"));
+        CHECK(h.has(MemberKind::Shelter, u"c:\\p\\noid"));
+    }
+}
+
+TEST_CASE("File sentinel members: re-attaching with a new file id replaces the old id",
+          "[spark][mechanism][f2sentinel]") {
+    // A re-established directory is a new object with a new id under the same leaf.
+    Index idx;
+    REQUIRE(idx.attach(u"x", MemberKind::Target, u"c:\\p\\x", 0x01));
+    CHECK_FALSE(idx.attach(u"x", MemberKind::Target, u"c:\\p\\x", 0x02));
+    CHECK(idx.refcount() == 1);
+    Hits old_id, new_id;
+    // Mutation: the stale id left in the id lookup -> a record about the OLD object (now some
+    // unrelated directory) is attributed to this member for ever.
+    CHECK(idx.for_file_id(0x01, old_id) == 0);
+    CHECK(idx.for_file_id(0x02, new_id) == 1);
+    // And an id can be dropped (a re-establishment on a volume whose ids are too wide).
+    CHECK_FALSE(idx.attach(u"x", MemberKind::Target, u"c:\\p\\x", std::nullopt));
+    Hits none;
+    CHECK(idx.for_file_id(0x02, none) == 0);
+    CHECK(idx.refcount() == 1);
+    CHECK(idx.detach(u"x", MemberKind::Target, u"c:\\p\\x"));
+    CHECK(idx.empty());
+}
+
+TEST_CASE("File sentinel members: churn leaves no residue", "[spark][mechanism][f2sentinel]") {
+    // The pure twin of the Windows arm and disarm churn case: the refcount returns to 0 and
+    // neither lookup keeps an entry.
+    Index idx;
+    for (int cycle = 0; cycle < 200; ++cycle) {
+        const bool first = cycle % 2 == 0;
+        REQUIRE(idx.attach(first ? u"a" : u"b", MemberKind::Target, first ? u"k\\a" : u"k\\b",
+                           static_cast<std::uint64_t>(cycle + 1)));
+        if (cycle % 3 == 0)
+            REQUIRE(idx.attach(u"a", MemberKind::Shelter, u"k\\a", std::uint64_t{9'999}));
+        REQUIRE(idx.detach(first ? u"a" : u"b", MemberKind::Target, first ? u"k\\a" : u"k\\b"));
+        if (cycle % 3 == 0)
+            REQUIRE(idx.detach(u"a", MemberKind::Shelter, u"k\\a"));
+        REQUIRE(idx.refcount() == 0);
+    }
+    Hits h;
+    CHECK(idx.for_each(h) == 0);
+    for (std::uint64_t id = 0; id <= 201; ++id)
+        CHECK(idx.for_file_id(id, h) == 0);
+    CHECK(idx.for_file_id(9'999, h) == 0);
+}
+
+TEST_CASE("File sentinel id table: a completion key resolves only a live slot",
+          "[spark][mechanism][f2sentinel]") {
+    struct Slot {
+        int tag;
+    };
+    SentinelIdTable<Slot> table;
+    Slot a{1}, b{2};
+
+    SECTION("a reserved id resolves by id and by tagged key") {
+        table.reserve_entry(7, &a);
+        table.reserve_entry(8, &b);
+        CHECK(table.size() == 2);
+        CHECK(table.find(7) == &a);
+        CHECK(table.find(8) == &b);
+        CHECK(table.resolve_key(sentinel_key(7)) == &a);
+        CHECK(table.resolve_key(sentinel_key(8)) == &b);
+    }
+    SECTION("a stale back-reference resolves to nothing") {
+        // A member remembers its slot by id. After the slot is freed the id is gone and never
+        // reused, so the lookup misses. Mutation: erase forgotten -> a freed slot's pointer is
+        // handed back (a use-after-free in the mechanism).
+        table.reserve_entry(7, &a);
+        table.erase(7);
+        CHECK(table.find(7) == nullptr);
+        CHECK(table.resolve_key(sentinel_key(7)) == nullptr);
+        CHECK(table.size() == 0);
+        table.erase(7); // idempotent
+        CHECK(table.size() == 0);
+    }
+    SECTION("an unknown id, id 0 and a key without the tag resolve to nothing") {
+        table.reserve_entry(7, &a);
+        CHECK(table.find(99) == nullptr);
+        CHECK(table.find(0) == nullptr); // 0 is a member's "no slot"
+        // An untagged key is a watch address or the control key: never looked up. 14 is the
+        // tagged key of id 7 with the tag bit cleared.
+        // Mutation M28 (pure half): the tag not checked -> a watch address is treated as an id.
+        CHECK(table.resolve_key(14) == nullptr);
+        CHECK(table.resolve_key(0) == nullptr);
+        CHECK(table.resolve_key(sentinel_key(99)) == nullptr);
+    }
+    SECTION("id 0 and a null slot are refused") {
+        CHECK_FALSE(table.reserve_entry(0, &a));
+        CHECK_FALSE(table.reserve_entry(5, nullptr));
+        CHECK(table.size() == 0);
+        // A second reservation of a live id is refused and does not replace the first.
+        CHECK(table.reserve_entry(5, &a));
+        CHECK_FALSE(table.reserve_entry(5, &b));
+        CHECK(table.find(5) == &a);
+    }
+}
+
+TEST_CASE("File sentinel attach decision: reuse, replace, create or refuse",
+          "[spark][mechanism][f2sentinel]") {
+    // Inputs: {fresh_identity_valid, has_slot, slot_removing, same_identity, backlog}.
+    SECTION("no slot at the path: create") {
+        const AttachDecision d = attach_decision({true, false, false, false, false});
+        CHECK(d.action == AttachAction::Create);
+        CHECK(d.reason == UnarmedReason::None);
+    }
+    SECTION("a live slot on the same directory: reuse, even with a retiring backlog") {
+        // Reuse arms nothing new, so the backlog bound does not apply to it.
+        for (const bool backlog : {false, true}) {
+            const AttachDecision d = attach_decision({true, true, false, true, backlog});
+            CHECK(d.action == AttachAction::Reuse);
+            CHECK(d.reason == UnarmedReason::None);
+        }
+    }
+    SECTION("a live slot on a DIFFERENT directory at the same path: replace") {
+        // Mutation M15: the slot reused by path with the identity ignored -> the sentinel
+        // stays on the renamed parent and is deaf to the new directory.
+        const AttachDecision d = attach_decision({true, true, false, false, false});
+        CHECK(d.action == AttachAction::Replace);
+        CHECK(d.reason == UnarmedReason::None);
+    }
+    SECTION("a parent with no valid identity is never armed") {
+        for (const bool has_slot : {false, true})
+            for (const bool backlog : {false, true}) {
+                const AttachDecision d = attach_decision({false, has_slot, false, false, backlog});
+                CHECK(d.action == AttachAction::Refuse);
+                CHECK(d.reason == UnarmedReason::NoIdentity);
+            }
+    }
+    SECTION("a slot still draining at the path key refuses the attach") {
+        // Mutation: treated as absent -> a second slot is inserted under a key that is taken.
+        for (const bool same : {false, true}) {
+            const AttachDecision d = attach_decision({true, true, true, same, false});
+            CHECK(d.action == AttachAction::Refuse);
+            CHECK(d.reason == UnarmedReason::Backlog);
+        }
+    }
+    SECTION("at the retiring bound a NEW arm is refused, by create and by replace alike") {
+        const AttachDecision create = attach_decision({true, false, false, false, true});
+        CHECK(create.action == AttachAction::Refuse);
+        CHECK(create.reason == UnarmedReason::Backlog);
+        const AttachDecision replace = attach_decision({true, true, false, false, true});
+        CHECK(replace.action == AttachAction::Refuse);
+        CHECK(replace.reason == UnarmedReason::Backlog);
+    }
+    SECTION("the backlog input is the retiring gate") {
+        CHECK(attach_decision(
+                  {true, false, false, false, !sentinel_arm_admitted(kSentinelRetiringCap)})
+                  .action == AttachAction::Refuse);
+        CHECK(attach_decision(
+                  {true, false, false, false, !sentinel_arm_admitted(kSentinelRetiringCap - 1)})
+                  .action == AttachAction::Create);
+    }
+}
+
+TEST_CASE("File sentinel unarmed reasons: every reason has a token and a retry class",
+          "[spark][mechanism][f2sentinel]") {
+    // The eleven reasons, in counter order. A new reason must be added here, to the token
+    // table and to the retry table; kUnarmedReasonCount sizes the per-reason counter array.
+    const std::array<UnarmedReason, 11> all{
+        UnarmedReason::Denied,  UnarmedReason::NotFound,   UnarmedReason::NoIdentity,
+        UnarmedReason::Root,    UnarmedReason::Remote,     UnarmedReason::Budget,
+        UnarmedReason::Backlog, UnarmedReason::ReadFailed, UnarmedReason::Stale,
+        UnarmedReason::Error,   UnarmedReason::Disabled};
+    CHECK(kUnarmedReasonCount == all.size() + 1); // plus None
+    std::vector<std::string_view> tokens;
+    for (const UnarmedReason r : all) {
+        const std::string_view t = unarmed_reason_token(r);
+        CHECK_FALSE(t.empty());
+        CHECK(t != "none");
+        CHECK(std::find(tokens.begin(), tokens.end(), t) == tokens.end()); // distinct
+        tokens.push_back(t);
+        CHECK(static_cast<std::size_t>(r) < kUnarmedReasonCount);
+    }
+    CHECK(unarmed_reason_token(UnarmedReason::None) == "none");
+    CHECK(unarmed_reason_token(UnarmedReason::Denied) == "denied");
+    CHECK(unarmed_reason_token(UnarmedReason::NoIdentity) == "no_identity");
+    CHECK(unarmed_reason_token(UnarmedReason::ReadFailed) == "read_failed");
+
+    // Structural reasons are not retried by a timed job; the next establishment decides again.
+    for (const UnarmedReason r :
+         {UnarmedReason::None, UnarmedReason::NoIdentity, UnarmedReason::Root,
+          UnarmedReason::Remote, UnarmedReason::Disabled})
+        CHECK(rearm_retry_class(r) == RearmRetry::Never);
+    // A denied parent open is retried at a flat ten times the retry base. Mutation: Never ->
+    // an access-control fix is not picked up without a restart.
+    CHECK(rearm_retry_class(UnarmedReason::Denied) == RearmRetry::FlatTenBase);
+    for (const UnarmedReason r : {UnarmedReason::NotFound, UnarmedReason::Budget,
+                                  UnarmedReason::ReadFailed, UnarmedReason::Error})
+        CHECK(rearm_retry_class(r) == RearmRetry::Doubling);
+    // A stale slot is re-armed at once, then on the doubling schedule.
+    CHECK(rearm_retry_class(UnarmedReason::Stale) == RearmRetry::ImmediateThenDoubling);
+    // A backlog refusal is an admission refusal, not an attempt.
+    CHECK(rearm_retry_class(UnarmedReason::Backlog) == RearmRetry::Admission);
 }
