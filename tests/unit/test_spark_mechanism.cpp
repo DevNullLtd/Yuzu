@@ -24160,4 +24160,277 @@ TEST_CASE("Registry spark (real mechanism): the empty-subkey root-key watch is n
     }
 }
 
+// ── Compound cases (#7877 Registry R2): two behaviours at once ───────────────────────────────
+//
+// Each case below combines two behaviours that have a case of their own, to see that neither
+// disturbs the other. Conventions as the cases above: salted keys removed by RAII, hook state
+// owned by shared_ptr fixtures declared before the harness, every wait bounded. Neither case
+// has a precondition this token can fail to meet, so neither has a skip path: a failure is a
+// failure.
+
+// CH-1: a change made inside the Deferred window that a strike fault opens is not lost. The
+// third undecided verification faults the watch and defers its retry (the 30 s window of
+// production, 1.5 s here), and the fault owes the observation gap: a synthetic fire at the
+// retry's commit. The change is a parent rename, which fires nothing on the held key, so
+// nothing but that debt can account for it. Two legs:
+//   revert  the parent is renamed away and back inside the window. The retry re-opens the path
+//           onto the SAME key, and the debt is still delivered, once, although nothing is
+//           different: the watch recovers to Notification coverage and a write then fires.
+//   left    the parent is renamed away and left. The retry is an ordinary establishment, not a
+//           verification, so it does not judge anything: it walks up and commits the nearest
+//           existing ancestor (coverage None, no fault) and delivers the same one debt. The
+//           path-lost verdict (row 1 of resolve_verify_locked) cannot be the one that sees this
+//           change, because it belongs to a verification of a Target watch and none runs while
+//           the watch is Deferred; what is observable is that the watch never claims
+//           Notification on a path that is gone and, once the path is back, recovers onto it.
+//           The shelter is `Software\Yuzu`, shared by every scratch key of the suite and by
+//           sibling jobs on the same HKCU: a create under it re-arms the shelter onto itself,
+//           which owes no synthetic fire (only a Target commit does), so the exact count holds.
+// Before the retry the duplicate is made healthy again and verification is turned off (60 s), so
+// the retry's commit is the next thing that happens and the count of synthetic fires is read
+// at exactly one. Verification then resumes with the duplicate healthy: it decides and faults
+// nothing. Mutations pinned: the debt not recorded at the strike fault -> the wait for the
+// synthetic fire times out; recorded twice -> the count reads two.
+TEST_CASE("Registry spark (real mechanism): a change made inside the Deferred window of a strike "
+          "fault is not lost, and the retry delivers the owed gap with one synthetic fire "
+          "(compound CH-1, #7877 item 32)",
+          "[spark][mechanism][windows][5719][7877]") {
+    const bool revert = GENERATE(true, false);
+    INFO("the parent is renamed away" << (revert ? " and back" : " and left away")
+                                      << " inside the window");
+    RegRenameRig rig(revert ? "ch1_revert" : "ch1_left");
+    REQUIRE(rig.ok);
+    auto ctl = [&](std::chrono::milliseconds verify, bool fail_duplicate) {
+        auto c = strike_controls(verify);
+        c.backend_retry_base = 1500ms; // the Deferred window: wide enough for the steps below
+        c.verify_fail_duplicate = fail_duplicate;
+        return c;
+    };
+    RegVerifyHarness h({rig.child}, ctl(60s, false));
+    const auto rsyn_pre = h.counters().synthetic_fires;
+    const auto fired0 = h.fired();
+
+    // Blind verifications (the duplicate fails): the third faults the watch, once.
+    h.apply(ctl(100ms, true));
+    REQUIRE(eventually([&] { return faulted_events(h) >= 1; }, kDeafBound));
+    CHECK(first_fault_reason(h) == kRegReasonUnverifiable);
+    CHECK(h.counters().verify_dup_failed == 3);
+    CHECK(h.counters().verify_strike_faults == 1);
+    const auto launched0 = h.counters().verify_launched;
+
+    // Inside the window: the duplicate works again, verification is off, and the change is made.
+    h.apply(ctl(60s, false));
+    REQUIRE(rig.rename_parent() == ERROR_SUCCESS);
+    if (revert)
+        REQUIRE(rig.rename_parent_back() == ERROR_SUCCESS);
+    // Still Deferred: the retry is not due yet.
+    REQUIRE(eventually([&] { return h.engine.stats().armed_faulted == 1; }, kDeafBound));
+    bool deferred_throughout = true;
+    const auto window_end = std::chrono::steady_clock::now() + 300ms;
+    while (std::chrono::steady_clock::now() < window_end) {
+        if (h.engine.stats().armed_faulted != 1 || h.counters().verify_strike_faults != 1)
+            deferred_throughout = false;
+        std::this_thread::sleep_for(5ms);
+    }
+    CHECK(deferred_throughout); // (a) the change adds no strike and no second fault
+    CHECK(h.counters().verify_launched == launched0); // and no verification ran in the window
+
+    // The retry commits: (b) the owed gap is delivered by exactly ONE synthetic fire, read
+    // before any later write or create can add the one a further re-arm owes.
+    REQUIRE(eventually([&] { return h.counters().synthetic_fires > rsyn_pre; }, kDeafBound));
+    CHECK(h.counters().synthetic_fires == rsyn_pre + 1);
+    CHECK(h.counters().verify_strike_faults == 1);
+    CHECK(eventually([&] { return recovered_events(h) >= 1; }, kDeafBound));
+    // The gap reached the consumer.
+    CHECK(eventually([&] { return h.fired() > fired0; }, kDeafBound));
+
+    if (revert) {
+        // (d) Back on the same key: healthy, Notification coverage, the name it had, and a
+        // verification that runs with a working duplicate decides and never faults it again.
+        REQUIRE(eventually([&] { return h.settled(fired0, rsyn_pre); }, kDeafBound));
+        const auto recorded = registry_committed_name_for_test(*h.raw, spark_key(h.specs[0]));
+        REQUIRE(recorded.has_value());
+        CHECK(name_names_key(*recorded, rig.child));
+        h.apply(ctl(100ms, false));
+        const auto launched1 = h.counters().verify_launched;
+        REQUIRE(eventually([&] { return h.counters().verify_launched >= launched1 + 3; },
+                           kDeafBound));
+        CHECK(stays_healthy(h, 300ms));
+        CHECK(h.counters().synthetic_fires == rsyn_pre + 1);
+        CHECK(h.counters().verify_strike_faults == 1);
+        CHECK(h.counters().verify_name_lost == 0);
+        CHECK(h.counters().verify_lost == 0);
+        CHECK(faulted_events(h) == 1);
+        CHECK(write_fires(h, rig, 1)); // not deaf
+    } else {
+        // (c, as far as it is observable) The retry sheltered on an ancestor: not faulted, and
+        // never Notification on a path that is gone, with the key's own name no longer held.
+        CHECK(eventually(
+            [&] {
+                return h.engine.stats().armed_faulted == 0 &&
+                       deaf_coverage(h.engine, h.subs[0]) == SparkCoverage::None;
+            },
+            kDeafBound));
+        CHECK_FALSE(committed_names(h, 0, rig.child));
+        CHECK(stays_sheltered(h, 0, 300ms));
+        h.apply(ctl(100ms, false)); // verification resumes: an Ancestor verdict, decided
+        const auto launched1 = h.counters().verify_launched;
+        REQUIRE(eventually([&] { return h.counters().verify_launched >= launched1 + 3; },
+                           kDeafBound));
+        CHECK(stays_sheltered(h, 0, 300ms));
+        CHECK(h.counters().synthetic_fires == rsyn_pre + 1);
+        CHECK(h.counters().verify_strike_faults == 1);
+        CHECK(faulted_events(h) == 1);
+
+        // (d) The path comes back: the appearance re-arms the watch onto it and fires.
+        const auto fired1 = h.fired();
+        const auto rsyn1 = h.counters().synthetic_fires;
+        REQUIRE(rig.create_child());
+        REQUIRE(eventually([&] { return h.settled(fired1, rsyn1); }, kDeafBound));
+        CHECK(committed_names(h, 0, rig.child));
+        CHECK(write_fires(h, rig, 1));
+    }
+    h.engine.stop();
+}
+
+// CH-2: unwatch and stop() while verification probes are parked in the shared probe lane, one
+// of them the walk of an ANCESTOR-mode watch (no other case stops the mechanism with an Ancestor
+// walk parked: the Ancestor cases above always release first). The lane holds two slots and
+// both are taken by parked verification workers, one per watch. The lane's slot is held until
+// the worker RETURNS, however its watch went (the documented #8188 item 35 residual), so:
+//   unwatch  the Ancestor watch is unwatched: its worker stays counted and its slot stays
+//            taken, so a NEW watch armed now is refused by admission (counted as an admission
+//            refusal, never a backend failure), deferred rather than lost or faulted, and
+//            establishes, with the gap it owes delivered, once the gate opens. Both workers
+//            then run to the end and are gone (F3 counter 0).
+//   stop     the engine stops with both parked: stop() returns (bounded, it does not wait for
+//            a probe worker), each live watch's undone probe is counted as one orphan, and the
+//            F3 counter, which a process-wide teardown reads, still counts exactly those two
+//            physical workers; after the gate opens they dispose of themselves and it is 0.
+// Memory safety is not observable here; what runs under the sanitizer legs is that nothing
+// touches a freed watch when the parked workers return after the unwatch or the stop. The gate
+// is a ProbeGate (OpenGateOnExit takes a ParkGate), whose destructor opens it and waits for
+// workers inside the hook, and it is declared before the harness, so a failed REQUIRE unwinds
+// the harness first (a stop with workers parked, which is what the case shows is bounded) and
+// the gate opens after.
+TEST_CASE("Registry spark (real mechanism): unwatch and stop while verification probes are "
+          "parked in the probe lane, one of them an Ancestor walk, stay bounded and the new "
+          "watch is deferred, not lost (compound CH-2, #7877 item 35)",
+          "[spark][mechanism][windows][5719][7877]") {
+    RegRenameRig target("ch2_target");
+    RegShelterRig anc("ch2_anc", 0);
+    ScratchRegKey late("ch2_late");
+    REQUIRE(target.ok);
+    REQUIRE(anc.ok);
+    REQUIRE(late.h != nullptr);
+    late.close(); // the mechanism's watch is the only handle open on it
+    auto f3 = std::make_shared<std::atomic<std::size_t>>(0);
+    ProbeGate gate; // before the harness: it must outlive the engine's detached workers
+    gate.open = true; // pass-through until the verifications are to be parked
+    auto ctl = [&](std::chrono::milliseconds verify) {
+        auto c = strike_controls(verify);
+        c.probe_lane_cap = 2;
+        c.admission_backoff_seed = 20ms;
+        c.health_grace = 60000ms; // a watch deferred by admission past the grace would fault
+        // One probe_hook slot, two keys: each closure parks only its own key and returns at once
+        // for any other, and both share the gate's state, so one release opens them both.
+        c.probe_hook = [t = gate.hook_for(target.child),
+                        a = gate.hook_for(anc.target)](std::string_view sub) {
+            t(sub);
+            a(sub);
+        };
+        return c;
+    };
+    // Watch 0 is the Target watch, watch 1 the Ancestor watch (its target does not exist).
+    RegVerifyHarness h({target.child, anc.target}, ctl(60s),
+                       [&] { return make_registry_mechanism(f3); }, "HKCU",
+                       /*wait_healthy=*/false);
+    REQUIRE(eventually(
+        [&] { return deaf_coverage(h.engine, h.subs[0]) == SparkCoverage::Notification; },
+        kDeafBound));
+    REQUIRE(await_shelter(h, 1, anc.b));
+    REQUIRE(eventually([&] { return h.counters().probe_workers_active == 0; }, kDeafBound));
+
+    const auto parked0 = gate.parked.load();
+    {
+        std::lock_guard lk(gate.mu);
+        gate.open = false; // the next probe of either key parks inside the hook
+    }
+    h.apply(ctl(50ms)); // both watches are due: one verification each, both parked
+    REQUIRE(eventually([&] { return gate.parked.load() >= parked0 + 2; }, kDeafBound));
+    REQUIRE(eventually(
+        [&] { return h.counters().probe_workers_active == 2 && f3->load() == 2; }, kDeafBound));
+    CHECK(gate.parked.load() == parked0 + 2);
+    CHECK(h.counters().verify_launched >= 2);
+
+    SECTION("an Ancestor watch is unwatched and a new watch is deferred by admission, not lost") {
+        const auto rejected0 = h.counters().probe_admission_rejected;
+        const auto backend0 = h.counters().probe_backend_failed;
+        const auto discarded0 = h.counters().probe_discarded;
+        h.engine.disarm(h.subs[1]); // unwatch the Ancestor watch under its parked walk
+        CHECK(eventually([&] { return h.counters().probe_discarded >= discarded0 + 1; },
+                         kDeafBound));
+        // The watch is retired and drained without waiting for the worker, which stays parked.
+        REQUIRE(eventually(
+            [&] {
+                const auto d = h.counters();
+                return d.live_watches == 1 && d.retiring == 0 && f3->load() == 2;
+            },
+            kDeafBound));
+
+        auto consumer = h.engine.register_consumer("ch2_late", h.got.handler());
+        REQUIRE(consumer.has_value());
+        const auto spec = registry_spec("HKCU", late.sub);
+        const std::string key = spark_key(spec);
+        auto sub = h.engine.arm(*consumer, spec);
+        REQUIRE(sub.has_value()); // a refusal by the lane cap defers the watch, it is no error
+        REQUIRE(eventually([&] { return h.counters().probe_admission_rejected > rejected0; },
+                           kDeafBound));
+        bool steady = true;
+        const auto until = std::chrono::steady_clock::now() + 300ms;
+        while (std::chrono::steady_clock::now() < until) {
+            if (h.counters().probe_workers_active != 2 || f3->load() != 2 ||
+                h.engine.stats().armed_faulted != 0 ||
+                deaf_coverage(h.engine, *sub) == SparkCoverage::Notification)
+                steady = false;
+            std::this_thread::sleep_for(5ms);
+        }
+        CHECK(steady); // the slot is held, the new watch is neither established nor faulted
+        CHECK(h.counters().live_watches == 2);
+        CHECK(h.counters().probe_backend_failed == backend0); // admission, never a backend failure
+        CHECK(count_kind(h.got, key, SparkEventKind::Faulted) == 0);
+
+        gate.release();
+        h.apply(ctl(60s)); // no further verification while the case settles
+        CHECK(eventually(
+            [&] { return deaf_coverage(h.engine, *sub) == SparkCoverage::Notification; },
+            kDeafBound));
+        // Deferred at arm, so the gap since arm is owed and delivered at the commit.
+        CHECK(eventually([&] { return count_kind(h.got, key, SparkEventKind::Fired) >= 1; },
+                         kDeafBound));
+        CHECK(eventually(
+            [&] { return f3->load() == 0 && h.counters().probe_workers_active == 0; },
+            kDeafBound));
+        CHECK(eventually([&] { return h.engine.stats().armed_faulted == 0; }, kDeafBound));
+        CHECK(count_kind(h.got, key, SparkEventKind::Faulted) == 0);
+        h.engine.stop();
+    }
+    SECTION("the engine stops while both verification probes are parked") {
+        const auto quarantined0 = h.raw->stats().quarantined_total;
+        const auto stop_begin = std::chrono::steady_clock::now();
+        h.engine.stop();
+        const auto stop_took = std::chrono::steady_clock::now() - stop_begin;
+        CHECK(stop_took < kDeafBound); // returned, not waiting for a parked probe worker
+        // stop() counts one orphan per live watch whose probe is still undone: both watches.
+        const auto orphans = h.raw->stats().quarantined_total - quarantined0;
+        CHECK(orphans == 2);
+        CHECK(f3->load() == 2); // the physical workers, which a process teardown must wait for
+        CHECK(h.counters().probe_workers_active == 2);
+
+        gate.release();
+        CHECK(eventually([&] { return f3->load() == 0; }, kDeafBound));
+        CHECK(eventually([&] { return h.counters().probe_workers_active == 0; }, kDeafBound));
+    }
+}
+
 #endif // _WIN32
