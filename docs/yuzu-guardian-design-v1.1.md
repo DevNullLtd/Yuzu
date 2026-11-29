@@ -2986,8 +2986,8 @@ Guardian ladder must check these.
   code). TRADE-OFF (journal-record loss is an F14 precondition, not yet accepted; see
   `docs/spark-flip-gate.md` section 5): an external
   process holding the store locked for 1 to 5 s at the shutdown instant now fails the
-  stop-time writes that a 5 s budget would have survived: one recapture of the affected
-  baselines at the next boot (any drift between a lost capture and that boot is accepted as
+  stop-time writes that a 5 s budget would have survived: one recapture at the next boot of
+  each affected baseline that no stop call saves (any drift between a lost capture and that boot is accepted as
   the baseline), a stale but never corrupt loss ledger, and lifecycle-
   journal records still pending when the last stop-time flush fails are destroyed with the
   process (a count only; with `prefer_spark_` true these are audit evidence); the capture, the
@@ -3035,14 +3035,15 @@ Guardian ladder must check these.
   still-unpersisted capture) and, as defence in depth that production cannot reach (an
   engine without a KV store arms no rule, so nothing is staged; only a test exercises it), a
   capture staged with no KV store (logged once, kept). Stop-time losses that are NOT counted:
-  a stop flush that ran out of its wall
-  budget with captures left, and one skipped (it started 18 s or more after the mark and this
+  a stop call's flush that ran out of its wall
+  budget with captures left that no later call saves, and one skipped, which stays skipped (it started 18 s or more after the mark and this
   stop had shown a slow store: a slow failed write or a stage that ran slow), each logged with
   its own
   line (the skips by the persister, the others by the engine), and lifecycle-journal records
   still pending after the last stop-time flush (one engine ERROR line with the count;
   the records are destroyed with the process). Stop-time losses
-  whose count dies with the process, so the log line is the evidence: a capture that could
+  whose count dies with the process, so the log line is the evidence (each a loss only if no
+  later stop call saves the capture): a capture that could
   not be staged again at stop (each failed attempt is counted like any staging failure), a
   Stop pass or staging sweep cut short by a firewalled allocation or lock failure (counted
   in the persister's firewalled-exception count), and a failed write (counted as a failed
@@ -3061,16 +3062,17 @@ Guardian ladder must check these.
   benign duplicate after a throwing erase) and is not a failure; (3) the known
   residuals, eight: the crash window between a capture and its persist (wider than
   legacy's synchronous write and wake-driven rather than clocked), including
-  captures an `apply_rules` pass left for the worker; a stop that loses waiting
-  captures (its single allowed write failing, its 1 s wall budget running out, on a
+  captures an `apply_rules` pass left for the worker; a shutdown that loses waiting
+  captures that none of its stop calls (usually two or three) saves (a call's single allowed
+  write failing, its 1 s wall budget running out, on a
   slow store or on a healthy one holding more than roughly 2,000 to 3,000 captures,
   its flush skipped because it could not start within 18 s after a slow failure during that
-  stop or an earlier stop stage that ran slow, an allocation or lock failure
+  stop or an earlier stop stage that ran slow (later calls then skip it too), an allocation or lock failure
   cutting the flush or the shutdown staging short (logged), or the 20 s shutdown watchdog
   ending the process mid-stop);
   an allocation failure while staging, which keeps the baseline live and is retried
-  (evaluation, re-push, withdrawal, stop), so it is a window only until a retry
-  succeeds (the crash window, a stop-time retry that also fails (logged), or a re-push
+  (evaluation, re-push, withdrawal, each stop call), so it is a window only until a retry
+  succeeds (the crash window, a shutdown in which no stop call stages and saves it (logged), or a re-push
   whose retries all fail: a delta push retries twice, a full_sync once, and then the new
   arm captures afresh; the same when a retry succeeds but copying the staged hash back
   fails, where the saved record keeps the original hash while the live arm is judged

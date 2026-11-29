@@ -1304,14 +1304,17 @@ flip, with a red-first test each:
     the remaining cases below (the known cases; the same eight are listed in the user
     manual and design s24): (1) a crash came before the capture landed (the crash
     window, which includes captures an `apply_rules` pass left for the worker); (2) a
-    stop lost waiting captures, in one of five ways: its single allowed write failed (a
+    shutdown lost waiting captures (it usually makes two or three stop calls, and the limits here
+    are per call: what one call fails to write, leaves over its wall, is cut short on or cannot
+    stage is lost only if no later call saves it, while a flush skipped as late stays skipped),
+    in one of five ways: its single allowed write failed (a
     failing local KV store; error-logged and added to
     `yuzu.guardian_baseline_persist_failures`, a count that dies with the exiting process,
     and tried again only by the later stop calls of the same shutdown), or its one second of wall
     between writes ran out before every capture was
     written (a slow store, or more than roughly 2,000 to 3,000 waiting captures on a
     healthy one; logged, not counted), or the flush was skipped because it could not
-    start within 18 s of the start of that stop after that stop had shown a slow store: an
+    start within 18 s of the start of the first stop call, on a shutdown that had shown a slow store: an
     earlier shutdown step that ran slow, taking at least 750 ms (the 1 s stop busy budget
     minus a 250 ms measurement slack), or a persist pass whose failed write took that
     long and ended during that stop (a step that failed quickly is not such a sign, and a
@@ -1324,10 +1327,10 @@ flip, with a red-first test each:
     merely failing during normal operation is NOT lost to a re-arm, because the new arm
     inherits the waiting capture from memory; (3) an allocation failure while staging a
     capture: the baseline stays live (a later change is still drift against it) and
-    staging is retried at every later evaluation, at a re-push, at a withdrawal and once
-    more at shutdown before the final flush, so this is a window only until a retry
-    succeeds; a crash or hard kill in it loses the capture (case 1), a shutdown whose own
-    retry also fails loses it (logged), and a re-push in it (a delta push, which retries
+    staging is retried at every later evaluation, at a re-push, at a withdrawal and again
+    at each stop call of a shutdown before that call's flush, so this is a window only until a retry
+    succeeds; a crash or hard kill in it loses the capture (case 1), a shutdown in which no
+    stop call stages and saves it loses it (logged), and a re-push in it (a delta push, which retries
     twice, or a full_sync, which used to withdraw every rule first and retry once; since #4415
     it withdraws only the rules the push omits, and a rule it keeps and rebuilds goes through
     the same attach path as a delta push) recaptures
@@ -3771,7 +3774,7 @@ since they're hardening ON TOP OF an already-correct #2818 fix, not a defect in 
   **Trade-off (journal-record loss is an F14 precondition, accepted below)**: an external
   process that holds the kv store locked for 1 to 5 s at the shutdown instant now fails the
   stop-time writes that a 5 s budget would have survived.
-  The cost is one recapture of the affected baselines at the next boot (a file that drifted
+  The cost is one recapture at the next boot of each affected baseline that no stop call saves (a file that drifted
   between a lost capture and that boot is accepted as the baseline), a stale (never
   corrupt) loss ledger, and, with `prefer_spark_` true, **lifecycle-journal audit records
   still pending after the last stop-time flush**: they are held only in memory and are
