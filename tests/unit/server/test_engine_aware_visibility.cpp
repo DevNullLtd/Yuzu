@@ -15,7 +15,7 @@
 #include "agent_registry.hpp"          // classify_and_authorize_dispatch: the REAL chokepoint decision
 #include "capability_fragments.hpp"    // the SHIPPED composed catalogue
 #include "dispatch_caller.hpp"
-#include "live_model.hpp"              // the nineteen kinds the live read serves
+#include "live_model.hpp"              // the twenty-one kinds the live read serves
 
 #include "../test_helpers.hpp"
 #include "test_mgmt_group_pg_helper.hpp"
@@ -309,19 +309,21 @@ TEST_CASE("an engine stays empty when the store's probe disagrees with the heade
 // ── The live device read's dispatch authorisation, through the REAL chokepoint decision ─────────
 //
 // REST `POST /api/v1/dex/devices/{id}/live` and MCP `get_device_live` dispatch the kind's own
-// (plugin, action) pair AS THE CALLER, so the global grant each of the nineteen pairs needs is
+// (plugin, action) pair AS THE CALLER, so the global grant each of the twenty-one pairs needs is
 // decided by `classify_and_authorize_dispatch` against the SHIPPED catalogue (not a stub) with the
 // production binder (`visibility::dispatch_permission`) over a real RbacStore with the seeded roles.
-// The grant is per kind: Inventory:Read for eleven kinds, Infrastructure:Read for adapters, netconfig,
-// arp, dns_cache, listening, connections and wifi, and UserManagement:Read for users. A role that
+// The grant is per kind: Inventory:Read for eleven kinds, Infrastructure:Read for adapters, services,
+// netconfig, arp, dns_cache, listening, connections, capture_sources and wifi, and UserManagement:Read
+// for users. A role that
 // holds Execution:Execute but not the kind's own grant is refused `Forbidden` naming the securable (the
 // REST answer is the 403 "dispatch denied: reason=forbidden"; the MCP answer is -32003); with RBAC off
 // every human is admitted and an engine principal is refused.
 //
 // Seeded roles (rbac_store.cpp seed_defaults): Operator holds Inventory:Read but neither
-// Infrastructure:Read nor UserManagement:Read, so it is refused on the seven Infrastructure kinds and
-// on `users`; ITServiceOwner holds Infrastructure but not UserManagement, so it reads the seven
-// Infrastructure kinds and is refused on `users`; Administrator holds all three.
+// Infrastructure:Read nor UserManagement:Read, so it is refused on the nine Infrastructure kinds
+// (services and capture_sources among them) and on `users`; ITServiceOwner holds Infrastructure but
+// not UserManagement, so it reads the nine Infrastructure kinds and is refused on `users`;
+// Administrator holds all three.
 TEST_CASE("live kinds: the real dispatch chokepoint admits each role the kind's own grant and refuses a role "
           "without it, for every served kind",
           "[pg][live][2146][dispatch]") {
@@ -361,9 +363,10 @@ TEST_CASE("live kinds: the real dispatch chokepoint admits each role the kind's 
         {"smart", "Inventory"},        {"volumes", "Inventory"},         {"adapters", "Infrastructure"},
         {"netconfig", "Infrastructure"}, {"arp", "Infrastructure"},      {"dns_cache", "Infrastructure"},
         {"listening", "Infrastructure"}, {"connections", "Infrastructure"}, {"wifi", "Infrastructure"},
+        {"services", "Infrastructure"}, {"capture_sources", "Infrastructure"},
         {"users", "UserManagement"}};
     const auto kinds = live::rest_kind_tokens();
-    REQUIRE(kinds.size() == 19);
+    REQUIRE(kinds.size() == 21);
     REQUIRE(securable_of.size() == kinds.size());
     for (const auto& kind : kinds) {
         DYNAMIC_SECTION(kind) {

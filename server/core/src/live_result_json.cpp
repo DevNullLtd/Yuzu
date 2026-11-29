@@ -53,8 +53,11 @@ void finish(LiveResultJson& r, json& o) {
     r.body = o.dump(-1, ' ', false, json::error_handler_t::replace);
 }
 
+/// `os` is the device OS of a kind whose columns depend on it (services): echoed as the top-level
+/// `os` field, after `result_status`. Empty for every other kind, which carries no `os` field.
 LiveResultJson render_generic(const LiveKind& lk, const std::string& token, const std::string& output,
-                              std::size_t max_rows, LiveResultStatus result_status) {
+                              std::size_t max_rows, LiveResultStatus result_status,
+                              std::string_view os) {
     LiveResultJson r;
     const auto g = parse_generic_rows(lk, output);
     std::vector<std::vector<std::string>> data;
@@ -96,6 +99,8 @@ LiveResultJson render_generic(const LiveKind& lk, const std::string& token, cons
     json o = json::object();
     o["kind"] = token;
     o["result_status"] = std::string(to_token(result_status));
+    if (!os.empty())
+        o["os"] = std::string(os);
     o["columns"] = std::move(cols);
     o["rows"] = std::move(rows);
     o["raw_rows"] = std::move(raws);
@@ -119,7 +124,8 @@ LiveResultJson render_generic(const LiveKind& lk, const std::string& token, cons
 } // namespace
 
 std::optional<LiveResultJson> live_result_json(std::string_view kind, const std::string& output,
-                                               std::size_t max_rows, LiveResultStatus result_status) {
+                                               std::size_t max_rows, LiveResultStatus result_status,
+                                               std::string_view agent_os) {
     // Resolve through the one table, then render only a kind this function has a renderer for. A
     // table row with neither a bespoke renderer here nor `columns` fails closed (nullopt), never as
     // another kind's shape. Which kinds are served is the callers' decision (resolve_rest_kind).
@@ -183,8 +189,38 @@ std::optional<LiveResultJson> live_result_json(std::string_view kind, const std:
         o["filesystems"] = std::move(fs);
         put_notes(o, skipped, skipped_dropped);
         o["count"] = r.count;
+    } else if (kind == "capture_sources") {
+        // Key/value lines, not rows: `sources[]` carries the agent's own tri-state per source.
+        auto st = parse_capture_status(output);
+        r.truncated = st.capped;
+        if (max_rows > 0 && st.sources.size() > max_rows) {
+            st.sources.resize(max_rows);
+            r.truncated = true;
+        }
+        json sources = json::array();
+        for (const auto& src : st.sources) {
+            json row = json::object();
+            row["name"] = src.name;
+            row["enabled"] = src.enabled;
+            row["rows"] = src.rows >= 0 ? json(src.rows) : json(nullptr);
+            sources.push_back(std::move(row));
+        }
+        r.count = st.sources.size();
+        r.empty = st.sources.empty(); // an agent that reports no source (an old one) did not answer
+        o["kind"] = "capture_sources";
+        o["result_status"] = std::string(to_token(result_status));
+        o["sources"] = std::move(sources);
+        put_notes(o, st.notes);
+        o["count"] = r.count;
+    } else if (!lk->os_shapes.empty()) {
+        // The columns depend on the device OS: render only for an OS that has a shape, never a
+        // guessed one (the callers resolve the OS before they dispatch and refuse when it is unknown).
+        const auto resolved = resolve_kind_for_os(*lk, agent_os);
+        if (!resolved)
+            return std::nullopt;
+        return render_generic(*resolved, std::string(kind), output, max_rows, result_status, agent_os);
     } else if (!lk->columns.empty()) {
-        return render_generic(*lk, std::string(kind), output, max_rows, result_status);
+        return render_generic(*lk, std::string(kind), output, max_rows, result_status, {});
     } else {
         return std::nullopt;
     }

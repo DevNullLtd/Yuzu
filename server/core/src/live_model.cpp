@@ -41,11 +41,40 @@ const std::vector<KindEntry>& kind_table() {
         LiveKind process_tree{"processes", "list_tree", "Processes", "device.live.process_tree",
                               "network_diag", "connections"};
         // list_tree hashes every image under the same 120 s kActionBudget as list_hashed
-        // (processes_plugin.cpp do_list_tree). It is not served on REST or MCP yet, so the flag
-        // changes no hint yet; it keeps the table honest for the day it is.
+        // (processes_plugin.cpp do_list_tree). It is the one kind not served on REST or MCP yet, so
+        // the flag changes no hint yet; it keeps the table honest for the day it is.
         process_tree.slow = true;
         add("process_tree", std::move(process_tree));
-        add("services", LiveKind{"services", "list", "Services", "device.live.services"});
+        // services/list: the wire row differs per OS, so the columns come from `os_shapes` and a
+        // render needs the device OS (resolve_kind_for_os); it never guesses. The agent writes the
+        // free-text cells RAW (agents/plugins/services/src/services_plugin.cpp: the Windows display
+        // name and the Linux description can hold a pipe), so `escaped_rows` stays false and each
+        // shape carries an absorb rule that keeps the cells after the free text in their columns:
+        //   windows `svc|name|display|status|startup`  display_name absorbs, status and startup anchored
+        //   linux   `svc|name|status|description`      description (last) absorbs
+        //   darwin  `svc|label|pid|last_exit_status|startup`  label absorbs (it carries no pipe, so
+        //           this only catches a malformed row; the other three are numbers or a closed word)
+        // macOS `last_exit_status` is launchctl's LAST EXIT code, never a run state: whether a job is
+        // running is `pid != "-"`, and the API never derives running or stopped from either (the
+        // dashboard's count of "run" in the status stays, unchanged, for the dashboard). An older
+        // macOS agent wrote four fields (no startup): the row is padded and startup reads empty.
+        // The macOS agent caps the list at 512 rows and then writes the sentinel
+        // `svc|__truncated__|-|<total>|-`, reported as a note with no `truncated` flag (the list is
+        // incomplete, as for hw_drivers). A Windows SCM-open failure writes nothing, and every device
+        // has services, so no data row stays a device_error. slow: see RETRY CLASS below.
+        // mcp_max_rows 1000: Windows lists about 200 to 450, macOS is capped at 512 by the agent, a
+        // Linux server about 300 to 700 units under `--all`; a longer Linux list is cut and flagged
+        // `truncated` (REST serves up to 20000). Raising it also raises the output schema's base
+        // `rows` bound and adds a branch for each kind that stays at 1000.
+        LiveKind services{"services", "list", "Services", "device.live.services", "", "", "svc", {}};
+        services.os_shapes = {
+            {"windows", {"name", "display_name", "status", "startup"}, 1, 2},
+            {"linux", {"name", "status", "description"}, 2, 0},
+            {"darwin", {"label", "pid", "last_exit_status", "startup"}, 0, 3}};
+        services.status_rows = {{{0, "__truncated__", true}}};
+        services.slow = true;
+        services.rest_v1 = true;
+        add("services", std::move(services));
         // The next six kinds (users, netconfig, arp, dns_cache, listening, connections) have their own
         // typed parsers and renderers on the dashboard (device_routes.cpp tests the kind token BEFORE
         // the generic branch), and ALSO declare `row_prefix` and `columns` here so the REST and MCP
@@ -140,8 +169,17 @@ const std::vector<KindEntry>& kind_table() {
         connections.no_output_is_normal = true;
         connections.rest_v1 = true;
         add("connections", std::move(connections));
-        add("capture_sources",
-            LiveKind{"echo", "status", "Capture sources", "device.live.capture_sources"});
+        // echo/status: key/value lines (`config|<name>_enabled|true|false|errored`, `config|<name>_rows|N`
+        // and about two hundred other lines), not a row table, so it has its own builder
+        // (live_result_json.cpp, parse_capture_status) and no `columns`. The JSON reports the agent's
+        // real tri-state; the dashboard card keeps showing `errored` as off (its parser reads only
+        // `== "true"`), a recorded discrepancy. An old agent that reports no `_enabled` key yields no
+        // source, which is a device_error (empty_is_normal stays false). mcp_max_rows 64: the agent
+        // reports seventeen sources today.
+        LiveKind capture_sources{"echo", "status", "Capture sources", "device.live.capture_sources"};
+        capture_sources.mcp_max_rows = 64;
+        capture_sources.rest_v1 = true;
+        add("capture_sources", std::move(capture_sources));
         // disk_space/free writes exactly one `disk|` row (the platform root volume) or an `error|`
         // line with a non-zero exit, so an answer with no row is never a normal one.
         LiveKind disk{"disk_space", "free", "Disk space", "device.live.disk"};
@@ -176,8 +214,8 @@ const std::vector<KindEntry>& kind_table() {
         // (120000 ms, mcp_retry.hpp) is a conservative figure above the 60 s WMI bound, NOT a
         // measured budget for these kinds. KNOWN LIMIT: Windows smart and volumes never return if
         // the storage stack wedges, so no hint is fully honest for them. `wifi` and `dns_cache` are
-        // slow too (C2 default, not measured); `disk`, `uptime`, `users`, `netconfig`, `arp`,
-        // `listening`, `connections` and `adapters` are quick.
+        // slow too, and so is `services` (C2 defaults, not measured); `disk`, `uptime`, `users`,
+        // `netconfig`, `arp`, `listening`, `connections`, `adapters` and `capture_sources` are quick.
         LiveKind hw_disks{"hardware", "disks", "Disks", "device.live.hw_disks", "", "",
                           "disk", {"index", "model", "size_gb", "media_type", "interface"}};
         hw_disks.mcp_max_rows = 256;
@@ -355,6 +393,25 @@ std::optional<LiveKind> resolve_rest_kind(const std::string& kind) {
     return std::nullopt;
 }
 
+bool is_live_os(std::string_view os) {
+    return os == "windows" || os == "linux" || os == "darwin";
+}
+
+std::optional<LiveKind> resolve_kind_for_os(const LiveKind& kind, std::string_view os) {
+    if (kind.os_shapes.empty())
+        return kind;
+    for (const auto& shape : kind.os_shapes) {
+        if (shape.os != os)
+            continue;
+        LiveKind out = kind;
+        out.columns = shape.columns;
+        out.absorb_column = shape.absorb_column;
+        out.absorb_tail = shape.absorb_tail;
+        return out;
+    }
+    return std::nullopt;
+}
+
 bool is_status_row(const LiveKind& kind, const std::vector<std::string>& fields) {
     for (const auto& conj : kind.status_rows) {
         bool all = !conj.empty();
@@ -451,6 +508,35 @@ std::vector<std::string> split_cells(const std::string& line, bool escaped, std:
         pos = p + 1;
     }
     return cells;
+}
+
+/// The cells of a row that has MORE cells than `kind.columns` for a kind with an absorb rule (see
+/// `LiveKind::absorb_column`): the prefix token, the `absorb_column` cells before the free-text one
+/// from the front, the `absorb_tail` cells after it from the END, and everything between, pipes
+/// included, as the free-text cell. Precondition: the row has more than `kind.columns.size()` pipes
+/// and `absorb_column + 1 + absorb_tail <= kind.columns.size()`. The result has `columns + 1` entries.
+std::vector<std::string> split_absorbing(const std::string& line, const LiveKind& kind) {
+    std::vector<std::string> out;
+    out.reserve(kind.columns.size() + 1);
+    std::size_t pos = line.find('|');
+    out.push_back(line.substr(0, pos)); // the prefix token
+    pos += 1;
+    for (std::size_t i = 0; i < kind.absorb_column; ++i) {
+        const auto q = line.find('|', pos);
+        out.push_back(line.substr(pos, q - pos));
+        pos = q + 1;
+    }
+    std::vector<std::string> tail(kind.absorb_tail);
+    std::size_t end = line.size();
+    for (std::size_t t = kind.absorb_tail; t-- > 0;) {
+        const auto q = line.rfind('|', end - 1);
+        tail[t] = line.substr(q + 1, end - q - 1);
+        end = q;
+    }
+    out.push_back(line.substr(pos, end - pos));
+    for (auto& cell : tail)
+        out.push_back(std::move(cell));
+    return out;
 }
 } // namespace
 
@@ -927,7 +1013,13 @@ LiveGenericRows parse_generic_rows(const LiveKind& kind, const std::string& outp
             }
             continue;
         }
-        auto f = split_cells(l, kind.escaped_rows, kept_cells);
+        // The absorb rule needs the whole row (a free-text cell can hold any number of pipes); only
+        // a kind that declares one, for a row that is longer than its columns, pays for it.
+        const bool absorb =
+            kind.absorb_column != kNoAbsorb && !kind.escaped_rows &&
+            kind.absorb_column + 1 + kind.absorb_tail <= kind.columns.size() &&
+            static_cast<std::size_t>(std::count(l.begin(), l.end(), '|')) > kind.columns.size();
+        auto f = absorb ? split_absorbing(l, kind) : split_cells(l, kind.escaped_rows, kept_cells);
         if (f.empty())
             continue;
         if (out.rows.size() >= kMaxLiveRows) {
@@ -940,6 +1032,96 @@ LiveGenericRows parse_generic_rows(const LiveKind& kind, const std::string& outp
         f.resize(kind.columns.size());  // pad short / trim long rows to the declared width
         out.rows.push_back(std::move(f));
     }
+    return out;
+}
+
+namespace {
+/// A plausible source name: 1 to 32 characters of [a-z0-9_]. The agent's names are all of that shape;
+/// anything else is untrusted text and is reported as a note instead of becoming a source.
+bool plausible_source_name(std::string_view n) {
+    if (n.empty() || n.size() > 32)
+        return false;
+    return std::all_of(n.begin(), n.end(), [](unsigned char c) {
+        return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_';
+    });
+}
+} // namespace
+
+LiveCaptureStatus parse_capture_status(const std::string& output) {
+    LiveCaptureStatus out;
+    // `<name>_rows` values by name, read in one pass so the order of the two lines does not matter.
+    std::unordered_map<std::string, long long> rows_by_name;
+    std::vector<std::string> bad_rows; // names whose `_rows` value is not a number
+    struct Pending {
+        std::string name, enabled;
+    };
+    std::vector<Pending> pending;
+    std::unordered_map<std::string, bool> seen;
+    const auto note = [&out](const std::string& line) {
+        if (out.notes.size() < kMaxLiveRows)
+            out.notes.push_back(line);
+    };
+    for (const auto& l : split_lines(output)) {
+        if (l.starts_with("config|")) {
+            const auto f = pipe_fields(l, 3); // config|<key>|<value>
+            if (f.size() < 3)
+                continue;
+            const std::string& key = f[1];
+            const std::string& value = f[2];
+            if (key == "warehouse_tables_ok") {
+                if (value != "true")
+                    note(l);
+                continue;
+            }
+            constexpr std::string_view kEnabled = "_enabled";
+            constexpr std::string_view kRows = "_rows";
+            if (key.size() > kEnabled.size() && key.ends_with(kEnabled)) {
+                const std::string name = key.substr(0, key.size() - kEnabled.size());
+                if (!plausible_source_name(name)) {
+                    note(l);
+                } else if (value != "true" && value != "false" && value != "errored") {
+                    note(l);
+                } else if (!seen.emplace(name, true).second) {
+                    note(l); // a repeated key: the first line wins
+                } else if (pending.size() >= kMaxLiveRows) {
+                    out.capped = true;
+                } else {
+                    pending.push_back({name, value});
+                }
+            } else if (key.size() > kRows.size() && key.ends_with(kRows)) {
+                const std::string name = key.substr(0, key.size() - kRows.size());
+                if (!plausible_source_name(name))
+                    continue;
+                try {
+                    std::size_t used = 0;
+                    const long long n = std::stoll(value, &used);
+                    if (used == value.size() && n >= 0)
+                        rows_by_name.emplace(name, n); // first wins, as for `_enabled`
+                    else
+                        bad_rows.push_back(name);
+                } catch (...) {
+                    bad_rows.push_back(name);
+                }
+            }
+            continue;
+        }
+        if (l.starts_with("storage_state|") && l != "storage_state|ok")
+            note(l);
+        else if (l.starts_with("db_health|") && !l.starts_with("db_health|ok|"))
+            note(l);
+    }
+    for (const auto& p : pending) {
+        LiveCaptureStatusSource s;
+        s.name = p.name;
+        s.enabled = p.enabled;
+        if (const auto it = rows_by_name.find(p.name); it != rows_by_name.end())
+            s.rows = it->second;
+        out.sources.push_back(std::move(s));
+    }
+    // A `_rows` value that is not a number leaves that source's rows unknown (-1) and is said so.
+    for (const auto& name : bad_rows)
+        if (seen.count(name) != 0)
+            note("config|" + name + "_rows: not a number; rows unknown");
     return out;
 }
 

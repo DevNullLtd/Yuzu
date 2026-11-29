@@ -1468,6 +1468,8 @@ struct McpTestServer {
     std::shared_ptr<yuzu::server::test::JsonDeviceApi> device_api_for_test_;
     /// Leaves build_handler's DeviceApi null, for the tools' wiring-fault branch.
     bool device_api_unwired_for_test{false};
+    /// Registry entries added to the two mock agents (the live read's device-OS lookup reads them).
+    std::vector<nlohmann::json> extra_agents_for_test;
     /// #2240: agent_id -> guardian_backend token the DeviceApi double reports for that agent.
     /// Empty (the default) means no agent has reported one, so every row reads null.
     std::map<std::string, std::string> guardian_backend_for_test;
@@ -1773,6 +1775,8 @@ private:
                                                   {"os", "windows"},
                                                   {"arch", "x64"},
                                                   {"agent_version", "0.1.3"}}});
+            for (const auto& extra : extra_agents_for_test)
+                agents.push_back(extra);
             // #2240: the DeviceApi double reads an optional guardian_backend per agent.
             for (auto& a : agents)
                 if (const auto it = guardian_backend_for_test.find(a["agent_id"].get<std::string>());
@@ -13564,6 +13568,11 @@ double mcp_live_count(yuzu::MetricsRegistry& m, const std::string& kind, const s
         .value();
 }
 
+// A registry entry of the mock device list (the shape AgentRegistry::to_json_obj() gives).
+nlohmann::json live_agent(const std::string& id, const std::string& os) {
+    return {{"agent_id", id}, {"hostname", id}, {"os", os}, {"arch", "x64"}, {"agent_version", "0.1.3"}};
+}
+
 // A fixture for every case that reaches the dispatch: a real ResponseStore, the ONE shared
 // budget, a metrics registry, the dispatch probe, a caller that carries its identity (and a
 // deliberately stamped approval ticket, which the tool must strip) and a scoped gate that records
@@ -13592,6 +13601,8 @@ struct LiveMcpFixture {
         ts.response_store_for_test = &store;
         ts.metrics_for_test = &metrics;
         ts.stream_budget_for_test = &budget;
+        // WS-1 is a registered Linux device: the services read looks its OS up after the gates.
+        ts.extra_agents_for_test.push_back(live_agent("WS-1", "linux"));
         ts.scoped_perm_fn_for_test = [this](const httplib::Request&, httplib::Response& res,
                                             const std::string& securable, const std::string& op,
                                             const std::string& agent) -> bool {
@@ -13751,7 +13762,7 @@ TEST_CASE("MCP get_device_live processes: dispatches processes/list_hashed, pars
     CHECK(mcp_live_count(f.metrics, "processes", "ok") == 1.0);
 }
 
-// The nine kinds added after uptime and processes: each dispatches its own (plugin, action) as the
+// The kinds added after uptime and processes: each dispatches its own (plugin, action) as the
 // caller, audits its own per-kind verb, and answers the generic or disk shape with notes.
 namespace {
 // The kinds C1 and C2 added to the MCP tool: the dispatched pair, one well-formed data row and a cell
@@ -13787,7 +13798,10 @@ const McpLiveKindCase kMcpLiveKindCases[] = {
      "smart|-|-|unknown|unknown|unsupported|-|-|drive health is not implemented", true},
     {"volumes", "disk_actions", "volumes", "volume|C:|C:/|PhysicalDrive0|NTFS|248158093312|-",
      "/rows/0/0", "C:", "volume|-|-|-|-|-|not implemented", true},
-    // C2: the eight kinds served on the Infrastructure:Read and UserManagement:Read pairs.
+    // C2: services (WS-1 is a registered Linux device), then the eight kinds served on the
+    // Infrastructure:Read and UserManagement:Read pairs.
+    {"services", "services", "list", "svc|sshd.service|running|OpenSSH server daemon", "/rows/0/2",
+     "OpenSSH server daemon", "svc|__truncated__|-|512|-", false},
     {"users", "users", "logged_on", "user|alice|HOST-A|console|1", "/rows/0/0", "alice",
      "warning|no sessions", true},
     {"netconfig", "network_config", "ip_addresses", "ip|eth0|10.0.0.5|24|10.0.0.1", "/rows/0/1",
@@ -14282,9 +14296,9 @@ TEST_CASE("MCP get_device_live: the served description states the lease limits t
           std::string::npos);
     CHECK(description.find("a retry returns the same") != std::string::npos);
     // The third grant, which is not a scoped gate: the pair's own global grant, decided by the dispatch
-    // chokepoint. It is per kind (Inventory:Read for eleven kinds, Infrastructure:Read for seven,
+    // chokepoint. It is per kind (Inventory:Read for eleven kinds, Infrastructure:Read for nine,
     // UserManagement:Read for users; test_engine_aware_visibility.cpp runs the real chokepoint over
-    // all nineteen). The description names the three securables and points at the kind schema, which
+    // all twenty-one). The description names the three securables and points at the kind schema, which
     // carries the per-kind assignment. It no longer says the two scoped gates are the whole requirement.
     CHECK(description.find("and the kind's own global grant (Inventory:Read, Infrastructure:Read or "
                            "UserManagement:Read; see the kind schema), decided by the dispatch "
@@ -14292,8 +14306,8 @@ TEST_CASE("MCP get_device_live: the served description states the lease limits t
     CHECK(description.find("and a global Inventory:Read, decided by the dispatch chokepoint") ==
           std::string::npos); // the C1 wording, wrong for ten kinds
     CHECK(description.find("Needs BOTH") == std::string::npos);
-    // Three dashboard kinds are still not served, but the description no longer counts them: the
-    // count sat in the 4096-byte budget and the enum is the authority.
+    // One dashboard kind (process_tree) is still not served, but the description no longer counts it:
+    // the count sat in the 4096-byte budget and the enum is the authority.
     CHECK(description.find("dashboard kinds are not served") == std::string::npos);
     // The typed result status is described, with its closed vocabulary in severity order.
     CHECK(description.find("'result_status' grades the plugin's answer (undeclared, ok, constrained, "
@@ -14345,6 +14359,10 @@ TEST_CASE("MCP get_device_live: the served description states the lease limits t
         CHECK(description.find("No data row is count 0 for") == std::string::npos);
         // The processes caveat moved to the schema (the pins on its wording follow it there).
         CHECK(description.find("hash_unavailable") == std::string::npos);
+        // An unreadable device OS (services) is a retryable error with a named reason, said where the
+        // retryable errors are listed; the per-OS columns live in the kind schema.
+        CHECK(description.find("an unreadable device OS (services; unavailable)") != std::string::npos);
+        CHECK(description.find("last_exit_status") == std::string::npos);
     }
     // A2/CA-5: the kind schema's sentences name the kinds by the table's own flags, in table order.
     {
@@ -14390,6 +14408,30 @@ TEST_CASE("MCP get_device_live: the served description states the lease limits t
             CHECK(kind_description.find(lead_in) != std::string::npos);
         for (const auto& k : live::rest_kind_tokens())
             CHECK(kind_description.find(k) != std::string::npos);
+        // services: the OS decides the columns, the answer echoes it, macOS never derives a state, and
+        // an unreadable OS is said. capture_sources: the tri-state and what `rows` counts.
+        CHECK(kind_description.find("services (the device's services; the answer carries os and its "
+                                    "columns differ per OS: windows name, display_name, status, startup; "
+                                    "linux name, status, description; darwin label, pid, "
+                                    "last_exit_status, startup") != std::string::npos);
+        CHECK(kind_description.find("so no running or stopped state is derived") != std::string::npos);
+        CHECK(kind_description.find("an unreadable one answers unavailable, nothing sent") !=
+              std::string::npos);
+        CHECK(kind_description.find("capture_sources (Echo capture sources: sources[] of name, enabled "
+                                    "true, false or errored, and rows, the row count of the source's "
+                                    "finest storage tier)") != std::string::npos);
+        // Both sit in the Infrastructure:Read list, before the UserManagement:Read one.
+        {
+            const auto infra = kind_description.find("Infrastructure:Read: ");
+            const auto users = kind_description.find("UserManagement:Read: ");
+            REQUIRE(infra != std::string::npos);
+            REQUIRE(users != std::string::npos);
+            for (const char* k : {"services (", "capture_sources ("}) {
+                const auto at = kind_description.find(k);
+                CHECK(at > infra);
+                CHECK(at < users);
+            }
+        }
         // The processes caveat and its pins (PX-1) live in the kind schema now.
         CHECK(kind_description.find("hash_unavailable:<cause>") != std::string::npos);
         CHECK(kind_description.find("threads have no executable link even for a privileged agent") !=
@@ -14415,7 +14457,7 @@ TEST_CASE("MCP get_device_live: the served description states the lease limits t
     // PX-1: the per-OS claim is exact. No OS hashes every row, so the description must not say so.
 }
 
-TEST_CASE("MCP get_device_live: a kind that is not served (a dashboard-only kind, an unknown name, "
+TEST_CASE("MCP get_device_live: a kind that is not served (process_tree, an unknown name, "
           "another case) is -32602, counted bad_kind, with no row and no dispatch",
           "[mcp][integration][live][2146]") {
     yuzu::MetricsRegistry metrics;
@@ -14425,7 +14467,7 @@ TEST_CASE("MCP get_device_live: a kind that is not served (a dashboard-only kind
     ts.scoped_perm_fn_for_test = [](const httplib::Request&, httplib::Response&, const std::string&,
                                     const std::string&, const std::string&) { return true; };
     ts.start_with_dispatch(probe.fn(), "operator");
-    for (const char* kind : {"services", "capture_sources", "process_tree", "bogus", "Uptime", "uptime ", ""}) {
+    for (const char* kind : {"process_tree", "bogus", "Uptime", "uptime ", ""}) {
         INFO(kind);
         auto res = ts.call(live_req(live_args("WS-1", kind)));
         const auto err = live_error(res);
@@ -14439,8 +14481,6 @@ TEST_CASE("MCP get_device_live: a kind that is not served (a dashboard-only kind
     CHECK(ts.audit_log.empty());
     // A text that is one of the 22 kind names but not served yet is counted under its own name
     // (never under the raw text); any other text is `unknown`.
-    CHECK(mcp_live_count(metrics, "services", "bad_kind") == 1.0);
-    CHECK(mcp_live_count(metrics, "capture_sources", "bad_kind") == 1.0);
     CHECK(mcp_live_count(metrics, "process_tree", "bad_kind") == 1.0);
     CHECK(mcp_live_count(metrics, "unknown", "bad_kind") == 4.0);
 }
@@ -14475,11 +14515,13 @@ TEST_CASE("MCP get_device_live: the served schemas pin the kind enum to the REST
     for (const auto& k : (*tool)["outputSchema"]["properties"]["kind"]["enum"])
         out_enum.push_back(k.get<std::string>());
     CHECK(out_enum == yuzu::server::live::rest_kind_tokens());
-    CHECK(served.size() == 19);
+    CHECK(served.size() == 21);
     for (const auto& k : served)
         CHECK(yuzu::server::live::resolve_rest_kind(k).has_value());
-    for (const char* k : {"services", "process_tree", "capture_sources", "disks"})
+    for (const char* k : {"process_tree", "disks"})
         CHECK_FALSE(yuzu::server::live::resolve_rest_kind(k).has_value());
+    for (const char* k : {"services", "capture_sources"})
+        CHECK(yuzu::server::live::resolve_rest_kind(k).has_value());
     CHECK(in["required"] == nlohmann::json::array({"agent_id", "kind"}));
     // Typed output, bounded.
     const auto& out = (*tool)["outputSchema"];
@@ -14516,6 +14558,46 @@ TEST_CASE("MCP get_device_live: the served schemas pin the kind enum to the REST
         CHECK(rows_cap == lk->mcp_max_rows);
         CHECK(raw_cap == lk->mcp_max_rows);
         CHECK(out["properties"]["columns"]["maxItems"].get<std::size_t>() >= lk->columns.size());
+    }
+    // services: the columns come from the OS shapes, so the generic loop above skipped it. Its row
+    // caps are the base ones (1000, the table value); every shape fits the columns bound; and the
+    // answer's `os` is exactly the agent's vocabulary.
+    {
+        const auto sv = yuzu::server::live::resolve_rest_kind("services");
+        REQUIRE(sv);
+        CHECK(sv->mcp_max_rows == out["properties"]["rows"]["maxItems"].get<std::size_t>());
+        CHECK(sv->mcp_max_rows == out["properties"]["raw_rows"]["maxItems"].get<std::size_t>());
+        for (const auto& clause : out["allOf"]) {
+            const auto& ks = clause["if"]["properties"]["kind"];
+            if (ks.contains("const"))
+                CHECK(ks["const"] != "services");
+            else
+                for (const auto& e : ks["enum"])
+                    CHECK(e != "services");
+        }
+        REQUIRE_FALSE(sv->os_shapes.empty());
+        for (const auto& shape : sv->os_shapes)
+            CHECK(out["properties"]["columns"]["maxItems"].get<std::size_t>() >= shape.columns.size());
+        CHECK(out["properties"]["os"]["type"] == "string");
+        std::vector<std::string> os_enum;
+        for (const auto& v : out["properties"]["os"]["enum"])
+            os_enum.push_back(v.get<std::string>());
+        std::vector<std::string> shapes;
+        for (const auto& shape : sv->os_shapes)
+            shapes.push_back(shape.os);
+        CHECK(os_enum == shapes);
+    }
+    // capture_sources: a bespoke `sources` array bounded by the table's cap, each item the three
+    // typed fields, the tri-state as a closed enum.
+    {
+        const auto cs = yuzu::server::live::resolve_rest_kind("capture_sources");
+        REQUIRE(cs);
+        const auto& sources = out["properties"]["sources"];
+        CHECK(sources["type"] == "array");
+        CHECK(sources["maxItems"].get<std::size_t>() == cs->mcp_max_rows);
+        CHECK(sources["items"]["required"] == nlohmann::json::array({"name", "enabled", "rows"}));
+        CHECK(sources["items"]["properties"]["enabled"]["enum"] == nlohmann::json::array({"true", "false", "errored"}));
+        CHECK(sources["items"]["properties"]["rows"]["type"] == nlohmann::json::array({"integer", "null"}));
     }
     CHECK(out["required"] == nlohmann::json::array({"agent_id", "kind", "result_status", "count", "truncated"}));
     // result_status: a bounded enum that is exactly the closed vocabulary, in severity order.
@@ -65048,5 +65130,236 @@ TEST_CASE("MCP sync_hardware_software: a whole-fleet run writes its pre-dispatch
         CHECK(r["error"]["code"] == yuzu::server::mcp::kInternalError);
         CHECK(r["error"]["data"]["retry_after_ms"].get<int>() > 0);
         CHECK(rig.dispatches == 0); // nothing sent when the row could not be stored
+    }
+}
+
+
+// ── services (the columns follow the device OS) and capture_sources ──────────────────────────────
+
+TEST_CASE("MCP get_device_live services: the answer follows the device OS and echoes it, pipes stay in their column",
+          "[pg][mcp][integration][live][services][2146]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    struct Os {
+        const char* agent;
+        const char* os;
+        const char* rows;
+        nlohmann::json columns;
+        nlohmann::json second_row;
+    };
+    const Os cases[] = {
+        {"WS-win", "windows",
+         "svc|wuauserv|Windows Update|running|automatic\nsvc|Fabrikam|Fab|rikam Sync | Service|stopped|manual\n",
+         {"name", "display_name", "status", "startup"},
+         {"Fabrikam", "Fab|rikam Sync | Service", "stopped", "manual"}},
+        {"WS-1", "linux",
+         "svc|sshd.service|running|OpenSSH server daemon\nsvc|odd.service|exited|a | b | c\n",
+         {"name", "status", "description"},
+         {"odd.service", "exited", "a | b | c"}},
+        {"WS-mac", "darwin",
+         "svc|com.apple.Finder|421|0|automatic\nsvc|com.vendor.job|-|-9|disabled\n",
+         {"label", "pid", "last_exit_status", "startup"},
+         {"com.vendor.job", "-", "-9", "disabled"}},
+    };
+    for (const auto& c : cases) {
+        DYNAMIC_SECTION(c.os) {
+            LiveMcpFixture f{db.dsn()};
+            f.ts.extra_agents_for_test.push_back(live_agent("WS-win", "windows"));
+            f.ts.extra_agents_for_test.push_back(live_agent("WS-mac", "darwin"));
+            f.probe.result.command_id = "live-cmd-svc";
+            f.put_row("live-cmd-svc", c.agent, 1, c.rows);
+            f.start();
+            const auto res = f.call(c.agent, "services");
+            const auto p = live_payload(res);
+            CHECK(f.probe.plugin == "services");
+            CHECK(f.probe.action == "list");
+            CHECK(f.probe.calls == 1);
+            CHECK(p["kind"] == "services");
+            CHECK(p["os"] == c.os);
+            CHECK(p["columns"] == c.columns);
+            CHECK(p["count"] == 2);
+            CHECK(p["rows"][1] == c.second_row);
+            CHECK(p["truncated"] == false);
+            CHECK(f.ts.device_api_for_test_->lookup_calls == 1);
+            REQUIRE(live_domain_rows(f.ts).size() == 1);
+            CHECK(live_domain_rows(f.ts)[0] == "device.live.services|requested");
+            CHECK(f.ts.audit_log.back() == "mcp.get_device_live|success");
+            CHECK(mcp_live_count(f.metrics, "services", "ok") == 1.0);
+            // The macOS answer exposes pid and last_exit_status and states no state.
+            if (std::string_view(c.os) == "darwin") {
+                for (const auto& col : p["columns"])
+                    CHECK(col != "status");
+                CHECK_FALSE(p.contains("state"));
+            }
+        }
+    }
+}
+
+TEST_CASE("MCP get_device_live services: an unknown or unreadable device OS is unavailable, nothing sent, audited",
+          "[pg][mcp][integration][live][services][2146]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    struct Case {
+        const char* name;
+        std::function<void(LiveMcpFixture&)> shape;
+        const char* agent;
+        bool degrade = false;
+    };
+    const Case cases[] = {
+        {"the device is not in the registry", [](LiveMcpFixture&) {}, "WS-none"},
+        {"the OS is empty", [](LiveMcpFixture& f) { f.ts.extra_agents_for_test.push_back(live_agent("WS-x", "")); }, "WS-x"},
+        {"the OS is the unknown marker", [](LiveMcpFixture& f) { f.ts.extra_agents_for_test.push_back(live_agent("WS-x", "?")); }, "WS-x"},
+        {"the OS is outside the agent's vocabulary", [](LiveMcpFixture& f) { f.ts.extra_agents_for_test.push_back(live_agent("WS-x", "freebsd")); }, "WS-x"},
+        {"the OS is spelled macos", [](LiveMcpFixture& f) { f.ts.extra_agents_for_test.push_back(live_agent("WS-x", "macos")); }, "WS-x"},
+        {"the detail read is degraded", [](LiveMcpFixture&) {}, "WS-1", true},
+        {"the device seam is not wired", [](LiveMcpFixture& f) { f.ts.device_api_unwired_for_test = true; }, "WS-1"},
+    };
+    for (const auto& c : cases) {
+        DYNAMIC_SECTION(c.name) {
+            LiveMcpFixture f{db.dsn()};
+            c.shape(f);
+            f.start();
+            if (c.degrade)
+                f.ts.device_api_for_test_->degrade = true;
+            const auto err = live_error(f.call(c.agent, "services"));
+            CHECK(err["code"] == yuzu::server::mcp::kInternalError);
+            CHECK(err["data"]["reason"] == "unavailable");
+            CHECK(err["data"]["retry_after_ms"] == yuzu::server::mcp::kMcpStoreFaultRetryMs);
+            CHECK(err["message"].get<std::string>().find("operating system could not be determined") !=
+                  std::string::npos);
+            CHECK(f.probe.calls == 0); // nothing was sent
+            // The requested row, then one failure row naming the cause and the call's id.
+            CHECK(live_domain_rows(f.ts) ==
+                  std::vector<std::string>{"device.live.services|requested", "device.live.services|failure"});
+            CHECK(f.ts.audit_details.back().find("reason=os_unknown") != std::string::npos);
+            CHECK(f.ts.audit_details.back().find("cid=") != std::string::npos);
+            CHECK(f.budget.active() == 0);
+            CHECK(mcp_live_count(f.metrics, "services", "unavailable") == 1.0);
+            CHECK(mcp_live_count(f.metrics, "services", "ok") == 0.0);
+        }
+    }
+}
+
+TEST_CASE("MCP get_device_live services: the OS is read only after the gates, the tier checks, the audit row and the re-decision",
+          "[pg][mcp][integration][live][services][2146]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    SECTION("a refused scoped gate never triggers the lookup") {
+        for (const char* op : {"Read", "Execute"}) {
+            DYNAMIC_SECTION(op) {
+                LiveMcpFixture f{db.dsn()};
+                f.gate_admits = [op](const std::string&, const std::string& o) { return o != op; };
+                f.start();
+                const auto r = f.call("WS-1", "services");
+                REQUIRE(r);
+                CHECK(r->status == 403); // the gate wrote its own refusal
+                CHECK(f.ts.device_api_for_test_->lookup_calls == 0);
+                CHECK(f.probe.calls == 0);
+                CHECK(live_domain_rows(f.ts).empty());
+            }
+        }
+    }
+    SECTION("a supervised token, a readonly token and read-only mode never trigger the lookup") {
+        for (const char* tier : {"supervised", "readonly"}) {
+            DYNAMIC_SECTION(tier) {
+                LiveMcpFixture f{db.dsn()};
+                f.start(tier);
+                const auto err = live_error(f.call("WS-1", "services"));
+                CHECK(err["code"] == yuzu::server::mcp::kTierDenied);
+                CHECK(f.ts.device_api_for_test_->lookup_calls == 0);
+                CHECK(f.probe.calls == 0);
+            }
+        }
+        LiveMcpFixture f{db.dsn()};
+        f.ts.read_only_mode_ = true;
+        f.start();
+        const auto err = live_error(f.call("WS-1", "services"));
+        CHECK(err["code"] == yuzu::server::mcp::kTierDenied);
+        CHECK(f.ts.device_api_for_test_->lookup_calls == 0);
+    }
+    SECTION("a lost requested row never triggers the lookup") {
+        LiveMcpFixture f{db.dsn()};
+        f.ts.audit_fail_action_result_ = "device.live.services|requested";
+        f.start();
+        const auto err = live_error(f.call("WS-1", "services"));
+        CHECK(err["code"] == yuzu::server::mcp::kInternalError);
+        CHECK(f.ts.device_api_for_test_->lookup_calls == 0);
+        CHECK(f.probe.calls == 0);
+    }
+    SECTION("a grant withdrawn while the requested row is written never triggers the lookup") {
+        LiveMcpFixture f{db.dsn()};
+        f.ts.scoped_gate_fn_for_test = [&](const httplib::Request&, httplib::Response&,
+                                           const std::string&, const std::string&,
+                                           const std::string&) {
+            return yuzu::server::ScopedGateOutcome::Denied; // the re-decision refuses
+        };
+        f.start();
+        const auto err = live_error(f.call("WS-1", "services"));
+        CHECK(err["data"]["reason"] == "permission_revoked");
+        CHECK(f.ts.device_api_for_test_->lookup_calls == 0);
+        CHECK(f.probe.calls == 0);
+    }
+    SECTION("a kind that does not need the OS never reads it") {
+        for (const char* kind : {"uptime", "users", "capture_sources", "hw_memory", "wifi"}) {
+            DYNAMIC_SECTION(kind) {
+                LiveMcpFixture f{db.dsn()};
+                f.probe.result.command_id = "live-cmd-nolookup";
+                f.put_row("live-cmd-nolookup", "WS-1", 1, "uptime_display|1d");
+                f.start();
+                (void)f.call("WS-1", kind);
+                CHECK(f.probe.calls == 1);
+                CHECK(f.ts.device_api_for_test_->lookup_calls == 0);
+            }
+        }
+    }
+}
+
+TEST_CASE("MCP get_device_live capture_sources: dispatches echo/status and reports the agent's tri-state",
+          "[pg][mcp][integration][live][capture][2146]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    SECTION("an answer with errored and unknown counts") {
+        LiveMcpFixture f{db.dsn()};
+        f.probe.result.command_id = "live-cmd-cap";
+        f.put_row("live-cmd-cap", "WS-1", 1,
+                  "storage_state|ok\nconfig|process_enabled|true\nconfig|process_rows|120\n"
+                  "config|dns_enabled|errored\nconfig|dns_rows|7\nconfig|usage_enabled|false\n",
+                  {}, 0, /*plugin_result_status=*/1);
+        f.start();
+        const auto res = f.call("WS-1", "capture_sources");
+        const auto p = live_payload(res);
+        CHECK(f.probe.plugin == "echo");
+        CHECK(f.probe.action == "status");
+        CHECK(p["kind"] == "capture_sources");
+        CHECK(p["result_status"] == "ok");
+        CHECK(p["count"] == 3);
+        CHECK(p["truncated"] == false);
+        REQUIRE(p["sources"].size() == 3);
+        CHECK(p["sources"][0] == nlohmann::json({{"name", "process"}, {"enabled", "true"}, {"rows", 120}}));
+        CHECK(p["sources"][1]["enabled"] == "errored"); // the real state, not off
+        CHECK(p["sources"][2]["rows"].is_null());
+        CHECK_FALSE(p.contains("columns"));
+        CHECK(live_domain_rows(f.ts) == std::vector<std::string>{"device.live.capture_sources|requested"});
+        CHECK(f.ts.device_api_for_test_->lookup_calls == 0);
+        CHECK(mcp_live_count(f.metrics, "capture_sources", "ok") == 1.0);
+        CHECK(nlohmann::json::parse(res->body)["result"]["structuredContent"] == p);
+    }
+    SECTION("more sources than the cap are cut and flagged truncated") {
+        LiveMcpFixture f{db.dsn()};
+        f.probe.result.command_id = "live-cmd-cap2";
+        std::string rows;
+        for (int i = 0; i < 70; ++i)
+            rows += "config|s" + std::to_string(i) + "_enabled|true\n";
+        f.put_row("live-cmd-cap2", "WS-1", 1, rows);
+        f.start();
+        const auto p = live_payload(f.call("WS-1", "capture_sources"));
+        CHECK(p["sources"].size() == 64);
+        CHECK(p["count"] == 64);
+        CHECK(p["truncated"] == true);
+    }
+    SECTION("no source is a device_error") {
+        LiveMcpFixture f{db.dsn()};
+        f.probe.result.command_id = "live-cmd-cap3";
+        f.put_row("live-cmd-cap3", "WS-1", 1, "storage_state|ok\nrecord_count|3\n");
+        f.start();
+        const auto err = live_error(f.call("WS-1", "capture_sources"));
+        CHECK(err["data"]["reason"] == "device_error");
+        CHECK(mcp_live_count(f.metrics, "capture_sources", "device_error") == 1.0);
     }
 }

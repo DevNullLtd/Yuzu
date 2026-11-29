@@ -10,6 +10,14 @@
 ///   processes {kind, result_status, processes[{pid,name,sha256,path}], notes, count}
 ///   disk      {kind, result_status, filesystems[{path,total_bytes,free_bytes,percent_used}], notes, count}
 ///   generic   {kind, result_status, columns[], rows[[cell...]], raw_rows[], notes, count}
+///   services  the generic shape with `os` (windows, linux or darwin) after `result_status`: the
+///             columns depend on the device OS (windows name, display_name, status, startup; linux
+///             name, status, description; darwin label, pid, last_exit_status, startup). A free-text
+///             cell that holds a pipe is absorbed, never shifted (the agent writes it unescaped); the
+///             darwin answer never states a run state, only `pid` and the launchctl last exit status
+///   capture_sources  {kind, result_status, sources[{name, enabled, rows}], notes, count}: `enabled`
+///             is the agent's tri-state `true`, `false` or `errored` and `rows` the row count of the
+///             source's finest tier (null when not reported)
 /// `notes_omitted` follows `notes` only when notes were left out.
 ///
 /// `result_status` is on EVERY kind: the typed status the plugin reported for its own answer, the
@@ -54,9 +62,9 @@
 /// that a read which failed silently reads the same (callers read `result_status` and `notes`). Every other kind is empty when it has
 /// no data row (`uptime`: neither field). Both surfaces answer an empty result as `device_error`.
 ///
-/// Which kinds render: a kind this unit has a renderer for (uptime, processes, disk and every kind
-/// with `columns`, which includes users, netconfig, arp, dns_cache, listening, connections, adapters
-/// and wifi beside the hardware kinds). Which kinds are SERVED is decided by the callers through `resolve_rest_kind`
+/// Which kinds render: a kind this unit has a renderer for (uptime, processes, disk, capture_sources,
+/// services given a device OS, and every kind with `columns`, which includes users, netconfig, arp,
+/// dns_cache, listening, connections, adapters and wifi beside the hardware kinds). Which kinds are SERVED is decided by the callers through `resolve_rest_kind`
 /// (the `rest_v1` flag); a kind with no renderer returns `std::nullopt` here instead of being
 /// rendered as another kind's shape.
 ///
@@ -104,9 +112,14 @@ struct LiveResultJson {
 /// is written as the `result_status` field of every kind. Strings are serialised with invalid UTF-8
 /// replaced, so the body is always valid JSON.
 ///
+/// `agent_os` is the device's registered OS (`windows`, `linux` or `darwin`); only a kind that has
+/// per-OS shapes (services) reads it, every other kind ignores it. A kind that needs an OS returns
+/// `std::nullopt` when `agent_os` is not one of its shapes (including empty), so a caller that could
+/// not resolve the OS never gets a guessed shape.
+///
 /// Returns `std::nullopt` for a kind this unit has no renderer for.
 [[nodiscard]] std::optional<LiveResultJson> live_result_json(
     std::string_view kind, const std::string& output, std::size_t max_rows = 0,
-    LiveResultStatus result_status = LiveResultStatus::kUndeclared);
+    LiveResultStatus result_status = LiveResultStatus::kUndeclared, std::string_view agent_os = {});
 
 } // namespace yuzu::server::live

@@ -2814,7 +2814,7 @@ static const ToolDef kTools[] = {
     // LIVE read. Legacy dispatch branch (the registry lane does not dispatch). The row classifies
     // with the route's FIRST gate (GuaranteedState:Read); the handler enforces both scoped pairs.
     {"get_device_live",
-     "Read ONE device's live state from the agent right now; kind picks one of 19 reads (see its "
+     "Read ONE device's live state from the agent right now; kind picks one of 21 reads (see its "
      "schema: each kind has its own grant, data class and retry class). agent_id comes from "
      "list_agents; for many devices use execute_instruction, not a loop of this "
      "tool. THIS IS NOT A PASSIVE READ. Every call DISPATCHES a command to the device ('processes' "
@@ -2851,6 +2851,7 @@ static const ToolDef kTools[] = {
      "or exception); audit_failed, not_configured, an argument or kind refusal, a tier, approval-gate "
      "or read-only refusal and render_failed carry none. ONLY an error that carries retry_after_ms is "
      "worth retrying (a device timeout, a store fault, a cap, an offline device (no_agents_reached), "
+     "an unreadable device OS (services; unavailable), "
      "or an unreadable gate or route read: gate_unreadable, "
      "containment_unreadable, route_unreadable, os_gate_unreadable). A device that began to answer but "
      "did not finish (incomplete) is retryable with a longer wait (25000 ms; 120000 ms for a slow "
@@ -2860,12 +2861,16 @@ static const ToolDef kTools[] = {
      "later or elsewhere. Mirrors POST /api/v1/dex/devices/{id}/live.",
      R"j({"type":"object","properties":{)j"
      R"j("agent_id":{"type":"string","minLength":1,"maxLength":256,"description":"Exact agent/device id (never __all__)"},)j"
-     R"j("kind":{"type":"string","enum":["uptime","processes","users","netconfig","arp","dns_cache","listening","connections","disk","hw_disks","hw_memory","hw_processors","hw_drivers","battery","thermal","smart","volumes","adapters","wifi"],"description":"Each kind is one read-only plugin action, audited as device.live.<kind>, with its own global grant. Inventory:Read: uptime (uptime display text and seconds); processes (running processes with pid, name, path and SHA-256, hashing executables on the device; personal data, as paths can contain user names; a row can carry an empty sha256 and path (protected, kernel, network, device or non-fixed images) or a hash_unavailable:<cause> marker; an unprivileged Linux agent cannot read other users' images, and Linux kernel threads have no executable link even for a privileged agent); disk (total and free bytes of the root volume); hw_disks, hw_memory, hw_processors, hw_drivers, battery, thermal, smart, volumes (hardware and power rows). Infrastructure:Read: adapters (name, MAC, speed, status); netconfig (adapter, address, prefix length, gateway); arp (neighbour IPs and MACs; personal data); listening (open TCP ports; the last column is the owning PID on Windows and macOS but the socket inode on Linux); connections (established TCP flows with remote endpoints, same last column; personal data); dns_cache (resolved names; personal data; macOS and a current Linux return no names: read notes, and on Linux result_status unavailable); wifi (connected SSID and BSSID; personal data). UserManagement:Read: users (logged-in accounts with remote host or domain; personal data). Slow kinds (retry_after_ms 120000, others 3000 or 25000): processes, dns_cache, hw_disks, hw_memory, hw_processors, hw_drivers, battery, thermal, smart, volumes and wifi. No data row is count 0 for users, netconfig, arp, dns_cache, listening, connections, hw_drivers, battery, thermal, smart, volumes and wifi (device_error for every other kind). No line at all is also count 0 for users, netconfig, arp, listening and connections (a read that failed silently reads the same: read result_status and notes), and device_error for the rest."})j"
+     R"j("kind":{"type":"string","enum":["uptime","processes","services","users","netconfig","arp","dns_cache","listening","connections","capture_sources","disk","hw_disks","hw_memory","hw_processors","hw_drivers","battery","thermal","smart","volumes","adapters","wifi"],"description":"Each kind is one read-only plugin action, audited as device.live.<kind>, with its own global grant. Inventory:Read: uptime (uptime display text and seconds); processes (running processes with pid, name, path and SHA-256, hashing executables on the device; personal data, as paths can contain user names; a row can carry an empty sha256 and path (protected, kernel, network, device or non-fixed images) or a hash_unavailable:<cause> marker; an unprivileged Linux agent cannot read other users' images, and Linux kernel threads have no executable link even for a privileged agent); disk (total and free bytes of the root volume); hw_disks, hw_memory, hw_processors, hw_drivers, battery, thermal, smart, volumes (hardware and power rows). Infrastructure:Read: adapters (name, MAC, speed, status); services (the device's services; the answer carries os and its columns differ per OS: windows name, display_name, status, startup; linux name, status, description; darwin label, pid, last_exit_status, startup, where last_exit_status is launchctl's last exit code and pid - means not running, so no running or stopped state is derived; the device OS is read first and an unreadable one answers unavailable, nothing sent); capture_sources (Echo capture sources: sources[] of name, enabled true, false or errored, and rows, the row count of the source's finest storage tier); netconfig (adapter, address, prefix length, gateway); arp (neighbour IPs and MACs; personal data); listening (open TCP ports; the last column is the owning PID on Windows and macOS but the socket inode on Linux); connections (established TCP flows with remote endpoints, same last column; personal data); dns_cache (resolved names; personal data; macOS and a current Linux return no names: read notes, and on Linux result_status unavailable); wifi (connected SSID and BSSID; personal data). UserManagement:Read: users (logged-in accounts with remote host or domain; personal data). Slow kinds (retry_after_ms 120000, others 3000 or 25000): processes, services, dns_cache, hw_disks, hw_memory, hw_processors, hw_drivers, battery, thermal, smart, volumes and wifi. No data row is count 0 for users, netconfig, arp, dns_cache, listening, connections, hw_drivers, battery, thermal, smart, volumes and wifi (device_error for every other kind). No line at all is also count 0 for users, netconfig, arp, listening and connections (a read that failed silently reads the same: read result_status and notes), and device_error for the rest."})j"
      R"j(},"required":["agent_id","kind"],"additionalProperties":false})j",
      R"j({"type":"object","properties":{"agent_id":{"type":"string"},)j"
-     R"j("kind":{"type":"string","enum":["uptime","processes","users","netconfig","arp","dns_cache","listening","connections","disk","hw_disks","hw_memory","hw_processors","hw_drivers","battery","thermal","smart","volumes","adapters","wifi"]},)j"
+     R"j("kind":{"type":"string","enum":["uptime","processes","services","users","netconfig","arp","dns_cache","listening","connections","capture_sources","disk","hw_disks","hw_memory","hw_processors","hw_drivers","battery","thermal","smart","volumes","adapters","wifi"]},)j"
      R"j("result_status":{"type":"string","enum":["undeclared","ok","constrained","unavailable","permission_denied"],"description":"The plugin's own typed status for its answer, the worst over the rows read, least to most severe in enum order. Not an outcome: constrained, unavailable or permission_denied with empty rows means the read failed or covered part, not an empty device."},)j"
+     R"j("os":{"type":"string","enum":["windows","linux","darwin"],"description":"Only for kind=services: the device OS the columns follow."},)j"
      R"j("uptime_display":{"type":"string"},"uptime_seconds":{"type":"integer"},)j"
+     R"j("sources":{"type":"array","maxItems":64,"items":{"type":"object","properties":{)j"
+     R"j("name":{"type":"string"},"enabled":{"type":"string","enum":["true","false","errored"]},"rows":{"type":["integer","null"]}},)j"
+     R"j("required":["name","enabled","rows"]}},)j"
      R"j("processes":{"type":"array","maxItems":1000,"items":{"type":"object","properties":{)j"
      R"j("pid":{"type":"integer"},"name":{"type":"string"},"sha256":{"type":"string"},"path":{"type":"string"}},)j"
      R"j("required":["pid","name","sha256","path"]}},)j"
@@ -22624,7 +22629,7 @@ McpServer::HandlerFn McpServer::build_handler(
             }
 
             // ── get_device_live (#2146, api-parity PR B): the MCP twin of POST
-            // /api/v1/dex/devices/{id}/live, one device's LIVE read of any of the nineteen served kinds of the kind table. ──────────
+            // /api/v1/dex/devices/{id}/live, one device's LIVE read of any of the twenty-one served kinds of the kind table. ──────────
             //
             // Registry row: the Read pair GuaranteedState:Read (the route's first gate), so the
             // generic C8 gate classifies it; THIS branch enforces. It decides both scoped pairs
@@ -22777,8 +22782,7 @@ McpServer::HandlerFn McpServer::build_handler(
                     return;
                 }
                 // The kind is resolved through the REST kind table, so the two surfaces serve the
-                // same kinds and the three dashboard-only kinds (services, capture_sources,
-                // process_tree) are not reachable here.
+                // same kinds and the one dashboard-only kind (process_tree) is not reachable here.
                 const auto lk = live::resolve_rest_kind(kind);
                 if (!lk) {
                     outcome = live::LiveOutcome::kBadKind;
@@ -22962,6 +22966,34 @@ McpServer::HandlerFn McpServer::build_handler(
                         "application/json");
                 };
                 try {
+                    // The device's OS, for a kind whose columns depend on it (services): read here,
+                    // after both scoped gates (twice) and the caller derivation so a refused caller
+                    // never costs a lookup, and BEFORE the dispatch so an unknown OS sends nothing. A
+                    // miss, a degraded read (the lookup also reads the tag store), an unwired seam and a
+                    // value outside the agent's vocabulary are the same refusal: the shape is never
+                    // guessed.
+                    std::string device_os;
+                    if (!lk->os_shapes.empty()) {
+                        if (device_api) {
+                            const auto found = device_api->lookup_device(agent_id);
+                            if (found && *found)
+                                device_os = (*found)->row.os;
+                        }
+                        if (!live::resolve_kind_for_os(*lk, device_os)) {
+                            outcome = live::LiveOutcome::kUnavailable;
+                            const std::string token(live::to_token(live::LiveOutcome::kUnavailable));
+                            const bool row_ok = domain_row("failure", "reason=os_unknown");
+                            res.set_content(
+                                a4_error(kInternalError,
+                                         "the device's operating system could not be determined; "
+                                         "nothing was sent",
+                                         "retry after the retry_after_ms interval",
+                                         static_cast<long>(mcp::kMcpStoreFaultRetryMs), cid, row_ok,
+                                         token),
+                                "application/json");
+                            return;
+                        }
+                    }
                     const auto dispatched =
                         dispatch_fn(lk->plugin, lk->action, std::vector<std::string>{agent_id},
                                     std::string{}, {}, std::string{}, caller);
@@ -23050,7 +23082,7 @@ McpServer::HandlerFn McpServer::build_handler(
                     switch (polled.outcome) {
                     case live::LiveOutcome::kOk: {
                         const auto rendered = live::live_result_json(kind, polled.output, lk->mcp_max_rows,
-                                                                     polled.result_status);
+                                                                     polled.result_status, device_os);
                         if (!rendered) { // retry-hint-exempt: unreachable, the kind was resolved to a rest_v1 kind above
                             outcome = live::LiveOutcome::kInternal;
                             const bool row_ok = domain_row("failure", "reason=render_failed");

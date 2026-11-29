@@ -17,8 +17,8 @@
 /// (scripts/ci/check-seam-closure.py), so a store include here fails CI.
 ///
 /// ONE table, two views. All 22 kinds the dashboard offers are rows of the table; the
-/// REST route and the MCP tool accept only the rows flagged `rest_v1` (nineteen today; services,
-/// capture_sources and process_tree are still dashboard-only). resolve_dashboard_kind()
+/// REST route and the MCP tool accept only the rows flagged `rest_v1` (twenty-one today; only
+/// process_tree is still dashboard-only). resolve_dashboard_kind()
 /// and resolve_rest_kind() are the only two ways to look a kind up, so widening the REST
 /// surface never needs a second table. Serving a kind takes flipping `rest_v1` on its row
 /// and, for a kind with a bespoke parser, teaching live_result_json (live_result_json.cpp)
@@ -98,6 +98,20 @@ struct LiveFieldTest {
     bool equal{true}; ///< true: the column equals `value`; false: the column differs from it
 };
 
+/// `LiveKind::absorb_column` value meaning "this kind has no absorb rule".
+inline constexpr std::size_t kNoAbsorb = static_cast<std::size_t>(-1);
+
+/// One OS's row shape for a kind whose wire columns depend on the device OS (services). The device
+/// OS is the closed vocabulary the agent registers with (`windows`, `linux`, `darwin`).
+/// `absorb_column` and `absorb_tail` are the kind's absorb rule for this shape (see
+/// `LiveKind::absorb_column`).
+struct LiveOsShape {
+    std::string os;
+    std::vector<std::string> columns;
+    std::size_t absorb_column{kNoAbsorb};
+    std::size_t absorb_tail{0};
+};
+
 /// One "Get live info" panel = one real plugin instruction dispatched at the device
 /// NOW. `kind` is an ALLOWLIST token; each kind carries its own audit verb so a
 /// usage-class read (what processes a person runs) stays separately countable from a
@@ -126,8 +140,8 @@ struct LiveKind {
     /// surfaces, and render_device_live_generic() renders it on the dashboard UNLESS the dashboard
     /// has its own typed renderer for the kind (device_routes.cpp tests the kind token first:
     /// users, netconfig, arp, dns_cache, listening and connections keep their bespoke cards). Both
-    /// stay empty for a kind with no generic rendering (uptime, processes, disk and the three
-    /// dashboard-only kinds).
+    /// stay empty for a kind with no generic rendering (uptime, processes, disk, capture_sources,
+    /// process_tree, and services, whose columns come from `os_shapes`).
     std::string row_prefix;
     std::vector<std::string> columns;
     /// True iff the REST route /api/v1/dex/devices/{id}/live and the MCP tool get_device_live
@@ -168,7 +182,7 @@ struct LiveKind {
     /// True for a kind whose plugin action can run longer than the 25 s poll (or has no deadline
     /// at all), so a retry is a fresh command that executes for real while the first may still be
     /// working. The retry hints (mcp_retry.hpp `live_kind_class`) price a slow kind at 120 s instead
-    /// of the quick-kind price. Twelve kinds are marked: `processes` and `process_tree` (both run under
+    /// of the quick-kind price. Thirteen kinds are marked: `processes` and `process_tree` (both run under
     /// the processes plugin's own 120 s action budget) and, by owner decision of 2026-11-28, the
     /// eight hardware and disk kinds hw_disks, hw_memory, hw_processors, hw_drivers, battery,
     /// thermal, smart and volumes. For those eight the 120 s price is CONSERVATIVE, not measured:
@@ -179,16 +193,32 @@ struct LiveKind {
     /// disk_actions_win.cpp), so no hint is fully honest for them (known limit); battery and
     /// thermal are fast on Windows (no WMI; see the banner in power_health_plugin.cpp) and are
     /// priced in the same class so one rule covers every hardware and disk read, conservatively.
-    /// `wifi` and `dns_cache` are the other two (C2 default, not measured): the Linux Wi-Fi ladder
-    /// is D-Bus, then nmcli, then iwconfig (up to about 40 s of tool deadlines) and the Linux DNS
-    /// cache leg runs two 15 s tools, both above the poll, and the Windows DNS cache read
-    /// (`DnsGetCacheDataTable`) has no deadline. Every other kind is quick. A measured budget for a
+    /// `wifi`, `dns_cache` and `services` are the other three (C2 default, not measured): the Linux
+    /// Wi-Fi ladder is D-Bus, then nmcli, then iwconfig (up to about 40 s of tool deadlines), the Linux
+    /// DNS cache leg runs two 15 s tools, both above the poll, and the Windows DNS cache read
+    /// (`DnsGetCacheDataTable`) has no deadline; the macOS services leg runs two `launchctl` calls of
+    /// up to 20 s each (about 40 s) and the Windows service-control walk has no deadline. Every other
+    /// kind is quick. A measured budget for a
     /// kind is a one-line change here and every retry hint follows.
     bool slow{false};
     /// MCP only: the most `rows` (and `raw_rows`) one answer carries; more are cut and the answer
     /// is flagged `truncated`. The output schema's `maxItems` mirror these values (a test pins
     /// them). REST has no such cut: it refuses an answer past kMaxLiveRows rows.
     std::size_t mcp_max_rows{1000};
+    /// Only for a kind whose wire columns depend on the device OS (services). Non-empty means the
+    /// kind has NO columns of its own until `resolve_kind_for_os` picks the device's shape, and a
+    /// render without a known OS fails closed (never a guessed shape). REST and MCP only: the
+    /// dashboard keeps its own parser for the kind.
+    std::vector<LiveOsShape> os_shapes;
+    /// The absorb rule of a generic kind whose free-text cell can hold a literal pipe the agent does
+    /// not escape (a Linux unit description, a Windows display name). A row with more cells than
+    /// `columns` is NOT trimmed or shifted: the surplus cells are joined back, with their pipes, into
+    /// the cell at `absorb_column`, and the `absorb_tail` cells after it are taken from the END of the
+    /// row, so every cell after the free-text one keeps its column. The rule is for kinds that are
+    /// NOT `escaped_rows` and applies only when the row has more cells than columns; a shorter row is
+    /// padded as for every generic kind. `kNoAbsorb` (the default) leaves a long row trimmed.
+    std::size_t absorb_column{kNoAbsorb};
+    std::size_t absorb_tail{0};
 };
 
 /// Any of the 22 dashboard kinds (the closed allowlist the dashboard routes accept).
@@ -207,6 +237,15 @@ std::optional<LiveKind> resolve_dashboard_kind(const std::string& kind);
 
 /// The REST v1 subset: only rows flagged `rest_v1`.
 std::optional<LiveKind> resolve_rest_kind(const std::string& kind);
+
+/// True for a device OS this server renders per-OS shapes for: exactly `windows`, `linux` or
+/// `darwin` (the agent's compile-time vocabulary). Anything else, including empty and `?`, is not.
+[[nodiscard]] bool is_live_os(std::string_view os);
+
+/// A kind with `os_shapes` resolved for the device OS: a copy whose `columns` and absorb rule are the
+/// shape of `os`. A kind with no `os_shapes` is returned unchanged whatever `os` is. Returns nullopt
+/// for a kind that needs an OS when `os` is not one of its shapes (never a guess).
+[[nodiscard]] std::optional<LiveKind> resolve_kind_for_os(const LiveKind& kind, std::string_view os);
 
 /// Every `rest_v1` token, in table order, and the same joined by `separator` (for the refusal text
 /// of a surface, so the list is never typed by hand).
@@ -305,6 +344,32 @@ struct LiveCaptureSources {
 /// source the agent reported (its `<src>_enabled` key is present).
 LiveCaptureSources parse_capture_sources(const std::string& output);
 
+/// One Echo capture source of the JSON surfaces (echo/status). `enabled` is the agent's tri-state
+/// token verbatim: `true`, `false` or `errored` (the stored value could not be read as either).
+/// `rows` is the row count of the source's finest storage tier, not an event count; -1 = the agent
+/// reported none or an unparseable one.
+struct LiveCaptureStatusSource {
+    std::string name;
+    std::string enabled;
+    long long rows = -1;
+};
+
+/// echo/status read for the JSON surfaces (REST and MCP): one entry per `config|<name>_enabled|<v>`
+/// line the agent wrote, in the agent's order, NOT the dashboard's hand-held list of eleven (the
+/// dashboard keeps `parse_capture_sources`). `notes` holds only the lines that qualify the read: an
+/// `_enabled` line with a value other than true, false or errored (no source is built from it), a
+/// repeated `_enabled` key (the first wins), an `_enabled` key whose name is not a plausible source
+/// name, a `_rows` value that is not a number, a `storage_state|` line other than `ok`, a
+/// `db_health|` line other than `ok` and a `config|warehouse_tables_ok|` line other than `true`. The other lines (capture methods, counters, storage figures) are
+/// deliberately not served. `capped` is true when a further source existed past kMaxLiveRows.
+struct LiveCaptureStatus {
+    std::vector<LiveCaptureStatusSource> sources;
+    std::vector<std::string> notes;
+    bool capped = false;
+};
+
+LiveCaptureStatus parse_capture_status(const std::string& output);
+
 struct LiveDisks {
     std::vector<LiveDiskVolume> rows;
     int worst_used = -1; ///< highest %-used over MEASURED (total > 0) volumes; -1 = none
@@ -333,7 +398,8 @@ struct LiveGenericRows {
 };
 
 /// The generic kinds (every kind with `columns`: the physical-kit kinds, adapters, wifi and, for the
-/// JSON surfaces, users, netconfig, arp, dns_cache, listening and connections): flat
+/// JSON surfaces, users, netconfig, arp, dns_cache, listening and connections, plus services once
+/// resolve_kind_for_os has given it the device OS's columns and absorb rule): flat
 /// `<row_prefix>|field...` rows per `kind.columns`. A line
 /// under any other prefix is kept verbatim in `raw_rows`. Bounds: `rows` never exceeds
 /// kMaxLiveRows (parsing stops at the first further data row, which sets `rows_capped`), and a raw
@@ -342,6 +408,9 @@ struct LiveGenericRows {
 /// therefore NOT one combined cap: raw lines arriving before the data rows can fill
 /// raw_rows to kMaxLiveRows and rows can then still grow to kMaxLiveRows, so the
 /// combined total can reach 2 x kMaxLiveRows.
+/// A kind with an absorb rule (`LiveKind::absorb_column`) keeps a row that has more cells than columns:
+/// the surplus joins the free-text cell instead of being trimmed (a pipe in a service description or a
+/// Windows display name, which the agent does not escape, never moves a later cell).
 LiveGenericRows parse_generic_rows(const LiveKind& kind, const std::string& output);
 
 } // namespace yuzu::server::live

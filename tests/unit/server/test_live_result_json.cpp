@@ -139,7 +139,8 @@ TEST_CASE("live_result_json: row cap cuts the rows and sets truncated", "[live][
 
 TEST_CASE("live_result_json: a kind with no renderer is refused, never rendered as processes",
           "[live][json]") {
-    // process_tree and services are real dashboard kinds with no renderer in this unit.
+    // process_tree is a real dashboard kind with no renderer in this unit; services has one only
+    // for a device OS it has a shape for (see the services cases below).
     CHECK_FALSE(live::live_result_json("process_tree", "proc|1|a|b|c|d\n"));
     CHECK_FALSE(live::live_result_json("services", ""));
     CHECK_FALSE(live::live_result_json("", ""));
@@ -147,22 +148,30 @@ TEST_CASE("live_result_json: a kind with no renderer is refused, never rendered 
     CHECK_FALSE(live::live_result_json("nope", "proc|1|a\n"));
 }
 
-TEST_CASE("live_result_json: every rest_v1 kind renders, and the kinds with no renderer are exactly the three dashboard-only kinds",
+TEST_CASE("live_result_json: every rest_v1 kind renders, and the kinds with no renderer are exactly the one dashboard-only kind",
           "[live][json]") {
-    // If a kind is flagged rest_v1 in live_model without teaching the builder, this fails.
+    // If a kind is flagged rest_v1 in live_model without teaching the builder, this fails. A kind
+    // with per-OS shapes (services) renders for a device OS, which the caller supplies.
     for (const auto& kind : live::dashboard_kind_tokens()) {
         CAPTURE(kind);
         if (live::resolve_rest_kind(kind))
-            CHECK(live::live_result_json(kind, ""));
+            CHECK(live::live_result_json(kind, "", 0, live::LiveResultStatus::kUndeclared, "linux"));
     }
-    // The renderers: uptime, processes, disk and every generic (`columns`) kind. Exactly these
-    // dashboard-only kinds have none yet (the typed dashboard cards of users, netconfig, arp,
-    // dns_cache, listening and connections are unchanged: they declare columns for the JSON side).
+    // The renderers: uptime, processes, disk, capture_sources, services (given an OS) and every
+    // generic (`columns`) kind. Exactly this dashboard-only kind has none yet (the typed dashboard
+    // cards of users, netconfig, arp, dns_cache, listening and connections are unchanged: they declare
+    // columns for the JSON side).
     std::set<std::string> none;
     for (const auto& kind : live::dashboard_kind_tokens())
-        if (!live::live_result_json(kind, ""))
+        if (!live::live_result_json(kind, "", 0, live::LiveResultStatus::kUndeclared, "linux"))
             none.insert(kind);
-    CHECK(none == std::set<std::string>{"process_tree", "services", "capture_sources"});
+    CHECK(none == std::set<std::string>{"process_tree"});
+    // Without an OS the services kind has no renderer, and no other kind needs one.
+    std::set<std::string> needs_os;
+    for (const auto& kind : live::dashboard_kind_tokens())
+        if (live::resolve_rest_kind(kind) && !live::live_result_json(kind, ""))
+            needs_os.insert(kind);
+    CHECK(needs_os == std::set<std::string>{"services"});
 }
 
 TEST_CASE("live_result_json: agent bytes that are not valid UTF-8 never make invalid JSON", "[live][json]") {
@@ -705,7 +714,7 @@ TEST_CASE("live_result_json: every served kind carries result_status right after
             line = "disk|/|10|5|50\n";
         else
             line = lk->row_prefix + "|x\n";
-        const auto def = live::live_result_json(token, line);
+        const auto def = live::live_result_json(token, line, 0, live::LiveResultStatus::kUndeclared, "linux");
         REQUIRE(def);
         const auto j = json::parse(def->body);
         REQUIRE(j.contains("result_status"));
@@ -713,7 +722,7 @@ TEST_CASE("live_result_json: every served kind carries result_status right after
         // Position: kind first, result_status second (the body is ordered).
         CHECK(def->body.find(R"({"kind":")" + token + R"(","result_status":")") == 0);
         for (const auto status : live::kAllLiveResultStatuses) {
-            const auto r = live::live_result_json(token, line, 0, status);
+            const auto r = live::live_result_json(token, line, 0, status, "linux");
             REQUIRE(r);
             CHECK(json::parse(r->body)["result_status"] == std::string(live::to_token(status)));
         }
@@ -748,4 +757,170 @@ TEST_CASE("LiveResultStatus: the wire values map to the closed vocabulary and th
         tokens.insert(std::string(live::to_token(s)));
     CHECK(tokens == std::set<std::string>{"undeclared", "ok", "constrained", "unavailable",
                                           "permission_denied"});
+}
+
+// ── C2: services (the shape follows the device OS) and capture_sources ──────────────────────────────
+
+namespace {
+json render_services(const char* os, const std::string& out, std::size_t max_rows = 0,
+                     bool* truncated = nullptr, bool* empty = nullptr, std::size_t* count = nullptr) {
+    const auto r = live::live_result_json("services", out, max_rows, live::LiveResultStatus::kOk, os);
+    REQUIRE(r);
+    if (truncated)
+        *truncated = r->truncated;
+    if (empty)
+        *empty = r->empty;
+    if (count)
+        *count = r->count;
+    return json::parse(r->body);
+}
+} // namespace
+
+TEST_CASE("live_result_json: services echoes the OS and renders that OS's columns, byte for byte",
+          "[live][json][services]") {
+    SECTION("windows") {
+        const auto r = live::live_result_json(
+            "services", "svc|wuauserv|Windows Update|running|automatic\nsvc|Fabrikam|Fab|rikam | Sync|stopped|manual\n",
+            0, live::LiveResultStatus::kOk, "windows");
+        REQUIRE(r);
+        CHECK(r->body ==
+              R"({"kind":"services","result_status":"ok","os":"windows","columns":["name","display_name","status","startup"],)"
+              R"("rows":[["wuauserv","Windows Update","running","automatic"],["Fabrikam","Fab|rikam | Sync","stopped","manual"]],)"
+              R"("raw_rows":[],"notes":[],"count":2})");
+        CHECK(r->count == 2);
+        CHECK_FALSE(r->truncated);
+        CHECK_FALSE(r->empty);
+    }
+    SECTION("linux") {
+        const auto r = live::live_result_json(
+            "services", "svc|sshd.service|running|OpenSSH server daemon\nsvc|odd.service|exited|a | b | c\n",
+            0, live::LiveResultStatus::kUndeclared, "linux");
+        REQUIRE(r);
+        CHECK(r->body ==
+              R"({"kind":"services","result_status":"undeclared","os":"linux","columns":["name","status","description"],)"
+              R"("rows":[["sshd.service","running","OpenSSH server daemon"],["odd.service","exited","a | b | c"]],)"
+              R"("raw_rows":[],"notes":[],"count":2})");
+    }
+    SECTION("darwin: pid and last_exit_status, no derived state") {
+        const auto r = live::live_result_json(
+            "services",
+            "svc|com.apple.Finder|421|0|automatic\nsvc|com.apple.mdworker|-|-9|disabled\nsvc|com.old|12|0\n",
+            0, live::LiveResultStatus::kOk, "darwin");
+        REQUIRE(r);
+        CHECK(r->body ==
+              R"({"kind":"services","result_status":"ok","os":"darwin","columns":["label","pid","last_exit_status","startup"],)"
+              R"("rows":[["com.apple.Finder","421","0","automatic"],["com.apple.mdworker","-","-9","disabled"],["com.old","12","0",""]],)"
+              R"("raw_rows":[],"notes":[],"count":3})");
+        // Not a single key or column states a run state.
+        const auto j = json::parse(r->body);
+        for (const auto& key : {"state", "running", "stopped", "status"})
+            CHECK_FALSE(j.contains(key));
+        for (const auto& c : j["columns"])
+            CHECK(c != "status");
+    }
+}
+
+TEST_CASE("live_result_json: services never guesses a shape; an OS outside the agent's vocabulary has no renderer",
+          "[live][json][services]") {
+    const std::string out = "svc|a|b|c|d\n";
+    for (const char* os : {"", "?", "macos", "Darwin", "WINDOWS", "freebsd", " linux"}) {
+        CAPTURE(os);
+        CHECK_FALSE(live::live_result_json("services", out, 0, live::LiveResultStatus::kOk, os));
+    }
+    // A kind that has no per-OS shapes ignores the OS entirely and never echoes it.
+    const auto r = live::live_result_json("users", "user|a|b|c|d\n", 0, live::LiveResultStatus::kOk, "linux");
+    REQUIRE(r);
+    CHECK_FALSE(json::parse(r->body).contains("os"));
+}
+
+TEST_CASE("live_result_json: the services cap sentinel is a note, not a row and not a truncation; an empty list is device_error",
+          "[live][json][services]") {
+    bool truncated = true, empty = true;
+    std::size_t count = 0;
+    const auto j = render_services("darwin", "svc|com.a|1|0|automatic\nsvc|__truncated__|-|512|-\n", 0,
+                                   &truncated, &empty, &count);
+    CHECK(count == 1);
+    CHECK(j["rows"].size() == 1);
+    CHECK(j["notes"] == json::array({"svc|__truncated__|-|512|-"}));
+    CHECK_FALSE(truncated); // the agent's own cap is a note, as hw_drivers' marker is
+    CHECK_FALSE(empty);
+    // Only the sentinel, or nothing at all: no data row, and services never has an empty-normal answer.
+    for (const char* only : {"svc|__truncated__|-|512|-\n", ""}) {
+        CAPTURE(only);
+        bool e = false;
+        (void)render_services("darwin", only, 0, nullptr, &e);
+        CHECK(e);
+    }
+    // A foreign line is a raw row and a note (the row prefix is `svc`).
+    const auto k = render_services("linux", "warning|scm unreadable\nsvc|a.service|running|x\n");
+    CHECK(k["raw_rows"] == json::array({"warning|scm unreadable"}));
+    CHECK(k["notes"] == json::array({"warning|scm unreadable"}));
+}
+
+TEST_CASE("live_result_json: services honours the row cap like every generic kind",
+          "[live][json][services]") {
+    std::string out;
+    for (int i = 0; i < 12; ++i)
+        out += "svc|s" + std::to_string(i) + ".service|running|d\n";
+    bool truncated = false;
+    std::size_t count = 0;
+    const auto j = render_services("linux", out, 10, &truncated, nullptr, &count);
+    CHECK(truncated);
+    CHECK(count == 10);
+    CHECK(j["rows"].size() == 10);
+    bool t2 = true;
+    (void)render_services("linux", out, 12, &t2);
+    CHECK_FALSE(t2);
+}
+
+TEST_CASE("live_result_json: capture_sources renders the agent's tri-state per source, byte for byte",
+          "[live][json][capture]") {
+    const std::string out =
+        "storage_state|ok\n"
+        "config|process_enabled|true\nconfig|process_paused_at|0\nconfig|process_rows|120\nconfig|process_oldest_ts|1\n"
+        "config|dns_enabled|errored\nconfig|dns_rows|7\n"
+        "config|usage_enabled|false\n";
+    const auto r = live::live_result_json("capture_sources", out, 0, live::LiveResultStatus::kOk);
+    REQUIRE(r);
+    CHECK(r->body ==
+          R"({"kind":"capture_sources","result_status":"ok","sources":[)"
+          R"({"name":"process","enabled":"true","rows":120},{"name":"dns","enabled":"errored","rows":7},)"
+          R"({"name":"usage","enabled":"false","rows":null}],"notes":[],"count":3})");
+    CHECK(r->count == 3);
+    CHECK_FALSE(r->truncated);
+    CHECK_FALSE(r->empty);
+    // No generic keys and no os field.
+    const auto j = json::parse(r->body);
+    for (const auto& key : {"columns", "rows", "raw_rows", "os"})
+        CHECK_FALSE(j.contains(key));
+}
+
+TEST_CASE("live_result_json: capture_sources with no source is empty, odd lines are notes, the row cap truncates",
+          "[live][json][capture]") {
+    // An old agent that reports no `_enabled` key did not answer the question.
+    const auto none = live::live_result_json("capture_sources", "storage_state|ok\nrecord_count|3\n");
+    REQUIRE(none);
+    CHECK(none->empty);
+    CHECK(none->count == 0);
+    // A tri-state value outside the vocabulary is a note and builds no source.
+    const auto odd = live::live_result_json("capture_sources", "config|tcp_enabled|maybe\nconfig|dns_enabled|true\n");
+    REQUIRE(odd);
+    CHECK_FALSE(odd->empty);
+    CHECK(odd->count == 1);
+    CHECK(json::parse(odd->body)["notes"] == json::array({"config|tcp_enabled|maybe"}));
+    // The MCP row cap cuts the sources and flags the answer; exactly the cap is not a cut.
+    std::string many;
+    for (int i = 0; i < 70; ++i)
+        many += "config|s" + std::to_string(i) + "_enabled|true\n";
+    const auto cut = live::live_result_json("capture_sources", many, 64);
+    REQUIRE(cut);
+    CHECK(cut->truncated);
+    CHECK(cut->count == 64);
+    const auto exact = live::live_result_json("capture_sources", many, 70);
+    REQUIRE(exact);
+    CHECK_FALSE(exact->truncated);
+    // Agent text is untrusted: invalid bytes in a note still make valid JSON.
+    const auto bad = live::live_result_json("capture_sources", "config|a\xff_enabled|\xfe\nconfig|dns_enabled|true\n");
+    REQUIRE(bad);
+    CHECK_NOTHROW(json::parse(bad->body));
 }
