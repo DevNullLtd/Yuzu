@@ -4353,7 +4353,11 @@ at engine level. That run is a flip-gate line, not a merge gate for #3972.
     `spark_registry: sweeper failing persistently` and
     `spark_registry: sweeper pass recovered after N failure(s)`), shows a rule was classified
     during the episode; it does not show the rule is still unsupported afterwards. Two limits:
-    an empty search proves nothing because the agent log is not flushed per line (#4608), and
+    an empty search proves nothing because the agent does not flush its log file after every line
+    (#4608; made precise 2026-11-29, #2084: it sets `flush_on(warn)`, so a line at warn or above
+    is flushed once the log writer thread has written it, while an info line is not flushed to a
+    log file on its own, and the asynchronous hand-off discards the oldest queued line when its
+    queue is full, `agents/core/src/log_handoff.cpp`), and
     the Guardian line and the `recovered` lines are logged at info level, so `--log-level warn`
     hides them (the `failing persistently` lines are error level).
   - Alerts. None ships on the query above: `docs/prometheus/yuzu-alerts.yml` deliberately has no
@@ -4446,13 +4450,21 @@ Registry while holding `mu_`; found by #4658's governance run)
 - Detection signal: none dedicated, before or after the fix. Before: a stalled sink on the
   Registry sweeper showed only as `arm()`/`disarm()` latency on the registry type (the
   `SparkEngine` per-type lock queued behind the mechanism's `mu_`), with `stats()` still live, so
-  `yuzu.spark_mechs` and every counter read healthy. After: the stall is confined to the sweeper's
-  own loop; a re-arm or establishment report it owes waits for the sink, `stop()`'s join waits for
-  it, and nothing else does. No alert ships and the fleet series cannot see a sink stall on either
-  mechanism; the agent log itself is what is stalled.
+  `yuzu.spark_mechs` and every counter read healthy. After (corrected 2026-11-29, #2084; this
+  sentence said the sweeper's own loop and `stop()`'s join waited for the sink): since #4666
+  PR-2 the agent logs through an asynchronous hand-off (`agents/core/src/log_handoff.cpp`,
+  `overrun_oldest`), so a blocked sink does not by itself hold up the File worker's or Registry
+  sweeper's loop, or `stop()`'s join of that thread. It holds up the log writer thread: lines
+  arrive late and, once the queue is full, the oldest are discarded. No alert ships and the fleet
+  series cannot see a sink stall on either mechanism; the agent log itself is what is stalled.
+  Read from the code, not measured on these two mechanisms. The same correction applies to the
+  "shared worker-loop stall" wording in the Revisit trigger bullet below.
 - Operator action: none specific to Yuzu. Find and clear the sink stall (a reader-less stderr
-  pipe under journald/Docker, a full or hung log volume, a stuck rotation); a restart is bounded
-  by the 20 s `ShutdownDeadlineGuard` ending in `hard_exit(4)` if the sink is still blocked.
+  pipe under journald/Docker, a full or hung log volume, a stuck rotation). Corrected
+  2026-11-29 (#2084; this bullet said a restart was bounded by the 20 s `ShutdownDeadlineGuard`
+  ending in `hard_exit(4)`): if a sink is still blocked at shutdown, the log teardown gives up
+  after 2 s (`kLogTeardownGrace`) and the process exits with code 5 (`kLogTeardownExitCode`,
+  `agents/core/src/log_handoff.hpp`). The 20 s guard is not what bounds this path.
 - Compensating control: `prefer_spark_` is false in production, so no rule is armed through
   Spark and the Registry sweeper serves no watches; its failure branch needs a pass to throw
   (allocation failure) with something due, which an observe-only engine with no watches never
@@ -4678,6 +4690,15 @@ at that point, or no later than the PR-5 merge if that comes first, they must be
 emission moved behind a bounded non-blocking hand-off; left unrecorded they ship into the flip as
 permanent unconditional log volume. The retirement and the hand-off are tracked in #4666.
 
+**Note (2026-11-29, #2084): the paragraph below is kept as written on 2026-09-20; its
+present-tense statements that these lines are written synchronously, and that a blocked log sink
+stalls the thread writing one, are superseded.** The agent's lines now go through the
+asynchronous log hand-off (#4666 PR-2, `agents/core/src/log_handoff.cpp`, `overrun_oldest`) and
+`T_server` through its own asynchronous logger (#4666 PR-4,
+`server/core/src/guardian_ingest.cpp`). A blocked agent log sink now stalls log delivery and the
+log teardown (2 s, exit code 5), not the writing thread. The status updates of 2026-09-25,
+2026-09-28 and 2026-10-03 that follow the paragraph record the change.
+
 **NEW precondition for the F14 flip (added 2026-09-20, #4606 Gate 8 adjudication): synchronous
 benchmark log writes on the detection and delivery threads must be gone or non-blocking before
 `prefer_spark` goes true.** The lines are written synchronously: `T_detect` on the Spark consumer
@@ -4842,13 +4863,16 @@ episodes are the ones that leave rules stuck), and this entry tracks no alert
 on the section 5 query. #4704 (a blocked log sink stalled the Registry sweeper WHILE IT HELD
 `mu_`, so `arm()`/`disarm()` on that mechanism stalled with it; File's equivalent lines were
 already off-lock) is FIXED (PR #5004, merged `063885c9e`): both mechanisms now write their pass-outcome
-lines off-lock, see the section 5 entry. What remains is the shared, disclosed limit that a
-stalled sink stalls the worker's own loop, bounded only on shutdown (R5.7 (g)(4)) - plus the
+lines off-lock, see the section 5 entry. What remains is the shared, disclosed limit of R5.7
+(g)(4), corrected 2026-11-29 (#2084; this sentence said a stalled sink stalls the worker's own
+loop, bounded only on shutdown, and that #4666's async log hand-off was still to be wired in):
+#4666 PR-2 has wired that hand-off in as the process's default logger, so a blocked sink stalls
+log delivery and the log teardown (2 s, exit code 5), not the worker's loop - plus the
 residual per-key warn sites named in #4999 (Registry) and #5002 (File, untracked mirror,
 filed post-#4704), both currently gated by the same `prefer_spark_=false` compensating
-control and likely superseded once #4666's async log hand-off is wired in as the process's
-default logger (its own PR-2 is already a blocking F14 precondition here for unrelated
-reasons).**
+control. With the hand-off in place those lines cost formatting and a queue push under the
+lock, not sink I/O; both issues were still open on 2026-11-29, and whether their per-site
+change is still wanted is to be re-checked on them.**
 
 Two fault-injection scenarios designed at that governance run are not yet run. Their tracking,
 stated precisely: the slow or blocked log sink with Spark live (the drain worker once
@@ -4863,6 +4887,15 @@ parked inside the sink on one of its own pass-outcome lines, is pinned by #4704'
 (`[spark][mechanism][windows][logofflock]`, `tests/unit/test_spark_mechanism.cpp`), which prove a
 `mu_` taker completes while the sweeper is parked. The related findings stay ledgered under
 `4606-up1` through `4606-up6`, `4606-sre-no-removal-plan` and the Gate 8 findings `4606-g8-*`.
+
+**Note (2026-11-29, #2084) on the paragraph above.** The sink stall it refers to was that of a
+synchronous write; since #4666 PR-2 a blocked sink does not by itself stall the writing thread
+(read from the code; not measured here for the legacy path or for the File and Registry
+mechanism workers). On the first scenario: a #4666 comment dated 2026-09-28 reports that the
+rig scenario was run and passed (Linux, Service rules only, with a local `prefer_spark` patch).
+The results document that comment names is not on `dev`, so this note records the report and
+does not verify it. #4666 was closed on 2026-10-27. No gate item is marked met by
+this note.
 
 1. **P3 - enforce cutover** (now includes #2233 item 8 as a prerequisite, ruled 2026-09-02 per
    §3 row 8). Runs

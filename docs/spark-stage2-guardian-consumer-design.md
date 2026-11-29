@@ -106,7 +106,10 @@ history:
   - 2026-11-29 - #2084 (no design change): R5.7 (g)(4)'s blocked-sink limit corrected to the
     asynchronous log hand-off (#4666 PR-2). Owner ruling (Dave, 2026-11-29): the liveness
     remainder, a dead or wedged Spark worker that is not reported, still blocks the
-    `prefer_spark` flip until it is resolved or explicitly accepted (R5.7 (g)(5)).
+    `prefer_spark` flip until it is resolved or explicitly accepted (R5.7 (g)(5)). A second
+    ruling: that the fleet series cannot tell an unsupported mechanism from a failed or
+    runtime-degraded one does not block the flip and is tracked separately
+    (FOLLOWUP-MECHANISM-STATE).
 ---
 
 # Spark Stage 2 — Guardian as the first SparkEngine consumer
@@ -1876,7 +1879,8 @@ consumer of `inert` needs and two further recorded limits.
    `yuzu.spark_mechs`. The fleet series STILL cannot tell a boot-time inert from a runtime one even
    after #4685: `boot_inert` is agent-local only (Guardian's own in-process capability filter),
    never serialised onto the wire or into the heartbeat - this fix does not give fleet telemetry a
-   way to distinguish startup refusal from runtime degradation. A per-OS, per-mechanism alert is
+   way to distinguish startup refusal from runtime degradation (FOLLOWUP-MECHANISM-STATE; see the
+   #2084 status note under Inert-mechanism distinguishability). A per-OS, per-mechanism alert is
    an F14 precondition: it needs a `for:` hold of at least two heartbeats so a self-clearing
    episode does not fire it, a paging alert wants at least 10 minutes, tuned on fleet data, and it
    compares `_reporting` with the one mechanism's series, not the sum over mechanisms (see
@@ -2685,8 +2689,11 @@ distinguishes them; **owned by rung 1** (observe-only), not left open. (sre F3.)
 > follow-up issue (FOLLOWUP-SERVICE-LIVENESS). A File worker wedged inside a callback also
 > still reads healthy (`spark_file.cpp`). Owner ruling (Dave, 2026-11-29): this liveness remainder, a
 > dead or wedged Spark worker that is not reported, still blocks the `prefer_spark` flip and
-> must be resolved or explicitly accepted before it. For the File and Registry fleet alerts see
-> R5.7 (g)(5).
+> must be resolved or explicitly accepted before it. The fleet series also cannot tell an
+> unsupported mechanism from one that failed to register, failed at start or is degraded at
+> runtime: all are left off `yuzu.spark_mechs`. Owner ruling (Dave, 2026-11-29): that gap does
+> NOT block the flip and is tracked as its own issue (FOLLOWUP-MECHANISM-STATE). For the File
+> and Registry fleet alerts see R5.7 (g)(5).
 
 ### Not-running distinguishability (rung 1)
 A spark-capable agent reports exactly one of four postures, and each is distinguishable
