@@ -7,40 +7,51 @@ calls live in this one TU, so this gate keeps its contract reviewable. Over the 
 newline splices undone and comments stripped (the comment scanner the sibling gates use), so a
 splice hides neither a token nor a directive:
 
+  - no form that scanner cannot place: no raw string literal (with any prefix), no `'` outside a
+    string or comment that is not part of a plain character literal after whitespace, `(`, `,` or
+    `=` (so no digit separator), no __has_include or __has_embed (a header name is not a comment's
+    start), and no backslash followed by spaces or tabs before the line end (compilers differ on
+    whether that is a splice). The scanner misreads each, and text it takes for a comment is
+    hidden from every pin below;
   - the set of FSCTL_ and IOCTL_ names is exactly FSCTL_GET_NTFS_VOLUME_DATA,
     FSCTL_QUERY_USN_JOURNAL, IOCTL_STORAGE_QUERY_PROPERTY and FSCTL_ENUM_USN_DATA;
   - the only way a control code leaves the file is DeviceIoControl, at exactly four call sites whose
-    second argument is those four names, each once: a fifth call, a duplicate, a code held in a
-    variable or spelled as a number (the site's second argument is then not a name) and a
-    DeviceIoControl named without a call all fail the site pin;
+    first argument is spelled `h` or `dev.get()` and whose second is those four names, each once:
+    a fifth call, a duplicate, a code held in a variable or spelled as a number (the site's second
+    argument is then not a name), anything else in the handle slot (a comma expression or a call
+    there would shift which argument is read) and a DeviceIoControl named without a call all fail
+    the site pin;
   - none of NtFsControlFile, NtDeviceIoControlFile, ZwFsControlFile or ZwDeviceIoControlFile, which
     reach the same codes without DeviceIoControl (a name in a string literal counts, so a lookup
     by name is refused too);
-  - every GetProcAddress takes a string literal, and the names are exactly NtQueryInformationFile
-    and RtlNtStatusToDosError: no other ntdll lookup is made, and no loader-family name (an
-    identifier of Ldr and an uppercase letter, LdrGetProcedureAddress and its kin) is spelled, by
-    call or in a string;
-  - the words define and undef (matched as whole words, so `# define` and the `%:` digraph count)
-    occur exactly twice, and each of the two include guards, WIN32_LEAN_AND_MEAN and NOMINMAX,
-    appears once in its exact canonical spelling (`#ifndef X #define X #endif`): no macro is
+  - every GetProcAddress is spelled `GetProcAddress(ntdll, "<name>")`, and the names are exactly
+    NtQueryInformationFile and RtlNtStatusToDosError: no other ntdll lookup is made, and no
+    loader-family name (an identifier of Ldr and an uppercase letter, LdrGetProcedureAddress and
+    its kin) is spelled, by call or in a string;
+  - the words define and undef (matched as whole words, so `# define` and the `%:` digraph count,
+    and so does either word in a string literal) occur exactly twice, and each of the two include
+    guards, WIN32_LEAN_AND_MEAN and NOMINMAX, appears once in its exact canonical spelling
+    (`#ifndef X #define X #endif`): no macro is
     defined, redefined or undefined beyond them, so none can rebind a name the pins below read
     (a control code, a right) and none can assemble one by token pasting;
   - read_file_names_by_id reads the clock as the statement right before the driver call and hands
     the value to read_names_raw, so the names budget counts the slot wait (ADR-3008 D2);
-  - CreateFileW( occurs exactly twice, once with exactly GENERIC_READ (the volume device: a handle
-    that is only ever given control codes) and once with exactly FILE_READ_ATTRIBUTES (the volume
-    root directory), and GENERIC_READ is named exactly once;
+  - CreateFileW( occurs exactly twice, each spelled `CreateFileW(path.c_str(), <right>,`: once with
+    exactly GENERIC_READ (the volume device: a handle that is only ever given control codes) and
+    once with exactly FILE_READ_ATTRIBUTES (the volume root directory), and GENERIC_READ is named
+    exactly once;
   - none of ReadFile, WriteFile, SetFilePointer, AdjustTokenPrivileges, SE_BACKUP_NAME,
     SE_RESTORE_NAME, GENERIC_WRITE, GENERIC_ALL, FILE_WRITE_DATA, or DELETE as a right (a name
     that merely contains it, FILE_SHARE_DELETE, is not the right);
-  - none of the other ways to a data handle: FILE_READ_DATA and FILE_LIST_DIRECTORY (the same
-    bit), FILE_GENERIC_*, FILE_ALL_ACCESS, MAXIMUM_ALLOWED, NtReadFile, BackupRead, MapViewOfFile,
-    CreateFileMapping, and the other opens (ReOpenFile, CreateFile2, CreateFileA, NtCreateFile,
-    NtOpenFile), each with its A/W/Ex spellings;
-  - OpenFileById( occurs, and every occurrence asks for exactly FILE_READ_ATTRIBUTES as its access
-    and carries FILE_FLAG_OPEN_REPARSE_POINT (a link is opened as itself, never followed). With
-    the mask pinned at all three open sites the rights are an allow-list and the banned names are
-    the backstop. FILE_FLAG_BACKUP_SEMANTICS is not pinned: without it a directory open fails,
+  - none of these other ways to a data handle, by name: FILE_READ_DATA and FILE_LIST_DIRECTORY
+    (the same bit), FILE_GENERIC_*, FILE_ALL_ACCESS, MAXIMUM_ALLOWED, NtReadFile, BackupRead,
+    MapViewOfFile, CreateFileMapping, and these other opens (ReOpenFile, CreateFile2, CreateFileA,
+    NtCreateFile, NtOpenFile), each with its A/W/Ex spellings;
+  - OpenFileById( occurs, and every occurrence is spelled
+    `OpenFileById(hint, &d, FILE_READ_ATTRIBUTES,` (exactly that right as its access) and carries
+    FILE_FLAG_OPEN_REPARSE_POINT (a link is opened as itself, never followed). With the mask
+    pinned at all three open sites the rights are an allow-list and the banned names are the
+    backstop. FILE_FLAG_BACKUP_SEMANTICS is not pinned: without it a directory open fails,
     which the hard-link case turns red on Windows.
 
 What this gate does NOT say: the file enables no privilege, but the by-id opens carry backup
@@ -56,7 +67,13 @@ variable, a function reached by an ordinal or by a module other than the two pin
 literals, or a system call made without a named API is not seen, and a name in a string literal
 counts. A control code spelled as a number is seen only at a DeviceIoControl( site, where the site
 pin refuses it. The budget pin sees the statement order of one function, not what the worker does
-with the value. The unit tests of the TU's result types and the real-NTFS cases pin the behaviour.
+with the value. The comment scanner is not a C++ lexer: beyond the forms refused above, any
+construct on which it and the compiler disagree about where a literal or a comment ends hides text
+from every pin, and it was not compared with MSVC, which builds the Windows body. The banned calls
+and rights are lists of names, not every way to open, write or delete: one that is not named is not
+seen (measured: `CreateFileTransactedW(p, FILE_APPEND_DATA, ...)`, `DeleteFileW(p)` and
+`std::ofstream out(p)` pass), so only the three pinned opens have their rights checked. The unit
+tests of the TU's result types and the real-NTFS cases pin the behaviour.
 `--selftest` plants each violation in memory and requires the gate to name it.
 
 Usage: python3 -I tests/test_win_ntfs_enum_lexical.py [--selftest]
@@ -93,13 +110,14 @@ CREATE_FILE = re.compile(_ID + r"CreateFileW\(")
 GENERIC_READ = re.compile(_ID + r"GENERIC_READ" + _END)
 OPEN_BY_ID = re.compile(_ID + r"OpenFileById\(")
 # Every spelling of DeviceIoControl (a call, an address-of, a string), against the call sites that
-# name a code: DeviceIoControl(<handle>,<second argument>,. A site's handle holds no comma.
+# name a code: DeviceIoControl(<handle>,<second argument>,. The handle is spelled exactly, so a comma in
+# the first argument cannot shift which argument is read.
 DEVICE_IO = re.compile(_ID + r"DeviceIoControl\w*")
-DEVICE_IO_SITE = re.compile(_ID + r"DeviceIoControl\([^,;]*,([^,;]*),")
+DEVICE_IO_SITE = re.compile(_ID + r"DeviceIoControl\((?:h|dev\.get\(\)),([^,;]*),")
 # The ntdll names GetProcAddress may be asked for, each a string literal.
 ALLOWED_PROCS = frozenset({"NtQueryInformationFile", "RtlNtStatusToDosError"})
 GET_PROC = re.compile(_ID + r"GetProcAddress\w*")
-GET_PROC_SITE = re.compile(_ID + r'GetProcAddress\([^,;]*,"([A-Za-z0-9_]+)"\)')
+GET_PROC_SITE = re.compile(_ID + r'GetProcAddress\(ntdll,"([A-Za-z0-9_]+)"\)')
 # The names budget: the clock is read as the statement before the driver call, captured by the worker
 # lambda and handed to read_names_raw (the canonical text holds no whitespace around punctuation).
 NAMES_CLOCK = re.compile(
@@ -112,13 +130,20 @@ NAMES_CLOCK = re.compile(
 MACRO_WORD = re.compile(_ID + r"(?:define|undef)" + _END)
 INCLUDE_GUARDS = ("#ifndef WIN32_LEAN_AND_MEAN #define WIN32_LEAN_AND_MEAN #endif",
                   "#ifndef NOMINMAX #define NOMINMAX #endif")
-# CreateFileW(<path>, <mask>,: the path argument holds a call, so it is matched as anything up to the comma.
-CREATE_FILE_DEVICE = re.compile(_ID + r"CreateFileW\([^,]+,GENERIC_READ,")
-CREATE_FILE_ROOT = re.compile(_ID + r"CreateFileW\([^,]+,FILE_READ_ATTRIBUTES,")
-# OpenFileById(hint, &descriptor, <access>,: two argument expressions without a comma or a call, then exactly the right.
-OPEN_BY_ID_OK = re.compile(_ID + r"OpenFileById\([^,()]+,[^,()]+,FILE_READ_ATTRIBUTES,")
+# CreateFileW(path.c_str(), <mask>, and OpenFileById(hint, &d, <access>,: the arguments before the right are
+# spelled exactly, for the same reason.
+CREATE_FILE_DEVICE = re.compile(_ID + r"CreateFileW\(path\.c_str\(\),GENERIC_READ,")
+CREATE_FILE_ROOT = re.compile(_ID + r"CreateFileW\(path\.c_str\(\),FILE_READ_ATTRIBUTES,")
+OPEN_BY_ID_OK = re.compile(_ID + r"OpenFileById\(hint,&d,FILE_READ_ATTRIBUTES,")
 # ... and the same call carries the reparse flag in its flags argument (the call holds no nested parens).
 OPEN_BY_ID_REPARSE = re.compile(_ID + r"OpenFileById\([^;()]*" + _ID + r"FILE_FLAG_OPEN_REPARSE_POINT" + _END)
+# Forms the comment scanner cannot place, refused instead of modelled. Over the whole text (comments too: the
+# scan that would exclude them is the one in doubt): a raw string, a backslash then spaces then the line end,
+# and a header-name test. And, in the comment-free text, a string literal or a plain character literal after
+# whitespace, `(`, `,` or `=`: a `'` left once those are removed is not one (a digit separator, which the
+# scanner reads as a quote).
+UNPLACED = re.compile(r'R"[^()\\\s"]{0,16}\(|\\[ \t\f\v]+\r?\n|__has_(?:include|embed)')
+PLAIN_LITERAL = re.compile(r'"(?:[^"\\\n]|\\.)*"|(?<![^\s(,=])(?:u8|[LuU])?\'(?:[^\'\\\n]|\\.)\'')
 
 # (id, pattern, why). A match anywhere in the canonical text is a violation.
 FORBIDDEN: list[tuple[str, str, str]] = [
@@ -155,8 +180,14 @@ def problems(raw: str | None) -> list[tuple[str, str]]:
     """Every violated rule as (id, message) over raw source text; empty when the gate holds."""
     if raw is None:
         return [("missing", f"{TARGET} is missing{HINT}")]
-    text = canonical(unsplice(raw))
+    unspliced = unsplice(raw)
+    text = canonical(unspliced)
     found: list[tuple[str, str]] = []
+    if UNPLACED.search(unspliced) or "'" in PLAIN_LITERAL.sub(" ", _sib.strip_comments(unspliced)):
+        found.append(("unscannable", f"{TARGET} holds a form the comment scanner cannot place: a raw string literal, "
+                      f"a ' that is not a plain character literal after whitespace, `(`, `,` or `=` (a digit "
+                      f"separator), __has_include or __has_embed, or a backslash followed by spaces before the "
+                      f"line end; text it takes for a comment is hidden from every pin here{HINT}"))
     codes = frozenset(CODE.findall(text))
     if codes != ALLOWED_CODES:
         found.append(("control-code", f"{TARGET} spells control codes {sorted(codes)}; exactly "
@@ -289,6 +320,38 @@ def selftest() -> int:
            "a parameter list on an allowed macro name is named")
     expect(ids(planted("\n%:define DIO Device%:%:IoControl\nDIO(h, 0x000980c8, nullptr, 0, nullptr, 0, &n, nullptr);"))
            == {"macro-definition"}, "a %:define digraph is named")
+    expect(ids(planted("\n# define DIO Device##IoControl\nDIO(h, 0x000980c8, nullptr, 0, nullptr, 0, &n, nullptr);"))
+           == {"macro-definition"}, "a `# define` with a space is named")
+    expect(ids(planted('(void)"could not define";')) == {"macro-definition"},
+           "the word define in a string literal is named")
+    # Forms the comment scanner misreads, each hiding a rebinding behind what it takes for a comment:
+    # a digit separator, a prefixed raw string, and a backslash-space line end (a splice or not, by compiler).
+    hidden = "#define FSCTL_ENUM_USN_DATA 0x000980c8\n// */\n"
+    separator = "constexpr int kCap = 1'024; constexpr char kTag[] = \"'/*\";\n"
+    expect(ids(raw.replace(guard, guard + "#endif\n" + separator + hidden + "#if 1\n", 1))
+           == {"unscannable"}, "a digit separator that hides a rebinding is named")
+    expect(ids(raw.replace(guard, guard + "#endif\nconstexpr wchar_t kTag[] = LR\"(\"/*)\";\n" + hidden + "#if 1\n", 1))
+           == {"unscannable"}, "a prefixed raw string that hides a rebinding is named")
+    expect(ids(raw.replace(guard, guard + "#endif\n#if __has_include(<x/*>)\n#endif\n" + hidden + "#if 1\n", 1))
+           == {"unscannable"}, "a header-name test that hides a rebinding is named")
+    for literal in ('R"(x)"', 'u8R"d(x)d"', "1'024", "0x1p+'0"):
+        expect(ids(planted(f"(void){literal};")) == {"unscannable"}, f"{literal} is named")
+    expect(ids(planted("wchar_t a = L'\\\\'; char b{ '\\'' }; f('\"', u8'y'); // it's a comment")) == set(),
+           "a plain character literal and an apostrophe in a comment are not violations")
+    expect(ids(planted("DeviceIo\\ \nControl(h, 0x000980c8, nullptr, 0, nullptr, 0, &n, nullptr);")) == {"unscannable"},
+           "a call split by a backslash-space line end is named")
+    expect(ids(raw.replace(guard, guard + "#endif\n// note \\\t\n#define FSCTL_ENUM_USN_DATA 0x000980c8\n#if 1\n", 1))
+           == {"macro-definition", "unscannable"}, "a rebinding after a comment that ends in a backslash-tab is named")
+    # A comma in the arguments before the pinned one, which would shift which argument is read.
+    comma_handle = ("::DeviceIoControl((void(FSCTL_QUERY_USN_JOURNAL), FSCTL_QUERY_USN_JOURNAL, dev.get()), "
+                    "0x000900f4, nullptr,")
+    expect(ids(raw.replace(site, comma_handle)) == {"device-io-control"},
+           "a comma expression in the handle slot of a real site is named")
+    real_proc = '::GetProcAddress(ntdll, "RtlNtStatusToDosError")'
+    expect(real_proc in raw, "the real ntdll lookup must keep the spelling the selftest swaps a comma expression into")
+    comma_module = '::GetProcAddress((HMODULE)(ntdll, "RtlNtStatusToDosError"), "NtSetInformationFile")'
+    expect(ids(raw.replace(real_proc, comma_module)) == {"get-proc-address"},
+           "a comma expression in the module slot of a real lookup is named")
     expect(ids(planted("DeviceIo\\\nControl(h, 0x000980c8, nullptr, 0, nullptr, 0, &n, nullptr);")) == {"device-io-control"},
            "a spliced DeviceIoControl call is named")
     expect(ids(planted('(void)"NtFsCont\\\nrolFile";')) == {"native-control"}, "a spliced NtFsControlFile literal is named")
@@ -298,8 +361,8 @@ def selftest() -> int:
            "a lookup of LdrGetProcedureAddress is named")
     expect("create-file-count" in ids(planted("CreateFileW(p, FILE_READ_ATTRIBUTES, 0, nullptr, OPEN_EXISTING, 0, nullptr);")),
            "a third CreateFileW is named")
-    expect("create-file-count" in ids(planted("CreateFileW(p, FILE_READ_ATTRIBUTES, 0, nullptr, OPEN_EXISTING, 0, nullptr);"))
-           and "create-file-root-mask" in ids(planted("CreateFileW(p, FILE_READ_ATTRIBUTES, 0, nullptr, OPEN_EXISTING, 0, nullptr);")),
+    expect(ids(planted("CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES, 0, nullptr, OPEN_EXISTING, 0, nullptr);"))
+           == {"create-file-count", "create-file-root-mask"},
            "a third CreateFileW with the root mask is named by count and by mask")
     root_open = "CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,"
     expect(root_open in raw, "the real root-directory open must keep the spelling the selftest widens")
@@ -309,6 +372,17 @@ def selftest() -> int:
     expect(device_open in raw, "the real device open must keep the spelling the selftest widens")
     expect("create-file-device-mask" in ids(raw.replace(device_open, "CreateFileW(path.c_str(), GENERIC_READ | FILE_READ_EA,")),
            "a widened device mask is named")
+    device_call = "CreateFileW(first_of(path.c_str(), GENERIC_READ, 0), 0xC0000000,"
+    expect(ids(raw.replace(device_open, device_call)) == {"create-file-device-mask"},
+           "a call in the path slot of the device open is named")
+    root_call = "CreateFileW(first_of(path.c_str(), FILE_READ_ATTRIBUTES, 0), 0xC0000000,"
+    expect(ids(raw.replace(root_open, root_call)) == {"create-file-root-mask"},
+           "a call in the path slot of the root-directory open is named")
+    by_id_open = "::OpenFileById(hint, &d, FILE_READ_ATTRIBUTES,"
+    expect(by_id_open in raw, "the real by-id open must keep the spelling the selftest swaps a braced hint into")
+    braced_hint = "::OpenFileById(Hint{hint, &d, FILE_READ_ATTRIBUTES, 0}, &d, 0x80000000,"
+    expect(ids(raw.replace(by_id_open, braced_hint)) == {"open-by-id-right"},
+           "a braced list in the hint slot of the by-id open is named")
     expect("generic-read-count" in ids(planted("(void)GENERIC_READ;")), "a second GENERIC_READ is named")
     expect("data-read" in ids(planted("ReadFile(h, b, 1, &n, nullptr);")), "ReadFile is named")
     expect("data-read" in ids(planted("ReadFileEx(h, b, 1, &o, nullptr);")), "ReadFileEx is named")
