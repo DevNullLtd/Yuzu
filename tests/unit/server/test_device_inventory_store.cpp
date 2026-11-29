@@ -6177,6 +6177,67 @@ TEST_CASE("run_retention_prune_removals: an operator transaction on the claim ro
     CHECK(store.removals_complete_since().value_or(0) > kOldClaim);
 }
 
+// Chaos run 8 (NEW-2): a DSN carrying `options` (or PGOPTIONS) makes the pool inject no
+// `lock_timeout`, and the guard transaction used to wait for an operator's lock for as long as the
+// operator held it, parking the pre-flight runner thread (which also runs the other retention
+// prunes) and holding a graceful shutdown. The removals spec now carries its own bound inside the
+// transaction, so the pass fails whole after `kRemovalsPruneLockTimeoutMs` whatever the pool says.
+// Kills: dropping `.lock_timeout_ms` from the spec, or putting the SET LOCAL after the raise.
+TEST_CASE("run_retention_prune_removals: the claim row wait is bounded even when the pool sets no lock timeout",
+          "[pg][device_ci][removals][retention][defensive][claim-row-lock]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, device_ci_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4, .statement_timeout_ms = 0, .lock_timeout_ms = 0}};
+    REQUIRE(pool.valid());
+    DeviceInventoryStore store{pool};
+    REQUIRE(store.is_open());
+    constexpr long long kDay = 86400;
+    seed_tombstone(pool, "old", 91 * kDay);
+    seed_tombstone(pool, "fresh", 1 * kDay);
+    set_complete_since(pool, kOldClaim);
+    CHECK(store.run_retention_prune_removals() == 0); // the part-6 decline settles the bootstrap marker
+
+    auto holder = pool.acquire();
+    REQUIRE(holder);
+    REQUIRE(yuzu::server::pg::exec_params(holder.get(), "BEGIN", std::vector<std::string>{}).status() ==
+            PGRES_COMMAND_OK);
+    REQUIRE(yuzu::server::pg::exec_params(
+                holder.get(),
+                "UPDATE device_inventory_store.retention_meta SET value = value WHERE key = 'removals_complete_since'",
+                std::vector<std::string>{})
+                .status() == PGRES_COMMAND_OK);
+
+    std::atomic<bool> done{false};
+    int rc = 99;
+    std::chrono::steady_clock::duration waited{};
+    std::thread runner([&] {
+        const auto start = std::chrono::steady_clock::now();
+        rc = store.run_retention_prune_removals();
+        waited = std::chrono::steady_clock::now() - start;
+        done = true;
+    });
+    // Watchdog: if the bound regresses, end the operator transaction after 30 s so the thread joins
+    // instead of hanging the shard.
+    for (int i = 0; i < 3000 && !done; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    const bool bounded = done.load();
+    if (!bounded)
+        (void)yuzu::server::pg::exec_params(holder.get(), "ROLLBACK", std::vector<std::string>{});
+    runner.join();
+    if (bounded)
+        (void)yuzu::server::pg::exec_params(holder.get(), "ROLLBACK", std::vector<std::string>{});
+
+    REQUIRE(bounded);
+    CHECK(rc == -1);
+    CHECK(waited >= std::chrono::milliseconds(DeviceInventoryStore::kRemovalsPruneLockTimeoutMs - 1500));
+    CHECK(waited < std::chrono::seconds(25));
+    CHECK(tombstone_count(pool, "old") == 1); // undone with the claim
+    CHECK(store.removals_complete_since() == std::optional<std::int64_t>{kOldClaim});
+    // The operator's transaction is over: the next pass deletes and raises, and the SET LOCAL did not
+    // leak onto the lease (a later statement on that connection is not bounded by it).
+    CHECK(store.run_retention_prune_removals() == 1);
+    CHECK(tombstone_count(pool, "old") == 0);
+}
+
 TEST_CASE("run_retention_prune_removals: a clock-step decline leaves even a damaged claim untouched",
           "[pg][device_ci][removals][retention][defensive][every-pass]") {
     YUZU_REQUIRE_PG_DB_TPL(db, device_ci_tpl);

@@ -123,6 +123,20 @@ in such a statement: Postgres does not guarantee that an `OR` short-circuits. Th
 removals prune (register row below), which uses it to restore a missing or damaged completeness row to the
 database clock.
 
+## The optional lock wait bound (`lock_timeout_ms`)
+
+A third optional spec field, `lock_timeout_ms` (default 0 = none), for a pass whose hook writes a row an
+operator can hold a lock on. When it is above 0 the guard runs `SET LOCAL lock_timeout = <ms>` as the first
+statement after it wins the advisory lock, so the bound lasts exactly as long as the pass's transaction, does
+not leak to the next lease, and does not depend on the connection string. That last point is the reason for the
+field: the pool injects its own `lock_timeout` (10 s) only when the DSN carries no `options` and no `PGOPTIONS`,
+and a pass with no bound of its own then waits as long as the operator holds the lock, parking the thread that
+runs it (the pre-flight runner, which also runs the other retention prunes) and a graceful shutdown with it
+(found by chaos run 8, device removals feed). The value is a plain integer, never text. A pass that hits the
+bound fails whole (`error` is true, the delete and the hook are undone) and the next pass retries. The first
+and so far only adopter is the device removals prune (10 s). The other adopters leave it at 0 and keep the
+pool's bound; a store that writes an operator-reachable row inside the pass should set it too.
+
 **A third statement slot is a REDESIGN TRIGGER.** The helper now has TWO optional SQL-string hooks
 (`after_delete_sql` and `every_pass_sql`). A third one is not another field: it needs a typed callback or an
 ordered hook list, under architect review, so that the ordering rules (the anomaly decision, the nothing-expired

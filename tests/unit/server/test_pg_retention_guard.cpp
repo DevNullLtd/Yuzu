@@ -842,3 +842,47 @@ TEST_CASE("retention guard every-pass: empty (the default) changes nothing",
     CHECK(count_rows(pool) == 1);
     CHECK(every_log(pool).empty());
 }
+
+// The optional per-pass lock bound (`ClockGuardedPruneSpec::lock_timeout_ms`, chaos run 8, NEW-2). The pool here
+// sets no lock timeout of its own (a DSN with `options` has the same effect), so only the spec's own
+// `SET LOCAL lock_timeout` can end the wait on a row an operator transaction holds.
+// Kills: ignoring the field, and a SET LOCAL that is not undone with the transaction (the next pass on the same
+// lease would be bounded, or a later unbounded one would still wait).
+TEST_CASE("retention guard: lock_timeout_ms bounds a row lock wait inside the pass and is the only bound",
+          "[pg][store][retention-guard][lock-timeout]") {
+    CHECK(ClockGuardedPruneSpec{}.lock_timeout_ms == 0); // the default: the other adopters are unchanged
+    YUZU_REQUIRE_PG_DB(db);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4, .statement_timeout_ms = 0, .lock_timeout_ms = 0}};
+    setup_schema(pool);
+    seed(pool, 3, 3'600'000);
+    seed(pool, 1, 0);
+    // The settled marker lets a Proceed pass delete; the after-delete hook writes a row an operator holds.
+    set_meta(pool, "held", "1");
+    auto s = spec(60'000, 100, MissingAnchorPolicy::Proceed);
+    s.after_delete_sql = "UPDATE rg_test.retention_meta SET value = value || $1::text WHERE key = 'held'";
+    s.lock_timeout_ms = 1000;
+
+    auto holder = pool.acquire();
+    REQUIRE(holder);
+    REQUIRE(yuzu::server::pg::exec_params(holder.get(), "BEGIN", std::vector<std::string>{}).status() ==
+            PGRES_COMMAND_OK);
+    REQUIRE(yuzu::server::pg::exec_params(holder.get(),
+                                          "UPDATE rg_test.retention_meta SET value = value WHERE key = 'held'",
+                                          std::vector<std::string>{})
+                .status() == PGRES_COMMAND_OK);
+    const auto start = std::chrono::steady_clock::now();
+    const auto r = run_clock_guarded_prune(pool, s, 2000ms);
+    const auto waited = std::chrono::steady_clock::now() - start;
+    (void)yuzu::server::pg::exec_params(holder.get(), "ROLLBACK", std::vector<std::string>{});
+    CHECK(r.error);
+    CHECK(r.deleted == 0);
+    CHECK(waited >= 800ms);
+    CHECK(waited < 15s);
+    CHECK(count_rows(pool) == 4); // the delete went with the failed pass
+
+    // The operator's transaction is over and the SET LOCAL died with the failed transaction: the same spec prunes.
+    const auto r2 = run_clock_guarded_prune(pool, s, 2000ms);
+    CHECK_FALSE(r2.error);
+    CHECK(r2.deleted == 3);
+    CHECK(count_rows(pool) == 1);
+}

@@ -159,6 +159,15 @@ struct ClockGuardedPruneSpec {
     /// TRUSTED-CONSTANTS CONTRACT). A command, not a query; any failure rolls the whole pass
     /// back.
     std::string_view every_pass_sql = {};
+    /// Optional per-pass lock wait bound in milliseconds, default 0 = none (every other adopter
+    /// keeps the pool's own timeout). When > 0 the guard runs `SET LOCAL lock_timeout` as the
+    /// statement right after it wins the advisory lock, so a row lock held by an operator
+    /// transaction fails the whole pass after this long whatever the connection string says. The
+    /// pool only injects its own `lock_timeout` when the DSN carries no `options` (and no
+    /// `PGOPTIONS`), so without this a DSN with `options` lets the pass wait for as long as the
+    /// operator holds the lock, and the thread that runs it (the pre-flight runner, which also runs
+    /// the other retention prunes) and a graceful shutdown wait with it. A plain integer, never text.
+    std::int64_t lock_timeout_ms = 0;
 };
 
 struct ClockGuardedPruneOutcome {

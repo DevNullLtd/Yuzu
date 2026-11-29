@@ -75,6 +75,19 @@ ClockGuardedPruneOutcome run_clock_guarded_prune(PgPool& pool, const ClockGuarde
             return true; // another replica holds the prune lock this tick
         }
 
+        // Optional per-pass lock wait bound (spec.lock_timeout_ms): SET LOCAL lasts until this
+        // transaction ends, so it cannot leak to the next lease. Placed after the lock decision so
+        // a lock-skipped pass runs no extra statement.
+        if (spec.lock_timeout_ms > 0 &&
+            pg::exec_params(conn,
+                            ("SET LOCAL lock_timeout = " + std::to_string(spec.lock_timeout_ms)).c_str(),
+                            std::vector<std::string>{})
+                    .status() != PGRES_COMMAND_OK) {
+            spdlog::error("clock_guarded_prune[{}]: lock timeout set failed: {}", spec.store_label,
+                          PQerrorMessage(conn));
+            return false;
+        }
+
         // Read "now" in the column's unit ONCE from Postgres (the shared clock,
         // #3715 — never a replica's system_clock), and bind it everywhere below.
         pg::PgResult now_res =
