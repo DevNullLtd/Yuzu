@@ -150,8 +150,6 @@ private:
     bool ok_ = false;
 };
 
-namespace detail {
-
 // Delete a planted sidecar THROUGH a handle opened for DELETE (#6362): POSIX semantics unlink the
 // name at once even while another process holds the file open, and the read-only attribute does
 // not stop it. A plain DeleteFileW fails (sharing violation / access denied) for exactly those two
@@ -159,6 +157,7 @@ namespace detail {
 // is opened no-follow, so a link is deleted as the link. Returns ERROR_SUCCESS, or the Win32 error.
 // An OS without FileDispositionInfoEx (before Windows 10 1809) answers ERROR_INVALID_PARAMETER or
 // ERROR_NOT_SUPPORTED, and the old call is tried instead.
+// Callers: secure_db_files below, and KvStore's remove op (agents/core/src/kv_store.cpp).
 //
 // The struct and constants are declared here rather than taken from winbase.h/winnt.h, whose
 // definitions sit behind an NTDDI_VERSION guard this build does not set: FileDispositionInfoEx is
@@ -171,10 +170,10 @@ inline DWORD delete_planted_file(const std::filesystem::path& file) {
     constexpr auto kFileDispositionInfoEx = static_cast<FILE_INFO_BY_HANDLE_CLASS>(21);
     constexpr DWORD kDispositionFlags = 0x1 | 0x2 | 0x10;
     HANDLE raw = ::CreateFileW(file.c_str(), DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
-                               kShareAll, nullptr, OPEN_EXISTING,
+                               detail::kShareAll, nullptr, OPEN_EXISTING,
                                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     if (raw != INVALID_HANDLE_VALUE) {
-        const HandlePtr h{raw, ::CloseHandle};
+        const detail::HandlePtr h{raw, ::CloseHandle};
         DispositionInfoEx info{kDispositionFlags};
         if (::SetFileInformationByHandle(h.get(), kFileDispositionInfoEx, &info, sizeof(info)))
             return ERROR_SUCCESS;
@@ -185,12 +184,10 @@ inline DWORD delete_planted_file(const std::filesystem::path& file) {
     return ::DeleteFileW(file.c_str()) ? ERROR_SUCCESS : ::GetLastError();
 }
 
-} // namespace detail
-
 /// What `secure_db_files` found. `refusal` stops the open. `main_not_ours` (set with `refusal`) is
 /// the bare reason the main file is foreign-owned or hard-linked. `main_access_denied` is true when
-/// both opens of the main file answered ERROR_ACCESS_DENIED (see the banner); it is never a refusal.
-/// `notes` are for the caller to log.
+/// both opens of the main file answered ERROR_ACCESS_DENIED (see the banner); it is never a
+/// refusal. `notes` are for the caller to log.
 struct SecuredDbFiles {
     std::optional<std::string> refusal;
     std::optional<std::string> main_not_ours;
@@ -285,7 +282,7 @@ struct SecuredDbFiles {
                 return result;
             }
             h.reset(); // release our handle before deleting; a link loses only OUR name
-            if (const DWORD del_err = detail::delete_planted_file(file); del_err != ERROR_SUCCESS) {
+            if (const DWORD del_err = delete_planted_file(file); del_err != ERROR_SUCCESS) {
                 result.refusal = std::format("{} {}, and could not be removed (error {}): {}",
                                              name, why, del_err, remedy);
                 return result;
@@ -331,8 +328,8 @@ struct SecuredDbFiles {
 // so applying the DACL to it would rewrite the TARGET's. A name with a foreign owner or a second
 // link is therefore left alone and noted (the live sidecar that could not take that name was
 // removed by the quarantine: the first recorded limit in sqlite_quarantine.hpp, the
-// squatted-sidecar name). A renamed sidecar keeps its DACL, so for it this repeats what it has. Not secure_db_files itself: its
-// OPEN_ALWAYS would create empty sidecars beside the evidence.
+// squatted-sidecar name). A renamed sidecar keeps its DACL, so for it this repeats what it has.
+// Not secure_db_files itself: its OPEN_ALWAYS would create empty sidecars beside the evidence.
 // Best effort and noted, the same availability-over-confidentiality posture as the live files.
 /// `store_name` is the store's name in the notes ("Echo", "the KV store").
 [[nodiscard]] inline std::vector<std::string>

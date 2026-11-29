@@ -1,10 +1,10 @@
 #pragma once
 
 /// @file win_acl_test_helpers.hpp
-/// Windows ACL helpers for the unit tests that check a database's protected DACL (test_echo_store.cpp
-/// and test_kv_store.cpp): read a file's DACL and owner, seed an inheritable BUILTIN\Users ACE on a
-/// directory, hand a file to another owner, shut the test's own account out of a file, and give
-/// it back. The body is Windows-only; the header is empty elsewhere.
+/// Windows ACL helpers for the unit tests that check a database's protected DACL
+/// (test_echo_store.cpp and test_kv_store.cpp): read a file's DACL and owner, seed an inheritable
+/// BUILTIN\Users ACE on a directory, hand a file to another owner, shut the test's own account out
+/// of a file, and give it back. The body is Windows-only; the header is empty elsewhere.
 ///
 /// Two ways to hand a file to another owner, both needing SeRestorePrivilege:
 ///  - `enable_restore_privilege` (echo's existing cases) leaves the privilege ON for the rest of
@@ -183,35 +183,45 @@ inline void set_owner(const fs::path& p, const std::string& sid_text) {
     REQUIRE(owner_sid(p) == sid_text); // the owner change took
 }
 
-// Gives ONLY the token user and SYSTEM `access_mask` on `p` (protected, not inheritable). With
-// FILE_GENERIC_READ | FILE_GENERIC_WRITE that is no WRITE_DAC and no DELETE: what a planting user
-// would set so the service can use the file but not re-secure it. Call it while the test still
-// owns `p`.
-inline void set_only_dacl(const fs::path& p, DWORD access_mask) {
-    PSID system_sid = nullptr;
-    REQUIRE(::ConvertStringSidToSidW(L"S-1-5-18", &system_sid));
-    const LocalPtr system_guard{system_sid, ::LocalFree};
-    PSID user_sid = nullptr;
-    REQUIRE(::ConvertStringSidToSidW(yuzu::win::to_wide(token_user_sid()).c_str(), &user_sid));
-    const LocalPtr user_guard{user_sid, ::LocalFree};
-    PSID sids[] = {system_sid, user_sid};
-    EXPLICIT_ACCESS_W ea[2]{};
-    for (int i = 0; i < 2; ++i) {
-        ea[i].grfAccessPermissions = access_mask;
-        ea[i].grfAccessMode = GRANT_ACCESS;
-        ea[i].grfInheritance = NO_INHERITANCE;
-        ea[i].Trustee.TrusteeForm = TRUSTEE_IS_SID;
-        ea[i].Trustee.TrusteeType = TRUSTEE_IS_UNKNOWN;
-        ea[i].Trustee.ptstrName = reinterpret_cast<LPWSTR>(sids[i]);
+// A DACL granting `access_mask` (not inheritable) to each SID in `sids` and to nobody else; null
+// when it cannot be built.
+inline LocalPtr grant_only_acl(DWORD access_mask, const std::vector<std::string>& sids) {
+    std::vector<LocalPtr> converted;
+    std::vector<EXPLICIT_ACCESS_W> entries;
+    for (const std::string& text : sids) {
+        PSID sid = nullptr;
+        if (!::ConvertStringSidToSidW(yuzu::win::to_wide(text).c_str(), &sid))
+            return {nullptr, ::LocalFree};
+        converted.emplace_back(sid, ::LocalFree);
+        EXPLICIT_ACCESS_W ea{};
+        ea.grfAccessPermissions = access_mask;
+        ea.grfAccessMode = GRANT_ACCESS;
+        ea.grfInheritance = NO_INHERITANCE;
+        ea.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+        ea.Trustee.TrusteeType = TRUSTEE_IS_UNKNOWN;
+        ea.Trustee.ptstrName = reinterpret_cast<LPWSTR>(sid);
+        entries.push_back(ea);
     }
     PACL acl = nullptr;
-    REQUIRE(::SetEntriesInAclW(2, ea, nullptr, &acl) == ERROR_SUCCESS);
-    const LocalPtr acl_guard{acl, ::LocalFree};
+    if (::SetEntriesInAclW(static_cast<ULONG>(entries.size()), entries.data(), nullptr, &acl) !=
+        ERROR_SUCCESS)
+        return {nullptr, ::LocalFree};
+    return {acl, ::LocalFree};
+}
+
+// Gives ONLY `sids` (by default the token user and SYSTEM) `access_mask` on `p` (protected, not
+// inheritable). With FILE_GENERIC_READ | FILE_GENERIC_WRITE that is no WRITE_DAC and no DELETE:
+// what a planting user would set so the service can use the file but not re-secure it. Call it
+// while the test still holds WRITE_DAC on `p`.
+inline void set_only_dacl(const fs::path& p, DWORD access_mask,
+                          const std::vector<std::string>& sids = {kSystem, token_user_sid()}) {
+    const LocalPtr acl = grant_only_acl(access_mask, sids);
+    REQUIRE(acl.get() != nullptr);
     std::wstring name = p.wstring();
-    REQUIRE(::SetNamedSecurityInfoW(
-                name.data(), SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, nullptr,
-                nullptr, acl, nullptr) == ERROR_SUCCESS);
+    REQUIRE(::SetNamedSecurityInfoW(name.data(), SE_FILE_OBJECT,
+                                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                                    nullptr, nullptr, static_cast<PACL>(acl.get()),
+                                    nullptr) == ERROR_SUCCESS);
 }
 
 inline void set_read_write_only_dacl(const fs::path& p) {
@@ -270,38 +280,15 @@ inline constexpr const char* kOutsider = "S-1-5-21-1111111111-2222222222-3333333
     return true;
 }
 
-// A protected DACL holding ONE entry, FILE_ALL_ACCESS for kOutsider: the test's account, SYSTEM and
-// the Administrators group have NO entry at all, not even SYNCHRONIZE. Call it while the old DACL
-// still grants the test WRITE_DAC.
-inline void shut_out_dacl(const fs::path& p) {
-    PSID outsider = nullptr;
-    REQUIRE(::ConvertStringSidToSidW(yuzu::win::to_wide(kOutsider).c_str(), &outsider));
-    const LocalPtr sid_guard{outsider, ::LocalFree};
-    EXPLICIT_ACCESS_W ea{};
-    ea.grfAccessPermissions = FILE_ALL_ACCESS;
-    ea.grfAccessMode = GRANT_ACCESS;
-    ea.grfInheritance = NO_INHERITANCE;
-    ea.Trustee.TrusteeForm = TRUSTEE_IS_SID;
-    ea.Trustee.TrusteeType = TRUSTEE_IS_UNKNOWN;
-    ea.Trustee.ptstrName = reinterpret_cast<LPWSTR>(outsider);
-    PACL acl = nullptr;
-    REQUIRE(::SetEntriesInAclW(1, &ea, nullptr, &acl) == ERROR_SUCCESS);
-    const LocalPtr acl_guard{acl, ::LocalFree};
-    std::wstring name = p.wstring();
-    REQUIRE(::SetNamedSecurityInfoW(
-                name.data(), SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, nullptr,
-                nullptr, acl, nullptr) == ERROR_SUCCESS);
-}
-
-// Shuts the test's own account out of `p`: owner and sole DACL entry are kOutsider. The owner goes
-// FIRST, while the old DACL still grants READ_CONTROL for set_owner's read-back, then the DACL,
-// while the old DACL still grants WRITE_DAC. False when SeRestorePrivilege is not held. Declare a
-// ShutOutGuard so the temp directory can be removed afterwards.
+// Shuts the test's own account out of `p`: owner and sole DACL entry are kOutsider, so the test's
+// account, SYSTEM and the Administrators group have NO entry at all, not even SYNCHRONIZE. The
+// owner goes FIRST, while the old DACL still grants READ_CONTROL for set_owner's read-back, then
+// the DACL, while the old DACL still grants WRITE_DAC. False when SeRestorePrivilege is not held.
+// Declare a ShutOutGuard so the temp directory can be removed afterwards.
 [[nodiscard]] inline bool shut_out(const fs::path& p) {
     if (!set_foreign_owner(p, kOutsider))
         return false;
-    shut_out_dacl(p);
+    set_only_dacl(p, FILE_ALL_ACCESS, {kOutsider});
     return true;
 }
 
@@ -314,28 +301,14 @@ inline void shut_out_dacl(const fs::path& p) {
         yuzu::win::PrivilegeScope restore{L"SeRestorePrivilege"};
         if (!restore.ok())
             return false;
-        HANDLE token = nullptr;
-        if (!::OpenProcessToken(::GetCurrentProcess(), TOKEN_QUERY, &token))
+        const std::string user_text = token_user_sid(); // a failing REQUIRE throws: caught below
+        PSID user = nullptr;
+        if (!::ConvertStringSidToSidW(yuzu::win::to_wide(user_text).c_str(), &user))
             return false;
-        DWORD len = 0;
-        ::GetTokenInformation(token, TokenUser, nullptr, 0, &len);
-        std::vector<BYTE> buf(len);
-        const BOOL got = len != 0 && ::GetTokenInformation(token, TokenUser, buf.data(), len, &len);
-        ::CloseHandle(token);
-        if (!got)
+        const LocalPtr user_guard{user, ::LocalFree};
+        const LocalPtr acl = grant_only_acl(FILE_ALL_ACCESS, {user_text});
+        if (!acl)
             return false;
-        PSID user = reinterpret_cast<TOKEN_USER*>(buf.data())->User.Sid;
-        EXPLICIT_ACCESS_W ea{};
-        ea.grfAccessPermissions = FILE_ALL_ACCESS;
-        ea.grfAccessMode = GRANT_ACCESS;
-        ea.grfInheritance = NO_INHERITANCE;
-        ea.Trustee.TrusteeForm = TRUSTEE_IS_SID;
-        ea.Trustee.TrusteeType = TRUSTEE_IS_UNKNOWN;
-        ea.Trustee.ptstrName = reinterpret_cast<LPWSTR>(user);
-        PACL acl = nullptr;
-        if (::SetEntriesInAclW(1, &ea, nullptr, &acl) != ERROR_SUCCESS)
-            return false;
-        const LocalPtr acl_guard{acl, ::LocalFree};
         const HANDLE raw = ::CreateFileW(
             p.c_str(), READ_CONTROL | WRITE_OWNER | WRITE_DAC,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
@@ -345,7 +318,8 @@ inline void shut_out_dacl(const fs::path& p) {
         const bool ok = ::SetSecurityInfo(raw, SE_FILE_OBJECT,
                                           OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION |
                                               PROTECTED_DACL_SECURITY_INFORMATION,
-                                          user, nullptr, acl, nullptr) == ERROR_SUCCESS;
+                                          user, nullptr, static_cast<PACL>(acl.get()),
+                                          nullptr) == ERROR_SUCCESS;
         ::CloseHandle(raw);
         return ok;
     } catch (...) {

@@ -14,8 +14,8 @@
 ///  - It never reads the main file: status, one move, nothing else. The caller supplies HOW files
 ///    are moved and removed (`ops`): on Windows a rename and a delete that also work on a file the
 ///    account has no entry on (kv_store.cpp).
-///  - `dest` nullopt means the file was NOT moved and the caller must refuse the open; the notes say
-///    why. The file just moved is never pruned.
+///  - `dest` nullopt means the file was NOT moved and the caller must refuse the open; the notes
+///    say why. The file just moved is never pruned.
 ///  - Crash semantics: the main file moves by ONE rename, so a crash leaves it under exactly one
 ///    name, the live one or the aside one. A crash after it moved and before its sidecars did
 ///    leaves sidecars at the live names (kv_store.cpp states what the next open does with them).

@@ -5,9 +5,9 @@
 /// command-dedup store (a corrupt `command_dedup.db`), the Echo store (a corrupt `echo.db`), the
 /// legacy-adoption step (a planted `echo.db`) and the agent's KvStore on Windows (a `kv_store.db`
 /// that is not the agent's own, suffix `.planted-`, with its sidecars; its main file is moved by
-/// one rename through `FsOps::claim`, so it is never under two names). Header-only, no sqlite dependency, no logging
-/// and no windows.h (agents/shared convention): every function RETURNS notes and the caller logs
-/// them.
+/// one rename through `FsOps::claim`, so it is never under two names). Header-only, no sqlite
+/// dependency, no logging and no windows.h (agents/shared convention): every function RETURNS
+/// notes and the caller logs them.
 ///
 /// GUARANTEE: nothing here ever overwrites an existing file at a quarantine name. A name is
 /// CLAIMED with a hard link (`create_hard_link` fails with EEXIST when the name is taken, where a
@@ -166,9 +166,9 @@ inline bool is_regular_file_no_follow(const std::filesystem::path& p) noexcept {
 }
 
 /// Seam for the filesystem steps. An empty member means the real `std::filesystem` call. Tests set
-/// members to provoke failures; production sets none EXCEPT KvStore on Windows (kv_store.cpp), which
-/// sets `claim`, `move` and `remove` so a file the account has no entry on can still be moved and
-/// removed.
+/// members to provoke failures; production sets none EXCEPT KvStore on Windows (kv_store.cpp),
+/// which sets `claim`, `move` and `remove` so a file the account has no entry on can still be moved
+/// and removed.
 struct FsOps {
     /// Claim `to` as a new name for `from` (default: `std::filesystem::create_hard_link`).
     std::function<void(const std::filesystem::path& from, const std::filesystem::path& to,
@@ -178,8 +178,9 @@ struct FsOps {
     std::function<void(const std::filesystem::path& from, const std::filesystem::path& to,
                        std::error_code&)>
         move;
-    /// Drop a name: the original after a claim, or the claim itself when it is given back, or a live
-    /// sidecar that is empty, cannot be examined or was copied (default: `std::filesystem::remove`).
+    /// Drop a name: the original after a claim, or the claim itself when it is given back, or a
+    /// live sidecar that is empty, cannot be examined or was copied (default:
+    /// `std::filesystem::remove`).
     std::function<void(const std::filesystem::path& name, std::error_code&)> remove;
     /// Copy a sidecar when it could not be moved. Default on POSIX: a copy by descriptor (the source
     /// opened `O_NOFOLLOW`, the bytes written at mode 0600 to a temporary beside the destination,
@@ -579,10 +580,10 @@ claim_quarantine_name(const std::filesystem::path& file, std::int64_t epoch_seco
 /// read-only attribute; a rename keeps the source's DACL), so a copied sidecar is as readable as
 /// the directory's inherited ACL makes it. A caller that protects its database with its own DACL
 /// re-applies it to the quarantine set itself, as the Echo and KvStore callers do
-/// (win_owner_only_db_dacl.hpp, secure_quarantined_sidecars); this header does not. A sidecar that is a link is never copied
-/// (its target is not the evidence): it is removed and its content not kept, like a failed
-/// copy. `judged` is the main file's identity the caller read at the name right after it opened
-/// the file (BINDING above); nullopt reads it here.
+/// (win_owner_only_db_dacl.hpp, secure_quarantined_sidecars); this header does not. A sidecar that
+/// is a link is never copied (its target is not the evidence): it is removed and its content not
+/// kept, like a failed copy. `judged` is the main file's identity the caller read at the name right
+/// after it opened the file (BINDING above); nullopt reads it here.
 [[nodiscard]] inline QuarantineResult
 quarantine_corrupt_db(const std::filesystem::path& path, std::int64_t epoch_seconds,
                       const FsOps& ops = {},
@@ -777,8 +778,8 @@ inline bool parse_digits(std::string_view s, long long& out) {
 }
 
 /// `<stem><epoch>[-<n>]` with an optional -wal/-shm/-journal suffix -> (epoch, n); `stem` is
-/// `<db filename><suffix>` (`.corrupt-` or `.planted-`). Digits only: no sign, no '+', no whitespace, no overflow. Leading
-/// zeros are accepted and fold into the canonical key.
+/// `<db filename><suffix>` (`.corrupt-` or `.planted-`). Digits only: no sign, no '+', no
+/// whitespace, no overflow. Leading zeros are accepted and fold into the canonical key.
 inline std::optional<std::pair<long long, long long>> parse_quarantine_name(std::string_view stem,
                                                                            std::string_view name) {
     if (!name.starts_with(stem))

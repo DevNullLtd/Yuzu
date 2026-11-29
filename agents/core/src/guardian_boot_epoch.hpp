@@ -108,11 +108,11 @@
 //     directory no longer implies rewriting an existing kv_store.db; such a principal can still
 //     plant a kv_store.db before the agent first creates one, which the agent moves aside unread
 //     and replaces with an empty store; who can open the lock file still depends on the
-//     directory's ACL (not measured). Accepted: the result is an unordered agent, not a wrong verdict. Its events
-//     carry no pair, so the server decides them as unpaired events: held (refused, the row
-//     flagged) against a paired verdict while the agent's pair clock is fresh, applied by
-//     arrival and flagged once it is stale, and ordered by the census ordering key over a row
-//     that holds no pair.
+//     directory's ACL (not measured). Accepted: the result is an unordered agent, not a wrong
+//     verdict. Its events carry no pair, so the server decides them as unpaired events: held
+//     (refused, the row flagged) against a paired verdict while the agent's pair clock is fresh,
+//     applied by arrival and flagged once it is stale, and ordered by the census ordering key
+//     over a row that holds no pair.
 //   * the lock guards the epoch claim only, not the rest of the data directory (the identity
 //     and command-dedup stores have never been exclusive).
 //   * there is no in-process recovery: a process that lost the lock stays at epoch 0 until it

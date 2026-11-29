@@ -55,7 +55,7 @@
 #include <aclapi.h> // SetSecurityInfo, GetSecurityInfo
 #include <sddl.h>   // the SDDL -> security descriptor conversion, ConvertSidToStringSidW
 #include <win_str.hpp>
-#include <win_owner_only_db_dacl.hpp> // the DACL builder and file-securing pass, shared with KvStore
+#include <win_owner_only_db_dacl.hpp> // DACL builder and file-securing pass, shared with KvStore
 #endif
 
 namespace yuzu::echo {

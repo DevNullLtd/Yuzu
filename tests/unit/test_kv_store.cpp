@@ -1667,7 +1667,8 @@ TEST_CASE("KvStore quarantine: only the newest kKeepRefused aside stores are kep
     CHECK(c.removes == 4);         // every prune removal went through the remove op
 }
 
-TEST_CASE("KvStore quarantine: look-alike names are left alone and a taken name is never overwritten",
+TEST_CASE("KvStore quarantine: look-alike names are left alone and a taken name is never "
+          "overwritten",
           "[kv_store][quarantine]") {
     yuzu::test::TempDir dir{"yuzu_test_kvq_"};
     fs::create_directories(dir.path);
@@ -1915,7 +1916,7 @@ TEST_CASE("KvStore (Windows): a foreign-owned kv_store.db is moved aside and a f
     const fs::path aside = d.dir.path / asides[0];
     CHECK(read_file(aside) == before);                 // moved unread
     CHECK(owner_sid(aside) == kUsers);                 // its owner is unchanged
-    const DaclFacts facts_after = dacl_facts(aside);   // and so is its DACL: no more, no less exposed
+    const DaclFacts facts_after = dacl_facts(aside);   // and so is its DACL: same exposure
     CHECK(facts_after.dacl_protected == facts_before.dacl_protected);
     CHECK(facts_after.allows(kUsers) == facts_before.allows(kUsers));
     CHECK(facts_after.allowed == facts_before.allowed);
@@ -2123,11 +2124,11 @@ TEST_CASE("KvStore (Windows): without the right to delete in the directory the o
     // DELETE-only open answers access denied (no backup intent), and so does DeleteFileW, which
     // opens with backup intent: this also proves the privilege is off while agent code runs.
     {
-        NTSTATUS status = 0;
-        const auto native = yuzu::win::open_file_for_delete_no_reparse(scratch.wstring(), &status);
-        INFO("NTSTATUS=" << std::hex << static_cast<unsigned long>(status));
+        const auto native = yuzu::win::open_file_for_delete_no_reparse(scratch.wstring());
+        const auto status = static_cast<unsigned long>(native.nt_status);
+        INFO("NTSTATUS=" << std::hex << status);
         REQUIRE(native.status != yuzu::win::NoReparseOpen::ok);
-        REQUIRE(static_cast<unsigned long>(status) == 0xC0000022UL); // STATUS_ACCESS_DENIED
+        REQUIRE(status == 0xC0000022UL); // STATUS_ACCESS_DENIED
         const BOOL deleted = ::DeleteFileW(scratch.c_str());
         const DWORD delete_error = ::GetLastError(); // before any assertion machinery runs
         REQUIRE_FALSE(deleted);
@@ -2144,7 +2145,68 @@ TEST_CASE("KvStore (Windows): without the right to delete in the directory the o
     CHECK(listed_size(d.db) == size); // still at its name, the same size
 }
 
-TEST_CASE("KvStore (Windows): a file held open is not moved, nothing is claimed and nothing is lost",
+TEST_CASE("KvStore (Windows): a planted sidecar that cannot be removed stops the open before an "
+          "access-denied main file is moved",
+          "[kv_store][hardening]") {
+    KvAclDir d;
+    ShutOutGuard guard{d.dir.path};
+    create_store(d.db);
+    const auto size = listed_size(d.db);
+    REQUIRE(size.has_value());
+    const fs::path wal = d.file("-wal");
+    {
+        std::ofstream out(wal, std::ios::binary);
+        out << std::string(16, 'w');
+    }
+    if (!shut_out(d.db))
+        SKIP("SeRestorePrivilege unavailable");
+    require_shut_out(d.db);
+    // Premise: the directory still grants the delete, so the main file WOULD move; only the
+    // sidecar refusal keeps it at its name. (The handle is closed at once.)
+    REQUIRE(yuzu::win::open_file_for_delete_no_reparse(d.db.wstring()).status ==
+            yuzu::win::NoReparseOpen::ok);
+    REQUIRE(set_foreign_owner(wal, kOutsider)); // its DACL still lets the test read it
+    {
+        // Held open without FILE_SHARE_DELETE: the planted -wal cannot be removed (error 32).
+        const HANDLE holder =
+            ::CreateFileW(wal.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                          OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        REQUIRE(holder != INVALID_HANDLE_VALUE);
+        struct Closer {
+            HANDLE h;
+            ~Closer() { ::CloseHandle(h); }
+        } closer{holder};
+
+        auto refused = KvStore::open(d.db);
+        REQUIRE_FALSE(refused.has_value());
+        const std::string& error = refused.error().message;
+        CHECK(contains(error, "kv_store.db-wal"));
+        CHECK(contains(error, "could not be removed (error 32)"));
+        CHECK(aside_main_names(d.dir.path).empty());
+        CHECK(listed_size(d.db) == size); // still at its name, the same size
+    }
+}
+
+TEST_CASE("KvStore (Windows): a directory at the kv_store.db name is never treated as a store to "
+          "move aside",
+          "[kv_store][hardening]") {
+    KvAclDir d;
+    fs::create_directory(d.db);
+    // Premise: an open of a directory without backup semantics answers access denied, so the shared
+    // pass reports it like a shut-out file.
+    REQUIRE(open_error(d.db, READ_CONTROL) == ERROR_ACCESS_DENIED);
+
+    auto refused = KvStore::open(d.db); // SQLite refuses it, as before
+    REQUIRE_FALSE(refused.has_value());
+    const std::string& error = refused.error().message;
+    CHECK_FALSE(contains(error, "denies the agent account all access"));
+    CHECK_FALSE(contains(error, "cannot be moved aside"));
+    CHECK(aside_main_names(d.dir.path).empty());
+    CHECK(fs::is_directory(d.db));
+}
+
+TEST_CASE("KvStore (Windows): a file held open is not moved, nothing is claimed and nothing is "
+          "lost",
           "[kv_store][hardening]") {
     KvAclDir d;
     if (!volume_has_hard_links(d.dir.path))
@@ -2212,12 +2274,11 @@ TEST_CASE("KvStore (Windows): a read-only kv_store.db that is not ours never lea
     if (succeeded) {
         REQUIRE(asides.size() == 1); // exactly one aside name
         CHECK(read_file(alias) == before);
-        // Expected: the primitive's 'secure' step cleared the read-only attribute of the aside file.
+        // Measured on a Windows host: the primitive's 'secure' step clears the read-only
+        // attribute of the aside file.
         const DWORD attrs = ::GetFileAttributesW((d.dir.path / asides[0]).c_str());
-        const bool still_read_only = attrs != INVALID_FILE_ATTRIBUTES &&
-                                     (attrs & FILE_ATTRIBUTE_READONLY) != 0;
-        CAPTURE(still_read_only);
-        SUCCEED("the read-only attribute of the aside file is recorded above (run with -s)");
+        REQUIRE(attrs != INVALID_FILE_ATTRIBUTES);
+        CHECK((attrs & FILE_ATTRIBUTE_READONLY) == 0);
     } else {
         CHECK(asides.empty());
         CHECK(read_file(d.db) == before); // refused: kv_store.db keeps its bytes

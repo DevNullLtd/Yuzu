@@ -229,8 +229,15 @@ yuzu::win::SecuredDbFiles secure_kv_db_files(const std::filesystem::path& db,
     return secured;
 }
 
-// Move `from` to `to` in ONE rename that never replaces: ERROR_SUCCESS, or the Win32 error
-// (ERROR_ALREADY_EXISTS when `to` is taken). The file is never read, and nothing is left behind
+// A Win32 error as the error_code the quarantine primitive reads: a taken name is file_exists.
+std::error_code win_error_code(DWORD rc) {
+    if (rc == ERROR_ALREADY_EXISTS || rc == ERROR_FILE_EXISTS)
+        return std::make_error_code(std::errc::file_exists);
+    return std::error_code(static_cast<int>(rc), std::system_category());
+}
+
+// Move `from` to `to` in ONE rename that never replaces: no error, or the Win32 error
+// (errc::file_exists when `to` is taken). The file is never read, and nothing is left behind
 // when it fails: there is no second name at any point. A holder without delete sharing refuses the
 // DELETE open (32), and while this handle is open no such holder can arrive.
 // The file is opened for DELETE with CreateFileW. Only when that answers access denied (the account
@@ -239,7 +246,8 @@ yuzu::win::SecuredDbFiles secure_kv_db_files(const std::filesystem::path& db,
 // (open_file_for_delete_no_reparse). Measured on a Windows host before this was written: an
 // ordinary open or rename of such a file answers error 5, while that native open succeeds and the
 // rename through its handle works. The rename keeps the file's owner and access control list.
-DWORD rename_no_replace(const std::filesystem::path& from, const std::filesystem::path& to) {
+std::error_code rename_no_replace(const std::filesystem::path& from,
+                                  const std::filesystem::path& to) {
     // Both names absolute: the native open takes a drive-letter path, FILE_RENAME_INFO a full one.
     std::error_code aec;
     std::filesystem::path src = std::filesystem::absolute(from, aec);
@@ -257,10 +265,10 @@ DWORD rename_no_replace(const std::filesystem::path& from, const std::filesystem
     yuzu::win::NoReparseHandle file{raw};    // owned from this statement on
     if (raw == INVALID_HANDLE_VALUE) {
         if (open_err != ERROR_ACCESS_DENIED)
-            return open_err; // a sharing violation (32) or any other error: no second attempt
+            return win_error_code(open_err); // a sharing violation (32) or other: no second try
         auto native = yuzu::win::open_file_for_delete_no_reparse(src.native());
         if (native.status != yuzu::win::NoReparseOpen::ok)
-            return ERROR_ACCESS_DENIED;
+            return win_error_code(ERROR_ACCESS_DENIED);
         file = std::move(native.file);
     }
 
@@ -277,14 +285,8 @@ DWORD rename_no_replace(const std::filesystem::path& from, const std::filesystem
     std::memcpy(info->FileName, target.data(), name_bytes);
     if (!::SetFileInformationByHandle(file.get(), FileRenameInfo, info,
                                       static_cast<DWORD>(buf.size())))
-        return ::GetLastError();
-    return ERROR_SUCCESS;
-}
-
-std::error_code win_error_code(DWORD rc) {
-    if (rc == ERROR_ALREADY_EXISTS || rc == ERROR_FILE_EXISTS)
-        return std::make_error_code(std::errc::file_exists);
-    return std::error_code(static_cast<int>(rc), std::system_category());
+        return win_error_code(::GetLastError());
+    return {};
 }
 
 // What the quarantine primitive is handed on Windows: the main file and a non-empty sidecar move by
@@ -295,13 +297,12 @@ yuzu::shared::sqlite_quarantine::FsOps kv_move_ops() {
     yuzu::shared::sqlite_quarantine::FsOps ops;
     const auto rename = [](const std::filesystem::path& from, const std::filesystem::path& to,
                            std::error_code& ec) {
-        const DWORD rc = rename_no_replace(from, to);
-        ec = rc == ERROR_SUCCESS ? std::error_code{} : win_error_code(rc);
+        ec = rename_no_replace(from, to);
     };
     ops.claim = rename;
     ops.move = rename;
     ops.remove = [](const std::filesystem::path& name, std::error_code& ec) {
-        const DWORD rc = yuzu::win::detail::delete_planted_file(name);
+        const DWORD rc = yuzu::win::delete_planted_file(name);
         // std::filesystem::remove treats an absent file as no error; so does this.
         const bool gone = rc == ERROR_SUCCESS || rc == ERROR_FILE_NOT_FOUND ||
                           rc == ERROR_PATH_NOT_FOUND;
@@ -325,7 +326,8 @@ struct KvSecured {
 //    answered access denied (main_access_denied) while a regular file is at the name, examined
 //    without following a link. A sharing violation, a busy database, a failed owner read, a link,
 //    a directory or any SQLite result never moves a file.
-//  - The move then must succeed; otherwise the open fails with nothing moved or deleted.
+//  - The move then must succeed; otherwise the open fails with kv_store.db still at its name,
+//    unmoved and undeleted (a planted sidecar may already have been replaced).
 //  - Between the move and the second pass the kv_store.db name is free; a file another account
 //    creates there in that window is refused by the second pass (never a second move), so the open
 //    fails for this start and the next start moves that file aside.

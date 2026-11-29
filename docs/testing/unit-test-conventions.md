@@ -42,9 +42,11 @@ For route-handler tests, `TestRouteSink` (`tests/unit/server/test_route_sink.hpp
 
 For server tests that need a live `ExecutionTracker` in `AgentServiceImpl`, use the `TrackerScope` RAII helper in `tests/unit/server/test_tracker_scope.hpp` (`test_agent_service_impl.cpp` and `test_plugin_result_audit.cpp` both use it) — takes a `pg::PgPool&` (ADR-0065; PG-backed, not `:memory:` SQLite) and optionally an `ExecutionEventBus*` to attach, calls `set_execution_tracker`, offers `make_exec()` for a running execution row, and nulls the borrowed pointer before the tracker destructs (the production shutdown contract, documented on `AgentServiceImpl::set_execution_tracker`). It lives in its own server-only header rather than `test_helpers.hpp`, which is also built into the agent tests and cannot include server types.
 
-## Exception-safe test cleanup — `ScopeExit`
+## Windows ACL helpers — `win_acl_test_helpers.hpp`
 
 `tests/unit/win_acl_test_helpers.hpp` (Windows-only body, namespace `yuzu::test::win_acl`; shared by `test_echo_store.cpp` and `test_kv_store.cpp`) holds the Windows ACL helpers: read a file's DACL and owner, seed an inheritable `BUILTIN\Users` ACE on a directory, and hand a file to another owner, shut the test's account out of it and give it back. Use `set_foreign_owner` / `shut_out` / `hand_back` (they hold `SeRestorePrivilege` only for the call) in new cases, never `enable_restore_privilege`, which leaves it on for the rest of the process; declare a `ShutOutGuard` after the directory fixture so a shut-out file can be removed.
+
+## Exception-safe test cleanup — `ScopeExit`
 
 `yuzu::test::ScopeExit` (`tests/unit/test_helpers.hpp`) is a generic RAII cleanup
 that runs on ANY scope exit, including a failing `REQUIRE` or an exception from
