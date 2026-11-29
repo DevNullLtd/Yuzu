@@ -2703,12 +2703,12 @@ label still fails loud.
 cannot write `HKLM`) fails instead. The flag is honoured by `test_registry_win_internals.cpp` and, for the Spark
 Registry `[7877]` cases (the HKCR pair, the link case, the deny-ACE cases, the deep-name case, the log-capture cases and the
 root-key case), by `test_spark_mechanism.cpp` through its `skip_or_fail_registry` helper; a leg whose token cannot write
-`HKLM\SOFTWARE\Classes`, create a registry link or set a DACL therefore FAILS those cases rather than skipping them. The one exception is the Echo bam live case (#6898): a runner account can be refused
+`HKLM\SOFTWARE\Classes`, create a registry link or set a DACL therefore FAILS those cases rather than skipping them. There are three exceptions. The first is the Echo bam live case (#6898): a runner account can be refused
 (error 5) creating its scratch keys under `HKLM\SYSTEM\CurrentControlSet\Services\bam` (measured on one test host as an elevated non-SYSTEM
 user: a key directly under `bam` was allowed, `bam\State\UserSettings` was refused; LOCAL SYSTEM could write both on that host; the Windows CI leg's own account is not LOCAL SYSTEM and was refused at `bam\State\UserSettings` in CI run 43294719354, #7637), and then
 the case SKIPs even with the flag set. The exclusion is proven live only where the account may write (e.g. a LOCAL SYSTEM
 host), so while the Windows runner's account stays refused CI does not run it (#7637; the missing test of the skip
-decision is #7638). Any other failure of that case still fails the job, including a refusal to open `bam\State` for reading, which has not been measured (#7637). The job-level
+decision is #7638). Any other failure of that case still fails the job, including a refusal to open `bam\State` for reading, which has not been measured (#7637). The other two are deliberate bare SKIPs in the Spark Registry `[7877]` cases (`test_spark_mechanism.cpp`, header of the `[7877]` helpers): `skip_hkcr_case_under_local_system` (a LocalSystem token has no per-user class view) and `skip_unless_root_serial_host`, which skips cases N15 and N15m unless `YUZU_REGISTRY_ROOT_SERIAL=1` is set. No workflow sets that variable (it is a property of a host that runs one job at a time), so N15 and N15m never run in CI: the exact-count proof of the predefined-root guards is rig-only, and CI covers the guards through N15c (a bounded count) and `tests/test_registry_root_guard_lexical.py`. The job-level
 `YUZU_TEST_REGISTRY_SCOPE` (`<run id>-<attempt>-<build type>`) puts every scratch key under
 `YuzuTest-<scope>-`, so two test phases sharing a box through the 2-slot gate judge only their own keys. The script
 scans only the direct children named `YuzuTest-*` of `HKLM\SOFTWARE`, its `Wow6432Node`, `HKCU\Software` and (for the
@@ -3859,7 +3859,8 @@ triggers. A `priority:` on `gateway eunit` is a separate, later axis (Push 2b be
 - Per-entry times: `gh run view --repo DevNullLtd/Yuzu --job <id> --log`, then
   take the lines matching `[0-9]+/[0-9]+ .* - yuzu:` up to the first `Ok:` line
   (that is the first invocation, 105 entries when this was measured, before agent shard D
-  (#8852) added one; the second prints `N/8`).
+  (#8852) and the Registry guard lexical gate (#7877 R2, suite `agent`) added two; the second
+  prints `N/8`).
   Do not filter by step name (some logs show `UNKNOWN STEP`). The time is the
   last column, except on SKIP lines, which end in `exit status 77`. The counts are
   the `Ok:`, `Fail:` and `Skipped:` lines: Ok 100, Fail 0, Skipped 5 for the first
@@ -3893,7 +3894,7 @@ mean of its two np=2 times (shorter entries have no stable ratio); (c) no entry
 reaches 80% of its own meson timeout (480 s for `gateway eunit` and `gateway ct`,
 240 s for the harness, 192 s for agent shards A, B and D, 192 s for shard C before #7135
 and 384 s now, 72 s for echo before #7135 and 144 s now); and the entry
-count (105 when this rule was written; agent shard D, #8852, adds one to the first invocation, so
+count (105 when this rule was written; agent shard D, #8852, and the Registry guard lexical gate, #7877 R2, add two to the first invocation, so
 compare with a contemporaneous baseline, not the literal) and skip count (5) are unchanged. Revert at once on any of: a spark or
 guardian case failing (a `spin_until` that never resolves, an
 `ArmOutcomeKind`/`ReceiptStatus` mismatch), even if a manual re-run is green
@@ -5168,9 +5169,9 @@ directly for a targeted run (`build-*/tests/yuzu_agent_tests '[tag]'`, see
 the 2026-10-04 re-balance; A's did not; D did not exist yet).
 Shard D (#8852) is the dedicated `[7877]` shard: the Spark Registry verification cases
 (#7877 items 31 to 33: rename-plus-recreate, the undecided-check strike gate and the
-walk-level cases), 81 of them at the R2 c4 rig run, mostly Windows-only but compiled on every
+walk-level cases), 82 of them at the final-tip rig run, mostly Windows-only but compiled on every
 platform, so D is non-empty on Linux and macOS and the checker's `matched ZERO cases` guard
-holds there. They took 91 s of case time on the Windows rig, 38% of D's 240 s, against 189 s
+holds there. They took about 98 s of case time on the Windows rig, 41% of D's 240 s, against 189 s
 for shard A with them in (140 s standalone before R2's cases; 80% of A's limit, past
 `flake-retry.py`'s 192 s mark in one of five standalone samples). With `[7877]` out, A is
 about 98 s over 987 cases. All figures are one rig, standalone or 3-wide, author-reported, not a CI

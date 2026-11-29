@@ -1233,7 +1233,7 @@ endif
 # and B drops back. The measured figures are not kept here because they rot: they are in the
 # message of commit 689215c1bd and in docs/spark-flip-gate.md (R1 final rig run).
 #
-# RE-BALANCE 2026-11-29 (#7877 item 32/33, R2; #8852): [7877] now has 81 cases and A grew from about
+# RE-BALANCE 2026-11-29 (#7877 item 32/33, R2; #8852): [7877] now has 82 cases and A grew from about
 # 140s to about 190s standalone on the Windows rig (80% of its 240s limit), so [7877] moved out of A into a DEDICATED shard D
 # (agent_shard_d_tags). The record is in the message of the commit that added D. Every other shard
 # carries ~[7877], so a case tagged [7877] runs in D only, even when it also carries an A or B tag
@@ -1323,8 +1323,8 @@ agent_shard_specs = {
 agent_shard_deps = [reserved_name_fixture_plugin, invalid_name_fixture_plugin, retired_name_fixture_plugin, abi3_fixture_plugin, abi4_declared_fixture_plugin, firewall_plugin_lib]
 # Per-shard meson timeouts. Only shard C is raised (#7135); A, B and D keep the old single
 # entry's 240s, because only C was measured to need more. D's 240s is sized against its
-# measured case time, about 91s for the 81 [7877] cases on the Windows rig: 38% of 240s, under
-# the 50% budget rule, and about 2.6x headroom, in line with A's 240s over its ~98s once [7877]
+# measured case time, about 98s for the 82 [7877] cases on the Windows rig: 41% of 240s, under
+# the 50% budget rule, and about 2.4x headroom, in line with A's 240s over its ~98s once [7877]
 # is out. The figure and its source are in the commit message that added D, because it rots.
 #
 # SHARD C's 480s IS A DELIBERATE, TEMPORARY EXCEPTION to docs/testing/unit-test-conventions.md
@@ -1432,7 +1432,7 @@ if get_option('b_sanitize') != 'none'
   # WITHIN one job between these sibling entries. The agent shards (#5073) are NOT given
   # this barrier: they are concurrent with each other by design, and this flag only keeps
   # THIS entry from overlapping them. The barrier's cost on windows-asan is the drain of
-  # the three shards under instrumentation, which was not measured; it must NOT apply on
+  # the four shards under instrumentation, which was not measured; it must NOT apply on
   # Linux's unfiltered `meson test` (sanitize-asan/tsan):
   # forcing a full drain-then-run-alone there adds real critical-path time to legs
   # already sized close to their timeout-minutes budget.
