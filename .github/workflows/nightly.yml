@@ -907,18 +907,23 @@ jobs:
           # --gcov-ignore-parse-errors=negative_hits.warn: tests/unit/test_metrics_perf.cpp
           # runs hot concurrent writer loops that cause gcov's branch counters to race into
           # negative values. gcovr's own error message suggests this flag.
+          # suspicious_hits: gcov can report an implausibly large count on a hot inline helper
+          # (agents/shared/sha256.hpp rotr, GCC bug 68080), and gcovr then exits 64 and writes no
+          # report (dispatch 46208956312). gcovr appends repeated --gcov-ignore-parse-errors values.
           # No --branches: gcovr 8.7 removed it (unrecognized argument; the XML and HTML
           # reports carry branch data without it), as scripts/test/coverage-gate.sh notes.
           gcovr --root . \
             --filter 'server/' --filter 'agents/' --filter 'sdk/' --filter 'tests/' \
             --exclude '.*\.pb\.(h|cc)$' \
             --gcov-ignore-parse-errors=negative_hits.warn \
+            --gcov-ignore-parse-errors=suspicious_hits.warn_once_per_file \
             --xml -o build-linux-coverage/coverage.xml
           mkdir -p build-linux-coverage/coverage-html
           gcovr --root . \
             --filter 'server/' --filter 'agents/' --filter 'sdk/' --filter 'tests/' \
             --exclude '.*\.pb\.(h|cc)$' \
             --gcov-ignore-parse-errors=negative_hits.warn \
+            --gcov-ignore-parse-errors=suspicious_hits.warn_once_per_file \
             --html --html-details -o build-linux-coverage/coverage-html/index.html
 
       - name: Upload coverage to Codecov
