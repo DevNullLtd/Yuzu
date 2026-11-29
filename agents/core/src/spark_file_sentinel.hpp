@@ -750,8 +750,8 @@ public:
 
     /// Every member (an overflow, a dead read, a record that could not be attributed).
     template <class Fn> std::size_t for_each(Fn&& fn) const noexcept {
-        for (const auto& [leaf, entries] : by_leaf_)
-            for (const Entry& e : entries)
+        for (const auto& bucket : by_leaf_)
+            for (const Entry& e : bucket.second)
                 fn(e.kind, View(e.map_key));
         return count_;
     }
