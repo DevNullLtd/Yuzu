@@ -7,6 +7,10 @@
 //     ONE volume device handle per call, opened with the one read right this file names and never
 //     read from; the names read sends FSCTL_GET_NTFS_VOLUME_DATA (it needs no access right) to its
 //     root-directory handle, for the volume's serial;
+//   - each control code is sent by one DeviceIoControl( call that names it (four call sites; no code
+//     held in a variable or spelled as a number), no NtFsControlFile, NtDeviceIoControlFile or Zw*
+//     form is spelled, and ntdll supplies this file exactly NtQueryInformationFile and
+//     RtlNtStatusToDosError, each by a string literal;
 //   - exactly two path opens: that volume device and the volume root directory (the by-id hint);
 //   - every by-id open asks for the attribute-read right and nothing else, and opens a reparse
 //     point as itself (never follows it); no write, delete or data-read call or right is spelled.
@@ -499,6 +503,8 @@ FileNames read_file_names_by_id(std::string_view volume, const std::vector<NtfsF
                                 std::chrono::milliseconds deadline) {
     if (auto refusal = names_refusal(volume, ids))
         return std::move(*refusal);
+    // Read here, before the driver and its slot wait, so the names budget counts that wait
+    // (ADR-3008 D2). The lexical gate pins this statement's place and its hand-off to the worker.
     const auto started = std::chrono::steady_clock::now();
     return detail::run_bounded_read<FileNames>(
         g_names_slot, deadline, "ntfs_file_names",

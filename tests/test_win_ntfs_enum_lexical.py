@@ -8,6 +8,17 @@ stripped (the comment scanner the sibling gates use):
 
   - the set of FSCTL_ and IOCTL_ names is exactly FSCTL_GET_NTFS_VOLUME_DATA,
     FSCTL_QUERY_USN_JOURNAL, IOCTL_STORAGE_QUERY_PROPERTY and FSCTL_ENUM_USN_DATA;
+  - the only way a control code leaves the file is DeviceIoControl, at exactly four call sites whose
+    second argument is those four names, each once: a fifth call, a duplicate, a code held in a
+    variable or spelled as a number (the site's second argument is then not a name) and a
+    DeviceIoControl named without a call all fail the site pin;
+  - none of NtFsControlFile, NtDeviceIoControlFile, ZwFsControlFile or ZwDeviceIoControlFile, which
+    reach the same codes without DeviceIoControl (a name in a string literal counts, so a lookup
+    by name is refused too);
+  - every GetProcAddress takes a string literal, and the names are exactly NtQueryInformationFile
+    and RtlNtStatusToDosError: ntdll hands this file nothing else;
+  - read_file_names_by_id reads the clock as the statement right before the driver call and hands
+    the value to read_names_raw, so the names budget counts the slot wait (ADR-3008 D2);
   - CreateFileW( occurs exactly twice, once with exactly GENERIC_READ (the volume device: a handle
     that is only ever given control codes) and once with exactly FILE_READ_ATTRIBUTES (the volume
     root directory), and GENERIC_READ is named exactly once;
@@ -28,10 +39,13 @@ What this gate does NOT say: the file enables no privilege, but the by-id opens 
 semantics on the process token, so a file's ACL does not refuse them while SeBackupPrivilege is
 enabled there. Names are not access-controlled by this call.
 
-GREP LIMIT: lexical. A call built at run time, a control code reached by number, a right spelled
-as a numeric mask or an access mask held in a variable is not seen, and a right named in a string
-literal counts. The unit tests of the TU's result types and the real-NTFS cases pin the behaviour.
-`--selftest` plants each violation in memory and requires the gate to name it.
+GREP LIMIT: lexical. A call built at run time, a right spelled as a numeric mask, an access mask
+held in a variable, a function reached by an ordinal or by a module other than the two pinned
+GetProcAddress literals, or a system call made without a named API is not seen, and a name in a
+string literal counts. A control code spelled as a number is seen only at a DeviceIoControl( site,
+where the site pin refuses it. The budget pin sees the statement order of one function, not what
+the worker does with the value. The unit tests of the TU's result types and the real-NTFS cases pin
+the behaviour. `--selftest` plants each violation in memory and requires the gate to name it.
 
 Usage: python3 -I tests/test_win_ntfs_enum_lexical.py [--selftest]
 """
@@ -66,6 +80,20 @@ CODE = re.compile(_ID + r"(?:FSCTL|IOCTL)_[A-Za-z0-9_]+")
 CREATE_FILE = re.compile(_ID + r"CreateFileW\(")
 GENERIC_READ = re.compile(_ID + r"GENERIC_READ" + _END)
 OPEN_BY_ID = re.compile(_ID + r"OpenFileById\(")
+# Every spelling of DeviceIoControl (a call, an address-of, a string), against the call sites that
+# name a code: DeviceIoControl(<handle>,<second argument>,. A site's handle holds no comma.
+DEVICE_IO = re.compile(_ID + r"DeviceIoControl\w*")
+DEVICE_IO_SITE = re.compile(_ID + r"DeviceIoControl\([^,;]*,([^,;]*),")
+# The ntdll names GetProcAddress may be asked for, each a string literal.
+ALLOWED_PROCS = frozenset({"NtQueryInformationFile", "RtlNtStatusToDosError"})
+GET_PROC = re.compile(_ID + r"GetProcAddress\w*")
+GET_PROC_SITE = re.compile(_ID + r'GetProcAddress\([^,;]*,"([A-Za-z0-9_]+)"\)')
+# The names budget: the clock is read as the statement before the driver call, captured by the worker
+# lambda and handed to read_names_raw (the canonical text holds no whitespace around punctuation).
+NAMES_CLOCK = re.compile(
+    _ID + r"started=std::chrono::steady_clock::now\(\);return detail::run_bounded_read<FileNames>\(g_names_slot,"
+    r"[^;{}]*\[[^\]]*" + _ID + r"started" + _END + r"[^\]]*\]\{return read_names_raw\([^;]*"
+    + _ID + r"started" + _END + r"[^;]*\);\}\);")
 # CreateFileW(<path>, <mask>,: the path argument holds a call, so it is matched as anything up to the comma.
 CREATE_FILE_DEVICE = re.compile(_ID + r"CreateFileW\([^,]+,GENERIC_READ,")
 CREATE_FILE_ROOT = re.compile(_ID + r"CreateFileW\([^,]+,FILE_READ_ATTRIBUTES,")
@@ -92,6 +120,8 @@ FORBIDDEN: list[tuple[str, str, str]] = [
      "no other way to read a file's data is spelled"),
     ("other-open", _ID + r"(?:ReOpenFile|CreateFile2|CreateFileA|NtCreateFile|NtOpenFile)" + _END,
      "the three path or id opens are CreateFileW( twice and OpenFileById(: no other open is spelled"),
+    ("native-control", _ID + r"(?:NtFsControlFile|NtDeviceIoControlFile|ZwFsControlFile|ZwDeviceIoControlFile)\w*",
+     "control codes are sent by DeviceIoControl( only: no native control-file form is spelled, by call or by name"),
 ]
 
 
@@ -105,6 +135,16 @@ def problems(raw: str | None) -> list[tuple[str, str]]:
     if codes != ALLOWED_CODES:
         found.append(("control-code", f"{TARGET} spells control codes {sorted(codes)}; exactly "
                       f"{sorted(ALLOWED_CODES)} are allowed{HINT}"))
+    sites = DEVICE_IO_SITE.findall(text)
+    if len(DEVICE_IO.findall(text)) != len(sites) or sorted(sites) != sorted(ALLOWED_CODES):
+        found.append(("device-io-control", f"{TARGET} must spell DeviceIoControl at exactly four call sites whose "
+                      f"second argument is, once each, {sorted(ALLOWED_CODES)}; found second arguments "
+                      f"{sorted(sites)} among {len(DEVICE_IO.findall(text))} occurrence(s){HINT}"))
+    procs = GET_PROC_SITE.findall(text)
+    if len(GET_PROC.findall(text)) != len(procs) or sorted(procs) != sorted(ALLOWED_PROCS):
+        found.append(("get-proc-address", f"{TARGET} may call GetProcAddress only with a string literal, for exactly "
+                      f"{sorted(ALLOWED_PROCS)}; found {sorted(procs)} among {len(GET_PROC.findall(text))} "
+                      f"occurrence(s){HINT}"))
     creates = len(CREATE_FILE.findall(text))
     if creates != 2:
         found.append(("create-file-count", f"{TARGET} holds {creates} CreateFileW( occurrence(s); it must hold "
@@ -131,6 +171,11 @@ def problems(raw: str | None) -> list[tuple[str, str]]:
     if opens and len(OPEN_BY_ID_REPARSE.findall(text)) != opens:
         found.append(("open-by-id-reparse", f"{TARGET} holds an OpenFileById( call without "
                       f"FILE_FLAG_OPEN_REPARSE_POINT: a by-id open must open a link as itself, never follow it{HINT}"))
+    if not NAMES_CLOCK.search(text):
+        found.append(("names-budget-clock", f"{TARGET}: read_file_names_by_id must read std::chrono::steady_clock::now() "
+                      f"as the statement right before detail::run_bounded_read<FileNames>(g_names_slot, ..., capture "
+                      f"`started` in the worker lambda and pass it to read_names_raw; a clock read inside the worker "
+                      f"starts the names budget after the slot wait and the call can then run past its deadline{HINT}"))
     return found
 
 
@@ -164,11 +209,39 @@ def selftest() -> int:
     def planted(snippet: str) -> str:
         return raw + "\nvoid planted() { " + snippet + " }\n"
 
-    expect(ids(planted("DeviceIoControl(h, FSCTL_SET_SPARSE, nullptr, 0, nullptr, 0, &n, nullptr);")) == {"control-code"},
-           "a fifth control code is named")
+    fifth = "DeviceIoControl(h, {}, nullptr, 0, nullptr, 0, &n, nullptr);"
+    expect(ids(planted(fifth.format("FSCTL_SET_SPARSE"))) == {"control-code", "device-io-control"},
+           "a fifth control code is named by the code set and by the site pin")
     expect("control-code" in ids(planted("(void)IOCTL_DISK_GET_DRIVE_GEOMETRY;")), "a fifth ioctl is named")
     expect("control-code" in ids(raw.replace("FSCTL_QUERY_USN_JOURNAL", "FSCTL_ENUM_USN_DATA")),
            "a missing control code is named")
+    # Routes to a fifth control code that the code-name set cannot see: a number, a variable, a
+    # duplicate of an allowed name, the native control-file calls, and a lookup in ntdll.
+    expect(ids(planted(fifth.format("0x00090018"))) == {"device-io-control"}, "a numeric control code is named")
+    expect(ids(planted("const DWORD code = 0x00090018; " + fifth.format("code"))) == {"device-io-control"},
+           "a control code held in a variable is named")
+    expect(ids(planted(fifth.format("FSCTL_QUERY_USN_JOURNAL"))) == {"device-io-control"},
+           "a fifth call that names an allowed code is named")
+    expect(ids(planted("(void)&DeviceIoControl;")) == {"device-io-control"}, "DeviceIoControl named without a call is named")
+    expect(ids(planted('(void)"DeviceIoControl";')) == {"device-io-control"}, "DeviceIoControl in a string is named")
+    for name in ("NtFsControlFile", "NtDeviceIoControlFile", "ZwFsControlFile", "ZwDeviceIoControlFile"):
+        expect(ids(planted(f"{name}(h, 0, 0, 0, &io, 0x00090018, 0, 0, 0, 0);")) == {"native-control"},
+               f"{name} is named")
+        expect(ids(planted(f'(void)"{name}";')) == {"native-control"}, f"{name} in a string is named")
+    site = "::DeviceIoControl(dev.get(), FSCTL_QUERY_USN_JOURNAL, nullptr,"
+    expect(site in raw, "the real journal site must keep the spelling the selftest swaps a number into")
+    swapped = raw.replace(site, "::DeviceIoControl(dev.get(), 0x000900f4, nullptr,") + "\nvoid kept() { (void)FSCTL_QUERY_USN_JOURNAL; }\n"
+    expect(ids(swapped) == {"device-io-control"}, "a number swapped into a real site is named though the code's name is still spelled")
+    proc = 'GetProcAddress(ntdll, {});'
+    expect(ids(planted(proc.format('"NtFsControlFile"'))) == {"get-proc-address", "native-control"},
+           "a lookup of NtFsControlFile is named")
+    expect(ids(planted(proc.format('"NtSetInformationFile"'))) == {"get-proc-address"}, "a third ntdll name is named")
+    expect(ids(planted(proc.format("name.c_str()"))) == {"get-proc-address"}, "a non-literal GetProcAddress name is named")
+    expect(ids(planted(proc.format("MAKEINTRESOURCEA(7)"))) == {"get-proc-address"}, "an ordinal lookup is named")
+    expect(ids(planted(proc.format('"NtQuery" "InformationFile"'))) == {"get-proc-address"}, "a spliced literal is named")
+    expect(ids(planted("(void)&GetProcAddress;")) == {"get-proc-address"}, "GetProcAddress named without a call is named")
+    expect(ids(raw.replace('"RtlNtStatusToDosError"', '"RtlNtStatusToDosErrorW"')) == {"get-proc-address"},
+           "one of the two pinned ntdll names changed is named")
     expect("create-file-count" in ids(planted("CreateFileW(p, FILE_READ_ATTRIBUTES, 0, nullptr, OPEN_EXISTING, 0, nullptr);")),
            "a third CreateFileW is named")
     expect("create-file-count" in ids(planted("CreateFileW(p, FILE_READ_ATTRIBUTES, 0, nullptr, OPEN_EXISTING, 0, nullptr);"))
@@ -220,8 +293,25 @@ def selftest() -> int:
            "the reparse flag dropped from the real by-id open is named")
     expect("open-by-id-missing" in ids(raw.replace("OpenFileById(", "OpenFileByName(")),
            "a TU with no OpenFileById is named")
-    expect(ids(raw + "\n// ReadFile( WriteFile( GENERIC_WRITE FSCTL_SET_SPARSE CreateFileW( DELETE\n"
-              "/* AdjustTokenPrivileges OpenFileById(h, &d, GENERIC_ALL */\n") == set(),
+    # The budget wiring: the clock read moved into the worker, or captured but a fresh read handed on.
+    clock = "    const auto started = std::chrono::steady_clock::now();\n"
+    capture = ("[vol = std::string(volume), copy = ids, started, deadline] {\n"
+               "            return read_names_raw(vol, copy, started, deadline);")
+    expect(clock in raw and capture in raw, "the real names call must keep the spelling the selftest moves the clock out of")
+    in_worker = raw.replace(clock, "", 1).replace(
+        capture, "[vol = std::string(volume), copy = ids, deadline] {\n"
+                 "            const auto started = std::chrono::steady_clock::now();\n"
+                 "            return read_names_raw(vol, copy, started, deadline);", 1)
+    expect(ids(in_worker) == {"names-budget-clock"}, "the names clock read moved into the worker is named")
+    expect(ids(raw.replace("read_names_raw(vol, copy, started, deadline)",
+                           "read_names_raw(vol, copy, std::chrono::steady_clock::now(), deadline)", 1)) == {"names-budget-clock"},
+           "a fresh clock read handed to the worker instead of `started` is named")
+    driver = "    return detail::run_bounded_read<FileNames>(\n        g_names_slot, deadline, \"ntfs_file_names\","
+    expect(driver in raw, "the real names call must keep the spelling the selftest separates from the clock read")
+    expect(ids(raw.replace(driver, "    (void)deadline;\n" + driver, 1)) == {"names-budget-clock"},
+           "a statement between the clock read and the driver call is named")
+    expect(ids(raw + "\n// ReadFile( WriteFile( GENERIC_WRITE FSCTL_SET_SPARSE CreateFileW( DELETE NtFsControlFile\n"
+              "/* AdjustTokenPrivileges OpenFileById(h, &d, GENERIC_ALL DeviceIoControl(h, 0x1, GetProcAddress(m, n) */\n") == set(),
            "a comment that names a forbidden form is not a violation")
     expect("missing" in {rid for rid, _ in problems(None)}, "a missing TU is named")
     if failures:

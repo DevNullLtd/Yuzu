@@ -186,8 +186,9 @@ parse_usn_enum_output(std::span<const std::byte> bytes, const Limits& limits = {
 /// entry) or a multiple of 8 that lands inside the buffer; the entries walked must equal
 /// EntriesReturned. More than max_links links keeps the first max_links and sets `truncated`.
 /// Refuses, with no links: a buffer or entry that ends early or a NextEntryOffset past the
-/// buffer (truncated); a NextEntryOffset that is not a multiple of 8, a name over max_name_units
-/// or an entry count that is not EntriesReturned (malformed).
+/// buffer (truncated); a NextEntryOffset that is not a multiple of 8 or that lands inside its own
+/// entry's name (the next entry would start in this one's bytes), a name over max_name_units or an
+/// entry count that is not EntriesReturned (malformed).
 [[nodiscard]] inline std::expected<FileLinks, UsnParseError>
 parse_file_links_information(std::span<const std::byte> bytes, const Limits& limits = {}) {
     using detail::load;
@@ -220,7 +221,7 @@ parse_file_links_information(std::span<const std::byte> bytes, const Limits& lim
             out.truncated = true;
         if (*next == 0)
             break;
-        if (*next % 8 != 0)
+        if (*next % 8 != 0 || std::size_t{*next} < kLinkNameOffset + 2 * std::size_t{*units})
             return std::unexpected(UsnParseError::malformed);
         if (*next >= b.size() - off)
             return std::unexpected(UsnParseError::truncated);

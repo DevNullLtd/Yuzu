@@ -64,7 +64,8 @@ inline constexpr std::chrono::milliseconds kFileNamesDeadline{5000};
 inline constexpr std::size_t kMaxFileNameIds = 1024;
 
 /// A file id: the 64-bit NTFS file reference number, and the high half of a 128-bit id (always
-/// 0 on NTFS). An id with a non-zero high half is not resolved.
+/// 0 on NTFS). An id with a non-zero high half is not resolved: its entry is answered win_error 87
+/// (ERROR_INVALID_PARAMETER) and no open is made. See FileNameEntry::win_error for what 87 means.
 struct NtfsFileId {
     std::uint64_t lo = 0;
     std::uint64_t hi = 0;
@@ -112,7 +113,11 @@ struct UsnEnumPage {
 
 /// What one id resolved to.
 struct FileNameEntry {
-    std::uint32_t win_error = 0;      ///< 0 resolved; else the id's own code, or the unattempted code
+    /// 0 resolved; else the id's own code, or the unattempted code. 87 is the code this call gives
+    /// an id whose high half is non-zero (no open made), and it is NOT reserved to that refusal: an
+    /// attempted id keeps whatever its open or query answered. A per-id 87 is therefore read
+    /// against the id the caller passed (a non-zero `hi` is the refusal), never by its value alone.
+    std::uint32_t win_error = 0;
     bool truncated = false;           ///< a name is missing: more links than the cap or than the
                                       ///< read buffer held, a link whose parent directory's open
                                       ///< was refused or whose path could not be read, or the

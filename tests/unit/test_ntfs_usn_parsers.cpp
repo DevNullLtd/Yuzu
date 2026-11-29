@@ -324,6 +324,24 @@ TEST_CASE("file links: a broken chain is refused", "[ntfs_usn]") {
         REQUIRE_FALSE(r.has_value());
         CHECK(r.error() == UsnParseError::malformed);
     }
+    SECTION("NextEntryOffset inside its own entry's name is malformed") {
+        // An 8-unit name ends at entry byte 36, so a next entry at 24 or 32 would start inside it.
+        // A well-formed last entry is planted there, so a decoder that only bounds the offset
+        // (a multiple of 8, inside the buffer) would read it as the second link and succeed.
+        for (const std::uint32_t next : {24u, 32u}) {
+            INFO("NextEntryOffset " << next);
+            Bytes b = links(2, {{5, u"abcdefgh"}, {6, u"b"}});
+            put_at(b, 8, next, 4);
+            const std::size_t at = 8 + next; // the first entry starts at byte 8
+            put_at(b, at, 0, 4);             // NextEntryOffset: the last entry
+            put_at(b, at + 8, 99, 8);        // ParentFileId
+            put_at(b, at + 16, 1, 4);        // FileNameLength in units
+            put_name(b, at + 20, u"z");
+            const auto r = ntfs::parse_file_links_information(as_span(b));
+            REQUIRE_FALSE(r.has_value());
+            CHECK(r.error() == UsnParseError::malformed);
+        }
+    }
     SECTION("NextEntryOffset past the buffer is truncated") {
         Bytes b = links(2, {{5, u"a"}, {6, u"b"}});
         put_at(b, 8, 4096, 4);

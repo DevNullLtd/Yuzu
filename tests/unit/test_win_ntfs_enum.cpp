@@ -623,6 +623,19 @@ std::vector<std::string> link_names(std::size_t count, std::size_t units) {
     return names;
 }
 
+/// The NTFS file id of `path`, a file or a directory. A failure here fails the case.
+NtfsFileId file_id_of(const std::filesystem::path& path) {
+    // Closed on every exit, a failing REQUIRE included. Backup semantics so a directory opens.
+    const yuzu::agent::detail::ScopedWinHandle<&yuzu::agent::detail::close_handle_> h{
+        ::CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
+                      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                      OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr)};
+    REQUIRE(h.get() != nullptr);
+    BY_HANDLE_FILE_INFORMATION info{};
+    REQUIRE(::GetFileInformationByHandle(h.get(), &info));
+    return {(std::uint64_t{info.nFileIndexHigh} << 32) | info.nFileIndexLow, 0};
+}
+
 /// A scratch file with one hard link per name, in a yuzu_test_ temp directory on `drive`. Every
 /// step of the setup must succeed: a failure here fails the case, it never reads as a pass.
 struct LinkedFile {
@@ -647,15 +660,7 @@ struct LinkedFile {
             INFO("link " << i << ": " << ec.message());
             REQUIRE(!ec);
         }
-        // Closed on every exit, a failing REQUIRE included.
-        const yuzu::agent::detail::ScopedWinHandle<&yuzu::agent::detail::close_handle_> h{
-            ::CreateFileW((dir.path / names[0]).c_str(), FILE_READ_ATTRIBUTES,
-                          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                          OPEN_EXISTING, 0, nullptr)};
-        REQUIRE(h.get() != nullptr);
-        BY_HANDLE_FILE_INFORMATION info{};
-        REQUIRE(::GetFileInformationByHandle(h.get(), &info));
-        id = {(std::uint64_t{info.nFileIndexHigh} << 32) | info.nFileIndexLow, 0};
+        id = file_id_of(dir.path / names[0]);
     }
 
     /// The full volume-relative path of every link: the canonical directory path, then the name.
@@ -766,6 +771,31 @@ TEST_CASE("read_file_names_by_id returns every hard link of a scratch file",
     CHECK_FALSE(r.entries[0].truncated);
     CHECK(r.entries[0].paths.size() == file.names.size());
     CHECK(paths_of(r.entries[0]) == file.expected_paths());
+}
+
+TEST_CASE("read_file_names_by_id names a directory in the volume root with a leading separator only",
+          "[bounded_os_call][agent]") {
+    const std::string drive = temp_ntfs_drive();
+    if (drive.empty())
+        SKIP(kNotLetteredNtfs);
+    std::error_code ec;
+    const auto real = std::filesystem::canonical(std::filesystem::temp_directory_path(ec), ec);
+    REQUIRE(!ec);
+    if (real.relative_path().empty())
+        SKIP("the temp directory is the volume root, so there is no top-level directory to name");
+    // The first component below the root (for example "Users"): its one link sits in the root
+    // directory, so this is the case that measures the root's own parent path: it must join to one
+    // separator plus the name, never a doubled separator or a dropped link. The expected name is
+    // the one canonical() read back from the volume.
+    const std::filesystem::path top = *real.relative_path().begin();
+    const auto r = win::read_file_names_by_id(drive, {file_id_of(real.root_path() / top)},
+                                              win::kFileNamesDeadline);
+    REQUIRE(r.status == BoundedStatus::Completed);
+    CHECK(r.win_error == 0);
+    REQUIRE(r.entries.size() == 1);
+    CHECK(r.entries[0].win_error == 0);
+    CHECK_FALSE(r.entries[0].truncated);
+    CHECK(paths_of(r.entries[0]).contains(u"\\" + top.u16string()));
 }
 
 TEST_CASE("read_file_names_by_id answers an id with a high half 87 and the ids beside it in order",
