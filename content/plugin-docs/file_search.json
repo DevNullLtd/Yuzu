@@ -362,17 +362,17 @@
           },
           "row_count": 9,
           "rows": [
-            "match|/private/tmp/yuzu_test_file_search_sample/n1/yuzu-fs-control-pe.bin|file|0000000001000011:000000003bfc6d2b|3072|1795891312|system",
-            "extents|0000000001000011:000000003bfc6d2b|ok|1|0:97866178560:3072:-",
-            "version|0000000001000011:000000003bfc6d2b|pe_fixed|1.2.3.4|5.6.7.8|Yuzu Fixture|signature=not_checked",
-            "match|/private/tmp/yuzu_test_file_search_sample/yuzu-fs-control-dylib.bin|file|0000000001000011:000000003bfc6d2a|16808|1795891312|system",
-            "extents|0000000001000011:000000003bfc6d2a|ok|1|0:127430471680:16808:-"
+            "match|/private/tmp/yuzu_test_file_search_sample/n1/yuzu-fs-control-pe.bin|file|0000000001000011:000000003c3f2a41|3072|1795982613|system",
+            "extents|0000000001000011:000000003c3f2a41|ok|1|0:166201376768:3072:-",
+            "version|0000000001000011:000000003c3f2a41|pe_fixed|1.2.3.4|5.6.7.8|Yuzu Fixture|signature=not_checked",
+            "match|/private/tmp/yuzu_test_file_search_sample/yuzu-fs-control-dylib.bin|file|0000000001000011:000000003c3f2a40|16808|1795982613|system",
+            "extents|0000000001000011:000000003c3f2a40|ok|1|0:12442263552:16808:-"
           ],
           "truncated": false
         }
       ],
       "stamp": {
-        "date": "2026-11-28",
+        "date": "2026-11-29",
         "host_class": "bare-metal",
         "leg_hash": "fc585d0c5713",
         "os": "macos",

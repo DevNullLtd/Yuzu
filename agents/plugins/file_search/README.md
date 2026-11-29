@@ -268,18 +268,18 @@ search|ok|none|windows_upcase_v1|seq=0|q=47d62f5d|links_skipped=1
 [result_status] OK / FULL
 ```
 
-**macOS** — captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-11-28 · euid 501 · leg-hash fc585d0c5713
+**macOS** — captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-11-29 · euid 501 · leg-hash fc585d0c5713
 
 ```
 == action=search root=/private/tmp/yuzu_test_file_search_sample pattern=yuzu-fs-control-* version=>=1.2
-match|/private/tmp/yuzu_test_file_search_sample/n1/yuzu-fs-control-pe.bin|file|0000000001000011:000000003bfc6d2b|3072|1795891312|system
-extents|0000000001000011:000000003bfc6d2b|ok|1|0:97866178560:3072:-
-version|0000000001000011:000000003bfc6d2b|pe_fixed|1.2.3.4|5.6.7.8|Yuzu Fixture|signature=not_checked
-match|/private/tmp/yuzu_test_file_search_sample/yuzu-fs-control-dylib.bin|file|0000000001000011:000000003bfc6d2a|16808|1795891312|system
-extents|0000000001000011:000000003bfc6d2a|ok|1|0:127430471680:16808:-
-version|0000000001000011:000000003bfc6d2a|macho_dylib|1.2.3|-|-|signature=not_checked
+match|/private/tmp/yuzu_test_file_search_sample/n1/yuzu-fs-control-pe.bin|file|0000000001000011:000000003c3f2a41|3072|1795982613|system
+extents|0000000001000011:000000003c3f2a41|ok|1|0:166201376768:3072:-
+version|0000000001000011:000000003c3f2a41|pe_fixed|1.2.3.4|5.6.7.8|Yuzu Fixture|signature=not_checked
+match|/private/tmp/yuzu_test_file_search_sample/yuzu-fs-control-dylib.bin|file|0000000001000011:000000003c3f2a40|16808|1795982613|system
+extents|0000000001000011:000000003c3f2a40|ok|1|0:12442263552:16808:-
+version|0000000001000011:000000003c3f2a40|macho_dylib|1.2.3|-|-|signature=not_checked
 volume|/|apfs|complete|none|extents=collected|entries=7
-coverage|complete|slices=1|prior_gaps=0|consistency=single_pass
+coverage|complete|slices=1|prior_gaps=0|consistency=single_pass|load_busy=none|load_unchecked=none
 search|ok|none|macos_nfc_casefold_v1|seq=0|q=4d21e8b1|links_skipped=1
 [result_status] OK / FULL
 ```
