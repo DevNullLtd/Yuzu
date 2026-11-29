@@ -427,8 +427,8 @@ device. The component facet therefore dispatches nothing until some installed-so
 the agent has been acknowledged by the server. The settings are delivered by the heartbeat, so the
 device normally holds them by its second collection (see the limit below).
 
-- **An upgraded or restarted agent is not held.** Its acknowledged sets are stored, so the hold is
-  released from the start.
+- **A restarted agent is not held** when its acknowledged sets are stored: the hold is released
+  from the start.
 - **The limit.** The hold covers the window only when one heartbeat reaches a healthy server
   between the first acknowledgement and the second collection. A server that is unreachable for
   that whole span can let the second collection run before the settings arrive. Delivering the
@@ -517,8 +517,8 @@ add `?action=<action>` for one action). They reach the agents as extra lines of 
   row set for one OS (`?os=`) does not stop it. A per-group opt-out is a later change; the
   opt-out of the daily collection is fleet-wide, plus the per-kind switches.
 
-A switch set before the agents are upgraded keeps a device from ever walking the kind: set it
-after the server upgrade and before the agent upgrade (see [Upgrading](upgrading.md)).
+A switch set on the server before any agent of this build connects keeps every device from ever
+walking the kind (see [Upgrading](upgrading.md)).
 
 ### Cost, the gauge and the alert
 

@@ -1742,9 +1742,9 @@ across a full section: a full section deletes the device's component rows and in
 preserving upsert is not built.
 
 **All kinds are on by default.** `component_inventory.native` is no longer seeded switched off, which
-reverses the 2026-11-17 default-off. At server start the one row an earlier release seeded (set by the
-system, switched off, carrying exactly that reason) is removed; an operator's own row is kept, in
-either direction.
+reverses the 2026-11-17 default-off. At server start-up the off switch an earlier seed wrote (the one
+row set by the system, switched off, carrying exactly that reason) is removed; a switch an operator set
+is kept, in either direction.
 
 **The permanent opt-out of Decision 2 is the kill switch, carried to the agents.** The plugin-wide
 switch, or the switch of the `sweep` action, stops the daily collection on every device whatever
@@ -1769,8 +1769,8 @@ large hosts. Absence from a component search is not proof for a flagged device.
 
 **The first collection of a new device sends none.** A newly enrolled device's first collection sends
 the facet `not_collected` with the token `awaiting_settings`, so a device never walks a kind that is
-switched off fleet-wide before its settings arrive; its components arrive at its second collection. An
-upgraded or restarted agent is not held. The hold relies on one heartbeat reaching a healthy server
+switched off fleet-wide before its settings arrive; its components arrive at its second collection. A
+restarted agent whose acknowledged sets are stored is not held. The hold relies on one heartbeat reaching a healthy server
 before the second collection; delivering the switches at registration is a protocol change, not built.
 
 **Bounds, per collection cycle, as shipped.**

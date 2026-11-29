@@ -2188,8 +2188,8 @@ has its own state beside the table's (`component_inventory.acked`, `.need_full` 
   reads as on and its first collection could walk a kind that is switched off fleet-wide. The facet
   therefore dispatches nothing until some installed-software section of the agent has been
   acknowledged: it sends `not_collected` with the token `awaiting_settings`, and the device's
-  components arrive at its second collection. An agent that restarts or upgrades is not held (its
-  acknowledged sets are stored). The hold covers the window only when one heartbeat reaches a healthy
+  components arrive at its second collection. An agent that restarts is not held when its
+  acknowledged sets are stored. The hold covers the window only when one heartbeat reaches a healthy
   server between the first acknowledgement and the second collection; delivering the switches at
   registration is a protocol change that is not built.
 
