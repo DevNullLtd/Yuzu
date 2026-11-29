@@ -10416,8 +10416,8 @@ tests:
   # label; its denominator is the full and delta devices of the facet. Series are one sample per
   # minute because a sparser series goes stale after 5 minutes and would restart the 24h hold.
   # Cases: fires (10 of 100 at the limit), under 5% (4 and exactly 5 of 100), above 5% under the
-  # 20-device floor, no device that sent rows (a division by nothing), and two or three replicas
-  # holding different snapshots (one alert for the facet, no matching error).
+  # 20-device floor and exactly on it, no device that sent rows (a division by nothing), and two or
+  # three replicas holding different snapshots (one alert for the facet, no matching error).
   - interval: 1m
     name: component cycle at limit - fires after 24h, not at 23h; the other facets and statuses do not count
     input_series:
@@ -10477,6 +10477,24 @@ tests:
       - expr: 'ALERTS{alertname="YuzuInventoryComponentCycleAtLimit", alertstate=~"firing|pending"}'
         eval_time: 29h
         exp_samples: []
+
+  # Exactly 20 devices sent rows, which is on the floor (the rule is `>= 20`): 10 of them at the
+  # limit fires.
+  - interval: 1m
+    name: component cycle at limit - exactly 20 devices is enough to fire
+    input_series:
+      - series: 'yuzu_software_facet_devices{job="yuzu",facet="component_inventory",status="full"}'
+        values: "11x1550"
+      - series: 'yuzu_software_facet_devices{job="yuzu",facet="component_inventory",status="delta"}'
+        values: "9x1550"
+      - series: 'yuzu_software_facet_devices_at_limit{job="yuzu",facet="component_inventory"}'
+        values: "10x1550"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuInventoryComponentCycleAtLimit", alertstate="firing"}'
+        eval_time: 25h
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuInventoryComponentCycleAtLimit", alertstate="firing", facet="component_inventory", job="yuzu", severity="warning"}'
+            value: 1
 
   # No device has sent component rows (every device is still held, not collected or disabled): the
   # denominator is 0. At the limit 0 of 0 is not a number, and 3 of 0 is infinite but under the

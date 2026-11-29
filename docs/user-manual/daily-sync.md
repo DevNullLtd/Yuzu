@@ -336,11 +336,14 @@ incomplete and how to switch the collection off.
   after that; a device whose list and token did not change sends nothing. Component rows are
   software inventory under `Inventory:Read`, the same tier as installed software, and appear in
   `GET /api/v1/inventory/software/components` and the MCP tool `query_software_components`.
+- **`first_seen`.** On a component row it is when the server stored the row: a full section (after
+  Sync now, a nack, a status-only day or a resync) rewrites it, and a delta keeps it for unchanged
+  rows.
 - **Not for operators.** The server never dispatches `sweep` and refuses an operator who tries; it
   is the sync's own call.
-- **Machine roots only.** The roots are fixed by the OS leg; no per-user location is read, and a
-  row whose path is not under a machine root is dropped before it is sent (see "What is redacted
-  or never sent").
+- **Scope / privacy.** Machine roots only: the roots are fixed by the OS leg, no user profile is
+  walked and no per-user data is sent. A row whose path is not under a machine root is dropped
+  before it is sent (see "What is redacted or never sent").
 
 ### Bounds, per collection cycle
 
@@ -442,7 +445,7 @@ its own, built from these words, in this order:
 
 | Token | Meaning |
 |---|---|
-| `<kind>=part` | That kind's walk did not finish: it sends what it reached; the rows it did not reach are removed. The device reads `unconfirmed` |
+| `<kind>=part` | That kind's walk did not finish, or two of its rows shared a path (one is kept): it sends what it reached; the rows it did not reach are removed. The device reads `unconfirmed` |
 | `<kind>=off` | That kind is switched off (see "How to opt out"): it is not walked and its rows are not in the list. Not a partial marker |
 | `<kind>=na` | That kind has no reader on this OS (`python=na,node=na` on Windows). Not a partial marker |
 | `lim=1` | The shared 45-second or 400,000-entry budget ended the walk. Not a partial marker on its own; the kinds that still had work are `=part` |
@@ -553,10 +556,11 @@ on its own snapshot of the fleet.
 3. Read `yuzu.plugin.component_inventory.cycle_entries` and `.cycle_ms` of a few devices to see
    how far from the limit the others are.
 
-**Fix.** Tighten the limits first (they are fixed in the agent, so a change ships with an agent
-release). If the share stays above 5%, switch the kind off fleet-wide with
-the action-level kill switch, native first (see "How to opt out"); the other kinds keep collecting.
-A switched-off kind is removed from each device's list at its next report.
+**Fix.** The limits are fixed in the agent and change only with an agent release. If the share
+stays above 5%, switch kinds off fleet-wide, native first, with the action-level kill switch (see
+"How to opt out"); the other kinds keep collecting, and a switched-off kind is removed from each
+device's list at its next report. Kinds share one walk, so read each kind's own on-demand action
+on a few at-limit devices to see which walk is largest.
 
 ## What is redacted or never sent
 

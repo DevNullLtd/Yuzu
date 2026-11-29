@@ -10,7 +10,10 @@
 
 #include <algorithm>
 #include <map>
+#include <optional>
+#include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace cs = yuzu::server::collection_settings;
@@ -428,6 +431,51 @@ TEST_CASE("collection settings resolve: carried component kill switches",
         auto s = make();
         s.plugins["component_inventory"] = false;
         CHECK(invalid(s));
+    }
+}
+
+TEST_CASE("collection settings resolve: the kill fold ORs a key's entries and fails closed",
+          "[collection_settings][resolve]") {
+    struct Switch {
+        bool enabled;
+    };
+    // The store's get_kill_switch shape: every switch is on unless listed; `broken` cannot be read.
+    std::set<std::pair<std::string, std::string>> off;
+    std::optional<std::pair<std::string, std::string>> broken;
+    const auto get = [&](std::string_view plugin,
+                         std::string_view action) -> std::optional<Switch> {
+        const std::pair<std::string, std::string> key{plugin, action};
+        if (broken == key)
+            return std::nullopt;
+        return Switch{!off.contains(key)};
+    };
+
+    SECTION("nothing off: every plugin and carried key reads on") {
+        const auto killed = cs::fold_kill_switches(get);
+        REQUIRE(killed.has_value());
+        CHECK(killed->size() == cs::kCollectionPlugins.size() + 5);
+        CHECK(std::ranges::none_of(*killed, [](const auto& kv) { return kv.second; }));
+    }
+    SECTION("the plugin-wide switch off and sweep on: the collector key reads off") {
+        off = {{"component_inventory", ""}};
+        const auto killed = cs::fold_kill_switches(get);
+        REQUIRE(killed.has_value());
+        CHECK(killed->at("component_inventory"));
+        CHECK_FALSE(killed->at("component_inventory_native"));
+    }
+    SECTION("sweep off and the plugin-wide switch on: the collector key reads off") {
+        off = {{"component_inventory", "sweep"}};
+        const auto killed = cs::fold_kill_switches(get);
+        REQUIRE(killed.has_value());
+        CHECK(killed->at("component_inventory"));
+    }
+    SECTION("one carried key that cannot be read answers nothing") {
+        broken = {"component_inventory", "native"};
+        CHECK_FALSE(cs::fold_kill_switches(get).has_value());
+    }
+    SECTION("one collection plugin that cannot be read answers nothing") {
+        broken = {"runtimes", ""};
+        CHECK_FALSE(cs::fold_kill_switches(get).has_value());
     }
 }
 

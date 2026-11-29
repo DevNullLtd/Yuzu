@@ -309,8 +309,9 @@ struct ComponentAnswer {
 /// nine tokens, of a requested kind, with a name becomes an SwComponent (`comp|kind|name|version|
 /// version_source|path|size|mtime|anchor_app`; a size or mtime that is not a number, `-` included,
 /// reads 0). Any other `comp` row is dropped and counted against its kind when that is a requested
-/// one, else against every requested kind. Reading stops after kV3MaxComponents + 1 rows, so the
-/// planner sees an over-cap host and cuts it.
+/// one, else against every requested kind. At most kV3MaxComponents + 1 rows are kept, so the
+/// planner sees an over-cap host and cuts it; the read goes on to the end of the capture, so a
+/// status row is read wherever it stands.
 YUZU_EXPORT ComponentSweepRead parse_component_sweep_output(const std::string& captured,
                                                             const ComponentKindSet& requested);
 
@@ -428,8 +429,19 @@ public:
     }
     [[nodiscard]] bool enabled(std::string_view plugin) const {
         std::lock_guard<std::mutex> lk(mu_);
-        const auto it = plugins_.find(std::string{plugin});
-        return it == plugins_.end() || it->second;
+        return is_on(plugins_, plugin);
+    }
+    /// The whole set under one lock: a reader that decides several switches together reads one
+    /// document through it, never a mix of two.
+    [[nodiscard]] std::map<std::string, bool> snapshot() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return plugins_;
+    }
+    /// A switch in a snapshot; a plugin with no entry is on.
+    [[nodiscard]] static bool is_on(const std::map<std::string, bool>& set,
+                                    std::string_view plugin) {
+        const auto it = set.find(std::string{plugin});
+        return it == set.end() || it->second;
     }
 
 private:

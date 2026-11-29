@@ -795,8 +795,11 @@ ComponentSweepRead parse_component_sweep_output(const std::string& captured,
             c.size = component_count(tok[6]);
             c.mtime = component_count(tok[7]);
             c.anchor_app = text(8);
-            read.kinds[*kind].rows.push_back(std::move(c));
-            return ++kept <= kV3MaxComponents; // one past the cap is enough for the planner to cut
+            // One past the cap is enough for the planner to cut; the parse goes on, so a later
+            // kind's status row is still read.
+            if (kept++ <= kV3MaxComponents)
+                read.kinds[*kind].rows.push_back(std::move(c));
+            return true;
         }
         if (kind && requested[*kind]) {
             ++read.kinds[*kind].dropped;
@@ -1342,11 +1345,14 @@ struct CollectorState {
     // set of enabled kinds changes (a settings document arriving is what the hold waits for).
     const ComponentCollected& component_answer(std::chrono::steady_clock::time_point now) {
         ComponentFacet& k = component;
+        // One copy of the set decides every switch: a settings document applied between separate
+        // reads could otherwise give a mix no document held (plugin on, one kind that is off on).
+        const auto sw = enabled ? enabled->snapshot() : std::map<std::string, bool>{};
         ComponentKindSet requested{};
         for (std::size_t i = 0; i < kComponentKindCount; ++i)
-            requested[i] = !enabled || enabled->enabled("component_inventory_" +
-                                                       std::string(kComponentKinds[i].action));
-        if ((enabled && !enabled->enabled(kComponentPlugin)) ||
+            requested[i] = CollectorEnabledSet::is_on(
+                sw, "component_inventory_" + std::string(kComponentKinds[i].action));
+        if (!CollectorEnabledSet::is_on(sw, kComponentPlugin) ||
             std::ranges::none_of(requested, std::identity{})) {
             // Nothing is dispatched or cached: a switch back on collects afresh.
             k.cache.reset();
@@ -1400,8 +1406,8 @@ struct CollectorState {
                              "machine root",
                              cp.path_refused);
             if (cp.duplicate_path != 0)
-                spdlog::info("sync: component_inventory dropped {} row(s) with a repeated kind and "
-                             "path",
+                spdlog::warn("sync: component_inventory: {} row(s) shared a kind and path with "
+                             "another row; the kind is marked partial",
                              cp.duplicate_path);
             plan = std::move(cp.plan);
         } else {

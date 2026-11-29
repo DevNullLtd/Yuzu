@@ -88,7 +88,7 @@ TEST_CASE("parse_hosts_params: the component coverage filter", "[server][softwar
     const auto ruby = parse_hosts_params(
         params({{"component_coverage", "incomplete"}, {"component_kind", "ruby"}}));
     REQUIRE_FALSE(ruby);
-    CHECK(ruby.error().starts_with("invalid component_kind"));
+    CHECK(ruby.error() == "invalid component_kind (expected java, native, python or node)");
     const auto bare = parse_hosts_params(params({{"component_kind", "java"}}));
     REQUIRE_FALSE(bare);
     CHECK(bare.error() == "component_kind requires component_coverage=incomplete");

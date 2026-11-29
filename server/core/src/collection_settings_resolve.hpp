@@ -78,6 +78,31 @@ inline constexpr std::array<KillCarried, 6> kKillCarried = {{
     {"component_inventory_scan", "component_inventory", "scan"},
 }};
 
+/// The kill map both readers build (the settings push and the effective-settings route): key ->
+/// killed, for every kCollectionPlugins entry (its plugin-wide switch) and every kKillCarried key,
+/// the entries of one key ORed. `get(plugin, action)` has the shape of
+/// PluginConfigStore::get_kill_switch: the result is false when the read failed, else `->enabled`.
+/// nullopt on ANY failed read: a degraded read must never read as every collector off, nor as a
+/// switch that is off reading on.
+template <class GetKillSwitch>
+[[nodiscard]] std::optional<std::map<std::string, bool>> fold_kill_switches(GetKillSwitch&& get) {
+    std::map<std::string, bool> killed;
+    for (const auto p : kCollectionPlugins) {
+        const auto ks = get(p, std::string_view{});
+        if (!ks)
+            return std::nullopt;
+        killed[std::string{p}] = !ks->enabled;
+    }
+    for (const auto& c : kKillCarried) {
+        const auto ks = get(c.plugin, c.action);
+        if (!ks)
+            return std::nullopt;
+        auto& slot = killed[std::string{c.key}];
+        slot = slot || !ks->enabled;
+    }
+    return killed;
+}
+
 inline constexpr int kMinIntervalS = 3600;        // 1 h
 inline constexpr int kMaxIntervalS = 604800;      // 7 d
 inline constexpr int kDayS = 86400;

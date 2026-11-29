@@ -7376,6 +7376,8 @@ TEST_CASE("component facet: a sweep that ended without an answer is never cached
         const auto first = run_cycle(c, true);
         REQUIRE(first.comp.has_value());
         CHECK(first.comp->status == "timeout");
+        CHECK(first.comp->token ==
+              (outcome == BoundedCallStatus::TimedOut ? "timeout" : "rejected"));
         CHECK(g_comp.calls == 0); // the runner ended the call without running it
         c.ack();
         // Inside the cooldown the table facets answer from their cache; the component's answer was
@@ -7645,6 +7647,27 @@ TEST_CASE("component facet: a section cut at the row cap, once acknowledged, sen
     CHECK_FALSE(run_cycle(c).comp.has_value());
 }
 
+TEST_CASE("component facet: rows over the cap in an earlier kind leave the later status rows read",
+          "[sync][collector][component]") {
+    fake_all_supported();
+    Collector c(component_plugins(), must_complete_tuning());
+    release_hold(c);
+    // Each kind's status row follows the rows of the kind before it, and java alone is past the
+    // cap: the read goes on, so every status row is found and the planner cuts the section.
+    std::string out = sweep_text({kOkRow, kScanOk});
+    for (std::size_t i = 0; i <= yuzu::agent::kV3MaxComponents; ++i)
+        out += CompFix{"java", "n" + std::to_string(i)}.line() + "\n";
+    out += sweep_text({kPyOk, kNodeOk});
+    out += kLib.line() + "\n";
+    out += kNativeOk + "\n";
+    g_comp.raw = out;
+    const auto run = run_cycle(c, true);
+    REQUIRE(run.comp.has_value());
+    CHECK(run.comp->status == "full");
+    CHECK(run.comp->token == "cut=rows");
+    CHECK(run.comp->comps.size() == yuzu::agent::kV3MaxComponents);
+}
+
 TEST_CASE("component facet: a restart reloads acked, need_full and the known token", "[sync][collector][component]") {
     fake_all_supported();
     Collector c(component_plugins(), must_complete_tuning());
@@ -7876,6 +7899,48 @@ TEST_CASE("component facet: an acknowledged status-only section releases the hol
     CHECK(g_comp.calls == before);
     REQUIRE(held.comp.has_value());
     CHECK(held.comp->token == "awaiting_settings");
+}
+
+TEST_CASE("component facet: a nack after the release leaves the hold released",
+          "[sync][collector][component]") {
+    fake_all_supported();
+    // Only the component plugin is loaded: no table facet holds an acked set, so the release rests
+    // on the acknowledgement this process has seen.
+    Collector c({{"component_inventory", &kFakeComponentDesc}}, must_complete_tuning());
+    standard_rows();
+    REQUIRE(run_cycle(c, true).comp.has_value()); // held
+    c.ack();
+    const auto released = run_cycle(c);
+    CHECK(g_comp.calls == 1);
+    REQUIRE(released.comp.has_value());
+    CHECK(released.comp->status == "full");
+    // The whole source is nacked: nothing of it is committed, and the hold does not come back.
+    c.ack({"installed_software"});
+    const auto again = run_cycle(c);
+    CHECK(g_comp.calls == 2);
+    REQUIRE(again.comp.has_value());
+    CHECK(again.comp->status == "full");
+}
+
+TEST_CASE("component facet: a restart whose only acknowledgements were status-only is held "
+          "one cycle",
+          "[sync][collector][component]") {
+    fake_all_supported();
+    Collector c({{"component_inventory", &kFakeComponentDesc}}, must_complete_tuning());
+    standard_rows();
+    REQUIRE(run_cycle(c, true).comp.has_value());
+    c.ack(); // status-only: the acked sets stay empty and the release lives in memory alone
+    c.reconnect(must_complete_tuning());
+    const auto held = run_cycle(c, true);
+    CHECK(g_comp.calls == 0);
+    REQUIRE(held.comp.has_value());
+    CHECK(held.comp->status == "not_collected");
+    CHECK(held.comp->token == "awaiting_settings");
+    c.ack();
+    const auto next = run_cycle(c);
+    CHECK(g_comp.calls == 1);
+    REQUIRE(next.comp.has_value());
+    CHECK(next.comp->status == "full");
 }
 
 TEST_CASE("component facet: the hold adds no KV key", "[sync][collector][component]") {

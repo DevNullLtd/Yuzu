@@ -9504,22 +9504,11 @@ public:
                     tree.push_back(cset::GroupNode{g.id, g.parent_id, g.created_at});
                 return tree;
             };
-            deps.read_killed = [this]() -> std::optional<std::map<std::string, bool>> {
-                std::map<std::string, bool> killed;
-                for (const auto p : cset::kCollectionPlugins) {
-                    const auto ks = plugin_config_store_->get_kill_switch(p, "");
-                    if (!ks) // a degraded read must never read as every collector off
-                        return std::nullopt;
-                    killed[std::string{p}] = !ks->enabled;
-                }
-                for (const auto& c : cset::kKillCarried) {
-                    const auto ks = plugin_config_store_->get_kill_switch(c.plugin, c.action);
-                    if (!ks)
-                        return std::nullopt;
-                    auto& slot = killed[std::string{c.key}];
-                    slot = slot || !ks->enabled;
-                }
-                return killed;
+            deps.read_killed = [this] {
+                return cset::fold_kill_switches(
+                    [this](std::string_view plugin, std::string_view action) {
+                        return plugin_config_store_->get_kill_switch(plugin, action);
+                    });
             };
             deps.read_membership =
                 [this](const std::string& agent_id) -> std::optional<std::vector<std::string>> {

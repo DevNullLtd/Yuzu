@@ -602,16 +602,16 @@ constexpr std::string_view kNativeSeedReason =
     "default-off: reads every shared library under the application roots; enable per PUT "
     "/api/v1/plugin-config/component_inventory/kill-switch with action=native";
 
-// What the two kill readers answer for the component keys: the entries of one key ORed.
+// What the two kill readers answer for the component keys, through the fold they both call.
 std::map<std::string, bool> component_killed(PluginConfigStore& store) {
-    std::map<std::string, bool> killed;
-    for (const auto& c : yuzu::server::collection_settings::kKillCarried) {
-        const auto ks = store.get_kill_switch(c.plugin, c.action);
-        REQUIRE(ks.has_value());
-        auto& slot = killed[std::string{c.key}];
-        slot = slot || !ks->enabled;
-    }
-    return killed;
+    auto killed = yuzu::server::collection_settings::fold_kill_switches(
+        [&store](std::string_view plugin, std::string_view action) {
+            return store.get_kill_switch(plugin, action);
+        });
+    REQUIRE(killed.has_value());
+    std::erase_if(*killed,
+                  [](const auto& kv) { return !kv.first.starts_with("component_inventory"); });
+    return *killed;
 }
 
 } // namespace

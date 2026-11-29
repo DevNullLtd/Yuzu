@@ -256,7 +256,8 @@ FRAGMENT_FILES = [
 # to a baseline.
 # SAM-22 component_inventory.native: +1 (ReadOnly/None, Inventory:Read, Low, gate None) on top of SAM-39's 252
 # = 253, re-derived by running this test (parse_fragment_gate_rows over FRAGMENT_FILES), not by adding to a
-# baseline. It ships off through an action-level kill-switch seed, not through its gate.
+# baseline. It ships off through an action-level kill-switch seed, not through its gate (until the
+# on-by-default change removed the seed).
 # process_introspect (inspect, +1, ReadOnly, Forensics:Read, gate AdminOrApproval) on top of SAM-39's 252 = 253 on dev, then SAM-22 native = 254; re-derived by running parse_fragment_gate_rows over FRAGMENT_FILES
 # file_search (search, +1, ReadOnly, FileRetrieval:Read, gate AdminOrApproval) on top of dev's 254 (process_introspect + SAM-22 native) = 255, re-derived by running parse_fragment_gate_rows over FRAGMENT_FILES
 # SAM-49 component_inventory python and node: +2 (ReadOnly/None, Inventory:Read, Low, gate None) on top of 255

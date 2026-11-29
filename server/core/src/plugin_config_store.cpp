@@ -627,6 +627,9 @@ bool PluginConfigStore::drop_seeded_action_default_off(std::string_view plugin,
                       PQresultErrorMessage(res.get()));
         return false;
     }
+    if (std::string_view{PQcmdTuples(res.get())} != "0") // the switch state changed: say so
+        spdlog::warn("PluginConfigStore: removed the system-seeded default-off row for {}",
+                     scope_key);
     return true;
 }
 

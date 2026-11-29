@@ -1395,6 +1395,67 @@ TEST_CASE("plan_component_section: a member name cannot move a row; distinct mem
     CHECK(cp.duplicate_path == 1);
 }
 
+TEST_CASE("plan_component_section: a kind whose rows share a path is marked partial",
+          "[v3][components][planner]") {
+    // The same path seen at two mtimes: one (kind, path) twice. The first sorted row is kept, and
+    // the kind's list is not complete, so the section says so.
+    const SwComponent a = comp("a", "/opt/app/a.jar");
+    SwComponent a2 = a;
+    a2.mtime = 6;
+    ComponentPlan cp = plan_component_section({a, a2}, kNoAcked, false, "", kNoToken);
+    REQUIRE(cp.plan.status == V3Status::full);
+    CHECK(cp.plan.components.size() == 1);
+    CHECK(cp.duplicate_path == 1);
+    CHECK(cp.plan.token == "java=part");
+    CHECK(comp_on_wire(cp).token == "java=part");
+
+    // The kinds are named in sorted order, after the caller's own markers; a clean kind is not.
+    SwComponent n = a;
+    n.kind = "native";
+    SwComponent n2 = n;
+    n2.mtime = 6;
+    SwComponent p = a;
+    p.kind = "python";
+    cp = plan_component_section({p, n2, a2, n, a}, kNoAcked, false, "lim=1", kNoToken);
+    CHECK(cp.duplicate_path == 2);
+    CHECK(cp.plan.token == "lim=1,java=part,native=part");
+
+    // The same rows again against what the server holds: the token is part of the state, so it is
+    // the same, and nothing is sent.
+    const ComponentPlan next =
+        plan_component_section({p, n2, a2, n, a}, acked_of(cp.plan), false, "lim=1", cp.plan.token);
+    CHECK(next.plan.unchanged);
+    CHECK(next.plan.token == cp.plan.token);
+
+    // Rows that share a path but not a kind are not a repeat.
+    cp = plan_component_section({a, n}, kNoAcked, false, "", kNoToken);
+    CHECK(cp.duplicate_path == 0);
+    CHECK(cp.plan.token.empty());
+}
+
+TEST_CASE("plan_component_section: a kind already partial gets one marker",
+          "[v3][components][planner]") {
+    const SwComponent a = comp("a", "/opt/app/a.jar");
+    SwComponent a2 = a;
+    a2.mtime = 6;
+    ComponentPlan cp =
+        plan_component_section({a, a2}, kNoAcked, false, "java=part,lim=1", kNoToken);
+    CHECK(cp.duplicate_path == 1);
+    CHECK(cp.plan.token == "java=part,lim=1");
+
+    // A cut section keeps the order: the caller's markers, the partial kinds, then `cut=`.
+    std::vector<SwComponent> rows = comp_rows(kV3MaxComponents + 1);
+    SwComponent repeat = rows[0];
+    repeat.mtime = 6;
+    rows.push_back(repeat);
+    cp = plan_component_section(rows, kNoAcked, false, "lim=1", kNoToken);
+    REQUIRE(cp.cut == ComponentPlan::Cut::rows);
+    CHECK(cp.duplicate_path == 1);
+    CHECK(cp.plan.token == "lim=1,java=part,cut=rows");
+    cp = plan_component_section(rows, kNoAcked, false, "java=part", kNoToken);
+    CHECK(cp.plan.token == "java=part,cut=rows");
+}
+
 TEST_CASE("plan_component_section: an empty set plans an empty full section", "[v3][components][planner]") {
     const ComponentPlan cp = plan_component_section({}, kNoAcked, false, "", kNoToken);
     CHECK(cp.plan.facet == "component_inventory");
@@ -1659,15 +1720,14 @@ std::vector<SwComponent> sample_comp_rows(const char* sample) {
 
 TEST_CASE("plan_component_section: the committed plugin samples plan whole, every row kept",
           "[v3][components][planner][sample]") {
-    // A repeated (kind, path) is dropped and counted. The macOS capture repeats twenty pairs
-    // because its redaction writes every application-bundle library path as one template
-    // (`/Applications/<App>.app/Contents/Frameworks/<lib>.dylib`) whatever folder of the bundle
-    // held the file. The plugin lists a directory once per call and follows no link, so a device's
-    // own rows do not repeat a path; the planner keeps the first sorted row and counts the rest.
+    // A repeated (kind, path) is dropped, counted, and marks its kind partial. The macOS capture
+    // repeats twenty pairs, all native: the file holds two captures, and the pairs differ in
+    // their mtime by one second. A single sweep visits each file once, so a device's own rows do
+    // not repeat a path; the planner keeps the first sorted row and counts the rest.
     // No sample row holds a `!`: the nested form is pinned by the literal vectors above.
-    const std::pair<const char*, std::size_t> samples[] = {
-        {"linux.txt", 0}, {"macos.txt", 20}, {"windows.txt", 0}};
-    for (const auto& [sample, repeated_paths] : samples) {
+    const std::tuple<const char*, std::size_t, const char*> samples[] = {
+        {"linux.txt", 0, ""}, {"macos.txt", 20, "native=part"}, {"windows.txt", 0, ""}};
+    for (const auto& [sample, repeated_paths, token] : samples) {
         CAPTURE(sample);
         const std::vector<SwComponent> rows = sample_comp_rows(sample);
         std::set<std::string> distinct;
@@ -1679,6 +1739,7 @@ TEST_CASE("plan_component_section: the committed plugin samples plan whole, ever
                          << cp.duplicate_path << ", full_bytes " << cp.plan.full_bytes);
         CHECK(cp.path_refused == 0);
         CHECK(cp.duplicate_path == repeated_paths);
+        CHECK(cp.plan.token == token);
         CHECK(cp.cut == ComponentPlan::Cut::none);
         CHECK(cp.plan.status == V3Status::full);
         // Rows repeated across the sample's actions are whole-record duplicates: one row each.

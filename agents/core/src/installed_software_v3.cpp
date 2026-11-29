@@ -521,7 +521,9 @@ bool plain_member_name(std::string_view m) {
 // the whole path or, for a nested path, to the archive half alone. Empty: the path is refused.
 std::string component_path(std::string_view p) {
     // The first `!` with a name byte on each side is the archive separator; one that starts or
-    // ends a name (`/opt/!tools`, `Tools!\app`) belongs to that name.
+    // ends a name (`/opt/!tools`, `Tools!\app`) belongs to that name. A folder name holding `!`
+    // between name bytes is read as an archive boundary, so the stored path keeps its bytes with
+    // mixed separators.
     for (std::size_t i = 1; i + 1 < p.size(); ++i) {
         if (p[i] != '!' || is_sep(p[i - 1]) || is_sep(p[i + 1]))
             continue;
@@ -688,7 +690,7 @@ SectionPlan plan_section(std::string facet, std::vector<SwEntry> rows,
     return p;
 }
 
-ComponentPlan plan_component_section(std::vector<SwComponent> rows,
+ComponentPlan plan_component_section(const std::vector<SwComponent>& rows,
                                      const std::optional<AckedSet>& acked, bool need_full,
                                      std::string_view caller_token,
                                      const std::optional<std::string>& acked_token) {
@@ -707,15 +709,21 @@ ComponentPlan plan_component_section(std::vector<SwComponent> rows,
     }
     sort_unique_components(sorted);
 
-    // The server answers a repeated (kind, path) `mismatch` for ever: keep the first of each.
+    // The server answers a repeated (kind, path) `mismatch` for ever: keep the first of each. Two
+    // rows of one kind that share a path cannot both be stored: the first is kept, and the kind is
+    // marked partial (<kind>=part), because its list is then not complete.
     std::vector<SwComponent> cur;
     cur.reserve(sorted.size());
     std::unordered_set<std::string> seen; // kind 0x1F path: neither holds a 0x1F after clamp_field
+    std::vector<std::string> partial_kinds; // sorted order: a kind's rows are contiguous
     for (auto& c : sorted) {
-        if (seen.insert(c.kind + kUs + c.path).second)
+        if (seen.insert(c.kind + kUs + c.path).second) {
             cur.push_back(std::move(c));
-        else
+        } else {
             ++out.duplicate_path;
+            if (partial_kinds.empty() || partial_kinds.back() != c.kind)
+                partial_kinds.push_back(c.kind);
+        }
     }
 
     // Cut the sorted tail: past the row cap, then past the byte budget of the FULL form.
@@ -747,6 +755,14 @@ ComponentPlan plan_component_section(std::vector<SwComponent> rows,
     // The FINAL token, then the comparison: a comparison made before the cut marker is appended
     // would plan an empty delta on every cycle for an unchanged capped set.
     p.token = std::string(caller_token);
+    for (const auto& kind : partial_kinds) {
+        const std::string mark = kind + "=part";
+        if ((',' + p.token + ',').find(',' + mark + ',') != std::string::npos)
+            continue;
+        if (!p.token.empty())
+            p.token += ',';
+        p.token += mark;
+    }
     if (out.cut != ComponentPlan::Cut::none) {
         if (!p.token.empty())
             p.token += ',';

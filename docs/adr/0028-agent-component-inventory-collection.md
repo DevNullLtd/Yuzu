@@ -1731,8 +1731,15 @@ measured.
 `installed_software` report as one more section, the `component_inventory` facet, produced from one
 dispatch of `sweep` per collection (ADR-0016, entry of the same date). The facet is the only component
 section; there is no second source key. The 45 second and 400,000-entry limits hold per collection
-cycle, as the 2026-11-26 ruling set. Chunked reports (Decision 3) are still not built: the row and
-byte caps bound one cycle.
+cycle, as the 2026-11-26 ruling set. Chunked reports (Decision 3) are not built: the row and byte
+caps bound one cycle. This supersedes Decision 3's chunked reports and its no-conflation and
+keep-prior-state sentences: a section that cannot ship whole is cut and read partial, and the unreached
+rows of a partial kind are deleted.
+
+**Decision 7's `first_seen`, as built.** The store does not yet preserve a component's `first_seen`
+across a full section: a full section deletes the device's component rows and inserts them again
+(ADR-0016), and a delta keeps `first_seen` for the rows it does not name. Decision 7 stands; its
+preserving upsert is not built.
 
 **All kinds are on by default.** `component_inventory.native` is no longer seeded switched off, which
 reverses the 2026-11-17 default-off. At server start the one row an earlier release seeded (set by the

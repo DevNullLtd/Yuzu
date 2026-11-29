@@ -6596,6 +6596,22 @@ TEST_CASE("v3: component sections: full stores rows, delta applies, honest-empty
     CHECK(rows[1][2] != "1");          // the added row was written now
     CHECK(facet_status(pool, "agent-cp", kV3Comp) == "delta/" + comp_hash_of({c1, c3}));
 
+    // A delta with no records delivers the section token alone, and an empty token clears it.
+    for (const std::string token : {"java=part", ""}) {
+        CAPTURE(token);
+        auto only_token = comp_delta(comp_hash_of({c1, c3}), {c1, c3}, {}, {});
+        only_token.token = token;
+        res = store.apply_installed_software_v3("agent-cp", v3_report({only_token}));
+        REQUIRE(res[0].outcome == V3SectionOutcome::kStored);
+        const auto stored = sql_rows(pool,
+                                     "SELECT token FROM software_inventory_store."
+                                     "software_facet_state WHERE agent_id = $1 AND facet = $2",
+                                     {"agent-cp", kV3Comp});
+        REQUIRE(stored.size() == 1);
+        CHECK(stored[0][0] == token);
+        CHECK(comp_rows(pool, "agent-cp").size() == 2);
+    }
+
     // A delta that does not verify is a mismatch and changes nothing.
     auto bad = comp_delta(comp_hash_of({c1, c3}), {c1}, {c3}, {});
     bad.expect = std::string(64, '2');

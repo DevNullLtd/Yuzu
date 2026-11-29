@@ -253,16 +253,17 @@ struct ComponentPlan {
 /// duplicates are dropped, and the first row of each (kind, path) is kept (the server answers a
 /// repeated pair `mismatch` for ever). The sorted tail is cut to kV3MaxComponents and then until
 /// the FULL form fits kV3SectionByteBudget, so the planner never answers `oversize`.
-/// `caller_token` is the caller's own section token (its markers are copied, never parsed);
-/// `cut=rows` or `cut=bytes` is appended to it (comma-joined) when the tail was cut, and the
-/// result is `plan.token`, set on every outcome. `acked_token` is the token the server is KNOWN to
+/// `caller_token` is the caller's own section token. A kind that lost a row to a shared path gets
+/// `<kind>=part` appended to it (once, kinds in sorted order, unless the token already holds it),
+/// then `cut=rows` or `cut=bytes` when the tail was cut (comma-joined); the result is
+/// `plan.token`, set on every outcome. `acked_token` is the token the server is KNOWN to
 /// hold, nullopt when it is not known. The decision is plan_section's, with the token as part of
 /// the state: a set whose hash is acked but whose final token differs from `acked_token` (or
 /// whose `acked_token` is unknown) is an empty `delta` (base == expect == section_hash) that
 /// delivers the token, never `unchanged`; an acked hash that differs from the new one with no row
 /// changed is a resync, `full`.
 [[nodiscard]] YUZU_EXPORT ComponentPlan plan_component_section(
-    std::vector<SwComponent> rows, const std::optional<AckedSet>& acked, bool need_full,
+    const std::vector<SwComponent>& rows, const std::optional<AckedSet>& acked, bool need_full,
     std::string_view caller_token, const std::optional<std::string>& acked_token);
 
 /// A status-only section (constrained, timeout, oversize, not_collected, disabled).

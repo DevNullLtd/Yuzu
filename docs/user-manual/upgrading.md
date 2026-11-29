@@ -11,7 +11,7 @@ A statement elsewhere on this page that a rollback, a mixed fleet or an in-place
 
 Running `dev` between releases? Some entries below describe changes on `dev` that are not in a release yet. For what a `git pull` of `dev` changed, run the repository script `python3 scripts/whats-new.py` (`--versions` for the version bumps, rebuild notes and Docker image bumps); see `changelog.d/README.md`.
 
-## Behaviour change: components are sent with the daily software sync, and `native` is on by default
+## ⚠️ Breaking: components are sent with the daily software sync, and `native` is on by default
 
 **In short.** Every agent of this build sends the components found inside applications (Java archives, native libraries, Python distributions and Node packages) with its daily software sync, and the `native` action is on by default. Nothing needs doing to receive the data. To keep the collection off, set a kill switch (below) after the server upgrade and before the agent upgrade. Affected: operators who relied on `native` being switched off, anything that reads the software component views (`GET /api/v1/inventory/software/components`, the MCP tool `query_software_components`), and reviewers of what the agents read on a host. Reference: [The Daily Sync](daily-sync.md#components-in-the-daily-sync).
 
@@ -28,7 +28,8 @@ Running `dev` between releases? Some entries below describe changes on `dev` tha
 
 1. Decide whether any kind should stay off. To stay off, set the switch after the server upgrade and before the agent upgrade: `PUT /api/v1/plugin-config/component_inventory/kill-switch` with `{"enabled": false}` for the whole daily collection, or with `?action=native` (or `scan`, `python`, `node`) for one kind. The switch reaches an agent on its first heartbeat after the server re-reads the stored settings (about a minute) and is honoured at its next collection.
 2. Expect one full component section from every device after the agent upgrade, then deltas.
-3. Watch `yuzu_software_facet_devices_at_limit` and the hosts coverage filter on the first days: a device at the limit reads `unconfirmed`, and the alert is the kill criterion (tighten limits first, then switch the kind off fleet-wide, `native` first).
+   Per device, a full component section holds at most 20,000 rows and about 3 MiB of row text.
+3. Watch `yuzu_software_facet_devices_at_limit` and the hosts coverage filter on the first days: a device at the limit reads `unconfirmed`, and the alert is the kill criterion. The limits are fixed in the agent and change only with an agent release. If the share stays above 5%, switch kinds off fleet-wide, `native` first. Kinds share one walk, so read each kind's own on-demand action on a few at-limit devices to see which walk is largest.
 
 ## ⚠️ Breaking: a Guardian `full_sync` push that would leave no rule an agent can arm is refused (400) unless acknowledged, and is refused (503) when that cannot be read; a push is also refused (503) while the audit log is unavailable, and an MCP push with a non-string `scope` (`null` included) is refused (-32602); the push also gains `emit_verdicts` (census resync) and the baseline-persistence heartbeat gains a malformed-at-boot tag and an unreadable-at-boot tag (#5718, #8019)
 

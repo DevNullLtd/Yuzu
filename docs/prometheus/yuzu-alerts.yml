@@ -9243,13 +9243,14 @@ groups:
           description: >-
             More than 5% of the devices that sent component rows ended their last collection at
             the 45 second or 400,000 directory entry limit of one cycle, with at least 20 such
-            devices, for 24h. This is the kill criterion for the daily component collection:
-            tighten the limits first (they are fixed in the agent and change with an agent
-            release), then switch the kind off fleet-wide with the action-level kill switch,
-            native first (PUT /api/v1/plugin-config/component_inventory/kill-switch?action=native
-            with enabled false in the body). List the devices with
-            GET /api/v1/inventory/software/hosts?component_coverage=incomplete and read each
-            device's token: lim=1 beside a kind marked part is a walk the budget ended.
+            devices, for 24h. This is the kill criterion for the daily component collection. The
+            limits are fixed in the agent and change only with an agent release. If the share
+            stays above 5%, switch kinds off fleet-wide, native first, with the action-level
+            kill switch (PUT /api/v1/plugin-config/component_inventory/kill-switch?action=native
+            with enabled false in the body). Kinds share one walk, so read each kind's own
+            on-demand action on a few at-limit devices to see which walk is largest. List the
+            devices with GET /api/v1/inventory/software/hosts?component_coverage=incomplete and
+            read each device's token: lim=1 beside a kind marked part is a walk the budget ended.
 
   - name: yuzu-delivery
     # Webhook and offload-target delivery backlog. Each store hands deliveries to its own

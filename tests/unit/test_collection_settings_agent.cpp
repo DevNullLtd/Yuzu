@@ -350,6 +350,19 @@ TEST_CASE("settings: the component switches are optional lines and an absent one
     CHECK(set.enabled("component_inventory_node"));
 }
 
+TEST_CASE("settings: a snapshot of the switches is one copy that a later set does not change",
+          "[collection_settings]") {
+    CollectorEnabledSet set;
+    set.set({{"component_inventory", false}, {"component_inventory_native", true}});
+    const auto held = set.snapshot();
+    set.set({{"component_inventory_native", false}}); // the next document
+    CHECK_FALSE(CollectorEnabledSet::is_on(held, "component_inventory"));
+    CHECK(CollectorEnabledSet::is_on(held, "component_inventory_native"));
+    CHECK(CollectorEnabledSet::is_on(held, "component_inventory_scan")); // no entry: on
+    CHECK(CollectorEnabledSet::is_on(set.snapshot(), "component_inventory"));
+    CHECK_FALSE(CollectorEnabledSet::is_on(set.snapshot(), "component_inventory_native"));
+}
+
 TEST_CASE("settings: a valid command persists both keys, replies applied|version, and the tag follows",
           "[collection_settings]") {
     Rig r;
