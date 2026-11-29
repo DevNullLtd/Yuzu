@@ -12,6 +12,11 @@
 
 #include "engine_aware_visibility.hpp"
 
+#include "agent_registry.hpp"          // classify_and_authorize_dispatch: the REAL chokepoint decision
+#include "capability_fragments.hpp"    // the SHIPPED composed catalogue
+#include "dispatch_caller.hpp"
+#include "live_model.hpp"              // the eleven kinds the live read serves
+
 #include "../test_helpers.hpp"
 #include "test_mgmt_group_pg_helper.hpp"
 #include "test_rbac_store_pg_helper.hpp"
@@ -25,6 +30,7 @@
 
 using namespace yuzu::server;
 namespace vis = yuzu::server::visibility;
+namespace live = yuzu::server::live;
 
 namespace {
 
@@ -297,4 +303,71 @@ TEST_CASE("an engine stays empty when the store's probe disagrees with the heade
     auto infra = vis::infrastructure_visible_set(&r.rbac, &r.mgmt, kEngine);
     REQUIRE(infra.has_value());
     CHECK(infra->empty());
+}
+
+// ── The live device read's dispatch authorisation, through the REAL chokepoint decision ─────────
+//
+// REST `POST /api/v1/dex/devices/{id}/live` and MCP `get_device_live` dispatch the kind's own
+// (plugin, action) pair AS THE CALLER, so the global grant each of the eleven pairs needs is decided
+// by `classify_and_authorize_dispatch` against the SHIPPED catalogue (not a stub) with the production
+// binder (`visibility::dispatch_permission`) over a real RbacStore with the seeded roles. All eleven
+// pairs are Inventory:Read, so every role that holds Execution:Execute through a seeded role also
+// holds it; a custom role with Execution:Execute but no Inventory:Read is refused `Forbidden`
+// naming Inventory (the REST answer is the 403 "dispatch denied: reason=forbidden"); with RBAC off
+// every human is admitted and an engine principal is refused.
+TEST_CASE("live kinds: the real dispatch chokepoint admits the seeded roles and refuses a role without "
+          "Inventory:Read, for every served kind",
+          "[pg][live][2146][dispatch]") {
+    VisRig r;
+    const CommandCapabilityRegistry registry{YUZU_ALL_CAPABILITY_FRAGMENTS};
+    REQUIRE(r.rbac.create_role({"ExecNoInventory2146", "", false, 0}).has_value());
+    REQUIRE(r.rbac.set_permission({"ExecNoInventory2146", "Execution", "Execute", "allow"}).has_value());
+    r.grant_user("op-2146", "Operator");
+    r.grant_user("itso-2146", "ITServiceOwner");
+    r.grant_user("admin-2146", "Administrator");
+    r.grant_user("exec-only-2146", "ExecNoInventory2146");
+
+    const auto decide = [&](const std::string& user, const live::LiveKind& lk) {
+        DispatchCaller caller;
+        caller.principal = user;
+        return detail::classify_and_authorize_dispatch(
+            registry, caller, lk.plugin, lk.action,
+            [&](std::string_view principal, std::string_view securable, authz::Operation op) {
+                return vis::dispatch_permission(&r.rbac, principal, securable, op);
+            });
+    };
+    const auto kinds = live::rest_kind_tokens();
+    REQUIRE(kinds.size() == 11);
+    for (const auto& kind : kinds) {
+        DYNAMIC_SECTION(kind) {
+            const auto lk = live::resolve_rest_kind(kind);
+            REQUIRE(lk);
+            for (const char* who : {"op-2146", "itso-2146", "admin-2146"}) {
+                CAPTURE(who);
+                const auto ok = decide(who, *lk);
+                REQUIRE(ok.has_value());
+                CHECK(ok->securable == "Inventory");
+                CHECK(ok->operation == authz::Operation::Read);
+                CHECK(ok->execute_gate == ExecuteGate::None);
+            }
+            // The caller holds Execution:Execute and the per-device gates would pass, but the pair
+            // itself needs Inventory:Read.
+            const auto refused = decide("exec-only-2146", *lk);
+            REQUIRE_FALSE(refused.has_value());
+            CHECK(refused.error().reason == detail::DispatchDenialReason::Forbidden);
+            CHECK(refused.error().securable == "Inventory");
+            CHECK(refused.error().operation == authz::Operation::Read);
+            // A principal with no role at all is refused the same way.
+            const auto nobody = decide("nobody-2146", *lk);
+            REQUIRE_FALSE(nobody.has_value());
+            CHECK(nobody.error().reason == detail::DispatchDenialReason::Forbidden);
+            // RBAC off (legacy-open): any human is admitted, an engine principal never is.
+            r.rbac_off();
+            CHECK(decide("exec-only-2146", *lk).has_value());
+            CHECK(decide("nobody-2146", *lk).has_value());
+            const auto engine = decide(kEngine, *lk);
+            REQUIRE_FALSE(engine.has_value());
+            CHECK(engine.error().reason == detail::DispatchDenialReason::Forbidden);
+        }
+    }
 }

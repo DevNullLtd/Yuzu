@@ -5,6 +5,7 @@
 /// every value must be a stable, bounded, lowercase token.
 
 #include "dispatch_zero_reach.hpp"
+#include "live_model.hpp"
 #include "live_outcome.hpp"
 #include "live_zero_reach_outcome.hpp"
 
@@ -43,14 +44,16 @@ TEST_CASE("LiveOutcome: the closed token set is exactly the ruled one", "[live][
         "route_unreadable", "os_gate_unreadable", "quarantined", "plugin_not_found",
         "kill_switched_os", "device_failed", "device_error", "output_too_large", "timeout",
         "store_degraded", "internal", "tier_refused", "read_only_refused", "approval_refused",
-        "shutting_down", "incomplete", "gate_unreadable", "bad_device_id"};
+        "shutting_down", "incomplete", "gate_unreadable", "bad_device_id",
+        "target_resolution_failed", "no_targets"};
     std::set<std::string> actual;
     for (const auto o : live::kAllLiveOutcomes)
         actual.insert(std::string(live::to_token(o)));
     CHECK(actual == expected);
-    // The vocabulary is 32 tokens: 2 surfaces x 3 kinds x 32 outcomes = 192 series once pre-seeded.
-    CHECK(live::kAllLiveOutcomes.size() == 32);
-    CHECK(expected.size() == 32);
+    // The vocabulary is 34 tokens: 2 surfaces x 23 kind labels (22 kinds and `unknown`) x 34
+    // outcomes = 1564 series once pre-seeded.
+    CHECK(live::kAllLiveOutcomes.size() == 34);
+    CHECK(expected.size() == 34);
 }
 
 TEST_CASE("LiveOutcome: the tokens added after the first release keep their spelling and index", "[live][outcome]") {
@@ -65,6 +68,9 @@ TEST_CASE("LiveOutcome: the tokens added after the first release keep their spel
     // Appended by the merge with dev's device-id floor: the earlier enumerator values did not move.
     CHECK(live::to_token(live::LiveOutcome::kBadDeviceId) == "bad_device_id");
     CHECK(static_cast<std::size_t>(live::LiveOutcome::kBadDeviceId) == 31);
+    // Appended with run coverage (#2673): the earlier enumerator values did not move.
+    CHECK(static_cast<std::size_t>(live::LiveOutcome::kTargetResolutionFailed) == 32);
+    CHECK(static_cast<std::size_t>(live::LiveOutcome::kNoTargets) == 33);
 }
 
 TEST_CASE("live_outcome_for: every ZeroReachCause maps to the outcome with its own token", "[live][outcome]") {
@@ -72,7 +78,8 @@ TEST_CASE("live_outcome_for: every ZeroReachCause maps to the outcome with its o
     constexpr ZeroReachCause kAllCauses[] = {
         ZeroReachCause::Denied,         ZeroReachCause::InvalidScope,    ZeroReachCause::ContainmentUnreadable,
         ZeroReachCause::RouteUnreadable, ZeroReachCause::OsGateUnreadable, ZeroReachCause::Quarantined,
-        ZeroReachCause::PluginNotFound,  ZeroReachCause::KillSwitchedOs,   ZeroReachCause::Generic};
+        ZeroReachCause::PluginNotFound,  ZeroReachCause::KillSwitchedOs,   ZeroReachCause::Generic,
+        ZeroReachCause::TargetResolutionFailed, ZeroReachCause::NoTargets};
     for (const auto cause : kAllCauses) {
         const auto outcome = live::live_outcome_for(cause);
         CAPTURE(static_cast<int>(cause), live::to_token(outcome), yuzu::server::zero_reach_token(cause));
@@ -98,20 +105,34 @@ TEST_CASE("LiveOutcome: the zero-reach tokens match the shared classifier's spel
     CHECK(live::to_token(live::LiveOutcome::kQuarantined) == "quarantined");
     CHECK(live::to_token(live::LiveOutcome::kPluginNotFound) == "plugin_not_found");
     CHECK(live::to_token(live::LiveOutcome::kKillSwitchedOs) == "kill_switched_os");
+    CHECK(live::to_token(live::LiveOutcome::kTargetResolutionFailed) == "target_resolution_failed");
+    CHECK(live::to_token(live::LiveOutcome::kNoTargets) == "no_targets");
 }
 
 TEST_CASE("LiveSurface and kind_label: bounded label values", "[live][outcome]") {
     CHECK(live::to_token(live::LiveSurface::kRest) == "rest");
     CHECK(live::to_token(live::LiveSurface::kMcp) == "mcp");
 
-    CHECK(live::kind_label("uptime") == "uptime");
-    CHECK(live::kind_label("processes") == "processes");
+    // Every one of the 22 kind names is its own label, served or not: serving another kind never
+    // changes the label set.
+    for (const char* k : {"uptime", "processes", "process_tree", "services", "users", "netconfig",
+                          "arp", "dns_cache", "listening", "connections", "capture_sources", "disk",
+                          "hw_disks", "hw_memory", "hw_processors", "hw_drivers", "battery",
+                          "thermal", "smart", "volumes", "adapters", "wifi"}) {
+        CAPTURE(k);
+        CHECK(live::kind_label(k) == k);
+    }
     // Anything else, including a caller-controlled string, collapses to one bounded value.
-    CHECK(live::kind_label("services") == "unknown");
+    CHECK(live::kind_label("unknown") == "unknown");
+    CHECK(live::kind_label("service") == "unknown");
     CHECK(live::kind_label("") == "unknown");
     CHECK(live::kind_label("UPTIME") == "unknown");
     CHECK(live::kind_label("uptime\n") == "unknown");
+    CHECK(live::kind_label("hw_") == "unknown");
     CHECK(live::kind_label(std::string(10000, 'x')) == "unknown");
+    // The label is the vocabulary entry, never the caller's bytes.
+    const std::string caller = "battery";
+    CHECK(live::kind_label(caller).data() != caller.data());
 }
 
 // UP-8: the outcome of a REFUSED re-decision of the per-device scoped gate. A store degrade is
@@ -141,10 +162,28 @@ TEST_CASE("live metric names and the closed label walks", "[live][outcome][2146]
     CHECK(std::string_view(live::kLiveInFlightMetric) == "yuzu_server_live_in_flight");
     CHECK(live::kAllLiveSurfaces.size() == 2);
     // Every value kind_label can return is in the walk, and nothing else is.
-    for (const auto k : {"uptime", "processes", "anything-else", ""}) {
+    for (const auto& k : yuzu::server::live::dashboard_kind_tokens()) {
         const auto label = live::kind_label(k);
         CHECK(std::find(live::kAllKindLabels.begin(), live::kAllKindLabels.end(), label) !=
               live::kAllKindLabels.end());
     }
-    CHECK(live::kAllKindLabels.size() == 3);
+    for (const auto k : {"anything-else", ""}) {
+        CHECK(live::kind_label(k) == "unknown");
+    }
+    CHECK(live::kAllKindLabels.size() == 23);
+}
+
+TEST_CASE("kind label vocabulary equals the kind table plus unknown, in table order",
+          "[live][outcome][2146]") {
+    // Both directions: a row added to the table without a label, and a label with no row, fail.
+    const auto tokens = yuzu::server::live::dashboard_kind_tokens();
+    REQUIRE(tokens.size() + 1 == live::kAllKindLabels.size());
+    for (std::size_t i = 0; i < tokens.size(); ++i) {
+        CAPTURE(i, tokens[i]);
+        CHECK(live::kAllKindLabels[i] == tokens[i]);
+    }
+    CHECK(live::kAllKindLabels.back() == "unknown");
+    // No duplicates.
+    std::set<std::string_view> unique(live::kAllKindLabels.begin(), live::kAllKindLabels.end());
+    CHECK(unique.size() == live::kAllKindLabels.size());
 }

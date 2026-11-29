@@ -40,8 +40,11 @@ file_search_plugin_lib = shared_library(
     include_directories('../../shared'),
     include_directories('src'),  # file_search_*.hpp, which include one another by angle brackets
     include_directories('../component_inventory/src'),  # lateral: component_walk.hpp, component_legs.hpp
+    include_directories('../../core/src'),  # device_load_read.hpp: agent core's device load reading
   ],
   dependencies: file_search_deps,
   install: true,
   install_dir: get_option('libdir') / 'yuzu' / 'plugins',
 )
+# deploy_dlls (root meson.build) waits for every library in this list (#8926).
+yuzu_plugin_libs += file_search_plugin_lib

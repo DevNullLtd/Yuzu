@@ -618,6 +618,23 @@ TEST_CASE("decide_step_up (binding): the durable age is a second, database-clock
     }
 }
 
+TEST_CASE("decide_step_up: the cached monotonic anchor is inclusive at the window, in whole seconds",
+          "[stepup][gate]") {
+    // The cached arm ages the proof in whole seconds (duration_cast truncates), so a proof exactly
+    // `window` seconds old passes for just under one more second: `<=` passes here, a `<`
+    // regression fails. An OIDC session reads no stored proof, so this arm alone decides (for OIDC
+    // it is the only freshness check). Only in-memory work runs between make_session and the
+    // gate's clock read (no store read), far inside that second even under TSan. The durable
+    // row's millisecond boundary is pinned above and in test_mfa_step_up.cpp (#8095).
+    int calls = 0;
+    const auto at = make_session("oidc:i#a", "oidc", Role::admin, ago(300s));
+    CHECK(decide_with(at, status_enrolled(1), proof_row(1, kDbNowMs, 0), calls, 300).passed());
+    const auto past = make_session("oidc:i#a", "oidc", Role::admin, ago(301s));
+    CHECK(decide_with(past, status_enrolled(1), proof_row(1, kDbNowMs, 0), calls, 300).decision ==
+          StepUpDecision::kChallenge);
+    CHECK(calls == 0);
+}
+
 // ── decide_step_up: the two factor-credential rows (#6079) ──────────────────────────────────────
 
 TEST_CASE("decide_step_up (kFactorCredential): the window is the approver window and the hatch "

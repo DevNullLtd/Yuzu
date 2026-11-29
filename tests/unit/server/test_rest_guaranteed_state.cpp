@@ -25,6 +25,7 @@
 #include "dex_app_perf_model.hpp" // the app-perf read types (slice-2)
 #include "dispatch_denial.hpp"    // #7114: the chokepoint refusal the live stub can return
 #include "guaranteed_state_store.hpp"
+#include "guardian_push_builder.hpp" // kKnownGuardPairs: the refusal remediation names every pair
 #include "management_group_store.hpp"
 #include "mfa_step_up.hpp"
 #include "oidc_provider.hpp"
@@ -38,6 +39,7 @@
 #include "guardian_api_local.hpp" // ADR-0031 WS-A4 (ninth family): wire the real GuardianApi seam
 #include "mcp_retry.hpp" // kGuardianCensusDeviceTimeoutMessage/Remedy: the 57014 response wording (#7217)
 #include "live_outcome.hpp" // the closed outcome vocabulary the pre-seeding walks
+#include "live_model.hpp" // kMaxLiveRows: the parser bound the cap-hit test crosses
 #include "rest_api_v1.hpp"
 #include "test_dex_perf_api_double.hpp"
 #include "test_events_table_lock.hpp"
@@ -51,6 +53,7 @@
 
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <httplib.h>
 #include <libpq-fe.h>
@@ -130,6 +133,13 @@ yuzu::test::PgTestTemplate baselinestore_tpl{"baselinestore", [](const std::stri
         throw std::runtime_error("baselinestore template: store failed to migrate");
 }};
 
+// A structured spec an agent can arm (a spark and an assertion, each typed): the default for a
+// seeded rule, so a full_sync push counts it. Pass spec_json explicitly for a header-only state.
+constexpr const char* kArmableSpecJson =
+    R"({"spark":{"type":"registry-change","params":{"hive":"HKLM"}},)"
+    R"("assertion":{"type":"registry-value-equals","params":{"value_name":"Start","expected":"4"}},)"
+    R"("remediation":{"type":"alert-only"}})";
+
 struct RestGsHarness {
     // Each TempDbFile sits ABOVE its store unique_ptr: members destruct in
     // reverse order, so the store closes its SQLite handle before the backing
@@ -176,6 +186,11 @@ struct RestGsHarness {
     std::optional<yuzu::test::PostgresTestDb> bl_db_pg;
     std::optional<yuzu::server::pg::PgPool> bl_pool;
     std::unique_ptr<BaselineStore> baseline_store;
+    // A Baseline store whose pool cannot connect, so it constructs CLOSED (is_open() false). Wired
+    // into the push route instead of `baseline_store` when closed_baseline_store_arg is set (#5718).
+    std::optional<yuzu::server::pg::PgPool> closed_bl_pool;
+    std::unique_ptr<BaselineStore> closed_baseline_store;
+    bool wire_closed_baseline_store{false};
 
     // ADR-0017 authorize_list_read confinement for the fleet /guaranteed-state/status
     // route. `rbac_` is a FRESH store with RBAC left disabled (the
@@ -227,9 +242,17 @@ struct RestGsHarness {
     // Calls the wired guardian_push_fn received (POST /push's fan-out), so a test can prove a
     // refused request never reached it.
     int guardian_push_calls{0};
+    // The arguments of the LAST guardian_push_fn call (#5718), so a test can prove the route
+    // handed the fan-out the values the request carried, in the right positions.
+    std::string last_push_scope;
+    bool last_push_full_sync{false};
+    bool last_push_emit_verdicts{false};
     // What the wired guardian_push_fn returns: an agent count, -1 for an unparseable scope or
     // -2 for a degraded store the fan-out reads.
     int guardian_push_result{0};
+    // The target list the wired fan-out reports to the route's push-intent hook (#5718), in the
+    // order the real fan-out would send in. Empty by default: an empty resolved set.
+    std::vector<std::string> push_targets;
     // MFA step-up seam, wired into every route that takes one. Unset = permissive. A test sets
     // it to stand in for a failed or stale step-up: a gate returning false has already written
     // its own response and the route stops. `step_up_actions` records every action label the
@@ -422,6 +445,10 @@ struct RestGsHarness {
     /// toggle proves the REST handler's OWN null check, independent of that.
     bool wire_dex_api_{true};
 
+    /// false → the routes were registered with a NULL Baseline store (an unwired deployment); the
+    /// store object still exists for seeding. Set by the constructor, read at registration.
+    bool wire_baseline_store{true};
+
     // Declared LAST (was first): sink's registered handlers capture `this` and
     // dereference owner members (auth_routes_, rbac_/mgmt_ bundles, api, ...)
     // declared above — CLAUDE.md's test-conventions rule ("fixtures must
@@ -460,6 +487,12 @@ struct RestGsHarness {
                            // register (a route captures the list by value); empty keeps the
                            // same-host-only behaviour every other test here relies on.
                            std::vector<std::string> csrf_trusted_origins = {},
+                           // false -> the routes get a NULL Baseline store (#5718: POST /push
+                           // with full_sync must then refuse with a 503).
+                           bool wire_baseline_store_arg = true,
+                           // true -> the push route gets a CLOSED Baseline store (a pool that
+                           // cannot connect), the transient twin of the unwired case above.
+                           bool closed_baseline_store_arg = false,
                            // The global cap of `live_budget` (0: every acquire is refused).
                            std::size_t live_global_cap =
                                yuzu::server::detail::kTargetHeldOpenStreamsDefault,
@@ -469,7 +502,9 @@ struct RestGsHarness {
         : wire_live_deps(live_deps),
           live_budget(yuzu::server::detail::StreamBudget::Config{.global_cap = live_global_cap}),
           wire_exec_visible(with_exec_visible),
-          wire_list_read_fn_(wire_list_read_fn), wire_dex_api_(wire_dex_api) {
+          wire_list_read_fn_(wire_list_read_fn), wire_dex_api_(wire_dex_api),
+          wire_baseline_store(wire_baseline_store_arg),
+          wire_closed_baseline_store(closed_baseline_store_arg) {
         if (yuzu::test::pg_admin_dsn_env() == nullptr) {
             SKIP("YUZU_TEST_POSTGRES_DSN not set - Postgres test skipped");
         }
@@ -492,6 +527,12 @@ struct RestGsHarness {
         REQUIRE(bl_pool->valid());
         baseline_store = std::make_unique<BaselineStore>(*bl_pool);
         REQUIRE(baseline_store->is_open());
+        if (wire_closed_baseline_store) {
+            closed_bl_pool.emplace(yuzu::server::pg::PgPool::Options{
+                .conninfo = "host=192.0.2.1 port=1 connect_timeout=1", .size = 1});
+            closed_baseline_store = std::make_unique<BaselineStore>(*closed_bl_pool);
+            REQUIRE_FALSE(closed_baseline_store->is_open());
+        }
 
         auth_routes_ =
             std::make_unique<AuthRoutes>(auth_cfg_, auth_mgr_, &rbac_, api_tokens_.get(),
@@ -859,14 +900,28 @@ struct RestGsHarness {
                                 return !step_up || step_up(req, res, session, action);
                             },
                             /*guardian_push_fn=*/
-                            [this](const std::string&, bool) {
-                                ++guardian_push_calls;
+                            [this](const std::string& scope, bool full_sync, bool emit_verdicts,
+                                   const yuzu::server::guardian::PushIntentFn& on_intent) {
+                                last_push_scope = scope;
+                                last_push_full_sync = full_sync;
+                                last_push_emit_verdicts = emit_verdicts;
+                                // What the real fan-out does with the hook (server.cpp): once the
+                                // targets have resolved, and before the first send, hand them to
+                                // the route; a false return means nothing was sent. A -1/-2 answer
+                                // is decided before that point and never calls the hook.
+                                if (guardian_push_result >= 0 && on_intent &&
+                                    !on_intent(push_targets))
+                                    return yuzu::server::guardian::kPushAuditRefused;
+                                ++guardian_push_calls; // a fan-out that sent (or answered an error)
                                 return guardian_push_result;
                             },
                             dex_perf_fn_,
                             net_perf_fn_,
                             /*lockout_clear_fn=*/{},
-                            baseline_store.get(),
+                            wire_baseline_store ? (wire_closed_baseline_store
+                                                       ? closed_baseline_store.get()
+                                                       : baseline_store.get())
+                                                : nullptr,
                             wire_scoped_perm ? RestApiV1::ScopedPermFn{scoped_perm_fn}
                                              : RestApiV1::ScopedPermFn{},
                             /*software_inventory_store=*/nullptr,
@@ -960,10 +1015,13 @@ struct RestGsHarness {
     }
 
     // Seed a Guard rule (name resolves in the route's list_rules() lookup).
-    void seed_rule(const std::string& rule_id, const std::string& name) {
+    void seed_rule(const std::string& rule_id, const std::string& name, bool enabled = true,
+                   const std::string& spec_json = kArmableSpecJson) {
         GuaranteedStateRuleRow r;
         r.rule_id = rule_id;
         r.name = name;
+        r.enabled = enabled;
+        r.spec_json = spec_json;
         REQUIRE(store->create_rule(r).has_value());
     }
 
@@ -1348,6 +1406,27 @@ TEST_CASE("REST gs.rules: delete unknown id → 404 + denied audit",
     CHECK(h.audit_log[0].result == "denied");
 }
 
+namespace {
+// The value of ` key=` in an audit detail, up to the next space ("" when absent). Used for the
+// #5718 push-correlation keys, whose values (a random id, a digest, counts) have no spaces.
+std::string detail_token(const std::string& detail, const std::string& key) {
+    const std::string needle = " " + key + "=";
+    const auto at = detail.find(needle);
+    if (at == std::string::npos)
+        return {};
+    const auto from = at + needle.size();
+    return detail.substr(from, detail.find(' ', from) - from);
+}
+// The digest of the sorted ids `agent-a`, `agent-b`, `agent-c`, each followed by one newline:
+//   printf 'agent-a\nagent-b\nagent-c\n' | sha256sum
+// Pinned as a literal produced by that command, never by calling the production helper.
+constexpr const char* kThreeAgentDigest =
+    "c87a51148622a8731975c2a8aec2e4c0df5991d3653430087ea2ed99d72aa4d2";
+// The digest of the empty string (`printf '' | sha256sum`): an empty resolved set.
+constexpr const char* kEmptySetDigest =
+    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+} // namespace
+
 TEST_CASE("REST gs.push: returns 202 + audits the operator action",
           "[pg][rest][guaranteed_state][push]") {
     RestGsHarness h;
@@ -1356,8 +1435,9 @@ TEST_CASE("REST gs.push: returns 202 + audits the operator action",
                       RestGsHarness::make_rule_body("r-001", "rule-a"))
                 ->status == 201);
     nlohmann::json push;
-    push["scope"] = "tag:env=prod";
+    push["scope"] = "tag:env == \"prod\"";
     push["full_sync"] = true;
+    push["acknowledge_empty_rule_set"] = true;
     auto res = h.sink.Post("/api/v1/guaranteed-state/push", push.dump());
     REQUIRE(res);
     CHECK(res->status == 202);
@@ -1369,8 +1449,25 @@ TEST_CASE("REST gs.push: returns 202 + audits the operator action",
     CHECK(res->body.find("\"rules\":1") != std::string::npos);
     CHECK(res->body.find("\"agents\":") != std::string::npos);
 
-    REQUIRE(h.audit_log.size() == 2); // create + push
-    const auto& push_audit = h.audit_log[1];
+    // create, then the push's `attempted` row (written before the fan-out, #5718), then its
+    // outcome row.
+    REQUIRE(h.audit_log.size() == 3);
+    const auto& attempted_audit = h.audit_log[1];
+    CHECK(attempted_audit.action == "guaranteed_state.push");
+    CHECK(attempted_audit.result == "attempted");
+    CHECK(attempted_audit.target_type == "GuaranteedState");
+    CHECK(attempted_audit.target_id == "");
+    // The attempted row records the INTENT: the push id, how many agents the push resolved to
+    // (none here: the harness resolves an empty set) and the digest of that set.
+    const std::string attempted_push_id = detail_token(attempted_audit.detail, "push_id");
+    CHECK(attempted_push_id.rfind("push-", 0) == 0);
+    // A rule is stored but no Baseline is deployed, so the empty-rule-set acknowledgement is what
+    // admitted this push and the attempted row records it between emit_verdicts and push_id.
+    CHECK(attempted_audit.detail ==
+          "rules=1 full_sync=true scope=\"tag:env == \\\"prod\\\"\" emit_verdicts=false "
+          "ack_empty_rule_set=true push_id=" +
+              attempted_push_id + " targets=0 targets_sha256=" + kEmptySetDigest);
+    const auto& push_audit = h.audit_log[2];
     CHECK(push_audit.action == "guaranteed_state.push");
     // Vocabulary matches sibling handlers: "success" (not the prior novel
     // "accepted"), target_id is empty because a push is fleet-level rather
@@ -1381,10 +1478,16 @@ TEST_CASE("REST gs.push: returns 202 + audits the operator action",
     CHECK(push_audit.target_type == "GuaranteedState");
     CHECK(push_audit.detail.find("rules=1") != std::string::npos);
     CHECK(push_audit.detail.find("full_sync=true") != std::string::npos);
-    CHECK(push_audit.detail.find("scope=\"tag:env=prod\"") != std::string::npos);
+    CHECK(push_audit.detail.find("scope=\"tag:env == \\\"prod\\\"\"") != std::string::npos);
     // Audit detail records the dispatched agent count, not the retired
     // fan_out_deferred_pr3 marker (push now actually delivers).
     CHECK(push_audit.detail.find("agents=") != std::string::npos);
+    // The outcome row repeats the push id and adds reached=; the 202 body carries the same id.
+    CHECK(detail_token(push_audit.detail, "push_id") == attempted_push_id);
+    CHECK(detail_token(push_audit.detail, "reached") == "0");
+    const auto body = nlohmann::json::parse(res->body, nullptr, false);
+    REQUIRE_FALSE(body.is_discarded());
+    CHECK(body["data"]["push_id"] == attempted_push_id);
 }
 
 TEST_CASE("REST gs.push: sanitizes scope before embedding in audit detail",
@@ -1410,8 +1513,22 @@ TEST_CASE("REST gs.push: sanitizes scope before embedding in audit detail",
     REQUIRE(res);
     CHECK(res->status == 202);
 
-    REQUIRE(h.audit_log.size() == 1);
-    const auto& push_audit = h.audit_log[0];
+    // The attempted row (#5718) and the outcome row both embed the scope, so both are checked.
+    REQUIRE(h.audit_log.size() == 2);
+    CHECK(h.audit_log[0].action == "guaranteed_state.push");
+    CHECK(h.audit_log[0].result == "attempted");
+    for (const auto& row : h.audit_log) {
+        CHECK(row.detail.find('\r') == std::string::npos);
+        CHECK(row.detail.find('\n') == std::string::npos);
+        CHECK(row.detail.find('\0') == std::string::npos);
+        CHECK(row.detail.find(" result=\"denied\"") == std::string::npos);
+        CHECK(row.detail.find("bar\\\\") != std::string::npos);
+    }
+    // The new keys sit after the sanitised scope and emit_verdicts, so an injected fragment
+    // inside the scope cannot stand in for them.
+    CHECK(h.audit_log[0].detail.find(" emit_verdicts=false push_id=push-") != std::string::npos);
+    CHECK(h.audit_log[0].detail.find(" targets=0 targets_sha256=") != std::string::npos);
+    const auto& push_audit = h.audit_log[1];
     CHECK(push_audit.action == "guaranteed_state.push");
     CHECK(push_audit.result == "success");
     // Control bytes (CR/LF/NUL/TAB and the rest of C0) are dropped entirely
@@ -1436,6 +1553,10 @@ TEST_CASE("REST gs.push: sanitizes scope before embedding in audit detail",
     CHECK(d.find("rules=0") != std::string::npos);
     CHECK(d.find("full_sync=false") != std::string::npos);
     CHECK(d.find("agents=") != std::string::npos);
+    // #5718: the new suffix sits at the very end, after the sanitised scope, so an injected
+    // fragment inside the scope cannot stand in for it.
+    CHECK(d.find(" emit_verdicts=false push_id=push-") != std::string::npos);
+    CHECK(d.ends_with(" reached=0"));
 }
 
 TEST_CASE("REST gs.events: filter + limit pagination", "[pg][rest][guaranteed_state][events]") {
@@ -1920,6 +2041,7 @@ TEST_CASE("REST gs.push: a cookie session with a cross-site Origin is refused 40
           "[pg][rest][guaranteed_state][push][csrf]") {
     RestGsHarness h;
     h.sink.default_headers = {{"Host", "yuzu.test"}, {"Origin", "https://evil.example"}};
+    // Unacknowledged on purpose: a guard placed ahead of the CSRF gate would answer 400 here.
     auto res = h.sink.Post("/api/v1/guaranteed-state/push", R"({"full_sync":true})");
     REQUIRE(res);
     CHECK(res->status == 403);
@@ -1979,7 +2101,8 @@ TEST_CASE("REST gs.push: the degraded-store sentinel is a retryable 503 whose me
           "[pg][rest][guaranteed_state][push]") {
     RestGsHarness h;
     h.guardian_push_result = -2;
-    auto res = h.sink.Post("/api/v1/guaranteed-state/push", R"({"scope":"tag:role=printer"})");
+    auto res =
+        h.sink.Post("/api/v1/guaranteed-state/push", R"({"scope":"tag:role == \"printer\""})");
     REQUIRE(res);
     CHECK(res->status == 503);
     const auto j = nlohmann::json::parse(res->body, nullptr, false);
@@ -1991,10 +2114,13 @@ TEST_CASE("REST gs.push: the degraded-store sentinel is a retryable 503 whose me
     for (const char* cause : {"Baseline", "tag", "custom-property", "management-group"})
         CHECK(message.find(cause) != std::string::npos);
     CHECK(j["error"]["retry_after_ms"] == 5000);
+    // A degraded read is decided while the targets are being resolved, before anything was about
+    // to be sent, so only the denied row is written (#5718); it carries the push id.
     REQUIRE(push_rows(h) == 1);
     REQUIRE(h.audit_log.size() == 1);
     CHECK(h.audit_log[0].result == "denied");
     CHECK(h.audit_log[0].detail.rfind("store degraded scope=", 0) == 0);
+    CHECK(detail_token(h.audit_log[0].detail, "push_id").rfind("push-", 0) == 0);
 }
 
 TEST_CASE("REST gs.push: the same-site gate runs before the body is read, so a cross-site request "
@@ -2057,6 +2183,7 @@ TEST_CASE("REST gs.push: a cross-site refusal whose csrf.denied row cannot persi
     RestGsHarness h;
     h.audit_succeeds = false;
     h.sink.default_headers = {{"Host", "yuzu.test"}, {"Origin", "https://evil.example"}};
+    // Unacknowledged on purpose: a guard placed ahead of the CSRF gate would answer 400 here.
     auto res = h.sink.Post("/api/v1/guaranteed-state/push", R"({"full_sync":true})");
     REQUIRE(res);
     CHECK(res->status == 403);
@@ -2087,6 +2214,1269 @@ TEST_CASE("REST gs.push: a failing step-up with a cross-site Origin is the step-
     REQUIRE(h.step_up_actions.size() == 1);
     CHECK(h.step_up_actions[0] == "POST /api/v1/guaranteed-state/push");
     CHECK(h.guardian_push_calls == 0);
+}
+
+// ---- #5718: emit_verdicts on POST /api/v1/guaranteed-state/push -------------------------------
+
+TEST_CASE("REST gs.push: emit_verdicts and full_sync reach the fan-out in their own positions",
+          "[pg][rest][guaranteed_state][push][5718]") {
+    RestGsHarness h;
+
+    SECTION("emit_verdicts true with full_sync false") {
+        auto res = h.sink.Post(
+            "/api/v1/guaranteed-state/push",
+            R"({"scope":"tag:env == \"prod\"","full_sync":false,"emit_verdicts":true})");
+        REQUIRE(res);
+        CHECK(res->status == 202);
+        REQUIRE(h.guardian_push_calls == 1);
+        CHECK(h.last_push_scope == "tag:env == \"prod\"");
+        CHECK_FALSE(h.last_push_full_sync);
+        CHECK(h.last_push_emit_verdicts);
+    }
+    SECTION("full_sync true with emit_verdicts omitted") {
+        auto res = h.sink.Post("/api/v1/guaranteed-state/push", R"({"full_sync":true,"acknowledge_empty_rule_set":true})");
+        REQUIRE(res);
+        CHECK(res->status == 202);
+        REQUIRE(h.guardian_push_calls == 1);
+        CHECK(h.last_push_full_sync);
+        CHECK_FALSE(h.last_push_emit_verdicts);
+    }
+    SECTION("both true") {
+        auto res = h.sink.Post("/api/v1/guaranteed-state/push",
+                               R"({"full_sync":true,"emit_verdicts":true,"acknowledge_empty_rule_set":true,"acknowledge_fleet_wide":true})");
+        REQUIRE(res);
+        CHECK(res->status == 202);
+        REQUIRE(h.guardian_push_calls == 1);
+        CHECK(h.last_push_full_sync);
+        CHECK(h.last_push_emit_verdicts);
+    }
+    SECTION("an explicit false is read as false, and an empty body defaults both to false") {
+        auto res = h.sink.Post("/api/v1/guaranteed-state/push", R"({"emit_verdicts":false})");
+        REQUIRE(res);
+        CHECK(res->status == 202);
+        REQUIRE(h.guardian_push_calls == 1);
+        CHECK_FALSE(h.last_push_emit_verdicts);
+
+        auto res2 = h.sink.Post("/api/v1/guaranteed-state/push", R"({})");
+        REQUIRE(res2);
+        CHECK(res2->status == 202);
+        REQUIRE(h.guardian_push_calls == 2);
+        CHECK_FALSE(h.last_push_full_sync);
+        CHECK_FALSE(h.last_push_emit_verdicts);
+    }
+}
+
+TEST_CASE("REST gs.push: a present emit_verdicts that is not a JSON boolean is 400 with one "
+          "denied audit row and no fan-out",
+          "[pg][rest][guaranteed_state][push][5718]") {
+    RestGsHarness h;
+    const auto bad = GENERATE(as<std::string>{}, R"("true")", "1", "0", "null", "[true]",
+                              R"({"v":true})", R"("")");
+    INFO("emit_verdicts = " << bad);
+    auto res = h.sink.Post("/api/v1/guaranteed-state/push",
+                           R"({"full_sync":true,"emit_verdicts":)" + bad + "}");
+    REQUIRE(res);
+    CHECK(res->status == 400);
+    const auto j = nlohmann::json::parse(res->body, nullptr, false);
+    REQUIRE_FALSE(j.is_discarded());
+    CHECK(j["error"]["message"] == "emit_verdicts must be a JSON boolean");
+    CHECK(h.guardian_push_calls == 0);
+    REQUIRE(push_rows(h) == 1);
+    REQUIRE(h.audit_log.size() == 1);
+    CHECK(h.audit_log[0].result == "denied");
+    CHECK(h.audit_log[0].detail == "invalid emit_verdicts");
+}
+
+TEST_CASE("REST gs.push: the audit detail keeps emit_verdicts before the push id and the 202 body "
+          "echoes both flags",
+          "[pg][rest][guaranteed_state][push][5718]") {
+    RestGsHarness h;
+    for (const bool emit : {true, false}) {
+        INFO("emit_verdicts " << emit);
+        h.audit_log.clear();
+        nlohmann::json push;
+        push["scope"] = "tag:env == \"prod\"";
+        push["full_sync"] = !emit; // asymmetric, so a swap of the two flags is caught
+        push["acknowledge_empty_rule_set"] = true;
+        push["emit_verdicts"] = emit;
+        auto res = h.sink.Post("/api/v1/guaranteed-state/push", push.dump());
+        REQUIRE(res);
+        CHECK(res->status == 202);
+
+        // The attempted row (#5718) precedes the outcome row; the outcome row is the last.
+        REQUIRE(push_rows(h) == 2);
+        REQUIRE(h.audit_log.back().result == "success");
+        const auto& d = h.audit_log.back().detail;
+        // The prefix SIEM parsers already read is unchanged: agents=<N> still precedes the
+        // emit_verdicts key, and the #5718 correlation keys (push_id, reached) follow it.
+        CHECK(d.find(std::string{" emit_verdicts="} + (emit ? "true" : "false") +
+                     " push_id=push-") != std::string::npos);
+        CHECK(d.ends_with(" reached=0"));
+        CHECK(d.find("agents=0 emit_verdicts=") != std::string::npos);
+        CHECK(d.find(std::string{"full_sync="} + (!emit ? "true" : "false")) != std::string::npos);
+
+        const auto j = nlohmann::json::parse(res->body, nullptr, false);
+        REQUIRE_FALSE(j.is_discarded());
+        const auto& data = j["data"];
+        REQUIRE(data.contains("full_sync"));
+        REQUIRE(data.contains("emit_verdicts"));
+        CHECK(data["full_sync"].is_boolean());
+        CHECK(data["emit_verdicts"].is_boolean());
+        CHECK(data["full_sync"].get<bool>() == !emit);
+        CHECK(data["emit_verdicts"].get<bool>() == emit);
+    }
+}
+
+TEST_CASE("REST gs.push: the 202 body carries the Spark-only note exactly when emit_verdicts is "
+          "true",
+          "[pg][rest][guaranteed_state][push][5718]") {
+    // The literal text is the contract: an operator reads agents=N as "N honoured the request"
+    // unless the response itself says that N counts dispatches (no released agent runs the
+    // Spark detection path, so each ignores the flag).
+    const std::string expected =
+        "agents counts dispatches, not honoured requests: an agent that does not run the Spark "
+        "detection path (every released agent today) ignores emit_verdicts. Verify per rule with "
+        "the rule-status route.";
+    RestGsHarness h;
+
+    SECTION("flagged: note present, exactly the contract text, and the other fields unchanged") {
+        auto res = h.sink.Post("/api/v1/guaranteed-state/push",
+                               R"({"full_sync":true,"emit_verdicts":true,"acknowledge_empty_rule_set":true,"acknowledge_fleet_wide":true})");
+        REQUIRE(res);
+        CHECK(res->status == 202);
+        const auto j = nlohmann::json::parse(res->body, nullptr, false);
+        REQUIRE_FALSE(j.is_discarded());
+        const auto& data = j["data"];
+        REQUIRE(data.contains("note"));
+        REQUIRE(data["note"].is_string());
+        CHECK(data["note"].get<std::string>() == expected);
+        CHECK(data["queued"] == true);
+        CHECK(data["emit_verdicts"] == true);
+    }
+    SECTION("unflagged: the note key is absent, not empty") {
+        for (const char* body : {R"({"full_sync":true,"acknowledge_empty_rule_set":true})", R"({"emit_verdicts":false})", R"({})"}) {
+            INFO(body);
+            auto res = h.sink.Post("/api/v1/guaranteed-state/push", body);
+            REQUIRE(res);
+            CHECK(res->status == 202);
+            const auto j = nlohmann::json::parse(res->body, nullptr, false);
+            REQUIRE_FALSE(j.is_discarded());
+            CHECK_FALSE(j["data"].contains("note"));
+            CHECK(res->body.find("\"note\"") == std::string::npos);
+        }
+    }
+}
+
+// #5718: "no audit row, no mutation" for the fleet-wide push, the same posture as the sibling
+// policy-generation raise route. The attempted row is written before the fan-out is asked; the
+// outcome row follows; a failure to persist the attempted row refuses with 503 and no dispatch.
+TEST_CASE("REST gs.push: the attempted audit row is written before the fan-out and the outcome "
+          "row follows it",
+          "[pg][rest][guaranteed_state][push][5718]") {
+    RestGsHarness h;
+    // (result, fan-out calls so far) at each row write, in order.
+    std::vector<std::pair<std::string, int>> order;
+    h.on_audit = [&](const std::string& result) {
+        order.emplace_back(result, h.guardian_push_calls);
+    };
+    h.guardian_push_result = 4;
+    for (const bool emit : {true, false}) {
+        INFO("emit_verdicts " << emit);
+        order.clear();
+        h.audit_log.clear();
+        h.guardian_push_calls = 0;
+        auto res = h.sink.Post(
+            "/api/v1/guaranteed-state/push",
+            std::string(R"({"scope":"tag:env == \"prod\"","full_sync":true,"acknowledge_empty_rule_set":true,"emit_verdicts":)") +
+                (emit ? "true" : "false") + "}");
+        REQUIRE(res);
+        CHECK(res->status == 202);
+        REQUIRE(order.size() == 2);
+        CHECK(order[0].first == "attempted");
+        CHECK(order[0].second == 0); // no fan-out yet when the attempted row is written
+        CHECK(order[1].first == "success");
+        CHECK(order[1].second == 1); // the outcome row follows the fan-out
+        REQUIRE(h.audit_log.size() == 2);
+        const std::string flag = std::string("emit_verdicts=") + (emit ? "true" : "false");
+        CHECK(h.audit_log[0].action == "guaranteed_state.push");
+        CHECK(h.audit_log[0].target_type == "GuaranteedState");
+        CHECK(h.audit_log[0].target_id == "");
+        const std::string id = detail_token(h.audit_log[0].detail, "push_id");
+        CHECK(id.rfind("push-", 0) == 0);
+        // The empty-rule-set acknowledgement is what admitted this push (nothing is stored), so the
+        // attempted row records it between emit_verdicts and push_id; the outcome row does not.
+        CHECK(h.audit_log[0].detail ==
+              "rules=0 full_sync=true scope=\"tag:env == \\\"prod\\\"\" " + flag +
+                  " ack_empty_rule_set=true push_id=" + id +
+                  " targets=0 targets_sha256=" + kEmptySetDigest);
+        CHECK(h.audit_log[1].detail ==
+              "rules=0 full_sync=true scope=\"tag:env == \\\"prod\\\"\" agents=4 " + flag +
+                  " push_id=" + id + " reached=4");
+    }
+}
+
+TEST_CASE("REST gs.push: an attempted row that cannot persist refuses with 503 and no fan-out",
+          "[pg][rest][guaranteed_state][push][5718]") {
+    RestGsHarness h;
+    h.on_audit = [&](const std::string& result) {
+        if (result == "attempted")
+            h.audit_succeeds = false; // the evidence row cannot be stored
+    };
+    auto res =
+        h.sink.Post("/api/v1/guaranteed-state/push",
+                    R"({"scope":"tag:env == \"prod\"","full_sync":true,"emit_verdicts":true,"acknowledge_empty_rule_set":true})");
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
+    const auto j = nlohmann::json::parse(res->body, nullptr, false);
+    REQUIRE_FALSE(j.is_discarded());
+    CHECK(j["error"]["message"] == "audit log unavailable; the change was not made");
+    CHECK(j["error"]["retry_after_ms"] == 5000);
+    CHECK(h.guardian_push_calls == 0); // nothing was dispatched
+    REQUIRE(h.audit_log.size() == 1);  // and no outcome row was written
+    CHECK(h.audit_log[0].result == "attempted");
+}
+
+// Current behaviour, pinned as the code does it: the route does not read the outcome row's result,
+// so a lost closing row does not change the response. The push was dispatched; the 202 reports it
+// and carries no audit_persisted signal, and the attempted row stands as the evidence that the
+// push started. (Signalling a lost outcome row on REST is a separate follow-up, not changed here.)
+TEST_CASE("REST gs.push: an outcome row that cannot persist after a stored attempted row still "
+          "answers 202 with the dispatch result",
+          "[pg][rest][guaranteed_state][push][5718]") {
+    RestGsHarness h;
+    h.guardian_push_result = 4;
+    h.on_audit = [&](const std::string& result) {
+        if (result == "success")
+            h.audit_succeeds = false; // the closing evidence row cannot be stored
+    };
+    auto res =
+        h.sink.Post("/api/v1/guaranteed-state/push",
+                    R"({"scope":"tag:env == \"prod\"","full_sync":true,"emit_verdicts":true,"acknowledge_empty_rule_set":true})");
+    REQUIRE(res);
+    CHECK(res->status == 202);
+    CHECK(res->get_header_value("Sec-Audit-Failed").empty());
+    const auto j = nlohmann::json::parse(res->body, nullptr, false);
+    REQUIRE_FALSE(j.is_discarded());
+    CHECK(j["data"]["queued"] == true);
+    CHECK(j["data"]["agents"] == 4);
+    CHECK(j["data"]["emit_verdicts"] == true);
+    CHECK_FALSE(j["data"].contains("audit_persisted"));
+    CHECK(h.guardian_push_calls == 1); // dispatched exactly once
+    REQUIRE(h.audit_log.size() == 2);
+    CHECK(h.audit_log[0].result == "attempted"); // the stored attempted row stands
+    CHECK(h.audit_log[1].result == "success");   // the write that was lost
+}
+
+TEST_CASE("REST gs.push: an unparseable scope leaves only the denied row (with the push id), and "
+          "a wrong-typed field still writes only its denied row",
+          "[pg][rest][guaranteed_state][push][5718]") {
+    RestGsHarness h;
+    SECTION("the fan-out answers -1 (unparseable scope expression)") {
+        h.guardian_push_result = -1;
+        auto res = h.sink.Post("/api/v1/guaranteed-state/push", R"({"scope":"((bad"})");
+        REQUIRE(res);
+        CHECK(res->status == 400);
+        CHECK(nlohmann::json::parse(res->body)["error"]["message"] == "invalid scope expression");
+        // Decided while resolving the targets, before anything was about to be sent: only the
+        // denied row, which carries the push id.
+        REQUIRE(h.audit_log.size() == 1);
+        CHECK(h.audit_log[0].result == "denied");
+        CHECK(h.audit_log[0].detail ==
+              "invalid scope=\"((bad\" push_id=" + detail_token(h.audit_log[0].detail, "push_id"));
+        CHECK(detail_token(h.audit_log[0].detail, "push_id").rfind("push-", 0) == 0);
+        CHECK(h.guardian_push_calls == 1);
+    }
+    SECTION("a wrong-typed scope is refused before the attempted row") {
+        auto res = h.sink.Post("/api/v1/guaranteed-state/push", R"({"scope":7})");
+        REQUIRE(res);
+        CHECK(res->status == 400);
+        REQUIRE(h.audit_log.size() == 1);
+        CHECK(h.audit_log[0].result == "denied");
+        CHECK(h.guardian_push_calls == 0);
+    }
+}
+
+// #5718 (G8-CO-B): the attempted row records the INTENDED target set and the push id, so a server
+// that stops partway through the send loop still leaves a correlatable trace.
+TEST_CASE("REST gs.push: the attempted row carries the push id, the target count and the digest of "
+          "the sorted ids, and the outcome row and the 202 body carry the same id",
+          "[pg][rest][guaranteed_state][push][5718]") {
+    RestGsHarness h;
+    // Not in sorted order: the digest is over the sorted ids.
+    h.push_targets = {"agent-c", "agent-a", "agent-b"};
+    h.guardian_push_result = 2; // fewer dispatched than intended: reached is NOT the target count
+    auto res = h.sink.Post("/api/v1/guaranteed-state/push",
+                           R"({"scope":"tag:env == \"prod\"","full_sync":true,"acknowledge_empty_rule_set":true})");
+    REQUIRE(res);
+    CHECK(res->status == 202);
+
+    REQUIRE(h.audit_log.size() == 2);
+    const auto& attempted = h.audit_log[0];
+    const auto& outcome = h.audit_log[1];
+    REQUIRE(attempted.result == "attempted");
+    REQUIRE(outcome.result == "success");
+    const std::string id = detail_token(attempted.detail, "push_id");
+    CHECK(id.rfind("push-", 0) == 0);
+    CHECK(id.size() == 5 + 32); // "push-" and 16 random bytes as lowercase hex
+    CHECK(id.find_first_not_of("0123456789abcdef", 5) == std::string::npos);
+    CHECK(detail_token(attempted.detail, "targets") == "3");
+    CHECK(detail_token(attempted.detail, "targets_sha256") == kThreeAgentDigest);
+    // The digest names no agent.
+    CHECK(attempted.detail.find("agent-") == std::string::npos);
+
+    // The outcome row repeats the id; reached= is the same number as agents= and the 202 body's
+    // `agents` (dispatches handed to the send path), not the intended count.
+    CHECK(detail_token(outcome.detail, "push_id") == id);
+    CHECK(detail_token(outcome.detail, "agents") == "2");
+    CHECK(detail_token(outcome.detail, "reached") == "2");
+    const auto body = nlohmann::json::parse(res->body, nullptr, false);
+    REQUIRE_FALSE(body.is_discarded());
+    CHECK(body["data"]["push_id"] == id);
+    CHECK(body["data"]["agents"] == 2);
+}
+
+TEST_CASE("REST gs.push: the digest does not depend on the order the targets resolved in, and "
+          "two pushes get different ids",
+          "[pg][rest][guaranteed_state][push][5718]") {
+    RestGsHarness h;
+    const auto push = [&](std::vector<std::string> targets) {
+        h.audit_log.clear();
+        h.push_targets = std::move(targets);
+        auto res = h.sink.Post("/api/v1/guaranteed-state/push", R"({})");
+        REQUIRE(res);
+        REQUIRE(res->status == 202);
+        REQUIRE(h.audit_log.size() == 2);
+        return std::pair{h.audit_log[0].detail, nlohmann::json::parse(res->body)["data"]["push_id"]
+                                                    .get<std::string>()};
+    };
+    const auto [d1, id1] = push({"agent-a", "agent-b", "agent-c"});
+    const auto [d2, id2] = push({"agent-c", "agent-b", "agent-a"});
+    const auto [d3, id3] = push({"agent-b", "agent-c", "agent-a"});
+    for (const auto& d : {d1, d2, d3})
+        CHECK(detail_token(d, "targets_sha256") == kThreeAgentDigest);
+    CHECK(id1 != id2);
+    CHECK(id2 != id3);
+    CHECK(id1 != id3);
+    CHECK(detail_token(d1, "push_id") == id1);
+    CHECK(detail_token(d2, "push_id") == id2);
+    CHECK(detail_token(d3, "push_id") == id3);
+
+    // A different set digests differently (the digest is not a constant).
+    const auto [d4, id4] = push({"agent-a", "agent-b"});
+    CHECK(detail_token(d4, "targets") == "2");
+    CHECK(detail_token(d4, "targets_sha256") != kThreeAgentDigest);
+}
+
+TEST_CASE("REST gs.push: an empty resolved target set still writes the attempted row, with "
+          "targets=0 and the digest of the empty string",
+          "[pg][rest][guaranteed_state][push][5718]") {
+    RestGsHarness h;
+    h.push_targets = {};
+    auto res = h.sink.Post("/api/v1/guaranteed-state/push", R"({"scope":"tag:none == \"x\""})");
+    REQUIRE(res);
+    CHECK(res->status == 202); // the existing behaviour for an empty set is unchanged
+    REQUIRE(h.audit_log.size() == 2);
+    CHECK(h.audit_log[0].result == "attempted");
+    CHECK(detail_token(h.audit_log[0].detail, "targets") == "0");
+    CHECK(detail_token(h.audit_log[0].detail, "targets_sha256") == kEmptySetDigest);
+    CHECK(detail_token(h.audit_log[1].detail, "reached") == "0");
+}
+
+TEST_CASE("REST gs.push: a refused attempted row writes no outcome row and returns no push id",
+          "[pg][rest][guaranteed_state][push][5718]") {
+    RestGsHarness h;
+    h.push_targets = {"agent-a", "agent-b", "agent-c"};
+    h.on_audit = [&](const std::string& result) {
+        if (result == "attempted")
+            h.audit_succeeds = false;
+    };
+    auto res = h.sink.Post("/api/v1/guaranteed-state/push", R"({"full_sync":true,"acknowledge_empty_rule_set":true})");
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
+    CHECK(res->body.find("push_id") == std::string::npos);
+    CHECK(h.guardian_push_calls == 0); // nothing was sent
+    REQUIRE(h.audit_log.size() == 1);
+    CHECK(h.audit_log[0].result == "attempted");
+}
+
+// #5718 (kimi/codex adversarial review K2): a lost `denied` row for an unacknowledged fleet-wide or
+// empty-rule-set refusal does not change the refusal, but the response says so with
+// Sec-Audit-Failed, the REST counterpart of the MCP twin's audit_persisted:false.
+namespace {
+void exec_side_sql(const std::string& dsn, const std::string& sql) {
+    yuzu::server::pg::PgConn conn{PQconnectdb(dsn.c_str())};
+    REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+    yuzu::server::pg::PgResult res =
+        yuzu::server::pg::exec_params(conn.get(), sql.c_str(), std::vector<std::string>{});
+    INFO(PQresultErrorMessage(res.get()));
+    REQUIRE(res.status() == PGRES_COMMAND_OK);
+}
+} // namespace
+
+TEST_CASE("REST gs.push: a refusal whose denied row cannot be stored still refuses and flags it",
+          "[pg][rest][guaranteed_state][push][5718]") {
+    RestGsHarness h;
+    h.push_targets = {"agent-a"};
+    const auto refused = [&](const char* body, const std::string& message) {
+        h.audit_log.clear();
+        h.guardian_push_calls = 0;
+        auto res = h.sink.Post("/api/v1/guaranteed-state/push", body);
+        REQUIRE(res);
+        CHECK(res->status == 400);
+        const auto j = nlohmann::json::parse(res->body, nullptr, false);
+        REQUIRE_FALSE(j.is_discarded());
+        CHECK(j["error"]["message"] == message);
+        CHECK(h.guardian_push_calls == 0);
+        return res;
+    };
+    SECTION("the fleet-wide verdicts refusal") {
+        h.audit_succeeds = true;
+        CHECK(refused(R"({"emit_verdicts":true})", yuzu::server::guardian::kPushFleetWideVerdictsRefusal)
+                  ->get_header_value("Sec-Audit-Failed")
+                  .empty());
+        h.audit_succeeds = false;
+        const auto res =
+            refused(R"({"emit_verdicts":true})", yuzu::server::guardian::kPushFleetWideVerdictsRefusal);
+        CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
+    }
+    SECTION("the empty rule set refusal") {
+        h.audit_succeeds = true;
+        CHECK(refused(R"({"full_sync":true})", yuzu::server::guardian::kPushEmptyRuleSetRefusal)
+                  ->get_header_value("Sec-Audit-Failed")
+                  .empty());
+        h.audit_succeeds = false;
+        const auto res =
+            refused(R"({"full_sync":true})", yuzu::server::guardian::kPushEmptyRuleSetRefusal);
+        CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
+    }
+    // Every other denied row on this route flags a lost row the same way, with the status and body
+    // of the refusal unchanged: with the audit row stored the header is absent, with it lost the
+    // header is "true" and nothing else differs.
+    // `calls` is the fan-out's call count: 0 for a refusal decided before it, 1 for the -1/-2
+    // answers it gives itself (the harness counts a fan-out that answered an error).
+    const auto flagged = [&](RestGsHarness& hh, const std::string& body, int status,
+                             const std::string& message, int calls = 0) {
+        INFO(body);
+        std::string first_body;
+        for (const bool stored : {true, false}) {
+            hh.audit_succeeds = stored;
+            hh.audit_log.clear();
+            hh.guardian_push_calls = 0;
+            auto res = hh.sink.Post("/api/v1/guaranteed-state/push", body);
+            REQUIRE(res);
+            CHECK(res->status == status);
+            const auto j = nlohmann::json::parse(res->body, nullptr, false);
+            REQUIRE_FALSE(j.is_discarded());
+            CHECK(j["error"]["message"] == message);
+            CHECK(hh.guardian_push_calls == calls);
+            CHECK(res->get_header_value("Sec-Audit-Failed") == (stored ? "" : "true"));
+            // The correlation id differs per response; compare the rest of the body.
+            auto stripped = j;
+            stripped["error"].erase("correlation_id");
+            stripped.erase("meta");
+            if (stored)
+                first_body = stripped.dump();
+            else
+                CHECK(stripped.dump() == first_body);
+            REQUIRE(hh.audit_log.size() == 1);
+            CHECK(hh.audit_log[0].result == "denied");
+        }
+    };
+    SECTION("an invalid JSON body") { flagged(h, "{not json", 400, "invalid JSON"); }
+    SECTION("a wrong-typed field") {
+        flagged(h, R"({"scope":7})", 400, "scope must be a JSON string");
+    }
+    SECTION("an unparseable scope expression") {
+        h.guardian_push_result = -1;
+        flagged(h, R"({"scope":"((("})", 400, "invalid scope expression", /*calls=*/1);
+    }
+    SECTION("a degraded store behind the fan-out") {
+        h.guardian_push_result = -2;
+        flagged(h, R"({})", 503,
+                "guaranteed-state store degraded: a store the push depends on is degraded "
+                "(guaranteed-state, Baseline, tag, custom-property or management-group)",
+                /*calls=*/1);
+    }
+    SECTION("a push id that cannot be minted") {
+        const yuzu::server::guardian::ScopedPushIntentFaultForTest fault(/*fail_mint=*/true,
+                                                                         /*fail_digest=*/false);
+        flagged(h, R"({})", 503, "push id unavailable; nothing was sent");
+    }
+    SECTION("a target digest that cannot be produced") {
+        const yuzu::server::guardian::ScopedPushIntentFaultForTest fault(/*fail_mint=*/false,
+                                                                         /*fail_digest=*/true);
+        flagged(h, R"({})", 503, "target digest unavailable; nothing was sent");
+    }
+    SECTION("the Baseline store is not wired") {
+        RestGsHarness h2(/*live_deps=*/true, /*wire_scoped_perm=*/true, /*wire_app_perf=*/true,
+                         /*with_exec_visible=*/true, /*resp_pool=*/nullptr,
+                         /*wire_list_read_fn=*/true, /*guardian_api_override=*/nullptr,
+                         /*wire_dex_api=*/true, /*csrf_trusted_origins=*/{},
+                         /*wire_baseline_store_arg=*/false);
+        h2.push_targets = {"agent-a"};
+        flagged(h2, R"({"full_sync":true})", 503, "Baseline store unavailable; nothing was sent");
+    }
+    SECTION("the Baseline store is closed") {
+        RestGsHarness h2(/*live_deps=*/true, /*wire_scoped_perm=*/true, /*wire_app_perf=*/true,
+                         /*with_exec_visible=*/true, /*resp_pool=*/nullptr,
+                         /*wire_list_read_fn=*/true, /*guardian_api_override=*/nullptr,
+                         /*wire_dex_api=*/true, /*csrf_trusted_origins=*/{},
+                         /*wire_baseline_store_arg=*/true, /*closed_baseline_store_arg=*/true);
+        h2.push_targets = {"agent-a"};
+        flagged(h2, R"({"full_sync":true})", 503, "Guardian store degraded; nothing was sent");
+    }
+    SECTION("the rule rows cannot be read") {
+        exec_side_sql(h.gs_db_pg->dsn(), "ALTER TABLE guaranteed_state_store.guaranteed_state_rules "
+                                         "RENAME TO guaranteed_state_rules_gone");
+        flagged(h, R"({"full_sync":true})", 503, "Guardian store degraded; nothing was sent");
+        exec_side_sql(h.gs_db_pg->dsn(), "ALTER TABLE guaranteed_state_store.guaranteed_state_rules_gone "
+                                         "RENAME TO guaranteed_state_rules");
+    }
+}
+
+// #5718 (G8-CO-B): the two ways the push-intent record itself can fail. Both refuse the push with
+// a retryable 503, send nothing, and leave one `denied` row (never an `attempted` row, because
+// there is nothing to record an intent for). The failures are injected through the test seam
+// ScopedPushIntentFaultForTest (guardian_push_intent.hpp), which makes the two helpers answer
+// nullopt exactly as a failed CSPRNG or digest provider does.
+TEST_CASE("REST gs.push: a push id that cannot be minted refuses with 503, sends nothing and "
+          "writes one denied row",
+          "[pg][rest][guaranteed_state][push][5718]") {
+    RestGsHarness h;
+    h.push_targets = {"agent-a", "agent-b"};
+    const yuzu::server::guardian::ScopedPushIntentFaultForTest fault(/*fail_mint=*/true,
+                                                                     /*fail_digest=*/false);
+    auto res = h.sink.Post("/api/v1/guaranteed-state/push", R"({"full_sync":true,"acknowledge_empty_rule_set":true})");
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    const auto j = nlohmann::json::parse(res->body, nullptr, false);
+    REQUIRE_FALSE(j.is_discarded());
+    CHECK(j["error"]["message"] == "push id unavailable; nothing was sent");
+    CHECK(j["error"]["retry_after_ms"] == 5000);
+    CHECK(res->body.find("push_id") == std::string::npos); // no id was ever issued
+    CHECK(h.guardian_push_calls == 0);                     // the fan-out never ran
+    REQUIRE(h.audit_log.size() == 1);
+    CHECK(h.audit_log[0].result == "denied");
+    CHECK(h.audit_log[0].detail == "push id unavailable");
+}
+
+TEST_CASE("REST gs.push: a target digest that cannot be produced refuses with 503, sends nothing "
+          "and writes one denied row carrying the push id",
+          "[pg][rest][guaranteed_state][push][5718]") {
+    RestGsHarness h;
+    h.push_targets = {"agent-a", "agent-b"};
+    const yuzu::server::guardian::ScopedPushIntentFaultForTest fault(/*fail_mint=*/false,
+                                                                     /*fail_digest=*/true);
+    auto res = h.sink.Post("/api/v1/guaranteed-state/push", R"({"full_sync":true,"acknowledge_empty_rule_set":true})");
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    const auto j = nlohmann::json::parse(res->body, nullptr, false);
+    REQUIRE_FALSE(j.is_discarded());
+    CHECK(j["error"]["message"] == "target digest unavailable; nothing was sent");
+    CHECK(j["error"]["retry_after_ms"] == 5000);
+    CHECK(res->body.find("push_id") == std::string::npos); // the 202 body was never built
+    CHECK(h.guardian_push_calls == 0);                     // refused before the first send
+    REQUIRE(h.audit_log.size() == 1);                      // no attempted row, no outcome row
+    CHECK(h.audit_log[0].result == "denied");
+    const auto id = detail_token(h.audit_log[0].detail, "push_id");
+    CHECK(id.rfind("push-", 0) == 0);
+    CHECK(h.audit_log[0].detail == "target digest unavailable push_id=" + id);
+}
+
+// #5718 (UP-103, UP-10): two pushes that reach furthest need an acknowledgement. Both are decided
+// from the request (and, for the second, two checked store counts) before the push id is minted:
+// 400, one `denied` row, no `attempted` row, no push id, no fan-out call.
+TEST_CASE("REST gs.push: emit_verdicts with no scope is refused unless acknowledged, with one "
+          "denied row and nothing sent",
+          "[pg][rest][guaranteed_state][push][5718]") {
+    RestGsHarness h;
+    h.push_targets = {"agent-a", "agent-b"};
+    const auto refused = [&](const std::string& body) {
+        INFO(body);
+        h.audit_log.clear();
+        h.guardian_push_calls = 0;
+        auto res = h.sink.Post("/api/v1/guaranteed-state/push", body);
+        REQUIRE(res);
+        CHECK(res->status == 400);
+        const auto j = nlohmann::json::parse(res->body, nullptr, false);
+        REQUIRE_FALSE(j.is_discarded());
+        CHECK(j["error"]["message"] == yuzu::server::guardian::kPushFleetWideVerdictsRefusal);
+        REQUIRE(j["error"]["remediation"].is_string());
+        CHECK_FALSE(j["error"]["remediation"].get<std::string>().empty());
+        CHECK(res->body.find("push_id") == std::string::npos); // no id was minted
+        CHECK(h.guardian_push_calls == 0);                     // the fan-out never ran
+        REQUIRE(h.audit_log.size() == 1);                      // one denied row, no attempted row
+        CHECK(h.audit_log[0].result == "denied");
+        CHECK(h.audit_log[0].detail == yuzu::server::guardian::kPushFleetWideVerdictsDeniedDetail);
+    };
+    SECTION("an omitted scope") { refused(R"({"emit_verdicts":true})"); }
+    SECTION("an empty scope") { refused(R"({"scope":"","emit_verdicts":true})"); }
+    SECTION("an explicit false acknowledgement") {
+        refused(R"({"emit_verdicts":true,"acknowledge_fleet_wide":false})");
+    }
+    SECTION("a full_sync flagged push too, and the empty-rule-set acknowledgement does not count") {
+        refused(R"({"full_sync":true,"emit_verdicts":true,"acknowledge_empty_rule_set":true})");
+    }
+    SECTION("acknowledged: the push proceeds with its attempted and success rows") {
+        auto res = h.sink.Post("/api/v1/guaranteed-state/push",
+                               R"({"emit_verdicts":true,"acknowledge_fleet_wide":true})");
+        REQUIRE(res);
+        CHECK(res->status == 202);
+        CHECK(h.guardian_push_calls == 1);
+        CHECK(h.last_push_scope.empty());
+        CHECK(h.last_push_emit_verdicts);
+        REQUIRE(h.audit_log.size() == 2);
+        CHECK(h.audit_log[0].result == "attempted");
+        CHECK(h.audit_log[1].result == "success");
+        CHECK(nlohmann::json::parse(res->body)["data"].contains("push_id"));
+    }
+    SECTION("a named scope needs no acknowledgement") {
+        auto res = h.sink.Post("/api/v1/guaranteed-state/push",
+                               R"({"scope":"tag:env == \"prod\"","emit_verdicts":true})");
+        REQUIRE(res);
+        CHECK(res->status == 202);
+        CHECK(h.guardian_push_calls == 1);
+    }
+    SECTION("an unflagged push with no scope is not affected") {
+        for (const char* body : {R"({})", R"({"emit_verdicts":false})"}) {
+            INFO(body);
+            auto res = h.sink.Post("/api/v1/guaranteed-state/push", body);
+            REQUIRE(res);
+            CHECK(res->status == 202);
+        }
+        CHECK(h.guardian_push_calls == 2);
+    }
+    SECTION("a wrong-typed acknowledgement is a 400 with its own denied row") {
+        for (const char* bad : {R"("true")", "1", "null", "[true]"}) {
+            INFO(bad);
+            h.audit_log.clear();
+            h.guardian_push_calls = 0;
+            auto res = h.sink.Post(
+                "/api/v1/guaranteed-state/push",
+                std::string(R"({"emit_verdicts":true,"acknowledge_fleet_wide":)") + bad + "}");
+            REQUIRE(res);
+            CHECK(res->status == 400);
+            CHECK(nlohmann::json::parse(res->body)["error"]["message"] ==
+                  "acknowledge_fleet_wide must be a JSON boolean");
+            CHECK(h.guardian_push_calls == 0);
+            REQUIRE(h.audit_log.size() == 1);
+            CHECK(h.audit_log[0].result == "denied");
+            CHECK(h.audit_log[0].detail == "invalid acknowledge_fleet_wide");
+        }
+    }
+}
+
+namespace {
+// A spec_json nested past the push depth cap (kMcpMaxJsonDepth = 32); the builder drops such a row.
+std::string deep_spec_json() {
+    return R"({"spark":{"type":"registry-change","params":{}},)"
+           R"("assertion":{"type":"registry-value-equals","params":{"hive":"HKLM","nested":)" +
+           std::string(40, '[') + std::string(40, ']') +
+           R"(}},"remediation":{"type":"alert-only"}})";
+}
+
+// The part of a push audit detail after the scope's closing unescaped quote. The detail embeds the
+// scope as scope="..." with quote and backslash escaped, so anything the caller put in the scope
+// stays inside the quotes; the tokens the server appends are all after the closing quote.
+std::string detail_after_scope(const std::string& detail) {
+    const std::string open = "scope=\"";
+    const auto at = detail.find(open);
+    if (at == std::string::npos)
+        return {};
+    for (std::size_t i = at + open.size(); i < detail.size(); ++i) {
+        if (detail[i] == '\\')
+            ++i; // an escaped character
+        else if (detail[i] == '"')
+            return detail.substr(i + 1);
+    }
+    return {};
+}
+} // namespace
+
+TEST_CASE("REST gs.push: a full_sync push that would send no enabled deployed rule is refused "
+          "unless acknowledged, and an unreadable read is a 503",
+          "[pg][rest][guaranteed_state][push][5718]") {
+    RestGsHarness h;
+    h.push_targets = {"agent-a", "agent-b"};
+    const auto refused = [&](const std::string& body, std::size_t rules, std::size_t effective,
+                             std::size_t members) {
+        INFO(body);
+        h.audit_log.clear();
+        h.guardian_push_calls = 0;
+        auto res = h.sink.Post("/api/v1/guaranteed-state/push", body);
+        REQUIRE(res);
+        CHECK(res->status == 400);
+        const auto j = nlohmann::json::parse(res->body, nullptr, false);
+        REQUIRE_FALSE(j.is_discarded());
+        CHECK(j["error"]["message"] == yuzu::server::guardian::kPushEmptyRuleSetRefusal);
+        REQUIRE(j["error"]["remediation"].is_string());
+        CHECK_FALSE(j["error"]["remediation"].get<std::string>().empty());
+        // The cure for a member that carries no structured spec is named, not only a re-deploy.
+        CHECK(j["error"]["remediation"].get<std::string>().find("structured spec") !=
+              std::string::npos);
+        // The pairing is stated in the text itself (the schema catalog lists types only and
+        // records no pairing), and every pair in kKnownGuardPairs is named.
+        const auto remediation = j["error"]["remediation"].get<std::string>();
+        CHECK(remediation.find(
+                  "both types must be ones the server publishes, which GET "
+                  "/api/v1/guaranteed-state/schemas lists, and the assertion must belong to its "
+                  "spark: registry-change takes registry-value-equals, file-change takes "
+                  "file-exists or file-hash-equals, service-status-change takes service-running "
+                  "or service-stopped)") != std::string::npos);
+        for (const auto& pair : yuzu::server::guardian::kKnownGuardPairs) {
+            INFO(pair.spark_type << " + " << pair.assertion_type);
+            CHECK(remediation.find(pair.spark_type) != std::string::npos);
+            CHECK(remediation.find(pair.assertion_type) != std::string::npos);
+        }
+        CHECK(res->body.find("push_id") == std::string::npos);
+        CHECK(h.guardian_push_calls == 0);
+        REQUIRE(h.audit_log.size() == 1);
+        CHECK(h.audit_log[0].result == "denied");
+        CHECK(h.audit_log[0].detail ==
+              "empty rule set not acknowledged; rules=" + std::to_string(rules) +
+                  "; effective_rules=" + std::to_string(effective) +
+                  "; members=" + std::to_string(members));
+    };
+    // What the guard reads is the set the fan-out would send: ENABLED rules that are members of a
+    // deployed Baseline, not the raw row counts. Each state below leaves rows in the store and
+    // still converges every agent to zero guards.
+    const auto acknowledged_proceeds = [&](std::size_t rules) {
+        h.audit_log.clear();
+        h.guardian_push_calls = 0;
+        auto res = h.sink.Post("/api/v1/guaranteed-state/push",
+                               R"({"full_sync":true,"acknowledge_empty_rule_set":true})");
+        REQUIRE(res);
+        CHECK(res->status == 202);
+        CHECK(h.guardian_push_calls == 1);
+        REQUIRE(h.audit_log.size() == 2);
+        CHECK(h.audit_log[0].result == "attempted");
+        // The acknowledgement was decisive, so the attempted row records it, after emit_verdicts
+        // and before the push id.
+        CHECK(h.audit_log[0].detail.rfind("rules=" + std::to_string(rules) +
+                                              " full_sync=true scope=\"\" emit_verdicts=false "
+                                              "ack_empty_rule_set=true push_id=push-",
+                                          0) == 0);
+        CHECK(h.audit_log[1].result == "success");
+        CHECK(h.audit_log[1].detail.find("ack_") == std::string::npos);
+    };
+    SECTION("nothing stored") { refused(R"({"full_sync":true})", 0, 0, 0); }
+    SECTION("a rule but no deployed Baseline") {
+        h.seed_rule("r1", "rule-one");
+        refused(R"({"full_sync":true})", 1, 0, 0);
+        refused(R"({"full_sync":true,"acknowledge_empty_rule_set":false})", 1, 0, 0);
+        acknowledged_proceeds(1);
+    }
+    SECTION("a deployed Baseline whose snapshot is empty") {
+        h.seed_rule("r1", "rule-one");
+        h.seed_deployed_baseline("deployed", {});
+        refused(R"({"full_sync":true})", 1, 0, 0);
+        acknowledged_proceeds(1);
+    }
+    SECTION("a rule that is not a member of the deployed Baseline") {
+        h.seed_rule("r1", "rule-one");
+        h.seed_deployed_baseline("deployed", {"some-other-rule"});
+        refused(R"({"full_sync":true})", 1, 0, 0);
+        acknowledged_proceeds(1);
+    }
+    SECTION("every member rule of the deployed Baseline is disabled") {
+        h.seed_rule("r1", "rule-one", /*enabled=*/false);
+        h.seed_deployed_baseline("deployed", {"r1"});
+        refused(R"({"full_sync":true})", 1, 0, 0);
+        acknowledged_proceeds(1);
+    }
+    // The builder drops an enabled member whose rule_id fails the charset check or whose spec_json
+    // nests past the depth cap, so a push whose only enabled members are such rows sends nothing
+    // and needs the acknowledgement like any other empty set (guardian_push_builder.hpp).
+    SECTION("the only enabled member has a rule_id the builder drops") {
+        h.seed_rule("legacy bad id", "legacy-one");
+        h.seed_deployed_baseline("deployed", {"legacy bad id"});
+        refused(R"({"full_sync":true})", 1, 0, 0);
+        acknowledged_proceeds(1);
+    }
+    SECTION("the only enabled member has a spec_json nested past the depth cap") {
+        h.seed_rule("deep", "deep-one", /*enabled=*/true, deep_spec_json());
+        h.seed_deployed_baseline("deployed", {"deep"});
+        refused(R"({"full_sync":true})", 1, 0, 0);
+        acknowledged_proceeds(1);
+    }
+    // A member with no structured spec is sent header-only and the agent arms nothing, so the
+    // guard does not count it: the push needs the acknowledgement like an empty set.
+    SECTION("the only enabled member has an empty spec_json (header-only)") {
+        h.seed_rule("meta", "metadata-only", /*enabled=*/true, "");
+        h.seed_deployed_baseline("deployed", {"meta"});
+        refused(R"({"full_sync":true})", 1, 0, 1);
+        acknowledged_proceeds(1);
+    }
+    SECTION("the only enabled member has a non-object spec_json (header-only)") {
+        h.seed_rule("arr", "array-spec", /*enabled=*/true, "[1,2,3]");
+        h.seed_deployed_baseline("deployed", {"arr"});
+        refused(R"({"full_sync":true})", 1, 0, 1);
+        acknowledged_proceeds(1);
+    }
+    // A spark type the agent does not know arms nothing either (a typo, or a different case).
+    SECTION("the only enabled member has an unrecognised spark type") {
+        h.seed_rule("bogus", "bogus-spark", /*enabled=*/true,
+                    R"({"spark":{"type":"bogus"},"assertion":{"type":"registry-value-equals"}})");
+        h.seed_deployed_baseline("deployed", {"bogus"});
+        refused(R"({"full_sync":true})", 1, 0, 1);
+        acknowledged_proceeds(1);
+    }
+    // An assertion type the server does not publish arms nothing either: authoring rejects an
+    // unknown type only in the `service-` family, so the guard is where other typos are caught.
+    SECTION("the only enabled member has an unrecognised assertion type") {
+        h.seed_rule("typo", "typo-assertion", /*enabled=*/true,
+                    R"({"spark":{"type":"registry-change"},"assertion":{"type":"registry-value-equal"}})");
+        h.seed_deployed_baseline("deployed", {"typo"});
+        refused(R"({"full_sync":true})", 1, 0, 1);
+        acknowledged_proceeds(1);
+    }
+    // A recognised spark type and a recognised assertion type that do not fit arm nothing on the
+    // agent (file-change takes only the file assertions, service-status-change the service ones,
+    // registry-change the registry one), so the guard does not count such a member.
+    SECTION("the only enabled member has a spark and assertion that do not fit") {
+        h.seed_rule("cross", "cross-pair", /*enabled=*/true,
+                    R"({"spark":{"type":"file-change"},"assertion":{"type":"service-running"}})");
+        h.seed_deployed_baseline("deployed", {"cross"});
+        refused(R"({"full_sync":true})", 1, 0, 1);
+        acknowledged_proceeds(1);
+    }
+    // members counts the deliverable members before the armable-spec test, so two header-only
+    // members and a disabled one read members=2, effective_rules=0.
+    SECTION("two header-only members and a disabled one: members counts the sendable two") {
+        h.seed_rule("meta", "metadata-only", /*enabled=*/true, "");
+        h.seed_rule("bogus", "bogus-spark", /*enabled=*/true,
+                    R"({"spark":{"type":"bogus"},"assertion":{"type":"registry-value-equals"}})");
+        h.seed_rule("off", "disabled-one", /*enabled=*/false);
+        h.seed_deployed_baseline("deployed", {"meta", "bogus", "off"});
+        refused(R"({"full_sync":true})", 3, 0, 2);
+        acknowledged_proceeds(3);
+    }
+    SECTION("an unrecognised spark type beside an armable member: no acknowledgement is needed") {
+        h.seed_rule("bogus", "bogus-spark", /*enabled=*/true,
+                    R"({"spark":{"type":"bogus"},"assertion":{"type":"registry-value-equals"}})");
+        h.seed_rule("r2", "rule-two");
+        h.seed_deployed_baseline("deployed", {"bogus", "r2"});
+        auto res = h.sink.Post("/api/v1/guaranteed-state/push", R"({"full_sync":true})");
+        REQUIRE(res);
+        CHECK(res->status == 202);
+        CHECK(h.guardian_push_calls == 1);
+    }
+    SECTION("an unrecognised assertion type beside an armable member: no acknowledgement is "
+            "needed") {
+        h.seed_rule("typo", "typo-assertion", /*enabled=*/true,
+                    R"({"spark":{"type":"registry-change"},"assertion":{"type":"registry-value-equal"}})");
+        h.seed_rule("r2", "rule-two");
+        h.seed_deployed_baseline("deployed", {"typo", "r2"});
+        auto res = h.sink.Post("/api/v1/guaranteed-state/push", R"({"full_sync":true})");
+        REQUIRE(res);
+        CHECK(res->status == 202);
+        CHECK(h.guardian_push_calls == 1);
+    }
+    SECTION("a spark and assertion that do not fit beside an armable member: no acknowledgement "
+            "is needed") {
+        h.seed_rule("cross", "cross-pair", /*enabled=*/true,
+                    R"({"spark":{"type":"registry-change"},"assertion":{"type":"file-exists"}})");
+        h.seed_rule("r2", "rule-two");
+        h.seed_deployed_baseline("deployed", {"cross", "r2"});
+        auto res = h.sink.Post("/api/v1/guaranteed-state/push", R"({"full_sync":true})");
+        REQUIRE(res);
+        CHECK(res->status == 202);
+        CHECK(h.guardian_push_calls == 1);
+    }
+    SECTION("a header-only member beside an armable one: no acknowledgement is needed") {
+        h.seed_rule("meta", "metadata-only", /*enabled=*/true, "");
+        h.seed_rule("r2", "rule-two");
+        h.seed_deployed_baseline("deployed", {"meta", "r2"});
+        auto res = h.sink.Post("/api/v1/guaranteed-state/push", R"({"full_sync":true})");
+        REQUIRE(res);
+        CHECK(res->status == 202);
+        CHECK(h.guardian_push_calls == 1);
+    }
+    SECTION("a valid enabled member beside a dropped one is enough: no acknowledgement is needed") {
+        h.seed_rule("legacy bad id", "legacy-one");
+        h.seed_rule("r2", "rule-two");
+        h.seed_deployed_baseline("deployed", {"legacy bad id", "r2"});
+        auto res = h.sink.Post("/api/v1/guaranteed-state/push", R"({"full_sync":true})");
+        REQUIRE(res);
+        CHECK(res->status == 202);
+        CHECK(h.guardian_push_calls == 1);
+        REQUIRE(h.audit_log.size() == 2);
+        CHECK(h.audit_log[0].detail.find("ack_") == std::string::npos);
+    }
+    SECTION("one enabled member among disabled ones is enough: no acknowledgement is needed") {
+        h.seed_rule("r1", "rule-one", /*enabled=*/false);
+        h.seed_rule("r2", "rule-two");
+        h.seed_deployed_baseline("deployed", {"r1", "r2"});
+        auto res = h.sink.Post("/api/v1/guaranteed-state/push", R"({"full_sync":true})");
+        REQUIRE(res);
+        CHECK(res->status == 202);
+        CHECK(h.guardian_push_calls == 1);
+        REQUIRE(h.audit_log.size() == 2);
+        // No acknowledgement was needed, so no token is recorded even when one is sent.
+        CHECK(h.audit_log[0].detail.find("ack_") == std::string::npos);
+    }
+    SECTION("an acknowledgement that was not needed leaves no token") {
+        h.seed_rule("r1", "rule-one");
+        h.seed_deployed_baseline("deployed", {"r1"});
+        auto res = h.sink.Post("/api/v1/guaranteed-state/push",
+                               R"({"full_sync":true,"acknowledge_empty_rule_set":true})");
+        REQUIRE(res);
+        CHECK(res->status == 202);
+        REQUIRE(h.audit_log.size() == 2);
+        CHECK(h.audit_log[0].detail.find("ack_") == std::string::npos);
+    }
+    SECTION("the fleet-wide acknowledgement does not stand in for this one") {
+        refused(R"({"full_sync":true,"emit_verdicts":true,"acknowledge_fleet_wide":true})", 0, 0, 0);
+    }
+    SECTION("acknowledged: the push proceeds with its attempted and success rows") {
+        auto res = h.sink.Post("/api/v1/guaranteed-state/push",
+                               R"({"full_sync":true,"acknowledge_empty_rule_set":true})");
+        REQUIRE(res);
+        CHECK(res->status == 202);
+        CHECK(h.guardian_push_calls == 1);
+        CHECK(h.last_push_full_sync);
+        REQUIRE(h.audit_log.size() == 2);
+        CHECK(h.audit_log[0].result == "attempted");
+        CHECK(h.audit_log[1].result == "success");
+    }
+    SECTION("a rule and a deployed Baseline: no acknowledgement is needed") {
+        h.seed_rule("r1", "rule-one");
+        h.seed_deployed_baseline("deployed", {"r1"});
+        auto res = h.sink.Post("/api/v1/guaranteed-state/push", R"({"full_sync":true})");
+        REQUIRE(res);
+        CHECK(res->status == 202);
+        CHECK(h.guardian_push_calls == 1);
+    }
+    SECTION("a delta push is not affected and reads neither count") {
+        for (const char* body : {R"({})", R"({"full_sync":false})"}) {
+            INFO(body);
+            auto res = h.sink.Post("/api/v1/guaranteed-state/push", body);
+            REQUIRE(res);
+            CHECK(res->status == 202);
+        }
+        CHECK(h.guardian_push_calls == 2);
+    }
+    SECTION("a wrong-typed acknowledgement is a 400 with its own denied row") {
+        for (const char* bad : {R"("true")", "1", "null"}) {
+            INFO(bad);
+            h.audit_log.clear();
+            h.guardian_push_calls = 0;
+            auto res = h.sink.Post(
+                "/api/v1/guaranteed-state/push",
+                std::string(R"({"full_sync":true,"acknowledge_empty_rule_set":)") + bad + "}");
+            REQUIRE(res);
+            CHECK(res->status == 400);
+            CHECK(nlohmann::json::parse(res->body)["error"]["message"] ==
+                  "acknowledge_empty_rule_set must be a JSON boolean");
+            CHECK(h.guardian_push_calls == 0);
+            REQUIRE(h.audit_log.size() == 1);
+            CHECK(h.audit_log[0].detail == "invalid acknowledge_empty_rule_set");
+        }
+    }
+    // A degraded read is never read as an empty set and never waved through, even with the
+    // acknowledgement.
+    const auto unreadable = [&] {
+        h.audit_log.clear();
+        h.guardian_push_calls = 0;
+        auto res = h.sink.Post("/api/v1/guaranteed-state/push",
+                               R"({"full_sync":true,"acknowledge_empty_rule_set":true})");
+        REQUIRE(res);
+        CHECK(res->status == 503);
+        const auto j = nlohmann::json::parse(res->body, nullptr, false);
+        REQUIRE_FALSE(j.is_discarded());
+        CHECK(j["error"]["message"] == "Guardian store degraded; nothing was sent");
+        CHECK(j["error"]["retry_after_ms"] == 5000);
+        CHECK(res->body.find("push_id") == std::string::npos);
+        CHECK(h.guardian_push_calls == 0);
+        REQUIRE(h.audit_log.size() == 1);
+        CHECK(h.audit_log[0].result == "denied");
+        CHECK(h.audit_log[0].detail ==
+              yuzu::server::guardian::kPushEmptyRuleSetCountsUnreadableDetail);
+    };
+    SECTION("the rule rows cannot be read") {
+        exec_side_sql(h.gs_db_pg->dsn(), "ALTER TABLE guaranteed_state_store.guaranteed_state_rules "
+                                         "RENAME TO guaranteed_state_rules_gone");
+        unreadable();
+        exec_side_sql(h.gs_db_pg->dsn(), "ALTER TABLE guaranteed_state_store.guaranteed_state_rules_gone "
+                                         "RENAME TO guaranteed_state_rules");
+    }
+    SECTION("the deployed member ids cannot be read") {
+        exec_side_sql(h.bl_db_pg->dsn(),
+                      "ALTER TABLE baseline_store.baselines RENAME TO baselines_gone");
+        unreadable();
+        exec_side_sql(h.bl_db_pg->dsn(),
+                      "ALTER TABLE baseline_store.baselines_gone RENAME TO baselines");
+    }
+}
+
+// #5718: the two guards together, and what the attempted row records when an acknowledgement was
+// the thing that admitted the push.
+TEST_CASE("REST gs.push: with neither acknowledgement the fleet-wide guard answers first, each "
+          "acknowledgement unlocks only its own guard, and the attempted row records both",
+          "[pg][rest][guaranteed_state][push][5718]") {
+    RestGsHarness h;
+    h.push_targets = {"agent-a", "agent-b"};
+    const auto post = [&](const std::string& body) {
+        h.audit_log.clear();
+        h.guardian_push_calls = 0;
+        auto res = h.sink.Post("/api/v1/guaranteed-state/push", body);
+        REQUIRE(res);
+        return res;
+    };
+    SECTION("neither acknowledged: Guard A (fleet-wide verdicts) refuses first") {
+        auto res = post(R"({"full_sync":true,"emit_verdicts":true})");
+        CHECK(res->status == 400);
+        CHECK(nlohmann::json::parse(res->body)["error"]["message"] ==
+              yuzu::server::guardian::kPushFleetWideVerdictsRefusal);
+        REQUIRE(h.audit_log.size() == 1);
+        CHECK(h.audit_log[0].detail == yuzu::server::guardian::kPushFleetWideVerdictsDeniedDetail);
+    }
+    SECTION("only the fleet-wide acknowledgement: Guard B (empty set) refuses next") {
+        auto res = post(R"({"full_sync":true,"emit_verdicts":true,"acknowledge_fleet_wide":true})");
+        CHECK(res->status == 400);
+        CHECK(nlohmann::json::parse(res->body)["error"]["message"] ==
+              yuzu::server::guardian::kPushEmptyRuleSetRefusal);
+        REQUIRE(h.audit_log.size() == 1);
+        CHECK(h.audit_log[0].detail ==
+              "empty rule set not acknowledged; rules=0; effective_rules=0; members=0");
+        CHECK(h.guardian_push_calls == 0);
+    }
+    SECTION("both acknowledged: the push proceeds and the attempted row carries both tokens") {
+        auto res = post(R"({"full_sync":true,"emit_verdicts":true,"acknowledge_fleet_wide":true,)"
+                        R"("acknowledge_empty_rule_set":true})");
+        CHECK(res->status == 202);
+        REQUIRE(h.audit_log.size() == 2);
+        CHECK(h.audit_log[0].result == "attempted");
+        CHECK(h.audit_log[0].detail.rfind("rules=0 full_sync=true scope=\"\" emit_verdicts=true "
+                                          "ack_fleet_wide=true ack_empty_rule_set=true push_id=push-",
+                                          0) == 0);
+    }
+    SECTION("a named scope needs no fleet-wide acknowledgement and records no token for it") {
+        auto res = post(R"({"scope":"tag:role == \"printer\"","emit_verdicts":true,)"
+                        R"("acknowledge_fleet_wide":true})");
+        CHECK(res->status == 202);
+        REQUIRE(h.audit_log.size() == 2);
+        CHECK(h.audit_log[0].detail.find("ack_fleet_wide") == std::string::npos);
+    }
+}
+
+// A scope that names everything with an expression is a NAMED scope. Guard A stops the accident of
+// omitting the scope; it does not try to recognise every expression that matches the whole fleet.
+TEST_CASE("REST gs.push: a tautology scope is not fleet-wide and is not caught by the "
+          "fleet-wide guard (documented limit)",
+          "[pg][rest][guaranteed_state][push][5718]") {
+    RestGsHarness h;
+    h.push_targets = {"agent-a"};
+    auto res = h.sink.Post("/api/v1/guaranteed-state/push",
+                           R"({"scope":"ostype != \"no-such-os\"","emit_verdicts":true})");
+    REQUIRE(res);
+    CHECK(res->status == 202);
+    CHECK(h.guardian_push_calls == 1);
+    REQUIRE(h.audit_log.size() == 2);
+    CHECK(h.audit_log[0].detail.find("ack_fleet_wide") == std::string::npos);
+}
+
+TEST_CASE("REST gs.push: a full_sync push with no Baseline store wired refuses with a 503, no "
+          "retry advice and one denied row, and a delta push is unaffected",
+          "[pg][rest][guaranteed_state][push][5718]") {
+    RestGsHarness h(/*live_deps=*/true, /*wire_scoped_perm=*/true, /*wire_app_perf=*/true,
+                    /*with_exec_visible=*/true, /*resp_pool=*/nullptr,
+                    /*wire_list_read_fn=*/true, /*guardian_api_override=*/nullptr,
+                    /*wire_dex_api=*/true, /*csrf_trusted_origins=*/{},
+                    /*wire_baseline_store_arg=*/false);
+    h.push_targets = {"agent-a"};
+    SECTION("full_sync, even acknowledged") {
+        auto res = h.sink.Post("/api/v1/guaranteed-state/push",
+                               R"({"full_sync":true,"acknowledge_empty_rule_set":true})");
+        REQUIRE(res);
+        CHECK(res->status == 503);
+        const auto j = nlohmann::json::parse(res->body, nullptr, false);
+        REQUIRE_FALSE(j.is_discarded());
+        CHECK(j["error"]["message"] == "Baseline store unavailable; nothing was sent");
+        // An unwired store is a boot-time configuration fault: no retry is advertised.
+        CHECK(j["error"]["retry_after_ms"].is_null());
+        CHECK(res->get_header_value("Retry-After").empty());
+        CHECK(h.guardian_push_calls == 0);
+        REQUIRE(h.audit_log.size() == 1);
+        CHECK(h.audit_log[0].result == "denied");
+        CHECK(h.audit_log[0].detail ==
+              yuzu::server::guardian::kPushEmptyRuleSetCountsUnreadableDetail);
+    }
+    SECTION("a delta push never reads the Baseline store") {
+        auto res = h.sink.Post("/api/v1/guaranteed-state/push", R"({"full_sync":false})");
+        REQUIRE(res);
+        CHECK(res->status == 202);
+        CHECK(h.guardian_push_calls == 1);
+    }
+}
+
+// A CLOSED Baseline store (its pool could not connect) is a transient degradation, unlike an unwired
+// one: it answers with the degraded text and the retry advice, the same as an unreadable read.
+TEST_CASE("REST gs.push: a full_sync push with a closed Baseline store refuses with a retryable "
+          "503 and one denied row, and a delta push is unaffected",
+          "[pg][rest][guaranteed_state][push][5718]") {
+    RestGsHarness h(/*live_deps=*/true, /*wire_scoped_perm=*/true, /*wire_app_perf=*/true,
+                    /*with_exec_visible=*/true, /*resp_pool=*/nullptr,
+                    /*wire_list_read_fn=*/true, /*guardian_api_override=*/nullptr,
+                    /*wire_dex_api=*/true, /*csrf_trusted_origins=*/{},
+                    /*wire_baseline_store_arg=*/true, /*closed_baseline_store_arg=*/true);
+    h.push_targets = {"agent-a"};
+    SECTION("full_sync, even acknowledged") {
+        auto res = h.sink.Post("/api/v1/guaranteed-state/push",
+                               R"({"full_sync":true,"acknowledge_empty_rule_set":true})");
+        REQUIRE(res);
+        CHECK(res->status == 503);
+        const auto j = nlohmann::json::parse(res->body, nullptr, false);
+        REQUIRE_FALSE(j.is_discarded());
+        CHECK(j["error"]["message"] == "Guardian store degraded; nothing was sent");
+        CHECK(j["error"]["retry_after_ms"] == 5000);
+        CHECK(res->body.find("push_id") == std::string::npos);
+        CHECK(h.guardian_push_calls == 0);
+        REQUIRE(h.audit_log.size() == 1);
+        CHECK(h.audit_log[0].result == "denied");
+        CHECK(h.audit_log[0].detail ==
+              yuzu::server::guardian::kPushEmptyRuleSetCountsUnreadableDetail);
+    }
+    SECTION("a delta push never reads the Baseline store") {
+        auto res = h.sink.Post("/api/v1/guaranteed-state/push", R"({"full_sync":false})");
+        REQUIRE(res);
+        CHECK(res->status == 202);
+        CHECK(h.guardian_push_calls == 1);
+    }
+}
+
+// The scope is caller text embedded in the attempted row. A scope that contains the text of an
+// acknowledgement token stays inside scope="..." (quote and backslash escaped), so a consumer that
+// parses the tokens after the scope's closing unescaped quote reads only the server's own.
+TEST_CASE("REST gs.push: scope text that looks like an acknowledgement token stays inside the "
+          "quoted scope, and the real token is found after the closing quote",
+          "[pg][rest][guaranteed_state][push][5718]") {
+    RestGsHarness h;
+    h.push_targets = {"agent-a"};
+    const std::string scope_text = R"(tag:role == \"x ack_empty_rule_set=true ack_fleet_wide=true\")";
+    const std::string body_head = R"({"full_sync":true,"scope":")" + scope_text + R"(")";
+    SECTION("no acknowledgement was decisive: no token after the scope, the look-alike stays inside") {
+        h.seed_rule("r1", "rule-one");
+        h.seed_deployed_baseline("deployed", {"r1"});
+        auto res = h.sink.Post("/api/v1/guaranteed-state/push", body_head + "}");
+        REQUIRE(res);
+        CHECK(res->status == 202);
+        REQUIRE(h.audit_log.size() == 2);
+        const auto& detail = h.audit_log[0].detail;
+        CHECK(detail.find(" ack_empty_rule_set=true") != std::string::npos); // inside the scope
+        CHECK(detail.find("scope=\"tag:role == \\\"x ack_empty_rule_set=true") !=
+              std::string::npos); // the quote around x is escaped
+        const auto tail = detail_after_scope(detail);
+        REQUIRE_FALSE(tail.empty());
+        CHECK(tail.find("ack_") == std::string::npos);
+    }
+    SECTION("the acknowledgement was decisive: the real token follows the closing quote") {
+        auto res = h.sink.Post("/api/v1/guaranteed-state/push",
+                               body_head + R"(,"acknowledge_empty_rule_set":true})");
+        REQUIRE(res);
+        CHECK(res->status == 202);
+        REQUIRE(h.audit_log.size() == 2);
+        const auto tail = detail_after_scope(h.audit_log[0].detail);
+        CHECK(tail.rfind(" emit_verdicts=false ack_empty_rule_set=true push_id=push-", 0) == 0);
+        CHECK(tail.find("ack_fleet_wide") == std::string::npos);
+    }
+}
+
+// A whitespace-only scope is not an empty one, so it is not caught by the fleet-wide guard and goes to
+// the fan-out as written; the real scope parser refuses it there (test_scope_engine.cpp), which the
+// fan-out reports as -1. This pins what the ROUTE does with that answer for an emit_verdicts push.
+TEST_CASE("REST gs.push: a whitespace-only scope with emit_verdicts is not fleet-wide, reaches the "
+          "fan-out as written and is refused as an invalid scope",
+          "[pg][rest][guaranteed_state][push][5718]") {
+    RestGsHarness h;
+    h.push_targets = {"agent-a"};
+    h.guardian_push_result = -1; // what the fan-out answers for a scope the parser refuses
+    auto res = h.sink.Post("/api/v1/guaranteed-state/push",
+                           R"({"scope":"   ","emit_verdicts":true})");
+    REQUIRE(res);
+    CHECK(res->status == 400);
+    const auto j = nlohmann::json::parse(res->body, nullptr, false);
+    REQUIRE_FALSE(j.is_discarded());
+    CHECK(j["error"]["message"] == "invalid scope expression");
+    CHECK(res->body.find("push_id") == std::string::npos);
+    CHECK(h.guardian_push_calls == 1);  // it reached the fan-out: Guard A did not intercept it
+    CHECK(h.last_push_scope == "   ");
+    REQUIRE(h.audit_log.size() == 1);
+    CHECK(h.audit_log[0].result == "denied");
+    CHECK(h.audit_log[0].detail.rfind("invalid scope=\"   \"", 0) == 0);
+    CHECK(h.audit_log[0].detail.find("ack_fleet_wide") == std::string::npos);
+}
+
+TEST_CASE("REST gs.push: a service-scoped token is still 403 with emit_verdicts set, and the "
+          "fan-out never runs",
+          "[pg][rest][guaranteed_state][push][rbac][5718]") {
+    RestGsHarness h;
+    h.session_token_scope_service = "printers";
+    // Unacknowledged on purpose: a guard placed ahead of the service-scope deny would answer 400.
+    auto res = h.sink.Post("/api/v1/guaranteed-state/push", R"({"emit_verdicts":true})");
+    REQUIRE(res);
+    CHECK(res->status == 403);
+    CHECK(nlohmann::json::parse(res->body)["error"]["permission"] == "GuaranteedState:Push");
+    CHECK(h.guardian_push_calls == 0);
+    REQUIRE(h.audit_log.size() == 1);
+    CHECK(h.audit_log[0].result == "denied");
+}
+
+// Characterisation of the sibling fields (#5718). Before this change a present, wrong-typed
+// `full_sync` or `scope` made nlohmann's value() throw out of the handler. The route now answers
+// a clean 400 with a denied audit row and no fan-out, the same as emit_verdicts.
+TEST_CASE("REST gs.push: a wrong-typed full_sync or scope is a clean 400, not an exception",
+          "[pg][rest][guaranteed_state][push][5718]") {
+    RestGsHarness h;
+    std::string body;
+    std::string message;
+    SECTION("full_sync as a string") {
+        body = R"({"full_sync":"yes"})";
+        message = "full_sync must be a JSON boolean";
+    }
+    SECTION("full_sync as a number") {
+        body = R"({"full_sync":1})";
+        message = "full_sync must be a JSON boolean";
+    }
+    SECTION("full_sync as null") {
+        body = R"({"full_sync":null})";
+        message = "full_sync must be a JSON boolean";
+    }
+    SECTION("scope as a number") {
+        body = R"({"scope":7})";
+        message = "scope must be a JSON string";
+    }
+    SECTION("scope as null") {
+        body = R"({"scope":null})";
+        message = "scope must be a JSON string";
+    }
+    SECTION("scope as an array") {
+        body = R"({"scope":["tag:a"]})";
+        message = "scope must be a JSON string";
+    }
+    INFO("body = " << body);
+
+    // TestRouteSink runs the handler with no exception handler of its own, so a throw out of
+    // the handler surfaces here as `threw` (production's httplib handler would turn it into a
+    // generic server error instead).
+    std::unique_ptr<httplib::Response> res;
+    bool threw = false;
+    try {
+        res = h.sink.Post("/api/v1/guaranteed-state/push", body);
+    } catch (...) {
+        threw = true;
+    }
+    REQUIRE_FALSE(threw);
+    REQUIRE(res);
+    CHECK(res->status == 400);
+    const auto j = nlohmann::json::parse(res->body, nullptr, false);
+    REQUIRE_FALSE(j.is_discarded());
+    CHECK(j["error"]["message"] == message);
+    CHECK(h.guardian_push_calls == 0);
+    REQUIRE(push_rows(h) == 1);
+    CHECK(h.audit_log[0].result == "denied");
 }
 
 TEST_CASE("REST gs.status: returns store rule_count rollup", "[pg][rest][guaranteed_state][status]") {
@@ -4307,6 +5697,387 @@ TEST_CASE("REST dex/devices/{id}/live processes: parses proc|pid|name|sha256|pat
     CHECK(audited);
 }
 
+// The nine kinds added after uptime and processes: each dispatches its own pair, audits its own
+// per-kind verb and answers its own shape (generic columns/rows, or disk's filesystems), notes
+// always present.
+namespace {
+// The nine kinds C1 added to the REST surface: the dispatched pair, one well-formed data row and a
+// cell of it, and an answer that is a status line only (what the plugin writes when it read nothing)
+// with the per-kind rule for it: a 200 with count 0 and the line as a note, or a 502 device_error.
+struct LiveKindCase {
+    const char* kind;
+    const char* plugin;
+    const char* action;
+    const char* normal;
+    const char* cell_pointer; // JSON pointer into `data` of a cell of the first data row
+    const char* cell_value;
+    const char* status_only;
+    bool empty_is_normal;
+};
+const LiveKindCase kLiveKindCases[] = {
+    {"disk", "disk_space", "free", "disk|/|500107862016|123456789|75", "/filesystems/0/path", "/",
+     "warning|disk unreadable", false},
+    {"hw_disks", "hardware", "disks", "disk|0|Samsung SSD 980|931|nvme|nvme", "/rows/0/1",
+     "Samsung SSD 980", "disk|0|unknown|0|unknown|unknown", false},
+    {"hw_memory", "hardware", "memory", "dimm|DIMM0|16384|DDR4|3200|-|-|-", "/rows/0/0", "DIMM0",
+     "dimm|unknown|0|unknown|0|-|-|-", false},
+    {"hw_processors", "hardware", "processors", "cpu|0|Intel i7|8|16|3600|-|-", "/rows/0/1",
+     "Intel i7", "cpu|0|unknown|0|0|0|-|-", false},
+    {"hw_drivers", "hardware", "drivers", "driver|0|nvme|1.0|2024-01-01|MS|SCSIAdapter",
+     "/rows/0/1", "nvme", "driver|0|unknown", true},
+    {"battery", "power_health", "battery", "battery|1|charging|83|-1|312|91", "/rows/0/1",
+     "charging", "battery|0|unknown|-1|-1|-1|-1", true},
+    {"thermal", "power_health", "thermal", "thermal|ok|acpitz|41.0", "/rows/0/1", "acpitz",
+     "thermal|constrained|no_thermal_zones_exposed", true},
+    {"smart", "disk_actions", "smart", "smart|PhysicalDrive0|Samsung|nvme|ssd|ok|5|100|-",
+     "/rows/0/1", "Samsung",
+     "smart|-|-|unknown|unknown|unsupported|-|-|drive health is not implemented", true},
+    {"volumes", "disk_actions", "volumes", "volume|C:|C:/|PhysicalDrive0|NTFS|248158093312|-",
+     "/rows/0/0", "C:", "volume|-|-|-|-|-|not implemented", true},
+};
+
+// One answered read: the chunk rows (status 0) and the terminal row (status 1) for the command id
+// the harness stub mints (`<plugin>-live`). A fresh harness (and, because a test case re-runs per
+// DYNAMIC_SECTION, a fresh database) per call keeps one case from reading another's rows.
+void store_live_answer(RestGsHarness& h, const std::string& plugin, const std::vector<std::string>& chunks,
+                       int terminal_wire_status = 0) {
+    for (const auto& c : chunks) {
+        StoredResponse r;
+        r.instruction_id = plugin + "-live";
+        r.agent_id = "WS-1";
+        r.status = 0;
+        r.output = c;
+        h.resp_store->store(r);
+    }
+    StoredResponse t;
+    t.instruction_id = plugin + "-live";
+    t.agent_id = "WS-1";
+    t.status = 1;
+    t.plugin_result_status = terminal_wire_status;
+    h.resp_store->store(t);
+}
+} // namespace
+
+TEST_CASE("REST dex/devices/{id}/live: the nine hardware and disk kinds dispatch their own pair, audit "
+          "their own verb and answer their own shape",
+          "[pg][rest][dex][device][live][kinds]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    for (const auto& c : kLiveKindCases) {
+        DYNAMIC_SECTION(c.kind) {
+            PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+            RestGsHarness h(true, true, true, true, &pool);
+            store_live_answer(h, c.plugin, {c.normal});
+            auto res = h.sink.Post(std::string("/api/v1/dex/devices/WS-1/live?kind=") + c.kind, "");
+            REQUIRE(res);
+            CHECK(res->status == 200);
+            CHECK(h.last_live_plugin == c.plugin);
+            CHECK(h.last_live_action == c.action);
+            const auto j = nlohmann::json::parse(res->body);
+            const auto& d = j["data"];
+            CHECK(d["kind"] == c.kind);
+            CHECK(d["count"] == 1);
+            REQUIRE(d["notes"].is_array());
+            CHECK(d["notes"].empty()); // a data row is not a note
+            CHECK(d.at(nlohmann::json::json_pointer(c.cell_pointer)) == c.cell_value);
+            if (std::string_view(c.kind) == "disk") {
+                CHECK(d["filesystems"][0]["percent_used"] == 75);
+            } else {
+                CHECK(d["columns"].is_array());
+                CHECK(d["rows"].size() == 1);
+                CHECK(d["raw_rows"].empty());
+            }
+            bool audited = false;
+            for (const auto& a : h.audit_log)
+                if (a.action == std::string("device.live.") + c.kind && a.result == "requested" &&
+                    a.target_id == "WS-1")
+                    audited = true;
+            CHECK(audited);
+            CHECK(rest_live_count(h, c.kind, "ok") == 1.0);
+        }
+    }
+}
+
+TEST_CASE("REST dex/devices/{id}/live: an answer of a status line only is a 200 with the line as a note where "
+          "no data row is normal, and a 502 device_error elsewhere",
+          "[pg][rest][dex][device][live][kinds]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    for (const auto& c : kLiveKindCases) {
+        DYNAMIC_SECTION(c.kind << (c.empty_is_normal ? " 200 count 0" : " 502 device_error")) {
+            PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+            RestGsHarness h(true, true, true, true, &pool);
+            // The expected rule is the table's own flag, so a flipped flag fails here.
+            CHECK(yuzu::server::live::resolve_rest_kind(c.kind)->empty_is_normal == c.empty_is_normal);
+            store_live_answer(h, c.plugin, {std::string(c.status_only) + "\n"});
+            auto res = h.sink.Post(std::string("/api/v1/dex/devices/WS-1/live?kind=") + c.kind, "");
+            REQUIRE(res);
+            const auto j = nlohmann::json::parse(res->body);
+            if (c.empty_is_normal) {
+                CHECK(res->status == 200);
+                CHECK(j["data"]["count"] == 0);
+                CHECK(j["data"]["rows"].empty());
+                CHECK(j["data"]["notes"] == nlohmann::json::array({c.status_only}));
+                CHECK(rest_live_count(h, c.kind, "ok") == 1.0);
+            } else {
+                CHECK(res->status == 502);
+                CHECK(j["error"]["reason"] == "device_error");
+                CHECK(j.contains("data") == false);
+                CHECK(rest_live_count(h, c.kind, "device_error") == 1.0);
+                CHECK(rest_live_count(h, c.kind, "ok") == 0.0);
+            }
+        }
+    }
+}
+
+TEST_CASE("REST dex/devices/{id}/live: the driver list's own truncation marker is a note, and the list keeps "
+          "its rows",
+          "[pg][rest][dex][device][live][kinds]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    RestGsHarness h(true, true, true, true, &pool);
+    store_live_answer(h, "hardware",
+                      {"driver|0|nvme|1.0|2024-01-01|MS|SCSIAdapter\ndriver|1|__truncated__||||\n"});
+    auto res = h.sink.Post("/api/v1/dex/devices/WS-1/live?kind=hw_drivers", "");
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    const auto d = nlohmann::json::parse(res->body)["data"];
+    CHECK(d["count"] == 1);
+    CHECK(d["rows"][0][1] == "nvme");
+    CHECK(d["notes"] == nlohmann::json::array({"driver|1|__truncated__"}));
+    // The marker means the list is incomplete; the REST body does not carry a `truncated` field, so
+    // the note is how a caller learns it.
+    CHECK_FALSE(d.contains("truncated"));
+}
+
+TEST_CASE("REST dex/devices/{id}/live: a generic answer of CRLF lines and invalid bytes renders valid JSON with "
+          "no carriage return in any cell",
+          "[pg][rest][dex][device][live][kinds]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    RestGsHarness h(true, true, true, true, &pool);
+    store_live_answer(h, "hardware",
+                      {"disk|0|Bad\xff\xfe Name|10|ssd|nvme\r\ndisk|1|Second|20|hdd|sata\r\n"});
+    auto res = h.sink.Post("/api/v1/dex/devices/WS-1/live?kind=hw_disks", "");
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    nlohmann::json j;
+    REQUIRE_NOTHROW(j = nlohmann::json::parse(res->body));
+    const auto& d = j["data"];
+    CHECK(d["count"] == 2);
+    CHECK(d["rows"][1][1] == "Second");
+    CHECK(d["rows"][1][4] == "sata"); // the CRLF terminator is not part of the last cell
+    for (const auto& row : d["rows"])
+        for (const auto& cell : row)
+            CHECK(cell.get<std::string>().find('\r') == std::string::npos);
+}
+
+TEST_CASE("REST dex/devices/{id}/live: a generic answer spread over several stored rows is read whole and in order",
+          "[pg][rest][dex][device][live][kinds]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    RestGsHarness h(true, true, true, true, &pool);
+    store_live_answer(h, "hardware",
+                      {"disk|0|First|10|ssd|nvme\n", "disk|1|Second|20|ssd|sata\n",
+                       "disk|2|Third|30|hdd|sata"});
+    auto res = h.sink.Post("/api/v1/dex/devices/WS-1/live?kind=hw_disks", "");
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    const auto d = nlohmann::json::parse(res->body)["data"];
+    CHECK(d["count"] == 3);
+    CHECK(d["rows"][0][1] == "First");
+    CHECK(d["rows"][1][1] == "Second");
+    CHECK(d["rows"][2][1] == "Third");
+    CHECK(d["notes"].empty());
+}
+
+TEST_CASE("REST dex/devices/{id}/live: the 400 for an unknown kind lists exactly the served kinds",
+          "[pg][rest][dex][device][live][kinds]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    RestGsHarness h(true, true, true, true, &pool);
+    auto res = h.sink.Post("/api/v1/dex/devices/WS-1/live?kind=services", "");
+    REQUIRE(res);
+    CHECK(res->status == 400);
+    CHECK(nlohmann::json::parse(res->body)["error"]["message"].get<std::string>() ==
+          "unknown kind (expected " + yuzu::server::live::rest_kind_list("|") + ")");
+    CHECK(nlohmann::json::parse(res->body)["error"]["message"].get<std::string>() ==
+          "unknown kind (expected uptime|processes|disk|hw_disks|hw_memory|hw_processors|hw_drivers|"
+          "battery|thermal|smart|volumes)");
+    CHECK(h.last_live_plugin.empty());
+}
+
+TEST_CASE("REST dex/devices/{id}/live: a status line is a note, an empty-is-normal kind answers 200 count 0, "
+          "any other kind with no data row is 502 device_error",
+          "[pg][rest][dex][device][live][kinds]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    RestGsHarness h(true, true, true, true, &pool);
+    StoredResponse r;
+    r.instruction_id = "power_health-live";
+    r.agent_id = "WS-1";
+    r.status = 1;
+    r.output = "thermal|unavailable|pdh_open_failed";
+    h.resp_store->store(r);
+    auto ok = h.sink.Post("/api/v1/dex/devices/WS-1/live?kind=thermal", "");
+    REQUIRE(ok);
+    CHECK(ok->status == 200);
+    const auto j = nlohmann::json::parse(ok->body);
+    CHECK(j["data"]["count"] == 0);
+    CHECK(j["data"]["rows"].empty());
+    CHECK(j["data"]["notes"] == nlohmann::json::array({"thermal|unavailable|pdh_open_failed"}));
+
+    StoredResponse h2;
+    h2.instruction_id = "hardware-live";
+    h2.agent_id = "WS-1";
+    h2.status = 1;
+    h2.output = "cpu|0|unknown|0|0|0|-|-";
+    h.resp_store->store(h2);
+    auto bad = h.sink.Post("/api/v1/dex/devices/WS-1/live?kind=hw_processors", "");
+    REQUIRE(bad);
+    CHECK(bad->status == 502);
+    CHECK(nlohmann::json::parse(bad->body)["error"]["reason"] == "device_error");
+    CHECK(rest_live_count(h, "hw_processors", "device_error") == 1.0);
+}
+
+TEST_CASE("REST dex/devices/{id}/live: every answer carries the plugin's typed result_status, the worst over the rows read",
+          "[pg][rest][dex][device][live][kinds][status]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    struct Case {
+        const char* kind;
+        const char* plugin;
+        const char* output;
+        int wire;
+        const char* expected;
+    };
+    // The wire values are agent.proto PluginResultStatus: 1 ok, 2 unavailable, 3 permission_denied,
+    // 4 constrained.
+    const Case cases[] = {
+        {"uptime", "os_info", "uptime_seconds|5", 1, "ok"},
+        {"processes", "processes", "proc|1|init", 4, "constrained"},
+        {"disk", "disk_space", "disk|/|10|5|50", 0, "undeclared"},
+        {"battery", "power_health", "battery|0|unknown|-1|-1|-1|-1", 2, "unavailable"},
+        {"thermal", "power_health", "thermal|unavailable|pdh_open_failed", 3, "permission_denied"},
+        {"hw_drivers", "hardware", "driver|0|unknown||||", 2, "unavailable"},
+        {"smart", "disk_actions", "smart|-|-|unknown|unknown|unsupported|-|-|x", 4, "constrained"},
+        {"volumes", "disk_actions", "volume|C:|C:/|PhysicalDrive0|NTFS|1|-", 1, "ok"},
+        {"hw_disks", "hardware", "disk|0|Samsung SSD 980|931|nvme|nvme", 0, "undeclared"},
+    };
+    for (const auto& c : cases) {
+        // A fresh harness and database per case: the dispatch stub mints `<plugin>-live`, so cases
+        // that share a plugin would otherwise read each other's rows.
+        DYNAMIC_SECTION(c.kind << " " << c.expected) {
+            PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+            RestGsHarness h(true, true, true, true, &pool);
+            StoredResponse chunk;
+            chunk.instruction_id = std::string(c.plugin) + "-live";
+            chunk.agent_id = "WS-1";
+            chunk.status = 0; // an untyped chunk row, then the typed terminal row
+            chunk.output = c.output;
+            h.resp_store->store(chunk);
+            StoredResponse term;
+            term.instruction_id = chunk.instruction_id;
+            term.agent_id = "WS-1";
+            term.status = 1;
+            term.plugin_result_status = c.wire;
+            h.resp_store->store(term);
+            auto res = h.sink.Post(std::string("/api/v1/dex/devices/WS-1/live?kind=") + c.kind, "");
+            REQUIRE(res);
+            CHECK(res->status == 200);
+            const auto d = nlohmann::json::parse(res->body)["data"];
+            CHECK(d["kind"] == c.kind);
+            CHECK(d["result_status"] == c.expected);
+            // Position: second key of the body, straight after `kind`.
+            CHECK(res->body.find(std::string(R"("data":{"kind":")") + c.kind + R"(","result_status":")") !=
+                  std::string::npos);
+            CHECK(rest_live_count(h, c.kind, "ok") == 1.0);
+        }
+    }
+}
+
+TEST_CASE("REST dex/devices/{id}/live: a kind where no data row is normal still answers 502 device_error "
+          "when the device wrote no line at all",
+          "[pg][rest][dex][device][live][kinds][status]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    struct Case {
+        const char* kind;
+        const char* plugin;
+    };
+    const Case cases[] = {{"hw_drivers", "hardware"}, {"battery", "power_health"},
+                          {"thermal", "power_health"}, {"smart", "disk_actions"},
+                          {"volumes", "disk_actions"}};
+    for (const auto& c : cases) {
+        DYNAMIC_SECTION(c.kind) {
+            PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+            RestGsHarness h(true, true, true, true, &pool);
+            StoredResponse term;
+            term.instruction_id = std::string(c.plugin) + "-live";
+            term.agent_id = "WS-1";
+            term.status = 1; // a terminal success with no output rows
+            term.plugin_result_status = 1;
+            h.resp_store->store(term);
+            auto res = h.sink.Post(std::string("/api/v1/dex/devices/WS-1/live?kind=") + c.kind, "");
+            REQUIRE(res);
+            CHECK(res->status == 502);
+            const auto j = nlohmann::json::parse(res->body);
+            CHECK(j["error"]["reason"] == "device_error");
+            CHECK(j["error"]["message"].get<std::string>() == "the device returned no usable live data");
+            CHECK(j.contains("data") == false);
+            CHECK(rest_live_count(h, c.kind, "device_error") == 1.0);
+            CHECK(rest_live_count(h, c.kind, "ok") == 0.0);
+        }
+    }
+}
+
+TEST_CASE("REST dex/devices/{id}/live: a generic answer past the parser bound is refused 502 output_too_large, never a 200 cut short",
+          "[pg][rest][dex][device][live][kinds]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    RestGsHarness h(true, true, true, true, &pool);
+    StoredResponse r;
+    r.instruction_id = "power_health-live";
+    r.agent_id = "WS-1";
+    r.status = 1;
+    for (std::size_t i = 0; i < yuzu::server::live::kMaxLiveRows + 1; ++i)
+        r.output += "battery|1|ok|1|-1|-1|-1\n";
+    h.resp_store->store(r);
+    auto res = h.sink.Post("/api/v1/dex/devices/WS-1/live?kind=battery", "");
+    REQUIRE(res);
+    CHECK(res->status == 502);
+    CHECK(nlohmann::json::parse(res->body)["error"]["reason"] == "output_too_large");
+}
+
+TEST_CASE("REST dex/devices/{id}/live: a flood of non-data lines past the parser bound is 502 output_too_large, for the bespoke kinds and a generic kind",
+          "[pg][rest][dex][device][live][kinds]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    const struct {
+        const char* kind;
+        const char* instruction;
+        const char* valid; // one valid data row
+        const char* body_key; // a key the 200 body would carry
+    } cases[] = {{"processes", "processes-live", "proc|1|p\n", "\"processes\""},
+                 {"uptime", "os_info-live", "uptime_display|1d\n", "\"uptime_display\""},
+                 {"disk", "disk_space-live", "disk|/|10|5|50\n", "\"filesystems\""},
+                 {"battery", "power_health-live", "battery|1|ok|50|-1|-1|-1\n", "\"columns\""}};
+    for (const auto& c : cases) {
+        DYNAMIC_SECTION(c.kind) {
+            RestGsHarness h(true, true, true, true, &pool);
+            StoredResponse r;
+            r.instruction_id = c.instruction;
+            r.agent_id = "WS-1";
+            r.status = 1;
+            for (std::size_t i = 0; i < yuzu::server::live::kMaxLiveRows + 3; ++i)
+                r.output += "z\n";
+            r.output += c.valid;
+            h.resp_store->store(r);
+            auto res = h.sink.Post(std::string("/api/v1/dex/devices/WS-1/live?kind=") + c.kind, "");
+            REQUIRE(res);
+            CHECK(res->status == 502);
+            CHECK(nlohmann::json::parse(res->body)["error"]["reason"] == "output_too_large");
+            CHECK(res->body.find(c.body_key) == std::string::npos);
+        }
+    }
+}
+
 TEST_CASE("REST dex/devices/{id}/live: offline device (sent=0) → 503, audited requested",
           "[pg][rest][dex][device][live]") {
     YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
@@ -4360,7 +6131,7 @@ TEST_CASE("REST dex/devices/{id}/live: an unsafe device id is counted bad_device
     auto res2 = h.sink.Post("/api/v1/dex/devices/dev\nA/live?kind=bogus", "");
     REQUIRE(res2);
     CHECK(res2->status == 400);
-    CHECK(rest_live_count(h, "unknown", "bad_device_id") == 1.0); // an unserved kind is `unknown`
+    CHECK(rest_live_count(h, "unknown", "bad_device_id") == 1.0); // a text that is none of the 22 kind names is `unknown`
     // The over-long arm (257 bytes) is counted the same way, and the scoped gate was never asked.
     auto res3 = h.sink.Post("/api/v1/dex/devices/" + std::string(257, 'a') + "/live?kind=processes", "");
     REQUIRE(res3);
@@ -4371,25 +6142,32 @@ TEST_CASE("REST dex/devices/{id}/live: an unsafe device id is counted bad_device
 }
 
 // QE-1: a dashboard-only kind (a REAL row of the live kind table that the REST view does not
-// admit) must be refused exactly like an unknown token: 400, no dispatch, metric label
-// `unknown`. This is what fails if the route's resolver is ever swapped from resolve_rest_kind
+// admit) must be refused exactly like an unknown token: 400, no dispatch, counted `bad_kind`
+// under its own kind label. This is what fails if the route's resolver is ever swapped from resolve_rest_kind
 // to resolve_dashboard_kind. The route is POST only (it dispatches a command).
-TEST_CASE("REST dex/devices/{id}/live: dashboard-only kind → 400, no dispatch, label unknown",
+TEST_CASE("REST dex/devices/{id}/live: dashboard-only kind → 400, no dispatch, counted under its own kind label",
           "[pg][rest][dex][device][live]") {
     YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     RestGsHarness h(true, true, true, true, &pool);
-    const std::vector<std::string> dashboard_only = {"process_tree", "services", "hw_disks"};
+    const std::vector<std::string> dashboard_only = {"process_tree", "services", "adapters", "wifi"};
     for (const auto& kind : dashboard_only) {
         CAPTURE(kind);
         auto res = h.sink.Post("/api/v1/dex/devices/WS-1/live?kind=" + kind, "");
         REQUIRE(res);
         CHECK(res->status == 400);
         CHECK(h.last_live_plugin.empty()); // never dispatched
-        // Not counted under its own name: the label set is {uptime, processes, unknown}.
-        CHECK(rest_live_count(h, kind, "bad_kind") == 0.0);
+        // Counted under its own name (one of the 22 kind labels), never under the raw text.
+        CHECK(rest_live_count(h, kind, "bad_kind") == 1.0);
     }
-    CHECK(rest_live_count(h, "unknown", "bad_kind") == static_cast<double>(dashboard_only.size()));
+    CHECK(rest_live_count(h, "unknown", "bad_kind") == 0.0);
+    // A text that is none of the 22 names is `unknown`.
+    {
+        auto res = h.sink.Post("/api/v1/dex/devices/WS-1/live?kind=bogus", "");
+        REQUIRE(res);
+        CHECK(res->status == 400);
+        CHECK(rest_live_count(h, "unknown", "bad_kind") == 1.0);
+    }
     // Nothing was audited for a refused kind (no audit row without a dispatchable kind).
     for (const auto& a : h.audit_log)
         CHECK(a.action.rfind("device.live.", 0) != 0);
@@ -4587,7 +6365,7 @@ TEST_CASE("REST dex/devices/{id}/live: emits the {surface, kind, outcome} counte
     CHECK(h.live_budget.active() == 0);
 }
 
-// SRE-1: the counter's closed label set (2 surfaces x 3 kinds x every outcome) is pre-seeded at 0
+// SRE-1: the counter's closed label set (2 surfaces x 23 kind labels x every outcome) is pre-seeded at 0
 // when the routes register, and the gauge exists at 0, so an `increase()` or `absent()` rule sees
 // the series before the first read. Nothing has been requested here.
 TEST_CASE("REST dex/devices/{id}/live: every {surface, kind, outcome} series and the in-flight gauge "
@@ -4602,7 +6380,7 @@ TEST_CASE("REST dex/devices/{id}/live: every {surface, kind, outcome} series and
     constexpr std::size_t kExpected = yuzu::server::live::kAllLiveSurfaces.size() *
                                       yuzu::server::live::kAllKindLabels.size() *
                                       yuzu::server::live::kAllLiveOutcomes.size();
-    static_assert(kExpected == 2 * 3 * 32, "the closed set the docs state");
+    static_assert(kExpected == 2 * 23 * 34, "the closed set the docs state");
     CHECK(series == kExpected);
     // Every outcome token, both surfaces, every kind label, each at exactly 0.
     for (const auto surface : yuzu::server::live::kAllLiveSurfaces)
@@ -5784,6 +7562,8 @@ TEST_CASE("REST dex/devices/{id}/live: each held-open cap answers 429 with its r
             PgPool pool{{.conninfo = db.dsn(), .size = 4}};
             const bool global = std::string_view(c.reason) == "global_stream_cap";
             RestGsHarness h(true, true, true, true, &pool, true, nullptr, true, {},
+                            /*wire_baseline_store_arg=*/true,
+                            /*closed_baseline_store_arg=*/false,
                             global ? std::size_t{0}
                                    : yuzu::server::detail::kTargetHeldOpenStreamsDefault);
             // Pre-hold leases of another request's making (cap 0 here: this test is the one
@@ -5968,6 +7748,10 @@ TEST_CASE("REST dex/devices/{id}/live: a zero-reach cause is named in the answer
          [](auto& o) { o.route_unreadable = true; }, 503, "route_unreadable", true},
         {"os_gate_unreadable is a retryable 503",
          [](auto& o) { o.os_gate_unreadable = true; }, 503, "os_gate_unreadable", true},
+        {"no_targets is a permanent 422 (#2673)",
+         [](auto& o) { o.intended_count = 0; }, 422, "no_targets", false},
+        {"target_resolution_failed is a retryable 503 (#2673)",
+         [](auto& o) { o.resolution_failed = true; }, 503, "target_resolution_failed", true},
         {"nothing reached and no cause: the device is offline, a retryable 503",
          [](auto&) {}, 503, "no_agents_reached", true},
     };
@@ -5984,8 +7768,10 @@ TEST_CASE("REST dex/devices/{id}/live: a zero-reach cause is named in the answer
             CHECK(j["error"]["reason"].get<std::string>() == c.token);
             if (c.retryable)
                 CHECK(j["error"]["retry_after_ms"].get<int>() == 5000);
-            else
+            else {
+                CHECK(j["error"].contains("retry_after_ms")); // present, null when permanent (A5)
                 CHECK(j["error"]["retry_after_ms"].is_null());
+            }
             CHECK(h.live_dispatches == 1);
             REQUIRE(h.audit_log.size() == 2);
             CHECK(h.audit_log[0].result == "requested");
@@ -6170,6 +7956,7 @@ TEST_CASE("REST dex/devices/{id}/live: an unwired Forensics plugin set is refuse
     YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     RestGsHarness h(true, true, true, true, &pool, true, nullptr, true, {},
+                    /*wire_baseline_store_arg=*/true, /*closed_baseline_store_arg=*/false,
                     yuzu::server::detail::kTargetHeldOpenStreamsDefault,
                     /*wire_forensics_set=*/false);
     // A regression (no guard) would run the whole poll and answer 504: keep that fast to observe.
@@ -6209,6 +7996,23 @@ TEST_CASE("REST dex/devices/{id}/live: a timeout and a device error are counted 
     CHECK(nlohmann::json::parse(proc_timed_out->body)["error"]["retry_after_ms"].get<int>() ==
           yuzu::server::mcp::kLiveReadProcessesTimeoutRetryMs);
     CHECK(rest_live_count(h, "processes", "timeout") == 1.0);
+
+    // The eight hardware and disk kinds are priced as slow kinds too (owner decision 2026-11-28,
+    // a conservative price, not a measured budget); disk stays quick.
+    for (const char* slow_kind : {"hw_disks", "hw_memory", "hw_processors", "hw_drivers", "battery",
+                                  "thermal", "smart", "volumes"}) {
+        CAPTURE(slow_kind);
+        auto slow_timed_out =
+            h.sink.Post(std::string("/api/v1/dex/devices/WS-1/live?kind=") + slow_kind, "");
+        REQUIRE(slow_timed_out);
+        CHECK(slow_timed_out->status == 504);
+        CHECK(nlohmann::json::parse(slow_timed_out->body)["error"]["retry_after_ms"].get<int>() ==
+              yuzu::server::mcp::kLiveReadProcessesTimeoutRetryMs);
+    }
+    auto disk_timed_out = h.sink.Post("/api/v1/dex/devices/WS-1/live?kind=disk", "");
+    REQUIRE(disk_timed_out);
+    CHECK(disk_timed_out->status == 504);
+    CHECK(nlohmann::json::parse(disk_timed_out->body)["error"]["retry_after_ms"].get<int>() == 3000);
 
     StoredResponse r;
     r.instruction_id = "processes-live";

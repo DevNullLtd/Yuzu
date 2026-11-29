@@ -1117,6 +1117,21 @@ TEST_CASE("GuardianReconcileFlow: a successful reconcile pushes exactly the appl
     CHECK(rig.duration_count() == 1);
 }
 
+TEST_CASE("GuardianReconcileFlow: the re-push is a full sync and never carries emit_verdicts",
+          "[guardian][reconcile_flow][5718]") {
+    Rig rig;
+    rig.set_rules({rule("all-os"), rule("win", "windows")});
+    rig.run("agent-1", 3);
+
+    // Assert the send happened FIRST: a case that never reaches send_push would pass the
+    // field checks below on an empty default message.
+    REQUIRE(rig.sent.size() == 1);
+    const auto push = parse_push(rig.sent[0].bytes);
+    CHECK(rule_ids(push) == std::vector<std::string>{"all-os"});
+    CHECK(push.full_sync());
+    CHECK_FALSE(push.emit_verdicts());
+}
+
 TEST_CASE("GuardianReconcileFlow: an undelivered send counts only result=undelivered, and gauges and audits nothing", "[guardian][reconcile_flow]") {
     Rig rig;
     rig.send_result = false;

@@ -2,6 +2,14 @@
 // so a processes row never pairs one process's name with another's image hash.
 
 #include "proc_stat.hpp"
+#include "helper_budget.hpp"
+
+#include <string_view>
+
+// is_image_neutral_hash spells the two helper markers as literals; pin them to helper_budget.hpp's
+// constants at compile time on every OS.
+static_assert(std::string_view{yuzu::shared::kHashUnavailableTimeout} == "hash_unavailable:timeout");
+static_assert(std::string_view{yuzu::shared::kHashUnavailableSkipped} == "hash_unavailable:skipped");
 
 #include <sstream>
 #include <catch2/catch_test_macros.hpp>
@@ -81,7 +89,7 @@ TEST_CASE("classify_pid: same, recycled, or exited", "[proc_stat][processes]") {
     CHECK(classify_pid(std::nullopt, std::nullopt) == PidState::Exited);
 }
 
-TEST_CASE("settle_row_for: only a real digest is converted, a marker keeps its own reading",
+TEST_CASE("settle_row_for: a digest or an image claim is converted, a helper marker keeps its own reading",
           "[proc_stat][processes]") {
     const std::string digest(64, 'a');
     CHECK_FALSE(settle_row_for(PidState::Same, digest).drop_path);
@@ -100,7 +108,17 @@ TEST_CASE("settle_row_for: only a real digest is converted, a marker keeps its o
     for (const char* marker : {"hash_unavailable:timeout", "hash_unavailable:skipped", ""}) {
         const auto r = settle_row_for(PidState::Reused, marker);
         CHECK(r.drop_path);              // the path may be another process's: always dropped
-        CHECK(r.hash_cause.empty());     // but the existing marker is never overwritten
+        CHECK(r.hash_cause.empty());     // but a helper marker (or empty) is never overwritten
+    }
+    // `too_large` (and any cause that is not a helper marker) is a claim about ONE image, which may
+    // be another process's after the pid was recycled: it is converted exactly like a digest.
+    for (const char* claim : {"hash_unavailable:too_large", "hash_unavailable:some_future_cause"}) {
+        CHECK(settle_row_for(PidState::Same, claim).hash_cause.empty());
+        CHECK_FALSE(settle_row_for(PidState::Same, claim).drop_path);
+        CHECK(settle_row_for(PidState::Reused, claim).hash_cause == "pid_reused");
+        CHECK(settle_row_for(PidState::Unverified, claim).hash_cause == "pid_unverified");
+        CHECK(settle_row_for(PidState::Exited, claim).hash_cause == "pid_exited");
+        CHECK(settle_row_for(PidState::Reused, claim).drop_path);
     }
     CHECK_FALSE(is_sha256_digest(std::string(63, 'a')));
     CHECK_FALSE(is_sha256_digest(std::string(64, 'A'))); // lowercase hex only

@@ -405,6 +405,155 @@ TEST_CASE("openapi_spec_json(): GET /hardware-ci and DELETE /sle/agents state th
     CHECK(r500.find("retry_after_ms is 60000") != std::string::npos);
 }
 
+TEST_CASE("openapi_spec_json(): POST /guaranteed-state/push documents emit_verdicts in the request "
+          "and both flags in the 202 body",
+          "[openapi][5718]") {
+    json spec = json::parse(yuzu::server::openapi_spec_json(), nullptr, /*allow_exceptions=*/false);
+    REQUIRE_FALSE(spec.is_discarded());
+    const json& op = spec["paths"]["/guaranteed-state/push"]["post"];
+
+    const json& req_props =
+        op["requestBody"]["content"]["application/json"]["schema"]["properties"];
+    REQUIRE(req_props.contains("emit_verdicts"));
+    CHECK(req_props["emit_verdicts"]["type"] == "boolean");
+    CHECK(req_props["emit_verdicts"]["default"] == false);
+    const std::string desc = req_props["emit_verdicts"]["description"].get<std::string>();
+    // The cost, the never-automatic rule and the verification read are the operator-facing
+    // parts: a description that drops them reads as a free retry button.
+    CHECK(desc.find("one event per healthy rule per agent") != std::string::npos);
+    CHECK(desc.find("never sent automatically") != std::string::npos);
+    CHECK(desc.find("GET /guaranteed-state/rules/{rule_id}/status") != std::string::npos);
+    CHECK(desc.find("refused with 400") != std::string::npos);
+    // The Spark-only caveat travels with the property: a reader of the OpenAPI document alone
+    // must not take "written again" as a promise any released agent keeps.
+    CHECK(desc.find("Effective only on agents that run the Spark detection path, which no "
+                    "released agent does today; other agents ignore it.") != std::string::npos);
+    // Pacing is the absence of a mechanism, stated as such, never a promise of one.
+    CHECK(desc.find("The server does not pace the burst; send about 1,000 agents per push (an "
+                    "estimate; scope by tag) and watch the ingest signals in the Guaranteed State "
+                    "manual, section Cost and pacing.") != std::string::npos);
+    // The read it names exists in the same document.
+    CHECK(spec["paths"].contains("/guaranteed-state/rules/{rule_id}/status"));
+
+    // #5718 (UP-103, UP-10): the two acknowledgements are named, optional booleans that default to
+    // false, the property that triggers the empty-set refusal says so, and the 400 text names both
+    // refusals. A rename, a type change or a dropped sentence must fail here.
+    for (const char* ack : {"acknowledge_fleet_wide", "acknowledge_empty_rule_set"}) {
+        INFO(ack);
+        REQUIRE(req_props.contains(ack));
+        CHECK(req_props[ack]["type"] == "boolean");
+        CHECK(req_props[ack]["default"] == false);
+        CHECK(req_props[ack]["description"].get<std::string>().find("refused with 400") !=
+              std::string::npos);
+    }
+    const json& req_schema = op["requestBody"]["content"]["application/json"]["schema"];
+    CHECK_FALSE(req_schema.contains("required")); // both are optional
+    CHECK(req_props["full_sync"]["description"].get<std::string>().find(
+              "acknowledge_empty_rule_set") != std::string::npos);
+    // The condition counts members with a structured spec only (a header-only member arms
+    // nothing), in the property text and the 400 text.
+    CHECK(req_props["full_sync"]["description"].get<std::string>().find("structured spec") !=
+          std::string::npos);
+    CHECK(req_props["acknowledge_empty_rule_set"]["description"].get<std::string>().find(
+              "structured spec") != std::string::npos);
+    // #5718: the causes include the members the push SENDS but an agent cannot arm, so the text
+    // must not describe every cause as a member the push drops.
+    {
+        const std::string ack_text =
+            req_props["acknowledge_empty_rule_set"]["description"].get<std::string>();
+        for (const char* cause : {"no rule row", "no deployed Baseline", "malformed Baseline snapshot",
+                                  "every member disabled", "nested too deeply",
+                                  "unrecognised spark or assertion type",
+                                  "a spark and assertion that do not fit", "arms nothing on an agent",
+                                  "members"}) {
+            INFO(cause);
+            CHECK(ack_text.find(cause) != std::string::npos);
+        }
+        CHECK(ack_text.find("only members the push drops") == std::string::npos);
+    }
+    const std::string r400 = op["responses"]["400"]["description"].get<std::string>();
+    CHECK(r400.find("acknowledge_fleet_wide") != std::string::npos);
+    CHECK(r400.find("acknowledge_empty_rule_set") != std::string::npos);
+    CHECK(r400.find("member of a deployed Baseline") != std::string::npos);
+    CHECK(r400.find("structured spec") != std::string::npos);
+    CHECK(r400.find("recognised spark and assertion types that fit") != std::string::npos);
+
+    const json& data =
+        op["responses"]["202"]["content"]["application/json"]["schema"]["properties"]["data"];
+    // `agents` counts dispatches: neither a delivery receipt nor a count of honoured requests.
+    CHECK(data["properties"]["agents"]["description"].get<std::string>() ==
+          "Agents the push was dispatched to, not a delivery receipt and not a count of agents "
+          "that honoured the request; 0 when nothing was dispatched.");
+    CHECK(data["properties"]["agents"]["description"].get<std::string>().find("delivered to") ==
+          std::string::npos);
+    for (const char* field : {"full_sync", "emit_verdicts"}) {
+        INFO(field);
+        REQUIRE(data["properties"].contains(field));
+        CHECK(data["properties"][field]["type"] == "boolean");
+        const auto& required = data["required"];
+        CHECK(std::find(required.begin(), required.end(), json(field)) != required.end());
+    }
+    CHECK(op["responses"]["400"]["description"].get<std::string>().find("emit_verdicts") !=
+          std::string::npos);
+    // The 503 names BOTH refusals: a degraded store and an unavailable audit log (the latter
+    // sends nothing and carries Sec-Audit-Failed), so a client can tell them apart.
+    const std::string r503 = op["responses"]["503"]["description"].get<std::string>();
+    CHECK(r503.find("nothing dispatched") != std::string::npos);
+    CHECK(r503.find("degraded") != std::string::npos);
+    CHECK(r503.find("audit log unavailable; the change was not made") != std::string::npos);
+    CHECK(r503.find("Sec-Audit-Failed: true") != std::string::npos);
+
+    // The additive `note` (present in the 202 body only when emit_verdicts was true) is
+    // documented, and is OPTIONAL: listing it in `required` would make the schema lie for every
+    // unflagged push.
+    REQUIRE(data["properties"].contains("note"));
+    CHECK(data["properties"]["note"]["type"] == "string");
+    const auto& required_fields = data["required"];
+    CHECK(std::find(required_fields.begin(), required_fields.end(), json("note")) ==
+          required_fields.end());
+    const std::string note_desc = data["properties"]["note"]["description"].get<std::string>();
+    CHECK(note_desc.find("emit_verdicts") != std::string::npos);
+    CHECK(note_desc.find("Spark") != std::string::npos);
+}
+
+TEST_CASE("openapi_spec_json(): POST /guaranteed-state/push documents push_id in the 202 body "
+          "with the intent-not-receipt wording",
+          "[openapi][5718]") {
+    json spec = json::parse(yuzu::server::openapi_spec_json(), nullptr, /*allow_exceptions=*/false);
+    REQUIRE_FALSE(spec.is_discarded());
+    const json& op = spec["paths"]["/guaranteed-state/push"]["post"];
+    const json& data =
+        op["responses"]["202"]["content"]["application/json"]["schema"]["properties"]["data"];
+
+    REQUIRE(data["properties"].contains("push_id"));
+    CHECK(data["properties"]["push_id"]["type"] == "string");
+    // Always present (minted before the fan-out), so it is required, unlike the optional `note`.
+    const auto& required = data["required"];
+    CHECK(std::find(required.begin(), required.end(), json("push_id")) != required.end());
+
+    const std::string desc = data["properties"]["push_id"]["description"].get<std::string>();
+    // The audit keys the id correlates, so a reader of the schema alone can find the rows.
+    CHECK(desc.find("push_id=") != std::string::npos);
+    CHECK(desc.find("targets=") != std::string::npos);
+    CHECK(desc.find("targets_sha256=") != std::string::npos);
+    CHECK(desc.find("reached=") != std::string::npos);
+    // INTENT, not receipt: the digest names no agent, and neither value proves delivery.
+    CHECK(desc.find("intended target set") != std::string::npos);
+    CHECK(desc.find("no agent is named") != std::string::npos);
+    CHECK(desc.find("Neither the digest nor reached is a delivery receipt.") != std::string::npos);
+    // The recovery rule for an attempted row with no closing row.
+    CHECK(desc.find("attempted row with no closing row for the same push_id") !=
+          std::string::npos);
+    CHECK(desc.find("possibly reached") != std::string::npos);
+    CHECK(desc.find("an agent that already holds the pushed rule set is left in the same state, "
+                    "but a push with emit_verdicts sends a fresh verdict burst every time") !=
+          std::string::npos);
+
+    // The 503 also names the new id/digest refusal, with nothing dispatched.
+    const std::string r503 = op["responses"]["503"]["description"].get<std::string>();
+    CHECK(r503.find("push id or the target digest could not be produced") != std::string::npos);
+}
+
 // The `changed_since` delta pull is in the spec, not only the manual: the query parameter, the
 // per-row `changed_at` (required on every row), the first-response-only `next_changed_since` (NOT
 // required: the key is absent on cursor pages and agent_id reads), the terminal 400 for a
