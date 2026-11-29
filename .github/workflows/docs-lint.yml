@@ -8,10 +8,12 @@ name: Docs Lint
 # check and got wedged forever on a status that never arrived (the
 # path-filtered-required-check trap). The changelog jobs are fast and
 # dependency-light — no build, no vcpkg, no caches — so running them
-# unconditionally is cheap. Three jobs are the exception, and each is a separate
-# job for the same reason: an outage must red only the check named for it, never
-# the dependency-free changelog jobs. `prometheus-rules` reaches TWO registries:
-# a digest-pinned Prometheus image from Docker Hub and a hash-pinned PyYAML from
+# unconditionally is cheap. Three job groups are the exception (the Prometheus
+# jobs, `definition-descriptions`, `cbom-schema`), each separate for the same
+# reason: an outage must red only the check named for it, never
+# the dependency-free changelog jobs. The Prometheus jobs (`prometheus-rules`
+# and the slice and sweep jobs it aggregates) reach TWO registries: a
+# digest-pinned Prometheus image from Docker Hub and a hash-pinned PyYAML from
 # PyPI. `definition-descriptions` reaches one, a hash-pinned PyYAML from PyPI.
 # `cbom-schema` reaches one too, a hash-pinned jsonschema from PyPI.
 # `execution-owner-key-selftest` is split off for run time, not for a registry: its
@@ -739,10 +741,12 @@ jobs:
   # the parse gate; `test rules` is the behaviour gate, and it is the one that
   # would have caught it.
   #
-  # ITS OWN JOB, deliberately. This step pulls a container — the only Docker Hub
-  # dependency in THIS workflow (other workflows have their own: pre-release.yml
-  # runs distro images) — so a registry outage or an anonymous-pull rate limit
-  # fails THIS check, under a name that says what actually broke, instead of
+  # THEIR OWN JOBS, deliberately. They pull a container, the only Docker Hub
+  # dependency in THIS workflow. Since the slice split it is pulled once per
+  # slice leg and once by the sweep job: five anonymous pulls per run instead
+  # of one. (Other workflows have their own Docker dependencies; pre-release.yml
+  # runs distro images.) So a registry outage or an anonymous-pull rate limit
+  # fails THESE checks, under names that say what actually broke, instead of
   # failing a required check called "CHANGELOG order" on a PR that never touched
   # an alert rule. (A workflow-level `paths:` filter would be the wrong fix: a
   # required check that is skipped rather than run never reports — the
@@ -761,50 +765,58 @@ jobs:
   # put Docker Hub on all three (#2553).
   #
   # Runs on every PR rather than only rule changes: the rules and the code that
-  # feeds them drift apart from either side, and the whole run is a few seconds
-  # plus an image pull.
-  prometheus-rules:
-    name: Prometheus alert rules
+  # feeds them drift apart from either side.
+  #
+  # THE SHIPPED SUITE RUNS AS A MATRIX OF SLICES, one hosted runner each, and
+  # the `prometheus-rules` job below turns their reports back into one verdict.
+  # On a single 4-vCPU runner the slowest of the script's four parallel
+  # `promtool test rules` shards took about 150 s against its 240 s per-call
+  # limit, and a slow hosted runner pushed every shard past it: the job timed
+  # out on about 7% of runs in late November 2026, with the suite at 572 cases
+  # (213 on 2026-10-25). Each leg now runs every 4th case (`--slice I/N`),
+  # still as four local shards, so a shard handles about 36 cases instead of
+  # 143. Cases differ widely in cost (a few simulate 25-48 hours) and the cut
+  # is by case position, not cost: the costliest of the 16 shards holds about
+  # 13% of the evaluation work against 29% before, so the slowest call drops
+  # by roughly 2.2x, not 4x. In CI a `test rules` call past half its limit
+  # raises a warning annotation; when that appears, add slices. This
+  # follows the docs-lint shards above (split for run time, joined by
+  # an aggregator) with one difference that needs the verifier: the legs split
+  # ONE test file, so no single leg sees the whole suite, and a leg that never
+  # ran would otherwise leave a green aggregate. `--verify-slices` requires a
+  # report from every slice 1..N for this commit, the slices' cases to cover
+  # every case in the file, and at least one leg's canary to have reddened
+  # (see run_promtool_tests.py's module docstring). A leg's own check can be
+  # green while its canary stayed green (the cases that catch the mutation may
+  # sit in another slice), so ONLY the aggregate "Prometheus alert rules" check
+  # is evidence about the suite: never make the per-slice checks required on
+  # their own. Its verdict line in the job log (and the run summary) is the
+  # retained record; the leg reports are short-lived artifacts that feed it.
+  #
+  # THE SLICE COUNT LIVES IN TWO PLACES ON PURPOSE, and the verifier checks
+  # they agree: the matrix list below (each leg passes `strategy.job-total` as
+  # N) and `PROMTOOL_SLICES` in the aggregator. A leg dropped from the list, a
+  # number listed twice or a list longer than PROMTOOL_SLICES each fail the
+  # aggregate; deriving both from one value would let a dropped leg shrink the
+  # expectation to match. To change N, change both. The legs are independent
+  # (`fail-fast: false`) so one red leg does not hide the others' results.
+  #
+  # Per-leg timeout, sized like the earlier single job to the WORST-CASE sum of
+  # the documented per-call ceilings, not the typical run (about 2 minutes,
+  # mostly two ~40 s test calls). The script's own docker-path ceiling is
+  # unchanged at ~1665 s: the pull ladder and daemon probe (~225 s) plus two
+  # full gates at 120 + 240 + 240 + 120 = 720 s each (run_promtool_tests.py,
+  # pull_with_retry()'s comment). Slicing cuts the typical run, not a ceiling.
+  # 35 minutes (2100 s) leaves ~435 s, a ~1.26x margin, the ratio the 45 -> 55
+  # step for #7191 kept. Re-derive it if a call limit or a gate changes.
+  prometheus-rules-slice:
+    name: Prometheus alert rules (slice ${{ matrix.slice }} of ${{ strategy.job-total }})
     runs-on: ubuntu-24.04
-    # HISTORY - the 30 -> 45 derivation for #2340 PR-4, kept for its method.
-    # Every figure in it (480s per gate, ~1185s for step 1, ~915s for step 2,
-    # ~2100s, 45 minutes / 2700s, ~1.29x) is superseded by the 45 -> 55
-    # paragraph below, which holds the CURRENT numbers.
-    # 30 -> 45 for #2340 PR-4: marker-extraction added a SECOND full gate()
-    # to step 1 (the shipped RULES/TESTS pair, then the extracted
-    # yuzu-guardian-journal group - CH-2 + CH-5-PROM), each up to 4x120s
-    # (check + test + the canary's own test + check) = 480s worst case. The
-    # budget fits the WORST-CASE SUM of both steps' own documented ceilings,
-    # not their typical runtime - the same methodology
-    # run_promtool_tests.py's pull_with_retry() uses for its own ladder
-    # ("THE LADDER MUST FIT INSIDE THE TIMEOUTS THAT ENCLOSE IT"). Step 1's
-    # own comment now states ~1185s worst case (pull ladder + daemon probe,
-    # ~225s, plus TWO full gates at 480s each) - an earlier version of that
-    # comment stated ~465-495s, counting only one gate's check+test and
-    # omitting its own canary's two calls; corrected in the same change that
-    # added the second gate. Step 2: its own pull_with_retry ladder (~195s,
-    # same shared function) plus 6 sequential measure() calls at 30s+90s each
-    # = ~720s, totalling ~915s. Sum: ~2100s (35 min). 40 minutes would leave
-    # only ~300s over that sum - thinner than the ~600s the chosen value
-    # keeps, and closer to the ~150s margin the rung B 10->20 derivation
-    # deliberately kept than is comfortable - so 45 minutes (2700s), a ~1.29x
-    # margin matching the prior 1800/1410 ratio. Sizing to the TYPICAL
-    # combined runtime measured locally is what the original 10->15 bump did,
-    # and is exactly the gap that let step 2 ship with a per-call ceiling the
-    # job budget could not actually survive. (End of the history paragraph.)
-    # 45 -> 55 for #7191: the two `promtool test rules` calls per gate went
-    # from 120s to 240s (one of four shards intermittently ran past 120s), so a
-    # gate is 120 + 240 + 240 + 120 = 720s and step 1 is now ~1665s worst case
-    # (225 + 720x2). Step 2 is unchanged at ~945s: the 195s pull ladder, the
-    # 30s daemon probe and 720s of sweep (the ~915s above left the probe out).
-    # Sum ~2610s (43.5 min); 55 minutes (3300s) leaves ~690s, a ~1.26x margin,
-    # close to the ~1.29x the 45-minute value kept over the earlier sum.
-    # A THIRD sweep scenario grows step 2 by another ~360s, or a THIRD gate on
-    # step 1 adds another ~720s: re-derive this number in that PR, don't
-    # inherit it (see the warning next to `SCENARIO_ALERTS` in
-    # `blind_band_sweep.py`, and run_promtool_tests.py's own pull_with_retry()
-    # comment). Re-derive it too if a call limit changes again.
-    timeout-minutes: 55
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        slice: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -828,23 +840,146 @@ jobs:
             python3 -m pip install --user --break-system-packages \
               --disable-pip-version-check --require-hashes -r requirements-ci.txt
 
-      - name: Validate and unit-test alert rules (promtool)
+      - name: Validate and unit-test alert rules (promtool, one slice)
         env:
           # Makes the pinned image mandatory for this job: the script's opt-in
           # takes precedence over any promtool that happens to be on PATH.
           YUZU_TEST_ENABLE_PROMTOOL_DOCKER: "1"
-        run: python3 tests/prometheus/run_promtool_tests.py
+          SLICE: ${{ matrix.slice }}/${{ strategy.job-total }}
+        run: |
+          python3 tests/prometheus/run_promtool_tests.py \
+            --slice "$SLICE" --report "$RUNNER_TEMP/promtool-slice/slice.json"
 
-      # #2854 rung B: the coverage-manifest gate. Distinct from the step above -
-      # `run_promtool_tests.py` proves the shipped rules parse and behave per
-      # `tests/prometheus/yuzu-alerts.test.yml`'s hand-written cases;
-      # `blind_band_sweep.py --check` proves the audit-retention alert family's
-      # measured COVERAGE across a swept range of restart cadences has not
-      # silently widened relative to the committed
-      # `tests/prometheus/blind_band_manifest.json`. Same opt-in, same pinned
-      # image (imported from the script above, not a second copy), same
-      # ubuntu-24.04 runner already carrying the PyYAML install above it.
+      # Written only when both gates passed, so an uploaded report means a green
+      # leg. A failed leg uploads nothing, and on "re-run failed jobs" the
+      # aggregator downloads the latest artifact of each name, so the passing
+      # legs' earlier reports are reused; `overwrite` covers "re-run all jobs".
+      # 7 days, not the minimum: a "re-run failed jobs" after the passing legs'
+      # reports expire fails the aggregate (their slices read as unreported) -
+      # use "re-run all jobs" then. The artifacts are not the retained evidence;
+      # the aggregator's verdict line in its log is.
+      - name: Upload the slice report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: promtool-slice-${{ matrix.slice }}
+          path: ${{ runner.temp }}/promtool-slice/slice.json
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+
+  # #2854 rung B: the coverage-manifest gate, its own job since the slice split
+  # (it had shared the single job above, after the harness). Distinct from the
+  # slices: `run_promtool_tests.py` proves the shipped rules parse and behave
+  # per `tests/prometheus/yuzu-alerts.test.yml`'s hand-written cases;
+  # `blind_band_sweep.py --check` proves the audit-retention alert family's
+  # measured COVERAGE across a swept range of restart cadences has not silently
+  # widened relative to the committed `tests/prometheus/blind_band_manifest.json`.
+  # Same opt-in, same pinned image (imported from run_promtool_tests.py, not a
+  # second copy). Timeout: the sweep's own worst-case ceiling is ~945 s (its
+  # 195 s pull ladder, a 30 s daemon probe and 6 x (30 s check + 90 s test);
+  # see tests/meson.build's entry for it); 20 minutes (1200 s) is a ~1.27x
+  # margin, and it typically takes under a minute.
+  prometheus-rules-sweep:
+    name: Prometheus alert coverage manifest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Same hash-pinned PyYAML install as the slice legs, for the same reason.
+      - name: Install PyYAML
+        run: |
+          python3 -c "import yaml" 2>/dev/null || \
+            python3 -m pip install --user --break-system-packages \
+              --disable-pip-version-check --require-hashes -r requirements-ci.txt
+
       - name: Audit-retention alert coverage manifest (promtool)
         env:
           YUZU_TEST_ENABLE_PROMTOOL_DOCKER: "1"
         run: python3 tests/prometheus/blind_band_sweep.py --check
+
+  # The published "Prometheus alert rules" check (job ID kept as
+  # `prometheus-rules`, so every reference to that job still names the check).
+  # always(): a failed or cancelled leg must turn THIS check red, not leave it
+  # skipped. It runs no promtool: it checks every leg and the sweep succeeded,
+  # then that the legs' reports add up to the whole suite.
+  prometheus-rules:
+    name: Prometheus alert rules
+    needs: [prometheus-rules-slice, prometheus-rules-sweep]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      # How many slice legs the verifier expects. Must equal the length of
+      # `prometheus-rules-slice`'s matrix list; see the comment above that job.
+      PROMTOOL_SLICES: "4"
+    steps:
+      - name: Require every slice and the sweep to have succeeded
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          python3 -I -c '
+          import json, os, sys
+          needs = json.loads(os.environ["NEEDS_JSON"])
+          want = {"prometheus-rules-slice", "prometheus-rules-sweep"}
+          if set(needs) != want:
+              sys.exit(f"expected needs {sorted(want)}, got {sorted(needs)}")
+          bad = {k: v["result"] for k, v in needs.items() if v["result"] != "success"}
+          where = {"prometheus-rules-slice": "at least one of the checks named "
+                   "\"Prometheus alert rules (slice N of M)\" did not pass; open "
+                   "those checks to see which",
+                   "prometheus-rules-sweep": "see the \"Prometheus alert coverage "
+                   "manifest\" check"}
+          for k, r in sorted(bad.items()):
+              print(f"::error::{k} finished {r}: {where[k]}. \"cancelled\" can "
+                    f"mean a leg hit its timeout-minutes; \"Re-run failed jobs\" "
+                    f"re-runs only the legs that failed")
+          sys.exit(1 if bad else 0)
+          '
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The verifier counts the test file's cases itself (strict, so PyYAML is
+      # required) rather than trusting a count from a leg.
+      - name: Install PyYAML
+        run: |
+          python3 -c "import yaml" 2>/dev/null || \
+            python3 -m pip install --user --break-system-packages \
+              --disable-pip-version-check --require-hashes -r requirements-ci.txt
+
+      - name: Download the slice reports
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: promtool-slice-*
+          path: ${{ runner.temp }}/promtool-slices
+          merge-multiple: false
+
+      # With more than one artifact matched (normally all N >= 2), each
+      # downloads into its own promtool-slice-<n>/ directory as slice.json.
+      # With exactly one (a late "re-run failed jobs" after the other legs'
+      # reports expired), download-artifact puts its file directly in `path`,
+      # so take that too. Gather them flat under distinct names for the
+      # verifier, which refuses anything in its directory that is not a report
+      # (each report names its own slice). A directory without slice.json is
+      # skipped, so the verifier names that slice as unreported instead of the
+      # step dying on a `cp` error.
+      - name: Verify the slices covered the whole suite
+        run: |
+          set -euo pipefail
+          src="$RUNNER_TEMP/promtool-slices"
+          dst="$RUNNER_TEMP/promtool-slice-reports"
+          mkdir -p "$dst"
+          if [ -f "$src/slice.json" ]; then
+            cp "$src/slice.json" "$dst/promtool-slice-single.json"
+          fi
+          for d in "$src"/promtool-slice-*/; do
+            [ -f "$d/slice.json" ] || continue
+            n="$(basename "$d")"
+            cp "$d/slice.json" "$dst/$n.json"
+          done
+          python3 tests/prometheus/run_promtool_tests.py \
+            --verify-slices "$dst" --slices "$PROMTOOL_SLICES"
