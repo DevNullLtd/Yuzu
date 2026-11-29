@@ -33612,6 +33612,43 @@ TEST_CASE("MCP assign_management_group_role: role_name outside {Operator,Viewer}
     CHECK(store.get_group_roles(*created).empty());
 }
 
+TEST_CASE("MCP assign_management_group_role: an over-long principal_type reaches the store's "
+          "fixed 1-1024 refusal as invalid params, with no retry hint and nothing stored (#6969)",
+          "[mcp][pg][management_group][6969]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_mgmt_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    yuzu::server::ManagementGroupStore store{pool};
+    REQUIRE(store.is_open());
+    yuzu::server::ManagementGroup g;
+    g.name = "Cap Target";
+    g.membership_type = "static";
+    g.created_by = "admin";
+    auto created = store.create_group(g);
+    REQUIRE(created.has_value());
+    yuzu::server::pg::PgPool bad_pool{
+        {.conninfo = "host=127.0.0.1 port=1 dbname=nope user=nope connect_timeout=1", .size = 1}};
+    yuzu::server::RbacStore closed_rbac{bad_pool};
+
+    McpTestServer ts;
+    ts.mgmt_store_for_test = &store;
+    ts.rbac_store_for_test = &closed_rbac;
+    ts.start();
+    auto res = ts.call(
+        R"({"jsonrpc":"2.0","method":"tools/call","id":14,)"
+        R"("params":{"name":"assign_management_group_role",)"
+        R"("arguments":{"group_id":")" +
+        *created + R"(","principal_type":")" + std::string(1025, 'x') +
+        R"(","principal_id":"alice","role_name":"Operator"}}})");
+    REQUIRE(res->status == 200);
+    auto body = nlohmann::json::parse(res->body);
+    REQUIRE(body.contains("error"));
+    CHECK(body["error"]["code"] == yuzu::server::mcp::kInvalidParams);
+    CHECK(body["error"]["message"] == "principal_type, principal_id and role_name must be 1-1024 bytes");
+    CHECK(body["error"]["message"].get<std::string>().find("xxxx") == std::string::npos); // no echo
+    CHECK(store.get_group_roles(*created).empty());
+}
+
 // Companion of the REST allow-list case in test_rest_mgmt_group_roles_floor.cpp. The group-scope
 // allow-list is the only thing keeping a management-group-scoped Forensics:Read grant from being
 // authored through these surfaces. The Forensics response-read resolver has no scoped branch

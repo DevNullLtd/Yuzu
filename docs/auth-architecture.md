@@ -4882,11 +4882,11 @@ the validity of the JSON response was not verified.
 
 **Grants whose ids are empty or exceed 1024 bytes.** The group role assignment write (REST and MCP) refuses a
 `principal_type`, `principal_id` or `role_name` that is empty or longer than 1024 bytes, so that route cannot
-produce one. Other sources carry no cap of their own (a role created with a long name, an engine principal id). If
+produce one. The other sources (a custom role name, an engine principal id) have no cap of their own but cannot reach the grant table today: no route creates a role, and an engine cannot hold a non-system role. If
 a grant held one, opening a campaign is refused with `400` (`bad_request: principal_type, principal_id and
 role_name must be 1-1024 bytes without NUL`, followed by the position of the first such grant and its fields, each
 cut to 64 bytes) and no campaign is created, because a frozen grant like that could never be attested. The grant is
-never dropped or shortened, and the export still lists it, so it can be found there and corrected.
+never dropped or shortened, and the export still lists it, so it can be found there and corrected (a group role is removed with `DELETE /api/v1/management-groups/{id}/roles`, taking the group id from the export's `scope_group_id`).
 
 **Lost COMMIT.** One history event is one committed decision transaction. When the connection drops after
 COMMIT was sent, the server cannot tell whether the decision was recorded and answers a write failure (503 on

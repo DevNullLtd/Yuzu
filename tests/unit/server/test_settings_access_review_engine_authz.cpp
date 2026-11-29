@@ -396,7 +396,12 @@ TEST_CASE("access-review fragments: a human holding the same custom role is stil
 
     CHECK(r.denied_details("access_review.list").empty());
     CHECK(r.denied_details("access_review.get").empty());
-    CHECK(r.fragment_audits.empty()); // the belt writes only on a refusal
+    // The belt writes a row only on a refusal. A human reading a campaign writes the ordinary
+    // `access_review.get` success row (the two campaign views above, cookie and token; the list
+    // needs an AuthDB, so it is unavailable here and owes no row).
+    for (const auto& row : r.fragment_audits)
+        CHECK(row == "access_review.get/success/|AccessReview:" + r.campaign_id);
+    CHECK(r.fragment_audits.size() == 2);
 }
 
 TEST_CASE(
@@ -601,6 +606,69 @@ TEST_CASE("access-review list fragment: the grants table writes one access_revie
         CHECK_THAT(res->body, ContainsSubstring("<th>Principal</th>"));
         // The emit was attempted (a deleted call would also serve a 200), and the lost write is
         // made visible, never silent.
+        CHECK(r.fragment_audits.size() == 1);
+        CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
+    }
+}
+
+TEST_CASE("access-review campaign view: a served campaign writes one access_review.get row; an "
+          "unknown or malformed id writes none",
+          "[pg][settings][access_review][audit][6969]") {
+    YUZU_REQUIRE_PG_DB_TPL(db_, ar_engine_tpl);
+    Rig r{db_.dsn()};
+    const auto bob = r.cookie("bob", auth::Role::user);
+
+    SECTION("the campaign sub-fragment") {
+        const auto res = r.cookie_get(r.campaign_path(), bob);
+        REQUIRE(res);
+        REQUIRE(res->status == 200);
+        CHECK_THAT(res->body, ContainsSubstring(kCampaignTitle));
+        CHECK(r.success_rows("access_review.get") == 1);
+        REQUIRE(r.fragment_audits.size() == 1);
+        // Target is the campaign, detail empty, as the Access page and the REST twin write it.
+        CHECK(r.fragment_audits[0] ==
+              "access_review.get/success/|AccessReview:" + r.campaign_id);
+    }
+    SECTION("the main fragment's ?campaign_id= deep link serves the campaign too") {
+        // The grants table is built first, so the manager needs an AuthDB for this request.
+        yuzu::test::AuthDbPgShared adb;
+        REQUIRE(adb->upsert_user("root", "hash", "salt", auth::Role::admin).has_value());
+        r.auth_mgr.set_auth_db(adb.get());
+        struct Detach {
+            auth::AuthManager& m;
+            ~Detach() { m.set_auth_db(nullptr); }
+        } detach{r.auth_mgr};
+        const auto res =
+            r.cookie_get(std::string(kListFragment) + "?campaign_id=" + r.campaign_id, bob);
+        REQUIRE(res);
+        REQUIRE(res->status == 200);
+        CHECK_THAT(res->body, ContainsSubstring(kCampaignTitle));
+        CHECK(r.success_rows("access_review.get") == 1);
+        CHECK(r.success_rows("access_review.exported") == 1);
+    }
+    SECTION("when the grants table is unavailable the deep link serves nothing and writes no get row") {
+        const auto res =
+            r.cookie_get(std::string(kListFragment) + "?campaign_id=" + r.campaign_id, bob);
+        REQUIRE(res);
+        CHECK_THAT(res->body, ContainsSubstring("Access review data unavailable"));
+        CHECK(r.success_rows("access_review.get") == 0);
+    }
+    SECTION("an unknown campaign and a malformed id write no row") {
+        for (const std::string& id : {std::string("0123456789abcdef"), std::string("bad id!")}) {
+            const auto res =
+                r.cookie_get(std::string(kGetFragment) + "?id=" + id, bob);
+            REQUIRE(res);
+            CHECK_THAT(res->body, ContainsSubstring("No campaign with that id."));
+        }
+        CHECK(r.success_rows("access_review.get") == 0);
+        CHECK(r.fragment_audits.empty());
+    }
+    SECTION("a dropped audit write still serves the campaign, with Sec-Audit-Failed") {
+        r.audit_mode = Rig::AuditMode::Drop;
+        const auto res = r.cookie_get(r.campaign_path(), bob);
+        REQUIRE(res);
+        CHECK(res->status == 200);
+        CHECK_THAT(res->body, ContainsSubstring(kCampaignTitle));
         CHECK(r.fragment_audits.size() == 1);
         CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
     }

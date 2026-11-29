@@ -1707,7 +1707,7 @@ function arCloseCampaign(btn) {
 } // namespace
 
 std::string SettingsRoutes::render_access_review_fragment(const httplib::Request& req,
-                                                           std::string* export_audit_detail) {
+                                                           AccessReviewReadAudit* audit) {
     // Periodic Access Reviews (SOC 2 CC6.2). This dashboard fragment is a
     // CONVENIENCE surface only — GET /api/v1/access-reviews/export and the
     // full /api/v1/access-reviews* campaign lifecycle (rest_api_v1.cpp) plus
@@ -1753,8 +1753,8 @@ std::string SettingsRoutes::render_access_review_fragment(const httplib::Request
     // (the route writes it, after the response is composed). Same `detail` shape as the Access
     // page's current-grants panel (`format=view`), plus ` surface=settings` so the two panels can
     // be told apart (the Settings panel loads with the Settings page; the Access panel on a click).
-    if (export_audit_detail) {
-        *export_audit_detail =
+    if (audit) {
+        audit->exported_detail =
             "format=view rows=" + std::to_string(rows.size()) +
             " rbac_enforcement=" + access_review_rbac_enforcement(rbac_store_) +
             " group_scoped_rows=" + std::to_string(count_group_scoped_rows(rows)) +
@@ -1847,14 +1847,15 @@ std::string SettingsRoutes::render_access_review_fragment(const httplib::Request
     }
 
     std::string campaign_id = req.has_param("campaign_id") ? req.get_param_value("campaign_id") : "";
-    html += render_access_review_campaign_fragment(req, campaign_id);
+    html += render_access_review_campaign_fragment(req, campaign_id, audit);
 
     return html;
 }
 
 std::string
 SettingsRoutes::render_access_review_campaign_fragment(const httplib::Request& req,
-                                                        const std::string& campaign_id) {
+                                                        const std::string& campaign_id,
+                                                        AccessReviewReadAudit* audit) {
     std::string html = "<div id=\"ar-campaign\">";
     if (campaign_id.empty()) {
         html += "</div>";
@@ -1890,6 +1891,10 @@ SettingsRoutes::render_access_review_campaign_fragment(const httplib::Request& r
         return html;
     }
     const auto& view = *view_res;
+    // The campaign's frozen population and every decision are about to be served: owed a row.
+    // The id passed `valid_campaign_id`, so it is safe as an audit target.
+    if (audit)
+        audit->served_campaign_id = campaign_id;
 
     httplib::Response probe;
     bool can_attest = perm_fn_(req, probe, "AccessReview", "Attest");
@@ -3787,15 +3792,20 @@ void SettingsRoutes::register_routes(
                                            "AccessReview"))
                      return;
                  no_store_private(res);
-                 std::string export_audit_detail;
-                 res.set_content(render_access_review_fragment(req, &export_audit_detail),
+                 AccessReviewReadAudit owed;
+                 res.set_content(render_access_review_fragment(req, &owed),
                                  "text/html; charset=utf-8");
-                 // Set-and-proceed, as the Access page's grants panel: a refused or failed read
-                 // leaves the detail empty and writes no row.
-                 if (!export_audit_detail.empty())
+                 // Set-and-proceed, as the Access page: a refused or failed read leaves each
+                 // owed field empty and writes no row.
+                 if (!owed.exported_detail.empty())
                      (void)detail::emit_behavioral_audit(audit_read_fn_, req, res,
                                                          "access_review.exported", "success",
-                                                         "AccessReview", "", export_audit_detail);
+                                                         "AccessReview", "", owed.exported_detail);
+                 // The `?campaign_id=` deep link serves a campaign too.
+                 if (!owed.served_campaign_id.empty())
+                     (void)detail::emit_behavioral_audit(audit_read_fn_, req, res,
+                                                         "access_review.get", "success",
+                                                         "AccessReview", owed.served_campaign_id, "");
              });
 
     // Campaign-view sub-fragment — used both for the `?campaign_id=` deep
@@ -3817,8 +3827,15 @@ void SettingsRoutes::register_routes(
                                            "AccessReview"))
                      return;
                  no_store_private(res);
-                 res.set_content(render_access_review_campaign_fragment(req, id),
+                 AccessReviewReadAudit owed;
+                 res.set_content(render_access_review_campaign_fragment(req, id, &owed),
                                  "text/html; charset=utf-8");
+                 // As the Access page and the REST twin: one `access_review.get` row, target the
+                 // campaign, for a campaign that was read; none for an unknown or malformed id.
+                 if (!owed.served_campaign_id.empty())
+                     (void)detail::emit_behavioral_audit(audit_read_fn_, req, res,
+                                                         "access_review.get", "success",
+                                                         "AccessReview", owed.served_campaign_id, "");
              });
 
     sink.Get("/fragments/settings/management-groups",

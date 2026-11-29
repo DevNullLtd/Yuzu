@@ -42,30 +42,6 @@ inline constexpr std::size_t kMgmtGroupAgentIdMaxBytes = auth::kMaxAgentIdLength
 /// bound (`kMgmtGroupIdMaxLen`).
 inline constexpr std::size_t kMgmtGroupIdMaxBytes = 256;
 
-/// Longest `principal_type`, `principal_id` and `role_name` a group role assignment accepts. A group
-/// role row is frozen into an access-review campaign and attested by those three fields, and the
-/// attest endpoints refuse one over 1024 bytes (`kPrincipalIdMaxLen` / `kRoleNameMaxLen`,
-/// access_review_model.hpp; access_review_model.cpp static_asserts the two agree), so a longer one
-/// could never be reviewed. Bounding the write here is what keeps one delegated caller from making
-/// a campaign impossible to open.
-inline constexpr std::size_t kMgmtGroupPrincipalIdMaxBytes = 1024;
-inline constexpr std::size_t kMgmtGroupRoleNameMaxBytes = 1024;
-
-/// True when a group role assignment's three key fields are each 1 to their cap in bytes. Length
-/// only: the clean-text rule is the handlers' (`mgmt_text_ok`).
-[[nodiscard]] constexpr bool mgmt_group_role_fields_ok(std::string_view principal_type,
-                                                       std::string_view principal_id,
-                                                       std::string_view role_name) noexcept {
-    return !principal_type.empty() && principal_type.size() <= kMgmtGroupPrincipalIdMaxBytes &&
-           !principal_id.empty() && principal_id.size() <= kMgmtGroupPrincipalIdMaxBytes &&
-           !role_name.empty() && role_name.size() <= kMgmtGroupRoleNameMaxBytes;
-}
-
-/// The fixed refusal text of `mgmt_group_role_fields_ok` (never an echo of the caller's value). It
-/// starts with no store-fault prefix, so REST answers it 400 and MCP invalid-params.
-inline constexpr std::string_view kMgmtGroupRoleFieldsInvalidText =
-    "principal_type, principal_id and role_name must be 1-1024 bytes";
-
 /// True when `s` holds no control byte, no DEL and only well-formed UTF-8. An empty string is
 /// clean. This is the single predicate behind the REST and MCP `mgmt_text_ok`.
 [[nodiscard]] inline bool mgmt_group_text_is_clean(std::string_view s) noexcept {
@@ -104,6 +80,38 @@ inline constexpr std::string_view kMgmtGroupRoleFieldsInvalidText =
     return s.size() <= kMgmtGroupAgentIdMaxBytes;
 }
 
+/// Longest `principal_id` and `role_name` a group role assignment accepts (`principal_type` is
+/// held to the same number and is one of three short words in practice). A group role row is frozen
+/// into an access-review campaign and attested by those three fields, and the
+/// attest endpoints refuse one over 1024 bytes (`kPrincipalIdMaxLen` / `kRoleNameMaxLen`,
+/// access_review_model.hpp; access_review_model.cpp static_asserts the two agree), so a longer one
+/// could never be reviewed. Bounding the write here is what keeps one delegated caller from making
+/// a campaign impossible to open.
+inline constexpr std::size_t kMgmtGroupPrincipalIdMaxBytes = 1024;
+inline constexpr std::size_t kMgmtGroupRoleNameMaxBytes = 1024;
+
+/// True when a group role assignment's three key fields are each 1 to their cap in bytes and clean
+/// text. The clean-text half is what makes the cap hold for the STORED value: the store writes
+/// `sanitize_pg_text(...)`, which turns each invalid byte or NUL into a 3-byte U+FFFD, so an
+/// unclean 1024-byte value could otherwise be stored at up to three times the cap (both routes
+/// already refuse unclean text first, so this is for a caller that skips them). The cap lives here
+/// and in `ManagementGroupStore::assign_role`, not in `RbacStore::validate_assignment`, which both
+/// stores share and which has no length bound: a new assignment route must bound its ids itself.
+[[nodiscard]] inline bool mgmt_group_role_fields_ok(std::string_view principal_type,
+                                                    std::string_view principal_id,
+                                                    std::string_view role_name) noexcept {
+    return !principal_type.empty() && principal_type.size() <= kMgmtGroupPrincipalIdMaxBytes &&
+           !principal_id.empty() && principal_id.size() <= kMgmtGroupPrincipalIdMaxBytes &&
+           !role_name.empty() && role_name.size() <= kMgmtGroupRoleNameMaxBytes &&
+           mgmt_group_text_is_clean(principal_type) && mgmt_group_text_is_clean(principal_id) &&
+           mgmt_group_text_is_clean(role_name);
+}
+
+/// The fixed refusal text of `mgmt_group_role_fields_ok` (never an echo of the caller's value). It
+/// starts with no store-fault prefix, so REST answers it 400 and MCP invalid-params.
+inline constexpr std::string_view kMgmtGroupRoleFieldsInvalidText =
+    "principal_type, principal_id and role_name must be 1-1024 bytes";
+
 /// The fixed refusal texts (never an echo of the caller's value), shared so the surfaces agree.
 inline constexpr std::string_view kMgmtGroupNameInvalidText =
     "group name must be at most 256 bytes and must not contain control characters or invalid "
@@ -117,8 +125,6 @@ static_assert(kMgmtGroupAgentIdMaxBytes == 256);
 static_assert(kMgmtGroupIdMaxBytes == 256);
 static_assert(kMgmtGroupPrincipalIdMaxBytes == 1024 && kMgmtGroupRoleNameMaxBytes == 1024,
               "kMgmtGroupRoleFieldsInvalidText spells out 1024: update the text with the constants");
-static_assert(mgmt_group_role_fields_ok("user", "alice", "Operator"));
-static_assert(!mgmt_group_role_fields_ok("user", "", "Operator"));
 static_assert(mgmt_group_agent_id_length_ok(std::string_view{}));
 
 } // namespace yuzu::server

@@ -24,22 +24,48 @@ namespace yuzu::server {
 
 namespace {
 
-/// The refusal text of a grant that could never be attested, naming the FIRST such grant so an
-/// operator can find the row without diffing the export: its position in the population and each
-/// key field cut to its first 64 bytes and neutralised (`log_id_token`: pure ASCII, structural
-/// bytes folded, CWE-117). The fixed text leads, so every surface that matches or pins the
-/// constant (`starts_with`) still holds. The values are ones an `AccessReview:Attest` caller can
-/// read in the export, and bounded here so a 4 MiB id cannot become a 4 MiB response or audit row.
-std::string unattestable_grant_message(const GrantRef& g, std::size_t index, std::size_t total) {
+/// True when a frozen grant could never be attested: an empty or over-cap `principal_type`,
+/// `principal_id` or `role_name`, a NUL in one, or an over-cap `scope_group_id` (the bounds the
+/// attest endpoints enforce, `attest_grant_fields_within_bounds`; emptiness is the caller's check,
+/// and an empty scope is fleet-wide).
+bool grant_is_unattestable(const GrantRef& g) {
+    return g.principal_type.empty() || g.principal_id.empty() || g.role_name.empty() ||
+           !attest_grant_fields_within_bounds(g.principal_type, g.principal_id, g.role_name,
+                                              g.scope_group_id);
+}
+
+/// The refusal text for a population holding a grant that could never be attested. The fixed text
+/// leads (`kScopeGroupIdInvalidMessage` when the first offender's scope is the cause, else
+/// `kGrantFieldInvalidMessage`), so every surface that classifies or pins the constant by prefix
+/// still holds. It then names the FIRST such grant so an operator can find the row without
+/// diffing the export: its position among the frozen grants (one per principal, scope and role,
+/// not an export row) and each key field cut to its first 64 bytes and neutralised
+/// (`log_id_token`: pure ASCII, structural bytes folded, so a hostile id cannot forge a field or a
+/// log line, CWE-117), and how many such grants there are in all. Bounded, so a 4 MiB id cannot
+/// become a 4 MiB response or audit row. Not HTML-escaped: no HTML surface renders it as markup.
+std::string unattestable_population_message(const GrantRef& first, std::size_t first_index,
+                                            std::size_t total, std::size_t offenders) {
     constexpr std::size_t kShown = 64;
     const auto tok = [](const std::string& v) {
         return yuzu::log_id_token(std::string_view(v).substr(0, kShown));
     };
-    return std::string(kGrantFieldInvalidMessage) + " (grant " + std::to_string(index) + " of " +
-           std::to_string(total) + ": principal_type " + tok(g.principal_type) +
-           ", principal_id " + tok(g.principal_id) + " (" + std::to_string(g.principal_id.size()) +
-           " bytes), role_name " + tok(g.role_name) + " (" +
-           std::to_string(g.role_name.size()) + " bytes))";
+    const std::string_view lead = scope_group_id_within_bounds(first.scope_group_id)
+                                      ? kGrantFieldInvalidMessage
+                                      : kScopeGroupIdInvalidMessage;
+    std::string out(lead);
+    out += " (grant " + std::to_string(first_index) + " of " + std::to_string(total) +
+           ": principal_type " + tok(first.principal_type) + ", principal_id " +
+           tok(first.principal_id) + " (" + std::to_string(first.principal_id.size()) +
+           " bytes), role_name " + tok(first.role_name) + " (" +
+           std::to_string(first.role_name.size()) + " bytes), ";
+    out += first.scope_group_id.empty()
+               ? std::string("scope fleet")
+               : "scope_group_id " + tok(first.scope_group_id) + " (" +
+                     std::to_string(first.scope_group_id.size()) + " bytes)";
+    out += ")";
+    if (offenders > 1)
+        out += "; " + std::to_string(offenders) + " such grants in all";
+    return out;
 }
 
 // Log a failed write with its SQLSTATE and return the fixed text the caller gets: the libpq message
@@ -569,24 +595,31 @@ AccessReviewStore::open_campaign(std::string title, std::string created_by,
     rnames.reserve(frozen_population.size());
     snapshots.reserve(frozen_population.size());
     scopes.reserve(frozen_population.size());
-    std::size_t grant_index = 0;
+    // A grant that could never be attested must not be frozen into a campaign: `record_attestation`
+    // refuses it at every attest (empty or over-cap key field, NUL, over-cap scope), so the campaign
+    // could never be complete. Refuse the whole open, loudly, naming the first one and counting them
+    // all (one scan, so the operator is not walked through them one retry at a time), and never
+    // drop or shorten a grant (completeness is grant-table-driven).
+    {
+        std::size_t offenders = 0, first_index = 0, index = 0;
+        const GrantRef* first = nullptr;
+        for (const auto& g : frozen_population) {
+            ++index;
+            if (!grant_is_unattestable(g))
+                continue;
+            if (first == nullptr) {
+                first = &g;
+                first_index = index;
+            }
+            ++offenders;
+        }
+        if (first != nullptr)
+            return std::unexpected(std::string(kBadRequestPrefix) +
+                                   unattestable_population_message(*first, first_index,
+                                                                   frozen_population.size(),
+                                                                   offenders));
+    }
     for (const auto& g : frozen_population) {
-        ++grant_index;
-        // The one bound shared with the attest endpoints (access_review_model.hpp): a grant whose
-        // scope could never be attested must not be frozen into a campaign.
-        if (!scope_group_id_within_bounds(g.scope_group_id))
-            return std::unexpected(std::string(kBadRequestPrefix) +
-                                   std::string(kScopeGroupIdInvalidMessage));
-        // The same rule for the other three key fields: `record_attestation` refuses an empty one,
-        // one over its cap or one holding a NUL, so a grant frozen with such a field would sit
-        // pending for good and the campaign could never be complete. Refuse the open instead,
-        // loudly, and never drop or shorten the grant (completeness is grant-table-driven).
-        if (g.principal_type.empty() || g.principal_id.empty() || g.role_name.empty() ||
-            !attest_grant_fields_within_bounds(g.principal_type, g.principal_id, g.role_name,
-                                               g.scope_group_id))
-            return std::unexpected(std::string(kBadRequestPrefix) +
-                                   unattestable_grant_message(g, grant_index,
-                                                              frozen_population.size()));
         ptypes.emplace_back(g.principal_type);
         pids.emplace_back(g.principal_id);
         rnames.emplace_back(g.role_name);

@@ -821,4 +821,4 @@ listed; the gate, flag != revoke, append-only history with no prune, and reviewe
   stay pending for good. This holds for a fleet-wide grant as well. The grant is never dropped or shortened; the
   export lists it, so it can be found there. The group role assignment write bounds the three fields at 1024
   bytes where it is written (a delegated `ManagementGroup:Write` holder could otherwise have made every open fail),
-  so the remaining sources are a role created with a longer name and an engine principal id, both Administrator-only.
+  so the remaining sources are dormant: no route creates a role (`RbacStore::create_role` has no production caller) and an engine principal id (unbounded on MCP, 128 bytes on REST) cannot hold a non-system role, so it never reaches the grant table. A grant that still holds one, through a bypassed write, is found in the export and a group role is removed with `DELETE /api/v1/management-groups/{id}/roles`.

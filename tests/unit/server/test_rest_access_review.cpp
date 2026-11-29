@@ -4718,6 +4718,53 @@ TEST_CASE("PR-B: a management-group grant flows to the export, the campaign and 
           yuzu::server::mcp::kPermissionDenied);
 }
 
+// An unattestable grant refuses the open on both transports as a client error that names the
+// grant, never a 503, creates no campaign and leaves the export able to list it. The over-long role
+// name is seeded through the fleet RbacStore, which has no length cap of its own (the group role
+// write is capped, so it cannot be the source).
+TEST_CASE("an unattestable grant refuses the open with 400 / invalid params, naming the grant, and "
+          "creates no campaign (#6969)",
+          "[pg][access_review][rest][6969]") {
+    AccessReviewHarness h;
+    const std::string long_role(yuzu::server::kRoleNameMaxLen + 1, 'r');
+    REQUIRE(h.rbac->create_role({.name = long_role, .description = "d"}).has_value());
+    REQUIRE(h.auth_db->upsert_user("gina", "hash", "salt", auth::Role::user).has_value());
+    REQUIRE(h.rbac->assign_role({"user", "gina", long_role}).has_value());
+
+    // The export still lists the grant (it is how an operator finds it).
+    CHECK(rest_rows_of(h, "gina").size() == 1);
+
+    auto open = h.sink.Post("/api/v1/access-reviews", nlohmann::json{{"title", "t"}}.dump());
+    REQUIRE(open);
+    CHECK(open->status == 400);
+    const auto msg = nlohmann::json::parse(open->body)["error"]["message"].get<std::string>();
+    CHECK(msg.starts_with("bad_request: principal_type, principal_id and role_name must be 1-1024 "
+                          "bytes without NUL (grant "));
+    CHECK(msg.find("principal_id gina (4 bytes)") != std::string::npos);
+    CHECK(msg.find("role_name " + std::string(64, 'r') + " (1025 bytes)") != std::string::npos);
+    CHECK(msg.size() < 600);
+    const AuditRecord* failed = nullptr;
+    for (const auto& a : h.audit_log)
+        if (a.action == "access_review.campaign_opened" && a.result == "failure")
+            failed = &a;
+    REQUIRE(failed != nullptr);
+    CHECK(failed->detail.starts_with("bad_request: "));
+    CHECK(failed->detail.size() < 600);
+    auto list = h.sink.Get("/api/v1/access-reviews");
+    REQUIRE(list);
+    CHECK(nlohmann::json::parse(list->body)["data"].size() == 0); // no campaign was created
+
+    auto mcp = h.mcp_call_tool("open_access_review", {{"title", "t"}});
+    REQUIRE(mcp);
+    const auto body = nlohmann::json::parse(mcp->body);
+    CHECK(body["error"]["code"] == yuzu::server::mcp::kInvalidParams);
+    CHECK(body["error"]["message"].get<std::string>().find("principal_id gina (4 bytes)") !=
+          std::string::npos);
+    auto list2 = h.sink.Get("/api/v1/access-reviews");
+    REQUIRE(list2);
+    CHECK(nlohmann::json::parse(list2->body)["data"].size() == 0);
+}
+
 // B12: audit units on the REST and MCP export and open sites. A scoped row holding two roles
 // makes rows (export rows) and grants (frozen grants) differ, so a mixed-up unit is visible.
 TEST_CASE("PR-B: group_scoped_rows counts export rows and group_scoped_grants counts frozen "

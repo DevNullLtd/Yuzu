@@ -469,11 +469,18 @@ private:
     /// pattern — never gates the whole route on Attest, since a read-only
     /// auditor must still see the table). `req` is needed for that probe.
     ///
-    /// `export_audit_detail`, when non-null, receives the `detail` of the `access_review.exported`
-    /// row this read owes (set ONLY when the grant read succeeded, so a refused or failed read
-    /// writes no row, as on the Access page and the REST export); the route writes the row.
+    /// `audit`, when non-null, receives what the read owes the audit trail, set ONLY for a read
+    /// that succeeded (a refused or failed read writes no row, as on the Access page and the REST
+    /// export); the route writes the rows.
+    struct AccessReviewReadAudit {
+        /// The `detail` of the `access_review.exported` row for the grants table; empty = none owed.
+        std::string exported_detail;
+        /// The campaign whose evidentiary state the response carries (a validated id); empty =
+        /// none was served, so no `access_review.get` row is owed.
+        std::string served_campaign_id;
+    };
     std::string render_access_review_fragment(const httplib::Request& req,
-                                              std::string* export_audit_detail);
+                                              AccessReviewReadAudit* audit);
 
     /// Render one review campaign's evidentiary state (metadata + frozen
     /// attestation rows) as a sub-fragment — used both for the initial
@@ -483,8 +490,10 @@ private:
     /// buttons and the Close-campaign button are additionally probed against
     /// `AccessReview:Attest` inside this function, same pattern as the top-level
     /// fragment above. Empty `campaign_id` renders an empty container.
+    /// `audit`, when non-null, receives `served_campaign_id` once the campaign was read.
     std::string render_access_review_campaign_fragment(const httplib::Request& req,
-                                                        const std::string& campaign_id);
+                                                        const std::string& campaign_id,
+                                                        AccessReviewReadAudit* audit = nullptr);
 
     // -- Dependency pointers (stored by register_routes) -----------------------
 

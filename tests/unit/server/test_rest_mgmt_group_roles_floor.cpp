@@ -325,6 +325,33 @@ TEST_CASE("POST /management-groups/{id}/roles: an over-long principal_id is a 40
     CHECK(at_cap->status == 201);
 }
 
+TEST_CASE("DELETE /management-groups/{id}/roles: a row over the assign cap is still removable, and "
+          "the audit detail is bounded (#6969)",
+          "[pg][rest][mgmt_group][6969]") {
+    GroupRolesHarness h;
+    ManagementGroup g;
+    g.name = "floor-test-del-cap";
+    g.membership_type = "static";
+    g.created_by = "tester";
+    auto grp = h.mgmt_bundle->create_group(g);
+    REQUIRE(grp.has_value());
+    const std::string gid = *grp;
+    const std::string path = "/api/v1/management-groups/" + gid + "/roles";
+
+    // A 5000-byte id matches nothing, so the delete is a no-op, but the route answers and audits it.
+    h.audits.clear();
+    auto res = h.sink.dispatch("DELETE", path,
+                               R"({"principal_id":")" + std::string(5000, 'x') +
+                                   R"(","role_name":"Viewer"})",
+                               "application/json");
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    REQUIRE(h.audits.size() == 1);
+    CHECK(h.audits[0].action == "management_group.unassign_role");
+    CHECK(h.audits[0].detail.size() <= 1024 + 1 + 1 + sizeof("Viewer"));
+    CHECK(h.audits[0].detail.find(std::string(1024, 'x') + "~:Viewer") == 0);
+}
+
 TEST_CASE("POST /management-groups/{id}/roles: ForensicsAnalyst is refused at group scope exactly "
           "like the other fleet-only roles (#4990)",
           "[pg][rest][mgmt_group][authz][security_scope][forensics_analyst]") {

@@ -671,7 +671,12 @@ TEST_CASE("ManagementGroupStore: assign_role bounds the three key fields (#6969)
     const std::string text(yuzu::server::kMgmtGroupRoleFieldsInvalidText);
     for (const auto& bad : {make("user", over, "Operator"), make("user", "", "Operator"),
                             make("user", "alice", over), make("user", "alice", ""),
-                            make("", "alice", "Operator"), make(over, "alice", "Operator")}) {
+                            make("", "alice", "Operator"), make(over, "alice", "Operator"),
+                            // Unclean text: the stored value is sanitised (an invalid byte or a NUL
+                            // becomes 3 bytes), so the cap holds only if the store refuses it.
+                            make("user", std::string("al\xFF" "ice"), "Operator"),
+                            make("user", std::string("al\0ice", 6), "Operator"),
+                            make("user", "al\x01" "ice", "Operator")}) {
         auto r = store.assign_role(bad);
         REQUIRE_FALSE(r.has_value());
         CHECK(r.error() == text); // a fixed text, never an echo of the value
@@ -740,25 +745,26 @@ TEST_CASE("ManagementGroupStore: assign_role refuses a group-scoped ITServiceOwn
     }
 
     SECTION("variants of the name are ordinary custom roles (exact byte match)") {
-        const std::string nul_form("ITServiceOwner\0", 15);
-        REQUIRE(nul_form.size() == 15);
-        const std::vector<std::string> variants = {"itserviceowner", "ITServiceOwner ", nul_form};
+        const std::vector<std::string> variants = {"itserviceowner", "ITServiceOwner "};
         for (const auto& v : variants) {
             INFO("variant size " << v.size());
             REQUIRE(store.assign_role(make("user", "bob", v)).has_value());
         }
         auto roles = store.get_group_roles(*group_id);
-        REQUIRE(roles.size() == 3);
+        REQUIRE(roles.size() == 2);
         std::vector<std::string> stored;
         for (const auto& r : roles)
             stored.push_back(r.role_name);
         CHECK(std::find(stored.begin(), stored.end(), "itserviceowner") != stored.end());
         CHECK(std::find(stored.begin(), stored.end(), "ITServiceOwner ") != stored.end());
-        // sanitize_pg_text substitutes the NUL with U+FFFD (never deletes), so the stored name
-        // is a different string from the refused one.
-        CHECK(std::find(stored.begin(), stored.end(), std::string("ITServiceOwner\xEF\xBF\xBD")) !=
-              stored.end());
         CHECK(std::find(stored.begin(), stored.end(), "ITServiceOwner") == stored.end());
+        // A NUL form is refused outright (the key-field bound requires clean text, so it is never
+        // sanitised into a stored U+FFFD variant) and nothing more is stored.
+        const std::string nul_form("ITServiceOwner\0", 15);
+        auto r = store.assign_role(make("user", "bob", nul_form));
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error() == std::string(yuzu::server::kMgmtGroupRoleFieldsInvalidText));
+        CHECK(store.get_group_roles(*group_id).size() == 2);
     }
 
     SECTION("an already-stored row is still read and still removable") {

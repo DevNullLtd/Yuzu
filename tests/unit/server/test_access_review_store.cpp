@@ -2596,6 +2596,27 @@ TEST_CASE("open_campaign refuses a grant whose principal, role or type could nev
         CHECK(r.error().find("role_name " + std::string(64, 'r') + " (1025 bytes)") !=
               std::string::npos);
         CHECK(r.error().find('\n') == std::string::npos);
+        // A fleet-wide grant says so in the pointer.
+        CHECK(r.error().find(", scope fleet)") != std::string::npos);
+    }
+    {
+        // Several bad grants (a bad scope first, an empty id, a good one, an over-long role): the
+        // first is named, the lead text is the cause of THAT one (the scope text), and all are
+        // counted, so the operator is not walked through them one retry at a time.
+        const std::string long_scope(yuzu::server::kScopeGroupIdMaxLen + 1, 's');
+        auto r = store.open_campaign("Many", "admin",
+                                     {GrantRef{"user", "a", "Viewer", "{}", long_scope},
+                                      GrantRef{"user", "", "Viewer", "{}", ""},
+                                      GrantRef{"user", "ok", "Viewer", "{}", ""},
+                                      GrantRef{"user", "b", over, "{}", ""}},
+                                     "enabled");
+        REQUIRE_FALSE(r.has_value());
+        const std::string head =
+            "bad_request: " + std::string(yuzu::server::kScopeGroupIdInvalidMessage);
+        CHECK(r.error().starts_with(head + " (grant 1 of 4: principal_type user, principal_id a "
+                                           "(1 bytes), role_name Viewer (6 bytes), scope_group_id " +
+                                    std::string(64, 's') + " (257 bytes))"));
+        CHECK(r.error().ends_with("; 3 such grants in all"));
     }
     const auto after = store.list_campaigns();
     REQUIRE(after.has_value());
