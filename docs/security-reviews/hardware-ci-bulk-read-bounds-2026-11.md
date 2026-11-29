@@ -57,7 +57,7 @@ Recorded 2026-11-18. Each is a fact about the code as committed.
 4. A slot is held for the whole store call and then the access-audit write(s). The store call: a pool acquire of up to 3 s
    (500 ms when the pool is saturated), up to 10 s to open a connection and the 5 s statement limit. Each audit
    write: a pool acquire of up to 4 s, up to 10 s to connect, the pool's 30 s statement limit and a 10 s lock
-   wait. A DSN with its own `options=` (or `PGOPTIONS`) loses the injected statement and lock timeouts (connect
+   wait. A DSN with its own `options=` (or `PGOPTIONS`) that names `statement_timeout` or `lock_timeout` replaces that injected timeout (the pool appends the one it does not name; before the device removals work a DSN with any `options` lost both) (connect
    timeout and keepalives are injected independently, and the store read keeps its own `SET LOCAL` 5 s limit), so
    a write parked on a lock holds its slot until the lock ends. Against a database whose process is frozen but whose host still acknowledges packets (verified with a paused
    container) no client-side limit fires at all, so a hold can exceed those sums. Recovery is passive. A bound on the hold is tracked in #8715.
@@ -81,7 +81,7 @@ Recorded 2026-11-18. Each is a fact about the code as committed.
     (derived cap 1) and pool 1 (cap 1), in `test_mcp_tools_hardware.cpp` (tag `[pg][hardware][ci_page]`).
     Pool 4 and pool 2 keep a connection for authorization; pool 1 does not, and the test pins that as the
     documented behaviour of residual 3 (a change that reserves a connection should flip it). Still untested:
-    a DSN carrying `options=` or `PGOPTIONS` (which drops the injected statement and lock timeouts). The default
+    a DSN carrying `options=` or `PGOPTIONS` that names a timeout (which replaces that injected timeout). The default
     pool of 16 and a database that is frozen but still acknowledging packets were run in the chaos run below.
 
 ## Chaos run, 2026-11-24

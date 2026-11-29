@@ -159,14 +159,18 @@ struct ClockGuardedPruneSpec {
     /// TRUSTED-CONSTANTS CONTRACT). A command, not a query; any failure rolls the whole pass
     /// back.
     std::string_view every_pass_sql = {};
-    /// Optional per-pass lock wait bound in milliseconds, default 0 = none (every other adopter
-    /// keeps the pool's own timeout). When > 0 the guard runs `SET LOCAL lock_timeout` as the
-    /// statement right after it wins the advisory lock, so a row lock held by an operator
-    /// transaction fails the whole pass after this long whatever the connection string says. The
-    /// pool only injects its own `lock_timeout` when the DSN carries no `options` (and no
-    /// `PGOPTIONS`), so without this a DSN with `options` lets the pass wait for as long as the
-    /// operator holds the lock, and the thread that runs it (the pre-flight runner, which also runs
-    /// the other retention prunes) and a graceful shutdown wait with it. A plain integer, never text.
+    /// Optional lock wait bound in milliseconds, default 0 = none (every other adopter keeps
+    /// whatever lock_timeout its connection has: the pool's own 10 s unless the DSN's `options`
+    /// or PGOPTIONS name `lock_timeout` themselves). When > 0 the guard sets `lock_timeout` for
+    /// the pass's transaction right after it wins the advisory lock, to the SMALLER of the
+    /// connection's value and this one (a stricter operator setting is kept). The bound is PER LOCK
+    /// WAIT, not per pass: a pass that waits twice under the bound succeeds, and one wait over it
+    /// fails the whole pass (the transaction is undone). The pool already injects its own bound, also
+    /// beside a DSN's other `options`, so this is the guard's second line for a connection whose
+    /// options name `lock_timeout` as 0 or as something long. It bounds lock waits only:
+    /// `statement_timeout` is not touched, and PostgreSQL's own timers stall while the database
+    /// clock steps backward. At most 2147483647
+    /// (a larger value makes the statement fail and the pass with it). A plain integer, never text.
     std::int64_t lock_timeout_ms = 0;
 };
 

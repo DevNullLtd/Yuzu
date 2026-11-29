@@ -7,7 +7,9 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cstdlib>
+#include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -25,6 +27,32 @@ bool conninfo_sets(PQconninfoOption* opts, const char* keyword) {
     for (PQconninfoOption* o = opts; o && o->keyword; ++o) {
         if (std::string_view(o->keyword) == keyword)
             return o->val != nullptr && o->val[0] != '\0';
+    }
+    return false;
+}
+
+/// The value of an explicitly-set keyword, empty when absent.
+std::string conninfo_value(PQconninfoOption* opts, const char* keyword) {
+    for (PQconninfoOption* o = opts; o && o->keyword; ++o) {
+        if (std::string_view(o->keyword) == keyword)
+            return o->val != nullptr ? std::string(o->val) : std::string();
+    }
+    return {};
+}
+
+/// True when an `options` string names the GUC anywhere (`-c name=`, `--name=`, `-cname=`), compared
+/// without regard to case. Deliberately loose: an operator who named the setting, even to 0, keeps
+/// their value, and the pool never adds a second one.
+bool options_name_guc(const std::string& options, std::string_view guc) {
+    if (options.size() < guc.size())
+        return false;
+    for (std::size_t i = 0; i + guc.size() <= options.size(); ++i) {
+        std::size_t j = 0;
+        while (j < guc.size() && std::tolower(static_cast<unsigned char>(options[i + j])) ==
+                                     std::tolower(static_cast<unsigned char>(guc[j])))
+            ++j;
+        if (j == guc.size())
+            return true;
     }
     return false;
 }
@@ -61,10 +89,14 @@ PgPool::PgPool(Options opts)
                             (env_timeout != nullptr && env_timeout[0] != '\0');
     // The pool injects statement/lock timeouts via the `options` keyword and
     // keepalives via `keepalives*`; never clobber an operator who set their
-    // own (conninfo wins). PGOPTIONS is the env analogue of `options`.
+    // own (conninfo wins). PGOPTIONS is the env analogue of `options`. An
+    // `options` that sets OTHER settings (a search_path, an application_name)
+    // no longer switches the pool's timeouts off: they are appended to it,
+    // and only a timeout the options already name is left to the operator.
     const char* env_options = std::getenv("PGOPTIONS");
-    conninfo_has_options_ = conninfo_sets(parsed, "options") ||
-                            (env_options != nullptr && env_options[0] != '\0');
+    conninfo_options_ = conninfo_value(parsed, "options");
+    if (conninfo_options_.empty() && env_options != nullptr)
+        conninfo_options_ = env_options;
     conninfo_has_keepalives_ = conninfo_sets(parsed, "keepalives");
     // No dedicated PG* env var exists for tcp_user_timeout (unlike
     // connect_timeout/options above) — conninfo is the only source to check.
@@ -289,16 +321,21 @@ PGconn* PgPool::connect_one() {
     const std::string timeout = std::to_string(connect_timeout_s_);
     const std::string keepalives_idle = std::to_string(keepalives_idle_s_);
     const std::string tcp_user_timeout = std::to_string(tcp_user_timeout_ms_);
-    std::string options;
-    if (!conninfo_has_options_) {
-        if (statement_timeout_ms_ > 0)
-            options += "-c statement_timeout=" + std::to_string(statement_timeout_ms_);
-        if (lock_timeout_ms_ > 0) {
-            if (!options.empty())
-                options += " ";
-            options += "-c lock_timeout=" + std::to_string(lock_timeout_ms_);
-        }
-    }
+    // The operator's own `options` (or PGOPTIONS) first, then whichever of the pool's two timeouts it
+    // does not already name. An explicit `options` keyword below overrides the string's own and the
+    // environment's, which is why the existing text is carried over here.
+    std::string options = conninfo_options_;
+    bool options_extended = false;
+    const auto append = [&](const std::string& setting) {
+        if (!options.empty())
+            options += " ";
+        options += setting;
+        options_extended = true;
+    };
+    if (statement_timeout_ms_ > 0 && !options_name_guc(conninfo_options_, "statement_timeout"))
+        append("-c statement_timeout=" + std::to_string(statement_timeout_ms_));
+    if (lock_timeout_ms_ > 0 && !options_name_guc(conninfo_options_, "lock_timeout"))
+        append("-c lock_timeout=" + std::to_string(lock_timeout_ms_));
 
     std::vector<const char*> keys;
     std::vector<const char*> vals;
@@ -318,7 +355,7 @@ PGconn* PgPool::connect_one() {
         keys.push_back("tcp_user_timeout");
         vals.push_back(tcp_user_timeout.c_str());
     }
-    if (!conninfo_has_options_ && !options.empty()) {
+    if (options_extended) {
         keys.push_back("options");
         vals.push_back(options.c_str());
     }

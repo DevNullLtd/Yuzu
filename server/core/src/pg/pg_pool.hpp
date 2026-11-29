@@ -86,11 +86,14 @@ public:
         int connect_timeout_s = 10;
         /// Server-side per-statement timeout (ms), injected as a startup GUC
         /// (`-c statement_timeout=`) via the `options` keyword unless the
-        /// conninfo sets its own `options`. Bounds a wedged query — including
+        /// conninfo's `options` (or PGOPTIONS) already names `statement_timeout`:
+        /// with other `options` set the pool appends this to them, it does not
+        /// skip it. Bounds a wedged query — including
         /// the `PgTxn`-dtor ROLLBACK on a half-open connection. 0 disables
         /// (libpq default = no timeout). (#1368 UP-2/4)
         int statement_timeout_ms = 30000;
-        /// Server-side lock-acquisition timeout (ms), injected the same way.
+        /// Server-side lock-acquisition timeout (ms), injected the same way (unless
+        /// `options` already names `lock_timeout`).
         /// Bounds the migration-runner advisory-lock wait so a wedged
         /// lock-holder fails the boot closed instead of hanging forever — the
         /// runner inherits this from its pooled lease. 0 disables. (#1368 CH-10)
@@ -412,7 +415,9 @@ private:
     int tcp_user_timeout_ms_{10000};
     bool valid_{false};
     bool conninfo_has_timeout_{false};
-    bool conninfo_has_options_{false};
+    /// The `options` the connection string sets, else PGOPTIONS (empty = none). Only used to MERGE the
+    /// pool's timeouts into it; never logged (it can carry an operator's GUCs).
+    std::string conninfo_options_;
     bool conninfo_has_keepalives_{false};
     bool conninfo_has_tcp_user_timeout_{false};
     std::chrono::milliseconds saturated_fast_fail_{500};

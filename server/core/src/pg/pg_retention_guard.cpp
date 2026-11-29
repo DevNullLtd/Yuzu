@@ -75,14 +75,19 @@ ClockGuardedPruneOutcome run_clock_guarded_prune(PgPool& pool, const ClockGuarde
             return true; // another replica holds the prune lock this tick
         }
 
-        // Optional per-pass lock wait bound (spec.lock_timeout_ms): SET LOCAL lasts until this
-        // transaction ends, so it cannot leak to the next lease. Placed after the lock decision so
-        // a lock-skipped pass runs no extra statement.
+        // Optional per-wait lock bound (spec.lock_timeout_ms): the transaction-local setting lasts
+        // until this transaction ends, so it cannot leak to the next lease. It takes the SMALLER
+        // of the connection's own lock_timeout (pg_settings.setting is in milliseconds, 0 = none)
+        // and the spec's, so a stricter bound the operator set is never loosened. The value is a
+        // bind parameter. Placed after the lock decision: a lock-skipped pass runs nothing extra.
         if (spec.lock_timeout_ms > 0 &&
-            pg::exec_params(conn,
-                            ("SET LOCAL lock_timeout = " + std::to_string(spec.lock_timeout_ms)).c_str(),
-                            std::vector<std::string>{})
-                    .status() != PGRES_COMMAND_OK) {
+            pg::exec_params(
+                conn,
+                "SELECT set_config('lock_timeout', CASE WHEN s.v = 0 OR s.v > $1::bigint "
+                "THEN $1::text ELSE s.v::text END, true) "
+                "FROM (SELECT setting::bigint AS v FROM pg_settings WHERE name = 'lock_timeout') s",
+                std::vector<std::string>{std::to_string(spec.lock_timeout_ms)})
+                    .status() != PGRES_TUPLES_OK) {
             spdlog::error("clock_guarded_prune[{}]: lock timeout set failed: {}", spec.store_label,
                           PQerrorMessage(conn));
             return false;

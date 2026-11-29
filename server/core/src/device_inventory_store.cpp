@@ -75,9 +75,10 @@ constexpr const char* kRemovalsRaiseClaimSql =
 // even when the WHERE is false; PostgreSQL 15 and later have MERGE, the documented floor is 16).
 // It does NOT make the pass immune to an operator's open transaction on the row: the raise
 // (`kRemovalsRaiseClaimSql`) of a pass that deleted tombstones must write the row in the same
-// transaction as the delete, waits up to the pass's own `kRemovalsPruneLockTimeoutMs` (the guard
-// runs `SET LOCAL lock_timeout`, so the bound does not depend on the DSN: a connection string with
-// `options` makes the pool inject none) and then undoes the whole pass (`DEVREM-CLAIM-ROW-LOCK`). The command tag counts the rows
+// transaction as the delete, so it can wait for the operator's lock. Each lock wait is bounded by
+// `kRemovalsPruneLockTimeoutMs` (the guard sets `lock_timeout` for the pass, so a DSN with
+// `options`, where the pool injects none, no longer leaves it unbounded); a wait over the bound
+// undoes the whole pass (`DEVREM-CLAIM-ROW-LOCK`). The command tag counts the rows
 // inserted or updated, which the guard logs. The regex is matched with `!~` on the text, so a
 // non-numeric value cannot raise a cast error. A repair means the consumers' kept watermarks may
 // predate the claim, so they are refused as too old and run full walks: the honest outcome.

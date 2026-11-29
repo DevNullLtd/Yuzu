@@ -6130,8 +6130,8 @@ TEST_CASE("a repaired removals claim is never below a tombstone a pass already d
 // was, garbled or not.
 // The residual `DEVREM-CLAIM-ROW-LOCK` pinned as designed: the raise of the completeness claim is part
 // of the delete's own transaction and writes the row, so an operator transaction left open on that row
-// makes a pass that deletes tombstones fail WHOLE after the pool's lock timeout (delete and claim
-// undone together, nothing lost), and the next pass after the operator's transaction ends deletes.
+// makes a pass that deletes tombstones fail WHOLE after the bound (the stricter of the pool's 1.5 s here and
+// the prune's 10 s; delete and claim undone together, nothing lost), and the next pass after the operator's transaction ends deletes.
 TEST_CASE("run_retention_prune_removals: an operator transaction on the claim row fails a deleting pass whole "
           "and loses nothing",
           "[pg][device_ci][removals][retention][defensive][claim-row-lock]") {
@@ -6182,7 +6182,8 @@ TEST_CASE("run_retention_prune_removals: an operator transaction on the claim ro
 // operator held it, parking the pre-flight runner thread (which also runs the other retention
 // prunes) and holding a graceful shutdown. The removals spec now carries its own bound inside the
 // transaction, so the pass fails whole after `kRemovalsPruneLockTimeoutMs` whatever the pool says.
-// Kills: dropping `.lock_timeout_ms` from the spec, or putting the SET LOCAL after the raise.
+// Kills: dropping `.lock_timeout_ms` from the removals spec. The guard's own cases (test_pg_retention_guard.cpp,
+// tag [lock-timeout]) cover the placement, the unit, the connection leak and the stricter-bound rule.
 TEST_CASE("run_retention_prune_removals: the claim row wait is bounded even when the pool sets no lock timeout",
           "[pg][device_ci][removals][retention][defensive][claim-row-lock]") {
     YUZU_REQUIRE_PG_DB_TPL(db, device_ci_tpl);

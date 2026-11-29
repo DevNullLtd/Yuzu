@@ -122,10 +122,10 @@ tcp_probe() { # host port — pure-bash, works in MSYS2 too
   (exec 3<>"/dev/tcp/${host}/${port}") >/dev/null 2>&1
 }
 
-# PGOPTIONS is process-environment-level, not DSN content: pg_pool.cpp's
-# conninfo_has_options_ gate checks getenv("PGOPTIONS") unconditionally,
-# regardless of which of the 4 paths below built the connection string.
-# A set PGOPTIONS would silently disable PgPool's statement_timeout/
+# PGOPTIONS is process-environment-level, not DSN content: pg_pool.cpp
+# reads getenv("PGOPTIONS") unconditionally, regardless of which of the 4
+# paths below built the connection string.
+# A set PGOPTIONS could replace PgPool's statement_timeout/
 # lock_timeout safety bounds even on the docker/brew/native paths, which
 # never see a caller-supplied DSN - so this runs unconditionally, before
 # path selection, not only inside the pre-set-DSN branch (path 1 below).

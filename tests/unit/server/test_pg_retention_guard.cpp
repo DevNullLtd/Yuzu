@@ -17,10 +17,12 @@
 
 #include <libpq-fe.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 using yuzu::server::pg::ClockGuardedPruneSpec;
@@ -843,46 +845,146 @@ TEST_CASE("retention guard every-pass: empty (the default) changes nothing",
     CHECK(every_log(pool).empty());
 }
 
-// The optional per-pass lock bound (`ClockGuardedPruneSpec::lock_timeout_ms`, chaos run 8, NEW-2). The pool here
-// sets no lock timeout of its own (a DSN with `options` has the same effect), so only the spec's own
-// `SET LOCAL lock_timeout` can end the wait on a row an operator transaction holds.
-// Kills: ignoring the field, and a SET LOCAL that is not undone with the transaction (the next pass on the same
-// lease would be bounded, or a later unbounded one would still wait).
-TEST_CASE("retention guard: lock_timeout_ms bounds a row lock wait inside the pass and is the only bound",
+// The optional lock wait bound (`ClockGuardedPruneSpec::lock_timeout_ms`, chaos run 8, NEW-2). The pool
+// here sets no lock timeout of its own (a DSN with `options` has the same effect), so only the
+// spec's own bound can end a wait on a row an operator transaction holds. Each case runs the pass on
+// a thread with a 30 s watchdog that ends the operator's transaction, so a regression FAILS instead of
+// hanging the shard.
+// Kills: ignoring the field, placing the setting after the hook or after the every-pass statement, a
+// wrong unit, a plain `SET` that stays on the connection after a committed pass, and a bound that
+// loosens a stricter connection setting.
+namespace {
+
+struct LockHolder {
+    explicit LockHolder(PgPool& pool) : lease(pool.acquire()) {
+        REQUIRE(lease);
+        REQUIRE(yuzu::server::pg::exec_params(lease.get(), "BEGIN", std::vector<std::string>{}).status() ==
+                PGRES_COMMAND_OK);
+        REQUIRE(yuzu::server::pg::exec_params(
+                    lease.get(), "UPDATE rg_test.retention_meta SET value = value WHERE key = 'held'",
+                    std::vector<std::string>{})
+                    .status() == PGRES_COMMAND_OK);
+    }
+    void release() {
+        if (lease)
+            (void)yuzu::server::pg::exec_params(lease.get(), "ROLLBACK", std::vector<std::string>{});
+    }
+    PgPool::Lease lease;
+};
+
+struct TimedPass {
+    yuzu::server::pg::ClockGuardedPruneOutcome outcome;
+    std::chrono::steady_clock::duration waited{};
+    bool bounded = false;
+};
+
+// Run the pass on a thread while `holder` keeps the row locked; end the holder after 30 s at most.
+TimedPass run_held(PgPool& pool, const ClockGuardedPruneSpec& s, LockHolder& holder) {
+    TimedPass t;
+    std::atomic<bool> done{false};
+    std::thread runner([&] {
+        const auto start = std::chrono::steady_clock::now();
+        t.outcome = run_clock_guarded_prune(pool, s, 2000ms);
+        t.waited = std::chrono::steady_clock::now() - start;
+        done = true;
+    });
+    for (int i = 0; i < 3000 && !done; ++i)
+        std::this_thread::sleep_for(10ms);
+    t.bounded = done.load();
+    holder.release(); // ends the wait at once if the bound regressed, so the thread can be joined
+    runner.join();
+    return t;
+}
+
+std::string show_lock_timeout(PgPool::Lease& lease) {
+    PgResult r = yuzu::server::pg::exec_params(lease.get(), "SHOW lock_timeout", std::vector<std::string>{});
+    return r.status() == PGRES_TUPLES_OK && PQntuples(r.get()) == 1 ? PQgetvalue(r.get(), 0, 0) : "?";
+}
+
+} // namespace
+
+TEST_CASE("retention guard: lock_timeout_ms bounds a hook lock wait, and the setting does not stay on the connection",
           "[pg][store][retention-guard][lock-timeout]") {
     CHECK(ClockGuardedPruneSpec{}.lock_timeout_ms == 0); // the default: the other adopters are unchanged
     YUZU_REQUIRE_PG_DB(db);
-    PgPool pool{{.conninfo = db.dsn(), .size = 4, .statement_timeout_ms = 0, .lock_timeout_ms = 0}};
+    PgPool pool{{.conninfo = db.dsn(), .size = 3, .statement_timeout_ms = 0, .lock_timeout_ms = 0}};
     setup_schema(pool);
     seed(pool, 3, 3'600'000);
     seed(pool, 1, 0);
-    // The settled marker lets a Proceed pass delete; the after-delete hook writes a row an operator holds.
     set_meta(pool, "held", "1");
     auto s = spec(60'000, 100, MissingAnchorPolicy::Proceed);
     s.after_delete_sql = "UPDATE rg_test.retention_meta SET value = value || $1::text WHERE key = 'held'";
     s.lock_timeout_ms = 1000;
-
-    auto holder = pool.acquire();
-    REQUIRE(holder);
-    REQUIRE(yuzu::server::pg::exec_params(holder.get(), "BEGIN", std::vector<std::string>{}).status() ==
-            PGRES_COMMAND_OK);
-    REQUIRE(yuzu::server::pg::exec_params(holder.get(),
-                                          "UPDATE rg_test.retention_meta SET value = value WHERE key = 'held'",
-                                          std::vector<std::string>{})
-                .status() == PGRES_COMMAND_OK);
-    const auto start = std::chrono::steady_clock::now();
-    const auto r = run_clock_guarded_prune(pool, s, 2000ms);
-    const auto waited = std::chrono::steady_clock::now() - start;
-    (void)yuzu::server::pg::exec_params(holder.get(), "ROLLBACK", std::vector<std::string>{});
-    CHECK(r.error);
-    CHECK(r.deleted == 0);
-    CHECK(waited >= 800ms);
-    CHECK(waited < 15s);
-    CHECK(count_rows(pool) == 4); // the delete went with the failed pass
-
-    // The operator's transaction is over and the SET LOCAL died with the failed transaction: the same spec prunes.
+    {
+        LockHolder holder{pool};
+        const auto t = run_held(pool, s, holder);
+        REQUIRE(t.bounded);
+        CHECK(t.outcome.error);
+        CHECK(t.outcome.deleted == 0);
+        CHECK(t.waited >= 800ms);
+        CHECK(t.waited < 15s);
+        CHECK(count_rows(pool) == 4); // the delete went with the failed pass
+    }
+    // The operator's transaction is over: the same spec prunes, and that COMMITTED pass leaves the
+    // connection's own setting (none here) alone: a plain SET would still be 1000 ms on it.
     const auto r2 = run_clock_guarded_prune(pool, s, 2000ms);
     CHECK_FALSE(r2.error);
     CHECK(r2.deleted == 3);
     CHECK(count_rows(pool) == 1);
+    auto a = pool.acquire();
+    auto b = pool.acquire();
+    REQUIRE(a);
+    REQUIRE(b);
+    CHECK(show_lock_timeout(a) == "0");
+    CHECK(show_lock_timeout(b) == "0");
+}
+
+TEST_CASE("retention guard: lock_timeout_ms also bounds the every-pass statement",
+          "[pg][store][retention-guard][lock-timeout][every-pass]") {
+    YUZU_REQUIRE_PG_DB(db);
+    PgPool pool{{.conninfo = db.dsn(), .size = 3, .statement_timeout_ms = 0, .lock_timeout_ms = 0}};
+    setup_schema(pool);
+    seed(pool, 3, 3'600'000);
+    seed(pool, 1, 0);
+    set_meta(pool, "held", "1");
+    auto s = spec(60'000, 100, MissingAnchorPolicy::Proceed);
+    // The repair statement writes the held row (a damaged claim in the store, here a plain update).
+    s.every_pass_sql = "UPDATE rg_test.retention_meta SET value = value || $1::text WHERE key = 'held'";
+    s.lock_timeout_ms = 1000;
+    LockHolder holder{pool};
+    const auto t = run_held(pool, s, holder);
+    REQUIRE(t.bounded);
+    CHECK(t.outcome.error);
+    CHECK(t.waited >= 800ms);
+    CHECK(t.waited < 15s);
+    CHECK(count_rows(pool) == 4);
+}
+
+TEST_CASE("retention guard: lock_timeout_ms never loosens a stricter connection bound and tightens a looser one",
+          "[pg][store][retention-guard][lock-timeout]") {
+    YUZU_REQUIRE_PG_DB(db);
+    auto run_with_pool_bound = [&](int pool_ms, std::int64_t spec_ms) {
+        PgPool pool{{.conninfo = db.dsn(), .size = 3, .statement_timeout_ms = 0, .lock_timeout_ms = pool_ms}};
+        setup_schema(pool);
+        seed(pool, 3, 3'600'000);
+        seed(pool, 1, 0);
+        set_meta(pool, "held", "1");
+        auto s = spec(60'000, 100, MissingAnchorPolicy::Proceed);
+        s.after_delete_sql = "UPDATE rg_test.retention_meta SET value = value || $1::text WHERE key = 'held'";
+        s.lock_timeout_ms = spec_ms;
+        LockHolder holder{pool};
+        return run_held(pool, s, holder);
+    };
+    // A stricter pool bound (500 ms) wins over a looser spec (6 s): the pass fails well before 6 s.
+    const auto stricter = run_with_pool_bound(500, 6000);
+    REQUIRE(stricter.bounded);
+    CHECK(stricter.outcome.error);
+    CHECK(stricter.waited >= 300ms);
+    CHECK(stricter.waited < 3s);
+    // A looser pool bound (60 s) is tightened to the spec's 1 s.
+    const auto looser = run_with_pool_bound(60'000, 1000);
+    REQUIRE(looser.bounded);
+    CHECK(looser.outcome.error);
+    CHECK(looser.waited >= 800ms);
+    CHECK(looser.waited < 15s);
 }

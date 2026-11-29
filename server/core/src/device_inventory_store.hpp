@@ -332,8 +332,10 @@ public:
 
     static constexpr std::int64_t kRemovalsRetentionSeconds = 90LL * 24 * 60 * 60;
     static constexpr int kRemovalsPruneCapPerPass = 50'000;
-    /// Bound on how long a removals prune pass waits for a row lock, whatever the DSN says (the pool's
-    /// own 10 s applies only to a DSN without `options`). The pass fails whole and the delete is undone.
+    /// Bound on each row lock wait of a removals prune pass (the smaller of this and the
+    /// connection's own lock_timeout applies). It equals the pool's default of 10 s on purpose, so
+    /// a DSN with `options`, where the pool injects none, behaves like one without. A wait over it
+    /// fails the whole pass and the delete is undone.
     static constexpr std::int64_t kRemovalsPruneLockTimeoutMs = 10'000;
 
 private:
