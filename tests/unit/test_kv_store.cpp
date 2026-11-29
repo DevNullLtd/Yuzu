@@ -1777,12 +1777,11 @@ TEST_CASE("KvStore: moved_aside_at_open is false for an ordinary open and travel
 // INHERITABLE BUILTIN\Users read ACE (as C:\ProgramData does), so a sidecar SQLite creates itself
 // WOULD inherit it: a case fails unless open() pre-creates or re-secures the file first.
 //
-// No case here leaves SeRestorePrivilege enabled while KvStore::open runs: an owner change goes
-// through set_foreign_owner / shut_out, which hold it only for the call, and a case that shuts a
-// file out declares a ShutOutGuard so the temp directory can be removed. Run these cases from a
-// token whose SeBackupPrivilege and SeRestorePrivilege are DISABLED (the ssh shell enables them):
-// with either on, DeleteFileW opens with backup intent and deletes what production cannot, and the
-// premises below fail.
+// KvAclDir turns SeBackupPrivilege and SeRestorePrivilege OFF while a case runs, whatever the
+// launching shell left on: with them on, a backup-intent open (DeleteFileW makes one) is granted
+// rights the DACL does not give, and the premises below fail. An owner change goes through
+// set_foreign_owner / shut_out, which hold SeRestorePrivilege only for the call, and a case that
+// shuts a file out declares a ShutOutGuard so the temp directory can be removed.
 // ═══════════════════════════════════════════════════════════════════════════════
 
 namespace {
@@ -1790,6 +1789,8 @@ namespace {
 using namespace yuzu::test::win_acl;
 
 struct KvAclDir : AclDbDir {
+    // Released after a case's ShutOutGuard and before the temp directory is removed.
+    BackupRestoreOff privileges_off;
     KvAclDir() : AclDbDir{"yuzu_test_kv_acl_", "kv_store.db"} {}
 };
 
@@ -1992,13 +1993,10 @@ TEST_CASE("KvStore (Windows): a sharing violation does not move the store",
     REQUIRE(size.has_value());
     {
         // Held open with share mode 0 by the test.
-        const HANDLE holder = ::CreateFileW(d.db.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
-                                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        REQUIRE(holder != INVALID_HANDLE_VALUE);
-        struct Closer {
-            HANDLE h;
-            ~Closer() { ::CloseHandle(h); }
-        } closer{holder};
+        const yuzu::win::NoReparseHandle holder{
+            ::CreateFileW(d.db.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+                          FILE_ATTRIBUTE_NORMAL, nullptr)};
+        REQUIRE(holder.get() != INVALID_HANDLE_VALUE);
 
         // The pass asks no data and no delete access, so a holder is not read as access denied.
         yuzu::win::OwnerOnlyDbDacl dacl;
@@ -2166,25 +2164,19 @@ TEST_CASE("KvStore (Windows): a planted sidecar that cannot be removed stops the
     REQUIRE(yuzu::win::open_file_for_delete_no_reparse(d.db.wstring()).status ==
             yuzu::win::NoReparseOpen::ok);
     REQUIRE(set_foreign_owner(wal, kOutsider)); // its DACL still lets the test read it
-    {
-        // Held open without FILE_SHARE_DELETE: the planted -wal cannot be removed (error 32).
-        const HANDLE holder =
-            ::CreateFileW(wal.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-                          OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        REQUIRE(holder != INVALID_HANDLE_VALUE);
-        struct Closer {
-            HANDLE h;
-            ~Closer() { ::CloseHandle(h); }
-        } closer{holder};
+    // Held open without FILE_SHARE_DELETE: the planted -wal cannot be removed (error 32).
+    const yuzu::win::NoReparseHandle holder{
+        ::CreateFileW(wal.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr)};
+    REQUIRE(holder.get() != INVALID_HANDLE_VALUE);
 
-        auto refused = KvStore::open(d.db);
-        REQUIRE_FALSE(refused.has_value());
-        const std::string& error = refused.error().message;
-        CHECK(contains(error, "kv_store.db-wal"));
-        CHECK(contains(error, "could not be removed (error 32)"));
-        CHECK(aside_main_names(d.dir.path).empty());
-        CHECK(listed_size(d.db) == size); // still at its name, the same size
-    }
+    auto refused = KvStore::open(d.db);
+    REQUIRE_FALSE(refused.has_value());
+    const std::string& error = refused.error().message;
+    CHECK(contains(error, "kv_store.db-wal"));
+    CHECK(contains(error, "could not be removed (error 32)"));
+    CHECK(aside_main_names(d.dir.path).empty());
+    CHECK(listed_size(d.db) == size); // still at its name, the same size
 }
 
 TEST_CASE("KvStore (Windows): a directory at the kv_store.db name is never treated as a store to "
@@ -2217,14 +2209,10 @@ TEST_CASE("KvStore (Windows): a file held open is not moved, nothing is claimed 
     const std::string before = read_file(d.db);
     {
         // Held open without FILE_SHARE_DELETE: the DELETE open of the move is refused (error 32).
-        const HANDLE holder =
+        const yuzu::win::NoReparseHandle holder{
             ::CreateFileW(d.db.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-                          OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        REQUIRE(holder != INVALID_HANDLE_VALUE);
-        struct Closer {
-            HANDLE h;
-            ~Closer() { ::CloseHandle(h); }
-        } closer{holder};
+                          OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr)};
+        REQUIRE(holder.get() != INVALID_HANDLE_VALUE);
 
         auto refused = KvStore::open(d.db);
         REQUIRE_FALSE(refused.has_value());

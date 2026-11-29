@@ -2439,6 +2439,7 @@ TEST_CASE("EchoDatabase (Windows): an echo.db that denies the agent account all 
           "moved and fails the open as before",
           "[echo][store][lifecycle][hardening]") {
     AclDir d;
+    const BackupRestoreOff privileges_off; // the cases above leave SeRestorePrivilege on
     ShutOutGuard guard{d.dir.path}; // after AclDir: runs first, gives the files back
     { REQUIRE(EchoDatabase::open(d.db).has_value()); } // created, then closed
     std::error_code size_ec;

@@ -136,8 +136,10 @@ enum class NoReparseOpen { ok, absent, refused, unsupported };
 struct NoReparseOpenResult {
     NoReparseOpen status{NoReparseOpen::refused};
     NoReparseHandle file; ///< valid only when status == ok
-    /// What NtCreateFile answered, 0 when the call was not reached. It tells apart the refusals
-    /// that `status` folds into `refused` (STATUS_ACCESS_DENIED from a reparse point, say).
+    /// NtCreateFile's return value; stays 0 when the call was not made. 0 is also STATUS_SUCCESS:
+    /// the directory open's by-handle refusal leaves `status == refused` with a success value
+    /// here. Among the failures that `status` folds into `refused`, it tells STATUS_ACCESS_DENIED
+    /// apart from STATUS_REPARSE_POINT_ENCOUNTERED.
     NTSTATUS nt_status{0};
 };
 

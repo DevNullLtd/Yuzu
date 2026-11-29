@@ -12,6 +12,11 @@
 ///  - `set_foreign_owner`, `shut_out` and `hand_back` hold it only for the call. New cases use
 ///    these: with the privilege on while agent code runs, DeleteFileW opens with backup intent and
 ///    deletes what the agent cannot in production.
+///
+/// The launching shell can leave SeBackupPrivilege and SeRestorePrivilege on when a case starts,
+/// and an earlier `enable_restore_privilege` leaves the latter on. A case that asserts what the
+/// agent cannot do holds a `BackupRestoreOff`; the kv fixture holds one, so every kv case turns
+/// both off itself.
 
 #ifdef _WIN32
 
@@ -172,6 +177,47 @@ inline bool enable_restore_privilege() {
     ::CloseHandle(token);
     return ok;
 }
+
+// Turns SeBackupPrivilege and SeRestorePrivilege OFF for its scope, then puts the prior state
+// back. For a case that asserts what the agent cannot do. Disabled, never SE_PRIVILEGE_REMOVED:
+// set_foreign_owner, shut_out and hand_back still enable SeRestorePrivilege for their call. A
+// privilege the token does not hold needs nothing done. It never REQUIREs: a case's own premise
+// checks fail if a privilege is still on.
+class BackupRestoreOff {
+public:
+    BackupRestoreOff() noexcept {
+        if (!::OpenProcessToken(::GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+                                &token_)) {
+            token_ = nullptr;
+            return;
+        }
+        const wchar_t* const names[] = {L"SeBackupPrivilege", L"SeRestorePrivilege"};
+        for (int i = 0; i < 2; ++i) {
+            TOKEN_PRIVILEGES off{};
+            off.PrivilegeCount = 1; // Attributes stays 0: disabled
+            if (!::LookupPrivilegeValueW(nullptr, names[i], &off.Privileges[0].Luid))
+                continue;
+            TOKEN_PRIVILEGES was{}; // stays empty when nothing changed
+            DWORD returned = 0;     // must be non-null when PreviousState is asked for
+            if (::AdjustTokenPrivileges(token_, FALSE, &off, sizeof(was), &was, &returned))
+                prior_[i] = was;
+        }
+    }
+    BackupRestoreOff(const BackupRestoreOff&) = delete;
+    BackupRestoreOff& operator=(const BackupRestoreOff&) = delete;
+    ~BackupRestoreOff() {
+        if (token_ == nullptr)
+            return;
+        for (TOKEN_PRIVILEGES& was : prior_)
+            if (was.PrivilegeCount != 0)
+                ::AdjustTokenPrivileges(token_, FALSE, &was, 0, nullptr, nullptr);
+        ::CloseHandle(token_);
+    }
+
+private:
+    HANDLE token_{nullptr};
+    TOKEN_PRIVILEGES prior_[2]{};
+};
 
 inline void set_owner(const fs::path& p, const std::string& sid_text) {
     PSID sid = nullptr;
