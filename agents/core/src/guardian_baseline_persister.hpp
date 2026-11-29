@@ -118,10 +118,12 @@
  * apply_rules pass leaves the rest staged: attach_core still inherits it for a re-armed rule
  * and the worker persists it on its next cycle (an apply_rules leftover waits for the worker's
  * re-check or its next wake or 5 s backstop). A stop() pass that ends on its wall budget with
- * captures left, or on its single failure, leaves them lost to this process, and the engine
- * logs that the flush was incomplete; a pass that is skipped (see BOUNDED PASSES) loses them
- * just the same and logs its own, different line. A stop() still running when the shutdown
- * deadline expires is ended by hard_exit(4), which logs nothing at all.
+ * captures left, or on its single failure, leaves them for the pass of a later stop() call
+ * (#5641), and the engine logs once that the flush was incomplete; what the last call leaves is
+ * lost to this process. A pass that is skipped (see BOUNDED PASSES) is skipped again by every
+ * later call, and the persister logs its own, different line (once per reason). A stop() call
+ * made under one of AgentImpl's shutdown deadlines and still running when it expires is ended
+ * by hard_exit(4), which logs nothing at all; the destructor's call has no such deadline.
  * Not journal_maintenance_tick: it runs only on a live connection. The drain is NOT what
  * orders an in-flight evaluation's capture against a replacement's seed (one can stage after
  * any drain); the fence above and attach_core's staged read do.
@@ -199,8 +201,8 @@ inline constexpr GuardianBaselinePassBudget kBaselinePassBudget{64, 3,
 /// the store to be slow (see BOUNDED PASSES and kBaselineStopLatestStart). It has NO tuple cap:
 /// a healthy store persists a staged capture in well under a millisecond, and a cap would
 /// abandon the rest at a few dozen captures. The 1 s wall is the limit instead: above roughly
-/// 2,000 to 3,000 staged captures the pass ends on it with the remainder lost to this process
-/// (logged as incomplete), even on a healthy store.
+/// 2,000 to 3,000 staged captures the pass ends on it with the remainder left for a later stop
+/// pass (logged as incomplete, once), even on a healthy store.
 inline constexpr GuardianBaselinePassBudget kBaselineStopBudget{
     (std::numeric_limits<std::size_t>::max)(), 1, std::chrono::milliseconds{1000}};
 
@@ -345,7 +347,8 @@ public:
     /// GuardianEngine::stop() calls this at its very top, BEFORE it waits for the engine mutex
     /// (an apply_rules in flight can hold it for a long time) and before it joins the drain
     /// worker, so the mark is the start of the shutdown deadline's share that stop() controls.
-    /// Only the FIRST call counts (a second stop() from the destructor must not move the mark).
+    /// Only the FIRST call counts (a later stop() must not move the mark): the Stop pass of
+    /// every later stop() call is judged from it (#5641).
     /// A Stop pass skips only when it could not start within kBaselineStopLatestStart of the
     /// mark AND this stop has shown the store to be slow: a stop stage that ran slow
     /// (note_stop_store_trouble), or a persist pass whose failed write took at least
@@ -355,7 +358,7 @@ public:
     /// cannot wait behind a pass.
     void begin_stop() noexcept;
 
-    /// Store-trouble evidence for THIS stop (read by the late-start skip). GuardianEngine::stop()
+    /// Store-trouble evidence for this shutdown (read by the late-start skip). GuardianEngine::stop()
     /// feeds it from its own store stages (the two journal flushes and the loss ledger)
     /// through stop_stage_begin()/stop_stage_end(): a stage that took at least
     /// kBaselineStopTroubleThreshold (750 ms) of this persister's clock is trouble, and ONLY
@@ -364,10 +367,10 @@ public:
     /// non-BUSY ledger error) says nothing about how slow a baseline write will be: a BUSY
     /// store costs a whole busy timeout per write, so it cannot hide behind a fast stage, and
     /// a store that fails fast also fails the Stop pass fast, so attempting it costs nothing.
-    /// stop() is terminal, so the flag needs no reset: it can only describe the one stop that
-    /// raised it. A stall of the persister's own passes needs no entry here: one that ended at
-    /// or after the mark is read directly as the second kind of evidence (see begin_stop()).
-    /// Lock-free and noexcept.
+    /// stop() is terminal, so the flag needs no reset: it can only describe the shutdown that
+    /// raised it, and the Stop pass of every later stop() call reads it too. A stall of the
+    /// persister's own passes needs no entry here: one that ended at or after the mark is read
+    /// directly as the second kind of evidence (see begin_stop()). Lock-free and noexcept.
     void note_stop_store_trouble() noexcept {
         stop_store_trouble_.store(true, std::memory_order_release);
     }
@@ -385,22 +388,29 @@ public:
 
     /// Why a Stop pass was skipped (see begin_stop()).
     enum class StopSkip { Stalled, LateStart };
-    /// The exact ERROR line logged when a Stop pass is skipped for `why`. Pure and static so a
-    /// test can pin the text docs/user-manual/metrics.md tells operators to search for.
+    /// The exact ERROR line logged when a Stop pass is skipped for `why`, at most once per
+    /// reason. Pure and static so a test can pin the text docs/user-manual/metrics.md tells
+    /// operators to search for. It states the loss as final for captures not already saved,
+    /// because a later stop pass is skipped too; a capture can be saved and still staged if the
+    /// erase after its write threw.
     [[nodiscard]] static std::string stop_skip_log_line(StopSkip why);
-    /// The exact ERROR line GuardianEngine::stop() logs when its Stop pass ran but left captures
-    /// behind (a failed write or the wall budget). Pure and static, like stop_skip_log_line.
+    /// The exact ERROR line GuardianEngine::stop() logs, at most once, when a Stop pass ran but
+    /// left captures behind (a failed write or the wall budget); a later stop() call tries them
+    /// again. The figures are those of the pass that logged it. Pure and static, like
+    /// stop_skip_log_line.
     [[nodiscard]] static std::string stop_incomplete_log_line(std::size_t failed,
                                                               bool budget_exhausted);
-    /// The exact ERROR line GuardianEngine::stop() logs when `unstaged` captures could not be
-    /// staged again at stop (the stop-time sweep failed after the commit-time attempt did). The
-    /// count only: no rule id, path or hash. Pure and static, like stop_skip_log_line.
+    /// The exact ERROR line GuardianEngine::stop() logs, at most once, when `unstaged` captures
+    /// could not be staged again at stop (the stop-time sweep failed after the commit-time
+    /// attempt did); a later stop() call tries them again. The count only: no rule id, path or
+    /// hash. Pure and static, like stop_skip_log_line.
     [[nodiscard]] static std::string stop_unstaged_log_line(std::size_t unstaged);
-    /// The exact ERROR lines GuardianEngine::stop() logs when a firewalled throw (an allocation
-    /// or lock failure) cut the final flush short: the Stop pass threw (before its first write,
-    /// or from the erase lock after the writes, which loses nothing it wrote), or the stop-time
-    /// staging sweep threw from its lock. Context only: no rule id, path or hash.
-    /// Pure and static, like stop_skip_log_line.
+    /// The exact ERROR lines GuardianEngine::stop() logs, each at most once, when a firewalled
+    /// throw (an allocation or lock failure) cut the final flush short: the Stop pass threw
+    /// (before its first write, or from the erase lock after the writes, which loses nothing it
+    /// wrote), or the stop-time staging sweep threw from its lock. A later stop() call tries
+    /// again. Context only: no rule id, path or hash. Pure and static, like
+    /// stop_skip_log_line.
     [[nodiscard]] static std::string stop_flush_threw_log_line();
     [[nodiscard]] static std::string stop_sweep_threw_log_line();
     /// TEST-ONLY: true once begin_stop() has stored its mark. Lets a test prove the mark was
@@ -408,7 +418,9 @@ public:
     [[nodiscard]] bool stop_begun_for_test() const noexcept {
         return stop_state_.load(std::memory_order_acquire) == 2;
     }
-    /// TEST-ONLY: stop-skip ERROR lines emitted for `why` (the log has no cross-image capture).
+    /// Stop-skip ERROR lines emitted for `why`, 0 or 1: the counter is the once-only latch for
+    /// that line; tests read it to count the line (the log has no cross-image capture). No other
+    /// production caller.
     [[nodiscard]] std::uint64_t stop_skip_logs_for_test(StopSkip why) const noexcept {
         return (why == StopSkip::Stalled ? stop_skip_stalled_logs_ : stop_skip_late_logs_)
             .load(std::memory_order_relaxed);
@@ -651,8 +663,10 @@ private:
     std::atomic<Clock::rep> stop_began_rep_{0};
     /// Set by note_stop_store_trouble (release), read by the Stop pass (acquire).
     std::atomic<bool> stop_store_trouble_{false};
-    std::atomic<std::uint64_t> stop_skip_stalled_logs_{0}; ///< TEST-ONLY, stop_skip_logs_for_test
-    std::atomic<std::uint64_t> stop_skip_late_logs_{0};    ///< TEST-ONLY, stop_skip_logs_for_test
+    /// Once-only latches of the two skip lines, read and written under persist_mu_; atomic
+    /// because stop_skip_logs_for_test reads them without it.
+    std::atomic<std::uint64_t> stop_skip_stalled_logs_{0};
+    std::atomic<std::uint64_t> stop_skip_late_logs_{0};
     std::atomic<std::uint64_t> backoff_deferrals_{0}; ///< TEST-ONLY, see its accessor
     std::atomic<std::uint64_t> info_logs_{0};         ///< TEST-ONLY, see its accessor
     /// Retry backoff (Worker passes only). `next_attempt_rep_` is the steady_clock rep before

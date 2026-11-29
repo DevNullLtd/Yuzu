@@ -654,34 +654,37 @@ std::string GuardianBaselinePersister::stop_skip_log_line(StopSkip why) {
     if (why == StopSkip::Stalled)
         return "Guardian: skipped the final Spark baseline flush at stop because the shutdown "
                "deadline was nearly spent before it could start and a persist pass during this "
-               "stop had failed slowly; staged captures are lost to this process (#4045)";
+               "stop had failed slowly; captures not already saved are lost to this process "
+               "(#4045)";
     return "Guardian: skipped the final Spark baseline flush at stop because the shutdown "
            "deadline was nearly spent before it could start and an earlier stop stage had run "
-           "slow; staged captures are lost to this process (#4045)";
+           "slow; captures not already saved are lost to this process (#4045)";
 }
 
 std::string GuardianBaselinePersister::stop_flush_threw_log_line() {
     return "Guardian: the final Spark baseline flush at stop was cut short by an allocation or "
-           "lock failure; captures it had not written are lost to this process (#4045)";
+           "lock failure; captures it had not written are still unpersisted and are lost if no "
+           "later stop pass saves them (#4045)";
 }
 
 std::string GuardianBaselinePersister::stop_sweep_threw_log_line() {
     return "Guardian: staging the committed Spark baseline captures for the final flush at stop "
-           "failed (an allocation or lock failure); captures that were never staged are lost to "
-           "this process (#4045)";
+           "failed (an allocation or lock failure); captures that were never staged are still "
+           "unpersisted and are lost if no later stop pass stages and saves them (#4045)";
 }
 
 std::string GuardianBaselinePersister::stop_unstaged_log_line(std::size_t unstaged) {
     return std::format("Guardian: {} committed Spark baseline capture(s) could not be staged for "
-                       "the final flush at stop; they are lost to this process (#4045)",
+                       "the final flush at stop; they are still unpersisted and are lost if no "
+                       "later stop pass stages and saves them (#4045)",
                        unstaged);
 }
 
 std::string GuardianBaselinePersister::stop_incomplete_log_line(std::size_t failed,
                                                                 bool budget_exhausted) {
     return std::format("Guardian: the final Spark baseline flush at stop was incomplete "
-                       "(failed={}, budget_exhausted={}); staged captures are lost to this "
-                       "process (#4045)",
+                       "(failed={}, budget_exhausted={}); staged captures are still "
+                       "unpersisted and are lost if no later stop pass saves them (#4045)",
                        failed, budget_exhausted ? "true" : "false");
 }
 
@@ -784,11 +787,15 @@ GuardianBaselinePersister::persist_staged(GuardianSparkRuntime& rt, Trigger trig
         }
         if (why) {
             (*why == StopSkip::Stalled ? out.skipped_after_stall : out.skipped_late_start) = true;
-            if (rt.has_staged_baselines()) {
+            // At most one line per reason per persister (#5641): every stop() call runs a Stop
+            // pass and a later late one is skipped again. The counter is the latch;
+            // persist_mu_ is held.
+            auto& logged =
+                *why == StopSkip::Stalled ? stop_skip_stalled_logs_ : stop_skip_late_logs_;
+            if (logged.load(std::memory_order_relaxed) == 0 && rt.has_staged_baselines()) {
                 try {
                     spdlog::error("{}", stop_skip_log_line(*why));
-                    (*why == StopSkip::Stalled ? stop_skip_stalled_logs_ : stop_skip_late_logs_)
-                        .fetch_add(1, std::memory_order_relaxed);
+                    logged.fetch_add(1, std::memory_order_relaxed);
                 } catch (...) {
                 }
             }
@@ -948,8 +955,10 @@ GuardianBaselinePersister::persist_staged(GuardianSparkRuntime& rt, Trigger trig
             std::swap(snap[persisted], snap[i]);
         ++persisted;
     }
-    // A throw here (lock) leaves the persisted entries staged: the next pass re-writes them,
-    // the overwrite guard Refuses, and they are erased then. Nothing is lost.
+    // A throw here (lock) leaves the persisted entries staged, and a later pass that is not
+    // skipped meets them again. The overwrite guard Refuses one only if it can read a valid
+    // record with the same fingerprint (it is erased then); after a read error, or with the
+    // record absent or malformed, the capture is written again.
     rt.erase_staged_baselines_if_unchanged(std::span<const GuardianSparkRuntime::CapturedBaseline>{
         snap.data(), persisted});
     return out;
@@ -1306,8 +1315,9 @@ void GuardianEngine::stop() {
     // per rule). A slow persist failure that ends while stop() is still queued for the lock has
     // spent this stop's deadline just as much as one after it. begin_stop() is lock-free and
     // reads the persister through the same atomic pointer the heartbeat getters use, so it
-    // cannot itself wait behind anything. First call wins, so the destructor's second stop()
-    // does not move the mark.
+    // cannot itself wait behind anything. First call wins, so a later stop() does not move the
+    // mark: every later call's Stop pass is judged from this first mark, whichever caller took
+    // it.
     if (auto* persister = baseline_persister_published_.load(std::memory_order_acquire))
         persister->begin_stop();
     // #5604: lower the store's busy budget to the terminal stop budget BEFORE waiting for mtx_,
@@ -1445,15 +1455,18 @@ void GuardianEngine::stop() {
     // runtime refuses new commits after begin_stop(), so no new capture can stage; the snapshot
     // is deliberately not gated on stopping_ for exactly this call. First the committed-but-
     // unstaged captures are staged (a stop withdraws no rule, so nothing else would; one that
-    // cannot be staged again is logged, its count would die with the process), then ONE
+    // cannot be staged again is logged, its count would die with the process), then a
     // Stop-trigger pass: no tuple cap, ONE failure and 1 s of wall between tuples (so at most
-    // that plus one in-flight write). A capture still unpersisted afterwards is lost to this
-    // process (next boot recaptures): the engine logs it and the persister counts a failed
-    // pass. The pass is SKIPPED, with its own logged line, only when BOTH hold:
+    // that plus one in-flight write). A capture still unpersisted afterwards is tried again by
+    // each later stop() call under the same rule, and is lost to this process (next boot
+    // recaptures) if none of them saves it: the engine logs it and the persister counts each
+    // failed pass. A pass is SKIPPED, with its own line (logged once per reason), only when BOTH
+    // hold:
     //  (1) it would start at or after kBaselineStopLatestStart (18 s) past the begin_stop() mark
     //      taken at the top of this function, and
-    //  (2) this same stop() has shown the store to be slow: an earlier stage ran at least 750 ms
-    //      (the two journal flushes and the loss-ledger write feed note_stop_store_trouble();
+    //  (2) this shutdown (any stop() call so far) has shown the store to be slow: an earlier stage
+    //      ran at least 750 ms (the two journal flushes and the loss-ledger write feed
+    //      note_stop_store_trouble();
     //      the worker join does not, it is a thread join and not a store stage), or a persist
     //      pass's failed write took at least that long and ended at or after the mark. The
     //      pass's first write always runs, and on a BUSY store one write costs a whole 1 s stop
@@ -1521,15 +1534,15 @@ void GuardianEngine::stop() {
     // All of this is a pre-existing property of the store's one mutex, not fixed here.
     // Trade-off (journal-record loss is an F14 precondition, not yet accepted): an
     // external process holding the store locked for 1 to 5 s at this instant now fails the
-    // writes here that 5 s would have survived (a capture lost to this process and recaptured
-    // at the next boot, a stale but never corrupt loss ledger; both logged, as is a
-    // lifecycle-journal record left pending; a drift between the lost capture and the next
-    // boot is accepted as the baseline). The budget bounds lock waits only: an fsync stall is
-    // not a lock event, so a stalled disk can still reach the watchdog, and the DEX observer
-    // drain and plugin shutdown() under the second guard are not covered. A stop queued behind
-    // an apply_rules is cut only for the writes the budget governs: a Forced drain (up to two
-    // failures of 1 s: its 2 s wall ends it) or a hung watch() keeps the engine mutex past it
-    // (pre-existing).
+    // writes here that 5 s would have survived (a capture that no stop() call saves is lost to
+    // this process and recaptured at the next boot, a stale but never corrupt loss ledger; both
+    // logged, as is a lifecycle-journal record left pending; a drift between the lost capture
+    // and the next boot is accepted as the baseline). The budget bounds lock waits only: an
+    // fsync stall is not a lock event, so a stalled disk can still reach the watchdog, and the
+    // DEX observer drain and plugin shutdown() under the second guard are not covered. A stop
+    // queued behind an apply_rules is cut only for the writes the budget governs: a Forced
+    // drain (up to two failures of 1 s: its 2 s wall ends it) or a hung watch() keeps the
+    // engine mutex past it (pre-existing).
     //
     // Measured with real SQLITE_BUSY (a second connection holding BEGIN IMMEDIATE through the
     // whole stop), production values (5 s lowered to 1 s), Linux debug build, stop() entry to
@@ -1584,11 +1597,20 @@ void GuardianEngine::stop() {
     // and 4.5 s constants and not re-run since. A Worker pass is deliberately NOT deferred once
     // the mark is taken. A store that heals mid-stop does not rely on a worker retry (the worker
     // is joined early in this function and its 5 s retry backoff outlasts the stop): the Stop
-    // pass is what persists the capture. The Stop pass runs once per engine: run()'s exit
-    // teardown and the destructor each call stop() again, and that call returns at
-    // baseline_stop_flush_done_ without judging lateness, so a store that heals between the two
-    // calls does not get a capture back that the first call skipped or failed (pre-existing from
-    // #4045; pinned by "#5604 stop(): a second stop() after the store healed ...").
+    // pass is what persists the capture.
+    //
+    // LATER stop() CALLS (#5641). run()'s exit teardown and the destructor call stop() again,
+    // and every call runs the sweep and the Stop pass: what an earlier pass failed to write,
+    // left over its wall, or could not stage is tried again. A pass skipped as late is skipped
+    // again by every later call (the mark is fixed and the slow-store evidence is not cleared).
+    // A later stop pass is limited by the same between-tuple budget and SQLite busy budget as
+    // the first, and its writes are refused once 18 s have passed since the first stop call
+    // began on a store that had shown itself slow; the sweep, lock waits, logging, slow
+    // successful writes and a stalled disk are not bounded, and the destructor's call is not
+    // under a watchdog. Measured on Linux, debug build, 3 staged captures on a store held
+    // locked through three stop() calls, 3 runs: 2.0 / 2.0 / 2.0 s per call, against 2.0 /
+    // 1.0 / 1.0 s when only the first call ran the pass. Pinned by "#5641 stop(): a later
+    // stop() retries the Stop pass ...".
     persist_staged_baselines_locked(/*at_stop=*/true);
     stopped_ = true;
     started_ = false;
@@ -1730,22 +1752,23 @@ void GuardianEngine::persist_staged_baselines_locked(bool at_stop) noexcept {
     // prefer_spark_=false, not merely unobservable.
     if (!prefer_spark_ || !spark_runtime_ || !baseline_persister_)
         return;
-    // The destructor's stop() after an explicit one must not flush (and log a skip) a second
-    // time: whatever the first flush left staged is already counted and logged as lost.
+    // Every stop() call runs the sweep and the pass below (#5641): the work repeats, the four
+    // loss lines logged here do not (each counter is its line's once-only latch, read and
+    // written under mtx_), the same shape as the journal flush's line. The persister latches
+    // its two skip lines itself.
     if (at_stop) {
-        if (baseline_stop_flush_done_)
-            return;
-        baseline_stop_flush_done_ = true;
         // A capture committed in a live generation but never staged (an allocation failure) is
         // staged now: stop() withdraws no rule, so the withdrawal staging would never run for it
         // and it would die with the process. The drain worker is joined and the runtime refuses
-        // commits, so nothing races this; a failure here costs only that capture (counted by
-        // the runtime's drop counter) and must not skip the flush of the others.
+        // commits, so nothing races this; a failure here leaves only that capture unstaged
+        // (counted by the runtime's drop counter, tried again by a later stop() call) and must
+        // not skip the flush of the others.
         try {
             const std::size_t unstaged = spark_runtime_->stage_unstaged_baselines();
-            if (unstaged != 0) {
+            if (unstaged != 0 &&
+                baseline_stop_unstaged_logs_.load(std::memory_order_relaxed) == 0) {
                 // The runtime counted each failed attempt, but that count dies with the
-                // process: this line is the only evidence the capture was lost.
+                // process: if no later call stages the capture, this line is the evidence.
                 try {
                     spdlog::error("{}",
                                   GuardianBaselinePersister::stop_unstaged_log_line(unstaged));
@@ -1755,11 +1778,14 @@ void GuardianEngine::persist_staged_baselines_locked(bool at_stop) noexcept {
             }
         } catch (...) {
             baseline_persister_->note_firewalled_exception();
-            // The counter dies with the process: this line is the only evidence of the loss.
-            try {
-                spdlog::error("{}", GuardianBaselinePersister::stop_sweep_threw_log_line());
-                baseline_stop_sweep_threw_logs_.fetch_add(1, std::memory_order_relaxed);
-            } catch (...) {
+            // The counter dies with the process: if no later call stages the captures, this
+            // line is the evidence.
+            if (baseline_stop_sweep_threw_logs_.load(std::memory_order_relaxed) == 0) {
+                try {
+                    spdlog::error("{}", GuardianBaselinePersister::stop_sweep_threw_log_line());
+                    baseline_stop_sweep_threw_logs_.fetch_add(1, std::memory_order_relaxed);
+                } catch (...) {
+                }
             }
         }
     }
@@ -1771,7 +1797,8 @@ void GuardianEngine::persist_staged_baselines_locked(bool at_stop) noexcept {
         const auto out = baseline_persister_->persist_staged(
             *spark_runtime_, at_stop ? GuardianBaselinePersister::Trigger::Stop
                                      : GuardianBaselinePersister::Trigger::Forced);
-        if (at_stop && (out.failed != 0 || out.budget_exhausted)) {
+        if (at_stop && (out.failed != 0 || out.budget_exhausted) &&
+            baseline_stop_incomplete_logs_.load(std::memory_order_relaxed) == 0) {
             try {
                 spdlog::error("{}", GuardianBaselinePersister::stop_incomplete_log_line(
                                         out.failed, out.budget_exhausted));
@@ -1781,9 +1808,10 @@ void GuardianEngine::persist_staged_baselines_locked(bool at_stop) noexcept {
         }
     } catch (...) {
         baseline_persister_->note_firewalled_exception();
-        // Only the stop-time throw is a loss (a Forced pass leaves staging untouched and the
-        // next pass retries), and the counter dies with the process: log it.
-        if (at_stop) {
+        // A Forced pass that throws is retried by a later pass of the running agent. After a
+        // stop-time throw only a later stop() call can save the captures, and the counter dies
+        // with the process: log it.
+        if (at_stop && baseline_stop_flush_threw_logs_.load(std::memory_order_relaxed) == 0) {
             try {
                 spdlog::error("{}", GuardianBaselinePersister::stop_flush_threw_log_line());
                 baseline_stop_flush_threw_logs_.fetch_add(1, std::memory_order_relaxed);

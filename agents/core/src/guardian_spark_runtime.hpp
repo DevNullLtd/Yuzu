@@ -71,7 +71,7 @@
  * flag is read and written only under registry_mu_ (evaluate_key's commit retries staging;
  * attach_core and every withdrawal stage the generation's committed hash before it is replaced
  * or dropped, attach_core reads staging again after the withdrawal, and
- * stage_unstaged_baselines() stages what is left once more when the engine stops).
+ * stage_unstaged_baselines() stages what is left on each engine stop() call).
  *
  * Rung 3 builds this against FAKE seams (IStateReader, ISparkBackend). The real
  * platform readers are rung 5; the convergence scheduler that also drives
@@ -681,11 +681,12 @@ public:
     /// GuardianEngine::stop() calls it after the drain worker has joined and before its final
     /// persist pass: a stop withdraws no rule, so the withdrawal staging would never run and the
     /// capture would die with the process. Not gated on stopping_ (like snapshot_staged_baselines);
-    /// an entry that cannot be staged again is counted by stage_baseline_locked and the capture is
-    /// then lost to this process. Idempotent: a staged generation's flag is cleared, and a
-    /// failed one stays flagged, so a repeated call retries it. Returns how many captures are
-    /// STILL unstaged afterwards (the engine logs a non-zero count: the drop counter dies with
-    /// the process). May throw only from the lock itself; the engine firewalls it.
+    /// an entry that cannot be staged again is counted by stage_baseline_locked, stays flagged
+    /// for the next call, and is lost to this process if no later call stages it. The engine
+    /// calls this on every stop() (#5641). Idempotent: a staged generation's flag is cleared,
+    /// and a failed one stays flagged, so a repeated call retries it. Returns how many captures
+    /// are STILL unstaged afterwards (the engine logs a non-zero count, once: the drop counter
+    /// dies with the process). May throw only from the lock itself; the engine firewalls it.
     [[nodiscard]] std::size_t stage_unstaged_baselines();
     /// TEST-ONLY: whether stopping_ was already set when the last stage_unstaged_baselines() ran
     /// (1 yes, 0 no, -1 it has not run). Pins the sweep AFTER the runtime's begin_stop(): moved
