@@ -93,7 +93,7 @@ can put every replica into permanent mutual decline.
 
 ## The optional in-transaction hook (`after_delete_sql`)
 
-`pg::run_clock_guarded_prune` takes one optional spec field, `after_delete_sql`, for a store that must
+`pg::run_clock_guarded_prune` takes an optional spec field, `after_delete_sql` (two more follow below), for a store that must
 keep a durable claim about what it deleted in step with the delete. It is a compile-time constant
 statement (the same trusted-constants contract as the other spec SQL: never runtime input), run on the
 guard's own connection inside the same transaction right after the capped delete succeeded, with `$1`
@@ -131,7 +131,7 @@ changes no statement ordering (`cutoff_align`, `lock_timeout_ms`) does not count
 
 ## The optional lock wait bound (`lock_timeout_ms`)
 
-A third optional spec field, `lock_timeout_ms` (default 0 = none), for a pass whose hook or repair statement
+A further optional spec field, `lock_timeout_ms` (default 0 = none), for a pass whose hook or repair statement
 writes a row an operator can hold a lock on. It is a scalar, not a statement slot. When it is above 0 the guard
 sets `lock_timeout` for the pass's transaction (`set_config(..., true)`, so it ends with the transaction and
 cannot reach the next lease) in the statement right after it wins the advisory lock. The value set is the
@@ -143,7 +143,7 @@ Why it exists: the pool injects its own `lock_timeout` (10 s) and `statement_tim
 and since chaos run 8 (device removals feed) it also does so when the DSN carries `options` or `PGOPTIONS` for other
 settings; only a timeout the options name themselves is left to the operator. Before that, any `options` string
 switched both off, and a pass with no bound of its own waited as long as an operator held a lock, parking the thread
-that runs it (the pre-flight runner, which also runs the deployment, SAM-14 and endpoint_state prunes) and a graceful
+that runs it (the pre-flight runner, which also runs the deployment, preflight run-store, SAM-14 and endpoint_state prunes) and a graceful
 shutdown with it (the deployment prune anchor froze for the ticks that fell due, and SIGTERM stuck for 156 s). The
 field is the guard's own second line for a pass whose hook writes an operator-reachable row: it holds when the
 operator's `options` name `lock_timeout` as 0 or as something long. The 10 s of the first adopter equals the pool

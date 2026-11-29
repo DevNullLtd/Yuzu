@@ -148,22 +148,67 @@ std::string show_setting(PgPool& pool, const char* name) {
 // DSN waited on a lock or a statement for as long as the holder cared to (chaos run 8, #8842). The pool now
 // puts its timeouts FIRST and the operator's `options` text AFTER them, unparsed: the server keeps the last
 // value of a setting, so the operator's own timeout wins in any spelling and nothing is guessed from names.
-// Kills: skipping the timeouts when `options` is set, dropping or reordering the operator's text, a name
+// Kills: skipping the timeouts when `options` is set, dropping or reordering the operator's text, a trailing
+// space (a pooler refuses it), a name
 // check that mistakes a lookalike (`deadlock_timeout`, `application_name=lock_timeout_x`) for the setting,
 // and a merge that loses a trailing backslash or the hyphen spelling.
 TEST_CASE("PgPool: merge_pool_timeout_options puts the pool's timeouts first and the operator's text last",
           "[pool][options-merge]") {
     using yuzu::server::pg::merge_pool_timeout_options;
-    CHECK(merge_pool_timeout_options(30000, 10000, "") == "-c statement_timeout=30000 -c lock_timeout=10000 ");
+    // No operator text: exactly the pool's two settings and NO trailing space (PgBouncer refuses one).
+    CHECK(merge_pool_timeout_options(30000, 10000, "") == "-c statement_timeout=30000 -c lock_timeout=10000");
     CHECK(merge_pool_timeout_options(30000, 10000, "-c search_path=a") ==
           "-c statement_timeout=30000 -c lock_timeout=10000 -c search_path=a");
     CHECK(merge_pool_timeout_options(0, 10000, "-c x=y") == "-c lock_timeout=10000 -c x=y");
-    CHECK(merge_pool_timeout_options(30000, 0, "") == "-c statement_timeout=30000 ");
+    CHECK(merge_pool_timeout_options(30000, 0, "") == "-c statement_timeout=30000");
     // Both off: nothing to add, so the caller passes no `options` keyword and the operator's text stands.
     CHECK(merge_pool_timeout_options(0, 0, "-c x=y").empty());
     // A trailing backslash stays the last character of the operator's own text and swallows nothing.
     CHECK(merge_pool_timeout_options(30000, 10000, "-c application_name=x\\") ==
           "-c statement_timeout=30000 -c lock_timeout=10000 -c application_name=x\\");
+    CHECK_FALSE(merge_pool_timeout_options(30000, 10000, "").ends_with(' '));
+    CHECK_FALSE(merge_pool_timeout_options(30000, 10000, "-c x=y").ends_with(' '));
+}
+
+// The leader elector's dedicated connection opens through `connect_dedicated_with_timeouts`, so the timeouts it
+// is bounded by are read back here on the very connection type it uses (the elector's own backend cannot be
+// read from outside). Kills: an elector connect that skips the merge (a plain PQconnectdb applies only the DSN's
+// own options), and a merge that loses the operator's text.
+TEST_CASE("connect_dedicated_with_timeouts: the dedicated connection carries the timeouts and the operator's options",
+          "[pg][pool][options-merge]") {
+    YUZU_REQUIRE_PG_DB(db);
+    using yuzu::server::pg::connect_dedicated_with_timeouts;
+    const auto show = [](yuzu::server::pg::PgConn& c, const char* name) {
+        PgResult r{PQexec(c.get(), (std::string("SHOW ") + name).c_str())};
+        return r.status() == PGRES_TUPLES_OK && PQntuples(r.get()) == 1 ? std::string(PQgetvalue(r.get(), 0, 0))
+                                                                         : std::string("?");
+    };
+    SECTION("a plain DSN gets both timeouts") {
+        auto c = connect_dedicated_with_timeouts(db.dsn(), 30000, 10000);
+        REQUIRE(PQstatus(c.get()) == CONNECTION_OK);
+        CHECK(show(c, "statement_timeout") == "30s");
+        CHECK(show(c, "lock_timeout") == "10s");
+    }
+    SECTION("a DSN with other options keeps them and gets both timeouts") {
+        auto c = connect_dedicated_with_timeouts(db.dsn() + " options='-c application_name=dedicated_probe'", 30000, 10000);
+        REQUIRE(PQstatus(c.get()) == CONNECTION_OK);
+        CHECK(show(c, "application_name") == "dedicated_probe");
+        CHECK(show(c, "statement_timeout") == "30s");
+        CHECK(show(c, "lock_timeout") == "10s");
+    }
+    SECTION("an operator-named timeout wins, also as 0") {
+        auto c = connect_dedicated_with_timeouts(db.dsn() + " options='-c lock_timeout=0 --statement-timeout=2500'", 30000, 10000);
+        REQUIRE(PQstatus(c.get()) == CONNECTION_OK);
+        CHECK(show(c, "lock_timeout") == "0");
+        CHECK(show(c, "statement_timeout") == "2500ms");
+    }
+    SECTION("PGOPTIONS counts") {
+        yuzu::test::ScopedEnv env{"PGOPTIONS", "-c application_name=dedicated_env"};
+        auto c = connect_dedicated_with_timeouts(db.dsn(), 30000, 10000);
+        REQUIRE(PQstatus(c.get()) == CONNECTION_OK);
+        CHECK(show(c, "application_name") == "dedicated_env");
+        CHECK(show(c, "lock_timeout") == "10s");
+    }
 }
 
 TEST_CASE("PgPool: a DSN options string keeps its own settings and still gets the pool's timeouts",

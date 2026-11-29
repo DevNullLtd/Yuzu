@@ -474,7 +474,7 @@ RbacAdminAuthorityOwner::unassign_role(const std::string& principal_type,
         // `lock_timeout` installed as step 0 (2000 ms), and otherwise by the pool's
         // `lock_timeout` (10 s by default; a
         // DSN or `PGOPTIONS` that names its own `lock_timeout` replaces it, and the wait is
-        // then bounded only by that setting); on timeout the statement errors and this
+        // then bounded only by that setting and the pool's statement timeout); on timeout the statement errors and this
         // transaction rolls back. REST answers 503; the MCP twin answers an
         // internal error with a retry hint.
         const bool removed_a_counted_admin =

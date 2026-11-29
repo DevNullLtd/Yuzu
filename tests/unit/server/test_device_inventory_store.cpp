@@ -6177,8 +6177,8 @@ TEST_CASE("run_retention_prune_removals: an operator transaction on the claim ro
     CHECK(store.removals_complete_since().value_or(0) > kOldClaim);
 }
 
-// Chaos run 8 (NEW-2): a DSN carrying `options` (or PGOPTIONS) makes the pool inject no
-// `lock_timeout`, and the guard transaction used to wait for an operator's lock for as long as the
+// Chaos run 8 (NEW-2): a DSN whose `options` (or PGOPTIONS) name `lock_timeout=0` replace the
+// pool's `lock_timeout` (before the pool merged its timeouts, any `options` did), and the guard transaction used to wait for an operator's lock for as long as the
 // operator held it, parking the pre-flight runner thread (which also runs the other retention
 // prunes) and holding a graceful shutdown. The removals spec now carries its own bound inside the
 // transaction, so the pass fails whole after `kRemovalsPruneLockTimeoutMs` whatever the pool says.

@@ -4736,7 +4736,7 @@ Resolution order inside the script:
    selection): either could name `statement_timeout` or `lock_timeout` and so replace
    PgPool's safety-bound value for that setting (the pool puts its own
    timeouts before the operator's `options` text, so a timeout the options name
-   wins; `pg_pool.cpp`), so the rule is kept as a plain guard. The `[pg][hardening]` test "PgPool injects
+   wins; `pg_pool.cpp`), so the rule is kept as a simple guard that the CI database runs under the pool's bounds. The `[pg][hardening]` test "PgPool injects
    statement_timeout and lock_timeout GUCs" and `[options-merge]` cover the
    injection. Put durability tuning in
    `postgresql.conf` via `ALTER SYSTEM` instead (#2167).

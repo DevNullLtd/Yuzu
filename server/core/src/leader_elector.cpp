@@ -8,7 +8,6 @@
 
 #include <charconv>
 #include <chrono>
-#include <cstdlib>
 #include <cstring>
 
 namespace yuzu::server {
@@ -225,20 +224,12 @@ bool LeaderElector::connect_locked() {
     // Bound this dedicated connection server-side so a wedged lock-holder or a
     // stalled-but-LIVE backend (TCP healthy: the connect_timeout/keepalive/
     // tcp_user_timeout knobs never fire) fails fast instead of hanging the election
-    // loop and stop() indefinitely (PR #4134 review). The same merge the pool uses:
-    // the two timeouts go in `options` BEFORE the operator's own `options`/PGOPTIONS
-    // text, so the server honours the operator's value if they named one and the
-    // timeouts apply from the first protocol message, ahead of the schema migration
-    // below, whose blocking pg_advisory_xact_lock inherits lock_timeout.
-    const std::string bound_options =
-        pg::merge_pool_timeout_options(30000, 10000, pg::operator_options_of(cfg_.dsn));
-    if (bound_options.empty()) {
-        conn_ = pg::PgConn{PQconnectdb(cfg_.dsn.c_str())};
-    } else {
-        const char* keys[] = {"dbname", "options", nullptr};
-        const char* vals[] = {cfg_.dsn.c_str(), bound_options.c_str(), nullptr};
-        conn_ = pg::PgConn{PQconnectdbParams(keys, vals, /*expand_dbname=*/1)};
-    }
+    // loop and stop() indefinitely (PR #4134 review). The same merge the pool uses
+    // (`pg::connect_dedicated_with_timeouts`): the two timeouts go in `options` BEFORE
+    // the operator's own `options`/PGOPTIONS text, so the server honours the operator's
+    // value if they named one, and they apply from the first protocol message, ahead of
+    // the schema migration below, whose blocking pg_advisory_xact_lock inherits lock_timeout.
+    conn_ = pg::connect_dedicated_with_timeouts(cfg_.dsn, 30000, 10000);
     if (conn_.get() == nullptr || PQstatus(conn_.get()) != CONNECTION_OK) {
         // Fixed cause only: the raw text can quote DSN fragments (F56).
         spdlog::warn("leader_elector: dedicated connection failed: {}",

@@ -31,6 +31,8 @@
 /// (or the DSN's `sslrootcert=`), NOT the Windows certificate store that
 /// `cert_store.cpp` handles — provision the root there when a TLS DSN ships.
 
+#include "pg_raii.hpp"
+
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -452,17 +454,28 @@ private:
 };
 
 /// The `options` startup parameter for a connection that must carry the pool's timeouts: the two
-/// `-c` settings first (each only when its value is above 0), then `operator_options` unchanged.
-/// The server keeps the last value of a setting, so an operator who names a timeout themselves, in
-/// any spelling and also as 0, wins without any parsing of their text; the pool's text ends in a
-/// space, so an operator value ending in a backslash swallows nothing. Empty when both timeouts are
-/// off (the caller then passes no `options` keyword at all and the DSN's own text and PGOPTIONS
-/// apply as they are). Shared by `PgPool` and the leader elector's own connection.
+/// `-c` settings first (each only when its value is above 0), then `operator_options` unchanged,
+/// joined by single spaces with nothing trailing (a pooler refuses a trailing space). The server
+/// keeps the last value of a setting, so an operator who names a timeout themselves, in any
+/// spelling and also as 0, wins without any parsing of their text; the operator's text is last, so
+/// a value ending in a backslash swallows nothing. Empty when both timeouts are off (the caller
+/// then passes no `options` keyword at all and the DSN's own text and PGOPTIONS apply as they are).
+/// Shared by `PgPool` and the leader elector's own connection.
 [[nodiscard]] std::string merge_pool_timeout_options(int statement_timeout_ms, int lock_timeout_ms,
                                                      const std::string& operator_options);
 
-/// The `options` the DSN sets, else PGOPTIONS, else empty (a DSN that does not parse reads as
-/// empty). Never log the result: it can carry an operator's settings.
+/// Open ONE dedicated connection (not a pool lease) that carries the pool's two timeouts the same way
+/// the pool does: `merge_pool_timeout_options(statement_ms, lock_ms, operator_options_of(dsn))` as the
+/// `options` keyword on top of the DSN (`expand_dbname`), or a plain `PQconnectdb(dsn)` when the merge
+/// is empty. Returns the connection as libpq left it: the caller checks `PQstatus`. Used by the leader
+/// elector, whose connection must be bounded from its first protocol message.
+[[nodiscard]] PgConn connect_dedicated_with_timeouts(const std::string& dsn, int statement_timeout_ms,
+                                                     int lock_timeout_ms);
+
+/// The `options` the DSN sets, else PGOPTIONS, else empty (a DSN that does not parse falls back to
+/// PGOPTIONS like one without `options`). A DSN with `options=''` is read as having none, and
+/// `options` from a `service=` file entry are not read (the explicit keyword the connection then
+/// passes replaces them). Never log the result: it can carry an operator's settings.
 [[nodiscard]] std::string operator_options_of(const std::string& conninfo);
 
 } // namespace yuzu::server::pg

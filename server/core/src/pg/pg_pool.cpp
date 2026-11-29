@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -43,31 +44,51 @@ std::string conninfo_value(PQconninfoOption* opts, const char* keyword) {
 
 std::string merge_pool_timeout_options(int statement_timeout_ms, int lock_timeout_ms,
                                        const std::string& operator_options) {
+    // Settings are joined by one space and nothing trails: a pooler such as PgBouncer refuses an
+    // `options` string with a trailing space, so the separator goes in only before operator text.
     std::string options;
+    const auto add = [&options](const std::string& setting) {
+        if (!options.empty())
+            options += ' ';
+        options += setting;
+    };
     if (statement_timeout_ms > 0)
-        options += "-c statement_timeout=" + std::to_string(statement_timeout_ms) + " ";
+        add("-c statement_timeout=" + std::to_string(statement_timeout_ms));
     if (lock_timeout_ms > 0)
-        options += "-c lock_timeout=" + std::to_string(lock_timeout_ms) + " ";
+        add("-c lock_timeout=" + std::to_string(lock_timeout_ms));
     if (options.empty())
-        return {};
-    return options + operator_options;
+        return {}; // nothing to add: the operator's text then reaches the server through the DSN or PGOPTIONS
+    if (!operator_options.empty())
+        add(operator_options);
+    return options;
 }
 
 std::string operator_options_of(const std::string& conninfo) {
     std::string out;
     char* errmsg = nullptr;
-    if (PQconninfoOption* parsed = PQconninfoParse(conninfo.c_str(), &errmsg)) {
-        out = conninfo_value(parsed, "options");
-        PQconninfoFree(parsed);
-    }
-    if (errmsg != nullptr)
-        PQfreemem(errmsg);
+    // Owned from the moment of the parse, so a throwing allocation below cannot leak either buffer.
+    std::unique_ptr<PQconninfoOption, decltype(&PQconninfoFree)> parsed{
+        PQconninfoParse(conninfo.c_str(), &errmsg), &PQconninfoFree};
+    std::unique_ptr<char, decltype(&PQfreemem)> err{errmsg, &PQfreemem};
+    if (parsed)
+        out = conninfo_value(parsed.get(), "options");
     if (out.empty()) {
         const char* env = std::getenv("PGOPTIONS");
         if (env != nullptr)
             out = env;
     }
     return out;
+}
+
+PgConn connect_dedicated_with_timeouts(const std::string& dsn, int statement_timeout_ms,
+                                       int lock_timeout_ms) {
+    const std::string options =
+        merge_pool_timeout_options(statement_timeout_ms, lock_timeout_ms, operator_options_of(dsn));
+    if (options.empty())
+        return PgConn{PQconnectdb(dsn.c_str())};
+    const char* keys[] = {"dbname", "options", nullptr};
+    const char* vals[] = {dsn.c_str(), options.c_str(), nullptr};
+    return PgConn{PQconnectdbParams(keys, vals, /*expand_dbname=*/1)};
 }
 
 PgPool::PgPool(Options opts)
@@ -106,10 +127,7 @@ PgPool::PgPool(Options opts)
     // settings FIRST and the operator's text AFTER them, and the server honours
     // the last occurrence of a setting, so an operator who names a timeout
     // (in any spelling, also as 0) wins without the pool parsing their text.
-    const char* env_options = std::getenv("PGOPTIONS");
-    conninfo_options_ = conninfo_value(parsed, "options");
-    if (conninfo_options_.empty() && env_options != nullptr)
-        conninfo_options_ = env_options; // same rule as operator_options_of
+    conninfo_options_ = operator_options_of(conninfo_);
     conninfo_has_keepalives_ = conninfo_sets(parsed, "keepalives");
     // No dedicated PG* env var exists for tcp_user_timeout (unlike
     // connect_timeout/options above) — conninfo is the only source to check.
