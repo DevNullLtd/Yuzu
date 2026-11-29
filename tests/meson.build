@@ -416,6 +416,7 @@ agent_test_exe = executable(
                                               # same pattern as test_users_posix_actions.cpp
     'unit/test_interaction_parsers.cpp',
     'unit/test_hardware_disks_macos.cpp',
+    'unit/test_hardware_disks_win.cpp',  # portable half of the Windows disks leg: tokens, row, the drive read (fake reader or a stub that did not complete), the re-check of its answers and the written answer with its typed status; runs on every host
     'unit/test_certificates_macos.cpp',  # A-1.11 (INT-2 handoff): existed unregistered on the branch;
                                           # macos_console_user.hpp already reachable via the agents/shared
                                           # include_directories entry below.
@@ -570,6 +571,7 @@ agent_test_exe = executable(
     'unit/test_win_join_registry.cpp',          # agent-core bounded join-information and registry reads
     'unit/test_device_identity_win.cpp',        # device_identity Windows decisions
     'unit/test_win_adapter_list.cpp',           # agent-core bounded network adapter list
+    'unit/test_win_physical_drives.cpp',        # agent-core bounded physical-drive bus and seek-penalty read
     'unit/test_msi_packages_actions.cpp',     # Wave 4 PR4.3a remediation: real msi_packages.dylib driven
                                                 # end to end via LocalDispatcher (macOS and Windows, self-gated)
     'unit/test_msi_packages_inventory.cpp',   # pure list_inventory builder over the committed Kingsley REAL CAPTURE (fixture via YUZU_TEST_FIXTURE_DIR; runs on every OS)
@@ -4458,8 +4460,9 @@ test('firewall sample shape gate',
 # 225 + 720x2 = 1665s; 2000 keeps ~335s of margin over that, the same
 # methodology run_promtool_tests.py's own pull_with_retry() comment uses for
 # its ladder ("must fit inside the timeouts that enclose it") - see that
-# comment for the full arithmetic and how it composes with the CI job's own
-# `timeout-minutes` in docs-lint.yml.
+# comment for the full arithmetic and how it composes with the CI jobs' own
+# `timeout-minutes` in docs-lint.yml. This entry runs the WHOLE suite in one
+# invocation; only CI splits it into slices (`--slice`).
 test('prometheus alert rules',
   _python3_test,
   args: [files('prometheus/run_promtool_tests.py')],
@@ -4470,10 +4473,12 @@ test('prometheus alert rules',
 # Pure-logic selftest for the harness above (version-banner parsing, docker argv
 # construction, the pin's own shape). No promtool, no docker, no network, so it
 # runs everywhere -- mirroring the flake-retry and plugin-spawn selftests below.
-# 60 s: the sharding rows launch 42 short Python children as a fake
-# promtool, about 2 s in total on an idle Linux box and about 6 s on a 2-CPU box
-# kept busy. CI runs this entry on the Linux leg only (the Windows and macOS
-# legs exclude the docs suite); the margin covers a local run on a slow box.
+# 60 s: the sharding, slicing, sliced-gate and run_gates rows launch 181
+# short Python children as a fake promtool: measured about 4.8 s on an idle
+# Linux box and 4.1 s pinned to 2 CPUs, 8.2 s on 2 CPUs kept busy by two
+# spinning processes. CI runs this entry on the Linux leg only (the Windows
+# and macOS legs exclude the docs suite); the margin covers a local run on a
+# slow box.
 test('prometheus harness selftest',
   _python3_test,
   args: [files('prometheus/run_promtool_tests.py'), '--selftest'],
@@ -4529,7 +4534,7 @@ test('gateway private epmd selftest',
 # SKIP-vs-FAIL contract as the entry above -- no CI leg here sets
 # YUZU_TEST_ENABLE_PROMTOOL_DOCKER and none carries a 3.x native promtool, so
 # the realistic local/CI-matrix outcome is SKIP (77); the authoritative run is
-# the docs-lint.yml `prometheus-rules` job, which does set the opt-in.
+# the docs-lint.yml `prometheus-rules-sweep` job, which does set the opt-in.
 # Timeout sized to the sweep's own worst-case ceiling, not typical runtime:
 # with both scenarios' alerts shipped (#2854 rung D) all 6 (scenario,
 # interval) measure() calls run for real -- pull ladder ~195s plus 6 x
