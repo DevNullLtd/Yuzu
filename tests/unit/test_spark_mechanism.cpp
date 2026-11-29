@@ -16215,6 +16215,85 @@ TEST_CASE("File spark (real mechanism): with interval 0 a renamed parent directo
     engine.stop();
 }
 
+TEST_CASE("File spark (real mechanism): with interval 0 a parent directory held pending-delete "
+          "is still faulted, by the read and not by the verification (#7877 item 48)",
+          "[spark][mechanism][windows][5719][7877]") {
+    // The manual states what interval 0 does NOT remove: the loss that the directory read itself
+    // reports. This pins it, so the sentence cannot drift into a claim about the check.
+    DeafWatchTree tree("verify_off_pending_delete");
+    Collector got;
+    SparkEngine engine;
+    auto mech = make_file_mechanism(nullptr, std::chrono::milliseconds{0});
+    ISparkMechanism* raw = mech.get();
+    REQUIRE(engine.register_mechanism(SparkType::File, std::move(mech)).has_value());
+    REQUIRE(set_file_test_controls_for_test(*raw, identity_controls(0ms)));
+    auto c = engine.register_consumer("c", got.handler());
+    REQUIRE(c.has_value());
+    const auto spec = file_spec(tree.file.string());
+    auto sub = engine.arm(*c, spec);
+    REQUIRE(sub.has_value());
+    engine.start();
+    REQUIRE(eventually(
+        [&] { return deaf_coverage(engine, *sub) == SparkCoverage::Notification; }, kDeafBound));
+    REQUIRE(engine.stats().armed_faulted == 0);
+
+    UniqueHandle holder(::CreateFileW(tree.parent.c_str(), DELETE | FILE_LIST_DIRECTORY,
+                                      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                      nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr));
+    REQUIRE(holder.valid());
+    std::error_code ec;
+    REQUIRE(std::filesystem::remove(tree.file, ec));
+    FILE_DISPOSITION_INFO di{};
+    di.DeleteFile = TRUE;
+    REQUIRE(::SetFileInformationByHandle(holder.h, FileDispositionInfo, &di, sizeof(di)) != 0);
+
+    const std::string key = spark_key(spec);
+    const bool faulted = eventually(
+        [&] { return count_kind(got, key, SparkEventKind::Faulted) >= 1; }, kDeafBound);
+    INFO("coverage while pending-delete at interval 0: " << deaf_coverage_text(engine, *sub));
+    CHECK(faulted);
+    // Not the verification: it is off, so nothing was launched.
+    CHECK(verify_counter(*raw, &FileMechanismDebugCounters::verify_launched) == 0);
+
+    holder.reset();
+    std::filesystem::create_directories(tree.parent, ec);
+    { std::ofstream(tree.file) << "recreated"; }
+    expect_fire_after_repair(*raw, engine, got, *sub, spec, tree.file);
+    engine.disarm(*sub);
+    engine.stop();
+}
+
+TEST_CASE("File spark (real mechanism): with interval 0 a deleted and recreated parent directory "
+          "is still re-armed (#7877 item 48)",
+          "[spark][mechanism][windows][5719][7877]") {
+    DeafWatchTree tree("verify_off_delete_recreate");
+    Collector got;
+    SparkEngine engine;
+    auto mech = make_file_mechanism(nullptr, std::chrono::milliseconds{0});
+    ISparkMechanism* raw = mech.get();
+    REQUIRE(engine.register_mechanism(SparkType::File, std::move(mech)).has_value());
+    REQUIRE(set_file_test_controls_for_test(*raw, identity_controls(0ms)));
+    auto c = engine.register_consumer("c", got.handler());
+    REQUIRE(c.has_value());
+    const auto spec = file_spec(tree.file.string());
+    auto sub = engine.arm(*c, spec);
+    REQUIRE(sub.has_value());
+    engine.start();
+    REQUIRE(eventually(
+        [&] { return deaf_coverage(engine, *sub) == SparkCoverage::Notification; }, kDeafBound));
+
+    std::error_code ec;
+    std::filesystem::remove(tree.file, ec);
+    std::filesystem::remove(tree.parent, ec);
+    REQUIRE_FALSE(std::filesystem::exists(tree.parent));
+    std::filesystem::create_directories(tree.parent, ec);
+    { std::ofstream(tree.file) << "recreated"; }
+    expect_fire_after_repair(*raw, engine, got, *sub, spec, tree.file);
+    CHECK(verify_counter(*raw, &FileMechanismDebugCounters::verify_launched) == 0);
+    engine.disarm(*sub);
+    engine.stop();
+}
+
 TEST_CASE("File spark (real mechanism): a parent directory replaced by a different directory "
           "at the same path faults the watch (#5719 item 5)",
           "[spark][mechanism][windows][5719]") {

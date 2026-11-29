@@ -5629,6 +5629,22 @@ if (_python3_test.found() and meson.can_run_host_binaries() and build_agent
   )
 endif
 
+# #7877 item 48 EXECUTED test: the real yuzu-agent must accept 0..86400 for
+# --spark-file-path-verify-interval / its env var, refuse -1 and 86401 from either source, treat an
+# empty env value as unset, let the command line beat the environment, report a malformed value as a
+# parser error, and log one effective-state line. The lexical test pins the source text and cannot
+# see how CLI11 reads an environment value.
+if (_python3_test.found() and meson.can_run_host_binaries() and build_agent
+    and host_machine.system() == 'linux')
+  test('file path-verification flag executed (#7877 item 48)',
+    _python3_test,
+    args: [files('test_file_verify_cli_executed.py'), yuzu_agent_exe],
+    suite: 'agent',
+    timeout: 240,
+    depends: [yuzu_agent_exe],
+  )
+endif
+
 # End-to-end fake-Meson contract. In particular, an expired/malformed flake
 # registry must fail before the real test runner could be invoked. The script
 # uses POSIX executable fakes and returns a clean platform skip on Windows.
