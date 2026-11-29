@@ -333,8 +333,8 @@ public:
 /// --spark-file-path-verify-interval SECONDS (#7877 item 48); the value reaches the
 /// factory below through this pure helper. The default does NOT change here: 5 s.
 /// Zero is OFF, with no verification of any kind: a renamed, moved or replaced watched
-/// directory stays healthy and silent, and a directory that cannot be verified is no
-/// longer faulted. A value of 1..4 is raised to the 5 s floor, a value above the ceiling
+/// directory stays healthy with no fault reported, and a directory that cannot be verified
+/// is no longer faulted. A value of 1..4 is raised to the 5 s floor, a value above the ceiling
 /// is lowered to it. A NEGATIVE value maps to the default (verification stays ON): that
 /// is defence for a direct caller of this helper, because the command-line check refuses
 /// a negative value before it can reach here. Unlike the Registry helper below, where a
