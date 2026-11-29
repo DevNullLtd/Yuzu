@@ -15,6 +15,7 @@
 #include "test_helpers.hpp"
 
 #include <array>
+#include <cerrno>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -637,10 +638,20 @@ TEST_CASE("filesystem plugin: another process's /proc exe, cwd, root and fd link
         CHECK(ls.captured.find("entry|") == std::string::npos);
     }
     // A route that spells no /proc name: a symlink elsewhere to the link. Needs openat2 (Linux 5.6,
-    // not refused by seccomp); where that is missing the plugin README names this route as open.
+    // not refused by seccomp); where that is missing the plugin README names this route as open. Skip
+    // only when the probe answers false with ENOSYS or EPERM on the very link the symlink points at, so
+    // a probe that breaks any other way still fails the row below.
+    const std::string link = proc + "/cwd";
+    errno = 0;
+    const bool crosses = yuzu::shared::local_path::crosses_procfs_magic_link(link);
+    const int probe_errno = errno;
+    if (!crosses && (probe_errno == ENOSYS || probe_errno == EPERM)) {
+        handle->descriptor()->shutdown(ctx.get());
+        SKIP("openat2 is unavailable on this host (ENOSYS or EPERM): the symlink route has no probe");
+    }
     const auto via = root.path / "via";
     std::error_code lec;
-    fs::create_symlink(proc + "/cwd", via, lec);
+    fs::create_symlink(link, via, lec);
     REQUIRE_FALSE(lec);
     const auto ls = run("list_dir", {{"path", via.string()}});
     CHECK(ls.rc != 0);

@@ -34,6 +34,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -1352,6 +1353,16 @@ TEST_CASE("ioc plugin: a /proc link is never examined, spelled or reached throug
     yuzu::agent::LocalDispatcher dispatcher;
     for (const std::string& p : {literal, dotted, via.string()}) {
         INFO(p);
+        if (p == via.string()) {
+            // The symlink route needs openat2 (Linux 5.6, not refused by seccomp). The spelled rows
+            // above have run. Skip only when the probe answers false with ENOSYS or EPERM on the very
+            // link the symlink points at, so a probe that breaks any other way still fails this row.
+            errno = 0;
+            const bool crosses = lp::crosses_procfs_magic_link(literal);
+            const int probe_errno = errno;
+            if (!crosses && (probe_errno == ENOSYS || probe_errno == EPERM))
+                SKIP("openat2 is unavailable on this host (ENOSYS or EPERM): the symlink route has no probe");
+        }
         std::vector<YuzuParam> params{{"file_hashes", want.c_str()}, {"file_paths", p.c_str()}};
         const auto r = dispatcher.run(plugin.descriptor, "check", params);
         CHECK(r.rc == 0);
