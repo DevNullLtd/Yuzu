@@ -49,9 +49,9 @@ extension list: any list is a bypass list):
      SeDebugPrivilege / SE_DEBUG_NAME (strings included), and the only PROCESS_* token is
      PROCESS_QUERY_LIMITED_INFORMATION;
   8. Windows calls: in the agent-core TU OpenProcess, GetProcessId, GetProcessTimes,
-     GetPriorityClass and GetProcessAffinityMask each appear exactly once, and OpenProcess only
+     GetPriorityClass, GetProcessAffinityMask and WaitForSingleObject each appear exactly once, and OpenProcess only
      as OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, <pid>) (the pid
-     argument holds no comma or parenthesis); in the plugin directory none of the five appears
+     argument holds no comma or parenthesis); in the plugin directory none of the six appears
      outside a string.
 """
 import pathlib
@@ -111,7 +111,7 @@ PROCESS_RIGHT = re.compile(r"\bPROCESS_\w+")
 PROCESS_RIGHT_ALLOWED = "PROCESS_QUERY_LIMITED_INFORMATION"
 # Each exactly once in the agent-core TU, never in the plugin.
 WIN_CALLS = ("OpenProcess", "GetProcessId", "GetProcessTimes", "GetPriorityClass",
-             "GetProcessAffinityMask")
+             "GetProcessAffinityMask", "WaitForSingleObject")
 OPEN_PROCESS = re.compile(r"\bOpenProcess\b")
 OPEN_PROCESS_CALL = re.compile(
     r"OpenProcess\s*\(\s*PROCESS_QUERY_LIMITED_INFORMATION\s*\|\s*SYNCHRONIZE\s*,\s*FALSE\s*,"
@@ -226,7 +226,8 @@ def self_check() -> list[str]:
     open_call = ("::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, "
                  "target);\n")
     queries = ("::GetProcessId(h);\n", "::GetProcessTimes(h, &c, &e, &k, &u);\n",
-               "::GetPriorityClass(h);\n", "::GetProcessAffinityMask(h, &p, &s);\n")
+               "::GetPriorityClass(h);\n", "::GetProcessAffinityMask(h, &p, &s);\n",
+               "::WaitForSingleObject(h, 0);\n")
     win_calls = open_call + "".join(queries)
     libproc_good = ('#include <yuzu/agent/proc_snapshot_read.hpp>\n#include <cerrno>\n'
                     '#include <libproc.h>\n#include <sys/proc_info.h>\n'
