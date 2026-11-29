@@ -3009,10 +3009,14 @@ Guardian ladder must check these.
   stages, or whose stages each stay under the 750 ms threshold, with the stop already 18 s
   late, still lets the Stop pass run, and the watchdog may cut it (the capture is lost and
   that loss has no log line; before #5604, 21.0 s and 20.11 s were reproduced for these
-  two shapes on the earlier 15 s / 4.5 s constants); the Stop pass also runs once per
-  engine, so a store that heals between `stop()` and the second `stop()` call that
-  `run()`'s exit teardown makes gets no second pass (pre-existing from #4045, pinned by a
-  test). A supervisor's own stop timeout is
+  two shapes on the earlier 15 s / 4.5 s constants); every `stop()` call runs the staging
+  sweep and a Stop pass (since #5641), which gives what an earlier call did not save another
+  chance, not a guarantee, but a pass skipped as late is skipped again by every later call; a
+  later pass is limited by the same between-tuple budget and SQLite busy budget as the first,
+  and its writes are refused once 18 s have passed since the first stop call began on a store
+  that had shown itself slow; the sweep, lock waits, logging, slow successful writes and a
+  stalled disk are not bounded, and the destructor's call is not under a watchdog. A
+  supervisor's own stop timeout is
   implicit and may be shorter than the 20 s (Docker agent services stop at 10 s, so exit code
   4 never appears there). A slow SUCCESSFUL baseline write is not a failure and is
   not counted;

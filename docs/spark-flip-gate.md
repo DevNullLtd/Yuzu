@@ -1307,7 +1307,8 @@ flip, with a red-first test each:
     stop lost waiting captures, in one of five ways: its single allowed write failed (a
     failing local KV store; error-logged and added to
     `yuzu.guardian_baseline_persist_failures`, a count that dies with the exiting process,
-    and not tried again), or its one second of wall between writes ran out before every capture was
+    and tried again only by the later stop calls of the same shutdown), or its one second of wall
+    between writes ran out before every capture was
     written (a slow store, or more than roughly 2,000 to 3,000 waiting captures on a
     healthy one; logged, not counted), or the flush was skipped because it could not
     start within 18 s of the start of that stop after that stop had shown a slow store: an
@@ -3849,10 +3850,14 @@ since they're hardening ON TOP OF an already-correct #2818 fix, not a defect in 
   unbounded by this change. A stop
   queued behind an `apply_rules` is not cut by the lowering for a Forced drain (up to two
   failures of 1 s: its 2 s wall ends it) or a hung `watch()` (pre-existing). The stage
-  evidence is still sampled. The Stop pass runs once per engine: a second `stop()` call
-  (`run()`'s exit teardown, the destructor) returns before it, so a store that heals between
-  the two calls does not get back a capture the first call skipped or failed (pre-existing
-  from #4045; pinned by a test, not changed here; tracked as #5641).
+  evidence is still sampled. Every `stop()` call runs the staging sweep and a Stop pass
+  (changed by #5641; before it only the first call did). A later call is another chance, not a
+  guarantee, for what an earlier one failed to write, did not reach before its wall ran out, or
+  could not stage. A pass skipped as late is skipped again by every later call. A later pass is
+  limited by the same between-tuple budget and SQLite busy budget as the first, and its writes
+  are refused once 18 s have passed since the first stop call began on a store that had shown
+  itself slow; the sweep, lock waits, logging, slow successful writes and a stalled disk are
+  not bounded, and the destructor's call is not under a watchdog.
   Supervisor stop timeouts are implicit and may be shorter than the 20 s grace (Docker
   agent services stop at 10 s, so exit code 4 never appears there; tracked as #5643). A remaining-deadline
   wall threaded through every stage was considered and not done.
