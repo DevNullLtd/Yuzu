@@ -166,11 +166,6 @@ operator checks with `systemctl show -p SystemCallFilter yuzu-agent` that the `~
 operator who applied the allow-list recipe (see Cost) sees an allow list with no `~` in which none of the
 three appears.
 
-**Merged-tree runs, 2026-11-29, same host and kernel.** The via-symlink test rows ran and passed (not
-skipped). With `SystemCallFilter=~openat2` answering `ENOSYS`, then `EPERM`, both rows skipped with
-no failure. The capability check reported 101 pass, 0 fail and one warning by design:
-`process_vm_writev` answers 0 when only the allow-list drop-in is applied (see Cost).
-
 **Not measured:** the `openat2` probe on another kernel, or for another account's link under the
 unit's account; the `filesystem` plugin's `read` and its other actions against another account's `/proc/<pid>` entry (the 2026-11-29 probe called `is_proc_secret_path` directly; the predicate's unit rows run as root against the test's own parent); another account's `stat`, `io`, `personality`, `wchan` and `pagemap` without the grant (no control run), and on any other host, kernel or account pair; `attr/*` other than `attr/current`, and `mountstats` on another host; a host with SELinux enforcing; systemd 239 (the oldest the unit names, itself
 untested) and any other systemd or kernel version, including a kernel without `pidfd_getfd`;
