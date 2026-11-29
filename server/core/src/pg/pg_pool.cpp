@@ -355,8 +355,8 @@ PGconn* PgPool::connect_one() {
     // The pool's own settings first, then the operator's `options` (or PGOPTIONS) text unchanged: the
     // server keeps the last value of a setting, so the operator's wins. An explicit `options` keyword
     // below overrides the DSN's own and the environment's, which is why the operator's text is carried
-    // over here. The pool's text ends in a space, so an operator value that ends in a backslash cannot
-    // swallow a separator (nothing follows it).
+    // over here. The operator's text is last and nothing follows it, so a value ending in a backslash
+    // swallows no separator; nothing trails the string either (a pooler refuses a trailing space).
     const std::string options =
         merge_pool_timeout_options(statement_timeout_ms_, lock_timeout_ms_, conninfo_options_);
     const bool options_extended = !options.empty();
