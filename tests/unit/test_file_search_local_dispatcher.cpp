@@ -604,6 +604,7 @@ TEST_CASE("file_search plugin (Windows): a version filter over a fixture reports
         require_plugin_or_skip();
         return;
     }
+    const QuietDeviceLoad quiet_load;
     yuzu::agent::StandalonePluginContext pctx("file_search", {});
     REQUIRE(plugin->descriptor->init(pctx.get()) == 0);
     yuzu::test::ScopeExit shutdown_on_exit{[&] { plugin->descriptor->shutdown(pctx.get()); }};
@@ -645,6 +646,8 @@ TEST_CASE("file_search plugin (Windows): a version filter over a fixture reports
     CHECK(found_paths(miss).empty());
     CHECK(std::ranges::none_of(miss.rows, [](const std::string& r) { return starts(r, "version|") || starts(r, "gap|"); }));
     CHECK(std::ranges::any_of(miss.rows, [](const std::string& r) { return starts(r, "coverage|complete|"); }));
+    check_quiet_coverage(hit.rows);
+    check_quiet_coverage(miss.rows);
 }
 
 TEST_CASE("file_search plugin (Windows): init pins the module, so it stays mapped after the handle that loaded it is released",
@@ -840,6 +843,7 @@ TEST_CASE("file_search plugin: a version filter over a fixture reports the heade
         require_plugin_or_skip();
         return;
     }
+    const QuietDeviceLoad quiet_load;
     yuzu::agent::StandalonePluginContext pctx("file_search", {});
     REQUIRE(plugin->descriptor->init(pctx.get()) == 0);
     yuzu::test::ScopeExit shutdown_on_exit{[&] { plugin->descriptor->shutdown(pctx.get()); }};
@@ -893,6 +897,8 @@ TEST_CASE("file_search plugin: a version filter over a fixture reports the heade
     CHECK(found_paths(miss).empty());
     CHECK(std::ranges::none_of(miss.rows, [](const std::string& r) { return starts(r, "version|") || starts(r, "gap|"); }));
     CHECK(std::ranges::any_of(miss.rows, [](const std::string& r) { return starts(r, "coverage|complete|"); }));
+    check_quiet_coverage(hit.rows);
+    check_quiet_coverage(miss.rows);
 }
 
 TEST_CASE("file_search plugin: the name rule of the OS decides whether a different spelling matches",

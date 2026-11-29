@@ -15,7 +15,8 @@
  *   5. the current volume is stalled (an abandoned worker is still blocked in it): emit it as stalled,
  *      count one gap and move on to the next volume without walking;
  *   6. otherwise run the unit's slice on a worker through the bounded runner (slice time + grace, plus the
- *      measuring window when there is a load check). The worker first checks the device's load
+ *      measuring window when there is a load check and one header read's time limit when the query carries a
+ *      filter). The worker first checks the device's load
  *      (file_search_load.hpp; one measuring window when the first reading has no rates): a busy device
  *      returns at once, before any leg code. Then it makes the unit's
  *      leg (the leg factory runs INSIDE the bound, never before it), on the first slice asks the leg what the
@@ -139,6 +140,9 @@ struct Boundaries {
     /// Makes the slice's device load reader. Called on the slice's worker; unset = no load check.
     std::function<fsr::LoadReader()> make_load_reader{};
     BoundedRunner<WorkResult> run_bounded{};
+    /// The time limit of one header read (UnitLeg::version), added to the bound of a slice whose query carries a
+    /// filter: the entry the walk is on at its deadline can still make one. Unset is zero.
+    std::chrono::milliseconds header_read_limit{};
     std::function<fsr::Clock::time_point()> now{};
     std::function<void(std::chrono::milliseconds)> sleep{};
     std::function<bool()> stop_requested{}; // optional: polled between entries; true ends the walk
@@ -454,8 +458,8 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
 } // namespace driver_detail
 
 /// Runs one slice of the search `req` over `b`. Never throws and never blocks past the slice time plus
-/// grace (plus the measuring window when there is a load check): a worker that does not return is abandoned
-/// and recorded.
+/// grace (plus the measuring window when there is a load check, and the header read limit when the query
+/// carries a filter): a worker that does not return is abandoned and recorded.
 [[nodiscard]] inline SliceResult run_slice(const Request& req, Boundaries& b) {
     using driver_detail::WorkInput;
     SliceResult out;
@@ -653,7 +657,10 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
     // The load check's measuring window runs before the slice's deadline starts: it is not taken out of the grace.
     const std::chrono::milliseconds window =
         b.make_load_reader ? b.limits.load.precheck_window : std::chrono::milliseconds{0};
-    RunOutcome<WorkResult> ran = b.run_bounded(b.limits.slice + window + kSliceGrace,
+    // Nor is the header read a filtered slice can still make after the load reading in flight at its deadline.
+    const std::chrono::milliseconds header_read =
+        req.query.has_filter() ? b.header_read_limit : std::chrono::milliseconds{0};
+    RunOutcome<WorkResult> ran = b.run_bounded(b.limits.slice + window + header_read + kSliceGrace,
                                                [work = std::move(work)]() { return driver_detail::run_unit(work); });
 
     // A slice that returned no result (refused a worker, timed out, threw) is a non-advancing attempt on

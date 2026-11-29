@@ -105,8 +105,12 @@ RunOutcome<WorkResult> run_on_worker(std::chrono::milliseconds timeout, std::fun
 
 // ---- the slice ----
 
-static_assert(3 * yuzu::agent::kDeviceLoadDeadline < kSliceGrace,
-              "two readings before a slice and one in flight at its deadline must fit inside the grace");
+// What a slice can still spend past its time and the measuring window, against what its bound adds for it. A
+// filtered slice's bound adds the header read's limit (run_live_slice sets it); an unfiltered one has neither term.
+static_assert(3 * yuzu::agent::kDeviceLoadDeadline + yuzu::agent::kBinaryVersionDeadline <
+                  kSliceGrace + yuzu::agent::kBinaryVersionDeadline,
+              "two load readings before a slice, one in flight at its deadline and the header read that can follow it "
+              "must fit inside the grace plus the header read limit a filtered slice's bound adds");
 
 // ponytail: while agent core's read is abandoned a slice still waits one measuring window; have the reader say
 // 'no reading' if that second ever matters.
@@ -124,6 +128,7 @@ SliceResult run_live_slice(const Request& req) {
     b.read_user_roots = &os_user_roots; // read by the driver on the worker, never here
     b.make_load_reader = &make_live_load_reader; // likewise made on the worker
     b.run_bounded = &run_on_worker;
+    b.header_read_limit = yuzu::agent::kBinaryVersionDeadline; // the limit both OS legs give each header read
     b.now = [] { return fsr::Clock::now(); };
     b.sleep = [](std::chrono::milliseconds d) { std::this_thread::sleep_for(d); };
     b.stop_requested = [] { return g_stop.load(std::memory_order_acquire); };

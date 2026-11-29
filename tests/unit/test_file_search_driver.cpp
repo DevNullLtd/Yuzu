@@ -1000,12 +1000,19 @@ TEST_CASE("file_search driver: a timeout abandons its worker, the volume reads s
     const std::string key0 = plan.units[0].key();
 
     rig.mode = Rig::Mode::timeout;
+    rig.b.header_read_limit = std::chrono::milliseconds{2'000}; // set, and no part of an unfiltered slice's bound
     const SliceResult t = checked_slice(make_request(kCtl), rig.b);
     CHECK(t.status == Status::failed);
     CHECK(t.reason == "timed_out");
     CHECK(t.cursor.empty());
     CHECK(t.counters.timed_out == 1);
     CHECK(rig.last_timeout == rig.b.limits.slice + kSliceGrace);
+    Rig filtered; // a filtered slice's bound adds that limit, and an unset limit adds nothing
+    static_cast<void>(checked_slice(make_filtered(kCtl, ">=1"), filtered.b));
+    CHECK(filtered.last_timeout == filtered.b.limits.slice + kSliceGrace);
+    filtered.b.header_read_limit = rig.b.header_read_limit;
+    static_cast<void>(checked_slice(make_filtered(kCtl, ">=1"), filtered.b));
+    CHECK(filtered.last_timeout == filtered.b.limits.slice + filtered.b.header_read_limit + kSliceGrace);
     CHECK(rig.state.abandoned_count() == 1);
     CHECK(rig.state.is_stalled(key0));
     CHECK_FALSE(rig.slot.load());
@@ -2695,6 +2702,7 @@ TEST_CASE("file_search driver: a busy device refuses the slice before any search
     rig.fs.add_file("/r/yuzu-fs-control-1.bin", "");
     Load load{[](int) { return load_at(100); }};
     load.attach(rig);
+    rig.b.header_read_limit = std::chrono::milliseconds{2'000};
     const SliceResult r = checked_slice(make_request(kCtl), rig.b);
     check_device_busy(r);
     CHECK(r.load.refused);
@@ -2705,6 +2713,10 @@ TEST_CASE("file_search driver: a busy device refuses the slice before any search
     CHECK_FALSE(rig.slot.load());
     // with a load check the measuring window is waited for on top of the grace, never taken out of it
     CHECK(rig.last_timeout == rig.b.limits.slice + rig.b.limits.load.precheck_window + kSliceGrace);
+    // and a filtered slice adds the header read's limit to the same sum
+    check_device_busy(checked_slice(make_filtered(kCtl, ">=1"), rig.b));
+    CHECK(rig.last_timeout ==
+          rig.b.limits.slice + rig.b.limits.load.precheck_window + rig.b.header_read_limit + kSliceGrace);
 }
 
 TEST_CASE("file_search driver: refused attempts keep the cursor and its sequence and record no stall",
@@ -2767,6 +2779,55 @@ TEST_CASE("file_search driver: a device that stays busy ends the slice early, re
         all.slices.push_back(checked_slice(make_request(kCtl, "/r", "files", all.last().cursor), rig.b));
     CHECK(found(all) == found(unpaced));
     CHECK(complete(all));
+}
+
+TEST_CASE("file_search driver: with a filter a slice the load check ends early drops no row",
+          "[file_search][file_search_driver]") {
+    // every file declares the version but one, whose header gives no verdict
+    const std::string unread = "/r/d11/yuzu-fs-control-11.bin";
+    const auto header = [unread](const std::string& p) {
+        return p == unread ? answers(bv::Outcome::unreadable) : declares({3, 1});
+    };
+    Rig reference;
+    add_control_dirs(reference);
+    reference.version_override = header;
+    const Run unpaced = search_filtered(reference, kCtl, ">=3");
+    REQUIRE(found(unpaced).size() == 19);
+
+    Rig rig;
+    add_control_dirs(rig);
+    read_often(rig);
+    rig.version_override = header;
+    bool busy = true;
+    Load load{[&busy](int n) { return load_at(busy && n > 0 ? 100 : 0); }};
+    load.attach(rig);
+    const SliceResult first = checked_slice(make_filtered(kCtl, ">=3"), rig.b);
+    CHECK(first.status == Status::ok);
+    CHECK(first.reason == "device_busy");
+    CHECK(first.load.yielded);
+    REQUIRE_FALSE(first.cursor.empty());
+    const std::size_t matches = count_rows(Run{{first}}, "match|");
+    REQUIRE(matches > 0);
+    CHECK(matches < found(unpaced).size());
+    for (std::size_t i = 0; i < first.rows.size(); ++i)
+        if (starts(first.rows[i], "match|")) { // each match keeps its extents and version rows, in order
+            REQUIRE(i + 2 < first.rows.size());
+            const std::string id = split(first.rows[i])[3];
+            CHECK(starts(first.rows[i + 1], "extents|" + id + "|"));
+            CHECK(starts(first.rows[i + 2], "version|" + id + "|"));
+        }
+    CHECK(count_rows(Run{{first}}, "extents|") == matches);
+    CHECK(count_rows(Run{{first}}, "version|") == matches);
+    CHECK(count_rows(Run{{first}}, "gap|" + unread + "|version_unreadable") == 1);
+
+    busy = false;
+    Run all{{first}};
+    while (!all.last().cursor.empty() && all.slices.size() < 50)
+        all.slices.push_back(checked_slice(make_filtered(kCtl, ">=3", "", "/r", all.last().cursor), rig.b));
+    CHECK(found(all) == found(unpaced)); // every satisfying file, once
+    CHECK(count_rows(all, "version|") == count_rows(all, "match|"));
+    CHECK(count_rows(all, "gap|") == 1);
+    CHECK_FALSE(complete(all));
 }
 
 TEST_CASE("file_search driver: a device that stays busy ends a slice still re-reading its resume path",
