@@ -2897,6 +2897,11 @@ public:
                           "Collection duration of a facet over its measured devices, by quantile "
                           "(0.5, 0.95), fleet-wide, refreshed with the catalogue rollup",
                           "gauge");
+        metrics_.describe("yuzu_software_facet_devices_at_limit",
+                          "Devices per installed-software collection facet whose enabled full or "
+                          "delta section carries lim=1 (a collection budget was reached), "
+                          "fleet-wide, refreshed with the catalogue rollup. No agent label.",
+                          "gauge");
         metrics_.describe("yuzu_software_normalization_pass_total",
                           "Software-title normalisation ticks by outcome (success/error); hourly, "
                           "or every 60 s while a backlog remains or the catalogue rollup has not "

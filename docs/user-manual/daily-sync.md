@@ -248,7 +248,7 @@ or one action does not stop that collector's daily collection. A kill switch als
 has an operating-system dimension, and only the all-OS switch is ever carried. The
 `component_inventory` plugin is the exception for actions: its plugin-wide switch,
 its `sweep` switch and the switch of each component kind are carried as extra
-`plugin.component_inventory`, `plugin.component_inventory_<kind>` lines, one per
+`plugin.component_inventory`, `plugin.component_inventory_<scan|python|node|native>` lines, one per
 switch that is set (see "How to opt out" under "Components in the daily sync"). A
 per-group switch is not carried either: a stored document holds the six collector
 switches and no component switch.
@@ -436,7 +436,7 @@ device normally holds them by its second collection (see the limit below).
 A component section that carries no rows is status-only, and the token says why. The
 status-only forms are `constrained` (`rc=<n>`, `truncated`, `malformed`, `unknown`, or the cause
 of a sweep that walked nothing such as `mount_table_unreadable`), `timeout` (`timeout`, `busy`,
-`rejected`), `not_collected` (`unsupported`, `awaiting_settings`) and `disabled` (`switched_off`).
+`rejected`), `not_collected` (`not_loaded`, `unsupported`, `awaiting_settings`) and `disabled` (`switched_off`).
 `awaiting_settings` is the first-collection hold above. A row-bearing section carries a token of
 its own, built from these words, in this order:
 
@@ -700,7 +700,7 @@ section, a `need_full` spike, a Mac's Homebrew software marked unconfirmed) are 
 "Troubleshooting" in [Installed-software inventory](inventory.md#troubleshooting). For a device
 that shows no components: check its `component_inventory` facet on
 `GET /api/v1/inventory/software/hosts/{agent_id}`. `not_collected` with `awaiting_settings` is the
-first-collection hold; `disabled` is a switch; `constrained` or `timeout` names the cause in its
+first-collection hold and with `not_loaded` the plugin is not loaded; `disabled` is a switch; `constrained` or `timeout` names the cause in its
 token; a `full` section with `=part` is a partial walk.
 
 ## Figures and the constants they come from
