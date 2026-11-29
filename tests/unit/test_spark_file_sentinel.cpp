@@ -423,10 +423,10 @@ TEST_CASE("File sentinel walker: copy_name_units refuses a name that does not fi
             CHECK(out[7] == u'#');
             // One unit short. Mutation: a truncating copy -> "abcde" would match a different
             // member's leaf; the caller treats "does not fit" as unattributable instead.
-            std::array<char16_t, 5> small{};
-            small.fill(u'#');
-            CHECK(copy_name_units(rec.name, std::span<char16_t>(small)) == kNameDoesNotFit);
-            for (const char16_t c : small)
+            std::array<char16_t, 5> tight{};
+            tight.fill(u'#');
+            CHECK(copy_name_units(rec.name, std::span<char16_t>(tight)) == kNameDoesNotFit);
+            for (const char16_t c : tight)
                 CHECK(c == u'#');
         });
     CHECK(r.end == WalkEnd::Clean);
@@ -987,7 +987,7 @@ TEST_CASE("File sentinel picks: one slot is kept for periodic checks when both c
                         CHECK(q.periodic <= p);
                         CHECK(q.sentinel + q.periodic <= room);
                         // Work-conserving: room is left idle only when nothing more is due.
-                        CHECK(q.sentinel + q.periodic == std::min(room, s + p));
+                        CHECK(q.sentinel + q.periodic == (std::min)(room, s + p));
                     }
     }
 }

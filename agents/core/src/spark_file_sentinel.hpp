@@ -20,6 +20,10 @@
  * INDEPENDENCE FROM THE PERIODIC CHECK. Nothing here reads the periodic identity check's
  * interval. The sentinel's floor is its own positive constant, so the design holds when that
  * interval is zero. A lexical test pins that this file never names that setting.
+ *
+ * WINDOWS MACROS. spark_mechanism.hpp includes this header, so it is compiled in translation
+ * units that include windows.h without NOMINMAX. Every min and max call is therefore written
+ * (std::min)(...) / (std::max)(...), the form the rest of agents/core/src uses in headers.
  */
 #pragma once
 
@@ -195,7 +199,7 @@ template <class Fn>
 }
 
 /// Returned by copy_name_units when the name has more units than the output holds.
-inline constexpr std::size_t kNameDoesNotFit = std::numeric_limits<std::size_t>::max();
+inline constexpr std::size_t kNameDoesNotFit = (std::numeric_limits<std::size_t>::max)();
 
 /// Decode a record's UTF-16LE name bytes into `out` (a 16-bit unit type: wchar_t on Windows,
 /// char16_t in the tests). Returns the number of units written, or kNameDoesNotFit with `out`
@@ -273,13 +277,13 @@ enum class DebtCause : std::uint8_t {
 /// spin). Used for every restamp: the admission seed after staging or a refused launch, and the
 /// sweep cadence after any gate outside the check lane.
 [[nodiscard]] constexpr TimePoint gate_restamp(TimePoint now, Millis d) noexcept {
-    return now + std::max(d, Millis{1});
+    return now + (std::max)(d, Millis{1});
 }
 
 namespace detail {
 /// Due time for debt that becomes owed at `now`: at once, or one floor after the last launch.
 [[nodiscard]] constexpr TimePoint floored(TimePoint anchor, TimePoint now, Millis floor) noexcept {
-    return anchor == TimePoint{} ? now : std::max(now, anchor + floor);
+    return anchor == TimePoint{} ? now : (std::max)(now, anchor + floor);
 }
 constexpr void bump(SentinelDebt& d, TimePoint now, Millis floor) noexcept {
     const bool was_owed = owed(d);
@@ -344,7 +348,7 @@ struct SameOutcome {
     SameOutcome out;
     out.stage_resync = d.resync_low != 0 && d.resync_low <= d.snap;
     out.ends_flap_run = periodic_launch || d.establish_gen == 0 || d.snap != d.establish_gen;
-    d.settled = std::max(d.settled, d.snap);
+    d.settled = (std::max)(d.settled, d.snap);
     if (d.resync_high > d.snap)
         d.resync_low = d.snap + 1;
     else
@@ -359,7 +363,7 @@ struct SameOutcome {
 /// path-lost route (which owes its own resync); the snapshot is settled because the loss and
 /// the commit that follows it cover those facts.
 constexpr void harvest_lost(SentinelDebt& d) noexcept {
-    d.settled = std::max(d.settled, d.snap);
+    d.settled = (std::max)(d.settled, d.snap);
     d.snap = 0;
 }
 
@@ -456,8 +460,8 @@ struct PickQuota {
     if (room == 0)
         return q;
     if (sentinel_due == 0 || periodic_due == 0) {
-        q.sentinel = std::min(room, sentinel_due);
-        q.periodic = std::min(room, periodic_due);
+        q.sentinel = (std::min)(room, sentinel_due);
+        q.periodic = (std::min)(room, periodic_due);
         return q;
     }
     if (room == 1) {
@@ -465,8 +469,8 @@ struct PickQuota {
         q.sentinel_turn = !sentinel_turn;
         return q;
     }
-    q.sentinel = std::min(sentinel_due, room - 1);
-    q.periodic = std::min(periodic_due, room - q.sentinel);
+    q.sentinel = (std::min)(sentinel_due, room - 1);
+    q.periodic = (std::min)(periodic_due, room - q.sentinel);
     return q;
 }
 
