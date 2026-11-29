@@ -23006,18 +23006,47 @@ TEST_CASE("Registry spark (real mechanism): a key re-created above a moved shelt
 // and the watch commits and fires. Arrival numbering: the hook is installed at the apply that
 // enables verification, so arrival 1 is the verification and arrival 2 the retry.
 // Mutation pinned: retry_fire_converted_locked copied unchanged for A3 -> no fault while parked.
+// Second pin (the c4 rig run, m7b): the grace is restarted FROM THE STAGING, not merely reset.
+// The watch is made older than the grace before the verification is enabled, so a retry that kept
+// the establishment's `accepted_at` (only `grace_counted = false`) is past its grace the moment it
+// is staged and faults within one sweep; the case then requires the watch to stay unfaulted for a
+// window that is shorter than the grace measured from the staging. Only after that window may the
+// fault arrive. The windows are generous on purpose (the CI runners share one box): the age
+// exceeds the grace by 300 ms, and the window ends 900 ms before the grace does.
+// Mutation pinned (m7b): `w.accepted_at = w.next_retry_at;` removed from
+// retry_ancestor_appeared_locked -> a fault inside the unfaulted window, in both sections.
 TEST_CASE("Registry spark (real mechanism): the re-arm staged for an appeared target starts its "
           "own grace obligation, so a hung or never-confirmed retry faults at the grace "
           "(#7877 item 33, A3)",
           "[spark][mechanism][windows][5719][7877]") {
+    // The grace in force from the apply that enables verification on, the age the watch has
+    // reached by then (older than that grace), and the window after the staging in which it must
+    // not be faulted yet (shorter than the grace, with slack for a slow poll).
+    constexpr auto kAgedGrace = 1500ms;
+    constexpr auto kAgeBeforeApply = 1800ms;
+    constexpr auto kUnfaultedWindow = 600ms;
+    static_assert(kAgeBeforeApply > kAgedGrace && kUnfaultedWindow < kAgedGrace);
+    // True when no Faulted event arrives and the engine reports no faulted watch for the window.
+    auto unfaulted_for = [](RegVerifyHarness& h, std::chrono::milliseconds window) {
+        bool steady = true;
+        const auto until = std::chrono::steady_clock::now() + window;
+        while (std::chrono::steady_clock::now() < until) {
+            if (faulted_events(h) != 0 || h.engine.stats().armed_faulted != 0)
+                steady = false;
+            std::this_thread::sleep_for(5ms);
+        }
+        return steady;
+    };
     SECTION("the retry's worker hangs") {
         RegShelterRig rig("anc_grace_park", 0);
         REQUIRE(rig.ok);
         ProbeGate gate; // before the harness
         auto ctl = [&](std::chrono::milliseconds verify, bool park) {
             auto c = strike_controls(verify);
-            if (park)
+            if (park) {
                 c.probe_hook = gate.hook_for_arrival(rig.target, 2);
+                c.health_grace = kAgedGrace; // from the apply on (the watch is older than this)
+            }
             return c;
         };
         RegVerifyHarness h({rig.target}, ctl(60s, false), nullptr, "HKCU",
@@ -23026,10 +23055,15 @@ TEST_CASE("Registry spark (real mechanism): the re-arm staged for an appeared ta
         REQUIRE(rig.rename_a() == ERROR_SUCCESS);
         REQUIRE(rig.create_target());
         const auto fired0 = h.fired(0);
+        std::this_thread::sleep_for(kAgeBeforeApply); // older than the grace the apply sets
         h.apply(ctl(20ms, true));
         // The retry is the second arrival: it parks only if the first (the verification) was
         // judged an appearance.
         REQUIRE(eventually([&] { return gate.arrival_parked_count() >= 1; }, kDeafBound));
+        // m7b: staged (and parked) just now, the grace obligation is new, so the watch is not
+        // faulted yet although the watch itself is older than the grace. With `accepted_at` not
+        // restarted the fault arrives within one sweep (20 ms).
+        CHECK(unfaulted_for(h, kUnfaultedWindow));
         REQUIRE(eventually([&] { return faulted_events(h) >= 1; }, kDeafBound));
         CHECK(first_fault_reason(h) == kRegReasonPendingGrace);
         CHECK(h.counters().verify_ancestor_appeared == 1);
@@ -23050,8 +23084,10 @@ TEST_CASE("Registry spark (real mechanism): the re-arm staged for an appeared ta
             // from 1, so the verification's own read is call 1 (odd, real), the retry's capture
             // call 2 (even, poisoned) and its confirming read call 3 (odd, real, so it disagrees
             // with the poisoned capture), and so on: every retry stays unconfirmed.
-            if (poisoned)
+            if (poisoned) {
                 c.name_hook = confirm_poison_hook(poison);
+                c.health_grace = kAgedGrace; // from the apply on (the watch is older than this)
+            }
             return c;
         };
         RegVerifyHarness h({rig.target}, ctl(60s, false), nullptr, "HKCU",
@@ -23060,8 +23096,12 @@ TEST_CASE("Registry spark (real mechanism): the re-arm staged for an appeared ta
         REQUIRE(rig.rename_a() == ERROR_SUCCESS);
         REQUIRE(rig.create_target());
         const auto fired0 = h.fired(0);
+        std::this_thread::sleep_for(kAgeBeforeApply); // older than the grace the apply sets
         h.apply(ctl(20ms, true));
         REQUIRE(eventually([&] { return h.counters().verify_ancestor_appeared >= 1; }, kDeafBound));
+        // m7b, as in the first section: the staging has just been counted, the retry never
+        // confirms, and the grace of THIS obligation has not run out.
+        CHECK(unfaulted_for(h, kUnfaultedWindow));
         REQUIRE(eventually([&] { return faulted_events(h) >= 1; }, kDeafBound));
         CHECK(first_fault_reason(h) == kRegReasonPendingGrace);
         CHECK(poison->poisoned.load() >= 1); // the retry's capture really was poisoned
@@ -23070,6 +23110,24 @@ TEST_CASE("Registry spark (real mechanism): the re-arm staged for an appeared ta
         h.engine.stop();
     }
 }
+
+namespace {
+/// The fault debt of A2 and A5f (the c4 rig run, m22b): the fault of a Lost or Repointed verdict
+/// owes the observation gap as the APPEARANCE bit, which the retry honours only if it lands on
+/// the target. A retry that lands on an ancestor (a surviving shelter, the key behind a
+/// re-pointed link, the hive root) emits NOTHING. Recording the debt as `needs_resync` (the
+/// Target-mode form) makes that retry emit a spurious Fired for a watch whose target has not
+/// appeared. Call it once the retry's commit is visible; `fired0` and `synth0` were read right
+/// after the fault, which is at least one backend retry (500 ms) before that commit. The staging
+/// count is read first: a fire is staged under the commit's lock, so it is counted before the
+/// commit can be seen, and the fenced wait then lets a staged fire arrive before the last check.
+void require_no_appearance_fire(RegVerifyHarness& h, std::size_t fired0, std::uint64_t synth0) {
+    CHECK(h.counters().synthetic_fires == synth0);
+    CHECK(eventually(
+        [&] { return h.fired(0) - fired0 >= h.counters().synthetic_fires - synth0; }, kDeafBound));
+    CHECK(h.fired(0) == fired0);
+}
+} // namespace
 
 // N9 (A2, Lost x FX): a moved shelter with a REFUSING decoy at the watched path faults at the
 // FIRST result. The shelter is renamed away, the target is re-created at its original path and
@@ -23155,13 +23213,27 @@ TEST_CASE("Registry spark (real mechanism): a moved shelter with a refused fresh
     CHECK(first_fault_reason(h) == kRegReasonMoved);
     CHECK(h.counters().verify_name_lost == 1);
     CHECK(h.counters().verify_ancestor_recommitted == 0); // a lost row never commits a refused walk
+    const auto fired0 = h.fired(0);
+    const auto synth0 = h.counters().synthetic_fires;
 
     // The retry shelters on S, constrained: counted, visible once, and the watch is healthy again.
     REQUIRE(eventually([&] { return committed_names(h, 0, rig.s); }, kDeafBound * 2));
     CHECK(eventually([&] { return recovered_events(h) >= 1; }, kDeafBound));
+    // m22b: the retry landed on the ancestor S, not on the target, so the fault's debt emits
+    // nothing (it is the appearance bit, never a resync obligation).
+    require_no_appearance_fire(h, fired0, synth0);
     CHECK(eventually([&] { return h.counters().commit_shelter_constrained >= 1; }, kDeafBound));
     CHECK(eventually([&] { return h.counters().warns_claimed_shelter_constrained >= 1; },
                      kDeafBound));
+    // m9: the retry's commit recorded that the shelter is constrained, so the verifications that
+    // follow (the same refusal at S\A each time) are a decided steady state. With the flag not
+    // recorded each of them is a strike and the third faults the watch a second time.
+    const auto walk0 = h.counters().verify_walk_constrained;
+    REQUIRE(eventually([&] { return h.counters().verify_walk_constrained >= walk0 + 3; },
+                       kDeafBound));
+    REQUIRE(decided_result_after(h));
+    CHECK(h.counters().verify_strike_faults == 0);
+    CHECK(faulted_events(h) == 1); // the one fault of the moved shelter
     h.engine.stop();
 }
 
@@ -23211,11 +23283,17 @@ TEST_CASE("Registry spark (real mechanism): a moved shelter whose fresh walk rea
     CHECK(first_fault_reason(h) == kRegReasonMoved);
     CHECK(h.counters().verify_name_lost == 1);
     CHECK(h.counters().verify_launched >= 1); // the fault is a verification's verdict
+    const auto fired_fault = h.fired(0);
+    const auto synth_fault = h.counters().synthetic_fires;
 
     // The retry's ORDINARY probe shelters at the root: no key, no name, coverage None.
     REQUIRE(eventually([&] { return recovered_events(h) >= 1; }, kDeafBound * 2));
     establish_root_sheltered(h, 1);
     CHECK(h.counters().commit_name_missing == 0); // a root shelter has no name to record (D7)
+    // m22b: the retry landed on the root, not on the target, so the debt of the fault emits
+    // nothing (the appearance bit). A top-level create by another job re-arms this watch from
+    // Ancestor to Ancestor, which owes nothing either.
+    require_no_appearance_fire(h, fired_fault, synth_fault);
     const auto launched = h.counters().verify_launched;
     REQUIRE(eventually([&] { return h.counters().verify_launched >= launched + 3; }, kDeafBound));
     CHECK(h.engine.stats().armed_faulted == 0);
@@ -23240,6 +23318,12 @@ TEST_CASE("Registry spark (real mechanism): a moved shelter whose fresh walk rea
 // unfaulted, and creating its target still fires it.
 // Mutation pinned: the converted-root retry branch deleted -> the null-key result is committed,
 // create_x never fires, and the watch faults about three verifications later.
+// Second pin (the c4 rig run, m10): that mutation alone is invisible to the final fire and fault
+// checks, because later verifications heal the null-key commit before the case looks. What it
+// cannot hide is the commit itself: an Ancestor commit whose key is not the hive root records no
+// name and is counted (commit_name_missing), while the retry's ordinary probe commits the root
+// pseudo-handle, which has no name to miss (D7). The counter only ever grows, so reading it after
+// the retry settled is not a race.
 TEST_CASE("Registry spark (real mechanism): a verification converted by a root change while it "
           "runs is re-armed, never committed with no key (#7877 item 33, D4)",
           "[spark][mechanism][windows][5719][7877]") {
@@ -23270,6 +23354,11 @@ TEST_CASE("Registry spark (real mechanism): a verification converted by a root c
     REQUIRE(eventually([&] { return h.counters().probe_launched > launched0; }, kDeafBound));
     establish_root_sheltered(h, 1);
     CHECK(h.counters().commit_capture_retry == retries0); // not a confirmation retry
+    // m10: the converted verification's null-key result was never committed. Deleting the
+    // `!r->key` branch of resolve_probe_locked commits it as an Ancestor shelter that is not the
+    // hive root (open_key null != root), which counts one commit_name_missing at that commit,
+    // before the next probe can launch, so it is already visible here.
+    CHECK(h.counters().commit_name_missing == 0);
     CHECK(faulted_events(h) == 0);
     CHECK_FALSE(gate.arrival_timed_out());
 
@@ -23277,6 +23366,56 @@ TEST_CASE("Registry spark (real mechanism): a verification converted by a root c
     REQUIRE(rig.create_x(0)); // creates `top` (a root change) and then the target below it
     CHECK(eventually([&] { return h.fired(0) > fired0; }, 2000ms)); // a deaf watch never fires
     CHECK(faulted_events(h) == 0);
+}
+
+// N9r3 (D4 C', the root outcome carries no key, and so no name is read for it): the verification
+// of a root-sheltered watch answers "the walk reached the root" BEFORE the root is assigned,
+// armed or named (probe_once). Nothing else observable tells that early return from a walk that
+// assigns the pseudo-handle and carries on: the verdict is the same (RootHeld x FAr, a forced
+// discard, because the walk reached the root, whatever the name query answered) and so is every
+// counter the other root cases read. What does differ is the work: without the early return
+// each verification arms one more notify on the shared pseudo-handle (about 90 B of kernel paged
+// pool until the next root change) and runs a canonical-name query on it that can only answer
+// STATUS_INVALID_HANDLE. The query goes through the name hook, so it is countable: the hook is
+// given a long pass-through script for the fresh side of the target, and a consumed entry is a
+// name read of a fresh key. The only reads that remain are the ordinary re-arm probes of a root
+// change by another job, each preceded by one consumed notification, so the entries consumed
+// are bounded by the notifications consumed over the same stretch (names read first, so a
+// probe launched by a later notification cannot push it over).
+// Mutation pinned (m11): the verification-only early return at the top of probe_once's walk
+// removed -> one fresh-name read per verification, far above the notifications consumed.
+// The case asserts nothing about the verdict: the verdict is unchanged by the mutation.
+TEST_CASE("Registry spark (real mechanism): the verification of a root-sheltered watch reads no "
+          "name for the root and is never a fault (#7877 item 33, D4, C')",
+          "[spark][mechanism][windows][5719][7877]") {
+    RegRootShelterRig rig("n9r3", 1);
+    ScriptedNameHook names; // before the harness
+    auto ctl = [&](std::chrono::milliseconds verify) {
+        auto c = root_shelter_controls();
+        c.path_verify_interval = verify;
+        c.name_hook = names.hook();
+        return c;
+    };
+    RegVerifyHarness h(rig.targets(), ctl(60s), nullptr, "HKCU", /*wait_healthy=*/false);
+    RootStopGuard stop_on_exit(h);
+    establish_root_sheltered(h, 1);
+    // A pass-through entry (an empty answer) is consumed and counted, and the real query then
+    // runs. Pushed after the establishment, so its own name read is not in the count.
+    names.push(rig.target(0), /*held=*/false, NameResult{}, 256);
+    const auto consumed0 = root_consumed(h);
+    const auto launched0 = h.counters().verify_launched;
+
+    h.apply(ctl(20ms));
+    REQUIRE(eventually([&] { return h.counters().verify_launched >= launched0 + 6; }, kDeafBound));
+    REQUIRE(decided_result_after(h)); // at least six verifications resolved
+    const auto name_reads = names.consumed(rig.target(0), /*held=*/false); // BEFORE the count
+    const auto notifications = root_consumed(h) - consumed0;
+    INFO("fresh-name reads " << name_reads << ", notifications consumed " << notifications);
+    CHECK(name_reads <= notifications); // m11: about one per verification, so at least six
+    CHECK(h.counters().verify_strike_faults == 0);
+    CHECK(faulted_events(h) == 0);
+    CHECK(h.counters().commit_name_missing == 0);
+    names.clear();
 }
 
 // N9c-open (D11, D12): a shelter that was ALREADY constrained at establishment is visible once
@@ -23502,9 +23641,14 @@ TEST_CASE("Registry spark (real mechanism): a link re-pointed under an Ancestor 
     CHECK(h.counters().verify_name_lost == 1);
     CHECK(h.counters().verify_ancestor_recommitted == 0);
     CHECK(committed_names(h, 0, rig.t1)); // not re-committed by the verdict itself
+    const auto fired0 = h.fired(0);
+    const auto synth0 = h.counters().synthetic_fires;
 
     REQUIRE(eventually([&] { return committed_names(h, 0, rig.t2); }, kDeafBound * 2));
     CHECK(eventually([&] { return recovered_events(h) >= 1; }, kDeafBound));
+    // m22b: T2 is an ancestor of the (still absent) path, not the target: the fault's debt is
+    // the appearance bit, so the retry emits nothing.
+    require_no_appearance_fire(h, fired0, synth0);
     h.engine.stop();
 }
 
