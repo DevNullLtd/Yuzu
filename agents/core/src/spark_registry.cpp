@@ -111,9 +111,8 @@
  *     (UP-3): jitter is deferred to a follow-up; an Ancestor-mode watch is verified since R2
  *     item 33 (while the check is enabled), so a rename of its shelter ancestor is detected at
  *     the next sample; a refused ancestor of the walk makes the shelter shallower than the path
- *     allows (the pre-existing gap, now counted, warned at most once per
- *     commit and verified as a
- *     steady state: ShelterConstrained, tracked as a follow-up issue); a root-sheltered watch
+ *     allows (the pre-existing gap, now counted, warned at most once per commit and verified
+ *     as a steady state: ShelterConstrained, tracked as a follow-up issue); a root-sheltered watch
  *     is verified by path and the hive root is never opened, closed, duplicated or armed by a
  *     verification (verification-only root outcome); the strike rule on an unreadable held
  *     name is measured only on Windows build 26100, earlier builds are not covered (on a build
@@ -2164,8 +2163,8 @@ private:
         // long-lived watch cannot walk it to a false fault. The lines item 32 and 33 add to
         // commit_locked cannot throw out of it: scalar writes plus stage_warn_locked, whose
         // staging allocation is try-guarded (a failure drops the line). commit_locked as a whole
-        // is NOT nothrow: the Emit staging below (under a pending resync debt) copies spark_key into a std::string and can throw bad_alloc.
-        // The push precedes the needs_resync clear, so the debt is kept, and the sweep pass
+        // is NOT nothrow: the Emit staging below (under a pending resync debt) copies spark_key
+        // into a std::string and can throw bad_alloc. The push precedes the needs_resync clear, so the debt is kept, and the sweep pass
         // unwinds (unwind_pass_locked); the sweeper re-stages the debt on a later pass.
         w.undecided_warned = false;
         w.unverifiable_streak = 0;

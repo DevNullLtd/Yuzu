@@ -188,9 +188,10 @@ bool write_value(HKEY key, const std::string& value_name, const std::string& val
 // RegKeyHandle then closes with RegCloseKey. Leak/double-close proof for the repeated
 // open/close churn of the reconcile loop (Gate-3 ownership).
 // Caveat: R2's rig measurement (docs/spark-legacy-delta-registry.md, Windows build 26100.2605,
-// HKCU root only) found that the open and the close of a predefined root pseudo-handle completes every notify
-// pending on it, including other watches' root registrations (for example a Spark root-held
-// watch). The effect on this guard is NOT measured (tracked as a follow-up to #7877 R2).
+// HKCU root only) found that the open and the close of a predefined root pseudo-handle
+// completes every notify pending on it, including other watches' root registrations (for
+// example a Spark root-held watch). The effect on this guard is NOT measured (tracked as a
+// follow-up to #7877 R2).
 class RegKeyHandle {
 public:
     RegKeyHandle() = default;
