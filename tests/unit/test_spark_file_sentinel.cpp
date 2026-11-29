@@ -15,7 +15,9 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -498,4 +500,534 @@ TEST_CASE("File sentinel walker: 10,000 seeded random buffers never read out of 
     CHECK(clean > 1'000);
     CHECK(malformed > 1'000);
     CHECK(yielded > 5'000);
+}
+
+// ── Reconciliation debt (L2) ─────────────────────────────────────────────────────────────────
+
+namespace {
+
+using std::chrono::milliseconds;
+
+/// A fixed synthetic origin well away from the clock's epoch; no case reads a clock.
+constexpr TimePoint kT0{std::chrono::hours(1'000)};
+constexpr milliseconds kFloor = kSentinelFloor;
+constexpr milliseconds kSeed{1'000};       // the admission seed the mechanism passes in
+constexpr milliseconds kRetryCap{300'000}; // the mechanism's backend retry cap
+
+[[nodiscard]] constexpr TimePoint at(std::int64_t ms) {
+    return kT0 + milliseconds(ms);
+}
+
+/// Stage a verify and start it, the way a pass that found a free lane slot does.
+void stage_and_launch(SentinelDebt& d, TimePoint now) {
+    stage_verify(d, now, kSeed);
+    launch_started(d, now);
+}
+
+} // namespace
+
+TEST_CASE("File sentinel debt: a debt-creating fact is owed until a decided verify covers it",
+          "[spark][mechanism][f2sentinel]") {
+    SentinelDebt d;
+    CHECK_FALSE(owed(d));
+    CHECK_FALSE(sentinel_due(d, at(0)));
+
+    SECTION(
+        "every cause but Establish is resync-worthy and is due at once when nothing ran before") {
+        for (const DebtCause c :
+             {DebtCause::Event, DebtCause::Overflow, DebtCause::Failed, DebtCause::Rearm}) {
+            SentinelDebt x;
+            note_debt(x, c, at(10), kFloor);
+            CHECK(owed(x));
+            CHECK(x.gen == 1);
+            CHECK(x.resync_low == 1);
+            CHECK(x.resync_high == 1);
+            CHECK(x.establish_gen == 0);
+            CHECK(x.due_at == at(10)); // isolated event: launched at the next pass
+            CHECK(sentinel_due(x, at(10)));
+        }
+    }
+    SECTION("a record inside the floor is due one floor after the last launch, not at once") {
+        // Mutation M4: the floor dropped from the due time -> a rename loop launches a verify
+        // per record.
+        note_debt(d, DebtCause::Event, at(0), kFloor);
+        stage_and_launch(d, at(0));
+        CHECK(harvest_same(d, kFloor, false).stage_resync);
+        CHECK_FALSE(owed(d));
+        note_debt(d, DebtCause::Event, at(1'000), kFloor);
+        CHECK(d.due_at == at(0) + kFloor);
+        CHECK_FALSE(sentinel_due(d, at(4'999)));
+        CHECK(sentinel_due(d, at(5'000)));
+    }
+    SECTION("a second fact while debt is already owed does not move the due time") {
+        note_debt(d, DebtCause::Event, at(0), kFloor);
+        const TimePoint due = d.due_at;
+        note_debt(d, DebtCause::Overflow, at(3), kFloor);
+        CHECK(d.gen == 2);
+        CHECK(d.due_at == due);
+        CHECK(d.resync_low == 1);  // the LOWEST unsettled worthy gen stays
+        CHECK(d.resync_high == 2); // the highest moves
+    }
+    SECTION("the floor is honoured whatever the periodic interval is: no input carries it") {
+        // The functions take the floor and nothing else. With the periodic check off there is
+        // no other clock in play, so "interval 0" is this same call sequence.
+        note_debt(d, DebtCause::Event, at(0), kFloor);
+        stage_and_launch(d, at(0));
+        (void)harvest_same(d, kFloor, false);
+        note_debt(d, DebtCause::Event, at(1), kFloor);
+        CHECK(d.due_at - at(0) == kFloor);
+        CHECK(kFloor.count() > 0);
+    }
+}
+
+TEST_CASE("File sentinel debt: staging stamps the due time first and snapshots the generation",
+          "[spark][mechanism][f2sentinel]") {
+    SentinelDebt d;
+    note_debt(d, DebtCause::Event, at(0), kFloor);
+    stage_verify(d, at(7), kSeed);
+    // Mutation: due_at left untouched at staging -> a staging that then fails is due again at
+    // once, a hot loop.
+    CHECK(d.due_at > at(7));
+    CHECK(d.due_at == at(7) + kSeed);
+    CHECK(d.snap == 1);
+    CHECK(owed(d)); // Mutation M6 (first half): staging settles the debt.
+    CHECK(d.settled == 0);
+
+    SECTION("a zero admission seed still moves the due time forward") {
+        SentinelDebt z;
+        note_debt(z, DebtCause::Event, at(0), kFloor);
+        stage_verify(z, at(7), milliseconds{0});
+        CHECK(z.due_at > at(7));
+    }
+    SECTION("a started launch records the floor anchor") {
+        launch_started(d, at(8));
+        CHECK(d.last_launch_at == at(8));
+    }
+}
+
+TEST_CASE("File sentinel debt: a refused or failed launch keeps the debt and backs off",
+          "[spark][mechanism][f2sentinel]") {
+    // Covers the refused launch, the failed launch, the pass that threw before the launch and
+    // the launched-but-stale publish check: one function, one rule.
+    SentinelDebt d;
+    note_debt(d, DebtCause::Event, at(0), kFloor);
+    stage_verify(d, at(0), kSeed);
+    launch_not_started(d, at(2), kSeed);
+    // Mutation M6: the debt cleared on a refused launch -> nothing is owed, so no fire follows.
+    CHECK(owed(d));
+    CHECK(d.gen == 1);
+    CHECK(d.settled == 0);
+    CHECK(d.resync_low == 1);
+    CHECK(d.resync_high == 1);
+    // Mutation M7: snap left set -> the stale snapshot would settle a record a later verify
+    // never looked at.
+    CHECK(d.snap == 0);
+    CHECK(d.due_at == at(2) + kSeed);
+    CHECK(d.due_at > at(2));
+    CHECK(d.last_launch_at == TimePoint{}); // no launch started: the floor anchor did not move
+    // The retry then launches, and its Same fires.
+    stage_and_launch(d, at(1'002));
+    CHECK(harvest_same(d, kFloor, false).stage_resync);
+    CHECK_FALSE(owed(d));
+}
+
+TEST_CASE("File sentinel debt: a Same settles what its snapshot covers and stages the resync",
+          "[spark][mechanism][f2sentinel]") {
+    SentinelDebt d;
+
+    SECTION("one record, one verify: settled, fire staged, nothing owed") {
+        note_debt(d, DebtCause::Event, at(0), kFloor);
+        stage_and_launch(d, at(0));
+        const SameOutcome o = harvest_same(d, kFloor, false);
+        // Mutation M2: a Same stages no resync.
+        CHECK(o.stage_resync);
+        CHECK(o.ends_flap_run);
+        CHECK(d.settled == 1);
+        CHECK(d.snap == 0);
+        CHECK(d.resync_low == 0);
+        CHECK(d.resync_high == 0);
+        CHECK_FALSE(owed(d));
+    }
+    SECTION("a record after staging stays owed: the trailing recheck one floor after the launch") {
+        note_debt(d, DebtCause::Event, at(0), kFloor);
+        stage_and_launch(d, at(10));
+        note_debt(d, DebtCause::Event, at(20), kFloor); // dequeued while the verify is in flight
+        const SameOutcome o = harvest_same(d, kFloor, false);
+        CHECK(o.stage_resync);
+        // Mutation M3: settled = gen at a Same -> the second record is never re-checked.
+        CHECK(d.settled == 1);
+        CHECK(owed(d));
+        // Mutation M4: the trailing recheck due at once instead of one floor after the launch.
+        CHECK(d.due_at == at(10) + kFloor);
+        CHECK_FALSE(sentinel_due(d, at(10) + kFloor - milliseconds{1}));
+        CHECK(sentinel_due(d, at(10) + kFloor));
+    }
+    SECTION("B1: two records around one harvest, the FIRST Same stages the fire") {
+        // Record 1 is covered by the snapshot; record 2 lands before the harvest. Mutation M34:
+        // the fire keyed on the HIGHEST worthy gen -> 2 <= 1 is false and nothing is staged,
+        // although the verify re-opened the path after record 1.
+        note_debt(d, DebtCause::Event, at(0), kFloor);
+        stage_and_launch(d, at(0));
+        note_debt(d, DebtCause::Event, at(30), kFloor);
+        REQUIRE(d.snap == 1);
+        REQUIRE(d.resync_high == 2);
+        const SameOutcome first = harvest_same(d, kFloor, false);
+        CHECK(first.stage_resync);
+        CHECK(d.resync_low == 2); // re-seeded to snap + 1
+        CHECK(d.resync_high == 2);
+        // The trailing verify covers record 2 and fires once more.
+        stage_and_launch(d, at(0) + kFloor);
+        const SameOutcome second = harvest_same(d, kFloor, false);
+        CHECK(second.stage_resync);
+        CHECK_FALSE(owed(d));
+        CHECK(d.resync_low == 0);
+        CHECK(d.resync_high == 0);
+    }
+    SECTION("a stream of records never defers the fire past the first covering Same") {
+        note_debt(d, DebtCause::Event, at(0), kFloor);
+        TimePoint t = at(0);
+        for (int cycle = 0; cycle < 5; ++cycle) {
+            stage_and_launch(d, t);
+            note_debt(d, DebtCause::Event, t + milliseconds{10}, kFloor); // inside the window
+            CHECK(harvest_same(d, kFloor, false).stage_resync);
+            CHECK(owed(d));
+            t += kFloor;
+        }
+    }
+    SECTION("a periodic Same with nothing in its snapshot stages nothing") {
+        // Mutation: every Same stages a resync -> the periodic check becomes a periodic fire.
+        for (int i = 0; i < 5; ++i) {
+            stage_and_launch(d, at(i * 5'000));
+            const SameOutcome o = harvest_same(d, kFloor, true);
+            CHECK_FALSE(o.stage_resync);
+            CHECK(o.ends_flap_run); // a periodic Same still proves the commit stood
+            CHECK_FALSE(owed(d));
+        }
+        CHECK(d.settled == 0);
+    }
+    SECTION("a periodic Same that follows an unsettled record settles it and stages the fire") {
+        note_debt(d, DebtCause::Event, at(0), kFloor);
+        stage_and_launch(d, at(1)); // staged by the periodic path: the same snapshot
+        const SameOutcome o = harvest_same(d, kFloor, true);
+        CHECK(o.stage_resync);
+        CHECK_FALSE(owed(d));
+    }
+    SECTION("a record dequeued after a periodic verify was staged is not settled by it") {
+        stage_and_launch(d, at(0)); // snap == 0
+        note_debt(d, DebtCause::Event, at(1), kFloor);
+        const SameOutcome o = harvest_same(d, kFloor, true);
+        CHECK_FALSE(o.stage_resync);
+        CHECK(owed(d));
+        CHECK(d.resync_low == 1);
+    }
+}
+
+TEST_CASE("File sentinel debt: the confirming verify after an in-commit arm stages no resync",
+          "[spark][mechanism][f2sentinel]") {
+    SentinelDebt d;
+
+    SECTION("Establish alone: owed, verified, no fire, and it does not end a flap run") {
+        note_establish(d, at(0), kFloor, false);
+        // Mutation M13: no Establish debt -> nothing is owed and no confirm verify launches.
+        CHECK(owed(d));
+        CHECK(d.establish_gen == 1);
+        CHECK(d.resync_low == 0);
+        CHECK(d.resync_high == 0);
+        CHECK(sentinel_due(d, at(0)));
+        stage_and_launch(d, at(0));
+        const SameOutcome o = harvest_same(d, kFloor, false);
+        // Mutation M14: Establish treated as resync-worthy -> every establishment fires.
+        CHECK_FALSE(o.stage_resync);
+        // Mutation M33: the confirm verify's Same ends a flap run -> the retry damping is
+        // defeated at every re-establishment.
+        CHECK_FALSE(o.ends_flap_run);
+        CHECK_FALSE(owed(d));
+    }
+    SECTION("a record before the commit survives it and the confirm verify's Same fires for it") {
+        note_debt(d, DebtCause::Event, at(0), kFloor);
+        note_establish(d, at(5), kFloor, false); // commit never settles
+        CHECK(d.gen == 2);
+        CHECK(d.resync_low == 1);
+        stage_and_launch(d, at(5));
+        CHECK(harvest_same(d, kFloor, false).stage_resync);
+        CHECK_FALSE(owed(d));
+    }
+    SECTION("a commit that staged its own resync covers the earlier records: no second fire") {
+        note_debt(d, DebtCause::Event, at(0), kFloor);
+        note_debt(d, DebtCause::Overflow, at(1), kFloor);
+        note_establish(d, at(5), kFloor, true);
+        CHECK(d.resync_low == 0);
+        CHECK(d.resync_high == 0);
+        CHECK(owed(d)); // the confirm verify is still owed
+        stage_and_launch(d, at(5));
+        CHECK_FALSE(harvest_same(d, kFloor, false).stage_resync);
+        CHECK_FALSE(owed(d));
+    }
+    SECTION("a record after the Establish makes the Same worthy and ends the flap run") {
+        note_establish(d, at(0), kFloor, false);
+        note_debt(d, DebtCause::Event, at(1), kFloor);
+        stage_and_launch(d, at(2));
+        const SameOutcome o = harvest_same(d, kFloor, false);
+        CHECK(o.stage_resync);
+        CHECK(o.ends_flap_run);
+    }
+    SECTION("an Establish inside the floor waits for the floor") {
+        note_establish(d, at(0), kFloor, false);
+        stage_and_launch(d, at(0));
+        (void)harvest_same(d, kFloor, false);
+        note_establish(d, at(100), kFloor, false);
+        CHECK(d.due_at == at(0) + kFloor);
+    }
+}
+
+TEST_CASE("File sentinel debt: Lost, undecided and dropped results",
+          "[spark][mechanism][f2sentinel]") {
+    SentinelDebt d;
+    note_debt(d, DebtCause::Event, at(0), kFloor);
+    stage_and_launch(d, at(0));
+
+    SECTION("Lost settles the snapshot: the loss route and the next commit take over") {
+        note_debt(d, DebtCause::Event, at(1), kFloor);
+        harvest_lost(d);
+        CHECK(d.settled == 1);
+        CHECK(d.snap == 0);
+        CHECK(owed(d)); // the later record is still owed
+    }
+    SECTION("an undecided result keeps the debt and retries one floor after the launch") {
+        harvest_undecided(d, kFloor);
+        // Mutation: an undecided result settles -> a verify that could not decide clears debt.
+        CHECK(owed(d));
+        CHECK(d.settled == 0);
+        CHECK(d.snap == 0);
+        CHECK(d.resync_low == 1);
+        CHECK(d.due_at == at(0) + kFloor);
+    }
+    SECTION("a result dropped because the watch is path-lost or ineligible keeps the debt") {
+        const TimePoint due = d.due_at;
+        harvest_dropped(d);
+        CHECK(owed(d));
+        CHECK(d.snap == 0);
+        CHECK(d.settled == 0);
+        CHECK(d.due_at == due);
+    }
+    SECTION("an Ancestor-mode commit or an unwatch settles everything: no handle to verify") {
+        note_debt(d, DebtCause::Overflow, at(2), kFloor);
+        settle_detached(d);
+        CHECK_FALSE(owed(d));
+        CHECK(d.settled == d.gen);
+        CHECK(d.resync_low == 0);
+        CHECK(d.resync_high == 0);
+    }
+}
+
+TEST_CASE("File sentinel debt: is_flap ends a flap run on a decided check or on age",
+          "[spark][mechanism][f2sentinel]") {
+    // flap = after a loss commit, not yet verified since, and the commit is younger than the cap.
+    CHECK(is_flap(true, false, at(1'000), at(0), kRetryCap));
+    CHECK_FALSE(is_flap(false, false, at(1'000), at(0), kRetryCap)); // first loss of a run
+    CHECK_FALSE(is_flap(true, true, at(1'000), at(0), kRetryCap));   // a decided check ended it
+    // Mutation M38: the age term removed -> with only confirm verifies between losses the
+    // retry ratchets to the cap for good.
+    CHECK(is_flap(true, false, at(299'999), at(0), kRetryCap));
+    CHECK_FALSE(is_flap(true, false, at(300'000), at(0), kRetryCap));
+    CHECK_FALSE(is_flap(true, false, at(900'000), at(0), kRetryCap));
+}
+
+TEST_CASE("File sentinel debt: the gate restamp never returns a time at or before now",
+          "[spark][mechanism][f2sentinel]") {
+    // Mutation M35 (pure half): a gated due item keeps its due time -> a zero wait every pass.
+    for (const std::int64_t cadence :
+         {std::int64_t{50}, std::int64_t{1}, std::int64_t{0}, std::int64_t{-5}}) {
+        const TimePoint t = gate_restamp(at(123), milliseconds{cadence});
+        CHECK(t > at(123));
+    }
+    CHECK(gate_restamp(at(0), milliseconds{50}) == at(50));
+}
+
+// ── Pull-forward of the retry for a lost directory (L3) ──────────────────────────────────────
+
+TEST_CASE("File sentinel pull: a record pulls a far retry forward, once per floor",
+          "[spark][mechanism][f2sentinel]") {
+    SentinelDebt d;
+    TimePoint next_retry = at(30'000);
+
+    // Mutation M10 (pure half): no pull -> the retry stays at 30 s.
+    REQUIRE(pull_retry(d, at(100), kFloor, next_retry));
+    CHECK(next_retry == at(100));
+    CHECK(d.last_pull_at == at(100));
+
+    SECTION("a second record before the pulled retry has run is a no-op") {
+        // Mutation M12: the pull not floor-bounded -> every record restamps the retry.
+        const TimePoint before = next_retry;
+        CHECK_FALSE(pull_retry(d, at(101), kFloor, next_retry));
+        CHECK_FALSE(pull_retry(d, at(4'000), kFloor, next_retry));
+        CHECK(next_retry == before);
+        CHECK(d.last_pull_at == at(100));
+    }
+    SECTION("after the pulled retry ran, the next pull lands one floor after the last") {
+        // The pulled retry ran and failed; the ordinary schedule set a new far retry.
+        next_retry = at(60'000);
+        // Mutation M12: the pull not floor-bounded -> a rename loop drives a retry per record.
+        REQUIRE(pull_retry(d, at(1'000), kFloor, next_retry));
+        CHECK(next_retry == at(100) + kFloor); // not at 1,000: one floor after the last pull
+        next_retry = at(60'000);
+        REQUIRE(pull_retry(d, at(5'200), kFloor, next_retry));
+        CHECK(next_retry == at(100) + 2 * kFloor);
+        // Five fast records: at most one pull lands per floor.
+        int pulls = 0;
+        TimePoint last = d.last_pull_at;
+        for (int i = 0; i < 5; ++i) {
+            next_retry = at(600'000);
+            if (pull_retry(d, at(5'300 + i), kFloor, next_retry)) {
+                CHECK(next_retry - last >= kFloor);
+                last = next_retry;
+                ++pulls;
+            }
+        }
+        CHECK(pulls == 5); // each lands a full floor after the one before
+        CHECK(d.last_pull_at == at(100) + 7 * kFloor);
+    }
+    SECTION("a pull never moves a retry later") {
+        next_retry = at(102); // the existing retry is already sooner than one floor away
+        const TimePoint before = next_retry;
+        const TimePoint pulled_before = d.last_pull_at;
+        CHECK_FALSE(pull_retry(d, at(101), kFloor, next_retry));
+        CHECK(next_retry == before);
+        CHECK(d.last_pull_at == pulled_before); // a refused pull does not consume the floor
+    }
+    SECTION("a retry that is already due is left alone") {
+        next_retry = at(50);
+        CHECK_FALSE(pull_retry(d, at(9'000), kFloor, next_retry));
+        CHECK(next_retry == at(50));
+    }
+    SECTION("the pull anchor is never reset by the debt transitions a commit runs") {
+        note_establish(d, at(200), kFloor, true);
+        settle_detached(d);
+        CHECK(d.last_pull_at == at(100));
+    }
+}
+
+// ── Lane pick order (L4) ─────────────────────────────────────────────────────────────────────
+
+TEST_CASE("File sentinel picks: sentinel-due watches order ahead of periodic ones",
+          "[spark][mechanism][f2sentinel]") {
+    const PickKey s_early{true, at(10), at(900)};
+    const PickKey s_late{true, at(20), at(100)};
+    const PickKey p_old{false, at(0), at(100)};
+    const PickKey p_new{false, at(0), at(500)};
+
+    // Mutation M30: the class not compared first -> a long-unverified periodic watch is
+    // admitted ahead of an event verify.
+    CHECK(pick_before(s_late, p_old));
+    CHECK_FALSE(pick_before(p_old, s_late));
+    // Within the sentinel class: earliest due first, whatever verified_at says.
+    CHECK(pick_before(s_early, s_late));
+    CHECK_FALSE(pick_before(s_late, s_early));
+    // Within the periodic class: least recently verified first.
+    CHECK(pick_before(p_old, p_new));
+    CHECK_FALSE(pick_before(p_new, p_old));
+    // Irreflexive: a strict order.
+    CHECK_FALSE(pick_before(s_early, s_early));
+    CHECK_FALSE(pick_before(p_old, p_old));
+}
+
+TEST_CASE("File sentinel picks: one slot is kept for periodic checks when both classes are due",
+          "[spark][mechanism][f2sentinel]") {
+    SECTION("no room, no picks") {
+        const PickQuota q = pick_quota(0, 5, 5, true);
+        CHECK(q.sentinel == 0);
+        CHECK(q.periodic == 0);
+        CHECK(q.sentinel_turn);
+    }
+    SECTION("only one class due: it takes all the room it can use") {
+        CHECK(pick_quota(4, 9, 0, true).sentinel == 4);
+        CHECK(pick_quota(4, 2, 0, true).sentinel == 2);
+        CHECK(pick_quota(4, 0, 9, true).periodic == 4);
+        CHECK(pick_quota(4, 0, 3, true).periodic == 3);
+        CHECK(pick_quota(1, 3, 0, false).sentinel == 1); // no alternation when periodic is idle
+        CHECK(pick_quota(1, 0, 3, true).periodic == 1);
+    }
+    SECTION("both due with room for two or more: room - 1 to the sentinel class") {
+        // Mutation: no reservation -> a sustained overflow fan-out starves every periodic check.
+        for (const std::size_t room : {std::size_t{2}, std::size_t{3}, std::size_t{4}}) {
+            const PickQuota q = pick_quota(room, 100, 100, true);
+            CHECK(q.sentinel == room - 1);
+            CHECK(q.periodic == 1);
+        }
+        // Fewer sentinel-due than room - 1: periodic takes the rest.
+        const PickQuota q = pick_quota(4, 1, 100, true);
+        CHECK(q.sentinel == 1);
+        CHECK(q.periodic == 3);
+        CHECK(pick_quota(4, 100, 1, true).sentinel == 3);
+    }
+    SECTION("both due with room for one: the classes alternate") {
+        // Mutation: no alternation -> with one free slot per pass one class never runs.
+        bool turn = true;
+        std::size_t sentinel = 0, periodic = 0;
+        for (int pass = 0; pass < 6; ++pass) {
+            const PickQuota q = pick_quota(1, 10, 10, turn);
+            CHECK(q.sentinel + q.periodic == 1);
+            sentinel += q.sentinel;
+            periodic += q.periodic;
+            CHECK(q.sentinel_turn != turn);
+            turn = q.sentinel_turn;
+        }
+        CHECK(sentinel == 3);
+        CHECK(periodic == 3);
+    }
+    SECTION("the quota never exceeds the room or what is due") {
+        for (std::size_t room = 0; room <= 4; ++room)
+            for (std::size_t s = 0; s <= 6; ++s)
+                for (std::size_t p = 0; p <= 6; ++p)
+                    for (const bool turn : {true, false}) {
+                        const PickQuota q = pick_quota(room, s, p, turn);
+                        CHECK(q.sentinel <= s);
+                        CHECK(q.periodic <= p);
+                        CHECK(q.sentinel + q.periodic <= room);
+                        // Work-conserving: room is left idle only when nothing more is due.
+                        CHECK(q.sentinel + q.periodic == std::min(room, s + p));
+                    }
+    }
+}
+
+// ── Admission gates (L5) ─────────────────────────────────────────────────────────────────────
+
+TEST_CASE("File sentinel gates: the retiring bound refuses new sentinel arms only at the bound",
+          "[spark][mechanism][f2sentinel]") {
+    CHECK(sentinel_arm_admitted(0));
+    CHECK(sentinel_arm_admitted(kSentinelRetiringCap - 1));
+    // Mutation: an off-by-one or a missing bound -> the retiring list grows without limit
+    // under arm and disarm churn.
+    CHECK_FALSE(sentinel_arm_admitted(kSentinelRetiringCap));
+    CHECK_FALSE(sentinel_arm_admitted(kSentinelRetiringCap + 100));
+}
+
+TEST_CASE("File sentinel gates: a re-arm job is refused while four are outstanding",
+          "[spark][mechanism][f2sentinel]") {
+    for (std::size_t n = 0; n < kSentinelArmConcurrency; ++n)
+        CHECK(rearm_admitted(n));
+    CHECK_FALSE(rearm_admitted(kSentinelArmConcurrency));
+    CHECK_FALSE(rearm_admitted(kSentinelArmConcurrency + 1));
+}
+
+TEST_CASE("File sentinel gates: shelter invalidation is capped per pass and held at half the "
+          "retiring cap",
+          "[spark][mechanism][f2sentinel]") {
+    constexpr std::size_t cap = 256; // the mechanism's retiring cap
+    CHECK(shelter_invalidation_gate(0, 0, cap) == ShelterGate::Admit);
+    CHECK(shelter_invalidation_gate(kShelterInvalidatePerPass - 1, cap / 2 - 1, cap) ==
+          ShelterGate::Admit);
+    // Mutation M21-adjacent: no per-pass cap -> one overflow invalidates every shelter under
+    // the parent in a single pass.
+    CHECK(shelter_invalidation_gate(kShelterInvalidatePerPass, 0, cap) == ShelterGate::PerPassCap);
+    // Mutation: no half-cap gate -> sentinel-driven invalidation can fill the retiring list
+    // that gates new File watches.
+    CHECK(shelter_invalidation_gate(0, cap / 2, cap) == ShelterGate::RetiringHalfFull);
+    CHECK(shelter_invalidation_gate(0, cap, cap) == ShelterGate::RetiringHalfFull);
+    // The retiring gate is reported first: it is the one that can last.
+    CHECK(shelter_invalidation_gate(kShelterInvalidatePerPass, cap / 2, cap) ==
+          ShelterGate::RetiringHalfFull);
+    // A test-sized cap of 2: one undrained read holds the gate.
+    CHECK(shelter_invalidation_gate(0, 0, 2) == ShelterGate::Admit);
+    CHECK(shelter_invalidation_gate(0, 1, 2) == ShelterGate::RetiringHalfFull);
 }
