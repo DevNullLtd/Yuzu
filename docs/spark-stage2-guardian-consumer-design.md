@@ -102,16 +102,16 @@ history:
     counter, and that liveness is partial; (g)(2) says what a failing Registry sweeper can still
     report. Owner ruling the same day: the shipped alerts satisfy the flip precondition for the
     per-mechanism alert, and the Service worker-death liveness and arm-rejection counter
-    remainders moved to follow-up issues (FOLLOWUP-SERVICE-LIVENESS, FOLLOWUP-REJECT-COUNTER).
+    remainders moved to follow-up issues (#8985, #8986).
   - 2026-11-29 - #2084 (no design change): R5.7 (g)(4)'s blocked-sink limit corrected to the
     asynchronous log hand-off (#4666 PR-2). Owner ruling (Dave, 2026-11-29): the liveness
     remainder, a dead or wedged Spark worker that is not reported, still blocks the
     `prefer_spark` flip until it is resolved or explicitly accepted (R5.7 (g)(5)). A second
     ruling: that the fleet series cannot tell an unsupported mechanism from a failed or
     runtime-degraded one does not block the flip and is tracked separately
-    (FOLLOWUP-MECHANISM-STATE). A third ruling: the untuned alert threshold, window and hold and
+    (#8987). A third ruling: the untuned alert threshold, window and hold and
     the missing Service, Linux and macOS alerts go to one ordinary, non-blocking follow-up issue
-    (FOLLOWUP-ALERT-TUNING).
+    (#8988).
 ---
 
 # Spark Stage 2 — Guardian as the first SparkEngine consumer
@@ -1882,7 +1882,7 @@ consumer of `inert` needs and two further recorded limits.
    `yuzu.spark_mechs`. The fleet series STILL cannot tell a boot-time inert from a runtime one even
    after #4685: `boot_inert` is agent-local only (Guardian's own in-process capability filter),
    never serialised onto the wire or into the heartbeat - this fix does not give fleet telemetry a
-   way to distinguish startup refusal from runtime degradation (FOLLOWUP-MECHANISM-STATE; see the
+   way to distinguish startup refusal from runtime degradation (#8987; see the
    #2084 status note under Inert-mechanism distinguishability). A per-OS, per-mechanism alert is
    an F14 precondition: it needs a `for:` hold of at least two heartbeats so a self-clearing
    episode does not fire it, a paging alert wants at least 10 minutes, tuned on fleet data, and it
@@ -1893,7 +1893,7 @@ consumer of `inert` needs and two further recorded limits.
    requirement above: they are severity warning, not paging; their threshold and hold are not
    tuned on fleet data; and they cover neither Service nor another operating system. Owner
    ruling (Dave, 2026-11-29): the untuned threshold, window and hold and the missing Service,
-   Linux and macOS alerts are tracked in one ordinary follow-up issue (FOLLOWUP-ALERT-TUNING),
+   Linux and macOS alerts are tracked in one ordinary follow-up issue (#8988),
    which does not block the flip. Their
    limits are in `docs/user-manual/guaranteed-state.md` ("Diagnosing an inert File worker or
    Registry sweeper (Windows)"). Issue #2084 also asked for the comparison to apply only while
@@ -1907,7 +1907,7 @@ consumer of `inert` needs and two further recorded limits.
    succeeded for the File alert, and the Registry alert reached pending only (what it covered is
    in the runbook section named above). The ruling covers this alert precondition only.
    **Owner ruling (Dave, 2026-11-29):** the liveness remainder of #2084, a dead or wedged Spark
-   worker that is not reported (FOLLOWUP-SERVICE-LIVENESS), still blocks the `prefer_spark` flip:
+   worker that is not reported (#8985), still blocks the `prefer_spark` flip:
    it must be resolved or explicitly accepted before the flip.
 
 **R5.7 as implemented (rung 9c PR-6 item 2, 2026-09-19)**: the re-measurement this section
@@ -2690,16 +2690,16 @@ distinguishes them; **owned by rung 1** (observe-only), not left open. (sre F3.)
 > **Status (#2084).** `mech_unsupported_total` shipped in F7 as a live gauge of rules
 > currently classified unsupported (`yuzu_fleet_spark_unsupported`), not as a counter of arm
 > rejections, so #2084's requirement for a counter at the arm-rejection path is NOT met; that
-> remainder moved to a follow-up issue (FOLLOWUP-REJECT-COUNTER). The
+> remainder moved to a follow-up issue (#8986). The
 > `yuzu_fleet_spark_armed_faulted` gauge ships; its alert is still commented out. Liveness is
 > partial: Service worker death is not reported through `inert`; that remainder moved to a
-> follow-up issue (FOLLOWUP-SERVICE-LIVENESS). A File worker wedged inside a callback also
+> follow-up issue (#8985). A File worker wedged inside a callback also
 > still reads healthy (`spark_file.cpp`). Owner ruling (Dave, 2026-11-29): this liveness remainder, a
 > dead or wedged Spark worker that is not reported, still blocks the `prefer_spark` flip and
 > must be resolved or explicitly accepted before it. The fleet series also cannot tell an
 > unsupported mechanism from one that failed to register, failed at start or is degraded at
 > runtime: all are left off `yuzu.spark_mechs`. Owner ruling (Dave, 2026-11-29): that gap does
-> NOT block the flip and is tracked as its own issue (FOLLOWUP-MECHANISM-STATE). For the File
+> NOT block the flip and is tracked as its own issue (#8987). For the File
 > and Registry fleet alerts see R5.7 (g)(5).
 
 ### Not-running distinguishability (rung 1)
@@ -2908,7 +2908,7 @@ Each rung is an independently-governed PR on `dev`, run through the full
    watcher that dies after arming) and `mech_unsupported_total{os,mechanism}` — both need
    arming to carry signal. Current status is in the #2084 note under §Inert-mechanism
    distinguishability: the Service worker-death liveness remainder and the arm-rejection counter
-   moved to follow-up issues (FOLLOWUP-SERVICE-LIVENESS, FOLLOWUP-REJECT-COUNTER). The alert group is enabled at rung 2 (#2083), and NOT by
+   moved to follow-up issues (#8985, #8986). The alert group is enabled at rung 2 (#2083), and NOT by
    "counter-typing the fleet sums" — see §Fleet metrics for why that does not work.
 2. **Guardian detection consumer** — the queued consumer + arm-per-rule (with the
    `spark_key→rule` index, refcounted shared watchers, and the re-arm/initial-eval

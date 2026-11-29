@@ -4372,7 +4372,7 @@ at engine level. That run is a flip-gate line, not a merge gate for #3972.
     that precondition. The ruling covers that alert precondition only. The alerts are not tuned
     on fleet data and cover neither Service nor another operating system. Owner ruling (Dave,
     2026-11-29): the liveness remainder of #2084, a dead or wedged Spark worker that is not
-    reported (FOLLOWUP-SERVICE-LIVENESS), still blocks the flip; it must be resolved or
+    reported (#8985), still blocks the flip; it must be resolved or
     explicitly accepted before the flip.
     An alert on the query above also wants the `for:` hold `docs/user-manual/metrics.md` gives
     for the mechanism series (at least two heartbeats, 60 s at the default 30 s heartbeat; a
@@ -4857,7 +4857,7 @@ not re-reconciled on recovery) is now SATISFIED - fixed and merged via PR #5021
 per-mechanism fleet alert tracked in #2084 was a precondition as well: it has shipped for Windows
 File and Registry and, by owner ruling (Dave, 2026-11-28), satisfies that alert precondition only
 (terms in the section 5 #4685 entry). Owner ruling (Dave, 2026-11-29): the liveness remainder of
-#2084, a dead or wedged Spark worker that is not reported (FOLLOWUP-SERVICE-LIVENESS), remains a
+#2084, a dead or wedged Spark worker that is not reported (#8985), remains a
 precondition for the flip: resolved or explicitly accepted before it. The shipped alert
 is an episode detector, not a stuck-state detector
 (its `for:` hold means it normally does not see an episode shorter than the hold, and short
