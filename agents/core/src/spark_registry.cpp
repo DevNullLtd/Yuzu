@@ -2136,7 +2136,8 @@ private:
         // code in the process (the legacy guard does this); a pending HKU root notify also
         // signalled on a hive load (12 of 12; a user logon is expected to load one, inferred).
         // For HKLM and HKCR this was not measured: it is inferred that they drain rarely, so
-        // the registration may live until process exit. The cost is bounded per arm or retire cycle, not capped in aggregate. A verification never opens,
+        // the registration may live until process exit. The cost is bounded per arm or retire
+        // cycle, not capped in aggregate. A verification never opens,
         // arms or closes the root handle itself, but a RootHeld x FA re-commit found by a
         // verification also retires a root registration (ancestor_verdict answers Recommit and
         // resolve_ancestor_verify_locked calls this function), as do policy pushes, retries and
