@@ -66,12 +66,13 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "read: do not retry or alert on them; permission_denied only when the kernel refuses the "
          "open; for sched, a supplied start_time that no longer matches is refused as pid_reused "
          "(the other five facets are answered before any read and never check it) and a process "
-         "that exits during the read as torn_read; the read has a 5 second deadline: no answer "
-         "reads deadline_exceeded, while that call is still blocked the next dispatch reads "
-         "abandoned_call_pending instead of starting another, and a dispatch that overlaps "
-         "another's healthy read reads call_in_progress (each is one unavailable status row and "
-         "no other row); the token's boot part is 00000000 and the rest is the process creation "
-         "time, so two processes with one pid and one 100 ns creation time are not told apart"},
+         "that exits during the read as torn_read; the read has a 5 second deadline: an "
+         "unanswered call reads deadline_exceeded, while that call is still blocked the next "
+         "dispatch reads abandoned_call_pending instead of starting another, and a dispatch that "
+         "overlaps another's healthy read reads call_in_progress (each is one unavailable status "
+         "row and no other row); the token's boot part is 00000000 and the rest is the process "
+         "creation time, so two processes with one pid and one 100 ns creation time are not told "
+         "apart"},
     },
 };
 

@@ -52,7 +52,9 @@ extension list: any list is a bypass list):
      GetPriorityClass, GetProcessAffinityMask and WaitForSingleObject each appear exactly once, and OpenProcess only
      as OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, <pid>) (the pid
      argument holds no comma or parenthesis); in the plugin directory none of the six appears
-     outside a string.
+     outside a string. In the agent-core TU every call of an uppercase-initial name (the Win32
+     spelling, with or without ::) is one of the six, GetLastError or the ProcSnapshot type, so
+     a seventh Win32 call fails here whatever its name (<windows.h> declares nearly all of it).
 """
 import pathlib
 import re
@@ -112,6 +114,11 @@ PROCESS_RIGHT_ALLOWED = "PROCESS_QUERY_LIMITED_INFORMATION"
 # Each exactly once in the agent-core TU, never in the plugin.
 WIN_CALLS = ("OpenProcess", "GetProcessId", "GetProcessTimes", "GetPriorityClass",
              "GetProcessAffinityMask", "WaitForSingleObject")
+# Every uppercase-initial name in call position in the agent-core TU (Win32 names carry no prefix,
+# so unlike PROC_ALLOWED this cannot key on one): the six, GetLastError, and the ProcSnapshot type
+# of the std::function binding.
+UPPER_CALL = re.compile(r"\b([A-Z]\w*)\s*\(")
+UPPER_CALL_ALLOWED = {*WIN_CALLS, "GetLastError", "ProcSnapshot"}
 OPEN_PROCESS = re.compile(r"\bOpenProcess\b")
 OPEN_PROCESS_CALL = re.compile(
     r"OpenProcess\s*\(\s*PROCESS_QUERY_LIMITED_INFORMATION\s*\|\s*SYNCHRONIZE\s*,\s*FALSE\s*,"
@@ -170,6 +177,10 @@ def findings(name: str, src: str) -> list[str]:
         if not OPEN_PROCESS_CALL.match(ident, m.start()):
             out.append(f"{name}: OpenProcess is not called as OpenProcess("
                        "PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid)")
+    if name == LIBPROC_TU:
+        for m in UPPER_CALL.finditer(ident):
+            if m.group(1) not in UPPER_CALL_ALLOWED:
+                out.append(f"{name}: calls {m.group(1)}, outside the Win32 call allow-list")
     if name in TU_INCLUDES:
         for m in INCLUDE.finditer(code):
             if m.group(1) not in TU_INCLUDES[name]:
@@ -251,6 +262,8 @@ def self_check() -> list[str]:
                              "PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE | WRITE_DAC"),
         libproc_good.replace("FALSE, target)", "FALSE, pid_of(x))"),
         libproc_good + "auto f = &OpenProcess;\n",
+        libproc_good + '::CreateFileW(L"x", 0, 0, nullptr);\n',
+        libproc_good + 'ReadFile(h, b, n, &r, nullptr);\n',
     ]
     for call in (open_call, *queries):
         core_bad.append(libproc_good.replace(call, ""))
