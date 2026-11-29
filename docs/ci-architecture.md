@@ -5141,9 +5141,9 @@ one file is one PG-instance event, not a test bug.
 ## Agent unit-test shards (#5073)
 
 The agent suite's single `agent unit tests` entry (one serial Catch2 process,
-240 s budget) is three entries over the same `yuzu_agent_tests` binary:
-`agent unit tests shard A`, `shard B`, `shard C`, each `suite: ['agent',
-'agent-shard']`, one positional tag spec, a per-shard `timeout:` (A and B 240 s;
+240 s budget) is four entries over the same `yuzu_agent_tests` binary:
+`agent unit tests shard A`, `shard B`, `shard C`, `shard D`, each `suite: ['agent',
+'agent-shard']`, one positional tag spec, a per-shard `timeout:` (A, B and D 240 s;
 C 480 s, raised from the old single entry's 240 s by #7135 as a deliberate,
 temporary exception to the 50% budget rule in `docs/testing/unit-test-conventions.md`,
 to come back down with the split tracked as #7177). #7135 measured shard C at
@@ -5157,13 +5157,22 @@ also take
 `--allow-running-no-tests`. That flag is what stops the zero-match shard C from
 failing when `meson test --suite agent --test-args '[tag]'` appends a second
 positional spec. It does not make that a targeted run: Catch2 binds the extra
-spec to the LAST comma-separated OR term only, so it is exact only for shard C,
-it widens shards A and B, and a mistyped tag is no longer loud. Run the binary
+spec to the LAST comma-separated OR term only, so it is exact only for the
+comma-free shards C and D, it widens shards A and B, and a mistyped tag is no longer loud. Run the binary
 directly for a targeted run (`build-*/tests/yuzu_agent_tests '[tag]'`, see
 `docs/build-guide.md` "Direct binary invocation"). Repro (2026-10-01, Linux
 `build-linux/tests/yuzu_agent_tests`, `<shard spec> '[nonexistent_zzz]'
 --list-tests --allow-running-no-tests`): shard A lists 319 cases, B 437, C 0 (B's count changed in
-the 2026-10-04 re-balance; A's did not).
+the 2026-10-04 re-balance; A's did not; D did not exist yet).
+Shard D (#8852) is the dedicated `[7877]` shard: the Spark Registry verification cases
+(#7877 items 31 to 33: rename-plus-recreate, the undecided-check strike gate and the
+walk-level cases), 81 of them at the R2 c4 rig run, mostly Windows-only but compiled on every
+platform, so D is non-empty on Linux and macOS and the checker's `matched ZERO cases` guard
+holds there. They took 91 s of case time on the Windows rig, 38% of D's 240 s, against 189 s
+for shard A with them in (140 s standalone before R2's cases; 80% of A's limit, past
+`flake-retry.py`'s 192 s mark in one of five standalone samples). With `[7877]` out, A is
+about 98 s over 987 cases. All figures are one rig, standalone or 3-wide, author-reported, not a CI
+run; the CI figure is the #8852 acceptance criterion and is not yet measured.
 Every CI leg selects the shards by `--suite agent` (ci.yml Linux step and Windows step,
 nightly.yml windows-asan) or runs `meson test` unfiltered (macOS, nightly and
 sanitizer legs); none selects the old entry name. `agent tsan-heavy checkpoints`
@@ -5173,7 +5182,9 @@ walks the host's real Program Files twice (one walk per action, 45 s each at mos
 
 Partition rule and measured balance live in the comment above the entries in
 `tests/meson.build`: a case runs in the lowest-numbered shard holding any of its
-tags, shard C is the AND-NOT complement so new tests land there, and every
+tags (except shard D, which is carved first: every other shard carries `~[7877]`, so
+a `[7877]` case runs in D whatever other tags it has), shard C is the AND-NOT
+complement so new tests land there, and every
 inclusion term ends `~[.]~[tsan-heavy]~[flaky-4086]` because an inclusion term
 does not drop hidden cases by itself. `'agent shard partition invariant'`
 (`suite: ['agent', 'agent-checks']`, defined outside `if build_server`) runs
