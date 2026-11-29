@@ -64,10 +64,19 @@ broken copy. The extracted gate is small and runs whole in every leg. The
 `prometheus-rules` job (the "Prometheus alert rules" check) then runs
 `--verify-slices DIR --slices N` over the legs' reports, and that is what turns
 N partial runs back into evidence about the whole suite: every leg reported,
-the legs' cases add up to every case in the file exactly, and at least one leg's
-canary reddened. A leg on its own proves only its slice, which is why `--slice`
-refuses to run without `--report`. A run without `--slice` (meson, a developer)
-behaves exactly as before.
+the legs' cases together cover every case in the file, and at least one leg's
+canary reddened. A leg on its own proves only its slice - its check can be
+green while its canary stayed green, because the cases that catch the mutation
+may sit in another slice - so ONLY the aggregate "Prometheus alert rules" check
+is evidence about the suite: never make the per-slice checks required on their
+own. That is also why `--slice` refuses to run without `--report`. The
+aggregate's log line, kept for the repo's log retention, is the retained
+record; the leg reports are short-lived artifacts that only feed it. A file
+the shard planner refuses fails every leg at once rather than running whole. A
+run without `--slice` (meson, a developer) behaves exactly as before. To
+reproduce one red leg locally:
+`YUZU_TEST_ENABLE_PROMTOOL_DOCKER=1 python3 tests/prometheus/run_promtool_tests.py
+--slice I/4 --report /tmp/slice.json`.
 
 `--selftest` exercises the pure logic - version parsing, docker argv
 construction, the vacuity verdict, the test-file sharding and slicing and the
@@ -175,6 +184,14 @@ def gh_error(msg: str) -> None:
         print(f"::error::{msg}", flush=True)
 
 
+def gh_warning(msg: str) -> None:
+    """A warning annotation when running in GitHub Actions; a plain line otherwise."""
+    if os.environ.get("GITHUB_ACTIONS"):
+        print(f"::warning::{msg}", flush=True)
+    else:
+        print(f"warning: {msg}", flush=True)
+
+
 def run(argv: list[str], timeout: int = 300, quiet: bool = False) -> tuple[int, str]:
     """Run promtool, echo its output, and return `(rc, combined output)`.
 
@@ -201,9 +218,20 @@ def run(argv: list[str], timeout: int = 300, quiet: bool = False) -> tuple[int, 
     # against the per-call limit was invisible, so a shard creeping toward it
     # looked identical to a healthy one until it finally timed out. One line,
     # written in ONE write() call, so parallel shards do not interleave mid-line.
-    sys.stdout.write(f"elapsed {time.monotonic() - started:.1f}s of {timeout}s limit "
+    elapsed = time.monotonic() - started
+    sys.stdout.write(f"elapsed {elapsed:.1f}s of {timeout}s limit "
                      f"(rc {proc.returncode}): {argv[-1]}\n")
     sys.stdout.flush()
+    # THE RE-TUNE SIGNAL. Past half its limit a call is one slow runner away
+    # from timing out - the state the single job sat in, unannounced, before
+    # #7191 and again before the slice split. A warning annotation surfaces it
+    # on the run's summary without anyone reading four leg logs. When it
+    # appears on `test rules` calls, raise the CI slice count (docs-lint.yml's
+    # matrix AND PROMTOOL_SLICES) rather than the limit.
+    if elapsed > timeout / 2:
+        gh_warning(f"promtool call took {elapsed:.0f}s of its {timeout}s limit "
+                   f"(over half): {argv[-1]}. If this is a `test rules` call in CI, "
+                   f"the slice count needs raising before it starts timing out.")
     out = proc.stdout + proc.stderr
     if out and not quiet:
         print(out, end="" if out.endswith("\n") else "\n", flush=True)
@@ -403,9 +431,13 @@ def cut_slice(text: str, part: tuple[int, int]) -> tuple[str | None, list[int] |
     0-based indices I-1, I-1+N, I-1+2N... (`plan_shards` checks each cut against
     exactly that `seq.value[k::n]` selection). Returns `(None, None, reason)`
     when the file cannot be cut into N slices - the planner refused it, or it has
-    fewer than N cases - and the caller then runs the WHOLE file in this leg.
-    Running more than a slice is never wrong, only slower; the report then
-    claims every case, so the verifier still sees full coverage.
+    fewer than N cases - and the caller then runs the WHOLE file in this leg; the
+    report then claims every case, so the verifier still sees full coverage.
+    That whole-file path is only usable for a SMALL file: the 572-case suite
+    run unsplit in one process far exceeds the per-call limit. So a CI leg
+    whose file the planner refuses fails at once (`slice_refusal`, called from
+    `main`) instead of timing out in every leg with the reason buried above;
+    the whole-file path remains for a file with fewer cases than slices.
 
     PURE, so `run_test_rules` (what the leg runs) and `write_slice_report` (what
     the leg claims it ran) compute the same answer from the same bytes.
@@ -419,6 +451,34 @@ def cut_slice(text: str, part: tuple[int, int]) -> tuple[str | None, list[int] |
     import yaml  # plan_shards succeeded, so PyYAML is present and the text loads
     total = len(yaml.safe_load(text)["tests"])
     return slices[i - 1], list(range(i - 1, total, n)), ""
+
+
+def slice_refusal(part: tuple[int, int], tests_rel: str | None = None) -> str | None:
+    """The FAIL message for a CI slice whose test file the shard planner will
+    not cut at all, else None. A file with fewer cases than slices is NOT a
+    refusal (each leg runs all of it, which is cheap for a file that small).
+
+    Why fail rather than fall back: run unsplit, the whole suite times out in
+    every leg, and the reason the planner gave scrolls past above four
+    identical timeout failures. The planner refuses only what it cannot cut
+    byte-for-byte (an anchor or alias, a repeated key, a merge key, a
+    flow-style `tests:` - see `plan_shards`); restructure the file, or run it
+    without `--slice` to see promtool's own verdict on it.
+    """
+    rel = TESTS if tests_rel is None else tests_rel
+    try:
+        with open(REPO_ROOT / rel, encoding="utf-8", newline="") as fh:
+            text = fh.read()
+    except (OSError, ValueError) as ex:
+        return f"FAIL: --slice {part[0]}/{part[1]}: cannot read {rel} ({ex})"
+    slices, why = plan_shards(text, part[1])
+    if slices is None:
+        return (f"FAIL: --slice {part[0]}/{part[1]}: {rel} cannot be cut into "
+                f"slices: {why}. Running it whole would exceed the per-call limit in "
+                f"every leg. Restructure the file, or run "
+                f"tests/prometheus/run_promtool_tests.py without --slice to see "
+                f"promtool's verdict on it.")
+    return None
 
 
 def run_test_rules(promtool_argv: list[str], tests_argv: str, tests_host: Path, *,
@@ -991,8 +1051,9 @@ def gate(promtool_argv: list[str], rules: str, tests: str, *,
             f"This is not a pass.\n{canary_out.strip()[:500]}"
         )
     if canary_rc == 0 and part is not None:
-        print(f"canary: slice {part[0]} of {part[1]} stayed green against the broken "
-              f"rules; the verifier requires some slice to redden", flush=True)
+        print(f"canary: slice {part[0]} of {part[1]} did not catch the mutation (normal "
+              f"when the cases that catch it sit in another slice); the aggregate "
+              f"check requires that some slice did", flush=True)
         return GateResult(0, canary_reddened=False)
     if canary_rc == 0:
         sys.exit(
@@ -1054,16 +1115,26 @@ def verify_slice_reports(reports: list, slices: int, total: int, sha: str) -> li
     come from the VERIFIER's side - the workflow's slice count and this
     checkout's own case count - never from the reports, so a missing leg cannot
     shrink the expectation to match itself. It requires: exactly `slices`
-    well-formed reports for THIS test file and commit, one per slice number
-    1..slices; every report counting `total` cases; the covered case indices
-    together equal to 0..total-1 (an overlap is allowed - a leg that could not
-    cut the file ran all of it); and at least one canary that reddened.
+    well-formed reports for THIS test file, one per slice number 1..slices,
+    with every count and index a real JSON integer; every report counting
+    `total` cases; the covered case indices together equal to 0..total-1 (an
+    overlap is allowed - a leg whose file had fewer cases than slices ran all
+    of it); and at least one canary that reddened. Each report must also name
+    commit `sha` - but only when `sha` is non-empty: GitHub Actions always sets
+    GITHUB_SHA, while a local run has none and `verify_main` says the commit
+    went unchecked.
     """
     problems = []
     if slices < 2:
         return [f"--slices must be at least 2, got {slices}"]
     if total < 1:
         return [f"{TESTS} has no cases to cover"]
+
+    def exact_int(x) -> bool:
+        # JSON gives ints, floats and booleans; only a real int is a count or
+        # an index here (`True == 1` and `1.0 == 1` both compare equal).
+        return type(x) is int
+
     seen: dict[int, int] = {}
     union: set[int] = set()
     reddened = False
@@ -1073,29 +1144,34 @@ def verify_slice_reports(reports: list, slices: int, total: int, sha: str) -> li
             problems.append(f"{where} is not a slice report with exactly the keys "
                             f"{sorted(_SLICE_REPORT_KEYS)}")
             continue
-        if isinstance(rep["slice"], int) and not isinstance(rep["slice"], bool):
-            where = f"slice {rep['slice']}'s report"
-        if rep["format"] != SLICE_REPORT_FORMAT:
+        s = rep["slice"]
+        if exact_int(s):
+            where = f"slice {s}'s report"
+        if not exact_int(rep["format"]) or rep["format"] != SLICE_REPORT_FORMAT:
             problems.append(f"{where} has format {rep['format']!r}, "
                             f"want {SLICE_REPORT_FORMAT}")
         if rep["tests_file"] != TESTS:
             problems.append(f"{where} covers {rep['tests_file']!r}, not {TESTS}")
-        if rep["of"] != slices or isinstance(rep["of"], bool):
-            problems.append(f"{where} ran as one of {rep['of']!r} slices, but the "
+        if not exact_int(rep["of"]):
+            problems.append(f"{where} has a non-integer slice count {rep['of']!r}")
+        elif rep["of"] != slices:
+            problems.append(f"{where} ran as one of {rep['of']} slices, but the "
                             f"verifier expects {slices}: the matrix and --slices disagree")
-        s = rep["slice"]
-        if not isinstance(s, int) or isinstance(s, bool) or not 1 <= s <= slices:
-            problems.append(f"{where} has slice number {s!r}, outside 1..{slices}")
+        if not exact_int(s):
+            problems.append(f"{where} has a non-integer slice number {s!r}")
+        elif not 1 <= s <= slices:
+            problems.append(f"{where} has slice number {s}, outside 1..{slices}")
         else:
             seen[s] = seen.get(s, 0) + 1
-        if rep["cases_total"] != total or isinstance(rep["cases_total"], bool):
-            problems.append(f"{where} counted {rep['cases_total']!r} cases, but this "
+        if not exact_int(rep["cases_total"]):
+            problems.append(f"{where} has a non-integer case count {rep['cases_total']!r}")
+        elif rep["cases_total"] != total:
+            problems.append(f"{where} counted {rep['cases_total']} cases, but this "
                             f"checkout of {TESTS} has {total}")
         cov = rep["covered"]
-        if (not isinstance(cov, list)
-                or not all(isinstance(c, int) and not isinstance(c, bool)
-                           and 0 <= c < total for c in cov)
-                or len(set(cov)) != len(cov) or not cov):
+        if (not isinstance(cov, list) or not cov
+                or not all(exact_int(c) and 0 <= c < total for c in cov)
+                or len(set(cov)) != len(cov)):
             problems.append(f"{where} has a malformed `covered` list (it must be "
                             f"distinct case indices in 0..{total - 1}, at least one)")
         else:
@@ -1111,8 +1187,9 @@ def verify_slice_reports(reports: list, slices: int, total: int, sha: str) -> li
         problems.append(f"more than one report for slice(s) {dupes}")
     missing = sorted(set(range(1, slices + 1)) - set(seen))
     if missing:
-        problems.append(f"no report for slice(s) {missing} - those cases were never "
-                        f"run, or the matrix lists fewer legs than --slices")
+        problems.append(f"no usable report for slice(s) {missing}: that leg did not "
+                        f"pass, its report is missing or malformed (see above), or the "
+                        f"matrix lists fewer legs than --slices")
     if len(reports) != slices:
         problems.append(f"got {len(reports)} report(s), want exactly {slices}")
     gap = sorted(set(range(total)) - union)
@@ -1547,13 +1624,16 @@ def sharding_selftest(failures: list[str]) -> None:
         TEST_SHARDS, run = saved_shards, saved_run
 
 
-# Fake promtool for `slice_gate_selftest`. `check rules` reports two rules. `test
-# rules` reads the rules file its test file's `rule_files[0]` names (relative to
-# the test file, as promtool resolves it) and fails every case named POS* when
-# that file holds the canary's MUTATED text - so the suite reddens against the
-# broken copy only through the cases that test the mutated rule.
+# Fake promtool for `slice_gate_selftest` and `run_gates_selftest`. `check rules`
+# reports two rules. `test rules` reads the rules file its test file's
+# `rule_files[0]` names (relative to the test file, as promtool resolves it) and
+# fails every case named POS* when that file holds one of MARKS (by default the
+# text MUTATED) - so the suite reddens against the broken copy only through the
+# cases that test the mutated rule. With LOG set it also records, one file per
+# call, which rules file it read, whether it was mutated and the case names it
+# was handed, so a test can see exactly which cases each run covered.
 _FAKE_GATE_PROMTOOL = r"""
-import pathlib, sys
+import json, pathlib, sys, uuid
 import yaml
 args = sys.argv[1:]
 p = pathlib.Path(args[-1])
@@ -1561,8 +1641,13 @@ if args[:2] == ["check", "rules"]:
     print("  SUCCESS: 2 rules found"); sys.exit(0)
 doc = yaml.safe_load(p.read_text(encoding="utf-8"))
 rules = (p.parent / doc["rule_files"][0]).read_text(encoding="utf-8")
-bad = [c["name"] for c in doc["tests"]
-       if "MUTATED" in rules and str(c["name"]).startswith("POS")]
+mutated = any(m in rules for m in globals().get("MARKS", ["MUTATED"]))
+names = [str(c["name"]) for c in doc["tests"]]
+if globals().get("LOG"):
+    with open(LOG + "." + uuid.uuid4().hex + ".rec", "w") as fh:
+        json.dump({"rules": doc["rule_files"][0], "mutated": mutated,
+                   "names": names}, fh)
+bad = [n for n in names if mutated and n.startswith("POS")]
 if bad:
     print("  FAILED: " + ", ".join(bad)); sys.exit(1)
 print("  SUCCESS")
@@ -1630,10 +1715,221 @@ def slice_gate_selftest(failures: list[str]) -> None:
                 got = run_gate((i, 3))
                 if got != GateResult(0, canary_reddened=False):
                     failures.append(f"sliced gate {i}/3 with no reddening case: got {got!r}")
-            if [p.name for p in REPO_ROOT.iterdir() if p.name.startswith(".promtool-")]:
+            if [p.name for p in REPO_ROOT.rglob(".promtool-*")]:
                 failures.append("the sliced gate left canary or shard files behind")
     finally:
         REPO_ROOT, TEST_SHARDS = saved_root, saved_shards
+
+
+def run_gates_selftest(failures: list[str]) -> None:
+    """The whole CI leg path over a throwaway tree standing in for the repo:
+    `run_gates` (both gates, the shipped one sliced, the extracted one not),
+    `write_slice_report`, `verify_main`, and `main`'s stale-report delete and
+    fail-fast on a file the planner refuses. The fake promtool logs every call,
+    so the report's `covered` claim is checked against the cases the leg's
+    real (unmutated) shipped run was actually handed, and the extracted gate
+    is checked to have run every one of its cases in every leg. Uses the REAL
+    canary anchors, because `run_gates` passes the module's own. Skipped
+    without PyYAML."""
+    global REPO_ROOT, TEST_SHARDS, RULES, TESTS, EXTRACTED_RULES, EXTRACTED_TESTS
+    global native_promtool
+    try:
+        import yaml  # noqa: F401 - the fake promtool child needs it
+    except ImportError:
+        print("note: run_gates selftest skipped (PyYAML unavailable)", flush=True)
+        return
+    saved = (REPO_ROOT, TEST_SHARDS, RULES, TESTS, EXTRACTED_RULES, EXTRACTED_TESTS,
+             native_promtool)
+    saved_env = {k: os.environ.get(k) for k in ("GITHUB_SHA", DOCKER_OPT_IN,
+                                                "GITHUB_STEP_SUMMARY")}
+
+    def fail(msg: str) -> None:
+        failures.append("run_gates: " + msg)
+
+    def case_block(names):
+        return "".join(f"- name: {n}\n  alert_rule_test:\n  - eval_time: 1m\n"
+                       f"    alertname: A\n" for n in names)
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="yuzu_test_promtool_rungates_") as td:
+            root = Path(td)
+            REPO_ROOT, TEST_SHARDS = root, 2
+            RULES, TESTS = "r/rules.yml", "t/x.test.yml"
+            EXTRACTED_RULES, EXTRACTED_TESTS = "e/rules.yml", "t/e.test.yml"
+            for d in ("r", "e", "t", "logs", "reports"):
+                (root / d).mkdir()
+            (root / RULES).write_text("groups: []\n# a\n" + CANARY_FROM.lstrip("\n")
+                                      + "# b\n", encoding="utf-8")
+            (root / EXTRACTED_RULES).write_text(
+                "groups: []\n# " + EXTRACTED_CANARY_FROM + "\n", encoding="utf-8")
+            shipped = ["c0", "c1", "c2", "c3", "POS4", "c5", "c6"]
+            extracted = ["e0", "POSe1", "e2"]
+            (root / TESTS).write_text("rule_files: [../r/rules.yml]\ntests:\n"
+                                      + case_block(shipped), encoding="utf-8")
+            (root / EXTRACTED_TESTS).write_text("rule_files: [../e/rules.yml]\ntests:\n"
+                                                + case_block(extracted), encoding="utf-8")
+            log = root / "logs" / "call"
+            argv = [sys.executable, "-c",
+                    f"LOG={str(log)!r}\nMARKS={[CANARY_TO.strip(), EXTRACTED_CANARY_TO]!r}\n"
+                    + _FAKE_GATE_PROMTOOL]
+            os.environ["GITHUB_SHA"] = "feedface"
+            os.environ.pop("GITHUB_STEP_SUMMARY", None)
+
+            def calls():
+                recs = [json.loads(q.read_text()) for q in sorted(log.parent.glob("*.rec"))]
+                for q in log.parent.glob("*.rec"):
+                    q.unlink()
+                return recs
+
+            def seen(recs, rules, mutated):
+                return sorted(n for r in recs if r["rules"] == rules
+                              and r["mutated"] == mutated for n in r["names"])
+
+            # POS4 is at index 4 -> slice 2 of 3 (indices 1, 4).
+            for i in (1, 2, 3):
+                report = root / "reports" / f"slice-{i}.json"
+                with contextlib.redirect_stdout(io.StringIO()):
+                    rc = run_gates(argv, lambda rel, base=None: str((base or REPO_ROOT) / rel),
+                                   lambda base: argv, part=(i, 3), report=report)
+                recs = calls()
+                if rc != 0 or not report.exists():
+                    fail(f"slice {i}/3: rc {rc}, report written: {report.exists()}")
+                    continue
+                rep = json.loads(report.read_text())
+                ran = seen(recs, "../r/rules.yml", False)
+                if ran != sorted(shipped[i - 1::3]):
+                    fail(f"slice {i}/3's shipped run was handed {ran!r}, want "
+                         f"{sorted(shipped[i - 1::3])!r}")
+                if [shipped[c] for c in rep["covered"]] != shipped[i - 1::3]:
+                    fail(f"slice {i}/3's report claims {rep['covered']!r}, not what it ran")
+                for mut in (False, True):
+                    if seen(recs, "../e/rules.yml", mut) != sorted(extracted):
+                        fail(f"slice {i}/3 did not run the WHOLE extracted file "
+                             f"(mutated={mut}): {seen(recs, '../e/rules.yml', mut)!r}")
+                want = {"format": SLICE_REPORT_FORMAT, "tests_file": TESTS, "slice": i,
+                        "of": 3, "cases_total": 7, "canary_reddened": i == 2,
+                        "sha": "feedface"}
+                got = {k: v for k, v in rep.items() if k != "covered"}
+                if got != want:
+                    fail(f"slice {i}/3's report is {got!r}, want {want!r}")
+            summary = root / "summary.md"
+            os.environ["GITHUB_STEP_SUMMARY"] = str(summary)
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = verify_main(root / "reports", 3)
+            if rc != 0 or "covered all 7 cases" not in summary.read_text():
+                fail(f"verify_main over the three real reports: rc {rc}")
+            (root / "reports" / "slice-3.json").unlink()
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = verify_main(root / "reports", 3)
+            if rc != 1:
+                fail(f"verify_main with slice 3's report gone: rc {rc}, want 1")
+            # `main`: the stale report goes BEFORE anything else runs. With no
+            # promtool and the opt-in unset it then SKIPs, so the deletion is
+            # the only thing it did.
+            native_promtool = lambda: None  # noqa: E731
+            os.environ.pop(DOCKER_OPT_IN, None)
+            stale = root / "reports" / "slice-1.json"
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = main(["--slice", "1/3", "--report", str(stale)])
+            if rc != SKIP or stale.exists():
+                fail(f"main left a stale report in place (rc {rc}, exists {stale.exists()})")
+            # A test file the planner refuses fails a slice at once, naming why.
+            (root / TESTS).write_text("rule_files: [../r/rules.yml]\ntests:\n"
+                                      "- name: &a x\n- name: *a\n- name: z\n",
+                                      encoding="utf-8")
+            msg = slice_refusal((1, 3))
+            if not msg or "anchor" not in msg:
+                fail(f"slice_refusal on an anchored file: {msg!r}")
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    main(["--slice", "1/3", "--report", str(stale)])
+                fail("main ran a slice of a file the planner refuses")
+            except SystemExit as ex:
+                if "cannot be cut" not in str(ex.code):
+                    fail(f"main's refusal message: {ex.code!r}")
+            # Fewer cases than slices is NOT a refusal: each leg runs it all.
+            (root / TESTS).write_text("rule_files: [../r/rules.yml]\ntests:\n"
+                                      + case_block(["POS0", "c1"]), encoding="utf-8")
+            if slice_refusal((1, 3)) is not None:
+                fail("slice_refusal refused a file with fewer cases than slices")
+            calls()
+            report = root / "reports" / "small.json"
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = run_gates(argv, lambda rel, base=None: str((base or REPO_ROOT) / rel),
+                               lambda base: argv, part=(3, 3), report=report)
+            ran = seen(calls(), "../r/rules.yml", False)
+            claim = json.loads(report.read_text())["covered"] if report.exists() else None
+            if rc != 0 or ran != ["POS0", "c1"] or claim != [0, 1]:
+                fail(f"a 2-case file under slice 3/3: rc {rc}, ran {ran!r}, "
+                     f"claimed {claim!r}; want it to run and claim BOTH cases")
+            if list(root.rglob(".promtool-*")):
+                fail("run_gates left canary or shard files behind")
+    finally:
+        (REPO_ROOT, TEST_SHARDS, RULES, TESTS, EXTRACTED_RULES, EXTRACTED_TESTS,
+         native_promtool) = saved
+        for k, v in saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+def check_workflow_matrix(text: str) -> list[str]:
+    """Problems with docs-lint.yml's Prometheus slice wiring (the text of the
+    file): the matrix list must be exactly 1..PROMTOOL_SLICES and the aggregate
+    must need exactly the slice and sweep jobs. Needs PyYAML."""
+    import yaml
+    try:
+        jobs = yaml.safe_load(text)["jobs"]
+        legs = jobs["prometheus-rules-slice"]["strategy"]["matrix"]["slice"]
+        want = int(jobs["prometheus-rules"]["env"]["PROMTOOL_SLICES"])
+        needs = set(jobs["prometheus-rules"]["needs"])
+    except (KeyError, TypeError, ValueError, yaml.YAMLError) as ex:
+        return [f"docs-lint.yml: cannot read the Prometheus slice jobs ({ex!r})"]
+    problems = []
+    if legs != list(range(1, want + 1)):
+        problems.append(f"docs-lint.yml: prometheus-rules-slice's matrix {legs!r} is "
+                        f"not 1..{want} (PROMTOOL_SLICES); change both together")
+    if needs != {"prometheus-rules-slice", "prometheus-rules-sweep"}:
+        problems.append(f"docs-lint.yml: prometheus-rules needs {sorted(needs)!r}")
+    return problems
+
+
+def workflow_matrix_selftest(failures: list[str]) -> None:
+    """docs-lint.yml's slice matrix and the aggregator's PROMTOOL_SLICES must
+    agree. The aggregate check catches a mismatch at run time, but it is not a
+    required check; this runs in the meson `docs` suite, so a drift fails
+    before merge, as the repo's other shard splits do (the pg/agent shard
+    partition invariant, the gateway EUnit MesonAndCiAgree test). Skipped
+    without PyYAML or when the workflow file is absent."""
+    try:
+        import yaml  # noqa: F401 - check_workflow_matrix needs it
+    except ImportError:
+        print("note: workflow matrix selftest skipped (PyYAML unavailable)", flush=True)
+        return
+    path = REPO_ROOT / ".github" / "workflows" / "docs-lint.yml"
+    if not path.exists():
+        print(f"note: {path} absent; workflow matrix selftest skipped", flush=True)
+        return
+    failures.extend(check_workflow_matrix(path.read_text(encoding="utf-8")))
+    # And the checker itself, against wiring with known answers.
+    good = ("jobs:\n  prometheus-rules-slice:\n    strategy:\n      matrix:\n"
+            "        slice: [1, 2, 3]\n  prometheus-rules:\n"
+            "    needs: [prometheus-rules-slice, prometheus-rules-sweep]\n"
+            "    env:\n      PROMTOOL_SLICES: \"3\"\n")
+    if check_workflow_matrix(good):
+        failures.append(f"check_workflow_matrix rejected good wiring: "
+                        f"{check_workflow_matrix(good)!r}")
+    for label, text in (("a dropped leg", good.replace("[1, 2, 3]", "[1, 2]")),
+                        ("a duplicated leg", good.replace("[1, 2, 3]", "[1, 2, 2]")),
+                        ("an extra leg", good.replace("[1, 2, 3]", "[1, 2, 3, 4]")),
+                        ("a different count", good.replace('"3"', '"4"')),
+                        ("the sweep not needed",
+                         good.replace(", prometheus-rules-sweep", "")),
+                        ("no slice job", good.replace("prometheus-rules-slice:",
+                                                      "renamed:"))):
+        if not check_workflow_matrix(text):
+            failures.append(f"check_workflow_matrix accepted {label}")
 
 
 def slice_verify_selftest(failures: list[str]) -> None:
@@ -1654,7 +1950,12 @@ def slice_verify_selftest(failures: list[str]) -> None:
     for argv in (["--slice", "1/4"], ["--report", "x"], ["--verify-slices", "d"],
                  ["--slices", "4"], ["--slice", "9/4", "--report", "x"],
                  ["--verify-slices", "d", "--slices", "4", "--slice", "1/4",
-                  "--report", "x"], ["--selftest", "--slices", "4"]):
+                  "--report", "x"],
+                 # Each of these is otherwise well-paired, so only the
+                 # --selftest exclusivity rule can refuse it.
+                 ["--selftest", "--slice", "1/4", "--report", "x"],
+                 ["--selftest", "--verify-slices", "d", "--slices", "4"],
+                 ["--unknown"]):
         with contextlib.redirect_stderr(io.StringIO()):
             try:
                 parse_args(argv)
@@ -1684,7 +1985,7 @@ def slice_verify_selftest(failures: list[str]) -> None:
             failures.append(f"verify_slice_reports({label}) = {got!r}, want a "
                             f"problem mentioning {want!r}")
 
-    bad("a missing leg", reports()[:2], "no report for slice(s) [3]")
+    bad("a missing leg", reports()[:2], "no usable report for slice(s) [3]")
     reps = reports()
     reps[2] = dict(reps[0])
     bad("a duplicated leg", reps, "more than one report")
@@ -1707,7 +2008,27 @@ def slice_verify_selftest(failures: list[str]) -> None:
     bad("a missing key", reps, "exactly the keys")
     reps = reports()
     reps[0]["slice"] = True
-    bad("a boolean slice number", reps, "outside 1..3")
+    bad("a boolean slice number", reps, "non-integer slice number")
+    reps = reports()
+    reps[0]["slice"] = 9
+    bad("a slice number out of range", reps, "outside 1..3")
+    # Exact JSON integers only: a float or boolean compares equal to an int
+    # in Python (1.0 == 1, True == 1), so each count and index is type-checked.
+    for key, value, want in (("slice", 1.0, "non-integer slice number"),
+                             ("of", 3.0, "non-integer slice count"),
+                             ("of", True, "non-integer slice count"),
+                             ("cases_total", 10.0, "non-integer case count"),
+                             ("cases_total", True, "non-integer case count"),
+                             ("format", 1.0, "format"),
+                             ("format", True, "format"),
+                             ("covered", "0,3,6,9", "malformed"),
+                             ("covered", 5, "malformed"),
+                             ("covered", None, "malformed"),
+                             ("covered", [True, 3, 6, 9], "malformed"),
+                             ("covered", [0.0, 3, 6, 9], "malformed")):
+        reps = reports()
+        reps[0][key] = value
+        bad(f"{key}={value!r}", reps, want)
     reps = reports()
     reps[0]["covered"] = []
     bad("an empty covered list", reps, "malformed")
@@ -1923,6 +2244,8 @@ def selftest() -> int:
 
     sharding_selftest(failures)
     slice_gate_selftest(failures)
+    run_gates_selftest(failures)
+    workflow_matrix_selftest(failures)
     slice_verify_selftest(failures)
 
     for f in failures:
@@ -1946,7 +2269,11 @@ def run_gates(argv: list[str], path_of, canary_argv_for, *,
         return lambda root: (canary_argv_for(root), path_of(tests_rel, root),
                              path_of(rules_rel, root))
 
+    # rules_rel/tests_rel passed explicitly, not left to gate()'s defaults:
+    # those are bound once at definition, so they would not follow the module
+    # values (the same in production; run_gates_selftest relies on the difference).
     shipped = gate(argv, path_of(RULES), path_of(TESTS),
+                   rules_rel=RULES, tests_rel=TESTS,
                    canary_for=canary_for(TESTS, RULES), part=part)
     if shipped.rc:
         return shipped.rc
@@ -1969,16 +2296,32 @@ def verify_main(directory: Path, slices: int) -> int:
     """`--verify-slices DIR --slices N`: no promtool, no docker. Exit 0 only when
     the legs' reports add up to the whole suite (`verify_slice_reports`)."""
     total = inspect_test_file(TESTS, strict=True).cases
+    sha = os.environ.get("GITHUB_SHA", "")
+    if not sha:
+        # Locally nothing pins the reports to a commit, so yesterday's reports
+        # for a since-edited file with the same case count would pass.
+        print("note: GITHUB_SHA is unset, so the reports' commit is NOT checked; "
+              "verify only reports produced from this checkout", flush=True)
     reports, problems = load_slice_reports(directory)
-    problems += verify_slice_reports(reports, slices, total,
-                                     os.environ.get("GITHUB_SHA", ""))
+    problems += verify_slice_reports(reports, slices, total, sha)
     for p in problems:
         print(f"FAIL: {p}", flush=True)
         gh_error(p)
     if problems:
         return 1
-    print(f"slices: {slices} legs covered all {total} cases of {TESTS} and at least "
-          f"one canary reddened", flush=True)
+    verdict = (f"slices: {slices} legs covered all {total} cases of {TESTS}"
+               f"{' at ' + sha[:12] if sha else ''} and at least one canary reddened")
+    print(verdict, flush=True)
+    # THE RETAINED EVIDENCE is this line in the job log (kept for the repo's
+    # log retention, 90 days), not the leg reports, which are artifacts kept
+    # only long enough for a re-run. Also put it on the run's summary page.
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary:
+        try:
+            with open(summary, "a", encoding="utf-8") as fh:
+                fh.write(f"Prometheus alert rules: {verdict}\n")
+        except OSError as ex:
+            print(f"note: could not write the step summary ({ex})", flush=True)
     return 0
 
 
@@ -2024,6 +2367,10 @@ def main(argv: list[str]) -> int:
     if args.report is not None:
         # A stale report from an earlier run must never stand in for this one.
         args.report.unlink(missing_ok=True)
+    if part is not None:
+        refusal = slice_refusal(part)
+        if refusal:
+            sys.exit(refusal)
 
     opted_in = bool(os.environ.get(DOCKER_OPT_IN))
 

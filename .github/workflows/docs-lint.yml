@@ -8,8 +8,9 @@ name: Docs Lint
 # check and got wedged forever on a status that never arrived (the
 # path-filtered-required-check trap). The changelog jobs are fast and
 # dependency-light — no build, no vcpkg, no caches — so running them
-# unconditionally is cheap. Three jobs are the exception, and each is a separate
-# job for the same reason: an outage must red only the check named for it, never
+# unconditionally is cheap. Three job groups are the exception (the Prometheus
+# jobs, `definition-descriptions`, `cbom-schema`), each separate for the same
+# reason: an outage must red only the check named for it, never
 # the dependency-free changelog jobs. The Prometheus jobs (`prometheus-rules`
 # and the slice and sweep jobs it aggregates) reach TWO registries: a
 # digest-pinned Prometheus image from Docker Hub and a hash-pinned PyYAML from
@@ -740,11 +741,11 @@ jobs:
   # the parse gate; `test rules` is the behaviour gate, and it is the one that
   # would have caught it.
   #
-  # THEIR OWN JOBS, deliberately. They pull a container — the only Docker Hub
-  # dependency in THIS workflow (other workflows have their own: pre-release.yml
-  # runs distro images; since the slice split it is pulled once per slice leg
-  # and once by the sweep job, five anonymous pulls per run instead of one) —
-  # so a registry outage or an anonymous-pull rate limit
+  # THEIR OWN JOBS, deliberately. They pull a container, the only Docker Hub
+  # dependency in THIS workflow. Since the slice split it is pulled once per
+  # slice leg and once by the sweep job: five anonymous pulls per run instead
+  # of one. (Other workflows have their own Docker dependencies; pre-release.yml
+  # runs distro images.) So a registry outage or an anonymous-pull rate limit
   # fails THESE checks, under names that say what actually broke, instead of
   # failing a required check called "CHANGELOG order" on a PR that never touched
   # an alert rule. (A workflow-level `paths:` filter would be the wrong fix: a
@@ -774,13 +775,23 @@ jobs:
   # out on about 7% of runs in late November 2026, with the suite at 572 cases
   # (213 on 2026-10-25). Each leg now runs every 4th case (`--slice I/N`),
   # still as four local shards, so a shard handles about 36 cases instead of
-  # 143. This follows the docs-lint shards above (split for run time, joined by
+  # 143. Cases differ widely in cost (a few simulate 25-48 hours) and the cut
+  # is by case position, not cost: the costliest of the 16 shards holds about
+  # 13% of the evaluation work against 29% before, so the slowest call drops
+  # by roughly 2.2x, not 4x. A call past half its limit raises a warning
+  # annotation; when `test rules` calls start raising it, add slices. This
+  # follows the docs-lint shards above (split for run time, joined by
   # an aggregator) with one difference that needs the verifier: the legs split
   # ONE test file, so no single leg sees the whole suite, and a leg that never
   # ran would otherwise leave a green aggregate. `--verify-slices` requires a
   # report from every slice 1..N for this commit, the slices' cases to cover
   # every case in the file, and at least one leg's canary to have reddened
-  # (see run_promtool_tests.py's module docstring).
+  # (see run_promtool_tests.py's module docstring). A leg's own check can be
+  # green while its canary stayed green (the cases that catch the mutation may
+  # sit in another slice), so ONLY the aggregate "Prometheus alert rules" check
+  # is evidence about the suite: never make the per-slice checks required on
+  # their own. Its verdict line in the job log (and the run summary) is the
+  # retained record; the leg reports are short-lived artifacts that feed it.
   #
   # THE SLICE COUNT LIVES IN TWO PLACES ON PURPOSE, and the verifier checks
   # they agree: the matrix list below (each leg passes `strategy.job-total` as
@@ -840,14 +851,20 @@ jobs:
             --slice "$SLICE" --report "$RUNNER_TEMP/promtool-slice/slice.json"
 
       # Written only when both gates passed, so an uploaded report means a green
-      # leg. `overwrite` lets "re-run failed jobs" replace a leg's report.
+      # leg. A failed leg uploads nothing, and on "re-run failed jobs" the
+      # aggregator downloads the latest artifact of each name, so the passing
+      # legs' earlier reports are reused; `overwrite` covers "re-run all jobs".
+      # 7 days, not the minimum: a "re-run failed jobs" after the passing legs'
+      # reports expire fails the aggregate (their slices read as unreported) -
+      # use "re-run all jobs" then. The artifacts are not the retained evidence;
+      # the aggregator's verdict line in its log is.
       - name: Upload the slice report
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: promtool-slice-${{ matrix.slice }}
           path: ${{ runner.temp }}/promtool-slice/slice.json
           if-no-files-found: error
-          retention-days: 3
+          retention-days: 7
           overwrite: true
 
   # #2854 rung B: the coverage-manifest gate, its own job since the slice split
@@ -910,8 +927,15 @@ jobs:
           if set(needs) != want:
               sys.exit(f"expected needs {sorted(want)}, got {sorted(needs)}")
           bad = {k: v["result"] for k, v in needs.items() if v["result"] != "success"}
+          where = {"prometheus-rules-slice": "at least one of the checks named "
+                   "\"Prometheus alert rules (slice N of M)\" did not pass; open "
+                   "those checks to see which",
+                   "prometheus-rules-sweep": "see the \"Prometheus alert coverage "
+                   "manifest\" check"}
           for k, r in sorted(bad.items()):
-              print(f"::error::{k} finished {r}")
+              print(f"::error::{k} finished {r}: {where[k]}. \"cancelled\" can "
+                    f"mean a leg hit its timeout-minutes; \"Re-run failed jobs\" "
+                    f"re-runs only the legs that failed")
           sys.exit(1 if bad else 0)
           '
 
@@ -934,9 +958,12 @@ jobs:
           path: ${{ runner.temp }}/promtool-slices
           merge-multiple: false
 
-      # Each artifact downloads into its own promtool-slice-<n>/ directory as
-      # slice.json; gather them flat under distinct names for the verifier,
-      # which refuses anything in its directory that is not a report.
+      # With more than one artifact matched (always, once the needs check has
+      # passed: N >= 2), each downloads into its own promtool-slice-<n>/
+      # directory as slice.json. Gather them flat under distinct names for the
+      # verifier, which refuses anything in its directory that is not a report.
+      # A directory without slice.json is skipped, so the verifier names that
+      # slice as unreported instead of the step dying on a `cp` error.
       - name: Verify the slices covered the whole suite
         run: |
           set -euo pipefail
@@ -944,7 +971,7 @@ jobs:
           dst="$RUNNER_TEMP/promtool-slice-reports"
           mkdir -p "$dst"
           for d in "$src"/promtool-slice-*/; do
-            [ -d "$d" ] || continue
+            [ -f "$d/slice.json" ] || continue
             n="$(basename "$d")"
             cp "$d/slice.json" "$dst/$n.json"
           done
