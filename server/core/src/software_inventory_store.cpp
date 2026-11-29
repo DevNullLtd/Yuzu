@@ -4004,6 +4004,20 @@ SoftwareInventoryStore::query_hosts(const SoftwareHostQuery& q) {
         sql += " AND agent_id = ANY($" + std::to_string(++p) + "::text[])";
         params.push_back(pg::to_text_array(ids));
     }
+    if (q.component_incomplete) {
+        // No component_inventory row reads `current` (a missing row, a status-only or partial
+        // section, a disabled collector), or, with a kind, the current row marks that kind.
+        sql += " AND NOT EXISTS (SELECT 1 FROM software_inventory_store.software_facet_state fs "
+               "WHERE fs.agent_id = inventory_state.agent_id AND fs.facet = '" +
+               std::string(kComponentInventoryFacet) + "' AND (" + std::string(kRowStatusCaseSql) +
+               ") = 'current'";
+        if (!q.component_kind.empty()) {
+            sql += " AND position(',' || $" + std::to_string(++p) +
+                   "::text || '=' in ',' || fs.token) = 0";
+            params.push_back(q.component_kind);
+        }
+        sql += ")";
+    }
     sql += " ORDER BY agent_id LIMIT $" + std::to_string(++p) + "::bigint";
     params.push_back(std::to_string(limit));
     if (q.skip > 0) {

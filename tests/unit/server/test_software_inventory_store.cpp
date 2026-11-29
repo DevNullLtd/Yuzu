@@ -8019,6 +8019,108 @@ TEST_CASE("query_components: the status filter, rollup and totals read a partial
     CHECK(live->devices_unconfirmed == 1);
 }
 
+TEST_CASE("query_hosts: component_incomplete lists the devices without a current component "
+          "section, per kind, scoped and paged",
+          "[pg][software_inventory][lookup]") {
+    SWINV_SHARED(store, pool);
+    namespace swl = yuzu::server::software_list;
+    // Ten devices that all report installed software; E has no component row at all.
+    struct Dev {
+        const char* id;
+        const char* status; // "" = no component facet row
+        bool enabled;
+        const char* token;
+    };
+    const std::vector<Dev> devs{
+        {"A", "full", true, ""},
+        {"B", "delta", true, "native=part"},
+        {"C", "full", true, "cut=rows"},
+        {"D", "constrained", true, ""},
+        {"E", "", true, ""},
+        {"F", "full", false, ""},
+        {"G", "full", true, "python=na,node=na"},
+        {"H", "full", true, "native=off"},
+        {"I", "not_collected", true, ""},
+        {"J", "not_collected", true, "awaiting_settings"}};
+    for (const auto& d : devs) {
+        REQUIRE(sql_ok(pool,
+                       "INSERT INTO software_inventory_store.inventory_state (agent_id, source, "
+                       "content_hash, first_seen, last_seen) VALUES ($1, 'installed_software', "
+                       "'h', 1, 1)",
+                       {d.id}));
+        if (*d.status != '\0')
+            put_facet_token(pool, d.id, "component_inventory", d.status, d.enabled, d.token);
+    }
+    // A device that never reported installed software is on no list, filter or not.
+    put_facet_token(pool, "K", "component_inventory", "constrained", true, "");
+
+    auto ids = [&](yuzu::server::SoftwareHostQuery q) {
+        q.limit = 100;
+        const auto got = store.query_hosts(q);
+        REQUIRE(got.has_value());
+        std::vector<std::string> out;
+        for (const auto& r : *got)
+            out.push_back(r.agent_id);
+        return out;
+    };
+    yuzu::server::SoftwareHostQuery q;
+    q.component_incomplete = true;
+    using V = std::vector<std::string>;
+    CHECK(ids(q) == V{"B", "C", "D", "E", "F", "I", "J"});
+    q.component_kind = "python";
+    CHECK(ids(q) == V{"B", "C", "D", "E", "F", "G", "I", "J"});
+    q.component_kind = "native";
+    CHECK(ids(q) == V{"B", "C", "D", "E", "F", "H", "I", "J"});
+    q.component_kind = "java";
+    CHECK(ids(q) == V{"B", "C", "D", "E", "F", "I", "J"});
+    q.component_kind = "node";
+    CHECK(ids(q) == V{"B", "C", "D", "E", "F", "G", "I", "J"});
+    // The unfiltered read still lists all ten.
+    CHECK(ids(yuzu::server::SoftwareHostQuery{}).size() == 10);
+
+    // The SQL and the C++ rule cannot drift: incomplete == no row, or derive != current.
+    const auto all = store.query_hosts(yuzu::server::SoftwareHostQuery{});
+    REQUIRE(all.has_value());
+    V expect;
+    for (const auto& r : *all) {
+        const auto it = std::find_if(r.facets.begin(), r.facets.end(), [](const auto& f) {
+            return f.facet == "component_inventory";
+        });
+        if (it == r.facets.end() ||
+            swl::derive_component_status(it->status, it->enabled, it->token) != "current")
+            expect.push_back(r.agent_id);
+    }
+    q.component_kind.clear();
+    CHECK(ids(q) == expect);
+
+    SECTION("paging with limit 2 walks every match once, in order") {
+        V seen;
+        yuzu::server::SoftwareHostQuery w;
+        w.component_incomplete = true;
+        w.limit = 2;
+        for (int guard = 0; guard < 10; ++guard) {
+            const auto page = store.query_hosts(w);
+            REQUIRE(page.has_value());
+            if (page->empty())
+                break;
+            for (const auto& h : *page)
+                seen.push_back(h.agent_id);
+            w.after_agent_id = page->back().agent_id;
+        }
+        CHECK(seen == expect);
+    }
+    SECTION("scope: present-empty runs no SQL; three ids return only matching devices") {
+        yuzu::server::SoftwareHostQuery sc;
+        sc.component_incomplete = true;
+        sc.agent_ids = V{};
+        const auto none = store.query_hosts(sc);
+        REQUIRE(none.has_value());
+        CHECK(none->empty());
+        sc.agent_ids = V{"A", "B", "D"};
+        CHECK(ids(sc) == V{"B", "D"});
+    }
+}
+
 TEST_CASE("facet_health: devices_at_limit counts enabled full | delta sections carrying lim=1",
           "[pg][software_inventory][lookup]") {
     SWINV_SHARED(store, pool);

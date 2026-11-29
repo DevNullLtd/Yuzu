@@ -339,9 +339,18 @@ struct SoftwareHostRow {
 /// no SQL). `last_synced_before` > 0 keeps devices with last_seen < that epoch. Resume with
 /// `after_agent_id` = the last row's agent_id ("" = head). `limit` <= 0 means 100 and is clamped
 /// to kFleetQueryRowCap. `skip` > 0 passes over that many rows after the anchor.
+/// `component_incomplete` keeps only devices WITHOUT a `component_inventory` facet row that reads
+/// `current` under kRowStatusCaseSql: a device that never sent the section, one whose collector
+/// is disabled, one whose last section was status-only (constrained, timeout, not_collected,
+/// oversize or the first-cycle `awaiting_settings`), and one flagged `=part` or `cut=`. With
+/// `component_kind` (java | native | python | node) a device whose current row's token carries
+/// any marker for that kind (`<kind>=part`, `=off`, `=na`) is kept too; "" = no kind. Ignored
+/// unless `component_incomplete` is set.
 struct SoftwareHostQuery {
     std::optional<std::vector<std::string>> agent_ids;
     std::int64_t last_synced_before{0};
+    bool component_incomplete{false};
+    std::string component_kind;
     std::string after_agent_id;
     int limit{100};
     std::int64_t skip{0};
