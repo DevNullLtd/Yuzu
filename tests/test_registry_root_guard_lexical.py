@@ -13,7 +13,10 @@ agents/core/src/spark_registry.cpp:
      ancestor walk's open), and neither passes a null or empty subkey. The walk must reach the
      hive root by assigning the root handle itself, never by opening it with a null subkey.
   2. Guard 1: the file has exactly ONE `RegCloseKey(` call, and `RegKeyHandle::reset` tests
-     `is_predefined_hkey(` BEFORE it, so a predefined value is never closed.
+     `is_predefined_hkey(` BEFORE it, so a predefined value is never closed. The `if` condition
+     that guards the close must contain the NEGATED call `!is_predefined_hkey(` (an inverted
+     polarity would close only the predefined value) and must not contain `||` (a disjunction
+     such as `|| true` makes the guard vacuous).
 
 Robustness: `//` and `/* */` comments are blanked (the text of a string or character literal is
 blanked too, so a log or stage string that names an API cannot count as a call) and whitespace is
@@ -24,9 +27,9 @@ it; a guard that is present but not reached (dead branch) is not seen. The self-
 violation in a small in-memory source that is first shown to pass, and requires it flagged; a
 mutation whose pattern no longer matches fails loudly rather than passing vacuously.
 
-At commit cG1 of R2 this gate is deliberately RED against the unfixed mechanism (the walk's open
-is `RegOpenKeyExW(root, p.empty() ? nullptr : wp.c_str(), ...)` and `reset` closes any handle);
-it goes green at cG2, which lands both guards.
+Against a mechanism without the guards (the walk's open is
+`RegOpenKeyExW(root, p.empty() ? nullptr : wp.c_str(), ...)` and `reset` closes any handle) this
+gate fails, and that failure means the root-sheltered notify loop is back.
 
 Usage: python3 tests/test_registry_root_guard_lexical.py
 """
@@ -41,6 +44,7 @@ RESET_HEADER = "void reset(HKEY h = nullptr)"
 OPEN = "RegOpenKeyExW("
 CLOSE = "RegCloseKey("
 PREDEFINED = "is_predefined_hkey("
+NEGATED = "!is_predefined_hkey("
 HINT = (" (this gate pins the hive pseudo-handle guards of the Registry mechanism; if the code"
         " was legitimately restructured, update tests/test_registry_root_guard_lexical.py)")
 
@@ -107,6 +111,20 @@ def call_args(text, call_start):
 _NULLISH = re.compile(r'\bnullptr\b|\bNULL\b|(?<![A-Za-z0-9_])L?""|^0$')
 
 
+def close_condition(body, close_idx):
+    """The condition of the `if (...)` directly governing the close at body[close_idx], or None."""
+    at = body.rfind("if (", 0, close_idx)
+    if at < 0:
+        return None
+    paren = at + len("if ")
+    end = matching(body, paren, "(", ")")
+    if end < 0 or end > close_idx:
+        return None
+    if not re.fullmatch(r"\{?\s*(?:::)?\s*", body[end:close_idx]):
+        return None  # something sits between the condition and the close: it does not govern it
+    return body[paren + 1:end - 1]
+
+
 def problems(src):
     t = normalise(src)
     out = []
@@ -143,6 +161,20 @@ def problems(src):
         elif 0 <= close < guard:
             out.append(f"{SOURCE}: RegKeyHandle::reset must test {PREDEFINED} BEFORE it calls"
                        f" {CLOSE} (guard 1)")
+        elif close >= 0:
+            cond = close_condition(reset, close)
+            if cond is None:
+                out.append(f"{SOURCE}: the {CLOSE} call in RegKeyHandle::reset must sit under an"
+                           f" `if (...)` condition (guard 1)")
+            else:
+                if NEGATED not in cond:
+                    out.append(f"{SOURCE}: the condition guarding {CLOSE} in RegKeyHandle::reset"
+                               f" must contain the negated call {NEGATED} (guard 1 polarity),"
+                               f" found `{cond}`")
+                if "||" in cond:
+                    out.append(f"{SOURCE}: the condition guarding {CLOSE} in RegKeyHandle::reset"
+                               f" must not contain `||` (a disjunction such as `|| true` makes"
+                               f" the guard vacuous), found `{cond}`")
     return out
 
 
@@ -227,10 +259,34 @@ class RegistryRootGuardPin(unittest.TestCase):
             "the guard after the close":
                 mutate(GOOD, "if (h_ && h_ != h && " + guard + ")\n            ::RegCloseKey(h_);",
                        "::RegCloseKey(h_);\n        if (" + guard + ") {}"),
+            "the guard polarity inverted":
+                mutate(GOOD, guard, "is_predefined_hkey(h_)"),
+            "the guard made vacuous with || true":
+                mutate(GOOD, guard, guard + " || true"),
+            "the guard made vacuous with || 1":
+                mutate(GOOD, guard, guard + " || 1"),
+            "the close left unconditional":
+                mutate(GOOD, "if (h_ && h_ != h && " + guard + ")\n            ::RegCloseKey(h_);",
+                       "if (" + guard + ") {}\n        ::RegCloseKey(h_);"),
             "reset renamed away":
                 mutate(GOOD, "void reset(HKEY h = nullptr)", "void release(HKEY h = nullptr)"),
             "probe_once renamed away":
                 mutate(GOOD, "void probe_once(ProbeResult& r)", "void probe_it(ProbeResult& r)"),
+        }
+        for name, mutated in cases.items():
+            with self.subTest(mutation=name):
+                self.assertNotEqual(problems(mutated), [], f"mutation not caught: {name}")
+
+    def test_real_source_guard_mutations_are_caught(self):
+        # The same polarity and vacuity mutations, planted in memory in the real file (the file
+        # on disk is never touched). The unmutated file is shown clean first.
+        src = (ROOT / SOURCE).read_text(encoding="utf-8")
+        self.assertEqual(problems(src), [], HINT)
+        guard = "h_ != h && !is_predefined_hkey(h_)"
+        cases = {
+            "inverted polarity": mutate(src, guard, "h_ != h && is_predefined_hkey(h_)"),
+            "|| true appended": mutate(src, guard, guard + " || true"),
+            "guard removed": mutate(src, " && " + "!is_predefined_hkey(h_)", ""),
         }
         for name, mutated in cases.items():
             with self.subTest(mutation=name):

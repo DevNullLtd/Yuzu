@@ -4866,8 +4866,9 @@ test('HKEY_USERS listing callers refuse a failed listing lexical gate (#7035)',
 # ancestor walk (`probe_once`) never opens the hive root with a null subkey, and RegKeyHandle::reset
 # never closes a predefined HKEY (opening or closing the shared root handle signals every pending
 # notify on it, so a root-sheltered watch re-arms in a loop). Windows-only text the Linux and macOS
-# unit suites cannot execute, so lexical; carries its own in-memory mutation self-test. RED at
-# commit cG1 by design (the unfixed mechanism); green at cG2, which lands both guards.
+# unit suites cannot execute, so lexical; carries its own in-memory mutation self-test. A failure
+# means a guard was removed, inverted or restructured, and the root-sheltered notify loop is back
+# (the guard pins source text only; the exact-count proof of the guards is rig-only).
 test('Registry hive pseudo-handle guards lexical gate (#7877 R2, D17)',
   _python3_test,
   args: [files('test_registry_root_guard_lexical.py')],

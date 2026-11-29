@@ -114,9 +114,10 @@ struct Config {
     // the Registry mechanism runs no verification, because each check re-opens the key by
     // path, duplicates the held handle and reads canonical names (a watch whose target key
     // does not exist yet holds its nearest existing ancestor and re-walks the path instead,
-    // one open per level), and on a key with an auditing SACL that writes Security-log
-    // events (measured once on one key: 1 per check with Registry auditing alone, 6 with
-    // Handle Manipulation also on) and can evict older ones. With the check ON, three
+    // one open per level; the Security-log cost of that walk is not measured), and on a key
+    // with an auditing SACL that writes Security-log events (measured once on one key, for a
+    // single open: 1 per check with Registry auditing alone, 6 with Handle Manipulation also
+    // on) and can evict older ones. With the check ON, three
     // checks in a row that cannot decide fault the watch ("registry watch unverifiable"),
     // and each establishment, re-arm and retry of a non-root Target
     // watch whose first name read succeeds also opens the key a second time to confirm its

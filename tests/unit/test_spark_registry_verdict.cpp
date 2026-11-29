@@ -358,7 +358,7 @@ TEST_CASE("Registry verdict: the Ancestor verdict table is total and every cell 
           "[spark][mechanism][7877]") {
     // Every combination of the five held kinds, three held losses, six fresh classes, five
     // relations and the two per-handle flags: 1800 inputs, each one verdict, each checked against
-    // the design record's cell. Mutation: any single cell changed in ancestor_verdict -> one
+    // the expected() model's cell. Mutation: any single cell changed in ancestor_verdict -> one
     // failing combination, named by INFO.
     std::size_t cells = 0;
     for (const Held kind : kHeldKinds)

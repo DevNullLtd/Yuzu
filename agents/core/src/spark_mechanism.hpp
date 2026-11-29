@@ -868,7 +868,9 @@ struct RegistryMechanismDebugCounters {
     /// so it is also counted when that verdict then faults. `verify_name_lost` counts the name
     /// verdicts that FAULT: the held-versus-commit-time verdict, the fresh-versus-held verdict
     /// and the hive-unloaded verdict of a Target watch, and an Ancestor watch's proven loss with
-    /// nothing committable or a shallower or unrelated fresh shelter. It never counts an
+    /// nothing committable, a shallower or unrelated fresh shelter, and a walk that reaches the
+    /// hive root while the held shelter is still readable (the path no longer reaches the held
+    /// key at all: the table's Held::Readable x FAr cell, FaultRepointed). It never counts an
     /// Ancestor re-commit (`verify_ancestor_recommitted` does). `verify_name_undecided` counts a verification where a name query (or the
     /// duplicate it needs) was attempted and could not yield a comparable pair; equal names,
     /// a root-key (empty subkey) watch, and a held name that reads fine against an EMPTY
@@ -933,8 +935,9 @@ struct RegistryMechanismDebugCounters {
     /// Commits that installed a shelter after the ancestor walk had been refused at a level
     /// (the shelter is then possibly shallower than the path allows).
     std::uint64_t commit_shelter_constrained{0};
-    /// The once-per-episode warning for such a constrained shelter, counted when the per-watch
-    /// flag was claimed and the log call returned without throwing (as the other `warns_claimed_*`).
+    /// The warning for such a constrained shelter (once per blind episode between commits),
+    /// counted when the per-watch flag was claimed and the log call returned without throwing
+    /// (as the other `warns_claimed_*`).
     std::uint64_t warns_claimed_shelter_constrained{0};
     /// Change notifications consumed by the mechanism: every fire callback that reached the point
     /// where the watch is marked disarmed. A fence for "how many times did the notify fire", and

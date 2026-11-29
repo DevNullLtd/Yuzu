@@ -18179,7 +18179,7 @@ const char* const kRegReasonRepointed = "registry watch path re-pointed to anoth
 const char* const kRegReasonHiveUnloaded = "registry watch hive unloaded";
 const char* const kRegReasonPathLost = "registry watch key renamed or replaced";
 // Registry R2 (#7877 items 32 and 33): the strike fault's reason (spark_registry.cpp states it
-// as kReasonUnverifiable from commit c2) and the establishment-grace reason (the literal that
+// as kReasonUnverifiable) and the establishment-grace reason (the literal that
 // grace_check_locked already uses).
 const char* const kRegReasonUnverifiable = "registry watch unverifiable";
 const char* const kRegReasonPendingGrace = "registry watch establishment pending past grace";
@@ -19375,7 +19375,7 @@ TEST_CASE("Registry spark (real mechanism): a parent renamed away and its path r
 // verification result faults the watch with its own reason (it is a visible fault, never a silent
 // "healthy"), and the ordinary retry recovers it. Three thrown probes are three results that
 // decided nothing (no result at all); the script then runs dry, so the retry's probe and every
-// later verification are decided. Red until c2 of #7877 (today the watch stays healthy).
+// later verification are decided. Without the strike rule the watch would stay healthy.
 TEST_CASE("Registry spark (real mechanism): three consecutive undecidable verifications fault the "
           "watch, the retry recovers it, and verification resumes (#5719 item 5, #7877 item 32)",
           "[spark][mechanism][windows][5719][7877]") {
@@ -19847,7 +19847,7 @@ TEST_CASE("Registry spark (real mechanism): a watch that recorded no name is cov
 // it faults at the FOURTH answer. The PATH verdict still decides (the path resolved), so
 // verify_undecided stays 0 and only the name counters move. The script is exactly as long as the
 // fault needs, so a fault at a different result is visible as a different consumed count, and
-// the 2 s retry keeps the counters still while they are read. Red until c2 of #7877.
+// the 2 s retry keeps the counters still while they are read.
 TEST_CASE("Registry spark (real mechanism): a name query that cannot be answered strikes and the "
           "third strike faults the watch, a deleted held key faulting at the fourth "
           "(#7877 item 31, #7877 item 32)",
@@ -19961,7 +19961,7 @@ TEST_CASE("Registry spark (real mechanism): a fresh key whose name differs from 
 // like any other: the THIRD such result faults the watch, with the duplicate's own warn (the
 // generic "could not decide" warn stays suppressed for it, as before). When the duplicate works
 // again the retry recovers the watch and the name check is back: a rename-plus-recreate is
-// then caught, with its own reason. Red until c2 of #7877 (today the watch never faults).
+// then caught, with its own reason. Without the strike rule the watch would never fault.
 TEST_CASE("Registry spark (real mechanism): a failed DuplicateHandle leaves the path check "
           "running, and the third such result faults the watch with the duplicate's own warn "
           "(#7877 item 31, #7877 item 32)",
@@ -20818,7 +20818,7 @@ TEST_CASE("Registry spark (real mechanism): the verification's duplicate handle 
 // result that follows the retry's commit warns again. Three episodes: two blind results
 // (warn 1), a deciding result, one blind result (warn 2), a deciding result, then three blind
 // results (warn 3 at the first, the fault at the third). The held default then stays blind
-// through the retry's commit, so the first post-commit blind result is warn 4. Red until c2.
+// through the retry's commit, so the first post-commit blind result is warn 4.
 TEST_CASE("Registry spark (real mechanism): a blind watch warns once per blind episode, a "
           "deciding verification or a commit re-arms the warn, and the third blind result "
           "faults it (#7877 item 31, warns; #7877 item 32)",
@@ -21031,7 +21031,7 @@ TEST_CASE("Registry spark (real mechanism): a held name that differs only in cas
 // (Registry R2) CLOSES it: the third consecutive undecided result faults the watch, and the
 // ordinary retry re-opens the path onto the NEW key, so the rename is no longer hidden. The
 // held-name script is three blind answers and then real reads, so after the retry the check
-// decides again. Red until c2 of #7877 (today the watch reads healthy while it is deaf).
+// decides again. Without the strike rule the watch would read healthy while it is deaf.
 TEST_CASE("Registry spark (real mechanism): an unreadable held name no longer hides a rename: the "
           "third blind result faults the watch and the retry recovers onto the new key "
           "(#7877 item 31, #7877 item 32)",
@@ -21518,7 +21518,7 @@ TEST_CASE("Registry spark (real mechanism): the blind-watch warn names its cause
 
 // Two blind watches, each with its own streak (#7877 item 32, Registry R2): watch 0 answers two
 // blind results and then decides, watch 1 answers three. Exactly watch 1 faults (the third
-// result), and each watch warns once, independently, whatever the other did. Red until c2.
+// result), and each watch warns once, independently, whatever the other did.
 TEST_CASE("Registry spark (real mechanism): two blind watches each warn once and only the one "
           "with three blind results faults (#7877 item 31, warns; #7877 item 32)",
           "[spark][mechanism][windows][5719][7877]") {
@@ -21564,9 +21564,9 @@ TEST_CASE("Registry spark (real mechanism): two blind watches each warn once and
 // A verification that cannot decide is a STRIKE; the THIRD consecutive strike faults the watch
 // with kRegReasonUnverifiable. A decided result and a commit both reset the streak. A held key
 // that answers "deleted" is excused ONCE per installed handle where it is the sole indecision
-// (a commit replenishes the excuse). Every case here is red until commit c2 of #7877 (today an
-// undecided verification never faults) and runs the real mechanism on the rig. The mutation each
-// case pins is written beside the assertion that catches it. Hook state is owned by
+// (a commit replenishes the excuse). Without the strike rule an undecided verification would
+// never fault. Every case here runs the real mechanism on the rig. The mutation each case pins
+// is written beside the assertion that catches it. Hook state is owned by
 // shared_ptr-held fixtures (ScriptedNameHook, ScriptedProbeHook) declared before the harness, so
 // the detached workers never call into a destroyed stack local. The 2 s retry of
 // strike_controls() keeps the Faulted state, and the counters read at it, still.
@@ -21916,9 +21916,9 @@ TEST_CASE("Registry spark (real mechanism): a re-pointed link whose new target r
     h.engine.stop();
 }
 
-// ── #7877 Registry R2, cG1 and cG2: root-sheltered watches loop on the shared hive handle (D17) ─
+// ── #7877 Registry R2: root-sheltered watches must not loop on the shared hive handle (D17) ───
 //
-// RED-FIRST (red at cG1, green at cG2). A watch whose target's top-level key is absent
+// A watch whose target's top-level key is absent
 // shelters on the hive ROOT, which is a predefined pseudo-handle shared by the whole process
 // (RegOpenKeyExW(HKEY_CURRENT_USER, null)
 // returns the predefined value itself). The R2 rig record measured, on build 26100: a bare open
@@ -21926,8 +21926,8 @@ TEST_CASE("Registry spark (real mechanism): a re-pointed link whose new target r
 // arming signals nothing. The mechanism opens the root in the ancestor walk and closes the
 // superseded handle after the commit, so a root-sheltered watch re-arms in a loop after ONE
 // top-level change, and two such watches signal each other with no change at all. The cases
-// below pin the repair (commit cG2: never close a predefined HKEY, and the ordinary walk assigns
-// the root instead of opening it); N15 and N15c were red until it landed.
+// below pin the repair (never close a predefined HKEY, and the ordinary walk assigns the root
+// instead of opening it); without it N15 and N15c fail.
 //
 //   * N15 (exact, rig only): N in {1, 2, 6} root-sheltered watches, verification OFF, ONE
 //     top-level create after all are established: exactly N notifications are consumed (one per
@@ -21939,7 +21939,7 @@ TEST_CASE("Registry spark (real mechanism): a re-pointed link whose new target r
 //     the consumed count stays under a small bound. N = 1 catches the close self-loop (guard 1);
 //     N = 2 catches the open ping-pong (guard 2; a lone watch does not storm without guard 1's
 //     close). Verification is OFF, so it cannot see the verification-only early return that R2
-//     adds at c4: that one surfaces as the third-result strike fault in N9r and N14.
+//     adds: that one surfaces as the third-result strike fault in N9r and N14.
 //   * N15m (rig only, same gate as N15): the cost side of guard 1. A predefined root is never
 //     closed, so the notify a retired root-sheltered watch left pending stays queued against its
 //     closed event until the next change at the root. K = 300 watch/unwatch cycles with no root
@@ -22137,11 +22137,11 @@ constexpr auto kRootQuietWindow = 2000ms;
 /// N15c lets the trigger's own N fires land and the watches re-arm before it starts measuring.
 constexpr auto kRootSettle = 500ms;
 /// N15c's ceiling on notifications consumed over kRootQuietWindow with no trigger of our own.
-/// PLACEHOLDER (cG1): the rig checkpoint sets the final value to
-/// min(8, observed unfixed storm count over this window / 4). It has to clear what a foreign
-/// top-level create on a shared HKCU adds (one fire per create per watch, INFERRED) and stay
-/// far below the storm (about 85,000 per second in the probe model, about 30 per second in the
-/// production mechanism per #8846, both INFERRED until the rig run).
+/// 8 is a conservative ceiling, not a measured value: it has to clear what a foreign top-level
+/// create on a shared HKCU adds (one fire per create per watch, INFERRED) and stay far below the
+/// storm (about 85,000 per second in the probe model, about 30 per second in the production
+/// mechanism per #8846, both INFERRED). It is a ceiling over a 2 s quiet window and was not
+/// measured against concurrent CI jobs sharing HKCU on the four-runner box.
 constexpr std::uint64_t kRootQuietBound = 8;
 
 /// The root-sheltered cases' controls: verification stays OFF (the production default; a zero
@@ -22157,8 +22157,8 @@ constexpr std::uint64_t kRootQuietBound = 8;
 }
 
 /// F14: the fire-consumption fence. `notifications_consumed` counts every notify callback that
-/// reached the point where the mechanism marks the watch disarmed (spark_registry.cpp's on_fire,
-/// wired at R2 c2). It misses a fire whose handler threw on an allocation failure before that
+/// reached the point where the mechanism marks the watch disarmed (spark_registry.cpp's on_fire).
+/// It misses a fire whose handler threw on an allocation failure before that
 /// point, so an exact comparison is exact only without a bad_alloc.
 [[nodiscard]] std::uint64_t root_consumed(RegVerifyHarness& h) {
     return h.counters().notifications_consumed;
@@ -22200,13 +22200,13 @@ struct RootStopGuard {
 };
 } // namespace
 
-// N15: exact count, host-gated. Red until cG2: the production code storms (each watch's close
+// N15: exact count, host-gated. Without the guards the production code storms (each watch's close
 // of the shared pseudo-handle signals every pending notify, so the count runs far past N), and
 // with N >= 2 the establishment of a later watch already signals an earlier one (the count
 // is not zero before the trigger). The liveness half then pins that every watch still works
 // after the storm bound: creating its top re-arms it onto that key, creating its target
 // fires it.
-// Mutations (cG2 checkpoint): guard 1 reverted -> runaway (count far past N); guard 2 reverted,
+// Mutations pinned: guard 1 reverted -> runaway (count far past N); guard 2 reverted,
 // N >= 2 -> notifications_consumed >= 1 before the trigger.
 TEST_CASE("Registry spark (real mechanism): root-sheltered watches do not loop on the shared hive "
           "pseudo-handle: one top-level create consumes exactly one notification per watch "
@@ -22259,10 +22259,10 @@ TEST_CASE("Registry spark (real mechanism): root-sheltered watches do not loop o
 
 // N15c: the CI-safe twin of N15 (DELTA M-1), ungated. After the trigger and a settling pause,
 // the consumed count over the next quiet window, with no trigger of our own, stays at or below
-// kRootQuietBound. Red until cG2: the production storm runs well past it (N = 1: the close
+// kRootQuietBound. Without the guards the production storm runs well past it (N = 1: the close
 // self-loop; N = 2: the open ping-pong as well). Verification is OFF, so this case cannot see
-// the c4 early return that keeps a verification off the pseudo-handle.
-// Mutations (cG2 checkpoint): guard 1 reverted, N = 1 -> over the bound; guard 2 reverted,
+// the early return that keeps a verification off the pseudo-handle.
+// Mutations pinned: guard 1 reverted, N = 1 -> over the bound; guard 2 reverted,
 // N = 2 -> over the bound (guard 2 reverted with N = 1 does NOT storm).
 TEST_CASE("Registry spark (real mechanism): root-sheltered watches stay quiet after one top-level "
           "change, a bounded check that needs no serialised host (#7877 Registry R2, D17)",
@@ -22302,7 +22302,7 @@ TEST_CASE("Registry spark (real mechanism): root-sheltered watches stay quiet af
 // shared with every process on the host, so a delta of a few tens of kilobytes is not reliably
 // attributable on a shared runner. What the case pins is what the process itself owns:
 //   * K = 300 watch/unwatch cycles of a root-sheltered spec with verification ON (20 ms; it
-//     covers Target-mode watches until c4 lands Ancestor verification, and the cycles are the
+//     covers Target-mode and Ancestor-mode watches alike, and the cycles are the
 //     same either way) and no root change leave the process handle count within a small
 //     constant (<= 8) of its warmed baseline, and the live anchor watch (also root-sheltered)
 //     consumes at most a small allowance (<= 8) while no root change happens;
@@ -22310,7 +22310,7 @@ TEST_CASE("Registry spark (real mechanism): root-sheltered watches stay quiet af
 //     the consumed count running away (<= K + 16 for the anchor's own re-arm path);
 //   * the next watch armed afterwards is healthy (committed on the root, coverage None) and
 //     fires when its target is created: the stale notifies left nothing deaf and nothing looping.
-// Mutation (cG2 checkpoint): guard 1 reverted -> the superseded-handle close signals the anchor
+// Mutation pinned: guard 1 reverted -> the superseded-handle close signals the anchor
 // on every cycle (consumed grows with K), the bound fails. Gated like N15 because the count and
 // the handle figure assume nothing else in the process creates top-level HKCU keys.
 TEST_CASE("Registry spark (real mechanism): repeated root-sheltered watch and unwatch leaves a "
@@ -22396,28 +22396,27 @@ TEST_CASE("Registry spark (real mechanism): repeated root-sheltered watch and un
         kDeafBound));
 }
 
-// ── #7877 Registry R2, c3: Ancestor-mode watches are verified (item 33) ──────────────────────
+// ── #7877 Registry R2: Ancestor-mode watches are verified (item 33) ──────────────────────────
 //
-// RED-FIRST (red at c3, green at c4; P1 is the control and is green at both). An Ancestor-mode
-// watch is one whose target path does not exist: it holds the nearest EXISTING ancestor, the
-// "shelter", and a notify on it. Today nothing re-resolves that path, so a shelter that was
-// renamed away, a key re-created above it, a refused ancestor or a deeper intermediate leave the
-// watch Healthy and deaf for as long as it stays so. c4 verifies an Ancestor watch each interval
-// by walking the path afresh and judging the result against the shelter it holds (the verdict
-// table of the design record, one case per cell below: A1 re-commit, A2 fault on a proven loss,
-// A3 re-arm when the target appeared, A4 commit a deeper shelter, A5f fault on a re-point, A6
-// and A6c discard a result that agrees, A7 strike). Every case waits for the evidence that a
-// verification ran and judged, so at c3 each fails FOR THAT REASON (a verification counter that
-// never moves, or a fault that never comes inside kDeafBound), never on a crash, a hang or a
-// skipped precondition.
+// An Ancestor-mode watch is one whose target path does not exist: it holds the nearest EXISTING
+// ancestor, the "shelter", and a notify on it. Without verification nothing re-resolves that
+// path, so a shelter that was renamed away, a key re-created above it, a refused ancestor or a
+// deeper intermediate leave the watch Healthy and deaf for as long as it stays so. With the check
+// on, an Ancestor watch is verified each interval by walking the path afresh and judging the
+// result against the shelter it holds (the verdict table in spark_registry_verdict.hpp, one case
+// per cell below: A1 re-commit, A2 fault on a proven loss, A3 re-arm when the target appeared,
+// A4 commit a deeper shelter, A5f fault on a re-point, A6 and A6c discard a result that agrees,
+// A7 strike). Every case waits for the evidence that a verification ran and judged, so a
+// regression fails FOR THAT REASON (a verification counter that never moves, or a fault that
+// never comes inside kDeafBound), never on a crash, a hang or a skipped precondition. P1 is the
+// control: the check off, where nothing may move.
 //
-// Counters these cases read that spark_registry.cpp does not yet increment (they are declared in
-// spark_mechanism.hpp since c1 and stay 0 until c4): verify_ancestor_recommitted,
-// verify_ancestor_appeared, verify_walk_constrained, commit_shelter_constrained,
-// warns_claimed_shelter_constrained. A `>= 1` read of one is red at c3; an `== 0` read is true
-// today for the wrong reason, so no case relies on an `== 0` of them alone.
+// Counters these cases read: verify_ancestor_recommitted, verify_ancestor_appeared,
+// verify_walk_constrained, commit_shelter_constrained, warns_claimed_shelter_constrained. A
+// `>= 1` read of one proves the path ran; an `== 0` read is true when the path never ran, so no
+// case relies on an `== 0` of them alone.
 //
-// What c4 must emit for the one log assertion (N9c-open): the ShelterConstrained warn contains
+// The one log assertion (N9c-open): the ShelterConstrained warn contains
 // the text "shelter is constrained" and the code as "Win32 error 5", never the text
 // "DuplicateHandle", never a canonical NT name (`\REGISTRY\...`).
 //
@@ -22640,7 +22639,7 @@ void run_ancestor_strike_row(const char* tag, const StrikeRowSetup& row, bool du
     h.apply(ctl(20ms));
 
     const FaultWait fw = wait_first_fault(h, 0);
-    REQUIRE(fw.faulted); // red at c3: an Ancestor watch is never verified, so nothing can strike
+    REQUIRE(fw.faulted); // an Ancestor watch that is never verified cannot strike
     CHECK(fw.coverage_none);
     CHECK(first_fault_reason(h) == kRegReasonUnverifiable);
     CHECK(h.counters().verify_strike_faults == strikes0 + 1);
@@ -22704,7 +22703,7 @@ void run_ancestor_strike_row(const char* tag, const StrikeRowSetup& row, bool du
     };
     choreo->armed.store(true, std::memory_order_release);
     h.apply(ctl(20ms, true)); // from here the FIRST probe of the target is the verification
-    // Red at c3: an Ancestor watch is never verified, so no probe ever arrives to be parked.
+    // An Ancestor watch that is never verified never sends a probe to be parked.
     REQUIRE(eventually([&] { return gate.arrival_parked_count() >= 1; }, kDeafBound));
     REQUIRE(eventually([&] { return choreo->done.load(std::memory_order_acquire); }, kDeafBound));
     h.apply(ctl(60s, false)); // no further verification while the case settles
@@ -22747,12 +22746,12 @@ void run_ancestor_strike_row(const char* tag, const StrikeRowSetup& row, bool du
 // ── The verdict table, case by case ─────────────────────────────────────────────────────────
 //
 // The mutation each case pins is written beside the assertion that catches it. A mutation is
-// verified at the c4 rig checkpoint (revert only the named line, run, record the failure, restore).
+// verified on the rig (revert only the named line, run, record the failure, restore).
 
 // N5: the gate itself. An Ancestor watch with an unchanged shelter is verified every interval
 // and is never faulted or re-committed: the fresh walk lands on the same key (A6, discard).
-// Red at c3: the due test is Target-only, so verify_launched never moves.
-// Mutations pinned (c4): the Target gate restored -> verify_launched stays 0; row 1 of
+// With a Target-only due test verify_launched never moves.
+// Mutations pinned: the Target gate restored -> verify_launched stays 0; row 1 of
 // resolve_verify_locked without its Target guard -> a fault at the first result (every healthy
 // Ancestor watch would fault each interval).
 TEST_CASE("Registry spark (real mechanism): an Ancestor-mode watch is verified every interval and "
@@ -23006,7 +23005,7 @@ TEST_CASE("Registry spark (real mechanism): a key re-created above a moved shelt
 // and the watch commits and fires. Arrival numbering: the hook is installed at the apply that
 // enables verification, so arrival 1 is the verification and arrival 2 the retry.
 // Mutation pinned: retry_fire_converted_locked copied unchanged for A3 -> no fault while parked.
-// Second pin (the c4 rig run, m7b): the grace is restarted FROM THE STAGING, not merely reset.
+// Second pin (mutation m7b): the grace is restarted FROM THE STAGING, not merely reset.
 // The watch is made older than the grace before the verification is enabled, so a retry that kept
 // the establishment's `accepted_at` (only `grace_counted = false`) is past its grace the moment it
 // is staged and faults within one sweep; the case then requires the watch to stay unfaulted for a
@@ -23112,7 +23111,7 @@ TEST_CASE("Registry spark (real mechanism): the re-arm staged for an appeared ta
 }
 
 namespace {
-/// The fault debt of A2 and A5f (the c4 rig run, m22b): the fault of a Lost or Repointed verdict
+/// The fault debt of A2 and A5f (mutation m22b): the fault of a Lost or Repointed verdict
 /// owes the observation gap as the APPEARANCE bit, which the retry honours only if it lands on
 /// the target. A retry that lands on an ancestor (a surviving shelter, the key behind a
 /// re-pointed link, the hive root) emits NOTHING. Recording the debt as `needs_resync` (the
@@ -23155,7 +23154,7 @@ TEST_CASE("Registry spark (real mechanism): a moved shelter with a refusing deco
 
     h.apply(rename_controls(20ms));
     const FaultWait fw = wait_first_fault(h, 0);
-    REQUIRE(fw.faulted); // red at c3: no verification, so a lost shelter is never noticed
+    REQUIRE(fw.faulted); // without verification a lost shelter is never noticed
     CHECK(fw.coverage_none);
     CHECK(first_fault_reason(h) == kRegReasonMoved);
     CHECK(h.counters().verify_undecided == 1); // the FIRST result decided it
@@ -23252,11 +23251,11 @@ TEST_CASE("Registry spark (real mechanism): a moved shelter with a refused fresh
 // Why not rename the held top itself: that fires the held key's own notify at once, the ordinary
 // re-arm walks to the root and commits a root-sheltered watch BEFORE the first verification
 // applies, and every later verification is RootHeld x FAr (A6, a discard) and never faults
-// (rig run, c4: notifications_consumed 0 -> 1 on the rename).
+// (rig run: notifications_consumed 0 -> 1 on the rename).
 // Eventually-positive assertions only: HKCU is shared by every job of the host, so another
 // job's top-level create re-arms a root-sheltered watch at any moment (the watch here is not
 // root-sheltered until the retry, so only the second half is exposed to that).
-// Mutations pinned (c4): the root outcome committed -> the watch holds a result with no notify
+// Mutations pinned: the root outcome committed -> the watch holds a result with no notify
 // and is deaf (create_deep_x never fires). The "verification opens the root" mutation is only
 // visible with guard 2 reverted as well (R item 4), so it is pinned by N15 and the root cases
 // of N9r2 and N14 via their third-result strike, not here.
@@ -23278,7 +23277,7 @@ TEST_CASE("Registry spark (real mechanism): a moved shelter whose fresh walk rea
 
     h.apply(ctl(20ms));
     const FaultWait fw = wait_first_fault(h, 0);
-    REQUIRE(fw.faulted); // red at c3: no verification of an Ancestor watch
+    REQUIRE(fw.faulted); // without verification of an Ancestor watch there is no fault
     CHECK(fw.coverage_none);
     CHECK(first_fault_reason(h) == kRegReasonMoved);
     CHECK(h.counters().verify_name_lost == 1);
@@ -23318,7 +23317,7 @@ TEST_CASE("Registry spark (real mechanism): a moved shelter whose fresh walk rea
 // unfaulted, and creating its target still fires it.
 // Mutation pinned: the converted-root retry branch deleted -> the null-key result is committed,
 // create_x never fires, and the watch faults about three verifications later.
-// Second pin (the c4 rig run, m10): that mutation alone is invisible to the final fire and fault
+// Second pin (mutation m10): that mutation alone is invisible to the final fire and fault
 // checks, because later verifications heal the null-key commit before the case looks. What it
 // cannot hide is the commit itself: an Ancestor commit whose key is not the hive root records no
 // name and is counted (commit_name_missing), while the retry's ordinary probe commits the root
@@ -23469,9 +23468,10 @@ TEST_CASE("Registry spark (real mechanism): a shelter constrained at establishme
             kDeafBound));
         h.engine.stop();
 
-        // The log text of that warn (after the waits above, which are red at c3: a skip here
-        // would otherwise hide the red). A swapped log arm would print the DuplicateHandle text
-        // or a canonical NT name; the code of the refused open is stated, the path never.
+        // The log text of that warn, asserted only after the REQUIRE and eventually waits above
+        // (so a verification that never ran fails there, never reaches this skip). A swapped log
+        // arm would print the DuplicateHandle text or a canonical NT name; the code of the
+        // refused open is stated, the path never.
         if (cap.hits() == 0)
             skip_or_fail_registry("the default-logger swap did not reach the mechanism's logging, "
                                   "so the warn text cannot be asserted");
@@ -23990,14 +23990,14 @@ TEST_CASE("Registry spark (real mechanism): a root-sheltered constrained watch i
     }
 }
 
-// P1, the positive control that stays GREEN at c3 and c4: with the check off (the production
+// P1, the positive control: with the check off (the production
 // default, interval 0) an Ancestor watch is never probed again. A FRESH mechanism seeded OFF has
 // an Ancestor watch (target `S\A\B\Missing`) and a Target watch (`S\A\B`) side by side. Two
 // sweeper passes (driven by nudges: with no deadline the sweeper has nothing to wake for) leave
 // the Ancestor target's open count, the launched-verification count and the launched-probe count
 // unchanged. Only then is the interval raised, and the positive control is the TARGET watch's
 // open count, which grows: it proves the counter can see a verification. The Ancestor watch's own
-// count is deliberately NOT read after the interval is raised (from c4 it grows too).
+// count is deliberately NOT read after the interval is raised (once it is raised it grows too).
 TEST_CASE("Registry spark (real mechanism): with the check off an Ancestor watch is never probed "
           "again, the control that stays green (#7877 item 33, interval 0)",
           "[spark][mechanism][windows][5719][7877]") {
@@ -24059,8 +24059,8 @@ TEST_CASE("Registry spark (real mechanism): with the check off an Ancestor watch
 // is proven across two fenced sweeper passes (with no deadline the sweeper has nothing to wake
 // for, so each pass is driven by a nudge). The name-verdict counters stay zero as before (a
 // root-key watch is never name-compared and is not "a watch that could not record a name").
-// Red at c3 BECAUSE today's due test stages this Target-mode watch (that is also #8846's loop);
-// the `!w.subkey.empty()` exclusion lands at c4 and the loop of the SR:789 open stays #8846's.
+// A due test that staged this Target-mode watch would fail it (that is also #8846's loop); the
+// `!w.subkey.empty()` exclusion keeps it out and the loop of the SR:789 open stays #8846's.
 //
 // Part 2: a watch sheltering on the hive ROOT (its top-level key is absent) IS verified, by path:
 // every result is the root outcome with no key (a forced discard), so it never faults, takes no
@@ -24115,7 +24115,7 @@ TEST_CASE("Registry spark (real mechanism): the empty-subkey root-key watch is n
         std::this_thread::sleep_for(100ms); // and a few cadences more, for a late launch
         const auto c = counters();
         INFO("probe_launched " << c.probe_launched << " (informational: #8846's loop)");
-        CHECK(c.verify_launched == 0); // red at c3: the root-key watch is still staged
+        CHECK(c.verify_launched == 0); // a root-key watch must not be staged
         CHECK(c.verify_name_undecided == 0);
         CHECK(c.verify_dup_failed == 0);
         CHECK(c.verify_name_lost == 0);

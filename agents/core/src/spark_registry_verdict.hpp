@@ -248,8 +248,22 @@ enum class FreshClass : std::uint8_t {
     return name == Fresh::Readable ? FreshClass::FA : FreshClass::FAu;
 }
 
-/// What the mechanism does with a verification of an Ancestor-mode watch. Row names are the
-/// design record's (A1..A7).
+/// What the mechanism does with a verification of an Ancestor-mode watch. This header is the
+/// record of the row labels (the tests and spark_registry.cpp cite them):
+///   A1  a proven held loss with a clean readable walk (FA): Recommit.
+///   A2  a proven held loss with nothing committable (any other fresh class): FaultHeldLost.
+///   A3  the target itself opened (FT), beating every held answer: Appeared.
+///   A4  Readable held key, the walk now shelters deeper (FA or FAc, FreshDeeper): RecommitDeeper.
+///   A5f Readable held key, the fresh shelter is shallower or unrelated (FA), or the walk
+///       reached the hive root (FAr): FaultRepointed.
+///   A6  the same shelter (Readable, FA, Equal), or the forced root outcome of a RootHeld
+///       watch (FAr): Discard.
+///   A6c the same shelter, constrained at commit and again now (FAc with shelter_constrained;
+///       Equal for a Readable held key): SteadyConstrained.
+///   A7  every other undecided cell: Strike.
+/// Two row groups carry no label: RootHeld (no name to read, so only the fresh class decides:
+/// FA is Recommit, FAr is Discard, FAc is SteadyConstrained or Strike) and Deleted (FA is
+/// Recommit; FAc and FAr are ExcusedDeleted the first time per handle, then Strike).
 enum class AncestorAction : std::uint8_t {
     Appeared,         ///< A3: the target exists now; stage an ordinary confirmed re-arm, never commit
     Recommit,         ///< A1: a proven loss with a clean readable walk; commit the fresh shelter
@@ -274,7 +288,7 @@ struct AncestorInputs {
     bool deleted_excused{false};
 };
 
-/// The TOTAL verdict table of an Ancestor-mode verification (6 held kinds x 6 fresh classes, the
+/// The TOTAL verdict table of an Ancestor-mode verification (5 held kinds x 6 fresh classes, the
 /// proven-loss rows decided by `held.loss`). Order of evaluation: an appearance (FT) beats every
 /// held answer; a proven held loss next; then the deleted rows; then RootHeld; then the readable
 /// same-shelter rows; everything else is undecided and strikes.

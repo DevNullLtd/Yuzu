@@ -111,7 +111,8 @@
  *     (UP-3): jitter is deferred to a follow-up; an Ancestor-mode watch is verified since R2
  *     item 33 (while the check is enabled), so a rename of its shelter ancestor is detected at
  *     the next sample; a refused ancestor of the walk makes the shelter shallower than the path
- *     allows (the pre-existing gap, now counted, warned once per episode and verified as a
+ *     allows (the pre-existing gap, now counted, warned once per blind episode between
+ *     commits and verified as a
  *     steady state: ShelterConstrained, tracked as a follow-up issue); a root-sheltered watch
  *     is verified by path and the hive root is never opened, closed, duplicated or armed by a
  *     verification (verification-only root outcome); the strike rule on an unreadable held
@@ -957,10 +958,16 @@ struct ProbeJob {
             // is not an absent one, and the shelter found above it is then possibly shallower
             // than the path allows (the UP-2 argument above, applied to an ancestor: a
             // pre-existing gap whose fix is a follow-up issue). Counted for every walked level;
-            // never a path. It is no longer silent: a commit with refusals counts and warns once
-            // per episode (ShelterConstrained), and a verification reproducing the same
-            // refusals is decided (A6c), never a strike, while a NEW refusal below a working
-            // shelter is a strike and is never re-committed.
+            // never a path. It is no longer silent: a commit with refusals counts and warns
+            // (ShelterConstrained, once per blind episode between commits), and a
+            // verification reproducing the same refusals is decided (A6c), never a strike.
+            // A NEW refusal below a working shelter is judged by the verdict table
+            // (spark_registry_verdict.hpp, Held::Readable x FAc): a deeper shelter reached
+            // through it (FreshDeeper) is re-committed (RecommitDeeper, surfaced by the
+            // ShelterConstrained warn and counter, not a strike); the same shelter with the
+            // refusals already known (Equal + shelter_constrained) is SteadyConstrained; the
+            // same shelter with a refusal that was not known at commit, and every other
+            // relation, is a strike.
             if (rc != ERROR_FILE_NOT_FOUND && rc != ERROR_PATH_NOT_FOUND) {
                 if (r.walk_refused < 255)
                     r.walk_refused = static_cast<std::uint8_t>(r.walk_refused + 1);
@@ -1058,9 +1065,12 @@ struct RegWatch {
     /// commit_locked (a new handle replenishes the excuse), so a second such answer on the same
     /// handle is a strike. `shelter_constrained` records that the walk which produced the
     /// installed shelter was refused at an ancestor (ProbeResult::walk_refused > 0) and
-    /// `shelter_constrained_warned` is its once-per-episode warn flag; both are written at
-    /// commit and cleared by a clean decided result, and read only by the Ancestor verdict
-    /// (#7877 item 33).
+    /// `shelter_constrained_warned` is its warn flag, claimed when the warn is logged: once per
+    /// blind episode between commits. Both are written at every commit (commit_locked resets
+    /// the flag) and both are cleared by a clean decided sample (finish_verify_locked), which
+    /// re-arms the warn, so a refusal that returns after a clean sample warns again; an
+    /// Ancestor watch that re-commits on sibling churn can therefore log it once per commit.
+    /// Read only by the Ancestor verdict (#7877 item 33).
     unsigned unverifiable_streak{0};
     bool deleted_excused{false};
     bool shelter_constrained{false};
@@ -2116,11 +2126,16 @@ private:
             return;
         }
         // Retire the superseded key/event (closing a real key signals the OLD event, which is
-        // exactly why each probe brings its own) - off-lock. A superseded predefined root is
-        // never closed (RegKeyHandle::reset): that close would signal every notify pending on
-        // the shared pseudo-handle. Its own pending notify stays queued against the closed old
-        // event, a bounded cost (about 90 B of kernel paged pool each, drained by the next
-        // change at the root or at process exit; round 2 rig, build 26100.2605, RESULTS.md).
+        // exactly why each probe brings its own) - off-lock. A superseded or retired
+        // predefined root is never closed (RegKeyHandle::reset, guard 1): that close would
+        // signal every notify pending on the shared pseudo-handle. So its own pending notify
+        // registration (about 90 B of kernel paged pool plus the event reference) stays
+        // queued on the shared pseudo-handle. It drains only at the next change of a
+        // top-level child of that root: often for HKCU, effectively never for HKLM, HKU and
+        // HKCR (that is, at process exit). The cost is bounded per arm or retire cycle, not
+        // capped in aggregate, and it is driven by policy pushes and retries, never by
+        // verification (a verification never touches the root). Round 2 rig, build
+        // 26100.2605, RESULTS.md.
         if (w.event)
             work.old_events.push_back(std::move(w.event));
         if (w.open_key)
@@ -2139,8 +2154,12 @@ private:
         // A new handle ends the episode of the old one (#7877 item 32): the strike streak, the
         // deleted excuse and the blind-episode warn all belong to the handle that was replaced,
         // so the next blind result after a recovery warns again and a repeated delete race on a
-        // long-lived watch cannot walk it to a false fault. Scalar stores only: commit_locked
-        // also runs inside watch(), where nothing may allocate beyond its reservations.
+        // long-lived watch cannot walk it to a false fault. Every line item 32 and 33 add to
+        // commit_locked is a scalar write or the try-guarded stage_warn_locked, and allocates
+        // nothing. commit_locked as a whole is NOT nothrow: the Emit staging below (under a
+        // pending resync debt) copies spark_key into a std::string and can throw bad_alloc.
+        // The push precedes the needs_resync clear, so the debt is kept, and the sweep pass
+        // unwinds (unwind_pass_locked); the sweeper re-stages the debt on a later pass.
         w.undecided_warned = false;
         w.unverifiable_streak = 0;
         w.deleted_excused = false;
@@ -2161,8 +2180,9 @@ private:
                                   "the key's canonical name could not be read at commit");
         }
         // A shelter installed after the walk was refused at an ancestor (#7877 item 33): counted
-        // at every such commit, and warned once per episode while the check is on (the flag was
-        // reset above), so a constrained shelter is never silent.
+        // at every such commit, and warned while the check is on (the flag was reset above, so
+        // each commit may warn once; later it warns once per blind episode, because a clean
+        // decided sample re-arms it), so a constrained shelter is never silent.
         if (res.walk_refused > 0) {
             commit_shelter_constrained_.fetch_add(1, std::memory_order_relaxed);
             if (path_verify_interval().count() > 0)
@@ -2313,8 +2333,11 @@ private:
     ///      beside any other indecision. The strike's fault stages today's "could not decide"
     ///      warn first when this blind episode has not warned (the duplicate's own warn
     ///      stands in for it when no duplicate could be taken). Residual: a fire-converted
-    ///      re-arm between two blind verifications re-arms that warn, so a name-unreadable but
-    ///      openable watch logs about two lines per episode. One rule for both modes (D13): an
+    ///      re-arm between two blind verifications re-arms that warn, so that episode can log
+    ///      the "could not decide" line twice. A fault cycle of a watch whose names stay
+    ///      unreadable is about four lines: that warn, fail_backend_locked's "establishing ...
+    ///      failed" warn, the engine's FAULTED warn and its "recovered" info after the retry
+    ///      (spark_engine.cpp). One rule for both modes (D13): an
     ///      Ancestor watch with a deleted held shelter is excused once only beside a DECIDED
     ///      constrained or root fresh walk (the sole indecision); beside a clean readable walk it
     ///      re-commits (the shelter is re-resolved: A1), beside an appeared target it stages the
@@ -2857,6 +2880,9 @@ private:
                                  ::yuzu::log_key_token(wn.key), wn.what);
                     break;
                 case SweepWork::StagedWarn::Kind::ShelterConstrained:
+                    // The literal's closing clause ("not logged again for this watch until its
+                    // next commit") is narrower than the code: a clean decided sample also
+                    // re-arms the flag (finish_verify_locked), and every commit resets it.
                     spdlog::warn("spark_registry: the shelter is constrained for '{}' ({}, {}): the "
                                  "watch is sheltered on an ancestor of its path that may be "
                                  "shallower than the path allows, because a key between them "
