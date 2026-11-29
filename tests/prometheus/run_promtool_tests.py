@@ -2,9 +2,10 @@
 r"""Run the Prometheus alert-rule unit tests under promtool.
 
 THIS SCRIPT IS THE ONLY HOME for the promtool invocation and for the pinned
-image. `.github/workflows/docs-lint.yml`'s `prometheus-rules` job calls it with
-`YUZU_TEST_ENABLE_PROMTOOL_DOCKER=1` and `meson test --suite docs` calls it
-without, so CI and a local run are provably the same code. That follows the
+image. `.github/workflows/docs-lint.yml`'s `prometheus-rules-slice` jobs call
+it with `YUZU_TEST_ENABLE_PROMTOOL_DOCKER=1` (and its `prometheus-rules` job
+calls `--verify-slices`), and `meson test --suite docs` calls it without, so CI
+and a local run are provably the same code. That follows the
 pattern this repo already uses for a CI-pulled image - `PROBE_IMAGE` in
 `scripts/ci/verify-healthcheck-invariants.sh`, `PG_IMAGE` in
 `scripts/ci/ensure-postgres.sh`: the pin lives in the script and the workflows
@@ -54,9 +55,24 @@ THE PUBLISHED STATUS CHECK IS NAMED "Prometheus alert rules", not
 name. docs/testing/unit-test-conventions.md points here for this fact, so it
 must stay.
 
+CI SPLITS THE SHIPPED SUITE ACROSS RUNNERS. One 4-vCPU runner ran its slowest
+shard in about 150 s against a 240 s per-call limit, and timed out whenever the
+hosted runner was slow. So docs-lint.yml runs this script once per matrix leg
+with `--slice I/N --report FILE`: leg I runs only every Nth case of the shipped
+test file, starting at case I-1, against both the real rules and the canary's
+broken copy. The extracted gate is small and runs whole in every leg. The
+`prometheus-rules` job (the "Prometheus alert rules" check) then runs
+`--verify-slices DIR --slices N` over the legs' reports, and that is what turns
+N partial runs back into evidence about the whole suite: every leg reported,
+the legs' cases add up to every case in the file exactly, and at least one leg's
+canary reddened. A leg on its own proves only its slice, which is why `--slice`
+refuses to run without `--report`. A run without `--slice` (meson, a developer)
+behaves exactly as before.
+
 `--selftest` exercises the pure logic - version parsing, docker argv
-construction, the vacuity verdict, the test-file sharding (against a fake
-promtool), and the assertion COUNTER itself against
+construction, the vacuity verdict, the test-file sharding and slicing and the
+sliced canary (against a fake promtool), the slice-report verifier, and the
+assertion COUNTER itself against
 synthetic docs with known answers - with no promtool, no docker and no network, matching `scripts/ci/flake-retry.py
 --selftest` and `scripts/ci/check-plugin-spawn-lexical.sh --selftest`.
 """
@@ -362,9 +378,58 @@ def plan_shards(text: str, max_shards: int) -> tuple[list[str] | None, str]:
     return shards, ""
 
 
+def parse_slice(arg: str) -> tuple[int, int]:
+    """`"I/N"` -> `(I, N)`, 1 <= I <= N, N >= 2. Raises ValueError otherwise.
+
+    1-based so the number in a CI job's name is the number it passes. N == 1 is
+    refused rather than read as "the whole file": a one-slice matrix would put
+    the aggregation machinery around a run that needs none, and a typo is the
+    likelier cause.
+    """
+    m = re.fullmatch(r"([1-9]\d*)/([1-9]\d*)", arg)
+    if not m:
+        raise ValueError(f"--slice wants I/N (for example 2/4), got {arg!r}")
+    i, n = int(m.group(1)), int(m.group(2))
+    if n < 2 or i > n:
+        raise ValueError(f"--slice {arg}: need 1 <= I <= N and N >= 2")
+    return i, n
+
+
+def cut_slice(text: str, part: tuple[int, int]) -> tuple[str | None, list[int] | None, str]:
+    """Slice I of N of the test file `text`: `(slice_text, case_indices, "")`.
+
+    The slice is `plan_shards(text, N)[I-1]`, so it is cut by the same
+    byte-preserving, re-verified planner as a shard and holds the cases at
+    0-based indices I-1, I-1+N, I-1+2N... (`plan_shards` checks each cut against
+    exactly that `seq.value[k::n]` selection). Returns `(None, None, reason)`
+    when the file cannot be cut into N slices - the planner refused it, or it has
+    fewer than N cases - and the caller then runs the WHOLE file in this leg.
+    Running more than a slice is never wrong, only slower; the report then
+    claims every case, so the verifier still sees full coverage.
+
+    PURE, so `run_test_rules` (what the leg runs) and `write_slice_report` (what
+    the leg claims it ran) compute the same answer from the same bytes.
+    """
+    i, n = part
+    slices, why = plan_shards(text, n)
+    if slices is None:
+        return None, None, why
+    if len(slices) != n:
+        return None, None, f"it has fewer than {n} cases"
+    import yaml  # plan_shards succeeded, so PyYAML is present and the text loads
+    total = len(yaml.safe_load(text)["tests"])
+    return slices[i - 1], list(range(i - 1, total, n)), ""
+
+
 def run_test_rules(promtool_argv: list[str], tests_argv: str, tests_host: Path, *,
-                   timeout: int, quiet: bool = False) -> tuple[int, str]:
+                   timeout: int, quiet: bool = False,
+                   part: tuple[int, int] | None = None) -> tuple[int, str]:
     """`promtool test rules` over `tests_host`, split across parallel processes.
+
+    With `part` = (I, N) it runs only slice I of N (`cut_slice`), still split
+    across parallel processes; when the file cannot be cut it runs all of it.
+    A slice the shard planner will not split further (one case, say) runs as a
+    single temp file - never as the original, which would run every case.
 
     `tests_argv` is the same file as promtool sees it (a /w/... path under
     docker, the host path natively); `tests_host` is where THIS process can read
@@ -380,11 +445,26 @@ def run_test_rules(promtool_argv: list[str], tests_argv: str, tests_host: Path, 
     `inspect_test_file` then fails the run.
     """
     shard_texts, why = None, "the file could not be read"
+    sliced = None
     try:
         # newline="" keeps the file's own line endings, so a shard is a byte-exact
         # cut of the original and no platform translates it on the way out.
         with open(tests_host, encoding="utf-8", newline="") as fh:
-            shard_texts, why = plan_shards(fh.read(), TEST_SHARDS)
+            text = fh.read()
+        if part is not None:
+            sliced, covered, slice_why = cut_slice(text, part)
+            if sliced is None:
+                print(f"slice {part[0]} of {part[1]}: running ALL of "
+                      f"{Path(tests_argv).name}: {slice_why}", flush=True)
+            else:
+                print(f"slice {part[0]} of {part[1]}: {len(covered)} case(s) of "
+                      f"{Path(tests_argv).name}", flush=True)
+                text = sliced
+        shard_texts, why = plan_shards(text, TEST_SHARDS)
+        if shard_texts is None and sliced is not None:
+            # The slice must run as itself: falling back to the original here
+            # would run every case in every leg.
+            shard_texts, why = [sliced], ""
     except (OSError, ValueError):
         pass
     if shard_texts is None:
@@ -790,10 +870,18 @@ def build_canary_tree(dest: Path, rules_rel: str, tests_rel: str,
         path.chmod(0o755 if path.is_dir() else 0o644)
 
 
+class GateResult(NamedTuple):
+    """`rc` is the gate's verdict. `canary_reddened` says whether the suite went
+    red against the broken copy (None when no canary ran). It only matters for
+    a SLICED gate: an unsliced gate whose canary stays green never returns."""
+    rc: int
+    canary_reddened: bool | None = None
+
+
 def gate(promtool_argv: list[str], rules: str, tests: str, *,
         rules_rel: str = RULES, tests_rel: str = TESTS,
         canary_from: str = CANARY_FROM, canary_to: str = CANARY_TO,
-        canary_for=None) -> int:
+        canary_for=None, part: tuple[int, int] | None = None) -> GateResult:
     """`check rules`, `test rules`, prove the run was not vacuous, then prove
     the behaviour suite is testing THE RULES FILE UNDER TEST (`rules`/
     `rules_rel` - the shipped file by default, or whichever file a caller
@@ -817,21 +905,30 @@ def gate(promtool_argv: list[str], rules: str, tests: str, *,
     paths. An earlier revision reimplemented Go's `filepath.Glob` in Python to
     answer this same question and produced FOUR findings doing it - Python's
     `**` recurses and Go's does not. Ask promtool instead of modelling it.
+
+    WITH `part` (a CI slice) both `test rules` runs cover only that slice, and
+    a canary that stays GREEN is not a failure here: the cases that catch the
+    mutation may all sit in another slice. The gate returns
+    `canary_reddened=False` instead, and `verify_slice_reports` fails the run
+    unless SOME slice reddened - the same "the suite as a whole notices" test,
+    decided where every slice's answer is visible. Every other canary check
+    (the mutated copy was read back, a non-zero exit was a real test failure)
+    still fails the leg on its own.
     """
     rc, check_out = run(promtool_argv + ["check", "rules", rules], timeout=120)
     if rc:
-        return rc
+        return GateResult(rc)
     rc, test_out = run_test_rules(promtool_argv, tests, REPO_ROOT / tests_rel,
-                                  timeout=TEST_RULES_TIMEOUT)
+                                  timeout=TEST_RULES_TIMEOUT, part=part)
     if rc:
-        return rc
+        return GateResult(rc)
     reason = check_gate_output(check_out, test_out,
                                inspect_test_file(tests_rel, strict=True),
                                tests_label=tests_rel)
     if reason:
         sys.exit(f"FAIL: promtool exited 0 but the run proves nothing - {reason}")
     if canary_for is None:
-        return 0
+        return GateResult(0)
     # A UNIQUE directory per call, not a fixed name (#2340 PR-4 adversarial
     # review, UP-1). This function now runs TWICE per script invocation (once
     # per gate) - a fixed ".promtool-canary" name meant a second concurrent
@@ -850,7 +947,8 @@ def gate(promtool_argv: list[str], rules: str, tests: str, *,
         # arm below.
         canary_rc, canary_out = run_test_rules(canary_argv, canary_tests,
                                                tmp / tests_rel,
-                                               timeout=TEST_RULES_TIMEOUT, quiet=True)
+                                               timeout=TEST_RULES_TIMEOUT, quiet=True,
+                                               part=part)
         canary_check_rc, canary_check_out = run(
             canary_argv + ["check", "rules", canary_rules], timeout=120, quiet=True)
     finally:
@@ -892,6 +990,10 @@ def gate(promtool_argv: list[str], rules: str, tests: str, *,
             f"failure, so we do not know whether the suite would have caught it. "
             f"This is not a pass.\n{canary_out.strip()[:500]}"
         )
+    if canary_rc == 0 and part is not None:
+        print(f"canary: slice {part[0]} of {part[1]} stayed green against the broken "
+              f"rules; the verifier requires some slice to redden", flush=True)
+        return GateResult(0, canary_reddened=False)
     if canary_rc == 0:
         sys.exit(
             f"FAIL: the suite stayed GREEN against a deliberately broken copy of "
@@ -907,7 +1009,139 @@ def gate(promtool_argv: list[str], rules: str, tests: str, *,
         )
     print("canary: suite reddens against broken rules - it is testing them",
           flush=True)
-    return 0
+    return GateResult(0, canary_reddened=True)
+
+
+SLICE_REPORT_FORMAT = 1
+_SLICE_REPORT_KEYS = {"format", "tests_file", "slice", "of", "cases_total",
+                      "covered", "canary_reddened", "sha"}
+
+
+def write_slice_report(path: Path, part: tuple[int, int], canary_reddened: bool) -> None:
+    """What this leg proved, for `verify_slice_reports`. Written only after
+    both gates passed, so a report's existence means its leg went green.
+
+    `covered` is recomputed by `cut_slice` from the same bytes `run_test_rules`
+    cut, so it names the cases the leg ran; when the file could not be cut the
+    leg ran all of it and claims all of it. `cases_total` is the strict
+    assertion counter's case count, so a leg and the verifier count cases the
+    same way.
+    """
+    total = inspect_test_file(TESTS, strict=True).cases
+    with open(REPO_ROOT / TESTS, encoding="utf-8", newline="") as fh:
+        _, covered, _ = cut_slice(fh.read(), part)
+    report = {
+        "format": SLICE_REPORT_FORMAT,
+        "tests_file": TESTS,
+        "slice": part[0],
+        "of": part[1],
+        "cases_total": total,
+        "covered": covered if covered is not None else list(range(total)),
+        "canary_reddened": canary_reddened,
+        "sha": os.environ.get("GITHUB_SHA", ""),
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(report) + "\n", encoding="utf-8")
+    print(f"wrote slice report {path} ({len(report['covered'])} of {total} cases)",
+          flush=True)
+
+
+def verify_slice_reports(reports: list, slices: int, total: int, sha: str) -> list[str]:
+    """Everything wrong with a set of leg reports; empty means they add up.
+
+    This is the check that makes N partial runs evidence about the whole suite,
+    so it fails closed on anything it does not recognise. `slices` and `total`
+    come from the VERIFIER's side - the workflow's slice count and this
+    checkout's own case count - never from the reports, so a missing leg cannot
+    shrink the expectation to match itself. It requires: exactly `slices`
+    well-formed reports for THIS test file and commit, one per slice number
+    1..slices; every report counting `total` cases; the covered case indices
+    together equal to 0..total-1 (an overlap is allowed - a leg that could not
+    cut the file ran all of it); and at least one canary that reddened.
+    """
+    problems = []
+    if slices < 2:
+        return [f"--slices must be at least 2, got {slices}"]
+    if total < 1:
+        return [f"{TESTS} has no cases to cover"]
+    seen: dict[int, int] = {}
+    union: set[int] = set()
+    reddened = False
+    for n, rep in enumerate(reports):
+        where = f"report {n + 1}"
+        if not isinstance(rep, dict) or set(rep) != _SLICE_REPORT_KEYS:
+            problems.append(f"{where} is not a slice report with exactly the keys "
+                            f"{sorted(_SLICE_REPORT_KEYS)}")
+            continue
+        if isinstance(rep["slice"], int) and not isinstance(rep["slice"], bool):
+            where = f"slice {rep['slice']}'s report"
+        if rep["format"] != SLICE_REPORT_FORMAT:
+            problems.append(f"{where} has format {rep['format']!r}, "
+                            f"want {SLICE_REPORT_FORMAT}")
+        if rep["tests_file"] != TESTS:
+            problems.append(f"{where} covers {rep['tests_file']!r}, not {TESTS}")
+        if rep["of"] != slices or isinstance(rep["of"], bool):
+            problems.append(f"{where} ran as one of {rep['of']!r} slices, but the "
+                            f"verifier expects {slices}: the matrix and --slices disagree")
+        s = rep["slice"]
+        if not isinstance(s, int) or isinstance(s, bool) or not 1 <= s <= slices:
+            problems.append(f"{where} has slice number {s!r}, outside 1..{slices}")
+        else:
+            seen[s] = seen.get(s, 0) + 1
+        if rep["cases_total"] != total or isinstance(rep["cases_total"], bool):
+            problems.append(f"{where} counted {rep['cases_total']!r} cases, but this "
+                            f"checkout of {TESTS} has {total}")
+        cov = rep["covered"]
+        if (not isinstance(cov, list)
+                or not all(isinstance(c, int) and not isinstance(c, bool)
+                           and 0 <= c < total for c in cov)
+                or len(set(cov)) != len(cov) or not cov):
+            problems.append(f"{where} has a malformed `covered` list (it must be "
+                            f"distinct case indices in 0..{total - 1}, at least one)")
+        else:
+            union.update(cov)
+        if not isinstance(rep["canary_reddened"], bool):
+            problems.append(f"{where} has a non-boolean canary_reddened")
+        elif rep["canary_reddened"]:
+            reddened = True
+        if sha and rep["sha"] != sha:
+            problems.append(f"{where} is for commit {rep['sha']!r}, not {sha}")
+    dupes = sorted(s for s, c in seen.items() if c > 1)
+    if dupes:
+        problems.append(f"more than one report for slice(s) {dupes}")
+    missing = sorted(set(range(1, slices + 1)) - set(seen))
+    if missing:
+        problems.append(f"no report for slice(s) {missing} - those cases were never "
+                        f"run, or the matrix lists fewer legs than --slices")
+    if len(reports) != slices:
+        problems.append(f"got {len(reports)} report(s), want exactly {slices}")
+    gap = sorted(set(range(total)) - union)
+    if gap and not problems:
+        problems.append(f"{len(gap)} of {total} case(s) were run by no slice "
+                        f"(first indices: {gap[:10]})")
+    if not reddened and not problems:
+        problems.append("no slice's canary reddened, so the suite as a whole stayed "
+                        "GREEN against a deliberately broken copy of the rules - it is "
+                        "not testing them (see gate()'s canary failure message)")
+    return problems
+
+
+def load_slice_reports(directory: Path) -> tuple[list, list[str]]:
+    """Every `*.json` file directly in `directory`, parsed. A file that is not
+    JSON is a problem, not a skip: anything in the reports directory was put
+    there as a report."""
+    reports, problems = [], []
+    if not directory.is_dir():
+        return [], [f"slice report directory {directory} does not exist"]
+    for path in sorted(directory.iterdir()):
+        if path.suffix != ".json":
+            problems.append(f"unexpected file {path.name} among the slice reports")
+            continue
+        try:
+            reports.append(json.loads(path.read_text(encoding="utf-8")))
+        except (OSError, ValueError) as ex:
+            problems.append(f"{path.name} is not readable JSON ({type(ex).__name__})")
+    return reports, problems
 
 
 def parse_major(version_output: str) -> int | None:
@@ -991,17 +1225,19 @@ def pull_with_retry() -> bool:
     # case is now 225 + 720x2 = 1665s under the docker opt-in (1440s on a native
     # promtool, no pull/probe; was 1185s / 960s before #7191). meson's
     # `timeout:` on this test covers that with margin (see tests/meson.build).
-    # `timeout-minutes` on the `prometheus-rules` job covers this script's
-    # docker-path ceiling (1665s) PLUS a second promtool-driven step
-    # (`blind_band_sweep.py --check`) sharing the same job, sized in its own
-    # comment to ~945s - see `docs-lint.yml`'s comment on this job for the
-    # combined arithmetic and current value. Sized to the WORST-CASE SUM of
-    # both steps' own documented ceilings, not to either step's typical
-    # measured runtime - sizing to typical runtime is exactly what let the
-    # second step ship with a per-call ceiling the shared budget could not
-    # actually survive if promtool ever genuinely wedges. Size any FURTHER
-    # addition the same way: against the job's total worst-case budget, not
-    # this comment's number alone - multiple consumers now draw from it.
+    # `timeout-minutes` on each `prometheus-rules-slice` leg covers this
+    # script's docker-path ceiling (1665s): a slice runs fewer cases in each
+    # call but has the same per-call limits, so its ceiling is unchanged. The
+    # second promtool-driven step (`blind_band_sweep.py --check`, ~945s by its
+    # own comment) shared that job's budget until the slice split and now has
+    # its own job, `prometheus-rules-sweep` - see `docs-lint.yml`'s comments
+    # on both for the arithmetic and current values. Sized to the WORST-CASE
+    # SUM of the documented ceilings, not to typical measured runtime - sizing
+    # to typical runtime is exactly what once let the sweep ship with a
+    # per-call ceiling the shared budget could not actually survive if
+    # promtool ever genuinely wedges. Size any FURTHER addition the same way:
+    # against the enclosing job's total worst-case budget, not this comment's
+    # number alone.
     #
     # Two attempts, not three: a transient blip clears in seconds and a second
     # try covers it. This still does not pretend to outlast an anonymous Docker
@@ -1094,7 +1330,8 @@ def sharding_selftest(failures: list[str]) -> None:
     def fail(msg: str) -> None:
         failures.append("run_test_rules: " + msg)
 
-    def go(tmp: Path, text: str, *, shards: int = 3, name: str = "t.test.yml"):
+    def go(tmp: Path, text: str, *, shards: int = 3, name: str = "t.test.yml",
+           part: tuple[int, int] | None = None):
         global TEST_SHARDS
         f = tmp / name
         if text is not None:
@@ -1105,7 +1342,7 @@ def sharding_selftest(failures: list[str]) -> None:
         TEST_SHARDS = shards
         with contextlib.redirect_stdout(io.StringIO()):
             try:
-                res = run_test_rules(argv, str(f), f, timeout=60, quiet=True)
+                res = run_test_rules(argv, str(f), f, timeout=60, quiet=True, part=part)
             except BaseException as ex:  # noqa: BLE001 - reported as a failure
                 res = ex
         recs = [json.loads(q.read_text()) for q in sorted(tmp.glob("log.*.rec"))]
@@ -1211,6 +1448,55 @@ def sharding_selftest(failures: list[str]) -> None:
                     or any(r["top"] != {"evaluation_interval": "1m", "rule_files": ["r.yml"]}
                            for r in recs)):
                 fail(f"head/tail not repeated in every shard: {recs!r} / {res!r}")
+            # SLICES (the CI multi-runner split). Slice I of N runs exactly the
+            # cases at indices I-1, I-1+N, ... - still sharded locally, never the
+            # original - and `cut_slice`'s claim (what the report says) names
+            # exactly the cases the fake was handed. Over all I the slices
+            # partition the file. 11 cases, 3 slices: sizes 4/4/3.
+            names11 = [f"s{i}" for i in range(11)]
+            union = []
+            for i in (1, 2, 3):
+                res, recs, calls, left, f = go(tmp, doc(names11), shards=2, part=(i, 3))
+                got = sorted(n[1] for r in recs for n in r["names"])
+                want = sorted(names11[i - 1::3])
+                _, claim, _ = cut_slice(f.read_text(encoding="utf-8"), (i, 3))
+                if (not ok(res) or res[0] != 0 or got != want or f.name in calls
+                        or len(recs) != 2 or left):
+                    fail(f"slice {i}/3 ran {got!r}, want {want!r} sharded in 2 "
+                         f"(calls={calls!r} left={left!r} res={res!r})")
+                if claim is None or [names11[c] for c in claim] != names11[i - 1::3]:
+                    fail(f"slice {i}/3's claimed cases {claim!r} are not what it ran")
+                union += got
+            if sorted(union) != sorted(names11):
+                fail(f"the three slices do not partition the file: {sorted(union)!r}")
+            # A failing case reddens its OWN slice only.
+            nm = list(names11)
+            nm[4] = "FAIL"  # index 4 -> slice 2 of 3
+            for i, want_rc in ((1, 0), (2, 1), (3, 0)):
+                res, *_ = go(tmp, doc(nm), shards=2, part=(i, 3))
+                if not ok(res) or (res[0] != 0) != bool(want_rc):
+                    fail(f"a failing case in slice 2 gave slice {i} rc {res!r}")
+            # A one-case slice that the shard planner will not split runs as a
+            # temp file of its own, NOT as the original (which would run all 4).
+            res, recs, calls, left, f = go(tmp, doc(["a", "b", "c", "d"]), shards=3,
+                                           part=(2, 3))
+            got = sorted(n[1] for r in recs for n in r["names"])
+            if not ok(res) or got != ["b"] or f.name in calls or left:
+                fail(f"a one-case slice ran {got!r} (calls={calls!r}), want only 'b' "
+                     f"from a temp file")
+            # Fewer cases than slices: the leg runs ALL of them, and claims none
+            # (None), which the report turns into "all".
+            res, recs, calls, left, f = go(tmp, doc(["a", "b"]), shards=3, part=(1, 3))
+            got = sorted(n[1] for r in recs for n in r["names"])
+            if not ok(res) or got != ["a", "b"]:
+                fail(f"a file with fewer cases than slices ran {got!r}, want all")
+            if cut_slice(f.read_text(encoding="utf-8"), (1, 3))[1] is not None:
+                fail("cut_slice claimed a slice of a file it could not cut")
+            # A file the planner refuses runs whole, unsplit, as today.
+            res, recs, calls, left, f = go(tmp, "rule_files: []\ntests:\n- name: &a x\n"
+                                           "- name: *a\n- name: z\n", shards=3, part=(1, 2))
+            if not ok(res) or calls != [f.name]:
+                fail(f"a refused file under a slice did not run unsplit: {calls!r}")
             # Runs the ORIGINAL file, once, unsplit.
             unsplit = (
                 ("one case", doc(["only"]), 3),
@@ -1259,6 +1545,204 @@ def sharding_selftest(failures: list[str]) -> None:
                 fail(f"PyYAML unavailable did not run the unsplit file: {res!r} {calls!r}")
     finally:
         TEST_SHARDS, run = saved_shards, saved_run
+
+
+# Fake promtool for `slice_gate_selftest`. `check rules` reports two rules. `test
+# rules` reads the rules file its test file's `rule_files[0]` names (relative to
+# the test file, as promtool resolves it) and fails every case named POS* when
+# that file holds the canary's MUTATED text - so the suite reddens against the
+# broken copy only through the cases that test the mutated rule.
+_FAKE_GATE_PROMTOOL = r"""
+import pathlib, sys
+import yaml
+args = sys.argv[1:]
+p = pathlib.Path(args[-1])
+if args[:2] == ["check", "rules"]:
+    print("  SUCCESS: 2 rules found"); sys.exit(0)
+doc = yaml.safe_load(p.read_text(encoding="utf-8"))
+rules = (p.parent / doc["rule_files"][0]).read_text(encoding="utf-8")
+bad = [c["name"] for c in doc["tests"]
+       if "MUTATED" in rules and str(c["name"]).startswith("POS")]
+if bad:
+    print("  FAILED: " + ", ".join(bad)); sys.exit(1)
+print("  SUCCESS")
+"""
+
+
+def slice_gate_selftest(failures: list[str]) -> None:
+    """Drive `gate()` itself with a slice, over a throwaway tree standing in for
+    the repo: the canary that catches the mutation lives in ONE slice, so only
+    that leg reports `canary_reddened=True`, the others pass with False rather
+    than failing, and an unsliced gate keeps the old rule (a green canary
+    exits). Skipped without PyYAML, like `sharding_selftest`."""
+    global REPO_ROOT, TEST_SHARDS
+    try:
+        import yaml  # noqa: F401 - the fake promtool child needs it
+    except ImportError:
+        print("note: slice gate selftest skipped (PyYAML unavailable)", flush=True)
+        return
+    saved_root, saved_shards = REPO_ROOT, TEST_SHARDS
+    argv = [sys.executable, "-c", _FAKE_GATE_PROMTOOL]
+
+    def tree(root: Path, names: list[str]) -> None:
+        (root / "r").mkdir(exist_ok=True)
+        (root / "t").mkdir(exist_ok=True)
+        (root / "r" / "rules.yml").write_text("groups: []\n# expr: ORIGINAL\n",
+                                              encoding="utf-8")
+        cases = "".join(f"- name: {n}\n  alert_rule_test:\n  - eval_time: 1m\n"
+                        f"    alertname: A\n" for n in names)
+        (root / "t" / "x.test.yml").write_text(
+            "rule_files: [../r/rules.yml]\ntests:\n" + cases, encoding="utf-8")
+
+    def run_gate(part):
+        with contextlib.redirect_stdout(io.StringIO()):
+            try:
+                return gate(argv, str(REPO_ROOT / "r/rules.yml"),
+                            str(REPO_ROOT / "t/x.test.yml"),
+                            rules_rel="r/rules.yml", tests_rel="t/x.test.yml",
+                            canary_from="ORIGINAL", canary_to="MUTATED",
+                            canary_for=lambda d: (argv, str(d / "t/x.test.yml"),
+                                                  str(d / "r/rules.yml")),
+                            part=part)
+            except SystemExit as ex:
+                return ex
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="yuzu_test_promtool_slicegate_") as td:
+            REPO_ROOT = Path(td)
+            TEST_SHARDS = 2
+            # POS at index 4 -> slice 2 of 3 (indices 1, 4).
+            tree(REPO_ROOT, ["c0", "c1", "c2", "c3", "POS4", "c5"])
+            for i, want in ((1, False), (2, True), (3, False)):
+                got = run_gate((i, 3))
+                if got != GateResult(0, canary_reddened=want):
+                    failures.append(f"sliced gate {i}/3: got {got!r}, want "
+                                    f"GateResult(0, canary_reddened={want})")
+            got = run_gate(None)
+            if got != GateResult(0, canary_reddened=True):
+                failures.append(f"unsliced gate with a reddening canary: got {got!r}")
+            # No case catches the mutation: unsliced still EXITS (unchanged rule),
+            # each slice passes with False - and the verifier is what fails it.
+            tree(REPO_ROOT, ["c0", "c1", "c2", "c3", "c4", "c5"])
+            if not isinstance(run_gate(None), SystemExit):
+                failures.append("an unsliced gate whose canary stayed green did not exit")
+            for i in (1, 2, 3):
+                got = run_gate((i, 3))
+                if got != GateResult(0, canary_reddened=False):
+                    failures.append(f"sliced gate {i}/3 with no reddening case: got {got!r}")
+            if [p.name for p in REPO_ROOT.iterdir() if p.name.startswith(".promtool-")]:
+                failures.append("the sliced gate left canary or shard files behind")
+    finally:
+        REPO_ROOT, TEST_SHARDS = saved_root, saved_shards
+
+
+def slice_verify_selftest(failures: list[str]) -> None:
+    """`verify_slice_reports`, `load_slice_reports`, `parse_slice` and the CLI's
+    pairing rules against inputs with known answers. Pure; no promtool."""
+    def check(name: str, got, want):
+        if got != want:
+            failures.append(f"{name}: got {got!r}, want {want!r}")
+
+    check("slice 2/4", parse_slice("2/4"), (2, 4))
+    check("slice 4/4", parse_slice("4/4"), (4, 4))
+    for bad in ("0/4", "5/4", "1/1", "a/4", "1/4/2", " 1/4", "01/4", "1/0", "", "1"):
+        try:
+            parse_slice(bad)
+            failures.append(f"parse_slice accepted {bad!r}")
+        except ValueError:
+            pass
+    for argv in (["--slice", "1/4"], ["--report", "x"], ["--verify-slices", "d"],
+                 ["--slices", "4"], ["--slice", "9/4", "--report", "x"],
+                 ["--verify-slices", "d", "--slices", "4", "--slice", "1/4",
+                  "--report", "x"], ["--selftest", "--slices", "4"]):
+        with contextlib.redirect_stderr(io.StringIO()):
+            try:
+                parse_args(argv)
+                failures.append(f"parse_args accepted {argv!r}")
+            except SystemExit:
+                pass
+    check("CLI slice", parse_args(["--slice", "3/4", "--report", "r.json"])[1], (3, 4))
+    check("CLI plain", parse_args([])[1], None)
+
+    def reports(n=3, total=10, red=2):
+        return [{"format": SLICE_REPORT_FORMAT, "tests_file": TESTS, "slice": i,
+                 "of": n, "cases_total": total, "covered": list(range(i - 1, total, n)),
+                 "canary_reddened": i == red, "sha": "abc"} for i in range(1, n + 1)]
+
+    def verdict(reps, n=3, total=10, sha="abc"):
+        return verify_slice_reports(reps, n, total, sha)
+
+    check("a complete set", verdict(reports()), [])
+    check("no sha to compare (local)", verdict(reports(), sha=""), [])
+    full = reports()
+    full[0]["covered"] = list(range(10))  # a leg that could not cut runs all
+    check("an overlapping leg", verdict(full), [])
+
+    def bad(label, reps, want, **kw):
+        got = verdict(reps, **kw)
+        if not any(want in p for p in got):
+            failures.append(f"verify_slice_reports({label}) = {got!r}, want a "
+                            f"problem mentioning {want!r}")
+
+    bad("a missing leg", reports()[:2], "no report for slice(s) [3]")
+    reps = reports()
+    reps[2] = dict(reps[0])
+    bad("a duplicated leg", reps, "more than one report")
+    bad("matrix vs --slices", reports(n=4), "disagree", n=3)
+    bad("an extra leg", reports() + [reports()[0]], "want exactly 3")
+    bad("a stale case count", reports(total=9), "counted 9")
+    reps = reports()
+    reps[0]["covered"] = [0, 3, 6]  # index 9 now run by nobody
+    bad("a coverage gap", reps, "run by no slice")
+    bad("no canary reddened", reports(red=0), "no slice's canary reddened")
+    bad("another commit", reports(), "not xyz", sha="xyz")
+    reps = reports()
+    reps[1]["sha"] = "def"
+    bad("one leg from another commit", reps, "not abc")
+    reps = reports()
+    reps[0]["extra"] = 1
+    bad("an unknown key", reps, "exactly the keys")
+    reps = reports()
+    del reps[0]["canary_reddened"]
+    bad("a missing key", reps, "exactly the keys")
+    reps = reports()
+    reps[0]["slice"] = True
+    bad("a boolean slice number", reps, "outside 1..3")
+    reps = reports()
+    reps[0]["covered"] = []
+    bad("an empty covered list", reps, "malformed")
+    reps = reports()
+    reps[0]["covered"] = [0, 0, 3]
+    bad("a repeated index", reps, "malformed")
+    reps = reports()
+    reps[0]["covered"] = [0, 3, 10]
+    bad("an index past the end", reps, "malformed")
+    reps = reports()
+    reps[0]["canary_reddened"] = "yes"
+    bad("a non-boolean canary", reps, "non-boolean")
+    reps = reports()
+    reps[0]["format"] = 2
+    bad("a future format", reps, "format")
+    reps = reports()
+    reps[0]["tests_file"] = "tests/other.test.yml"
+    bad("another test file", reps, "covers")
+    bad("not a dict", ["x", *reports()[1:]], "exactly the keys")
+    bad("one slice", reports(n=1), "at least 2", n=1)
+
+    with tempfile.TemporaryDirectory(prefix="yuzu_test_promtool_reports_") as td:
+        d = Path(td)
+        for rep in reports():
+            (d / f"slice-{rep['slice']}.json").write_text(json.dumps(rep), encoding="utf-8")
+        reps, probs = load_slice_reports(d)
+        check("load three reports", (len(reps), probs), (3, []))
+        (d / "notes.txt").write_text("x", encoding="utf-8")
+        (d / "broken.json").write_text("{", encoding="utf-8")
+        _, probs = load_slice_reports(d)
+        if len(probs) != 2:
+            failures.append(f"load_slice_reports missed a stray or broken file: {probs!r}")
+        _, probs = load_slice_reports(d / "absent")
+        if not probs:
+            failures.append("load_slice_reports accepted a missing directory")
 
 
 def selftest() -> int:
@@ -1438,6 +1922,8 @@ def selftest() -> int:
     check("clean extraction", good, "- name: x\n  rules: []\n")
 
     sharding_selftest(failures)
+    slice_gate_selftest(failures)
+    slice_verify_selftest(failures)
 
     for f in failures:
         print(f"SELFTEST FAIL: {f}", flush=True)
@@ -1445,9 +1931,99 @@ def selftest() -> int:
     return 1 if failures else 0
 
 
+def run_gates(argv: list[str], path_of, canary_argv_for, *,
+              part: tuple[int, int] | None, report: Path | None) -> int:
+    """Both gates, then the slice report when this is a CI slice.
+
+    `path_of(rel)` is how promtool names a repo file (`/w/<rel>` under docker,
+    the relative path natively, whose cwd is REPO_ROOT); `canary_argv_for(root)`
+    is the argv for promtool over a canary tree mounted at, or resolved
+    against, `root`. The shipped gate runs the slice; the extracted gate is a
+    few seconds of work and runs whole in every leg, so its canary keeps the
+    unsliced rule that it must redden in this very run.
+    """
+    def canary_for(tests_rel: str, rules_rel: str):
+        return lambda root: (canary_argv_for(root), path_of(tests_rel, root),
+                             path_of(rules_rel, root))
+
+    shipped = gate(argv, path_of(RULES), path_of(TESTS),
+                   canary_for=canary_for(TESTS, RULES), part=part)
+    if shipped.rc:
+        return shipped.rc
+    # SECOND GATE: the marker-extracted yuzu-guardian-journal group (#2340
+    # CH-2 + CH-5-PROM). Same machinery, its own rules/tests/canary - RULES
+    # itself stays commented; only the generated copy at EXTRACTED_RULES is
+    # ever handed to promtool.
+    extracted = gate(argv, path_of(EXTRACTED_RULES), path_of(EXTRACTED_TESTS),
+                     rules_rel=EXTRACTED_RULES, tests_rel=EXTRACTED_TESTS,
+                     canary_from=EXTRACTED_CANARY_FROM, canary_to=EXTRACTED_CANARY_TO,
+                     canary_for=canary_for(EXTRACTED_TESTS, EXTRACTED_RULES))
+    if extracted.rc:
+        return extracted.rc
+    if part is not None:
+        write_slice_report(report, part, bool(shipped.canary_reddened))
+    return 0
+
+
+def verify_main(directory: Path, slices: int) -> int:
+    """`--verify-slices DIR --slices N`: no promtool, no docker. Exit 0 only when
+    the legs' reports add up to the whole suite (`verify_slice_reports`)."""
+    total = inspect_test_file(TESTS, strict=True).cases
+    reports, problems = load_slice_reports(directory)
+    problems += verify_slice_reports(reports, slices, total,
+                                     os.environ.get("GITHUB_SHA", ""))
+    for p in problems:
+        print(f"FAIL: {p}", flush=True)
+        gh_error(p)
+    if problems:
+        return 1
+    print(f"slices: {slices} legs covered all {total} cases of {TESTS} and at least "
+          f"one canary reddened", flush=True)
+    return 0
+
+
+def parse_args(argv: list[str]):
+    import argparse  # noqa: PLC0415 - only the CLI path needs it
+    ap = argparse.ArgumentParser(description="Run the Prometheus alert-rule tests "
+                                 "under promtool (see the module docstring).")
+    ap.add_argument("--selftest", action="store_true")
+    ap.add_argument("--slice", metavar="I/N",
+                    help="run only slice I of N of the shipped suite (CI)")
+    ap.add_argument("--report", type=Path, metavar="FILE",
+                    help="where a --slice leg writes what it proved (required with --slice)")
+    ap.add_argument("--verify-slices", type=Path, metavar="DIR",
+                    help="check the legs' reports in DIR add up to the whole suite")
+    ap.add_argument("--slices", type=int, metavar="N",
+                    help="how many legs --verify-slices expects (required with it)")
+    args = ap.parse_args(argv)
+    if args.selftest and (args.slice or args.report or args.verify_slices or args.slices):
+        ap.error("--selftest takes no other option")
+    if args.verify_slices is not None and (args.slice or args.report):
+        ap.error("--verify-slices does not run promtool; drop --slice/--report")
+    if (args.verify_slices is None) != (args.slices is None):
+        ap.error("--verify-slices and --slices go together")
+    if (args.slice is None) != (args.report is None):
+        # A leg proves only its slice; without a report nothing ever checks
+        # that the other slices ran, so its green would read as the suite's.
+        ap.error("--slice and --report go together")
+    part = None
+    if args.slice is not None:
+        try:
+            part = parse_slice(args.slice)
+        except ValueError as ex:
+            ap.error(str(ex))
+    return args, part
+
+
 def main(argv: list[str]) -> int:
-    if "--selftest" in argv:
+    args, part = parse_args(argv)
+    if args.selftest:
         return selftest()
+    if args.verify_slices is not None:
+        return verify_main(args.verify_slices, args.slices)
+    if args.report is not None:
+        # A stale report from an earlier run must never stand in for this one.
+        args.report.unlink(missing_ok=True)
 
     opted_in = bool(os.environ.get(DOCKER_OPT_IN))
 
@@ -1472,26 +2048,16 @@ def main(argv: list[str]) -> int:
             materialize_extracted_rules()
             # Native resolves the canary tree by absolute path; `run()`'s cwd is
             # REPO_ROOT, which is the wrong root for the mirror.
-            rc = gate([exe], RULES, TESTS,
-                     canary_for=lambda root: ([exe], str(root / TESTS),
-                                                    str(root / RULES)))
-            if rc:
-                return rc
-            # SECOND GATE: the marker-extracted yuzu-guardian-journal group
-            # (#2340 CH-2 + CH-5-PROM). Same machinery, its own rules/tests/
-            # canary - RULES itself stays commented; only the generated copy
-            # at EXTRACTED_RULES is ever handed to promtool.
-            return gate([exe], EXTRACTED_RULES, EXTRACTED_TESTS,
-                        rules_rel=EXTRACTED_RULES, tests_rel=EXTRACTED_TESTS,
-                        canary_from=EXTRACTED_CANARY_FROM, canary_to=EXTRACTED_CANARY_TO,
-                        canary_for=lambda root: ([exe], str(root / EXTRACTED_TESTS),
-                                                       str(root / EXTRACTED_RULES)))
+            return run_gates(
+                [exe],
+                lambda rel, root=None: rel if root is None else str(root / rel),
+                lambda root: [exe], part=part, report=args.report)
 
         print(
             f"SKIP: no usable promtool on PATH and {DOCKER_OPT_IN} is unset. Set "
             f"{DOCKER_OPT_IN}=1 to run them via the pinned image, or install a "
-            f"promtool {PINNED_MAJOR}.x. CI runs these in the `prometheus-rules` "
-            f"job either way.",
+            f"promtool {PINNED_MAJOR}.x. CI runs these in the docs-lint "
+            f"`prometheus-rules-slice` jobs either way.",
             flush=True,
         )
         return SKIP
@@ -1508,21 +2074,11 @@ def main(argv: list[str]) -> int:
         sys.exit(f"FAIL: could not pull {PROMTOOL_IMAGE} after {PULL_ATTEMPTS} attempts.")
 
     materialize_extracted_rules()
-    rc = gate(docker_argv(), f"/w/{RULES}", f"/w/{TESTS}",
-             canary_for=lambda root: (docker_argv(root), f"/w/{TESTS}",
-                                              f"/w/{RULES}"))
-    if rc:
-        return rc
-    # SECOND GATE: the marker-extracted yuzu-guardian-journal group (#2340
-    # CH-2 + CH-5-PROM). Same pinned image, same hardening, its own
-    # rules/tests/canary - RULES itself stays commented; only the generated
-    # copy at EXTRACTED_RULES (mounted read-only inside the SAME /w tree) is
-    # ever handed to promtool.
-    return gate(docker_argv(), f"/w/{EXTRACTED_RULES}", f"/w/{EXTRACTED_TESTS}",
-                rules_rel=EXTRACTED_RULES, tests_rel=EXTRACTED_TESTS,
-                canary_from=EXTRACTED_CANARY_FROM, canary_to=EXTRACTED_CANARY_TO,
-                canary_for=lambda root: (docker_argv(root), f"/w/{EXTRACTED_TESTS}",
-                                                 f"/w/{EXTRACTED_RULES}"))
+    # Same pinned image and hardening for both gates; the extracted rules copy
+    # is mounted read-only inside the SAME /w tree. The canary mounts its own
+    # mirror tree at /w, so its paths are /w/<rel> too.
+    return run_gates(docker_argv(), lambda rel, root=None: f"/w/{rel}",
+                     docker_argv, part=part, report=args.report)
 
 
 if __name__ == "__main__":
