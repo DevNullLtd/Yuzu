@@ -4365,7 +4365,10 @@ at engine level. That run is a flip-gate line, not a merge gate for #3972.
     `docs/user-manual/guaranteed-state.md`): their warning severity, and leaving out #2084's
     "while `yuzu_fleet_spark_unsupported` is above zero" condition, are accepted as satisfying
     that precondition. The ruling covers that alert precondition only. The alerts are not tuned
-    on fleet data and cover neither Service nor another operating system.
+    on fleet data and cover neither Service nor another operating system. Owner ruling (Dave,
+    2026-11-29): the liveness remainder of #2084, a dead or wedged Spark worker that is not
+    reported (FOLLOWUP-SERVICE-LIVENESS), still blocks the flip; it must be resolved or
+    explicitly accepted before the flip.
     An alert on the query above also wants the `for:` hold `docs/user-manual/metrics.md` gives
     for the mechanism series (at least two heartbeats, 60 s at the default 30 s heartbeat; a
     paging alert at least 10 minutes, tuned on fleet data).
@@ -4830,7 +4833,10 @@ not re-reconciled on recovery) is now SATISFIED - fixed and merged via PR #5021
 `!boot_inert`); see its section 5 entry, now closed. The
 per-mechanism fleet alert tracked in #2084 was a precondition as well: it has shipped for Windows
 File and Registry and, by owner ruling (Dave, 2026-11-28), satisfies that alert precondition only
-(terms in the section 5 #4685 entry). It is an episode detector, not a stuck-state detector
+(terms in the section 5 #4685 entry). Owner ruling (Dave, 2026-11-29): the liveness remainder of
+#2084, a dead or wedged Spark worker that is not reported (FOLLOWUP-SERVICE-LIVENESS), remains a
+precondition for the flip: resolved or explicitly accepted before it. The shipped alert
+is an episode detector, not a stuck-state detector
 (its `for:` hold means it normally does not see an episode shorter than the hold, and short
 episodes are the ones that leave rules stuck), and this entry tracks no alert
 on the section 5 query. #4704 (a blocked log sink stalled the Registry sweeper WHILE IT HELD

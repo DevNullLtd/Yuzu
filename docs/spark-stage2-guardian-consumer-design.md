@@ -103,6 +103,10 @@ history:
     report. Owner ruling the same day: the shipped alerts satisfy the flip precondition for the
     per-mechanism alert, and the Service worker-death liveness and arm-rejection counter
     remainders moved to follow-up issues (FOLLOWUP-SERVICE-LIVENESS, FOLLOWUP-REJECT-COUNTER).
+  - 2026-11-29 - #2084 (no design change): R5.7 (g)(4)'s blocked-sink limit corrected to the
+    asynchronous log hand-off (#4666 PR-2). Owner ruling (Dave, 2026-11-29): the liveness
+    remainder, a dead or wedged Spark worker that is not reported, still blocks the
+    `prefer_spark` flip until it is resolved or explicitly accepted (R5.7 (g)(5)).
 ---
 
 # Spark Stage 2 — Guardian as the first SparkEngine consumer
@@ -1838,34 +1842,32 @@ consumer of `inert` needs and two further recorded limits.
      failures. An alternating failure/success pattern therefore never flips `inert`. Movement of
      `pass_failed`, not `inert`, is the complete failure detector, and the #4606 harness must
      read it.
-   - Known limit: a blocked or slow log sink stalls the mechanism's own worker thread while it
-     runs, for as long as the sink blocks; only agent shutdown is bounded (the 20 s
-     `ShutdownDeadlineGuard`, `kShutdownDeadlineGrace`, armed in `AgentImpl::stop()` and in
-     `run()`'s teardown, ends in `hard_exit(4)` rather than an indefinite hang). Since #4704 the
-     two mechanisms share one shape for their pass-outcome lines (`pass failed`, `failing
-     persistently`, `pass recovered`): each is written OFF `mu_`, after the pass's bookkeeping
-     has released the lock. File: `log_pass_outcome()` (`spark_file.cpp:2941-2956`), called
-     after `lk.unlock()` at `:3316-3317` and `:3371-3372`. Registry: its own `PassOutcome` /
-     `log_pass_outcome()` (`spark_registry.cpp:1883-1912`), called after the `lk.unlock()` on
-     each of `sweeper_main()`'s two branches (recovery, and failure with the inert transition).
-     Before #4704 those three Registry lines ran while `mu_` was held, so a stalled sink there
-     also stalled every other `mu_` caller (`arm()`, `disarm()`, `apply_test_controls()`), a
-     strictly worse consequence than File's; the fix mirrored File's shape, not a shared async
-     primitive (ruled 2026-09-24). What a stalled sink still stalls, on either mechanism, is
-     that worker's own loop (File: IOCP draining; Registry: the next sweeper pass and any
-     re-arm or establishment report it owes) and the worker join in `stop()`;
-     `arm()`/`disarm()`/`stats()` keep working for a stall on one of the three pass-outcome
-     lines above. Registry's per-key `warn` lines (`fail_backend_locked()`,
-     `resolve_probe_locked()`, `park_lost_locked()`) are still written under `mu_`; they were
-     outside #4704's ruled scope and are tracked as #4999 (amended post-filing to correct a
-     stale citation and add `publish_locked()`'s own two sites, 5 total). File has its own
-     analogous per-key sites still under its own lock (e.g.
-     `defer_backend_retry_locked()`/`fail_backend_locked()` reached from `watch_incarnation()`),
-     tracked separately as #5002. Both issues are currently E6-capped by the same
-     `prefer_spark_=false` compensating control and are likely superseded once #4666's async log
-     hand-off is wired in as the process's default logger (#4666's own PR-2, already a blocking
-     F14 precondition here for unrelated reasons) - re-check whether either issue's fix is still
-     needed once that lands, rather than assuming per-site surgery is still required.
+   - Known limit: a blocked or slow log sink delays the agent's log lines and, past the queue
+     bound, loses them; it does not stall the mechanism's own worker thread. Since #4666 PR-2 the
+     agent's default spdlog logger is an asynchronous hand-off (`LogHandoff`,
+     `agents/core/src/log_handoff.cpp`: one `spdlog::async_logger` with `overrun_oldest`, a queue
+     of `kLogQueueCapacity` = 8192 messages and one writer thread; `main.cpp` installs it before
+     the agent is run). The spark translation units are compiled into the agent core library and
+     log through that default logger, so a `spdlog::` call there formats the line, queues it and
+     returns without waiting for sink I/O or for queue space (`flush_on(warn)` flushes on the
+     writer thread). What a blocked sink does stall is the writer thread, and so the agent's log
+     output, and the log teardown at shutdown, which is bounded by `kLogTeardownGrace` (2 s) and
+     ends in `hard_exit(5)`. Nothing in the shipped agent reads the stall or discard counters
+     (`StallObservableSink`, `overrun_total()`). Since #4704 the two mechanisms share one shape
+     for their pass-outcome lines (`pass failed`, `failing persistently`, `pass recovered`): each
+     is written OFF `mu_`, after the pass's bookkeeping has released the lock (File:
+     `log_pass_outcome()` in `spark_file.cpp`; Registry: its own `PassOutcome` /
+     `log_pass_outcome()` in `spark_registry.cpp`). Before #4704 those three Registry lines ran
+     while `mu_` was held, so with a synchronous logger a stalled sink there would also have
+     stalled every other `mu_` caller (`arm()`, `disarm()`, `apply_test_controls()`); the fix
+     mirrored File's shape, not a shared async primitive (ruled 2026-09-24). Registry's per-key
+     `warn` lines (`fail_backend_locked()`, `resolve_probe_locked()`, `park_lost_locked()`) are
+     still written under `mu_` and are tracked as #4999 (amended post-filing to correct a stale
+     citation and add `publish_locked()`'s own two sites, 5 total); File's analogous per-key sites
+     (e.g. `defer_backend_retry_locked()`/`fail_backend_locked()` reached from
+     `watch_incarnation()`) are tracked as #5002. With the hand-off in place those lines cost
+     formatting and a queue push under the lock, not sink I/O. Both issues were still open on
+     2026-11-29; whether their per-site change is still wanted is to be re-checked on them.
 5. The `pass_failed`, `pass_failures_consecutive` and `pass_backoff_ms` counters are readable only
    through the test seam (`file_debug_counters_for_test`, Windows only). The operator-visible
    signals are the log lines `spark_file: worker pass failed (consecutive #N) - retrying in M ms`,
@@ -1893,6 +1895,9 @@ consumer of `inert` needs and two further recorded limits.
    and leaving that condition out are accepted as satisfying this flip precondition for the
    per-mechanism alert. The ruling was conditional on a live firing, run the same day (what it
    covered is in the runbook section named above), and covers this alert precondition only.
+   **Owner ruling (Dave, 2026-11-29):** the liveness remainder of #2084, a dead or wedged Spark
+   worker that is not reported (FOLLOWUP-SERVICE-LIVENESS), still blocks the `prefer_spark` flip:
+   it must be resolved or explicitly accepted before the flip.
 
 **R5.7 as implemented (rung 9c PR-6 item 2, 2026-09-19)**: the re-measurement this section
 calls for is built and run. T2 is a new runtime-side log line at the LAST statement of
@@ -2677,7 +2682,10 @@ distinguishes them; **owned by rung 1** (observe-only), not left open. (sre F3.)
 > remainder moved to a follow-up issue (FOLLOWUP-REJECT-COUNTER). The
 > `yuzu_fleet_spark_armed_faulted` gauge ships; its alert is still commented out. Liveness is
 > partial: Service worker death is not reported through `inert`; that remainder moved to a
-> follow-up issue (FOLLOWUP-SERVICE-LIVENESS). For the File and Registry fleet alerts see
+> follow-up issue (FOLLOWUP-SERVICE-LIVENESS). A File worker wedged inside a callback also
+> still reads healthy (`spark_file.cpp`). Owner ruling (Dave, 2026-11-29): this liveness remainder, a
+> dead or wedged Spark worker that is not reported, still blocks the `prefer_spark` flip and
+> must be resolved or explicitly accepted before it. For the File and Registry fleet alerts see
 > R5.7 (g)(5).
 
 ### Not-running distinguishability (rung 1)
