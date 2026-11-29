@@ -76,7 +76,8 @@ the shard planner refuses fails every leg at once rather than running whole. A
 run without `--slice` (meson, a developer) behaves exactly as before. To
 reproduce one red leg locally:
 `YUZU_TEST_ENABLE_PROMTOOL_DOCKER=1 python3 tests/prometheus/run_promtool_tests.py
---slice I/4 --report /tmp/slice.json`.
+--slice I/N --report /tmp/slice.json`, where N is the length of the
+`prometheus-rules-slice` matrix in docs-lint.yml and I the red leg's number.
 
 `--selftest` exercises the pure logic - version parsing, docker argv
 construction, the vacuity verdict, the test-file sharding and slicing and the
@@ -185,11 +186,15 @@ def gh_error(msg: str) -> None:
 
 
 def gh_warning(msg: str) -> None:
-    """A warning annotation when running in GitHub Actions; a plain line otherwise."""
+    """Surface a warning as a GitHub Actions annotation when running in one."""
     if os.environ.get("GITHUB_ACTIONS"):
         print(f"::warning::{msg}", flush=True)
-    else:
-        print(f"warning: {msg}", flush=True)
+
+
+def retune_warning_due(argv: list[str], elapsed: float, timeout: int) -> bool:
+    """True when a finished call is a `promtool test rules` call (argv ends
+    `test rules <file>`) that used more than half its limit."""
+    return argv[-3:-1] == ["test", "rules"] and elapsed > timeout / 2
 
 
 def run(argv: list[str], timeout: int = 300, quiet: bool = False) -> tuple[int, str]:
@@ -222,16 +227,18 @@ def run(argv: list[str], timeout: int = 300, quiet: bool = False) -> tuple[int, 
     sys.stdout.write(f"elapsed {elapsed:.1f}s of {timeout}s limit "
                      f"(rc {proc.returncode}): {argv[-1]}\n")
     sys.stdout.flush()
-    # THE RE-TUNE SIGNAL. Past half its limit a call is one slow runner away
-    # from timing out - the state the single job sat in, unannounced, before
-    # #7191 and again before the slice split. A warning annotation surfaces it
-    # on the run's summary without anyone reading four leg logs. When it
-    # appears on `test rules` calls, raise the CI slice count (docs-lint.yml's
-    # matrix AND PROMTOOL_SLICES) rather than the limit.
-    if elapsed > timeout / 2:
-        gh_warning(f"promtool call took {elapsed:.0f}s of its {timeout}s limit "
-                   f"(over half): {argv[-1]}. If this is a `test rules` call in CI, "
-                   f"the slice count needs raising before it starts timing out.")
+    # THE RE-TUNE SIGNAL. Past half its limit a `test rules` call is one slow
+    # runner away from timing out - the state the single job sat in,
+    # unannounced, before #7191 and again before the slice split. A warning
+    # annotation surfaces it on the run's summary without anyone reading four
+    # leg logs. Only `test rules` calls, whose cost the slice count controls,
+    # and only in GitHub Actions: a developer's unsliced local run is
+    # expected to be slower and has nothing to re-tune.
+    if retune_warning_due(argv, elapsed, timeout):
+        gh_warning(f"`promtool test rules` took {elapsed:.0f}s of its {timeout}s limit "
+                   f"(over half): {argv[-1]}. Raise the slice count before it starts "
+                   f"timing out: add a leg to prometheus-rules-slice's matrix in "
+                   f".github/workflows/docs-lint.yml AND raise PROMTOOL_SLICES to match.")
     out = proc.stdout + proc.stderr
     if out and not quiet:
         print(out, end="" if out.endswith("\n") else "\n", flush=True)
@@ -455,8 +462,11 @@ def cut_slice(text: str, part: tuple[int, int]) -> tuple[str | None, list[int] |
 
 def slice_refusal(part: tuple[int, int], tests_rel: str | None = None) -> str | None:
     """The FAIL message for a CI slice whose test file the shard planner will
-    not cut at all, else None. A file with fewer cases than slices is NOT a
-    refusal (each leg runs all of it, which is cheap for a file that small).
+    not cut at all, else None. A file with fewer cases than slices - including
+    zero or one, which the planner itself will not split - is NOT a refusal:
+    each leg runs all of it, which is cheap for a file that small, and the
+    gate's own vacuity check judges an empty one. Without PyYAML nothing can be
+    cut and the message says to install it.
 
     Why fail rather than fall back: run unsplit, the whole suite times out in
     every leg, and the reason the planner gave scrolls past above four
@@ -473,6 +483,18 @@ def slice_refusal(part: tuple[int, int], tests_rel: str | None = None) -> str | 
         return f"FAIL: --slice {part[0]}/{part[1]}: cannot read {rel} ({ex})"
     slices, why = plan_shards(text, part[1])
     if slices is None:
+        try:
+            import yaml
+        except ImportError:
+            return (f"FAIL: --slice {part[0]}/{part[1]} needs PyYAML to cut {rel} into "
+                    f"slices; install it (requirements-ci.txt)")
+        try:
+            doc = yaml.safe_load(text)
+            if isinstance(doc, dict) and isinstance(doc.get("tests"), list) \
+                    and len(doc["tests"]) < 2:
+                return None  # too small to split: every leg runs all of it
+        except yaml.YAMLError:
+            pass  # unparseable: the planner's reason below says so
         return (f"FAIL: --slice {part[0]}/{part[1]}: {rel} cannot be cut into "
                 f"slices: {why}. Running it whole would exceed the per-call limit in "
                 f"every leg. Restructure the file, or run "
@@ -488,6 +510,9 @@ def run_test_rules(promtool_argv: list[str], tests_argv: str, tests_host: Path, 
 
     With `part` = (I, N) it runs only slice I of N (`cut_slice`), still split
     across parallel processes; when the file cannot be cut it runs all of it.
+    Under `--slice`, `main` has already refused a file the planner cannot cut
+    (`slice_refusal`), so in CI that fallback is reached only for a file with
+    fewer cases than slices.
     A slice the shard planner will not split further (one case, say) runs as a
     single temp file - never as the original, which would run every case.
 
@@ -1629,7 +1654,8 @@ def sharding_selftest(failures: list[str]) -> None:
 # `rule_files[0]` names (relative to the test file, as promtool resolves it) and
 # fails every case named POS* when that file holds one of MARKS (by default the
 # text MUTATED) - so the suite reddens against the broken copy only through the
-# cases that test the mutated rule. With LOG set it also records, one file per
+# cases that test the mutated rule; a rules file containing BROKEN fails every
+# case, mutated or not. With LOG set it also records, one file per
 # call, which rules file it read, whether it was mutated and the case names it
 # was handed, so a test can see exactly which cases each run covered.
 _FAKE_GATE_PROMTOOL = r"""
@@ -1642,12 +1668,13 @@ if args[:2] == ["check", "rules"]:
 doc = yaml.safe_load(p.read_text(encoding="utf-8"))
 rules = (p.parent / doc["rule_files"][0]).read_text(encoding="utf-8")
 mutated = any(m in rules for m in globals().get("MARKS", ["MUTATED"]))
+broken = "BROKEN" in rules  # a genuinely failing rule: every case fails
 names = [str(c["name"]) for c in doc["tests"]]
 if globals().get("LOG"):
     with open(LOG + "." + uuid.uuid4().hex + ".rec", "w") as fh:
         json.dump({"rules": doc["rule_files"][0], "mutated": mutated,
                    "names": names}, fh)
-bad = [n for n in names if mutated and n.startswith("POS")]
+bad = [n for n in names if broken or (mutated and n.startswith("POS"))]
 if bad:
     print("  FAILED: " + ", ".join(bad)); sys.exit(1)
 print("  SUCCESS")
@@ -1819,10 +1846,31 @@ def run_gates_selftest(failures: list[str]) -> None:
             if rc != 0 or "covered all 7 cases" not in summary.read_text():
                 fail(f"verify_main over the three real reports: rc {rc}")
             (root / "reports" / "slice-3.json").unlink()
+            before = summary.read_text()
             with contextlib.redirect_stdout(io.StringIO()):
                 rc = verify_main(root / "reports", 3)
-            if rc != 1:
-                fail(f"verify_main with slice 3's report gone: rc {rc}, want 1")
+            added = summary.read_text()[len(before):]
+            if rc != 1 or "FAILED" not in added or "covered all" in added:
+                fail(f"verify_main with slice 3's report gone: rc {rc}, summary "
+                     f"added {added!r}; want rc 1 and a FAILED line only")
+            # A leg whose shipped gate, or whose extracted gate, genuinely fails
+            # writes NO report - a report is the leg's claim that both passed.
+            good_rules = (root / RULES).read_text()
+            good_extracted = (root / EXTRACTED_RULES).read_text()
+            for label, path, text in (("shipped", RULES, good_rules + "# BROKEN\n"),
+                                      ("extracted", EXTRACTED_RULES,
+                                       good_extracted + "# BROKEN\n")):
+                (root / path).write_text(text, encoding="utf-8")
+                report = root / "reports" / f"red-{label}.json"
+                with contextlib.redirect_stdout(io.StringIO()):
+                    rc = run_gates(argv, lambda rel, base=None: str((base or REPO_ROOT) / rel),
+                                   lambda base: argv, part=(1, 3), report=report)
+                if rc == 0 or report.exists():
+                    fail(f"a failing {label} gate: rc {rc}, report written "
+                         f"{report.exists()}; want rc != 0 and no report")
+                (root / RULES).write_text(good_rules, encoding="utf-8")
+                (root / EXTRACTED_RULES).write_text(good_extracted, encoding="utf-8")
+            calls()
             # `main`: the stale report goes BEFORE anything else runs. With no
             # promtool and the opt-in unset it then SKIPs, so the deletion is
             # the only thing it did.
@@ -1852,6 +1900,15 @@ def run_gates_selftest(failures: list[str]) -> None:
                                       + case_block(["POS0", "c1"]), encoding="utf-8")
             if slice_refusal((1, 3)) is not None:
                 fail("slice_refusal refused a file with fewer cases than slices")
+            for cases, body in ((1, "tests:\n" + case_block(["only"])),
+                                (0, "tests: []\n")):
+                (root / TESTS).write_text("rule_files: [../r/rules.yml]\n" + body,
+                                          encoding="utf-8")
+                if slice_refusal((1, 3)) is not None:
+                    fail(f"slice_refusal refused a {cases}-case file: "
+                         f"{slice_refusal((1, 3))!r}")
+            (root / TESTS).write_text("rule_files: [../r/rules.yml]\ntests:\n"
+                                      + case_block(["POS0", "c1"]), encoding="utf-8")
             calls()
             report = root / "reports" / "small.json"
             with contextlib.redirect_stdout(io.StringIO()):
@@ -1963,6 +2020,14 @@ def slice_verify_selftest(failures: list[str]) -> None:
             except SystemExit:
                 pass
     check("CLI slice", parse_args(["--slice", "3/4", "--report", "r.json"])[1], (3, 4))
+    # The re-tune warning: `test rules` calls only, strictly past half the limit.
+    test_argv = ["docker", "run", "img", "test", "rules", "/w/t.yml"]
+    check("retune at 121 of 240", retune_warning_due(test_argv, 121, 240), True)
+    check("retune at 120 of 240", retune_warning_due(test_argv, 120, 240), False)
+    check("retune at 60 of 240", retune_warning_due(test_argv, 60, 240), False)
+    check("retune on a check rules call",
+          retune_warning_due(["promtool", "check", "rules", "/w/r.yml"], 119, 120), False)
+    check("retune on a pull", retune_warning_due(["docker", "pull", "img"], 89, 90), False)
     check("CLI plain", parse_args([])[1], None)
 
     def reports(n=3, total=10, red=2):
@@ -2242,11 +2307,21 @@ def selftest() -> int:
                                 B, E)
     check("clean extraction", good, "- name: x\n  rules: []\n")
 
-    sharding_selftest(failures)
-    slice_gate_selftest(failures)
-    run_gates_selftest(failures)
-    workflow_matrix_selftest(failures)
-    slice_verify_selftest(failures)
+    # The selftests below patch module globals; each must restore them, or a
+    # later one runs against a deleted temp tree (the workflow matrix check
+    # would then skip as "file absent" and pass without checking anything).
+    def module_state():
+        return (REPO_ROOT, TESTS, RULES, EXTRACTED_RULES, EXTRACTED_TESTS,
+                TEST_SHARDS, native_promtool, run)
+    pristine = module_state()
+    for part_test in (sharding_selftest, slice_gate_selftest, run_gates_selftest):
+        part_test(failures)
+        if module_state() != pristine:
+            failures.append(f"{part_test.__name__} did not restore the module globals")
+            break
+    else:
+        workflow_matrix_selftest(failures)
+        slice_verify_selftest(failures)
 
     for f in failures:
         print(f"SELFTEST FAIL: {f}", flush=True)
@@ -2308,21 +2383,31 @@ def verify_main(directory: Path, slices: int) -> int:
         print(f"FAIL: {p}", flush=True)
         gh_error(p)
     if problems:
+        write_step_summary(f"Prometheus alert rules: FAILED - {len(problems)} problem(s) "
+                           f"with the slice reports; the first: {problems[0]}")
         return 1
     verdict = (f"slices: {slices} legs covered all {total} cases of {TESTS}"
                f"{' at ' + sha[:12] if sha else ''} and at least one canary reddened")
     print(verdict, flush=True)
-    # THE RETAINED EVIDENCE is this line in the job log (kept for the repo's
-    # log retention, 90 days), not the leg reports, which are artifacts kept
-    # only long enough for a re-run. Also put it on the run's summary page.
-    summary = os.environ.get("GITHUB_STEP_SUMMARY")
-    if summary:
-        try:
-            with open(summary, "a", encoding="utf-8") as fh:
-                fh.write(f"Prometheus alert rules: {verdict}\n")
-        except OSError as ex:
-            print(f"note: could not write the step summary ({ex})", flush=True)
+    # THE RETAINED EVIDENCE is this line in the job log (kept for the
+    # repository's log retention setting, 90 days when this was written), not
+    # the leg reports, which are artifacts kept only long enough for a re-run.
+    # Also put it on the run's summary page.
+    write_step_summary(f"Prometheus alert rules: {verdict}")
     return 0
+
+
+def write_step_summary(line: str) -> None:
+    """Append `line` to the GitHub Actions run summary, when there is one. A
+    failure to write it is noted, never fatal: the job log is the record."""
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if not summary:
+        return
+    try:
+        with open(summary, "a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+    except OSError as ex:
+        print(f"note: could not write the step summary ({ex})", flush=True)
 
 
 def parse_args(argv: list[str]):

@@ -958,18 +958,24 @@ jobs:
           path: ${{ runner.temp }}/promtool-slices
           merge-multiple: false
 
-      # With more than one artifact matched (always, once the needs check has
-      # passed: N >= 2), each downloads into its own promtool-slice-<n>/
-      # directory as slice.json. Gather them flat under distinct names for the
-      # verifier, which refuses anything in its directory that is not a report.
-      # A directory without slice.json is skipped, so the verifier names that
-      # slice as unreported instead of the step dying on a `cp` error.
+      # With more than one artifact matched (normally all N >= 2), each
+      # downloads into its own promtool-slice-<n>/ directory as slice.json.
+      # With exactly one (a late "re-run failed jobs" after the other legs'
+      # reports expired), download-artifact puts its file directly in `path`,
+      # so take that too. Gather them flat under distinct names for the
+      # verifier, which refuses anything in its directory that is not a report
+      # (each report names its own slice). A directory without slice.json is
+      # skipped, so the verifier names that slice as unreported instead of the
+      # step dying on a `cp` error.
       - name: Verify the slices covered the whole suite
         run: |
           set -euo pipefail
           src="$RUNNER_TEMP/promtool-slices"
           dst="$RUNNER_TEMP/promtool-slice-reports"
           mkdir -p "$dst"
+          if [ -f "$src/slice.json" ]; then
+            cp "$src/slice.json" "$dst/promtool-slice-single.json"
+          fi
           for d in "$src"/promtool-slice-*/; do
             [ -f "$d/slice.json" ] || continue
             n="$(basename "$d")"

@@ -5,6 +5,9 @@
 # dependency in that workflow, and a registry outage must report under a
 # name that says so): each `prometheus-rules-slice` leg runs every Nth case,
 # and the `prometheus-rules` job checks the legs together ran every case.
+# Slicing cuts this file's bytes case by case, so CI fails at once on a shape
+# it cannot cut exactly: a YAML anchor or alias, a merge key, a repeated key,
+# or a flow-style `tests:` list. Keep each case a plain block entry.
 # `meson test --suite docs` runs them too, via
 # `tests/prometheus/run_promtool_tests.py`, but ONLY where a promtool is
 # actually available: that harness needs a native promtool of the pinned major,
