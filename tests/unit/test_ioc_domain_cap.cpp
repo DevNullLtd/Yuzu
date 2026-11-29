@@ -7,6 +7,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <yuzu/agent/plugin_loader.hpp>
+#include "plugin_pin.hpp"
 #include <yuzu/plugin.h>
 
 #include "local_dispatcher.hpp"
@@ -67,6 +68,7 @@ TEST_CASE("ioc plugin: domains are capped at 100 per command", "[agent][ioc][dom
     }
     auto handle = yuzu::agent::PluginHandle::load(path);
     REQUIRE(handle.has_value());
+    yuzu::test::pin_loaded_plugin(*handle); // #7872: bounded helpers can outlive dlclose
     const auto* d = handle->descriptor();
     REQUIRE(d != nullptr);
     yuzu::agent::LocalDispatcher dispatcher;
