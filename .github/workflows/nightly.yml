@@ -435,6 +435,14 @@ jobs:
         id: test
         env:
           LD_PRELOAD: ${{ runner.temp }}/libgai_sync_shim.so
+          # #2181: the boot-window SIGTERM fuzz entry (tests/meson.build) only gives
+          # #2181 evidence under TSan. On the unfixed code TSan reported the race in
+          # ~1% of launches (5/480, uniform mode; the kvstore-mode rate was not
+          # measured). If that rate holds in both modes, 30 iterations x 2 modes = 60
+          # launches catch a regression in ~45% of runs (~84% over three runs).
+          # Runtime ~265 s (60 x ~4.4 s); keep it well inside the entry's meson
+          # timeout x this step's --timeout-multiplier.
+          YUZU_BOOT_SIGTERM_FUZZ_ITERS: "30"
         # --timeout-multiplier 3 (was 2; the #2092 shard budgets, see the asan Test
         # step, are sized for uninstrumented runs). TSan is the slowest leg: on the
         # 0.16.0 code (#8946, run 46158801699) pg shard A timed out at 1401.6 s
