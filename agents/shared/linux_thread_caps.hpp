@@ -118,6 +118,13 @@ inline bool drop_effective(unsigned cap) noexcept {
     return c && plan_drop(*c, cap) && detail::write_caps(*c);
 }
 
+/// true only when the calling thread's effective set was read and does not hold `cap`. drop_effective's false
+/// cannot tell "nothing to drop" from a failed capget or capset; this can (false when the read failed too).
+[[nodiscard]] inline bool effective_lacks(unsigned cap) noexcept {
+    const auto c = detail::read_caps();
+    return c && !c->effective.has(cap);
+}
+
 /// Raises `cap` in the calling thread's effective set. true when the set changed; false when the bit is
 /// not permitted, is already effective, or either system call failed (nothing is then raised).
 inline bool raise_effective(unsigned cap) noexcept {

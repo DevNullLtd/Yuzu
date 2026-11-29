@@ -53,7 +53,7 @@ using Clock = std::chrono::steady_clock;
 // Process-wide: one read in flight. Never destroyed, so an abandoned worker's release is safe.
 SingleFlightSlot& g_slot = win::detail::new_slot();
 
-/// Deepest path a request may name. Every component passes confined_fs::is_invalid_component.
+/// Deepest path a request may name, the leaf included. Every component passes confined_fs::is_invalid_component.
 constexpr std::size_t kMaxComponents = 128;
 
 [[nodiscard]] bv::BinaryVersionFacts outcome_only(bv::Outcome o) {
@@ -64,7 +64,8 @@ constexpr std::size_t kMaxComponents = 128;
 
 /// What the worker thread sets up before it opens anything, and keeps for the whole read. Linux's idle I/O
 /// class dies with the thread; its capability bit is dropped from the effective set here (whatever the caller's
-/// thread held, so no byte is read or parsed with it) and raised around the opens only (open_posix).
+/// thread held, so no byte is read or parsed with it), raised around the opens only (open_posix) and checked
+/// clear again before the first read (read_os). On macOS the dataless guard must have taken (ok()).
 class ReaderEnvironment {
 public:
     ReaderEnvironment() noexcept {
@@ -86,6 +87,16 @@ public:
     }
     ReaderEnvironment(const ReaderEnvironment&) = delete;
     ReaderEnvironment& operator=(const ReaderEnvironment&) = delete;
+
+    /// false when the environment is not safe to open in: macOS could not turn dataless materialisation off, so an
+    /// open or read of a dataless file could download it.
+    [[nodiscard]] bool ok() const noexcept {
+#if defined(__APPLE__)
+        return dataless_off_.ok();
+#else
+        return true;
+#endif
+    }
 
 private:
 #if defined(__APPLE__)
@@ -127,8 +138,10 @@ private:
     case ELOOP: // a link (leaf or ancestor)
     case ENOTDIR:
         return bv::Outcome::not_regular;
-    case EDEADLK: // macOS: a dataless file, with materialisation off
+#if defined(__APPLE__)
+    case EDEADLK: // a dataless file, with materialisation off
         return bv::Outcome::placeholder;
+#endif
     default:
         return bv::Outcome::unreadable;
     }
@@ -204,6 +217,12 @@ struct Opened {
     Opened opened = open_posix(*parts);
     if (opened.refused != bv::Outcome::ok)
         return outcome_only(opened.refused);
+#if defined(__linux__)
+    // The start drop and the drop after the opens are unchecked (capget and capset can fail): read the set once
+    // here, so no byte is read or parsed on a thread that still holds the bit.
+    if (!yuzu::shared::thread_caps::effective_lacks(yuzu::shared::thread_caps::kCapDacReadSearch))
+        return outcome_only(bv::Outcome::unreadable);
+#endif
     const int fd = opened.file.fd();
     struct stat before {};
     if (::fstat(fd, &before) != 0)
@@ -331,7 +350,7 @@ struct Stamp {
 }
 
 [[nodiscard]] bv::BinaryVersionFacts read_os(const BinaryVersionRequest& req, Clock::time_point until) {
-    if (!plain_root(req.volume_root) || req.components.size() > kMaxComponents ||
+    if (!plain_root(req.volume_root) || req.components.size() >= kMaxComponents ||
         cfs::is_invalid_component(req.leaf, true) ||
         std::ranges::any_of(req.components,
                             [](const std::string& c) { return cfs::is_invalid_component(c, true); }))
@@ -391,6 +410,8 @@ struct Stamp {
 [[nodiscard]] bv::BinaryVersionFacts read_in_environment(const BinaryVersionRequest& req, Clock::time_point until) noexcept {
     try {
         const ReaderEnvironment environment;
+        if (!environment.ok())
+            return outcome_only(bv::Outcome::unreadable);
         return read_os(req, until);
     } catch (...) {
         return outcome_only(bv::Outcome::unreadable);

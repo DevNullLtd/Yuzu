@@ -27,6 +27,7 @@
 #include <fstream>
 #include <functional>
 #include <future>
+#include <iterator>
 #include <memory>
 #include <string>
 #include <type_traits>
@@ -226,7 +227,7 @@ TEST_CASE("real file: a missing file is absent and a directory is not a regular 
 }
 
 #ifndef _WIN32
-TEST_CASE("real file: a link leaf, a link ancestor and a FIFO are not regular files, and a FIFO does not block",
+TEST_CASE("real file: links, a FIFO and a character device are not regular files, and a FIFO does not block",
           "[bounded_os_call][agent]") {
     const yuzu::file_search_test::Fixture fx{"yuzu_test_binver_"};
     fs::create_directory(fx.root / "real");
@@ -267,17 +268,28 @@ TEST_CASE("real file: a file, or a directory above it, the account may not open 
     CHECK(read(fx.root / "closed" / "pe.dll").facts.outcome == Outcome::denied);
 }
 
-TEST_CASE("real file: a path of more than 128 components is refused as absent", "[bounded_os_call][agent]") {
+TEST_CASE("real file: a path of 128 components reads and one of 129 is refused as absent",
+          "[bounded_os_call][agent]") {
     const yuzu::file_search_test::Fixture fx{"yuzu_test_binver_"};
+    // The count runs from "/": the fixture root's own components, the directories below it and the leaf.
+    const fs::path below_slash = fx.root.relative_path();
+    const auto root_parts = static_cast<int>(std::distance(below_slash.begin(), below_slash.end()));
+    REQUIRE(root_parts < 127);
     fs::path deep = fx.root;
-    for (int i = 0; i < 129; ++i)
+    for (int i = 0; i < 127 - root_parts; ++i)
         deep /= "d";
     fs::create_directories(deep);
     write_bytes(deep / "pe.dll", bhtest::load_fixture("pe_version.bin"));
-    REQUIRE(fs::exists(deep / "pe.dll"));
-    const auto got = read(deep / "pe.dll");
-    REQUIRE(got.status == BoundedStatus::Completed);
-    CHECK(got.facts.outcome == Outcome::absent);
+    const auto at_cap = read(deep / "pe.dll");
+    REQUIRE(at_cap.status == BoundedStatus::Completed);
+    CHECK(at_cap.facts.outcome == Outcome::ok);
+
+    fs::create_directory(deep / "d");
+    write_bytes(deep / "d" / "pe.dll", bhtest::load_fixture("pe_version.bin"));
+    REQUIRE(fs::exists(deep / "d" / "pe.dll"));
+    const auto past_cap = read(deep / "d" / "pe.dll");
+    REQUIRE(past_cap.status == BoundedStatus::Completed);
+    CHECK(past_cap.facts.outcome == Outcome::absent);
 }
 
 TEST_CASE("real file: an identity that does not match is changed, one that matches reads",
