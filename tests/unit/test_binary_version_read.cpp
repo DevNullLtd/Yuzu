@@ -348,6 +348,21 @@ TEST_CASE("real file: a directory, a reparse-point leaf and a junction ancestor 
         CHECK(read(fx.root / "leaf_link.dll").facts.outcome == Outcome::not_regular);
 }
 
+TEST_CASE("real file: 127 directories below the root are walked and 128 are refused as absent",
+          "[bounded_os_call][agent]") {
+    // A junction hop is refused as not_regular only when the cap lets the walk reach it, so the two answers
+    // differ across the boundary without a deep tree: the padding past the junction is never opened.
+    const yuzu::file_search_test::Fixture fx{"yuzu_test_binver_"};
+    fs::create_directory(fx.root / "real");
+    REQUIRE(yuzu::test::create_junction(fx.root / "junc", fx.root / "real"));
+    BinaryVersionRequest r = request_for(fx.root / "junc" / "x.dll");
+    REQUIRE(r.components.size() < 127);
+    r.components.resize(127, "d");
+    CHECK(read_binary_version(r, kDeadline).facts.outcome == Outcome::not_regular);
+    r.components.push_back("d");
+    CHECK(read_binary_version(r, kDeadline).facts.outcome == Outcome::absent);
+}
+
 TEST_CASE("real file: an expected file id that does not match is changed", "[bounded_os_call][agent]") {
     const yuzu::file_search_test::Fixture fx{"yuzu_test_binver_"};
     write_bytes(fx.root / "pe.dll", bhtest::load_fixture("pe_version.bin"));

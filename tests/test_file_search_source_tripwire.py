@@ -51,8 +51,10 @@ prefix, so the plugin's own `write_output(` and `read_file_extents(` do not coun
     for the forbidden list: it opens and reads by design) still holds the capability raise, the populated-cloud
     directory policy, the exposed cloud-files view and the dataless guard: the worker is a new thread with
     none of the search worker's per-thread state, and a reader that lost one would read a placeholder or
-    miss a protected file. The raise is pinned to open_posix: `ScopedCapRaise` occurs exactly once in the file,
-    as the first statement of open_posix, so the capability is dropped before a byte is read or parsed. The
+    miss a protected file. Its two fail-closed refusals are pinned with their `unreadable` returns (Linux: the
+    capability is verifiably dropped before a byte is read; macOS: the dataless policy took). The raise is
+    pinned to open_posix: `ScopedCapRaise` occurs exactly once in the file, as the first statement of
+    open_posix, so the capability is dropped before a byte is read or parsed. The
     torn-read check is pinned too: the file names `extract_if_unchanged(` exactly twice (the POSIX and the
     Windows body) and `extract_binary_version(` never, so a body that parses without the second read and the
     stamp question cannot be added;
@@ -220,6 +222,18 @@ SRC_REQUIRED: list[tuple[str, str, str, str]] = [
      "the reader's thread shows cloud files as they are, or its handles hide the recall and offline bits it refuses on"),
     ("reader-dataless-guard", READER_CPP, "shared::DatalessMaterializationOff",
      "the reader's thread keeps dataless materialisation off, or a read could download a file"),
+    # Each fail-closed check is pinned with its refusal and the statement after it: the name alone still passes
+    # when the check is moved behind the reads or its return is deleted.
+    ("reader-cap-check", READER_CPP,
+     "#if defined(__linux__)\nif (!yuzu::shared::thread_caps::effective_lacks(yuzu::shared::thread_caps::kCapDacReadSearch))\n"
+     "return outcome_only(bv::Outcome::unreadable);\n#endif\nconst int fd = opened.file.fd();",
+     "on Linux the reader checks that the capability is really gone, and refuses with `unreadable`, before the "
+     "first byte is read (the drop after the opens is unchecked)"),
+    ("reader-dataless-ok", READER_CPP,
+     "const ReaderEnvironment environment;\nif (!environment.ok())\nreturn outcome_only(bv::Outcome::unreadable);\n"
+     "return read_os(req, until);",
+     "on macOS a worker whose dataless policy did not take refuses with `unreadable` before it reads, or a read "
+     "could download a file"),
 ]
 
 

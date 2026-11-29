@@ -55,7 +55,8 @@ namespace yuzu::agent {
 /// native path and hands no label to the OS. A request that does not meet its rules answers `absent` with no
 /// system call: POSIX, an absolute path with no NUL and no empty, `.` or `..` component, at most 128
 /// components; Windows, a root that is exactly a drive root (`C:\`) or a Volume GUID root
-/// (`\\?\Volume{guid}\`), at most 128 components, and every name a single plain component.
+/// (`\\?\Volume{guid}\`), at most 127 `components` plus the leaf (128 names in all, as on POSIX), and every name
+/// a single plain component.
 struct BinaryVersionRequest {
     std::string path;
     std::string volume_root;
