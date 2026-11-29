@@ -1225,7 +1225,8 @@ endif
 # partition rule above, and sum per shard. Count is not time: use the sums, not the counts.
 #
 # RE-BALANCE 2026-11-26 (#7877 item 31, R1): tag [7877] (the Spark Registry rename-plus-recreate
-# cases, 39 of them, all also tagged [mechanism]) is placed in shard A. The [mechanism] tag had
+# cases, 39 of them when it was placed, and since #7877 item 48 the File interval cases, all also
+# tagged [mechanism]) is placed in shard A. The [mechanism] tag had
 # put them in shard B, which on Windows then ran past its 50% budget
 # (docs/testing/unit-test-conventions.md); [7877] is in A's tag list, so they run there instead
 # and B drops back. A dedicated shard is the longer-term answer; a follow-up issue is filed when
@@ -4988,6 +4989,18 @@ test('registry path-verification default-off wiring lexical gate (REG-15-I2, #78
   timeout: 30,
 )
 
+# File path verification stays ON at 5 s unless the operator sets it (#7877 item 48): the Catch2
+# cases observe the factory default, the Config field and the clamp, but nothing unit-tests that
+# main.cpp defaults the option to 5 with a post-parse range check (not a CLI11 validator, which
+# drops an env value silently) or that agent.cpp passes the clamped operator value to the
+# two-argument factory. Carries its own in-memory mutation self-test. No build required.
+test('file path-verification default-on wiring lexical gate (#7877 item 48)',
+  _python3_test,
+  args: [files('test_file_verify_wiring_lexical.py')],
+  suite: 'agent',
+  timeout: 30,
+)
+
 # __sync__.now parameter wiring: decide_sync_now is a pure function with its own unit tests; this
 # pins that agent.cpp's Subscribe loop still reads the `source` and `delay_max_s` keys and passes
 # both in (no gRPC seam to test the loop, #1492). Carries its own in-memory mutation self-test.
@@ -5634,6 +5647,22 @@ if (_python3_test.found() and meson.can_run_host_binaries() and build_agent
     args: [files('test_agent_allowlist_refusal_executed.py'), yuzu_agent_exe],
     suite: 'agent',
     timeout: 180,
+    depends: [yuzu_agent_exe],
+  )
+endif
+
+# #7877 item 48 EXECUTED test: the real yuzu-agent must accept 0..86400 for
+# --spark-file-path-verify-interval / its env var, refuse -1 and 86401 from either source, treat an
+# empty env value as unset, let the command line beat the environment, report a malformed value as a
+# parser error, and log one effective-state line. The lexical test pins the source text and cannot
+# see how CLI11 reads an environment value.
+if (_python3_test.found() and meson.can_run_host_binaries() and build_agent
+    and host_machine.system() == 'linux')
+  test('file path-verification flag executed (#7877 item 48)',
+    _python3_test,
+    args: [files('test_file_verify_cli_executed.py'), yuzu_agent_exe],
+    suite: 'agent',
+    timeout: 240,
     depends: [yuzu_agent_exe],
   )
 endif
