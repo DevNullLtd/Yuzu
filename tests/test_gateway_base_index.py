@@ -746,5 +746,24 @@ class DockerfileContractTests(unittest.TestCase):
         self.assertTrue(runs[0].startswith('RUN case "${TARGETARCH:-amd64}"'), runs[0])
 
 
+class RedirectAuthorizationTests(unittest.TestCase):
+    """The registry bearer token is never re-sent to another host (a CDN blob redirect)."""
+
+    def redirect(self, location):
+        import urllib.request
+        req = urllib.request.Request("https://registry-1.docker.io/v2/library/x/blobs/sha256:0",
+                                     headers={"Authorization": "Bearer t"})
+        handler = mod._DropAuthOnCrossHost()
+        return handler.redirect_request(req, None, 307, "Temporary Redirect", {}, location)
+
+    def test_cross_host_redirect_drops_the_token(self):
+        new = self.redirect("https://production.cloudflare.docker.com/blob")
+        self.assertFalse(new.has_header("Authorization"))
+
+    def test_same_host_redirect_keeps_the_token(self):
+        new = self.redirect("https://registry-1.docker.io/v2/other")
+        self.assertEqual(new.get_header("Authorization"), "Bearer t")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)
