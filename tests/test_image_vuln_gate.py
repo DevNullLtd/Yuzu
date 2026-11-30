@@ -2358,7 +2358,6 @@ class PublishNeedsBothScanners(unittest.TestCase):
         self.assertFalse(opened)
 
 
-@unittest.skipUnless(have_bash(), "uses the gate's checker the same way the gate does")
 class ResolveDigestRedirect(unittest.TestCase):
     """The registry bearer token is sent only to the scheme and host it was issued for."""
 
@@ -2388,6 +2387,7 @@ class ResolveDigestRedirect(unittest.TestCase):
         self.assertIn("opener.open(req, timeout=timeout)", src)
 
 
+@unittest.skipUnless(have_bash(), "uses the gate's checker the same way the gate does")
 class Checks(unittest.TestCase):
     """image-vuln-gate-checks.py subcommands, called directly."""
 
