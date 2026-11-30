@@ -74,10 +74,11 @@
  *
  * read_package_files (the file lists of one package name): the answer is every instance of the name
  * that has files on disk, with its file list, all-or-nothing on any failure in either database.
- * Detection differs from read_host_packages in one respect: BOTH databases are queried. dpkg is read
- * first and is consulted when any stanza is in a state with files; the rpm database is then ALWAYS
+ * Detection differs from read_host_packages in two respects: BOTH databases are queried, and dpkg
+ * (read first) is consulted when any stanza is in a state with files; the rpm database is then ALWAYS
  * read, so a stray installed dpkg stanza on an rpm host cannot hide the rpm packages. Instances come back
- * dpkg's first, each naming its ecosystem, and `database_found` says whether either database exists; no
+ * dpkg's first, each naming its ecosystem, and `database_found` says whether a package database was found
+ * (a dpkg roster with a stanza in a state with files, or an rpm database holding a package); no
  * instance with `database_found` set is "not installed" and with it clear is "no database".
  * max_instances counts across both.
  *   - rpm: the same containers and the same hostile-input rules; the list comes from the header

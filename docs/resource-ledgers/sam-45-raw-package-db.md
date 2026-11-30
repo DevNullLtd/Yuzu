@@ -7,9 +7,9 @@ reader, shared with the file-list reads) and in `agents/plugins/installed_apps/s
 `installed_apps_inventory.hpp`, `installed_apps_parsers.hpp`), plus the macOS receipt parser in agent-core
 (`macos_receipt_plist.hpp`, its own section below). Entries name functions, types and members, never
 line numbers, so a later edit to a header cannot leave one stale.
-The whole package-database read runs on one `bounded_call_ex` worker, and every handle of that read is created
-and closed on that worker (the receipt parser's section states its own thread). Where a path is not covered, the
-entry says so.
+The whole `read_host_packages_bounded` read runs on one `bounded_call_ex` worker, and every handle of that read
+is created and closed on that worker (the file-list and receipt-parser sections state their own threads). Where
+a path is not covered, the entry says so.
 
 ## Resources
 
