@@ -865,7 +865,10 @@ struct PruneResult {
 /// form `<db filename><suffix><digits>[-<digits>][-wal|-shm|-journal]` are touched (`suffix`
 /// defaults to `.corrupt-`, so the default call leaves `.planted-` files and look-alikes alone;
 /// KvStore passes `.planted-`). `remove`, when set, replaces `std::filesystem::remove` (KvStore on
-/// Windows). Best effort and NEVER throws: removal is per file, so a file
+/// Windows). `ignore_newer` (KvStore only) leaves every group whose name orders ABOVE
+/// `just_created`'s neither counted nor removed, so a planted name up there cannot push an older
+/// group out; the price is that a real group a clock step left up there is kept beyond `keep`.
+/// A name ordered below still counts. Best effort and NEVER throws: removal is per file, so a file
 /// that cannot be removed is a note and stays while the group's other files are still removed (a
 /// group can be left partial; the stuck file still parses as its group, so the next recovery
 /// counts it and tries again). An unlistable directory deletes nothing.
@@ -874,8 +877,8 @@ inline PruneResult prune_old_quarantines(const std::filesystem::path& db_path,
                                          std::size_t keep,
                                          std::string_view suffix = ".corrupt-",
                                          const std::function<void(const std::filesystem::path&,
-                                                                  std::error_code&)>& remove =
-                                             {}) noexcept {
+                                                                  std::error_code&)>& remove = {},
+                                         bool ignore_newer = false) noexcept {
     PruneResult result;
     try {
         const std::string stem = db_path.filename().string() + std::string{suffix};
@@ -897,6 +900,8 @@ inline PruneResult prune_old_quarantines(const std::filesystem::path& db_path,
                 ec.message()));
             return result;
         }
+        if (ignore_newer && keep_key)
+            groups.erase(groups.upper_bound(*keep_key), groups.end());
         if (groups.size() <= keep)
             return result;
         std::size_t excess = groups.size() - keep;

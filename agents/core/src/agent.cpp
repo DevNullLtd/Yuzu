@@ -3257,6 +3257,12 @@ public:
                             // next restart. The server stores it and derives nothing from it yet.
                             if (kv_store_ && kv_store_->moved_aside_at_open())
                                 tags["yuzu.kv_store_reset"] = "1";
+                            // kv_store.db failed to open at THIS process start (it is not
+                            // retried), so plugin KV storage is unavailable until a restart.
+                            // Absent otherwise. The server stores it and derives nothing
+                            // from it yet.
+                            if (!kv_store_)
+                                tags["yuzu.kv_store_unavailable"] = "1";
                             // #5249: the OTA update-signature mode this process
                             // enforces (off / bundle / bundle+require), so a fleet
                             // view CAN find agents that are NOT verifying update

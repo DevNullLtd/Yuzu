@@ -138,7 +138,8 @@ public:
      * kv_store.db that is owned by another account, has a second hard link, or answers access
      * denied to every open that would show its owner (usually its permissions deny the agent
      * account; a security product or a pending delete can answer the same) is NOT read: it is
-     * moved aside to kv_store.db.planted-<epoch>[-n] (error log; the newest 3 are kept) and the
+     * moved aside to kv_store.db.planted-<epoch>[-n] (error log; of those named no later than
+     * the new one the newest 3 are kept, and later-named ones are left alone) and the
      * store opens EMPTY. It is moved only after a file just created beside it reads back as the
      * agent's own, so on a volume that cannot say who owns a file nothing is moved. The open
      * fails, with the file, the reason and the remedy in the error, when that file cannot be moved

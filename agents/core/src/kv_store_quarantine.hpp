@@ -16,6 +16,8 @@
 ///    account has no entry on (kv_store.cpp).
 ///  - `dest` nullopt means the file was NOT moved and the caller must refuse the open; the notes
 ///    say why. The file just moved is never pruned.
+///  - The bound covers the new aside set and the ones whose names order below it. A name ordered
+///    above it is neither counted nor removed (prune_old_quarantines, `ignore_newer`).
 ///  - Sidecars go with the main file or nothing moves: one that is not empty and cannot be moved
 ///    undoes the move (the primitive's rule for a rename claim, FsOps::claim).
 ///  - Crash semantics: the main file moves by ONE rename, so a crash leaves it under exactly one
@@ -107,8 +109,8 @@ move_refused_store_aside(const std::filesystem::path& db, std::int64_t epoch_sec
     out.notes = std::move(moved.notes);
     if (!out.dest)
         return out;
-    auto pruned =
-        sq::prune_old_quarantines(db, *out.dest, kKeepRefused, kRefusedSuffix, ops.remove);
+    auto pruned = sq::prune_old_quarantines(db, *out.dest, kKeepRefused, kRefusedSuffix,
+                                            ops.remove, /*ignore_newer=*/true);
     out.pruned = std::move(pruned.removed);
     out.notes.insert(out.notes.end(), std::make_move_iterator(pruned.notes.begin()),
                      std::make_move_iterator(pruned.notes.end()));

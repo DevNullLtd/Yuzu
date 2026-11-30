@@ -2239,7 +2239,7 @@ public:
         case fq::PriorStore::refuse_incomplete:
             return fq::StepResult::fail("prior_policy_unreadable");
         case fq::PriorStore::refuse_unrestorable:
-            return fq::StepResult::fail("prior_policy_unrestorable");
+            return fq::StepResult::fail(std::string{fq::kPriorPolicyUnrestorable});
         case fq::PriorStore::store:
             if (!pc.storage_set(prior_key, fq::serialize_prior_policy(prior)))
                 return fq::StepResult::fail("prior_policy_not_persisted");

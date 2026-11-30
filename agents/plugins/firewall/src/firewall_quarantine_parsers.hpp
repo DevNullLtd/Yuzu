@@ -1892,6 +1892,10 @@ inline constexpr std::array<std::string_view, 3> kWinProfileNames{"domain", "pri
 
 enum class PriorStore : std::uint8_t { store, keep_existing, refuse_unrestorable, refuse_incomplete };
 
+/// The leg reason for `refuse_unrestorable`. A leg answers it before its first host
+/// write, and apply_and_verify keys on it: nothing is rolled back.
+inline constexpr std::string_view kPriorPolicyUnrestorable = "prior_policy_unrestorable";
+
 /// Write-once. An existing image always wins (a second quarantine must never
 /// replace the pre-quarantine policy with the quarantine one); an incomplete
 /// capture is refused; a block/block capture is refused ONLY when our own rule
@@ -3197,7 +3201,8 @@ public:
     [[nodiscard]] virtual std::optional<std::string> preflight(Deadline& dl) = 0;
     /// Make `next` the effective generation. On failure the previously effective
     /// generation must still be in force (an initial apply may leave partial
-    /// state, which the caller removes with remove()). A leg that cannot meet
+    /// state, which the caller removes with remove(), except after
+    /// kPriorPolicyUnrestorable, answered before any write). A leg that cannot meet
     /// that after its commit point (the pf anchor load) reports success with
     /// `partial` for an update (`prev_gen != 0`), so the record and the output
     /// describe what is in force. `prev_gen == 0` means only "the driver rolls an
@@ -4192,7 +4197,8 @@ struct ApplyRequest {
 
 /// `quarantine`. Order matters: validate, preflight, probe the target BEFORE
 /// touching anything, write the `applying` record, only then mutate; verify; on
-/// failure of an initial apply remove our own rules and the record.
+/// failure of an initial apply remove our own rules and the record. The one
+/// exception is kPriorPolicyUnrestorable: the record goes, the host is left alone.
 [[nodiscard]] inline Outcome apply_and_verify(Env& env, const ApplyRequest& req, Deadline& dl) {
     std::optional<ProbeTarget> target;
     if (!req.probe_target.empty()) {
@@ -4303,6 +4309,16 @@ struct ApplyRequest {
         return env.store.save(t);
     };
     const auto ap = env.leg.apply(st.allow, st.generation, 0, st.os, dl, persist);
+    if (!ap.ok && ap.reason == kPriorPolicyUnrestorable) {
+        // Our rules were already in force and the record with their restore image is gone,
+        // so a rollback would lift containment this apply did not make (with no image a
+        // removal restores the default policy). Drop only the record written above. No
+        // record is handed on, so no trigger (the time limit's included) is registered.
+        auto r = refused(ap.reason);
+        if (!env.store.erase())
+            r.notes.emplace_back("state_not_erased=1");
+        return r;
+    }
     if (!ap.ok)
         return detail::roll_back(env, st, "apply_failed:" + ap.reason, ap.detail, dl, std::move(o));
     detail::add_notes(o, ap.notes);

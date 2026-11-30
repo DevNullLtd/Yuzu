@@ -6240,6 +6240,84 @@ TEST_CASE("rollback over the driver: what the removal learned rides the rolled_b
     }
 }
 
+// The Windows leg over a store that lost its record on a contained host: our rules are in
+// force, the defaults are block/block and there is no restore image. The leg refuses before
+// its first write, and its removal would fall back to the default policy and lift the
+// containment, so the driver must not roll back.
+TEST_CASE("quarantine: a re-apply on a contained host whose record was lost is refused without "
+          "a rollback",
+          "[agent][firewall_quarantine]") {
+    ScriptRig rig; // an empty store
+    Deadline dl;
+    bool contained = true;
+    WinPriorPolicy captured{};
+    for (auto& profile : captured)
+        profile = {WinAction::block, WinAction::block};
+    rig.leg.on_apply = [&](OsPayload&) {
+        return decide_prior_store(false, contained, captured) == PriorStore::refuse_unrestorable
+                   ? StepResult::fail(std::string{kPriorPolicyUnrestorable})
+                   : StepResult::success();
+    };
+    rig.leg.on_remove = [&](OsPayload&) {
+        contained = false;
+        return StepResult::success();
+    };
+
+    SECTION("the host stays contained and no record is left") {
+        const auto o = apply_and_verify(rig.env, rig.request(""), dl);
+        CHECK(o.status == "refused");
+        CHECK(o.reason == "prior_policy_unrestorable");
+        CHECK(contained);
+        CHECK(rig.leg.removes == 0);
+        CHECK(rig.store.raw.empty());
+        CHECK_FALSE(o.state);
+        CHECK(contains(render_rows(o), "refused|prior_policy_unrestorable"));
+        // the device says what it is: our rules, no record
+        const auto st = report_status(rig.env, dl);
+        CHECK(st.status == "degraded");
+        CHECK(st.reason == "state_missing_rules_present");
+    }
+    SECTION("the refused request's time limit is not held: nothing releases the host later") {
+        auto req = rig.request("");
+        req.ttl_seconds = 600;
+        auto o = apply_and_verify(rig.env, req, dl);
+        CHECK(o.status == "refused");
+        FakeTriggers trig;
+        settle_triggers(o, trig, rig.store);
+        CHECK(trig.registered.empty());
+        CHECK(trig.unregistered.empty());
+        rig.now += 601;
+        ReleaseRequest due;
+        due.if_ttl_expired = true;
+        CHECK(release(rig.env, due, dl).status == "inactive");
+        CHECK(contained);
+        CHECK(rig.leg.removes == 0);
+    }
+    SECTION("a record that cannot be erased is said, and nothing automatic removes our rules") {
+        rig.store.fail_erase = true;
+        const auto o = apply_and_verify(rig.env, rig.request(""), dl);
+        CHECK(o.status == "refused");
+        CHECK(contains(o.notes, "state_not_erased=1"));
+        CHECK_FALSE(o.state);
+        REQUIRE(rig.store.state());
+        CHECK(rig.store.state()->phase == Phase::applying);
+        // the leftover `applying` record: a retry, the next start and the self-check
+        CHECK(apply_and_verify(rig.env, rig.request(""), dl).reason ==
+              "prior_policy_unrestorable");
+        CHECK(recover_at_init(rig.env, dl).reason == "reapply_failed:prior_policy_unrestorable");
+        CHECK(repair(rig.env, dl).status == "partial");
+        CHECK(contained);
+        CHECK(rig.leg.removes == 0);
+    }
+    SECTION("any other leg failure on an initial apply still rolls back") {
+        rig.leg.on_apply = [](OsPayload&) { return StepResult::fail("too_many_rules"); };
+        const auto o = apply_and_verify(rig.env, rig.request(""), dl);
+        CHECK(o.status == "rolled_back");
+        CHECK(o.reason == "apply_failed:too_many_rules");
+        CHECK(rig.leg.removes == 1);
+    }
+}
+
 TEST_CASE("triggers: teardown follows the record, not the reason of a stateless partial",
           "[agent][firewall_quarantine]") {
     ScriptRig rig;

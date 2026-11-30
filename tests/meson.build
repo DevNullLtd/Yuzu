@@ -4962,10 +4962,10 @@ test('agent command-dedup wiring lexical gate (#3668)',
   timeout: 30,
 )
 
-# The yuzu.kv_store_reset heartbeat tag: the heartbeat loop has no unit seam (#1492), so this pins
-# the one guarded write in agent.cpp. Carries its own in-memory mutation self-test. No build
-# required.
-test('agent kv_store_reset heartbeat tag wiring lexical gate',
+# The yuzu.kv_store_reset and yuzu.kv_store_unavailable heartbeat tags: the heartbeat loop has no
+# unit seam (#1492), so this pins the one guarded write of each in agent.cpp. Carries its own
+# in-memory mutation self-tests. No build required.
+test('agent kv_store heartbeat tags wiring lexical gate',
   _python3_test,
   args: [files('test_kv_store_reset_wiring_lexical.py')],
   suite: 'agent',

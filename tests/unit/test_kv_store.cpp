@@ -1668,6 +1668,44 @@ TEST_CASE("KvStore quarantine: only the newest kKeepRefused aside stores are kep
     CHECK(c.removes == 4);         // every prune removal went through the remove op
 }
 
+TEST_CASE("KvStore quarantine: aside names ranked above the one just made are neither counted "
+          "nor removed",
+          "[kv_store][quarantine]") {
+    yuzu::test::TempDir dir{"yuzu_test_kvq_"};
+    fs::create_directories(dir.path);
+    const fs::path db = dir.path / "kv_store.db";
+    // Two older stores, and four names that rank above a move at 100: more than the bound.
+    const std::vector<std::string> older = {"kv_store.db.planted-50", "kv_store.db.planted-50-wal",
+                                            "kv_store.db.planted-60"};
+    const std::vector<std::string> above = {"kv_store.db.planted-100-5", "kv_store.db.planted-101",
+                                            "kv_store.db.planted-102",
+                                            "kv_store.db.planted-9999999999"};
+    for (const auto& n : older)
+        put_file(dir.path / n, n);
+    for (const auto& n : above)
+        put_file(dir.path / n, n);
+
+    CountingOps c;
+    put_file(db, "first");
+    const auto first = kvq::move_refused_store_aside(db, 100, c.ops);
+    REQUIRE(first.dest.has_value());
+    CHECK(first.pruned.empty()); // 50, 60 and the new one fill the bound
+    for (const auto& n : older)
+        CHECK(slurp_file(dir.path / n) == n);
+
+    put_file(db, "second");
+    const auto second = kvq::move_refused_store_aside(db, 100, c.ops);
+    REQUIRE(second.dest.has_value());
+    CHECK(second.dest->filename().string() == "kv_store.db.planted-100-1");
+    CHECK(second.pruned.size() == 2); // the oldest set, its -wal included
+    CHECK_FALSE(fs::exists(dir.path / "kv_store.db.planted-50"));
+    CHECK_FALSE(fs::exists(dir.path / "kv_store.db.planted-50-wal"));
+    CHECK(fs::exists(dir.path / "kv_store.db.planted-60"));
+    CHECK(fs::exists(*first.dest));
+    for (const auto& n : above)
+        CHECK(slurp_file(dir.path / n) == n);
+}
+
 TEST_CASE("KvStore quarantine: look-alike names are left alone and a taken name is never "
           "overwritten",
           "[kv_store][quarantine]") {
