@@ -41,6 +41,7 @@
 #include "body_cap_policy.hpp" // the request-size row the score-policy text restates
 #include "content_etag.hpp"
 #include "crypto_library_model.hpp"
+#include "device_removals_page_model.hpp" // the epoch message constants the 400 text mirrors
 #include "device_token_store.hpp"
 #include "dex_read_model.hpp" // the scope tokens and the basis/coverage the builder can emit
 #include "dex_score_policy_json.hpp" // the serializer the DexScorePolicyDocument schema mirrors
@@ -577,7 +578,7 @@ TEST_CASE("openapi_spec_json(): GET /hardware-ci documents changed_since, change
 
     const std::string d = get["description"].get<std::string>();
     for (const char* needle : {"changed_since", "next_changed_since", "FIRST response", "at-least-once",
-                               "upsert by agent_id", "removal signal", "full walk",
+                               "upsert by agent_id", "removal signal", "GET /inventory/removals", "full walk",
                                "never derive it from max(changed_at), a later page or your own clock",
                                "never resume a saved cursor across days",
                                "do NOT send changed_since on a confirm read",
@@ -610,6 +611,125 @@ TEST_CASE("openapi_spec_json(): GET /hardware-ci documents changed_since, change
           data["required"].end()); // first response only: never required
     CHECK(data["required"] == json::array({"devices", "next_cursor"}));
     CHECK(data["properties"]["next_changed_since"]["description"].get<std::string>().find("ABSENT on cursor pages") !=
+          std::string::npos);
+}
+
+// The device removals feed is in the spec, not only the manual: the REQUIRED removed_since, the
+// first-response-only next_removed_since (NOT required: absent on cursor pages), the always-present
+// complete_since, the terminal 400s and the consumer recipe. Kills a spec edit that makes
+// removed_since optional, makes the watermark required (a generated client would then fail every
+// cursor page), or loses the too-old refusal or the confined-caller refusal.
+TEST_CASE("openapi_spec_json(): GET /inventory/removals documents the removals feed",
+          "[openapi][removals]") {
+    json spec = json::parse(yuzu::server::openapi_spec_json(), nullptr, /*allow_exceptions=*/false);
+    REQUIRE_FALSE(spec.is_discarded());
+    REQUIRE(spec["paths"].contains("/inventory/removals"));
+    const json& get = spec["paths"]["/inventory/removals"]["get"];
+    CHECK(get["operationId"] == "getInventoryRemovals");
+    const json* since = nullptr;
+    for (const auto& p : get["parameters"])
+        if (p["name"] == "removed_since")
+            since = &p;
+    REQUIRE(since != nullptr);
+    CHECK((*since)["in"] == "query");
+    CHECK((*since)["required"] == true);
+    CHECK((*since)["schema"]["type"] == "integer");
+    CHECK((*since)["schema"]["minimum"] == 0);
+
+    const std::string d = get["description"].get<std::string>();
+    for (const char* needle :
+         {"fleet-wide Inventory:Read grant", "next_removed_since", "FIRST response", "at-least-once",
+          "erase the hardware CI and the installed software you hold", "UNLESS the device registered again after removed_at",
+          "AT OR AFTER removed_at, compared with >=, so a same-second registration keeps the row", "a gap under 300 seconds means keep it and verify on the next full walk", "make the erase idempotent", "complete_since", "full walk", "never derive it from max(removed_at)",
+          "never resume a saved cursor across runs", "inventory.devices.removals", "no-store",
+          "does not block re-ingest"}) {
+        INFO(needle);
+        CHECK(d.find(needle) != std::string::npos);
+    }
+    CHECK(d.find("newer than removed_at") == std::string::npos); // the keep-test is >=, never strict
+    const std::string r400 = get["responses"]["400"]["description"].get<std::string>();
+    CHECK(r400.find("removed_since is older than this server's removal history (complete_since=<epoch>): "
+                    "keep next_removed_since from a first page requested with removed_since set to the "
+                    "current time, then run a full walk of GET /api/v1/hardware-ci and of the "
+                    "installed-software inventory, reconcile, and continue from the kept value") !=
+          std::string::npos);
+    // The confined 400 writes a `denied` audit row, so the 400 text must not claim "no audit row".
+    CHECK(r400.find("A 400 writes no audit row") == std::string::npos);
+    CHECK(d.find("Every response this route produces carries Cache-Control: no-store") !=
+          std::string::npos);
+    CHECK(r400.find("confined to a scope") != std::string::npos);
+    // The claim is a stored value, and a first page's watermark is the clock term, never below it: a
+    // first page that would be (the claim was repaired to the clock a moment ago) is a retryable 503.
+    CHECK(d.find("STORED epoch second") != std::string::npos);
+    CHECK(d.find("never moves backward") == std::string::npos);
+    CHECK(d.find("is the database clock minus 300 seconds and is never below it") != std::string::npos);
+    CHECK(d.find("is a retryable 503 with Retry-After") != std::string::npos);
+    // REST service-scoped split: 403 when RBAC is off or the ceiling lacks Inventory:Read, terminal 400
+    // when RBAC is on and the ceiling admits it.
+    CHECK(d.find("a service-scoped token is refused with a 403 instead when RBAC enforcement is off or its "
+                 "ceiling lacks Inventory:Read") != std::string::npos);
+    const std::string r403 = get["responses"]["403"]["description"].get<std::string>();
+    CHECK(r403.find("service-scoped token while RBAC enforcement is off") != std::string::npos);
+    CHECK(r403.find("ITServiceOwner ceiling lacks Inventory:Read") != std::string::npos);
+    CHECK(r400.find("terminal") != std::string::npos);
+
+    const auto& schemas = spec["components"]["schemas"];
+    const json& row = schemas["DeviceRemovalRow"];
+    CHECK(row["required"] == json::array({"agent_id", "removed_at"}));
+    CHECK(row["properties"].size() == 2); // a tombstone holds nothing else
+    const json& data = schemas["DeviceRemovalsPageResponse"]["properties"]["data"];
+    CHECK(data["required"] == json::array({"removals", "next_cursor", "complete_since", "epoch"}));
+    CHECK(data["properties"]["next_removed_since"]["type"] == "integer");
+    CHECK(data["properties"]["next_removed_since"]["description"].get<std::string>().find(
+              "ABSENT on cursor pages") != std::string::npos);
+    CHECK(data["properties"]["next_cursor"]["nullable"] == true);
+}
+
+// The restore / failover detector is in the spec: the optional `epoch` query parameter, the `epoch`
+// property of every 200 (required: every page names it), the exact shared mismatch text in the 400 and
+// the honest limits of detection. Kills a spec edit that drops the parameter, makes the response
+// property optional, or lets the 400 text drift from the constant the routes and tools answer with.
+TEST_CASE("openapi_spec_json(): GET /inventory/removals documents the database epoch",
+          "[openapi][removals][epoch]") {
+    json spec = json::parse(yuzu::server::openapi_spec_json(), nullptr, /*allow_exceptions=*/false);
+    REQUIRE_FALSE(spec.is_discarded());
+    const json& get = spec["paths"]["/inventory/removals"]["get"];
+    const json* epoch = nullptr;
+    for (const auto& p : get["parameters"])
+        if (p["name"] == "epoch")
+            epoch = &p;
+    REQUIRE(epoch != nullptr);
+    CHECK((*epoch)["in"] == "query");
+    CHECK((*epoch)["required"] == false); // optional: a consumer that omits it is unprotected
+    CHECK((*epoch)["schema"]["type"] == "string");
+    CHECK((*epoch)["schema"]["pattern"] == "^e1:[0-9a-f]{16}$");
+
+    const json& data = spec["components"]["schemas"]["DeviceRemovalsPageResponse"]["properties"]["data"];
+    REQUIRE(data["properties"].contains("epoch"));
+    CHECK(data["properties"]["epoch"]["type"] == "string");
+    CHECK(data["properties"]["epoch"]["pattern"] == "^e1:[0-9a-f]{16}$");
+    // It is required: every 200 names it, cursor pages included.
+    CHECK(std::ranges::find(data["required"], "epoch") != data["required"].end());
+
+    const std::string r400 = get["responses"]["400"]["description"].get<std::string>();
+    CHECK(r400.find(std::string(yuzu::server::device_removals_page::kEpochMismatchMessage)) !=
+          std::string::npos);
+    CHECK(r400.find(std::string(yuzu::server::device_removals_page::kEpochInvalidMessage)) !=
+          std::string::npos);
+    CHECK(r400.find("write no audit row") != std::string::npos);
+
+    const std::string d = get["description"].get<std::string>();
+    for (const char* needle :
+         {"every 200 carries data.epoch", "store it together with next_removed_since",
+          "on every pull, cursor pages included", "a cursor also carries the epoch",
+          "Without the parameter a restore is NOT detected", "false positive",
+          "A filesystem or VM snapshot reverted under a stopped primary",
+          "a base backup restored without recovery", "a data-only restore into the same table"}) {
+        INFO(needle);
+        CHECK(d.find(needle) != std::string::npos);
+    }
+    // The 503 names the epoch read.
+    CHECK(get["responses"]["503"]["description"].get<std::string>().find("the epoch read of every request") !=
           std::string::npos);
 }
 
@@ -2277,7 +2397,7 @@ TEST_CASE("openapi documents: every operation has a unique, well-formed and pinn
     // docs/user-manual/upgrading.md and in the change's changelog fragment. The count is
     // derived from the document (it is the number of operations); the one hand-kept number
     // for it lives in the typed-response test's exclusion list, not here.
-    static const std::string kOperationIdChecksum = "\"99bd30518cc89f26\"";
+    static const std::string kOperationIdChecksum = "\"893cd9a09e444b4e\"";
     static const std::regex kShape("^[a-z][A-Za-z0-9]*$");
     for (const bool with_guides : {false, true}) {
         INFO("form: " << form_name(with_guides));
