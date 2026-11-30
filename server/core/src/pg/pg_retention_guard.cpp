@@ -70,6 +70,11 @@ ClockGuardedPruneOutcome run_clock_guarded_prune(PgPool& pool, const ClockGuarde
 
     const bool ok = pool.with_txn_for(acquire_timeout, [&](PGconn* conn) -> bool {
         every_pass_changed = 0; // a re-run of the body never carries a count from an earlier attempt
+        lock_held = false;      // nor a held-lock verdict, so the anchor advance below reads this attempt only
+        lock_held_stage.clear();
+        anchor_read = false;
+        classified = false;
+        seen_prev_unusable = false;
         // The effective lock wait of this pass as PostgreSQL reports it ("500ms"), known once the
         // per-pass bound below has been set; empty when the pass keeps the connection's own bound.
         std::string lock_wait;
