@@ -716,10 +716,15 @@ DeviceInventoryStore::DeviceInventoryStore(pg::PgPool& pool) : pool_(pool) {
         return;
     }
     if (!server_version_supported(PQserverVersion(lease.get()))) {
-        spdlog::error("DeviceInventoryStore: PostgreSQL server version {} is older than 15 (the claim "
-                      "repair needs MERGE; the documented floor is 16) - device-CI persistence "
-                      "disabled; the server will not start",
-                      PQserverVersion(lease.get()));
+        const int version = PQserverVersion(lease.get());
+        if (version == 0)
+            spdlog::error("DeviceInventoryStore: the server version could not be read (the connection "
+                          "is not usable) - device-CI persistence disabled; the server will not start");
+        else
+            spdlog::error("DeviceInventoryStore: PostgreSQL server version {} is older than 15 (the "
+                          "claim repair needs MERGE; the documented floor is 16) - device-CI "
+                          "persistence disabled; the server will not start",
+                          version);
         return;
     }
     if (!pg::PgMigrationRunner::run(lease.get(), kStoreName, migrations())) {
