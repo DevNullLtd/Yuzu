@@ -1023,6 +1023,44 @@ TEST_CASE("device routes: /fragments/devices/list denies a service-scoped "
     CHECK(audit_log[0] == "device.list.view|denied");
 }
 
+// The "Get live info" run route keeps the refusal its authenticator wrote (a redirect to the login
+// page survives) and answers 401 itself only when the authenticator wrote none.
+TEST_CASE("device routes: live run keeps the authenticator's own refusal and never answers an "
+          "unauthenticated caller with 200",
+          "[device][routes][live]") {
+    auto okPerm = [](const httplib::Request&, httplib::Response&, const std::string&,
+                     const std::string&) { return true; };
+    auto okScoped = [](const httplib::Request&, httplib::Response&, const std::string&,
+                       const std::string&, const std::string&) { return true; };
+    auto noApi = std::make_shared<FakeDeviceApi>();
+    const std::string url = "/fragments/device/live/run?id=a-1&kind=uptime";
+
+    SECTION("an authenticator that redirected to the login page: that 302 survives") {
+        auto redirectAuth = [](const httplib::Request&, httplib::Response& res) {
+            res.set_redirect("/login");
+            return std::optional<auth::Session>(std::nullopt);
+        };
+        yuzu::server::test::TestRouteSink sink;
+        DeviceRoutes routes;
+        routes.register_routes(sink, redirectAuth, okPerm, okScoped, noApi);
+        auto r = sink.Get(url);
+        REQUIRE(r);
+        CHECK(r->status == 302);
+        CHECK(r->get_header_value("Location") == "/login");
+    }
+    SECTION("an authenticator that wrote nothing: a 401, never an empty 200") {
+        auto silentAuth = [](const httplib::Request&, httplib::Response&) {
+            return std::optional<auth::Session>(std::nullopt);
+        };
+        yuzu::server::test::TestRouteSink sink;
+        DeviceRoutes routes;
+        routes.register_routes(sink, silentAuth, okPerm, okScoped, noApi);
+        auto r = sink.Get(url);
+        REQUIRE(r);
+        CHECK(r->status == 401);
+    }
+}
+
 // Round-3 merge: /devices and /device?id= are retired in favour of the Hardware CI
 // list/record (302, not route removal — bookmarks and the API-parity ledger's
 // history stay intact). The DEX/Guardian bare=1 tab-bar-suppression coverage moved

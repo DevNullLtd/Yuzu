@@ -14633,6 +14633,11 @@ TEST_CASE("MCP get_device_live: the served schemas pin the kind enum to the REST
         CHECK(item["properties"]["connections_total"]["type"] == "integer");
         CHECK(out["properties"]["connections_omitted"]["type"] == "boolean");
         CHECK(out["properties"]["connections_omitted_reason"]["type"] == "string");
+        // Every reason the second command's poll can end in is named, including the three that a
+        // store fault, a shutdown and a refused scope produce.
+        for (const char* reason : {"store_degraded", "shutting_down", "invalid_scope", "no_pid_attribution"})
+            CHECK(out["properties"]["connections_omitted_reason"]["description"]
+                      .get<std::string>().find(reason) != std::string::npos);
         CHECK(out["properties"]["connections_unattributed"]["type"] == "integer");
         CHECK(out["properties"]["connections_result_status"]["enum"] ==
               out["properties"]["result_status"]["enum"]);

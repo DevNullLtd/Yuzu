@@ -2879,7 +2879,7 @@ static const ToolDef kTools[] = {
      R"j("required":["local_port","remote_addr","remote_port"]}},"connections_total":{"type":"integer"}},)j"
      R"j("required":["pid","name","sha256","path"]}},)j"
      R"j("connections_omitted":{"type":"boolean","description":"Only kind=process_tree: true when the connections were not joined. The tree is then still whole."},)j"
-     R"j("connections_omitted_reason":{"type":"string","description":"Only when connections_omitted: no_pid_attribution (Linux), os_unknown, or an outcome token: dispatch_denied, gate_unreadable, unavailable, plugin_not_found, kill_switched_os, quarantined, containment_unreadable, route_unreadable, os_gate_unreadable, no_targets, target_resolution_failed, timeout, incomplete, device_failed, device_error, output_too_large, internal."},)j"
+     R"j("connections_omitted_reason":{"type":"string","description":"Only when connections_omitted: no_pid_attribution (Linux), os_unknown, or an outcome token: dispatch_denied, gate_unreadable, unavailable, plugin_not_found, kill_switched_os, quarantined, containment_unreadable, route_unreadable, os_gate_unreadable, no_targets, target_resolution_failed, invalid_scope, store_degraded, shutting_down, timeout, incomplete, device_failed, device_error, output_too_large, internal."},)j"
      R"j("connections_result_status":{"type":"string","enum":["undeclared","ok","constrained","unavailable","permission_denied"],"description":"Only kind=process_tree with connections read: the connections command's own result_status."},)j"
      R"j("connections_unattributed":{"type":"integer","description":"Only kind=process_tree with connections read: connections whose pid is no listed process."},)j"
      R"j("filesystems":{"type":"array","maxItems":16,"items":{"type":"object","properties":{)j"
@@ -23008,10 +23008,12 @@ McpServer::HandlerFn McpServer::build_handler(
                         const bool row_ok = domain_row("failure", withheld);
                         res.status = 200;
                         if (*outcome == live::LiveOutcome::kNotConfigured) {
-                            // Unwired (a permanent misconfiguration): not retryable.
+                            // Unwired (a permanent misconfiguration): not retryable, and no
+                            // `reason` on the wire (`not_configured` carries none on either
+                            // surface); the failure row above still names it.
                             res.set_content(a4_error(kInternalError,
                                                      "service-token ceiling not configured", {}, -1,
-                                                     cid, row_ok, withheld),
+                                                     cid, row_ok),
                                             "application/json");
                             return;
                         }

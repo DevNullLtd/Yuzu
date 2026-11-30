@@ -18663,7 +18663,9 @@ private:
         // POST /api/v1/dex/devices/{id}/live and the MCP get_device_live): the dispatch
         // chokepoint decides those pairs on the minter's grant and never sees the token's scope,
         // so the ceiling is read here, through the one AuthRoutes reader, for a service-scoped
-        // session only. Both surfaces hold the SAME function (live_service_ceiling.hpp).
+        // session only. The REST route, the MCP tool and the dashboard cards hold the SAME function
+        // (live_service_ceiling.hpp); the dashboard decides once, with no `requested` row and no
+        // re-decision.
         auto service_ceiling_fn = [this](const httplib::Request& req, httplib::Response& res,
                                          const yuzu::server::auth::Session& session,
                                          const std::string& securable, const std::string& op,

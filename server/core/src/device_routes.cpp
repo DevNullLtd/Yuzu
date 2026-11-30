@@ -533,7 +533,16 @@ void DeviceRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn p
         // "Loading"), so a refusal is the card's own note, as the Execute probe above gives; the
         // ceiling writes its audit row itself, and the JSON body it writes goes to a throwaway.
         const auto session = auth_fn_(req, res);
-        if (!session) { res.status = 401; res.set_content("auth required", "text/plain"); return; }
+        if (!session) {
+            // Keep what the authenticator wrote (a 401 body, or a redirect to the login page);
+            // answer 401 only when it wrote no refusal at all, so an unauthenticated caller is
+            // never left with an empty 200.
+            if (res.status < 300) {
+                res.status = 401;
+                res.set_content("auth required", "text/plain");
+            }
+            return;
+        }
         httplib::Response ceiling_probe;
         const auto ceiling = yuzu::server::live::decide_live_service_ceiling(
             service_ceiling_fn_, *session, kind, req, ceiling_probe);

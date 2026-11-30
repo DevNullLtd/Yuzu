@@ -13,10 +13,15 @@ TRIPWIRE, not proof. Pinned, on comment-stripped text with string contents blank
   2. server.cpp passes that lambda to `set_service_ceiling_fn(service_ceiling_fn)` exactly once on
      each of the three surfaces: `rest_api_v1_->` (before `rest_api_v1_->register_routes(`),
      `mcp_server_->` and `device_routes_->` (before `device_routes_->register_routes(`);
-  3. each handler decides the ceiling BEFORE it dispatches: rest_api_v1.cpp and mcp_server.cpp call
-     `live::decide_live_service_ceiling(` exactly twice inside the live read (the first decision and
-     the re-decision after the `requested` row), the first before the `requested` audit row, and the
-     dashboard run route in device_routes.cpp calls it exactly once, before `dispatch_fn_(`.
+  3. each handler decides the ceiling BEFORE its FIRST dispatch: rest_api_v1.cpp and mcp_server.cpp
+     call `live::decide_live_service_ceiling(` exactly twice inside the live read (the first
+     decision and the re-decision after the `requested` row), the first before the `requested`
+     audit row, and both before the first dispatch the handler makes (searched from the handler's
+     own start anchor, so a dispatch placed ahead of a decision is seen); the dashboard run route
+     in device_routes.cpp calls it exactly once, before `dispatch_fn_(`.
+
+The self-test mutates the real sources: a removed or commented wiring or decision, a setter moved
+after its `register_routes(`, and a dispatch inserted ahead of the first or the second decision.
 
 A pattern that stops matching fails loudly, so a rename or reformat cannot pass vacuously.
 """
@@ -77,19 +82,28 @@ def _calls(t: str) -> list[int]:
     return [m.start() for m in re.finditer(r"live::decide_live_service_ceiling\(", t)]
 
 
+REST_START = "live::resolve_rest_kind(kind)"  # first statement of the live handler after the kind check
+MCP_START = "kind = kind_it->get<std::string>();"  # the get_device_live handler's kind read
+
+
 def rest_problems(src: str) -> list[str]:
     t = lexh.code_only(src)
     out: list[str] = []
     calls = _calls(t)
     if len(calls) != 2:
         return [f"rest_api_v1.cpp must call live::decide_live_service_ceiling( exactly twice, found {len(calls)}"]
-    requested = t.find("detail::emit_behavioral_audit(live_audit, req, res, audit_action,", calls[0])
-    dispatch = t.find("command_dispatch_fn(plugin, action", calls[0])
-    if requested < 0 or dispatch < 0:
-        return ["the live route's `requested` audit row or its dispatch no longer matches in rest_api_v1.cpp"]
-    if not (calls[0] < requested < calls[1] < dispatch):
+    start = t.find(REST_START)
+    # The FIRST dispatch of the handler, searched from the handler's own start: a dispatch placed
+    # ahead of a decision is then found ahead of it (searching from the decision could not).
+    dispatch = re.search(r"\bcommand_dispatch_fn\(", t[start:] if start >= 0 else "")
+    dispatch = start + dispatch.start() if dispatch else -1
+    requested = t.find("detail::emit_behavioral_audit(live_audit, req, res, audit_action,", max(start, 0))
+    if start < 0 or requested < 0 or dispatch < 0:
+        return ["the live route's start anchor, `requested` audit row or its dispatch no longer "
+                "matches in rest_api_v1.cpp"]
+    if not (start < calls[0] < requested < calls[1] < dispatch):
         out.append("REST: the ceiling must be decided before the `requested` row, again after it, "
-                   "and both before the dispatch")
+                   "and both before the handler's first dispatch")
     return out
 
 
@@ -99,13 +113,18 @@ def mcp_problems(src: str) -> list[str]:
     calls = _calls(t)
     if len(calls) != 2:
         return [f"mcp_server.cpp must call live::decide_live_service_ceiling( exactly twice, found {len(calls)}"]
-    requested = t.find("if (!domain_row(", calls[0])
-    dispatch = t.find("dispatch_fn(", calls[1])
-    if requested < 0 or dispatch < 0:
-        return ["the get_device_live `requested` row or its dispatch no longer matches in mcp_server.cpp"]
-    if not (calls[0] < requested < calls[1] < dispatch):
+    start = t.find(MCP_START)
+    # \b keeps `command_dispatch_fn(` and `!dispatch_fn ||` out; the search runs from the handler's
+    # own start so a dispatch ahead of a decision is found ahead of it.
+    dispatch = re.search(r"\bdispatch_fn\(", t[start:] if start >= 0 else "")
+    dispatch = start + dispatch.start() if dispatch else -1
+    requested = t.find("if (!domain_row(", max(start, 0))
+    if start < 0 or requested < 0 or dispatch < 0:
+        return ["the get_device_live start anchor, `requested` row or its dispatch no longer "
+                "matches in mcp_server.cpp"]
+    if not (start < calls[0] < requested < calls[1] < dispatch):
         out.append("MCP: the ceiling must be decided before the `requested` row, again after it, "
-                   "and both before the dispatch")
+                   "and both before the handler's first dispatch")
     return out
 
 
@@ -142,14 +161,39 @@ def self_test(server: str, rest: str, mcp: str, device: str) -> list[str]:
         expect_fail(f"a commented {recv} wiring", server_problems, server.replace(needle + ";", "// " + needle + ";", 1))
     expect_fail("a removed ceiling reader", server_problems,
                 server.replace("auth_routes_->service_ceiling_pair(", "auth_routes_->other_pair(", 1))
-    for name, fn, text in (("REST", rest_problems, rest), ("MCP", mcp_problems, mcp),
-                           ("dashboard", device_problems, device)):
+    # A setter moved after its register_routes(): the statement is deleted where it stands and put
+    # back right after the register_routes statement that follows it.
+    for recv in ("rest_api_v1_", "device_routes_"):
+        stmt = f"{recv}->set_service_ceiling_fn(service_ceiling_fn);"
+        reg = f"{recv}->register_routes("
+        at = server.find(stmt)
+        end = server.find(";", server.find(reg, at)) if at >= 0 else -1
+        if at < 0 or end < 0:
+            errs.append(f"self-test: cannot place {stmt} after {reg} in server.cpp")
+            continue
+        moved = server[:at] + server[at + len(stmt):end + 1] + " " + stmt + server[end + 1:]
+        expect_fail(f"a {recv} setter moved after register_routes", server_problems, moved)
+    def replace_nth(text: str, needle: str, new: str, n: int) -> str:
+        at = -1
+        for _ in range(n + 1):
+            at = text.find(needle, at + 1)
+        return text if at < 0 else text[:at] + new + text[at + len(needle):]
+
+    # (name, checker, source, the dispatch call a mutation inserts ahead of a decision, decisions)
+    for name, fn, text, dispatch_stmt, decisions in (
+            ("REST", rest_problems, rest, "command_dispatch_fn(plugin, action, {}, \"\", {});", 2),
+            ("MCP", mcp_problems, mcp, "dispatch_fn(plugin, action, {}, \"\", {});", 2),
+            ("dashboard", device_problems, device, "dispatch_fn_(lk->plugin, lk->action, {}, \"\", {});", 1)):
         needle = "live::decide_live_service_ceiling("
         if needle not in text:
             errs.append(f"self-test: no {needle} in the {name} source")
             continue
         expect_fail(f"a removed {name} decision", fn, text.replace(needle, "live::decide_other(", 1))
         expect_fail(f"a commented {name} decision", fn, text.replace(needle, "// " + needle + "\n(void)(", 1))
+        for n in range(decisions):
+            which = "first" if n == 0 else "second"
+            expect_fail(f"a {name} dispatch inserted ahead of the {which} decision", fn,
+                        replace_nth(text, needle, dispatch_stmt + " " + needle, n))
     return errs
 
 

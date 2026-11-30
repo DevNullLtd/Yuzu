@@ -506,10 +506,11 @@ TEST_CASE("live_result_json: the flat-table kinds render their wire format from 
         CHECK(je["notes"] == json::array({"dns_cache|empty"}));
     }
     SECTION("dns_cache on Linux and macOS is never a device_error and says what it can") {
-        // Linux: `resolvectl cache` is not a verb on a current systemd and `systemd-resolve` is gone,
-        // so the leg ends in the UNAVAILABLE sentinel (network_config_plugin.cpp do_dns_cache). The
-        // answer is a 200 with count 0, the sentinel in the notes and result_status `unavailable`: a
-        // caller reading result_status first is told the cache could not be read.
+        // Linux: `resolvectl cache` is not a verb on the one host observed (systemd 259) and
+        // `systemd-resolve` is gone, so the leg ends in the UNAVAILABLE sentinel
+        // (network_config_plugin.cpp do_dns_cache). The answer is a 200 with count 0, the
+        // sentinel in the notes and result_status `unavailable`: a caller reading result_status
+        // first is told the cache could not be read.
         const auto [r, j] = render("dns_cache", "dns_cache|not_available|no systemd-resolved\n",
                                    live::LiveResultStatus::kUnavailable);
         CHECK_FALSE(r.empty);

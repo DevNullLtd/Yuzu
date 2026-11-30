@@ -297,7 +297,13 @@ jobs:
           python3 -I tests/cpp_lex_helper.py
           python3 -I tests/test_echo_module_signing_wiring_lexical.py
           python3 -I tests/test_services_readback_wiring_lexical.py
-          python3 -I tests/test_live_service_ceiling_wiring_lexical.py
+
+      # #2146: server.cpp wires the service-token ceiling function onto the REST live read, the MCP
+      # get_device_live tool and the dashboard "Get live info" route, and each handler decides it
+      # before its first dispatch (no unit test builds ServerImpl). Its self-test mutates the real
+      # sources in memory (about ten seconds of CPU).
+      - name: Live service-token ceiling wiring gate (#2146)
+        run: python3 -I tests/test_live_service_ceiling_wiring_lexical.py
 
       # The one set_known_plugins(...) line in server.cpp bounds the yuzu_fleet_plugin_init_failed
       # label; no unit test builds ServerImpl, so dropping it leaves every test green.
