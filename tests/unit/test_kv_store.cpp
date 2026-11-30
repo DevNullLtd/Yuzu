@@ -2617,11 +2617,15 @@ TEST_CASE("KvStore (Windows): a read-only kv_store.db that is not ours never lea
     if (succeeded) {
         REQUIRE(asides.size() == 1); // exactly one aside name
         CHECK(read_file(alias) == before);
-        // Measured on a Windows host: the primitive's 'secure' step clears the read-only
-        // attribute of the aside file.
-        const DWORD attrs = ::GetFileAttributesW((d.dir.path / asides[0]).c_str());
-        REQUIRE(attrs != INVALID_FILE_ATTRIBUTES);
-        CHECK((attrs & FILE_ATTRIBUTE_READONLY) == 0);
+        // The moved file has a second name (alias.db), and a second name shares the file's
+        // attributes, so the primitive's 'secure' step leaves it as found: the read-only attribute
+        // is still set, read through either name.
+        for (const fs::path& name : {d.dir.path / asides[0], alias}) {
+            INFO("name=" << name.filename().string());
+            const DWORD attrs = ::GetFileAttributesW(name.c_str());
+            REQUIRE(attrs != INVALID_FILE_ATTRIBUTES);
+            CHECK((attrs & FILE_ATTRIBUTE_READONLY) != 0);
+        }
     } else {
         CHECK(asides.empty());
         CHECK(read_file(d.db) == before); // refused: kv_store.db keeps its bytes
