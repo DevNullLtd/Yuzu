@@ -45,8 +45,10 @@ What it pins in those files:
 - a mention anywhere else fails when it is in a structural position: a
   mapping key, a `Uses`-style key, a `repository:`/`image:` value (an action
   checked out by name), or any string value or list item that is, as a whole,
-  a reference to the action (`docker/metadata-action@v6`, `docker://...`),
-  such as the `action:` input of a generic retry wrapper. A mention inside
+  a reference to the action (`docker/metadata-action@v6`, `docker://...`,
+  each `${{ }}` expression read as one token, so
+  `docker/metadata-action@${{ env.REF }}` counts), such as the `action:`
+  input of a generic retry wrapper. A mention inside
   longer text (`name:`, `run:`, a script, a path glob) and in comments is free;
 - no key is `INPUT_FLAVOR` (any letter case) and no string value or list item
   contains it: the action reads its flavor input from that variable. Comments
@@ -76,8 +78,8 @@ against an embedded fixture shaped like release.yml: each mutation of it must
 fail for the reason it names, and each accepted variant must pass, so an edit
 to release.yml never breaks the self-test. A further self-test runs the file
 discovery against a scratch git repository. The script exits non-zero unless
-the real-file check itself ran to the end and passed, none was skipped or
-marked as an expected failure, and every test passed. Without PyYAML it exits
+the real-file check itself ran to the end and passed, no test was skipped,
+marked as an expected failure or passed unexpectedly, and every test passed. Without PyYAML it exits
 77 (a meson SKIP), or 1 when YUZU_REQUIRE_PYYAML=1, which Docs Lint sets.
 """
 
@@ -101,6 +103,9 @@ PUBLISH_JOBS = ("docker-publish", "docker-publish-postgres", "docker-publish-chi
 MENTION_RE = re.compile(r"/(?:metadata-action|ghaction-docker-meta)(?![A-Za-z0-9_-])", re.IGNORECASE)
 TEXT_MENTION_RE = re.compile(r"metadata-action|ghaction-docker-meta", re.IGNORECASE)
 # A string that is, as a whole, a reference to the action: no spaces or globs.
+# Each `${{ ... }}` expression counts as one opaque token (EXPR_RE), so a ref
+# such as `docker/metadata-action@${{ env.REF }}` is still a reference.
+EXPR_RE = re.compile(r"\$\{\{.*?\}\}", re.DOTALL)
 REF_RE = re.compile(r"(?:docker://)?[^\s*]*/(?:metadata-action|ghaction-docker-meta)(?:[@:/][^\s*]*)?", re.IGNORECASE)
 # Built with chr() so this file stays ASCII. PyYAML itself refuses U+000B and
 # U+000C anywhere (a parse error), so they need no entry here.
@@ -126,7 +131,8 @@ def discover(root=ROOT):
             capture_output=True, check=True).stdout
     except subprocess.CalledProcessError as e:
         err = e.stderr.decode("utf-8", "replace").strip()
-        raise RuntimeError(f"git ls-files failed in {root} ({err}); this lint needs a git checkout") from e
+        detail = f": {err}" if err else ""
+        raise RuntimeError(f"git ls-files failed in {root}{detail}; this lint needs a git checkout") from e
     paths = {os.fsdecode(p) for p in out.split(b"\0") if p}
     return sorted(p for p in paths if is_scanned(p) and (Path(root) / p).is_file())
 
@@ -209,7 +215,7 @@ def is_mention(s):
 
 def is_reference(s):
     """True when the whole string is a reference to the action (not prose, a script or a glob)."""
-    return isinstance(s, str) and "${{" not in s and REF_RE.fullmatch(s.strip()) is not None
+    return isinstance(s, str) and REF_RE.fullmatch(EXPR_RE.sub("x", s.strip())) is not None
 
 
 def check_step(where, step):
@@ -429,6 +435,10 @@ class SelfTest(unittest.TestCase):
                                                             "          action: docker/metadata-action@v6\n"
                                                             "          with: |\n            images: ghcr.io/x/y\n", 1),
                                                   "with.action: names metadata-action outside a step's `uses`"),
+            "wrapper ref built from an expression": (r.replace("      - run: echo build\n",
+                                                               "      - uses: Wandalen/wretry.action@v3\n        with:\n"
+                                                               "          action: docker/metadata-action@${{ env.META_REF }}\n", 1),
+                                                     "with.action: names metadata-action outside"),
             "action reference in an env value": (r.replace("        id: meta\n",
                                                            "        id: meta\n        env:\n          META: docker/metadata-action@v6\n", 1),
                                                  "env.META: names metadata-action outside"),
@@ -516,6 +526,7 @@ class SelfTest(unittest.TestCase):
             "unrelated workflow with a date, merge key and odd char": (r, {"other.yml": unrelated}),
             "action named in a script, a path glob and an if": (r.replace("      - run: echo build\n",
                 "      - uses: actions/github-script@v7\n        if: github.repository != 'docker/metadata-action'\n"
+                "        env:\n          REPO: ${{ github.repository == 'docker/metadata-action' }}\n"
                 "        with:\n          script: core.info('see docker/metadata-action@v6')\n"
                 "          path: tools/metadata-action/**\n", 1), {}),
             "YAML 1.1 boolean keys": (r.replace("        id: meta\n", "        id: meta\n        env:\n          ON: a\n          YES: b\n"), {}),
@@ -563,6 +574,7 @@ if __name__ == "__main__":
            and not result.expectedFailures and not result.unexpectedSuccesses)
     if not ran:
         print(f"test_metadata_action_flavor: ran {result.testsRun} tests, {len(result.skipped)} skipped, "
-              f"{len(result.expectedFailures)} expected failures; real files checked: {REAL_FILES_CHECKED}",
+              f"{len(result.expectedFailures)} expected failures, {len(result.unexpectedSuccesses)} unexpected "
+              f"successes; real files checked: {REAL_FILES_CHECKED}",
               file=sys.stderr)
     sys.exit(0 if result.wasSuccessful() and ran else 1)
