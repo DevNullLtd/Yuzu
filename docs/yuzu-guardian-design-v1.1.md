@@ -2875,20 +2875,20 @@ Guardian ladder must check these.
   (below), then stages any capture the runtime committed but could not stage
   (`stage_unstaged_baselines`: a stop withdraws no rule, so no withdrawal staging would run),
   then runs its pass LAST, after
-  the journal flush and the loss-ledger write, under the stop budget (no tuple cap, 1
+  the journal flush and the loss-ledger write, under the stop budget, per call (no tuple cap, 1
   failure, 1 s of wall between tuples). The pass is skipped in ONE case: it would start
   `kBaselineStopLatestStart` (18 s: the 20 s grace minus the pass's 1 s wall and one 1 s stop
-  busy budget) or more after the `begin_stop()` mark AND this same stop has shown the store to
-  be slow. The mark is taken at the very top of `stop()` before it waits for `mtx_` (and again
+  busy budget) or more after the `begin_stop()` mark AND this shutdown (any stop call so far) has shown the store to
+  be slow. The mark is taken at the very top of the first `stop()` call before it waits for `mtx_` (and again
   once it holds `mtx_`, first call wins, for a stop that read the persister pointer just before
-  the wire published it). Slow-store evidence is either (a) an earlier stage of this `stop()`
+  the wire published it). Slow-store evidence is either (a) an earlier stage of any `stop()` call so far
   (the two journal flushes and the loss-ledger write) that ran at least
   `kBaselineStopTroubleThreshold` (750 ms: the 1 s stop busy budget minus a 250 ms
   measurement slack: a BUSY stage is timed by a different clock reading than the
   handler's own deadline check, so it can measure a little under the budget;
-  `note_stop_store_trouble`), or (b) a persist pass (typically the worker's) whose failed write
-  took at least that long and ended at or after the mark (a stall that ends while `stop()` is
-  queued behind an `apply_rules` counts as this stop's). The worker join is NOT a stage in
+  `note_stop_store_trouble`), or (b) the latest persist pass that recorded a result (typically the
+  worker's), if its failed write took at least that long and ended at or after the mark (a stall that ends while `stop()` is
+  queued behind an `apply_rules` counts as this shutdown's). The worker join is NOT a stage in
   this sense: it is a thread join, not a store call, so a slow join is no evidence. A stage
   that failed FAST is not evidence: a BUSY store costs a whole busy budget per write, so it
   cannot hide behind a fast stage, and a store that fails fast fails the Stop pass fast too.
@@ -2930,7 +2930,7 @@ Guardian ladder must check these.
   than with SQLite's own handler.
   Every user of the shared store runs at the stop budget once `stop()` has
   lowered it: plugin actions and a plugin's `shutdown()` writes, the sync scheduler's and the
-  license scan's writes. TARGET: at most seven stop budgets (7 s): six enumerated waits plus
+  license scan's writes. TARGET, per stop call: at most seven stop budgets (7 s): six enumerated waits plus
   one budget of allowance for sleep overshoot and a queued caller. The six are journal flush
   1, the loss ledger, journal flush 2, the Stop pass (its wall is checked only from the
   second tuple on, so it can make two 1 s writes, a slow success followed by a failing one,
@@ -3039,8 +3039,8 @@ Guardian ladder must check these.
   engine without a KV store arms no rule, so nothing is staged; only a test exercises it), a
   capture staged with no KV store (logged once, kept). Stop-time losses that are NOT counted:
   a stop call's flush that ran out of its wall
-  budget with captures left that no later call saves, and one skipped, which stays skipped (it started 18 s or more after the mark and this
-  stop had shown a slow store: a slow failed write or a stage that ran slow), each logged with
+  budget with captures left that no later call saves, and one skipped, which stays skipped (it started 18 s or more after the first stop call's mark and that
+  shutdown had shown a slow store: a slow failed write or a stage that ran slow), each logged with
   its own
   line (the skips by the persister, the others by the engine), and lifecycle-journal records
   still pending after the last stop-time flush (one engine ERROR line with the count;
@@ -3069,8 +3069,8 @@ Guardian ladder must check these.
   captures that none of its stop calls (usually two or three) saves (a call's single allowed
   write failing, its 1 s wall budget running out, on a
   slow store or on a healthy one holding more than roughly 2,000 to 3,000 captures,
-  its flush skipped because it could not start within 18 s after a slow failure during that
-  stop or an earlier stop stage that ran slow (later calls then skip it too), an allocation or lock failure
+  its flush skipped because it could not start within 18 s of the start of the first stop call, with a slow failure during that
+  shutdown or an earlier stop stage that ran slow (later calls then skip it too), an allocation or lock failure
   cutting the flush or the shutdown staging short (logged), or the 20 s shutdown watchdog
   ending the process mid-stop);
   an allocation failure while staging, which keeps the baseline live and is retried

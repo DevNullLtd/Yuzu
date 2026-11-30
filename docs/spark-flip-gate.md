@@ -1316,7 +1316,7 @@ flip, with a red-first test each:
     healthy one; logged, not counted), or the flush was skipped because it could not
     start within 18 s of the start of the first stop call, on a shutdown with slow-store evidence at that point: an
     earlier shutdown step that ran slow, taking at least 750 ms (the 1 s stop busy budget
-    minus a 250 ms measurement slack), or the latest persist pass that attempted a write, if its failed write took that
+    minus a 250 ms measurement slack), or the latest persist pass that recorded a result (it attempted a write, or found nothing staged), if its failed write took that
     long and ended during that shutdown (a step that failed quickly is not such a sign, and a
     slow failure with an earlier start does not skip; logged, not counted), or an allocation
     or lock failure cut the flush, or the staging of captures the agent could not note,
@@ -3695,16 +3695,18 @@ since they're hardening ON TOP OF an already-correct #2818 fix, not a defect in 
   `kBaselineStopLatestStart` is now 18 s (grace less the Stop pass's 1 s wall and one 1 s
   busy budget; it has no slack, and the retry-sleep overshoot lands on top), and
   `kBaselineStopTroubleThreshold` is 750 ms (the stop budget less a 250 ms measurement slack).
-  The Stop pass is skipped only when it would start at or after 18 s AND this stop has shown
-  a slow store: an earlier stage (the two journal flushes, the loss-ledger write; not the
-  worker join, which is a thread join) that took at least the threshold, or a persist
-  pass whose failed write took at least the threshold and ended at or after the stop mark.
+  The Stop pass is skipped only when it would start at or after 18 s from the start of the first
+  stop call AND this shutdown has shown
+  a slow store: an earlier stage of any stop call so far (the two journal flushes, the loss-ledger write; not the
+  worker join, which is a thread join) that took at least the threshold, or the
+  latest persist pass that recorded a result, if its failed write took at least the threshold and ended
+  at or after the first call's stop mark.
   A slow failed worker write alone does not skip an early Stop pass (it used to: that
   discarded the capture of a store that had healed after the worker's write was cut; the
   regression test is `#5604 A1`, which fails against the code without the lateness gate).
   A `static_assert` requires seven stop budgets to fit in half the grace (a margin rule, not
   a derived bound; it does not count callers queued on `KvStore::mu_` behind the lowering).
-  **Target (AC1)**: at most seven stop budgets (7 s): six enumerated waits plus one budget
+  **Target (AC1)**, per stop call: at most seven stop budgets (7 s): six enumerated waits plus one budget
   of allowance for sleep overshoot and a queued caller. The six are journal flush 1, the
   loss-ledger write, journal flush 2, the Stop pass (its wall is checked only from the
   second tuple on, so it can make two writes, a slow success followed by a failing one,

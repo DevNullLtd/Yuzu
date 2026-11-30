@@ -218,7 +218,8 @@ inline constexpr std::chrono::milliseconds kBaselineShutdownGrace{20'000};
 /// began, AND for which there is evidence that the store is slow, is skipped (logged). Slow
 /// evidence is either a store
 /// stage that ran at least kBaselineStopTroubleThreshold, 750 ms (note_stop_store_trouble()),
-/// or the latest persist pass of this persister that attempted a write, if its failed write took
+/// or the latest persist pass of this persister that recorded a result (it attempted a write, or
+/// found nothing staged), if its failed write took
 /// that long and ended at or after the mark; a fast failure is not evidence. The wall budget is checked only BETWEEN tuples, so
 /// the first write always runs, and against a BUSY store that one write costs a whole
 /// kKvStoreStopBusyTimeout. A pass that starts EARLIER than this is never skipped, whatever
