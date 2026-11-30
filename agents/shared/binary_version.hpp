@@ -10,8 +10,9 @@
  * reader error read as "unknown" and never as "none", and limit_exceeded kept apart from a malformed file.
  *
  * WHAT IS REPORTED. `version` and `product_name` are INDEPENDENT: each is present or absent on its own.
- * `outcome` ok means a recognised binary parsed, whatever it declares. A version of all zeros is "none
- * declared" (the linkers' default), never the version 0.
+ * `outcome` ok means a recognised binary parsed, whatever it declares. A PE or Mach-O version of all zeros is
+ * "none declared" (the linkers' default), never the version 0; an ELF SONAME tail of 0 (libfoo.so.0) is the
+ * version 0.
  *   PE      version = the VS_FIXEDFILEINFO file version when the fixed block exists and is not 0.0.0.0, with
  *           the product version beside it; product_name = the first string table's ProductName whether or
  *           not a fixed block exists.
@@ -190,6 +191,7 @@ inline void from_pe(const bh::PeVersionInfo& pe, BinaryVersionFacts& out) {
 }
 
 inline void from_elf(const bh::ElfInfo& elf, BinaryVersionFacts& out) {
+    // No zero rule here, on purpose: a SONAME is text someone wrote, so libfoo.so.0 declares 0.
     out.version = soname_version(elf.soname);
     if (!out.version.empty())
         out.source = VersionSource::elf_soname;

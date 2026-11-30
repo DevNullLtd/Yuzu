@@ -177,6 +177,16 @@ TEST_CASE("binary_version: elf_shared.bin declares the numeric tail of its SONAM
     CHECK(f.product_name.empty());
 }
 
+TEST_CASE("binary_version: an ELF SONAME tail of 0 is the version 0, not none", "[binary_version]") {
+    std::string bytes = bhtest::load_fixture("elf_shared.bin");
+    const std::size_t at = find_or_fail(bytes, "libyuzu_fixture.so.1");
+    bytes[at + std::string_view("libyuzu_fixture.so.1").size() - 1] = '0';
+    const auto f = extract(bytes);
+    CHECK(f.outcome == Outcome::ok);
+    CHECK(f.source == VersionSource::elf_soname);
+    CHECK(f.version == Version{0});
+}
+
 TEST_CASE("binary_version: an ELF with no numeric SONAME tail is ok with no version", "[binary_version]") {
     std::string bytes = bhtest::load_fixture("elf_shared.bin");
     const std::size_t at = find_or_fail(bytes, "libyuzu_fixture.so.1");
@@ -191,7 +201,7 @@ TEST_CASE("binary_version: the SONAME tail grammar", "[binary_version]") {
     CHECK(detail::soname_version("libssl.so.3") == Version{3});
     CHECK(detail::soname_version("libfoo.so.1.2.3") == Version{1, 2, 3});
     CHECK(detail::soname_version("libfoo.so.1.2.3.4.5") == Version{1, 2, 3, 4, 5});
-    CHECK(detail::soname_version("libfoo.so.0").size() == 1); // present here: the zero rule is the caller's
+    CHECK(detail::soname_version("libfoo.so.0").size() == 1); // the zero tail is kept: ELF has no zero rule
     for (const std::string_view none : {"libfoo.so", "libfoo.so.", "libfoo.so.x", "libfoo.so.1.x", "libfoo.so.1..2",
                                         "libfoo.so..1", "libfoo.so.1.", "libfoo.so.1.2.3.4.5.6",
                                         "libfoo.so.1234567890", "libfoo-1.2.dylib", ""})
