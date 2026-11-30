@@ -345,8 +345,9 @@ TEST_CASE("ManagementGroupStore: static membership", "[pg][management_group][mem
 }
 
 // remove_member deletes static rows only. Registration adds an agent to the root group with
-// add_member, which writes a STATIC row, so that row is removable; only a dynamic group's rows
-// (the Service: snapshot is the one production writer) are never touched by this call.
+// add_member, which writes a STATIC row, so that row is removable; only dynamic rows (no
+// production code writes one today; a leftover Service: group an older build created may still
+// hold some) are never touched by this call.
 TEST_CASE("ManagementGroupStore: remove_member removes static rows, including the root group's, "
           "and never a dynamic row (#6969)",
           "[pg][management_group][members][6969]") {

@@ -388,7 +388,7 @@ The authorization check follows this flow:
 
 Setting a `service` tag on a device does **not** create a management group. The server no longer derives any management group from the `service` tag, and no later tag write adds a device to or removes it from a group. Management groups are created by an operator with `POST /api/v1/management-groups`, and membership is managed with `POST /api/v1/management-groups/{id}/members`.
 
-A dev or UAT stack you built earlier may carry groups named `Service: <value>` that an older build created. They are ordinary management groups now: tag changes do not update them, a group keeps the member list it had when it was created, and any grant held on such a group keeps reaching that member list until an operator deletes the group. Remove one by hand with `DELETE /api/v1/management-groups/{id}` (requires `ManagementGroup:Delete`; the root group cannot be deleted; a successful delete is audited as `management_group.delete`).
+A dev or UAT stack you built earlier may carry groups named `Service: <value>` that an older build created. They are ordinary management groups now. This is not an upgrade procedure; a supported deployment starts from a fresh database. Tag changes do not update such a group, and its members are at most the snapshot an older build last wrote (a decommission removes a device from every group; an operator can still add static members). Any grant held on it keeps reaching those members until an operator deletes the group, so check grants on groups named `Service: *` in your next periodic access review campaign. Remove one by hand with `DELETE /api/v1/management-groups/{id}` (requires `ManagementGroup:Delete`; the root group cannot be deleted). Before you do, `GET` the group and its roles to record what it held: the delete cascades to child groups, their memberships and their role assignments; it does not revoke service-scoped API tokens already minted (they are confined by the live `service` tag, not by a group); and it ends the `ITServiceOwner` holder's ability to mint a token for that service through `POST /api/v1/tokens`. A successful delete is audited as `management_group.delete`, written after the delete with an empty detail, and the cascaded role assignments get no per-assignment unassign rows. See [Management Groups](user-manual/management-groups.md) "Service Groups (leftover)".
 
 **Two distinct confinement axes.** The ITServiceOwner *role* documented above confines a
 management-group-scoped user via RBAC — that is unaffected by, and independent of, a
@@ -455,6 +455,7 @@ IT Service Owners can **delegate** access within their scope. This allows them t
 - Only the **Operator** and **Viewer** roles can be delegated. ITServiceOwner and Administrator cannot be delegated through this API.
 - The caller must either be a **global Administrator** or hold the **ITServiceOwner** role on the target management group.
 - Delegated roles are scoped to the management group — they do not grant global access.
+- The `ITServiceOwner` caller path above rests on a group-scope `ITServiceOwner` assignment, which the store now refuses to create, so the walkthrough below fails as written for a new group (see the note in "Setting up an IT Service Owner", Step 3). It is to be rewritten.
 
 ### Delegate access
 
@@ -599,6 +600,8 @@ All endpoints require an authenticated session. Permissions listed are the RBAC 
 | POST | `/api/v1/management-groups/:id/roles` | ITServiceOwner on group or global Admin | Assign a role (Operator/Viewer) on a group |
 | DELETE | `/api/v1/management-groups/:id/roles` | ITServiceOwner on group or global Admin | Remove a role assignment from a group |
 
+The `ITServiceOwner on group` callers in this table need a group-scope `ITServiceOwner` assignment, which can no longer be created; see the note in "Setting up an IT Service Owner", Step 3.
+
 ### Request/Response Format
 
 All responses use a standard JSON envelope:
@@ -731,10 +734,10 @@ curl -s "http://localhost:8080/api/v1/management-groups/$GROUP_ID/roles" -b "$CO
 ```
 
 Now:
-- **Jane** can manage all devices tagged `service=payments`, run instructions, manage tags, and delegate access.
+- **Jane** can manage the devices that are members of the payments group, run instructions, manage tags, and delegate access.
 - **Bob** can execute operations on those devices (but not delegate further).
 - **Alice** can view device state and query results (read-only).
-- None of them can see or act on devices outside the "payments" service scope.
+- None of them can see or act on devices outside the payments group.
 
 ### 6. Confirm agents received their tags
 
@@ -889,7 +892,7 @@ The server will push a fresh sync the next time any structured category tag is u
 
 ### "forbidden" when delegating a role
 
-The caller must either be a global Administrator or hold ITServiceOwner on the target management group. Also, only Operator and Viewer can be delegated — attempting to delegate ITServiceOwner or Administrator returns a 403.
+The caller must either be a global Administrator or hold ITServiceOwner on the target management group. Also, only Operator and Viewer can be delegated — attempting to delegate ITServiceOwner or Administrator returns a 403. A new group-scope `ITServiceOwner` assignment is refused too, so the walkthrough in "Setting up an IT Service Owner" fails as written (see the note in Step 3).
 
 ### Management group not auto-created
 
