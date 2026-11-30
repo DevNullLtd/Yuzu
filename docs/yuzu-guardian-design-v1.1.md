@@ -1057,8 +1057,8 @@ Known limits of the boot epoch:
   up (n boots in one second give clock + n - 1). A lost or corrupt row after such a pin
   re-claims from the clock and can land below epochs already issued. A deleted or
   restored-from-backup `kv_store.db` likewise loses the ordering history, as does the Windows
-  agent's own move-aside of a `kv_store.db` it does not own, or is denied all access to (see
-  `docs/agent-privilege-model.md`); restoring an older
+  agent's own move-aside of a `kv_store.db` it does not own, is denied all access to, or that
+  has a second hard link (see `docs/agent-privilege-model.md`); restoring an older
   copy is normally safe because the clock term wins, unless the agent restarted repeatedly
   within a few seconds before the restore or the epoch had been pinned ahead of the clock. A VM
   memory-snapshot revert continues with the same epoch and a lower `emit_seq` and involves no
@@ -3125,9 +3125,11 @@ crash or restart and is re-sent on every reconnect/restart — regardless of any
 possible prior acceptance (acceptance is unknowable; there is no ack) — until it
 ages out of retention. A local gRPC `Write()` returning true is never delivery
 confirmation. **Retention eviction and quarantine are the only deletion paths, and
-every removal is counted.** (One exception: the Windows move-aside of `kv_store.db`
+every removal is counted.** (Two Windows exceptions: the Windows move-aside of `kv_store.db`
 takes the whole namespace out of the live store without counting it; the records stay
-only in the aside file, until that is pruned.) Storage: `kv_store.db`, namespace `__guardian_journal__`
+only in the aside file, until that is pruned; or its removal, unread, of a `-wal` or
+`-journal` that is not the agent's own from beside the agent's own `kv_store.db`, which loses
+whatever was not yet in the main file, uncounted and with no copy kept.) Storage: `kv_store.db`, namespace `__guardian_journal__`
 (`guardian_journal_format.hpp`), distinct from `__guardian__` so a `full_sync`'s
 rewrite of that namespace never touches it. Owned by `GuardianEngine`, not the runtime — the
 runtime is the object built to survive the agent via a detached `SparkEngine`

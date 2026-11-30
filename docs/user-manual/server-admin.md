@@ -7080,7 +7080,7 @@ To run the agent under a dedicated service account with minimal permissions rath
 1. Create a local user account (e.g., `YuzuSvc`) with no interactive logon rights.
 2. Grant the account read/write access to the Yuzu installation directory and data directory only.
 3. Assign the "Log on as a service" right via Local Security Policy (`secpol.msc`).
-4. Stop the service (`sc.exe stop YuzuAgent`) and give the account the agent's two protected databases. Once the agent has run, the directory grant in step 2 does not reach `kv_store.db`, `echo.db` or their `-wal`, `-shm` and `-journal` files: the agent gives those eight files their own protected permissions, which name SYSTEM, Administrators and the account it ran as. In an elevated PowerShell prompt, first run the block under [Check the files before you change them](upgrading.md#check-the-files-before-you-change-them) on all eight files, and go on only as the stop rule there allows. Then run both commands for each of the eight files that the check printed, with this computer's name (`$env:COMPUTERNAME` prints it) in place of `<computer name>` (not yet verified on a Windows host). The block looks in `C:\ProgramData\Yuzu`; for another data directory, change its `$d` and the paths in the two commands together:
+4. Stop the service (`sc.exe stop YuzuAgent`) and give the account the agent's two protected databases. Once the agent has run, the directory grant in step 2 does not reach `kv_store.db`, `echo.db` or their `-wal`, `-shm` and `-journal` files: the agent gives those eight files their own protected permissions, which name SYSTEM, Administrators and the account it ran as. In an elevated PowerShell prompt, first run the block under [Check the files before you change them](upgrading.md#check-the-files-before-you-change-them) on all eight files, and go on only as the stop rule there allows. Then run both commands for each of the eight files that the check printed, with this computer's name (`$env:COMPUTERNAME` prints it) in place of `<computer name>` (not yet verified on a Windows host). In the `/grant` command name the account the service will run as: `<computer name>\YuzuSvc` here, or `NT SERVICE\YuzuAgent` for the virtual service account (not yet verified on a Windows host). The block looks in `C:\ProgramData\Yuzu`; for another data directory, change its `$d` and the paths in the two commands together:
 
    ```cmd
    icacls "C:\ProgramData\Yuzu\kv_store.db" /setowner *S-1-5-32-544 /L
@@ -7088,13 +7088,14 @@ To run the agent under a dedicated service account with minimal permissions rath
    ```
 
 5. Configure the service to run as this account: `sc.exe config YuzuAgent obj= ".\YuzuSvc" password= "PASSWORD"`.
+6. Start the service (`sc.exe start YuzuAgent`) and check the agent log for `KV store ready` (not yet verified on a Windows host).
 
 If you skip step 4, the new account has no access to the files the earlier account created, and the agent still starts:
 
 - `kv_store.db`: if the account may delete in the data directory (Full control includes that right, Modify does not), the agent moves the store aside unread and starts with an empty one, so plugin storage and the Guardian state in it are no longer used. Otherwise the move fails and the agent runs without KV storage (`Failed to open KV store`, `Plugin KV storage will be unavailable`), and Guardian arms no rules.
 - `echo.db`: it is not moved. It fails to open.
 
-Run step 4 again, its file check first, before any later change of the agent's account, switching back to LocalSystem included: after an unclean stop the `-wal` files belong to the account that was running, and unless you re-own them first, the next account's start can discard them with every change not yet written into the database. What a moved store loses, and how to restore it, is in [Upgrading](upgrading.md).
+Run step 4 again, its file check first and with the account the agent will run as in the `/grant` command, before any later change of the agent's account, switching back to LocalSystem included, and then start the service: after an unclean stop the `-wal` files belong to the account that was running, and unless you re-own them first, the next account's start can discard them with every change not yet written into the database (what that brings back is under **Before any change of the agent's account** in [Upgrading](upgrading.md)). What a moved store loses, and how to restore it, is in [Upgrading](upgrading.md).
 
 Some agent plugins need the privileges `LocalSystem` grants; check `docs/agent-privilege-model.md` before moving the agent to a narrower account.
 
