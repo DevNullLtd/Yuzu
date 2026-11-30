@@ -5183,9 +5183,14 @@ floors of 300 ms to 2 s each and would take shard D past the 50% budget rule, so
 `[f2sentinel]` and not `[7877]`. E holds the cross-platform pure cases of
 `tests/unit/test_spark_file_sentinel.cpp`, which compile on every platform, so E is non-empty
 on Linux and macOS and the checker's `matched ZERO cases` guard holds, and on Windows the
-parent-watch mechanism cases of `test_spark_mechanism.cpp`: 71 cases in 59 s standalone on
-the Windows rig (one box, author-reported, not a CI run; 25% of E's 240 s). The budget is at
-most 100 s standalone on the rig; past that E is split, never given a longer timeout.
+parent-watch mechanism cases of `test_spark_mechanism.cpp`: 83 cases in 65 s standalone on
+the Windows rig (`yuzu_agent_tests.exe "[f2sentinel]"`, one box, author-reported, 2026-11-30,
+measured at commit 7314cb4898, not a CI run; 27% of E's 240 s). Re-measure it whenever a case
+is added to E. The budget is at most 100 s standalone on the rig; past that E is split, never
+given a longer timeout. No contention figure was measured for any agent shard: the only
+contention factor in this document, about 2.1x, is the server `~[pg]` suite's (above), so
+E under four overlapping test phases is an ESTIMATE, about 137 s (57% of 240 s), that assumes
+the agent shards degrade like the server suite, not a measurement.
 Every CI leg selects the shards by `--suite agent` (ci.yml Linux step and Windows step,
 nightly.yml windows-asan) or runs `meson test` unfiltered (macOS, nightly and
 sanitizer legs); none selects the old entry name. `agent tsan-heavy checkpoints`

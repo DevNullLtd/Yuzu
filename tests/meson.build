@@ -1250,16 +1250,17 @@ endif
 # cases), so D is non-empty on Linux and macOS too and the checker's 'matched ZERO cases' guard holds.
 #
 # SHARD E (#7877 F2, the File parent-directory watch): tag [f2sentinel], a DEDICATED shard
-# (agent_shard_e_tags) created BEFORE the Windows cases that will fill it. Shard D measured about
+# (agent_shard_e_tags) created together with the Windows cases that fill it. Shard D measured about
 # 105s of its 240s on the Windows rig (44%, against the 50% budget rule); the F2 Windows cases
 # hold floors of 300 ms to 2 s each and would take D past that rule, so they carry [f2sentinel]
 # and NOT [7877], and run here. Every other shard carries ~[f2sentinel]. E holds the
 # cross-platform pure cases of tests/unit/test_spark_file_sentinel.cpp (they compile on every
 # platform, so E is non-empty on Linux and macOS and the checker's 'matched ZERO cases' guard
 # holds) and, on Windows, the parent-watch mechanism cases of test_spark_mechanism.cpp. The
-# Windows figure and its source are in the message of the commit that last added a case to E
-# (git log -S f2sentinel -- tests/unit/test_spark_mechanism.cpp), because it rots. Budget: at
-# most 100s standalone on the rig; past that, split E, never raise its timeout.
+# Windows figure (cases, seconds, rig, date and the commit it was measured at) is in
+# docs/ci-architecture.md, in the paragraph on shard E under "agent-shard" entries, because it
+# rots; it is re-measured whenever a case is added to E. Budget: at most 100s standalone on the
+# rig; past that, split E, never raise its timeout.
 #
 # The real-DISM cases ([actions][windows_optional_features] in
 # test_windows_optional_features_local_dispatcher.cpp ~157-237) stay in ONE shard
