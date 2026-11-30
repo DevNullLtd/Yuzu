@@ -1242,14 +1242,18 @@ static const ToolDef kTools[] = {
      "engine-role-disallow branch is unreachable at this call site). "
      "Idempotent — assigning a grant that already exists is a no-op. Approval-gated (supervised "
      "MCP tier maker-checker) as ManagementGroup:Write. Additive: extends the grant set, "
-     "overwrites nothing.",
+     "overwrites nothing. Audit-first: an `attempted` audit row is stored before the role is "
+     "assigned; if it cannot be stored the call is refused with a retryable internal error and "
+     "nothing is assigned (at the supervised tier the approval ticket is already spent, so a "
+     "retry needs a new approval as well as a working audit log). audit_persisted:false in a "
+     "success means only the closing outcome row was lost.",
      R"j({"type":"object","properties":{)j"
      R"j("group_id":{"type":"string","minLength":1,"maxLength":256,"description":"Management group id"},)j"
      R"j("principal_type":{"type":"string","enum":["user","group","engine"],"default":"user"},)j"
      R"j("principal_id":{"type":"string","minLength":1,"maxLength":256},)j"
      R"j("role_name":{"type":"string","enum":["Operator","Viewer"],"description":"Only Operator and Viewer can be delegated"})j"
      R"j(},"required":["group_id","principal_id","role_name"]})j",
-     R"j({"type":"object","properties":{"assigned":{"type":"boolean"}},"required":["assigned"]})j"},
+     R"j({"type":"object","properties":{"assigned":{"type":"boolean"},"audit_persisted":{"type":"boolean","description":"Present (false) only when the closing success row could not be stored; the role was assigned."}},"required":["assigned"]})j"},
 
     {"get_execution_status",
      "Check status of a running or completed command execution. While status is "
@@ -16571,6 +16575,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 }
                 httplib::Response probe; // throwaway: the fleet-wide arm, never sent
                 bool authorized = perm_fn(req, probe, "ManagementGroup", "Write");
+                const bool fleet_wide = authorized; // asked again at the re-check
                 if (!authorized)
                     authorized = group_owner_admits(*mgmt_store, group_id, *session,
                                                     RbacAdminSurface::kMcp);
@@ -16621,6 +16626,24 @@ McpServer::HandlerFn McpServer::build_handler(
                     return;
                 }
 
+                // The same two refusals the REST twin makes before any row, so a value that can
+                // never be stored burns no `attempted` row: a principal type outside the closed
+                // set (a fixed text, never an echo of the value) and the store's one-to-1024-byte
+                // rule. "engine" is let through so the store gives its own refusal.
+                if (principal_type != "user" && principal_type != "group" &&
+                    principal_type != "engine") {
+                    res.set_content(a4_error(kInvalidParams,
+                                             "principal_type must be user, group or engine"),
+                                    "application/json");
+                    return;
+                }
+                if (!mgmt_group_role_fields_ok(principal_type, principal_id, role_name)) {
+                    res.set_content(a4_error(kInvalidParams,
+                                             std::string(kMgmtGroupRoleFieldsInvalidText)),
+                                    "application/json");
+                    return;
+                }
+
                 // Audit-first (ADR-0033 section 9, "no audit row, no mutation"), the twin of
                 // POST /api/v1/management-groups/{id}/roles and of add_management_group_member.
                 // A group that does not exist is answered before any row is written: a refusal
@@ -16651,8 +16674,14 @@ McpServer::HandlerFn McpServer::build_handler(
                 // again, so a credential revoked or a grant removed meanwhile adds nothing. The
                 // permission is the one the call started with (fleet-wide Write, or
                 // ITServiceOwner of this group).
+                // A request that carries two credentials of one user resolves the other one once
+                // the first is revoked: the user name still matches, so the MCP tier is compared
+                // too (the tier gate at the top of this tool was decided on the first credential,
+                // and the owner arm below has no tier rule of its own).
                 const auto fresh = auth_fn(req, res);
-                if (!fresh || fresh->username != session->username) {
+                if (!fresh || fresh->username != session->username ||
+                    fresh->mcp_tier != session->mcp_tier ||
+                    !tier_allows(fresh->mcp_tier, "ManagementGroup", "Write")) {
                     (void)mg_audit_bound("management_group.assign_role", "failure", group_id,
                                          mgmt_group_failure_detail("session_revoked", key));
                     if (res.status < 400) { // auth_fn writes its own 401; cover one that did not
@@ -16665,8 +16694,10 @@ McpServer::HandlerFn McpServer::build_handler(
                 }
                 {
                     httplib::Response again; // throwaway: the fleet-wide arm, never sent
+                    // Never wider than the first decision: the fleet-wide permission is asked
+                    // again only when it admitted the call, as on the REST twin.
                     const bool still_allowed =
-                        perm_fn(req, again, "ManagementGroup", "Write") ||
+                        (fleet_wide && perm_fn(req, again, "ManagementGroup", "Write")) ||
                         group_owner_admits(*mgmt_store, group_id, *fresh, RbacAdminSurface::kMcp);
                     if (!still_allowed) {
                         (void)mg_audit_bound("management_group.assign_role", "failure", group_id,

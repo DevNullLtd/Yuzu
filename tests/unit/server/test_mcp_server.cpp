@@ -35977,8 +35977,8 @@ TEST_CASE("MCP assign_management_group_role: role_name outside {Operator,Viewer}
     CHECK(store.get_group_roles(*created).empty());
 }
 
-TEST_CASE("MCP assign_management_group_role: an over-long principal_type reaches the store's "
-          "fixed 1-1024 refusal as invalid params, with no retry hint and nothing stored (#6969)",
+TEST_CASE("MCP assign_management_group_role: an over-long principal_type is refused by the "
+          "closed-set check as invalid params, with no retry hint and nothing stored (#6969)",
           "[mcp][pg][management_group][6969]") {
     YUZU_REQUIRE_PG_DB_TPL(db, mcp_mgmt_tpl);
     yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
@@ -36009,7 +36009,9 @@ TEST_CASE("MCP assign_management_group_role: an over-long principal_type reaches
     auto body = nlohmann::json::parse(res->body);
     REQUIRE(body.contains("error"));
     CHECK(body["error"]["code"] == yuzu::server::mcp::kInvalidParams);
-    CHECK(body["error"]["message"] == "principal_type, principal_id and role_name must be 1-1024 bytes");
+    // The closed-set check runs before the 1-1024 length rule, so a 1025-byte type is refused with
+    // the closed-set text (the 1-1024 rule is defence in depth behind it on this surface).
+    CHECK(body["error"]["message"] == "principal_type must be user, group or engine");
     CHECK(body["error"]["message"].get<std::string>().find("xxxx") == std::string::npos); // no echo
     // A client error is not retryable: the hint is present and null (no retry delay). `contains`
     // first, because indexing a non-const json inserts a null for a missing key.
@@ -60238,6 +60240,344 @@ TEST_CASE("MCP assign_management_group_role: an unstorable attempted row refuses
     CHECK(wf_rows_since(ts, before, "management_group.assign_role|failure").empty());
 }
 
+// ---------------------------------------------------------------------------------------------
+// #6969: assign_management_group_role is audit-first, like add_management_group_member. Twin:
+// POST /api/v1/management-groups/{id}/roles. The key on every row is `<principal_id>:<role_name>`.
+// ---------------------------------------------------------------------------------------------
+
+namespace {
+
+/// A store with one group in it and the closed RbacStore the tool needs to be wired (the refusals
+/// under test never read it).
+struct MgRoleFixture {
+    yuzu::server::pg::PgPool pool;
+    yuzu::server::ManagementGroupStore store;
+    yuzu::server::pg::PgPool bad_pool;
+    yuzu::server::RbacStore closed_rbac;
+    std::string gid;
+    explicit MgRoleFixture(const std::string& dsn)
+        : pool({.conninfo = dsn, .size = 4}), store(pool),
+          bad_pool({.conninfo = "host=127.0.0.1 port=1 dbname=nope user=nope connect_timeout=1",
+                    .size = 1}),
+          closed_rbac(bad_pool) {
+        REQUIRE(pool.valid());
+        REQUIRE(store.is_open());
+        yuzu::server::ManagementGroup g;
+        g.name = "Assign Role Target";
+        g.membership_type = "static";
+        g.created_by = "admin";
+        auto created = store.create_group(g);
+        REQUIRE(created.has_value());
+        gid = *created;
+    }
+};
+
+std::string mg_role_body(const std::string& group_id, const std::string& principal_id,
+                         const std::string& role_name = "Operator",
+                         const std::string& principal_type = "user") {
+    return rs_tool_call_body("assign_management_group_role",
+                             {{"group_id", group_id},
+                              {"principal_type", principal_type},
+                              {"principal_id", principal_id},
+                              {"role_name", role_name}});
+}
+
+/// The "management_group.assign_role|<result>" rows the tool wrote, in order (the generic
+/// mcp.assign_management_group_role row is a different action and is not counted).
+std::vector<std::string> mg_role_rows(const McpTestServer& ts) {
+    std::vector<std::string> rows;
+    for (const auto& r : ts.audit_log)
+        if (r.starts_with("management_group.assign_role|"))
+            rows.push_back(r);
+    return rows;
+}
+
+/// The value of `column` on the n-th management_group.assign_role row.
+std::string mg_role_row_field(const McpTestServer& ts, const std::vector<std::string>& column,
+                              std::size_t n) {
+    std::size_t seen = 0;
+    for (std::size_t i = 0; i < ts.audit_log.size(); ++i)
+        if (ts.audit_log[i].starts_with("management_group.assign_role|") && seen++ == n)
+            return column.at(i);
+    return "<missing>";
+}
+
+const std::vector<std::string> kMgRoleAttemptedThenFailure{"management_group.assign_role|attempted",
+                                                           "management_group.assign_role|failure"};
+
+} // namespace
+
+TEST_CASE("MCP assign_management_group_role: a lost success row keeps the assignment and reports "
+          "audit_persisted:false (#6969)",
+          "[mcp][pg][management_group][mgmt-audit-first][6969]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_mgmt_tpl);
+    MgRoleFixture f(db.dsn());
+
+    McpTestServer ts;
+    ts.mgmt_store_for_test = &f.store;
+    ts.rbac_store_for_test = &f.closed_rbac;
+    ts.audit_fail_action_result_ = "management_group.assign_role|success";
+    ts.start();
+    auto res = ts.call(mg_role_body(f.gid, "alice"));
+    REQUIRE(res);
+    auto body = nlohmann::json::parse(res->body);
+    REQUIRE(body.contains("result"));
+    auto payload = nlohmann::json::parse(body["result"]["content"][0]["text"].get<std::string>());
+    CHECK(payload["assigned"] == true);
+    REQUIRE(payload.contains("audit_persisted"));
+    CHECK(payload["audit_persisted"] == false);
+    CHECK(f.store.get_group_roles(f.gid).size() == 1); // the role was assigned
+    CHECK(mg_role_rows(ts) == std::vector<std::string>{"management_group.assign_role|attempted",
+                                                       "management_group.assign_role|success"});
+    CHECK(mg_role_row_field(ts, ts.audit_details, 0) == "alice:Operator");
+    CHECK(mg_role_row_field(ts, ts.audit_details, 1) == "alice:Operator");
+}
+
+TEST_CASE("MCP assign_management_group_role: the session is checked again after the attempted row "
+          "and a lost session records session_revoked with nothing assigned (#6969)",
+          "[mcp][pg][management_group][mgmt-audit-first][6969]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_mgmt_tpl);
+    MgRoleFixture f(db.dsn());
+
+    McpTestServer ts;
+    ts.mgmt_store_for_test = &f.store;
+    ts.rbac_store_for_test = &f.closed_rbac;
+
+    SECTION("the credential is revoked while the attempted row is stored") {
+        ts.audit_succeeds_for_action_ = [&ts](const std::string& action) {
+            if (action == "management_group.assign_role")
+                ts.mock_auth_enabled = false; // the next auth_fn call answers 401
+            return true;
+        };
+        ts.start();
+        auto res = ts.call(mg_role_body(f.gid, "alice"));
+        REQUIRE(res);
+        CHECK(res->status == 401);
+    }
+    SECTION("another principal answers the second resolution") {
+        ts.audit_succeeds_for_action_ = [&ts](const std::string& action) {
+            if (action == "management_group.assign_role")
+                ts.mock_username = "someone-else";
+            return true;
+        };
+        ts.start();
+        auto res = ts.call(mg_role_body(f.gid, "alice"));
+        REQUIRE(res);
+        CHECK(res->status == 401);
+        auto body = nlohmann::json::parse(res->body);
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] == kPermissionDenied);
+        CHECK(body["error"]["message"] == "authentication required");
+    }
+
+    CHECK(f.store.get_group_roles(f.gid).empty());
+    CHECK(mg_role_rows(ts) == kMgRoleAttemptedThenFailure);
+    CHECK(mg_role_row_field(ts, ts.audit_details, 0) == "alice:Operator");
+    CHECK(mg_role_row_field(ts, ts.audit_details, 1) == "session_revoked alice:Operator");
+    CHECK(mg_role_row_field(ts, ts.audit_target_ids, 1) == f.gid);
+    CHECK(mg_role_row_field(ts, ts.audit_target_types, 1) == "ManagementGroup");
+}
+
+TEST_CASE("MCP assign_management_group_role: a permission withdrawn while the attempted row is "
+          "stored records permission_revoked with nothing assigned (#6969)",
+          "[mcp][pg][management_group][mgmt-audit-first][6969]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_mgmt_tpl);
+    MgRoleFixture f(db.dsn());
+
+    McpTestServer ts;
+    ts.mgmt_store_for_test = &f.store;
+    ts.rbac_store_for_test = &f.closed_rbac;
+    // The caller holds no ITServiceOwner row on the group, so the owner arm denies as well.
+    ts.perm_override_for_test = [&ts](const std::string& securable, const std::string& op) {
+        return !(securable == "ManagementGroup" && op == "Write" &&
+                 mg_attempted_stored(ts, "management_group.assign_role|attempted"));
+    };
+    ts.start();
+    auto res = ts.call(mg_role_body(f.gid, "alice"));
+    REQUIRE(res);
+    auto body = nlohmann::json::parse(res->body);
+    REQUIRE(body.contains("error"));
+    CHECK(body["error"]["code"] == kPermissionDenied);
+    CHECK(f.store.get_group_roles(f.gid).empty());
+    CHECK(mg_role_rows(ts) == kMgRoleAttemptedThenFailure);
+    CHECK(mg_role_row_field(ts, ts.audit_details, 0) == "alice:Operator");
+    CHECK(mg_role_row_field(ts, ts.audit_details, 1) == "permission_revoked alice:Operator");
+}
+
+TEST_CASE("MCP assign_management_group_role: a second credential of the same user with another "
+          "tier after the attempted row is session_revoked, nothing assigned (#6969)",
+          "[mcp][pg][management_group][mgmt-audit-first][6969]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_mgmt_tpl);
+    MgRoleFixture f(db.dsn());
+
+    std::string second_tier; // declared before `ts`: the callback below captures it
+    McpTestServer ts;
+    ts.mgmt_store_for_test = &f.store;
+    ts.rbac_store_for_test = &f.closed_rbac;
+    // The call starts at the empty tier (which admits every operation). The supervised tier would
+    // need an approval ticket first, so the first credential is the empty tier, and the second
+    // resolution answers a different tier: "supervised" admits the operation on its own, so only
+    // the tier comparison can refuse it; "readonly" is a weaker tier.
+    SECTION("a tier that would admit the operation on its own") {
+        second_tier = "supervised";
+    }
+    SECTION("a weaker tier") {
+        second_tier = "readonly";
+    }
+    ts.audit_succeeds_for_action_ = [&ts, &second_tier](const std::string& action) {
+        if (action == "management_group.assign_role")
+            ts.mock_tier = second_tier;
+        return true;
+    };
+    ts.start();
+    auto res = ts.call(mg_role_body(f.gid, "alice"));
+    REQUIRE(res);
+    CHECK(res->status == 401);
+    CHECK(f.store.get_group_roles(f.gid).empty());
+    CHECK(mg_role_rows(ts) == kMgRoleAttemptedThenFailure);
+    CHECK(mg_role_row_field(ts, ts.audit_details, 1) == "session_revoked alice:Operator");
+}
+
+TEST_CASE("MCP assign_management_group_role: a group deleted between the check and the insert "
+          "answers group not found and records a group_not_found failure row (#6969)",
+          "[mcp][pg][management_group][mgmt-audit-first][6969]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_mgmt_tpl);
+    MgRoleFixture f(db.dsn());
+
+    // Declared before `ts`: the callback captures them and `ts` is destroyed first. The callback
+    // runs on the HTTP worker, so it only RECORDS the delete result; the test asserts it on the
+    // main thread.
+    bool deleted = false;
+    bool delete_ok = false;
+    McpTestServer ts;
+    ts.mgmt_store_for_test = &f.store;
+    ts.rbac_store_for_test = &f.closed_rbac;
+    // Deterministic race: the group exists at the pre-read; it is deleted while the `attempted`
+    // row is being stored, so the role insert fails the foreign key.
+    ts.audit_succeeds_for_action_ = [&](const std::string& action) {
+        if (action == "management_group.assign_role" && !deleted) {
+            deleted = true;
+            delete_ok = f.store.delete_group(f.gid).has_value();
+        }
+        return true;
+    };
+    ts.start();
+    auto res = ts.call(mg_role_body(f.gid, "alice"));
+    REQUIRE(res);
+    REQUIRE(deleted);
+    CHECK(delete_ok);
+    auto body = nlohmann::json::parse(res->body);
+    REQUIRE(body.contains("error"));
+    CHECK(body["error"]["code"] == kInvalidParams);
+    CHECK(body["error"]["message"] == "group not found");
+    CHECK(body["error"]["data"]["retry_after_ms"].is_null()); // no retry hint
+    CHECK(f.store.get_group_roles(f.gid).empty());
+    CHECK(mg_role_rows(ts) == kMgRoleAttemptedThenFailure);
+    CHECK(mg_role_row_field(ts, ts.audit_details, 1) == "group_not_found alice:Operator");
+    CHECK(mg_role_row_field(ts, ts.audit_target_ids, 1) == f.gid);
+    CHECK(mg_role_row_field(ts, ts.audit_target_types, 1) == "ManagementGroup");
+}
+
+TEST_CASE("MCP assign_management_group_role: an unreadable group on the pre-read is a retryable "
+          "internal error with no management_group row (#6969)",
+          "[mcp][pg][management_group][mgmt-audit-first][6969]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_mgmt_tpl);
+    MgRoleFixture f(db.dsn());
+    {
+        auto lease = f.pool.acquire();
+        REQUIRE(lease);
+        pg::PgResult drop = pg::exec_params(
+            lease.get(), "DROP TABLE management_group_store.management_groups CASCADE",
+            std::vector<std::string>{});
+        REQUIRE(drop.status() == PGRES_COMMAND_OK);
+    }
+
+    McpTestServer ts;
+    ts.mgmt_store_for_test = &f.store;
+    ts.rbac_store_for_test = &f.closed_rbac;
+    ts.start();
+    auto res = ts.call(mg_role_body(f.gid, "alice"));
+    REQUIRE(res);
+    auto body = nlohmann::json::parse(res->body);
+    REQUIRE(body.contains("error"));
+    CHECK(body["error"]["code"] == kInternalError);
+    CHECK(body["error"]["message"].get<std::string>().find("failed") == std::string::npos);
+    REQUIRE(body["error"].contains("data"));
+    REQUIRE(body["error"]["data"].contains("retry_after_ms"));
+    CHECK(body["error"]["data"]["retry_after_ms"].is_number());
+    // Refused before any management_group row: not even an `attempted` one.
+    CHECK(mg_role_rows(ts).empty());
+    const auto mcp_failure = wf_rows_since(ts, 0, "mcp.assign_management_group_role|failure");
+    REQUIRE(mcp_failure.size() == 1);
+    CHECK(mcp_failure.front() == "store_error");
+}
+
+TEST_CASE("MCP assign_management_group_role: an engine principal reaches the store, which refuses "
+          "it as invalid params with a validation_refused failure row (#6969)",
+          "[mcp][pg][management_group][mgmt-audit-first][6969]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_mgmt_tpl);
+    MgRoleFixture f(db.dsn());
+
+    McpTestServer ts;
+    ts.mgmt_store_for_test = &f.store;
+    ts.rbac_store_for_test = &f.closed_rbac;
+    ts.start();
+    auto res = ts.call(mg_role_body(f.gid, "engine:x", "Operator", "engine"));
+    REQUIRE(res);
+    auto body = nlohmann::json::parse(res->body);
+    REQUIRE(body.contains("error"));
+    CHECK(body["error"]["code"] == kInvalidParams);
+    REQUIRE(body["error"].contains("data"));
+    REQUIRE(body["error"]["data"].contains("retry_after_ms"));
+    CHECK(body["error"]["data"]["retry_after_ms"].is_null());
+    CHECK(f.store.get_group_roles(f.gid).empty());
+    CHECK(mg_role_rows(ts) == kMgRoleAttemptedThenFailure);
+    CHECK(mg_role_row_field(ts, ts.audit_details, 0) == "engine:x:Operator");
+    CHECK(mg_role_row_field(ts, ts.audit_details, 1) == "validation_refused engine:x:Operator");
+}
+
+TEST_CASE("MCP assign_management_group_role: values refused before any write burn no row of any "
+          "result (#6969)",
+          "[mcp][pg][management_group][mgmt-audit-first][6969]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_mgmt_tpl);
+    MgRoleFixture f(db.dsn());
+
+    McpTestServer ts;
+    ts.mgmt_store_for_test = &f.store;
+    ts.rbac_store_for_test = &f.closed_rbac;
+    ts.start();
+
+    struct Case {
+        const char* what;
+        std::string principal_type;
+        std::string principal_id;
+        std::string message;
+    };
+    const std::string type_text = "principal_type must be user, group or engine";
+    const std::string id_text = "group_id and principal_id must each be at most 256 bytes";
+    const std::vector<Case> cases = {
+        {"type: failed", "failed", "alice", type_text},
+        {"type: login failed", "login failed", "alice", type_text},
+        {"type: unknown word", "robot", "alice", type_text},
+        {"type: 1025 bytes", std::string(1025, 'x'), "alice", type_text},
+        // The tool's own input bound (256 bytes) answers before the 1-1024 rule.
+        {"principal_id: 257 bytes", "user", std::string(257, 'a'), id_text},
+        {"principal_id: 1025 bytes", "user", std::string(1025, 'a'), id_text},
+    };
+    for (const auto& c : cases) {
+        INFO(c.what);
+        auto res = ts.call(mg_role_body(f.gid, c.principal_id, "Operator", c.principal_type));
+        REQUIRE(res);
+        auto body = nlohmann::json::parse(res->body);
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] == kInvalidParams);
+        CHECK(body["error"]["message"] == c.message);
+        CHECK(f.store.get_group_roles(f.gid).empty());
+    }
+    // None of the six wrote an `attempted`, `denied`, `failure` or `success` row of this action.
+    CHECK(mg_role_rows(ts).empty());
+}
+
 TEST_CASE("MCP assign_management_group_role: a caller value that contains the word failed is "
           "invalid params, not a retryable store fault",
           "[mcp][pg][management_group][validation]") {
@@ -60262,8 +60602,9 @@ TEST_CASE("MCP assign_management_group_role: a caller value that contains the wo
     ts.rbac_store_for_test = &closed_rbac;
     ts.start();
 
-    // RbacStore::validate_assignment echoes the caller's principal_type in its message, so a
-    // value holding "failed" must not be read as a store fault.
+    // A principal_type outside {user, group, engine} is refused by the closed-set check before any
+    // row is written, with a fixed text that never echoes the value. A value holding "failed" must
+    // not be read as a store fault.
     for (const char* type : {"failed", "unfailed", "login failed"}) {
         INFO("principal_type " << type);
         const auto before = ts.audit_log.size();
@@ -60276,18 +60617,15 @@ TEST_CASE("MCP assign_management_group_role: a caller value that contains the wo
         const auto body = nlohmann::json::parse(res->body);
         REQUIRE(body.contains("error"));
         CHECK(body["error"]["code"] == kInvalidParams);
+        CHECK(body["error"]["message"] == "principal_type must be user, group or engine");
         REQUIRE(body["error"].contains("data"));
         REQUIRE(body["error"]["data"].contains("retry_after_ms"));
         CHECK(body["error"]["data"]["retry_after_ms"].is_null());
         CHECK(store.get_group_roles(gid).empty());
+        // No row of any result: a value that can never be stored burns no `attempted` row.
+        CHECK(wf_rows_since(ts, before, "management_group.assign_role|attempted").empty());
+        CHECK(wf_rows_since(ts, before, "management_group.assign_role|failure").empty());
         CHECK(wf_rows_since(ts, before, "management_group.assign_role|success").empty());
-        // The refusal is recorded as the store's validation message, never as a store fault.
-        const auto failures = wf_rows_since(ts, before, "management_group.assign_role|failure");
-        REQUIRE(failures.size() == 1);
-        // A validation refusal is the outcome of an audited attempt: a `failure` row with the
-        // fixed token and the key (never the store's text, never a store fault).
-        CHECK(failures.front() == "validation_refused alice:Operator");
-        CHECK(wf_rows_since(ts, before, "management_group.assign_role|attempted").size() == 1);
     }
 }
 
