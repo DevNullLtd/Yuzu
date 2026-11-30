@@ -11,6 +11,16 @@ A statement elsewhere on this page that a rollback, a mixed fleet or an in-place
 
 Running `dev` between releases? Some entries below describe changes on `dev` that are not in a release yet. For what a `git pull` of `dev` changed, run the repository script `python3 scripts/whats-new.py` (`--versions` for the version bumps, rebuild notes and Docker image bumps); see `changelog.d/README.md`.
 
+## Behaviour change: a `service` tag write no longer creates a `Service: <value>` management group
+
+This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build, and this page is not a procedure for a rolling or mixed-version upgrade.
+
+**What changed.** Writing a `service` tag, through `POST /api/tags/set` or `PUT /api/v1/tags`, no longer creates a management group named `Service: <value>`. The creation path had no `ManagementGroup:Write` check and wrote no `management_group.*` audit row; it is removed. MCP `set_tag` never created a group. The `ITServiceOwner` role and the service-scoped token confinement are unchanged: confinement reads the device's `service` tag, never a group.
+
+**Who is affected.** Operators and automation that relied on a `Service: <value>` group appearing after a `service` tag write, and operators who granted a role on such a group. A dev or UAT stack you built earlier may carry groups an older build created.
+
+**What to do.** Create the groups you need with `POST /api/v1/management-groups` and add devices with `POST /api/v1/management-groups/{id}/members`. A group named `Service: <value>` that already exists is an ordinary group: tag changes do not update it, it keeps the member list it had when it was created, and any grant on it keeps reaching that member list until an operator deletes the group with `DELETE /api/v1/management-groups/{id}` (`ManagementGroup:Delete`; the root group cannot be deleted). Nothing deletes or migrates such a group for you.
+
 ## ⚠️ Breaking: the packaged Linux agent reads other accounts' processes, and what it starts cannot use `ptrace`, `process_vm_writev` or `pidfd_getfd` (#8072)
 
 **What changed.** The `.deb` and `.rpm` agent's systemd unit now grants the agent two Linux capabilities, `CAP_DAC_READ_SEARCH` and `CAP_SYS_PTRACE`, as ambient capabilities, and the capability bounding set is those two. The unit also blocks three system calls, `ptrace`, `process_vm_writev` and `pidfd_getfd`, for the agent and for every process it starts: each answers `EPERM`. `NoNewPrivileges=true` is kept and the agent still clears its inheritable and ambient sets at start. Both are on by default. The security review record is [ADR-3009](../adr/3009-cap-sys-ptrace-on-the-packaged-linux-agent.md).

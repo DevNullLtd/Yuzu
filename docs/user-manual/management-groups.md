@@ -9,9 +9,9 @@ Management groups organize devices into a hierarchy for scoped access control an
 | **Management group** | A named container for devices, with optional parent/child relationships. |
 | **Root group** | The built-in "All Devices" group (ID `000000000000`) is auto-created on server startup. It cannot be deleted or re-parented. Every newly enrolled agent is automatically added to this group. |
 | **Static membership** | Agents are explicitly added to or removed from the group by an operator. |
-| **Dynamic membership** | A scope expression (e.g., `ostype == "Windows" AND tag:department == "Finance"`) is stored with the group. Yuzu computes members from it only for the auto-created `Service: {name}` groups, and only once: the members are the agents carrying that `service` tag at the moment the group is created, and later tag writes do not add or remove members; the root group is filled at enrollment. For any other dynamic group created through the API the expression is stored but members are not computed, so add them with `POST /api/v1/management-groups/{id}/members`. |
+| **Dynamic membership** | A scope expression (e.g., `ostype == "Windows" AND tag:department == "Finance"`) is stored with the group. Yuzu does not compute members from it for any group created through the API, so add them with `POST /api/v1/management-groups/{id}/members`; only the root group is filled automatically, at enrollment. |
 | **Hierarchy** | Groups form a tree with a maximum depth of 5 levels below the root (root + 5 child levels). Role assignments on a parent group cascade to all children. |
-| **Service groups** | When a `service` tag is set on an agent and no group of that name exists, Yuzu auto-creates a `Service: {name}` management group containing the agents that carry that tag at that moment. Membership is a snapshot taken at creation and is not refreshed afterwards. |
+| **Service groups** | A `service` tag write no longer creates a management group. A group named `Service: {name}` on a stack built earlier is an ordinary group; see "Service Groups (leftover)" below. |
 | **Visibility filtering** | Non-admin users only see agents that belong to management groups where they hold a role assignment. Global administrators see all agents regardless of group membership. |
 
 ## Root Group
@@ -33,8 +33,8 @@ All Devices (root, auto-created)
   |     |-- London Servers
   |-- New York Office
   |     |-- New York Desktops
-  |-- Service: SAP
-  |-- Service: Exchange
+  |-- SAP
+  |-- Exchange
 ```
 
 A role assignment on "London Office" applies to both "London Desktops" and "London Servers". This avoids duplicating role assignments at every level.
@@ -309,7 +309,7 @@ An agent id with no enrolment record is still added, so you can place a device i
 
 Adding and removing a member, and assigning and removing a role, are audit-first like creating a group: an `attempted` audit row is stored before the change, and if it cannot be stored the call answers `503` with `Sec-Audit-Failed: true` and changes nothing. Other group writes (update, delete) are not audit-first; see [Create a Group](#create-a-group).
 
-This endpoint is intended for static membership groups. For a dynamic group the server computes members only for the root group (filled at enrollment) and, as a one-time snapshot at creation, for the `Service: {name}` groups it creates itself when a `service` tag is first written; for any other dynamic group created through the API, members are not computed from the scope expression.
+This endpoint is intended for static membership groups. For a dynamic group the server computes members only for the root group (filled at enrollment); for any dynamic group created through the API, members are not computed from the scope expression.
 
 ### Remove a Member
 
@@ -328,7 +328,7 @@ Returns `200 OK`:
 }
 ```
 
-Only removes static membership records. The one-time snapshot of a `Service: {name}` group is dynamic and is not removed by this endpoint. The root group's enrollment rows are static, so this endpoint removes one (the agent rejoins the root group at its next registration). `removed` is `false`, with a `200`, when nothing matched: an absent member, an absent group or a dynamic entry.
+Only removes static membership records. A dynamic entry, such as the member snapshot of a leftover `Service: {name}` group an older build created, is not removed by this endpoint. The root group's enrollment rows are static, so this endpoint removes one (the agent rejoins the root group at its next registration). `removed` is `false`, with a `200`, when nothing matched: an absent member, an absent group or a dynamic entry.
 
 ### Decommissioning a Device
 
@@ -434,23 +434,18 @@ A role assigned on a management group is listed by the periodic access review (S
 
 See [REST API](rest-api.md) "Access Reviews" for the fields and the CSV columns.
 
-## Service Groups
+## Service Groups (leftover)
 
-When an agent's `service` tag is set (e.g., via the asset tagging API), Yuzu auto-creates a management group named `Service: {value}` if none exists. The group starts with the agents that carry that service tag at the moment it is created. Membership is a snapshot: a group that already exists is left unchanged, so tagging or untagging an agent later does not add it to or remove it from the group. To add an agent to the group, use `POST /api/v1/management-groups/{id}/members`.
+Setting a `service` tag on an agent (for example through the asset tagging API) does not create a management group, and no server code derives group membership from the `service` tag. Create the groups you need with `POST /api/v1/management-groups` and add agents with `POST /api/v1/management-groups/{id}/members`.
+
+A dev or UAT stack you built earlier may carry groups named `Service: {value}` that an older build created. They are ordinary groups now. Tag changes do not update them: a group keeps the member list it had when it was created, and any role assignment on it keeps reaching that member list. Remove such a group by hand:
 
 ```bash
-# Tag an agent with a service
-curl -s -b cookies.txt -X POST http://localhost:8080/api/v1/tags \
-  -H "Origin: http://localhost:8080" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "agent_id": "agent_lon_srv_01",
-    "key": "service",
-    "value": "SAP"
-  }'
+curl -s -b cookies.txt -X DELETE http://localhost:8080/api/v1/management-groups/$GROUP_ID \
+  -H "Origin: http://localhost:8080"
 ```
 
-If the group `Service: SAP` does not exist yet, this creates it with the agents tagged `service = "SAP"` (here `agent_lon_srv_01`) as members. If it already exists, the call leaves its membership unchanged. The group is stored as dynamic with scope expression `tag:service == "SAP"`, but Yuzu does not re-evaluate that expression after the group is created.
+The call requires `ManagementGroup:Delete`, answers `403` for the root group and `404` for an unknown id, and writes a `management_group.delete` audit row after the delete.
 
 ## Practical Example: Regional Delegation
 
