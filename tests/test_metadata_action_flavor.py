@@ -33,23 +33,29 @@ What it pins in those files:
   `/ghaction-docker-meta` (the old crazy-max name) after any owner or path, in
   any letter case, with or without a sub-path or `@ref`, so a vendored copy
   used through a local path or a `docker://` image counts too;
-- every mapping whose `uses` value is a mention is a step with exactly one key
-  spelled `with`, holding a mapping with exactly one key that is `flavor` in
-  any letter case (action inputs are case-insensitive), spelled `flavor`,
-  whose value is exactly `latest=false` (one trailing newline allowed, as a
-  `|` or `>` block leaves). Other `with` inputs are free. Any other flavor,
+- every mapping whose `uses` value is a mention is a step with exactly one
+  `with` key and, inside it, exactly one `flavor` key. Both are counted
+  without regard to letter case (action inputs are case-insensitive), and the
+  one found must be spelled in lower case. The flavor's value must be exactly
+  `latest=false` (one trailing newline allowed, as a `|` or `>` block
+  leaves). Other `with` inputs are free. Any other flavor,
   including other valid ones (`prefix=`, a second entry), is refused: widen
   this contract deliberately when a workflow needs more. A `with` key holding
   an expression (`${{`) is refused, since it could evaluate to `flavor`;
-- a mention in a structural position other than a step's `uses` value fails:
-  a mapping key, a `Uses`-style key, or a `repository:`/`image:` value (an
-  action checked out by name). Prose (`name:`, `run:`, comments) is free;
-- no key is `INPUT_FLAVOR` (any letter case) and no string value contains it:
-  the action reads its flavor input from that variable. Comments are free;
+- a mention anywhere else fails when it is in a structural position: a
+  mapping key, a `Uses`-style key, a `repository:`/`image:` value (an action
+  checked out by name), or any string value or list item that is, as a whole,
+  a reference to the action (`docker/metadata-action@v6`, `docker://...`),
+  such as the `action:` input of a generic retry wrapper. A mention inside
+  longer text (`name:`, `run:`, a script, a path glob) and in comments is free;
+- no key is `INPUT_FLAVOR` (any letter case) and no string value or list item
+  contains it: the action reads its flavor input from that variable. Comments
+  are free;
 - no action.yml declares a `flavor` input (a vendored metadata-action under
   another name);
-- a file that mentions the action (in its text or its parsed values) also may
-  not use merge keys (`<<`) or hold U+0085, U+2028, U+2029 or U+FEFF, where
+- a file that names the action anywhere in its text (comments included, no
+  `/` needed) or holds a mention in its parsed values also may not use merge
+  keys (`<<`) or hold U+0085, U+2028, U+2029 or U+FEFF, where
   PyYAML and GitHub could read it differently. Other files are not held to
   that (PyYAML refuses U+000B and U+000C in every file);
 - the three image-publish jobs of release.yml (docker-publish,
@@ -57,22 +63,29 @@ What it pins in those files:
   the test cannot pass by matching nothing.
 
 What it cannot see: an action from another repository that wraps
-metadata-action (a remote composite action or reusable workflow), a fork
-renamed so its path no longer ends in `metadata-action`, and a vendored copy
-under another directory name that also drops its `flavor` input.
+metadata-action (a remote composite action or reusable workflow); a fork whose
+repository name is not exactly `metadata-action` (for example
+`someone/docker-metadata-action`); a vendored copy under another directory
+name that also drops its `flavor` input; a copy fetched at run time
+(`run: git clone .../metadata-action meta`, then `uses: ./meta`); and a copy
+vendored as a git submodule, since `git ls-files` lists only the submodule's
+gitlink, never its action.yml.
 
 The real files are checked as they stand. The checks themselves are proved
 against an embedded fixture shaped like release.yml: each mutation of it must
 fail for the reason it names, and each accepted variant must pass, so an edit
-to release.yml never breaks the self-test. The script exits non-zero unless
-at least one test ran, none was skipped, and all passed. Without PyYAML it
-exits 77 (a meson SKIP), or 1 when YUZU_REQUIRE_PYYAML=1, which Docs Lint sets.
+to release.yml never breaks the self-test. A further self-test runs the file
+discovery against a scratch git repository. The script exits non-zero unless
+the real-file check itself ran to the end and passed, none was skipped or
+marked as an expected failure, and every test passed. Without PyYAML it exits
+77 (a meson SKIP), or 1 when YUZU_REQUIRE_PYYAML=1, which Docs Lint sets.
 """
 
 import os
 import re
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -87,6 +100,8 @@ PUBLISH_JOBS = ("docker-publish", "docker-publish-postgres", "docker-publish-chi
 
 MENTION_RE = re.compile(r"/(?:metadata-action|ghaction-docker-meta)(?![A-Za-z0-9_-])", re.IGNORECASE)
 TEXT_MENTION_RE = re.compile(r"metadata-action|ghaction-docker-meta", re.IGNORECASE)
+# A string that is, as a whole, a reference to the action: no spaces or globs.
+REF_RE = re.compile(r"(?:docker://)?[^\s*]*/(?:metadata-action|ghaction-docker-meta)(?:[@:/][^\s*]*)?", re.IGNORECASE)
 # Built with chr() so this file stays ASCII. PyYAML itself refuses U+000B and
 # U+000C anywhere (a parse error), so they need no entry here.
 ODD_CHARS = {chr(c): f"U+{c:04X}" for c in (0x85, 0x2028, 0x2029, 0xFEFF)}
@@ -105,9 +120,13 @@ def is_scanned(rel):
 
 def discover(root=ROOT):
     """Repo-relative paths of every scanned file that git lists (tracked or new, not ignored)."""
-    out = subprocess.run(
-        ["git", "-C", str(root), "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
-        capture_output=True, check=True).stdout
+    try:
+        out = subprocess.run(
+            ["git", "-C", str(root), "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+            capture_output=True, check=True).stdout
+    except subprocess.CalledProcessError as e:
+        err = e.stderr.decode("utf-8", "replace").strip()
+        raise RuntimeError(f"git ls-files failed in {root} ({err}); this lint needs a git checkout") from e
     paths = {os.fsdecode(p) for p in out.split(b"\0") if p}
     return sorted(p for p in paths if is_scanned(p) and (Path(root) / p).is_file())
 
@@ -188,9 +207,16 @@ def is_mention(s):
     return isinstance(s, str) and MENTION_RE.search(s) is not None
 
 
+def is_reference(s):
+    """True when the whole string is a reference to the action (not prose, a script or a glob)."""
+    return isinstance(s, str) and "${{" not in s and REF_RE.fullmatch(s.strip()) is not None
+
+
 def check_step(where, step):
     """Problems with one metadata-action step's flavor."""
     withs = [k for k in step if k.lower() == "with"]
+    if not withs:
+        return [f"{where}: metadata-action step has no `with` block, expected `with:` holding `flavor: latest=false`"]
     if withs != ["with"]:
         return [f"{where}: metadata-action step has `with` keys {withs}, expected exactly ['with']"]
     w = step["with"]
@@ -221,22 +247,22 @@ def file_problems(name, text):
     found, steps, mentions = [], set(), TEXT_MENTION_RE.search(text) is not None
     for path, parent, key, value in walk(doc):
         dotted = ".".join(map(str, path + (key,)))
-        if isinstance(parent, dict):
-            if key.upper() == "INPUT_FLAVOR" or (isinstance(value, str) and "INPUT_FLAVOR" in value.upper()):
-                found.append(f"{name}:{dotted}: names INPUT_FLAVOR, the variable the action reads its flavor from")
-            if is_mention(key):
-                mentions = True
-                found.append(f"{name}:{dotted}: a key names metadata-action")
-            if not is_mention(value):
-                continue
+        in_dict = isinstance(parent, dict)
+        if (in_dict and key.upper() == "INPUT_FLAVOR") or (isinstance(value, str) and "INPUT_FLAVOR" in value.upper()):
+            found.append(f"{name}:{dotted}: names INPUT_FLAVOR, the variable the action reads its flavor from")
+        if in_dict and is_mention(key):
             mentions = True
-            if key == "uses":
-                steps.add(id(parent))
-                found += check_step(f"{name}:{'.'.join(map(str, path)) or '<root>'}", parent)
-            elif key.lower() == "uses":
-                found.append(f"{name}:{dotted}: metadata-action named under key {key!r}, expected `uses`")
-            elif key.lower() in STRUCTURAL_VALUE_KEYS:
-                found.append(f"{name}:{dotted}: names metadata-action outside a step's `uses` value")
+            found.append(f"{name}:{dotted}: a key names metadata-action")
+        if not is_mention(value):
+            continue
+        mentions = True
+        if in_dict and key == "uses":
+            steps.add(id(parent))
+            found += check_step(f"{name}:{'.'.join(map(str, path)) or '<root>'}", parent)
+        elif in_dict and key.lower() == "uses":
+            found.append(f"{name}:{dotted}: metadata-action named under key {key!r}, expected `uses`")
+        elif (in_dict and key.lower() in STRUCTURAL_VALUE_KEYS) or is_reference(value):
+            found.append(f"{name}:{dotted}: names metadata-action outside a step's `uses` value")
     if not name.startswith(".github/workflows/") and isinstance(doc, dict):
         inputs = next((v for k, v in doc.items() if k.lower() == "inputs"), None)
         if isinstance(inputs, dict) and any(i.lower() == "flavor" for i in inputs):
@@ -326,11 +352,19 @@ def replace_nth(text, old, new, n):
     return text[:idx] + new + text[idx + len(old):]
 
 
+# Set only at the end of the real-file check. __main__ requires it, so a
+# refactor that stops that test running (renamed, de-subclassed, skipped,
+# marked expectedFailure) fails the script even while the self-test passes.
+REAL_FILES_CHECKED = False
+
+
 class RepositoryFiles(unittest.TestCase):
     def test_workflows_and_actions_are_clean(self):
+        global REAL_FILES_CHECKED
         texts = sources()
         self.assertIn(RELEASE_NAME, texts)
         self.assertEqual(problems(texts), [])
+        REAL_FILES_CHECKED = True
 
 
 class SelfTest(unittest.TestCase):
@@ -390,6 +424,24 @@ class SelfTest(unittest.TestCase):
                                                      "      - uses: actions/checkout@v4\n        with:\n"
                                                      "          repository: docker/metadata-action\n", 1),
                                            "outside a step's `uses`"),
+            "action given to a wrapper's input": (r.replace("      - run: echo build\n",
+                                                            "      - uses: Wandalen/wretry.action@v3\n        with:\n"
+                                                            "          action: docker/metadata-action@v6\n"
+                                                            "          with: |\n            images: ghcr.io/x/y\n", 1),
+                                                  "with.action: names metadata-action outside a step's `uses`"),
+            "action reference in an env value": (r.replace("        id: meta\n",
+                                                           "        id: meta\n        env:\n          META: docker/metadata-action@v6\n", 1),
+                                                 "env.META: names metadata-action outside"),
+            "action reference as a list item": (r.replace("      - run: echo build\n",
+                                                          "      - uses: some/wrapper@v1\n        with:\n"
+                                                          "          actions: [docker://ghcr.io/docker/metadata-action:v6]\n", 1),
+                                                "with.actions.0: names metadata-action outside"),
+            "step with no with block": (no_flavor.replace(WITH, USES, 1).replace(
+                "          images: ghcr.io/example/yuzu-x\n", "        env:\n          images: ghcr.io/example/yuzu-x\n", 1),
+                                        "has no `with` block"),
+            "INPUT_FLAVOR as a list item": (r.replace("      - run: echo build\n",
+                                                      "      - uses: some/wrapper@v1\n        with:\n"
+                                                      "          args: [INPUT_FLAVOR=latest=auto]\n", 1), "INPUT_FLAVOR"),
             "action named as a key": (r.replace("      - run: echo build\n", "      - run: echo build\n        env:\n"
                                                 "          docker/metadata-action: x\n", 1), "a key names metadata-action"),
             "INPUT_FLAVOR env key": (r.replace("        id: meta\n", "        id: meta\n        env:\n          input_flavor: latest=auto\n", 1),
@@ -405,6 +457,9 @@ class SelfTest(unittest.TestCase):
                              "has no metadata-action step"),
             "release.yml emptied to a comment": ("# nothing\n", "has no metadata-action step"),
         }
+        # Hard-coded, so dropping an entry from ODD_CHARS fails here instead of
+        # silently dropping its case too.
+        self.assertEqual(sorted(ODD_CHARS.values()), ["U+0085", "U+2028", "U+2029", "U+FEFF"])
         for ch, label in ODD_CHARS.items():
             cases[f"{label} in a mentioning file"] = (r.replace("# v6.2.0\n", f"# v6.2.0{ch}\n", 1), label)
         for label, (mutated, expect) in cases.items():
@@ -459,6 +514,10 @@ class SelfTest(unittest.TestCase):
                                                          "      - name: check pins of docker/metadata-action\n"
                                                          "        run: grep -n docker/metadata-action@ .github/workflows/*.yml\n"), {}),
             "unrelated workflow with a date, merge key and odd char": (r, {"other.yml": unrelated}),
+            "action named in a script, a path glob and an if": (r.replace("      - run: echo build\n",
+                "      - uses: actions/github-script@v7\n        if: github.repository != 'docker/metadata-action'\n"
+                "        with:\n          script: core.info('see docker/metadata-action@v6')\n"
+                "          path: tools/metadata-action/**\n", 1), {}),
             "YAML 1.1 boolean keys": (r.replace("        id: meta\n", "        id: meta\n        env:\n          ON: a\n          YES: b\n"), {}),
             "one step shared across the publish jobs": (
                 FIXTURE.replace("      - name: Compute image tags and labels\n", "      - &metastep\n        name: Compute\n", 1), {}),
@@ -467,6 +526,25 @@ class SelfTest(unittest.TestCase):
         for label, (mutated, extra) in variants.items():
             with self.subTest(label=label):
                 self.check(label, self.release(mutated, **extra))
+
+    def test_discovery_lists_tracked_and_new_files(self):
+        saved = {k: os.environ.pop(k) for k in list(os.environ) if k.startswith("GIT_")}
+        try:
+            with tempfile.TemporaryDirectory(prefix="yuzu_test_flavor_") as tmp:
+                os.environ["GIT_CEILING_DIRECTORIES"] = str(Path(tmp).parent)
+                git = ["git", "-C", tmp, "-c", "init.defaultBranch=main"]
+                subprocess.run(git + ["init", "-q"], check=True, capture_output=True)
+                layout = (".github/workflows/a.yml", ".github/workflows/sub/b.yml", "tools/x/action.yml",
+                          "tools/y/Action.yaml", "ignored/action.yml", "docs/actions.yml", ".gitignore")
+                for rel in layout:
+                    (Path(tmp) / rel).parent.mkdir(parents=True, exist_ok=True)
+                    (Path(tmp) / rel).write_text("ignored/\n" if rel == ".gitignore" else "name: x\n")
+                subprocess.run(git + ["add", ".github/workflows/a.yml"], check=True, capture_output=True)
+                self.assertEqual(discover(Path(tmp)),
+                                 [".github/workflows/a.yml", "tools/x/action.yml", "tools/y/Action.yaml"])
+        finally:
+            os.environ.pop("GIT_CEILING_DIRECTORIES", None)
+            os.environ.update(saved)
 
     def test_scanned_paths(self):
         for p in (".github/workflows/a.yml", ".github/workflows/a.yaml", ".github/workflows/a.YML", "action.yml",
@@ -481,7 +559,10 @@ if __name__ == "__main__":
         print("test_metadata_action_flavor: PyYAML is not installed", file=sys.stderr)
         sys.exit(1 if os.environ.get("YUZU_REQUIRE_PYYAML") == "1" else 77)
     result = unittest.main(exit=False, verbosity=1).result
-    ran = result.testsRun > 0 and not result.skipped
+    ran = (result.testsRun > 0 and REAL_FILES_CHECKED and not result.skipped
+           and not result.expectedFailures and not result.unexpectedSuccesses)
     if not ran:
-        print(f"test_metadata_action_flavor: ran {result.testsRun} tests, {len(result.skipped)} skipped", file=sys.stderr)
+        print(f"test_metadata_action_flavor: ran {result.testsRun} tests, {len(result.skipped)} skipped, "
+              f"{len(result.expectedFailures)} expected failures; real files checked: {REAL_FILES_CHECKED}",
+              file=sys.stderr)
     sys.exit(0 if result.wasSuccessful() and ran else 1)

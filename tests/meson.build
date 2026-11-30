@@ -3836,7 +3836,8 @@ test('agent-only release lint',
 # explicit raw rule stays the one source of :latest. Parses with PyYAML, with a
 # mutation self-test; exits 77 (SKIP) where PyYAML is absent. A server build
 # already requires PyYAML at configure (server/core/meson.build), so the SKIP is
-# reached only where the server is not built. Docs Lint runs it with
+# reached only where the server is not built, or where PyYAML was removed after
+# configure. Docs Lint runs it with
 # YUZU_REQUIRE_PYYAML=1, so the gating copy cannot skip.
 test('metadata-action latest flavor lint',
   _python3_test,
