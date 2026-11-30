@@ -60195,6 +60195,49 @@ TEST_CASE("MCP assign_management_group_role: a control byte in a field is refuse
     CHECK(store.get_group_roles(gid).size() == 1);
 }
 
+TEST_CASE("MCP assign_management_group_role: an unstorable attempted row refuses the assign and "
+          "nothing is assigned (#6969)",
+          "[mcp][pg][management_group][mgmt-audit-first][6969]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_mgmt_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    yuzu::server::ManagementGroupStore store{pool};
+    REQUIRE(store.is_open());
+    yuzu::server::ManagementGroup g;
+    g.name = "mcp-role-audit-down";
+    g.membership_type = "static";
+    const auto gid = store.create_group(g);
+    REQUIRE(gid.has_value());
+
+    // The tool needs an rbac store to be wired; the refusal under test happens before it is read.
+    yuzu::server::pg::PgPool bad_pool{
+        {.conninfo = "host=127.0.0.1 port=1 dbname=nope user=nope connect_timeout=1", .size = 1}};
+    yuzu::server::RbacStore closed_rbac{bad_pool};
+
+    McpTestServer ts;
+    ts.mgmt_store_for_test = &store;
+    ts.rbac_store_for_test = &closed_rbac;
+    ts.audit_fail_action_result_ = "management_group.assign_role|attempted";
+    ts.start();
+    const auto before = ts.audit_log.size();
+    auto res = ts.call(rs_tool_call_body("assign_management_group_role",
+                                         {{"group_id", *gid},
+                                          {"principal_id", "alice"},
+                                          {"role_name", "Operator"}}));
+    REQUIRE(res);
+    const auto body = nlohmann::json::parse(res->body);
+    REQUIRE(body.contains("error"));
+    CHECK(body["error"]["code"] == kInternalError);
+    CHECK(body["error"]["message"] == "audit log unavailable; the change was not made");
+    REQUIRE(body["error"]["data"].contains("retry_after_ms"));
+    CHECK(body["error"]["data"]["retry_after_ms"] == mcp::kMcpStoreFaultRetryMs);
+    CHECK_FALSE(body.contains("result"));
+    CHECK(store.get_group_roles(*gid).empty());
+    // No outcome row of either kind: only the refused attempt, then the generic tool row.
+    CHECK(wf_rows_since(ts, before, "management_group.assign_role|success").empty());
+    CHECK(wf_rows_since(ts, before, "management_group.assign_role|failure").empty());
+}
+
 TEST_CASE("MCP assign_management_group_role: a caller value that contains the word failed is "
           "invalid params, not a retryable store fault",
           "[mcp][pg][management_group][validation]") {
@@ -60241,8 +60284,10 @@ TEST_CASE("MCP assign_management_group_role: a caller value that contains the wo
         // The refusal is recorded as the store's validation message, never as a store fault.
         const auto failures = wf_rows_since(ts, before, "management_group.assign_role|failure");
         REQUIRE(failures.size() == 1);
-        CHECK(failures.front() != "store_error");
-        CHECK(failures.front().rfind("unrecognized principal_type", 0) == 0);
+        // A validation refusal is the outcome of an audited attempt: a `failure` row with the
+        // fixed token and the key (never the store's text, never a store fault).
+        CHECK(failures.front() == "validation_refused alice:Operator");
+        CHECK(wf_rows_since(ts, before, "management_group.assign_role|attempted").size() == 1);
     }
 }
 
@@ -60357,7 +60402,8 @@ TEST_CASE("MCP management-group member and role tools: a store fault on an exist
         CHECK(wf_rows_since(ts, before, "management_group.assign_role|success").empty());
         const auto failure = wf_rows_since(ts, before, "management_group.assign_role|failure");
         REQUIRE(failure.size() == 1);
-        CHECK(failure.front() == "store_error");
+        CHECK(failure.front() == "store_error alice:Operator");
+        CHECK(wf_rows_since(ts, before, "management_group.assign_role|attempted").size() == 1);
         const auto mcp_failure = wf_rows_since(ts, before, "mcp.assign_management_group_role|failure");
         REQUIRE(mcp_failure.size() == 1);
         CHECK(mcp_failure.front() == "store_error");

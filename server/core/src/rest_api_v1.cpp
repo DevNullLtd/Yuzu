@@ -1805,7 +1805,7 @@ const std::string& openapi_spec() {
       "overview": ["A management group is a named set of devices. Groups form a tree under one built-in root group called All Devices. Operators use them to organise the fleet, and to give a person or team a role over the devices in one branch only.", "Group membership and group roles feed the device confinement that other API groups apply. A role held on a group reaches the agents in that group and in the groups below it. This group of calls manages the groups, their members and the roles delegated on them.", "The group routes check global grants on the ManagementGroup securable. The roles routes add one group-scoped path, ITServiceOwner of that group, described under access."],
       "how_it_works": [{"title": "Root group", "text": "At start the server creates the root group All Devices (id 000000000000) if it is missing. Every agent is added to it when it registers, directly or through a gateway."}, {"title": "Build the tree", "text": "Create groups with an optional parent id. Add agents to a group one at a time. Group names must be unique across the whole tree."}, {"title": "Delegate roles", "text": "Assign Operator or Viewer to a user or a group principal on a management group. No other role can be delegated here."}, {"title": "Scope applies", "text": "When RBAC enforcement is on, a role held on a group is resolved to the agents in that group and the groups below it. Other API groups then confine their device reads and actions to that set."}],
       "tables": [{"title": "Kinds of group", "caption": "How members arrive and what the calls in this group can change.", "columns": ["Kind", "How members arrive", "What these calls can do"], "rows": [["Root (All Devices)", "Every agent is added on registration.", "Rename or describe it. Delete is refused with 403 and a new parent is refused with 400."], ["Static group", "You add agents one at a time.", "Add and remove members."], ["Dynamic group", "Entries marked source dynamic, written only by the server.", "Remove member never deletes a dynamic entry."], ["Service group", "Created by the server when a service tag is written, named Service: followed by the tag value.", "Same as a dynamic group. Members are filled from agents holding the tag when it is created."]]}],
-      "access": {"permissions": ["ManagementGroup:Read, gates list groups and get one group with its members. A global grant check.", "ManagementGroup:Write, gates create, update, add member, remove member and the agent count preview.", "ManagementGroup:Delete, gates delete group.", "ManagementGroup:Read plus either UserManagement:Read or ITServiceOwner of that group, gates list roles. The role list shows who holds which role, so it is treated as authorization topology.", "ManagementGroup:Write or ITServiceOwner of that group, gates assign role and unassign role."], "audit": ["management_group.create, written twice per call. An attempted row is stored before the group is created, then a success row (target_id is the new group id) or a failure row (detail is a token, a space and the group name the attempted row carries, the token being name_conflict, store_error or validation_refused; read the first space-delimited word as the token). If the attempted row cannot be stored the call answers 503 with Sec-Audit-Failed and creates nothing. The session and the permission are checked again after the attempted row, and a request that no longer passes writes a failure row (detail session_revoked or permission_revoked, then a space and the group name). A request refused before any write (permission, body, an empty name, a name or parent id over 256 bytes or holding a control character, an unknown parent, depth) writes no management_group row. A fault of the group store, including a failed read of the parent group, answers 503 with a retry hint. If only the outcome row cannot be stored the 201 stands and carries Sec-Audit-Failed.", "management_group.update, written after a group is updated.", "management_group.delete, written after a group is deleted.", "management_group.add_member, written twice per call once the request is valid and the group exists. An attempted row (detail is the agent id) is stored before the member is added, then a success row whose detail is the agent id, a space and agent_known=1, agent_known=0 or agent_known=unreadable (read the last space-delimited token) or a failure row (detail is a token, a space and the agent id the attempted row carries, the token being store_error, group_not_found, session_revoked or permission_revoked; read the first space-delimited word as the token). If the attempted row cannot be stored the call answers 503 with Sec-Audit-Failed and adds nothing; if only the outcome row cannot be stored the 201 stands and carries Sec-Audit-Failed. A control byte or invalid UTF-8 in agent_id is written as denied (detail invalid_agent_id) with no attempted row.", "management_group.remove_member, written twice per call in the same order: an attempted row, then a success row (detail is the agent id, a space and removed=true or removed=false; filter on result=success first, because an agent id is caller text, then read the last space-delimited token) or a failure row (detail is a token, a space and the agent id, the token being store_error, session_revoked or permission_revoked), with the same Sec-Audit-Failed behaviour and the same denied row for an invalid agent_id.", "management_group.assign_role, written after a role is assigned. A control byte or invalid UTF-8 in the role name, principal_id or principal_type is written as denied (detail invalid_role_name, invalid_principal_id or invalid_principal_type) and a store fault as failure (detail store_error).", "management_group.unassign_role, written after the unassign call succeeds, whether or not a grant matched, its detail ending '; removed=true' or '; removed=false' (read the last occurrence), with the same denied and failure rows. The update, delete, assign role and unassign role success rows are written only after the store reports success, and the audit write result is not checked there, so a failed audit write does not fail those requests. A group id that names no group answers 404 on assign role and writes no row. On add member it answers 404 and writes no attempted row, a group id over 256 bytes is a 404 too, and a group deleted after that check writes a failure row (detail group_not_found, a space and the agent id). A failed read of the group before the attempted row answers 503 and writes no management_group row. Remove member does not check that the group or the member exists: removing from an absent group, an absent member or a dynamic member answers 200 and writes attempted and success rows, with removed=false in the response and in the success detail, for a change that did nothing. Reads are not audited."], "notes": ["The ITServiceOwner path on the roles routes is not offered to a service-scoped API token. Such a token is judged by the global permission check only.", "Only Operator and Viewer can be delegated. Any other role name returns 403.", "MCP tools exist for list, get, create, update, add member, list roles, assign role and the agent count preview. Delete, remove member and unassign role are REST only."]},
+      "access": {"permissions": ["ManagementGroup:Read, gates list groups and get one group with its members. A global grant check.", "ManagementGroup:Write, gates create, update, add member, remove member and the agent count preview.", "ManagementGroup:Delete, gates delete group.", "ManagementGroup:Read plus either UserManagement:Read or ITServiceOwner of that group, gates list roles. The role list shows who holds which role, so it is treated as authorization topology.", "ManagementGroup:Write or ITServiceOwner of that group, gates assign role and unassign role."], "audit": ["management_group.create, written twice per call. An attempted row is stored before the group is created, then a success row (target_id is the new group id) or a failure row (detail is a token, a space and the group name the attempted row carries, the token being name_conflict, store_error or validation_refused; read the first space-delimited word as the token). If the attempted row cannot be stored the call answers 503 with Sec-Audit-Failed and creates nothing. The session and the permission are checked again after the attempted row, and a request that no longer passes writes a failure row (detail session_revoked or permission_revoked, then a space and the group name). A request refused before any write (permission, body, an empty name, a name or parent id over 256 bytes or holding a control character, an unknown parent, depth) writes no management_group row. A fault of the group store, including a failed read of the parent group, answers 503 with a retry hint. If only the outcome row cannot be stored the 201 stands and carries Sec-Audit-Failed.", "management_group.update, written after a group is updated.", "management_group.delete, written after a group is deleted.", "management_group.add_member, written twice per call once the request is valid and the group exists. An attempted row (detail is the agent id) is stored before the member is added, then a success row whose detail is the agent id, a space and agent_known=1, agent_known=0 or agent_known=unreadable (read the last space-delimited token) or a failure row (detail is a token, a space and the agent id the attempted row carries, the token being store_error, group_not_found, session_revoked or permission_revoked; read the first space-delimited word as the token). If the attempted row cannot be stored the call answers 503 with Sec-Audit-Failed and adds nothing; if only the outcome row cannot be stored the 201 stands and carries Sec-Audit-Failed. A control byte or invalid UTF-8 in agent_id is written as denied (detail invalid_agent_id) with no attempted row.", "management_group.remove_member, written twice per call in the same order: an attempted row, then a success row (detail is the agent id, a space and removed=true or removed=false; filter on result=success first, because an agent id is caller text, then read the last space-delimited token) or a failure row (detail is a token, a space and the agent id, the token being store_error, session_revoked or permission_revoked), with the same Sec-Audit-Failed behaviour and the same denied row for an invalid agent_id.", "management_group.assign_role, audit-first like add member: an attempted row (detail principal_id:role_name) is stored before the assignment and a row that cannot be stored refuses it with 503 and Sec-Audit-Failed (MCP: a retryable internal error); the session and the permission are decided again after it; the outcome row is a success, or a failure with a fixed token (store_error, group_not_found, validation_refused, session_revoked, permission_revoked), a space and the key; read the first space-delimited word as the token. A control byte or invalid UTF-8 in the role name, principal_id or principal_type is written as denied (detail invalid_role_name, invalid_principal_id or invalid_principal_type) with no attempted row.", "management_group.unassign_role, audit-first like assign role: an attempted row (detail principal_id:role_name, each value cut at 1024 bytes) is stored before the removal and a row that cannot be stored refuses it with 503 and Sec-Audit-Failed; the session and the permission are decided again after it; the outcome row is a success whose detail ends '; removed=true' or '; removed=false' (read the last occurrence) or a failure with a fixed token (store_error, session_revoked, permission_revoked), a space and the key. The update and delete success rows are written only after the store reports success, and the audit write result is not checked there, so a failed audit write does not fail those requests. A group id that names no group answers 404 on assign role and writes no row. On add member it answers 404 and writes no attempted row, a group id over 256 bytes is a 404 too, and a group deleted after that check writes a failure row (detail group_not_found, a space and the agent id). A failed read of the group before the attempted row answers 503 and writes no management_group row. Remove member does not check that the group or the member exists: removing from an absent group, an absent member or a dynamic member answers 200 and writes attempted and success rows, with removed=false in the response and in the success detail, for a change that did nothing. Reads are not audited."], "notes": ["The ITServiceOwner path on the roles routes is not offered to a service-scoped API token. Such a token is judged by the global permission check only.", "Only Operator and Viewer can be delegated. Any other role name returns 403.", "MCP tools exist for list, get, create, update, add member, list roles, assign role and the agent count preview. Delete, remove member and unassign role are REST only."]},
       "good_to_know": [{"label": "Paging", "text": "The list returns every group in one response. The pagination block reports start 0, page size 50 and a total equal to the rows returned, whatever the size of the tree."}, {"label": "Dynamic groups", "text": "A dynamic group stores its scope expression, but the only server code that fills dynamic members is the service tag helper. A dynamic group you create through the API gets no members from its expression, so add static members or expect it to stay empty."}, {"label": "Write outcomes", "text": "Add member, remove member, assign role and unassign role answer success only after the store accepted the write. A control byte or invalid UTF-8 in an id is a 400, as is an agent id over 256 bytes (that one writes no row), a group id naming no group on add member or assign role is a 404, and a store fault is a 503 with a retry hint. Removing an agent that was not a member, or unassigning a role that was not held, is not an error and still returns 200."}, {"label": "Delete cascades", "text": "Deleting a group also deletes the groups below it, their memberships and their role assignments. The agents themselves are not deleted."}, {"label": "Depth and cycles", "text": "A group may sit at most five levels below the root. Create is refused beyond that, and re-parenting is refused one level earlier. Moving a group under one of its own descendants is refused. Update changes only the fields you send."}, {"label": "Fail-closed read", "text": "Get one group reads the group row and its member list separately. If either read fails the call returns 503 with a retry hint, never a 404 or an empty member list."}, {"label": "RBAC off", "text": "While RBAC enforcement is off, device visibility falls back to every enrolled agent and group roles do not narrow it. Assign group roles before you turn enforcement on."}, {"label": "Ids and bodies", "text": "The server generates group ids as 12 lowercase hex characters, and the routes match only lowercase hex ids. Unassign role names the grant in its JSON body, not in the URL."}, {"label": "Count preview", "text": "The agent count preview needs ManagementGroup:Write, as creating a group does. Filters are repeated query parameters, and an empty filter set returns a count of 0 without reading the store. The response also lists unindexed_filter_keys, the filters whose value is longer than 2048 bytes as stored. Such a value is not indexed, so for those filters agent_count can be 0 or an undercount. If the response store is degraded it returns 503 with a retry hint."}],
       "docs": ["docs/user-manual/management-groups.md"]
     }},
@@ -2078,8 +2078,8 @@ const std::string& openapi_spec() {
     },
     "/management-groups/{id}/roles": {
       "get": {"operationId": "getManagementGroupsByIdRoles", "summary": "List roles assigned to a management group", "tags": ["Management Groups"], "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}], "responses": {"200": {"description": "List of role assignments", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/MgmtGroupRoleListResponse"}}}}}},
-      "post": {"operationId": "postManagementGroupsByIdRoles", "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["principal_id", "role_name"], "properties": {"principal_type": {"type": "string", "default": "user"}, "principal_id": {"type": "string"}, "role_name": {"type": "string", "enum": ["Operator", "Viewer"], "description": "Only these two roles can be delegated; any other value is a 403."}}}}}}, "summary": "Assign a role on a management group", "tags": ["Management Groups"], "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}], "responses": {"201": {"description": "Role assigned", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/MgmtGroupRoleAssignedResponse"}}}}, "400": {"description": "Invalid JSON, a body that is not an object, a field of the wrong type, a missing field, a control byte or invalid UTF-8 in a field, a principal_id longer than 1024 bytes, or the store refuses the assignment as invalid"}, "404": {"description": "No management group has that id; nothing is written and no audit row is added"}, "503": {"description": "Store fault: nothing was assigned (retryable; envelope includes retry_after_ms)"}}},
-      "delete": {"operationId": "deleteManagementGroupsByIdRoles", "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "description": "The body, not the URL, names the grant to remove.", "properties": {"principal_type": {"type": "string", "default": "user"}, "principal_id": {"type": "string"}, "role_name": {"type": "string"}}}}}}, "summary": "Unassign a role from a management group", "tags": ["Management Groups"], "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}], "responses": {"200": {"description": "Role unassigned", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/MgmtGroupRoleUnassignedResponse"}}}}, "400": {"description": "Invalid JSON, a body that is not an object, a field that is not a string, or a control byte or invalid UTF-8 in a field"}, "503": {"description": "Store fault: nothing was unassigned (retryable; envelope includes retry_after_ms)"}}}
+      "post": {"operationId": "postManagementGroupsByIdRoles", "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["principal_id", "role_name"], "properties": {"principal_type": {"type": "string", "default": "user"}, "principal_id": {"type": "string"}, "role_name": {"type": "string", "enum": ["Operator", "Viewer"], "description": "Only these two roles can be delegated; any other value is a 403."}}}}}}, "summary": "Assign a role on a management group", "tags": ["Management Groups"], "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}], "responses": {"201": {"description": "Role assigned", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/MgmtGroupRoleAssignedResponse"}}}}, "400": {"description": "Invalid JSON, a body that is not an object, a field of the wrong type, a missing field, a control byte or invalid UTF-8 in a field, a principal_id, principal_type or role_name empty or longer than 1024 bytes, or the store refuses the assignment as invalid (the engine principal; a validation_refused failure row follows the attempted row)"}, "404": {"description": "No management group has that id; nothing is written and no audit row is added"}, "401": {"description": "The session was lost after the attempted audit row was stored; nothing was assigned and a failure row records session_revoked"}, "403": {"description": "Not permitted, a role other than Operator or Viewer, or the permission was lost after the attempted audit row was stored (a failure row records permission_revoked)"}, "503": {"description": "The attempted audit row could not be stored (Sec-Audit-Failed: true; nothing was assigned), or a store fault (nothing was assigned; retryable; envelope includes retry_after_ms)"}}},
+      "delete": {"operationId": "deleteManagementGroupsByIdRoles", "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "description": "The body, not the URL, names the grant to remove.", "properties": {"principal_type": {"type": "string", "default": "user"}, "principal_id": {"type": "string"}, "role_name": {"type": "string"}}}}}}, "summary": "Unassign a role from a management group", "tags": ["Management Groups"], "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}], "responses": {"200": {"description": "Role unassigned", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/MgmtGroupRoleUnassignedResponse"}}}}, "400": {"description": "Invalid JSON, a body that is not an object, a field that is not a string, or a control byte or invalid UTF-8 in a field"}, "401": {"description": "The session was lost after the attempted audit row was stored; nothing was removed and a failure row records session_revoked"}, "403": {"description": "Not permitted, or the permission was lost after the attempted audit row was stored (a failure row records permission_revoked)"}, "503": {"description": "The attempted audit row could not be stored (Sec-Audit-Failed: true; nothing was removed), or a store fault (nothing was removed; retryable; envelope includes retry_after_ms)"}}}
     },
     "/management-groups/agent-count-preview": {
       "get": {"operationId": "getManagementGroupsAgentCountPreview", "summary": "Preview the agent count a would-be management group would match", "tags": ["Management Groups"], "description": "MCP twin: preview_management_group_agent_count. REST/MCP twin of the dashboard's /fragments/create-group-form live scoped count; this route and the MCP twin return the same result; the dashboard fragment computes its own equivalent count, except that for an over-bound filter it hides the count and shows a static sentence. Used before POST /api/v1/management-groups to preview how many currently-visible agents would match. Requires ManagementGroup:Write, matching the fragment's permission check exactly (only an operator who could create the group may preview it), not ManagementGroup:Read, even though this route performs no mutation. filters are supplied as repeated query params using the SAME mangling the fragment applies to a column name (lowercase, spaces/dashes -> underscore, e.g. Local Addr -> local_addr) but WITHOUT the fragment's f_ key prefix (supply local_addr, not f_local_addr); an empty filter set returns a genuine 0 (no scoped count to report), never a store read. Scope is the set of agents visible to the caller under Response:Read, with an elevated session getting the JIT full-fleet view. The response also carries unindexed_filter_keys (always present; empty when none): the mangled keys of any filter whose value is longer than 2048 bytes as ingest stores it (a NUL or invalid UTF-8 byte counts as 3), in a stable order (sorted by key) without duplicates. Such a value is not indexed in newly stored responses, so when this list is non-empty agent_count can be 0 or an undercount. Forensics-tier rows (those written by a plugin with an action on the Forensics securable) are counted only for a caller who also holds Forensics:Read: a global grant (there is no management-group-scoped read tier for these rows, so a grant scoped to a management group does not admit them), and with RBAC off Forensics:Read is administrator-only. For any other caller those rows are absent from the count, with no marker, so a low or zero count does NOT prove that no matching data exists. If the caller's Forensics authority cannot be determined the route answers a retryable 503 (retry_after_ms) instead of a partial count.", "parameters": [{"name": "command_id", "in": "query", "schema": {"type": "string"}, "description": "The response set's instruction/command id to count against"}, {"name": "plugin", "in": "query", "schema": {"type": "string"}, "description": "Plugin name whose response columns the filter keys are matched against"}], "responses": {"200": {"description": "{data: {agent_count, unindexed_filter_keys}, meta}", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/MgmtGroupAgentCountPreviewResponse"}}}}, "401": {"description": "Not authenticated"}, "403": {"description": "Caller lacks ManagementGroup:Write"}, "503": {"description": "Response store degraded (preview unavailable), or the caller's Forensics authority could not be determined (retryable); envelope includes retry_after_ms."}}}
@@ -5273,6 +5273,45 @@ void RestApiV1::register_routes(
         return true;
     };
 
+    // The role writes (assign and unassign) are audit-first on the same terms as the member
+    // writes above (ADR-0033 section 9, "no audit row, no mutation"): every check that needs no
+    // row, then the `attempted` row (503 + Sec-Audit-Failed when it cannot be stored), then the
+    // session and the permission decided AGAIN, then the change, then the outcome row. The
+    // permission is the one the route started with: fleet-wide ManagementGroup:Write, or
+    // ITServiceOwner of THIS group (the shared `group_owner_admits` predicate). Failure rows
+    // carry a fixed token and the `principal_id:role_name` key the `attempted` row carries.
+    const auto mgmt_role_recheck = [auth_fn, perm_fn, mgmt_store](
+                                       const httplib::Request& req, httplib::Response& res,
+                                       const char* action, const std::string& group_id,
+                                       const std::string& key, const AuditFn& bound_audit,
+                                       const std::string& original_username) {
+        const auto fresh = auth_fn(req, res);
+        if (!fresh || fresh->username != original_username) {
+            (void)detail::emit_behavioral_audit(bound_audit, req, res, action, "failure",
+                                                "ManagementGroup", group_id,
+                                                mgmt_group_failure_detail("session_revoked", key));
+            if (res.status < 400) { // auth_fn writes its own 401; cover one that did not
+                res.status = 401;
+                res.set_content(detail::a4_error(res, "authentication required"),
+                                "application/json");
+            }
+            return false;
+        }
+        httplib::Response probe; // throwaway: the fleet-wide arm, never sent
+        const bool allowed =
+            perm_fn(req, probe, "ManagementGroup", "Write") ||
+            group_owner_admits(*mgmt_store, group_id, *fresh, RbacAdminSurface::kRest);
+        if (!allowed) {
+            (void)detail::emit_behavioral_audit(
+                bound_audit, req, res, action, "failure", "ManagementGroup", group_id,
+                mgmt_group_failure_detail("permission_revoked", key));
+            res.status = 403;
+            res.set_content(detail::a4_error(res, "forbidden"), "application/json");
+            return false;
+        }
+        return true;
+    };
+
     // Members
     sink.Post(R"(/api/v1/management-groups/([a-f0-9]+)/members)",
               [auth_fn, perm_fn, audit_fn, mgmt_store, mgmt_write_failed, mgmt_text_ok,
@@ -5532,8 +5571,9 @@ void RestApiV1::register_routes(
 
     sink.Post(R"(/api/v1/management-groups/([a-f0-9]+)/roles)",
               [auth_fn, perm_fn, audit_fn, mgmt_store, rbac_store, mgmt_write_failed, mgmt_text_ok,
-               mgmt_group_confirmed_absent, mgmt_group_not_found,
-               mgmt_error_is_store_fault](const httplib::Request& req, httplib::Response& res) {
+               mgmt_group_confirmed_absent, mgmt_group_not_found, mgmt_error_is_store_fault,
+               mgmt_role_recheck, audit_as_session = audit_as_session_fn_](
+                  const httplib::Request& req, httplib::Response& res) {
                   auto session = auth_fn(req, res);
                   if (!session)
                       return;
@@ -5648,6 +5688,43 @@ void RestApiV1::register_routes(
                       return;
                   }
 
+                  // The store's one-to-1024-byte rule (mgmt_group_limits.hpp) is applied here too,
+                  // before any row, so the `attempted` row below never carries an unbounded value;
+                  // the store refuses the same values with the same fixed text.
+                  if (!mgmt_group_role_fields_ok(principal_type, principal_id, role_name)) {
+                      res.status = 400;
+                      res.set_content(
+                          detail::a4_error(res, std::string(kMgmtGroupRoleFieldsInvalidText)),
+                          "application/json");
+                      return;
+                  }
+
+                  // A well-formed id naming no group is a 404 BEFORE any row is written (a refusal
+                  // burns no `attempted` row); an unreadable group is a store fault, never "absent".
+                  const auto exists = mgmt_store->get_group_checked(group_id);
+                  if (!exists) {
+                      spdlog::warn("management_group.assign_role group read failure: {}",
+                                   ::yuzu::log_key_token(exists.error()));
+                      mgmt_write_failed(res);
+                      return;
+                  }
+                  if (!exists->has_value()) {
+                      mgmt_group_not_found(res);
+                      return;
+                  }
+
+                  // Audit-first (see mgmt_role_recheck): the `attempted` row, named for the
+                  // session this route resolved, before anything is changed.
+                  const std::string key = principal_id + ":" + role_name;
+                  const AuditFn bound_audit =
+                      audit_as_session ? audit_as(audit_as_session, *session) : audit_fn;
+                  if (!detail::audit_attempted(bound_audit, req, res, "management_group.assign_role",
+                                               "ManagementGroup", group_id, key))
+                      return;
+                  if (!mgmt_role_recheck(req, res, "management_group.assign_role", group_id, key,
+                                         bound_audit, session->username))
+                      return;
+
                   GroupRoleAssignment assignment;
                   assignment.group_id = group_id;
                   assignment.principal_type = principal_type;
@@ -5657,33 +5734,50 @@ void RestApiV1::register_routes(
                   auto result = mgmt_store->assign_role(assignment);
                   if (!result) {
                       if (mgmt_error_is_store_fault(result.error())) {
-                          // A well-formed id naming no group fails the role foreign key:
-                          // 404 with no failure row; any other store fault is a 503.
+                          // The group vanished between the check above and the insert (the
+                          // role foreign key failed): 404, and a `failure` row so the
+                          // `attempted` row is never left without an outcome.
                           if (mgmt_group_confirmed_absent(mgmt_store, group_id)) {
+                              (void)detail::emit_behavioral_audit(
+                                  bound_audit, req, res, "management_group.assign_role", "failure",
+                                  "ManagementGroup", group_id,
+                                  mgmt_group_failure_detail("group_not_found", key));
                               mgmt_group_not_found(res);
                               return;
                           }
                           spdlog::warn("management_group.assign_role store failure: {}",
-                                       result.error());
-                          audit_fn(req, "management_group.assign_role", "failure",
-                                   "ManagementGroup", group_id, "store_error");
+                                       ::yuzu::log_key_token(result.error()));
+                          (void)detail::emit_behavioral_audit(
+                              bound_audit, req, res, "management_group.assign_role", "failure",
+                              "ManagementGroup", group_id,
+                              mgmt_group_failure_detail("store_error", key));
                           mgmt_write_failed(res);
                           return;
                       }
+                      // The store's own refusal (a principal type it does not offer, the engine
+                      // principal): a client error with its fixed text and a `failure` row.
+                      (void)detail::emit_behavioral_audit(
+                          bound_audit, req, res, "management_group.assign_role", "failure",
+                          "ManagementGroup", group_id,
+                          mgmt_group_failure_detail("validation_refused", key));
                       res.status = 400;
                       res.set_content(detail::a4_error(res, result.error()), "application/json");
                       return;
                   }
-                  audit_fn(req, "management_group.assign_role", "success", "ManagementGroup",
-                           group_id, principal_id + ":" + role_name);
+                  // The role is assigned: a lost outcome row keeps the 201 and marks the response
+                  // `Sec-Audit-Failed` (the `attempted` row stands as "started, outcome unknown").
+                  (void)detail::emit_behavioral_audit(bound_audit, req, res,
+                                                      "management_group.assign_role", "success",
+                                                      "ManagementGroup", group_id, key);
                   res.status = 201;
                   res.set_content(ok_json(JObj().add("assigned", true).str()), "application/json");
               });
 
     sink.Delete(
         R"(/api/v1/management-groups/([a-f0-9]+)/roles)",
-        [auth_fn, perm_fn, audit_fn, mgmt_store, rbac_store, mgmt_write_failed,
-         mgmt_text_ok](const httplib::Request& req, httplib::Response& res) {
+        [auth_fn, perm_fn, audit_fn, mgmt_store, rbac_store, mgmt_write_failed, mgmt_text_ok,
+         mgmt_role_recheck, audit_as_session = audit_as_session_fn_](const httplib::Request& req,
+                                                                     httplib::Response& res) {
             auto session = auth_fn(req, res);
             if (!session)
                 return;
@@ -5765,16 +5859,6 @@ void RestApiV1::register_routes(
                 return;
             }
 
-            const auto unassigned =
-                mgmt_store->unassign_role(group_id, principal_type, principal_id, role_name);
-            if (!unassigned) {
-                spdlog::warn("management_group.unassign_role store failure: {}",
-                             unassigned.error());
-                audit_fn(req, "management_group.unassign_role", "failure", "ManagementGroup",
-                         group_id, "store_error");
-                mgmt_write_failed(res);
-                return;
-            }
             // Bounded: this route has no length cap (a row over the assign cap, written some other
             // way, must stay removable), so the audit detail is cut here rather than carrying a
             // multi-MiB body into the audit store. Each value is cut at the cap of its own field.
@@ -5788,12 +5872,38 @@ void RestApiV1::register_routes(
                     --n;
                 return v.substr(0, n) + "~";
             };
-            // removed=<bool> (the convention of the sibling unassign routes) tells an actual
-            // removal from an idempotent no-op in the audit log alone.
-            audit_fn(req, "management_group.unassign_role", "success", "ManagementGroup", group_id,
-                     cut(principal_id, kMgmtGroupPrincipalIdMaxBytes) + ":" +
-                         cut(role_name, kMgmtGroupRoleNameMaxBytes) +
-                         "; removed=" + (*unassigned ? "true" : "false"));
+            const std::string key = cut(principal_id, kMgmtGroupPrincipalIdMaxBytes) + ":" +
+                                    cut(role_name, kMgmtGroupRoleNameMaxBytes);
+
+            // Audit-first (see mgmt_role_recheck): the `attempted` row, named for the session
+            // this route resolved, before anything is removed.
+            const AuditFn bound_audit =
+                audit_as_session ? audit_as(audit_as_session, *session) : audit_fn;
+            if (!detail::audit_attempted(bound_audit, req, res, "management_group.unassign_role",
+                                         "ManagementGroup", group_id, key))
+                return;
+            if (!mgmt_role_recheck(req, res, "management_group.unassign_role", group_id, key,
+                                   bound_audit, session->username))
+                return;
+
+            const auto unassigned =
+                mgmt_store->unassign_role(group_id, principal_type, principal_id, role_name);
+            if (!unassigned) {
+                spdlog::warn("management_group.unassign_role store failure: {}",
+                             ::yuzu::log_key_token(unassigned.error()));
+                (void)detail::emit_behavioral_audit(
+                    bound_audit, req, res, "management_group.unassign_role", "failure",
+                    "ManagementGroup", group_id, mgmt_group_failure_detail("store_error", key));
+                mgmt_write_failed(res);
+                return;
+            }
+            // removed=<bool> tells an actual removal from an idempotent no-op in the audit log
+            // alone. A lost outcome row keeps the 200 and marks the response `Sec-Audit-Failed`
+            // (the `attempted` row stands as "started, outcome unknown").
+            (void)detail::emit_behavioral_audit(
+                bound_audit, req, res, "management_group.unassign_role", "success",
+                "ManagementGroup", group_id,
+                key + "; removed=" + (*unassigned ? "true" : "false"));
             // `unassigned` stays true (the call is idempotent); `removed` says whether a row went.
             res.set_content(
                 ok_json(JObj().add("unassigned", true).add("removed", *unassigned).str()),

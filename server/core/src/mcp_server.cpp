@@ -16621,6 +16621,62 @@ McpServer::HandlerFn McpServer::build_handler(
                     return;
                 }
 
+                // Audit-first (ADR-0033 section 9, "no audit row, no mutation"), the twin of
+                // POST /api/v1/management-groups/{id}/roles and of add_management_group_member.
+                // A group that does not exist is answered before any row is written: a refusal
+                // burns no `attempted` row. An unreadable group is a store fault, not "absent".
+                const auto exists = mgmt_store->get_group_checked(group_id);
+                if (!exists) {
+                    spdlog::warn("assign_management_group_role group read failure: {}",
+                                 ::yuzu::log_key_token(exists.error()));
+                    mcp_audit("failure", "store_error");
+                    res.set_content(a4_error(kInternalError, "management group store unavailable",
+                                             "retry shortly",
+                                             /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs),
+                                    "application/json");
+                    return;
+                }
+                if (!exists->has_value()) {
+                    mcp_audit("denied", "group not found");
+                    res.set_content(a4_error(kInvalidParams, "group not found"),
+                                    "application/json");
+                    return;
+                }
+
+                const std::string key = principal_id + ":" + role_name;
+                if (!mcp_audit_attempted_or_refuse("management_group.assign_role", group_id, key,
+                                                   "audit unavailable; role not assigned"))
+                    return;
+                // The attempted row can wait on the audit pool: authenticate and authorise
+                // again, so a credential revoked or a grant removed meanwhile adds nothing. The
+                // permission is the one the call started with (fleet-wide Write, or
+                // ITServiceOwner of this group).
+                const auto fresh = auth_fn(req, res);
+                if (!fresh || fresh->username != session->username) {
+                    (void)mg_audit_bound("management_group.assign_role", "failure", group_id,
+                                         mgmt_group_failure_detail("session_revoked", key));
+                    if (res.status < 400) { // auth_fn writes its own 401; cover one that did not
+                        res.status = 401;
+                        res.set_content(a4_error(kPermissionDenied, "authentication required",
+                                                 "authenticate again and retry the call"),
+                                        "application/json");
+                    }
+                    return;
+                }
+                {
+                    httplib::Response again; // throwaway: the fleet-wide arm, never sent
+                    const bool still_allowed =
+                        perm_fn(req, again, "ManagementGroup", "Write") ||
+                        group_owner_admits(*mgmt_store, group_id, *fresh, RbacAdminSurface::kMcp);
+                    if (!still_allowed) {
+                        (void)mg_audit_bound("management_group.assign_role", "failure", group_id,
+                                             mgmt_group_failure_detail("permission_revoked", key));
+                        res.set_content(a4_error(kPermissionDenied, "forbidden"),
+                                        "application/json");
+                        return;
+                    }
+                }
+
                 GroupRoleAssignment assignment;
                 assignment.group_id = group_id;
                 assignment.principal_type = principal_type;
@@ -16631,9 +16687,12 @@ McpServer::HandlerFn McpServer::build_handler(
                 if (!result) {
                     const auto info = classify_mgmt_group_error(result.error());
                     const bool store_fault = info.retry_after_ms > 0;
-                    // A well-formed id naming no group fails the role foreign key: not
-                    // found (the sibling tools' answer), no failure row, no retry hint.
+                    // The group vanished between the check above and the insert (the role
+                    // foreign key failed): not found and no retry hint, plus a `failure` row with
+                    // a fixed token so the `attempted` row is never left without an outcome.
                     if (store_fault && mgmt_group_confirmed_absent(*mgmt_store, group_id)) {
+                        (void)mg_audit_bound("management_group.assign_role", "failure", group_id,
+                                             mgmt_group_failure_detail("group_not_found", key));
                         mcp_audit("denied", "group not found");
                         res.set_content(a4_error(kInvalidParams, "group not found"),
                                         "application/json");
@@ -16641,13 +16700,14 @@ McpServer::HandlerFn McpServer::build_handler(
                     }
                     if (store_fault)
                         spdlog::warn("assign_management_group_role store failure: {}",
-                                     result.error());
-                    // A store fault is audited with a fixed detail and answered with a fixed
-                    // message; a store validation message (no libpq text) is passed through.
-                    const std::string fault_detail = store_fault ? "store_error" : result.error();
-                    const bool audit_ok =
-                        audit_fn(req, "management_group.assign_role", "failure", "ManagementGroup",
-                                 group_id, fault_detail);
+                                     ::yuzu::log_key_token(result.error()));
+                    // A store fault and a store validation refusal (the engine principal) both
+                    // get a fixed token on the row; the caller sees the fault text or, for a
+                    // validation refusal, the store's own message (no libpq text).
+                    const std::string token = store_fault ? "store_error" : "validation_refused";
+                    const bool audit_ok = mg_audit_bound("management_group.assign_role", "failure",
+                                                         group_id,
+                                                         mgmt_group_failure_detail(token, key));
                     res.set_content(
                         a4_error(info.code,
                                  store_fault ? std::string("management group store unavailable")
@@ -16655,12 +16715,11 @@ McpServer::HandlerFn McpServer::build_handler(
                                  store_fault ? "retry shortly" : "",
                                  /*retry_after_ms=*/info.retry_after_ms, {}, audit_ok),
                         "application/json");
-                    mcp_audit("failure", fault_detail);
+                    mcp_audit("failure", token);
                     return;
                 }
                 const bool audit_ok =
-                    audit_fn(req, "management_group.assign_role", "success", "ManagementGroup",
-                             group_id, principal_id + ":" + role_name);
+                    mg_audit_bound("management_group.assign_role", "success", group_id, key);
                 JObj payload;
                 payload.add("assigned", true);
                 if (!audit_ok)
