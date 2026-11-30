@@ -21,7 +21,7 @@ Rows written after the rewrite quote the new ids.
 
 ## What was checked
 
-- 27 branch commits not on `dev`: 6 unchanged, 21 with a new id.
+- At the time of the rewrite there were 27 branch commits not on `dev`: 6 unchanged, 21 with a new id.
 - Each of the 21 old and new pairs differs only in that one record line.
 - Commit messages, authors, author dates and committer dates are identical across each pair.
 - The withheld wording was searched for and not found in any rewritten commit.
