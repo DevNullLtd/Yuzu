@@ -21,9 +21,10 @@
  * directory is sampled on its own schedule (5 s by default, operator-settable at
  * boot, 0 = off; path_verify_interval), run by the
  * File mechanism itself and NOT coalesced onto the SparkEngine's timer wheel.
- * The Windows Registry mechanism does the same per idle, healthy Target-mode watch
- * (#7836) WHEN ENABLED (off by default; opt-in at boot, floor 5 s): at the operator's
- * interval it re-opens the key's path on its existing probe lane (one
+ * The Windows Registry mechanism does the same per idle, healthy watch of either mode (an
+ * Ancestor-mode watch since #7877 item 33; not the empty-subkey root-key watch, which has no
+ * path to resolve) (#7836) WHEN ENABLED (off by default; opt-in at boot, floor 5 s): at the
+ * operator's interval it re-opens the key's path on its existing probe lane (one
  * short-lived detached worker per watched key per interval; the detection bound is
  * one interval plus a sweep wake plus the probe latency, plus the admission backoff
  * when the lane refused a launch).
@@ -821,8 +822,9 @@ struct RegistryMechanismTestControls {
     std::chrono::milliseconds backend_retry_base{0};
     std::chrono::milliseconds admission_backoff_seed{0};
     std::chrono::milliseconds sweep_cadence{0};
-    /// How often an idle, healthy Target-mode watch re-opens its registered path
-    /// and checks it still resolves to a key (#5719 item 5, #7836: a renamed
+    /// How often an idle, healthy watch re-opens its registered path and checks it still
+    /// resolves as it did (#5719 item 5, #7836; an Ancestor-mode watch, whose target does not
+    /// exist, re-walks the path to its shelter since #7877 item 33: a renamed
     /// parent key is otherwise silent; since #7877 item 31 R1 the check also compares the
     /// held handle's canonical name with the name recorded at commit, and the fresh
     /// open's name with the held one - see resolve_verify_locked in spark_registry.cpp).
@@ -860,9 +862,16 @@ struct RegistryMechanismTestControls {
     std::function<std::optional<std::pair<long, std::wstring>>(std::string_view subkey, bool held)>
         name_hook;
     /// The sweeper treats DuplicateHandle of the held key as failed for every verification
-    /// it stages: the path check still runs, the name check is undecided, no fault. Assigned
+    /// it stages: the path check still runs and the name check is undecided, which is a strike
+    /// (#7877 item 32: the third consecutive undecided result faults the watch). Assigned
     /// (not "leave unchanged") on every control call, so a later call clears it.
     bool verify_fail_duplicate{false};
+    /// Added to the watch serial recorded in every staged health edge (a Fault action), so a
+    /// test can stage an edge for "another incarnation of the same key at the SAME address"
+    /// without depending on the allocator reusing one (#8849). Nonzero makes the dispatch-time
+    /// check in fault_action_still_current judge the edge stale although the pointer matches.
+    /// Assigned (not "leave unchanged") on every control call, so a later call clears it.
+    std::uint64_t staged_fault_serial_skew{0};
 };
 
 /// Mechanism-internal counters the public SparkMechanismStats does not carry
@@ -898,18 +907,23 @@ struct RegistryMechanismDebugCounters {
     /// Name verdicts (#7877 item 31, R1), all test-only like the rest. `verify_lost` and
     /// `verify_undecided` keep their PATH-level meaning: `verify_undecided` is counted for
     /// every verification whose probe did not produce an `ok` result, BEFORE the name verdict,
-    /// so it is also counted when that verdict then faults. `verify_name_lost` counts the
-    /// held-versus-commit-time verdict, the fresh-versus-held verdict and the hive-unloaded
-    /// verdict. `verify_name_undecided` counts a verification where a name query (or the
+    /// so it is also counted when that verdict then faults. `verify_name_lost` counts the name
+    /// verdicts that FAULT: the held-versus-commit-time verdict, the fresh-versus-held verdict
+    /// and the hive-unloaded verdict of a Target watch, and an Ancestor watch's proven loss with
+    /// nothing committable, a shallower or unrelated fresh shelter, and a walk that reaches the
+    /// hive root while the held shelter is still readable (the path no longer reaches the held
+    /// key at all: the table's Held::Readable x FAr cell, FaultRepointed). It never counts an
+    /// Ancestor re-commit (`verify_ancestor_recommitted` does). `verify_name_undecided` counts a verification where a name query (or the
     /// duplicate it needs) was attempted and could not yield a comparable pair; equal names,
     /// a root-key (empty subkey) watch, and a held name that reads fine against an EMPTY
     /// committed name (the held-versus-commit-time compare is disabled for that watch, and
     /// `commit_name_missing` is its discriminator) increment nothing.
     std::uint64_t verify_name_lost{0};
     std::uint64_t verify_name_undecided{0};
-    /// Commits that recorded a non-empty canonical name on the watch, and Target commits of a
-    /// non-root watch that could not (capture failed: the held-versus-commit-time compare is
-    /// then disabled for that watch until a later commit records a name).
+    /// Commits that recorded a non-empty canonical name on the watch, and commits of a non-root
+    /// watch that could not (a Target key, or an Ancestor shelter that is not a predefined hive
+    /// root: capture failed, and the held-versus-commit-time compare is then disabled for that
+    /// watch until a later commit records a name).
     std::uint64_t commit_name_recorded{0};
     std::uint64_t commit_name_missing{0};
     /// DuplicateHandle of the held key failed (or `verify_fail_duplicate`) for a verification.
@@ -938,6 +952,40 @@ struct RegistryMechanismDebugCounters {
     std::uint64_t warns_claimed_undecided{0};
     std::uint64_t warns_claimed_dup_failed{0};
     std::uint64_t warns_claimed_commit_unconfirmed{0};
+    /// Registry R2 (#7877 items 32 and 33), all test-only like the rest. None of these is a
+    /// resolution fence: several are launch-time or staging-time milestones, so a test that needs
+    /// "exactly this many results were judged" proves it per watch (a Faulted or Recovered event, a
+    /// committed name, a `warns_claimed_*` edge) and not from a mechanism-wide count.
+    /// Threshold-triggered fault transitions: a watch whose third consecutive undecided
+    /// verification result was turned into a fault. Counted when the transition is decided, so a
+    /// fault whose dispatch later fails is still counted (see `fault_failed`).
+    std::uint64_t verify_strike_faults{0};
+    /// Verification results excused because the held key answered "deleted" and that was the only
+    /// indecision, once per installed handle (a second such answer on the same handle is a strike).
+    std::uint64_t verify_deleted_excused{0};
+    /// Ancestor-mode verifications that found a better shelter (the held one moved, or a deeper
+    /// intermediate appeared) and re-committed it through the ordinary commit path.
+    std::uint64_t verify_ancestor_recommitted{0};
+    /// Ancestor-mode verifications that found the target itself present and staged an ordinary
+    /// confirmed re-arm to pick it up. A staging-time milestone, not a resolution; it never
+    /// counts toward `commit_capture_retry`.
+    std::uint64_t verify_ancestor_appeared{0};
+    /// Verification results whose fresh walk was refused at an ancestor (access denied or any
+    /// other open error that is not "absent"): both the steady-state case (the shelter was already
+    /// constrained when it was committed) and the case that counts as a strike.
+    std::uint64_t verify_walk_constrained{0};
+    /// Commits that installed a shelter after the ancestor walk had been refused at a level
+    /// (the shelter is then possibly shallower than the path allows).
+    std::uint64_t commit_shelter_constrained{0};
+    /// The warning for such a constrained shelter (at most once per commit),
+    /// counted when the per-watch flag was claimed and the log call returned without throwing
+    /// (as the other `warns_claimed_*`).
+    std::uint64_t warns_claimed_shelter_constrained{0};
+    /// Change notifications consumed by the mechanism: every fire callback that reached the point
+    /// where the watch is marked disarmed. A fence for "how many times did the notify fire", and
+    /// the primary oracle for a root-sheltered watch looping on a shared hive handle. It misses a
+    /// fire whose handler threw on an allocation failure before that point.
+    std::uint64_t notifications_consumed{0};
     /// The effective verification interval in ms (0 = off). Production default 0.
     std::int64_t path_verify_ms{0};
     std::size_t probe_workers_active{0};

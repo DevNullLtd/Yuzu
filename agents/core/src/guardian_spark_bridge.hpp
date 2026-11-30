@@ -165,8 +165,16 @@ spark_spec_from_rule(const yuzu::guardian::v1::GuaranteedStateRule& rule) {
         // `key` may legitimately be empty - it means "watch the hive root",
         // which the legacy RegistryGuard has always accepted (guard_registry.cpp's
         // resolver passes an empty subkey as NULL to RegOpenKeyExW/RegCreateKeyExW,
-        // opening `root` itself) and the spark mechanism accepts identically
-        // (spark_registry.cpp's `p.empty() ? nullptr : wp.c_str()`). Rejecting it
+        // opening `root` itself). The spark side is NOT identical (#8846, corrected
+        // under #7877 R2): the SparkEngine refuses an empty registry key at arm time
+        // ("registry spark: key must not be empty", spark_engine.cpp), so a hive-root
+        // rule never reaches the Registry mechanism through the engine. The mechanism
+        // itself, driven directly, accepts an empty subkey as a root-key watch (its probe
+        // passes the empty wide string, `subkey_w.c_str()`, to RegOpenKeyExW; the null
+        // form `p.empty() ? nullptr : wp.c_str()` now exists only in guard_registry.cpp's
+        // ancestor walk) but never stages
+        // path verification for it: the verification due test and sweep wake skip an
+        // empty subkey, as there is no path to resolve. Rejecting it
         // here made this validation - which runs unconditionally, before the
         // prefer_spark_ check - STRICTER than legacy ever was, silently disarming
         // an already-working hive-root rule on the very next agent restart even

@@ -108,8 +108,8 @@ Run each component under its own system user:
 
 ### Firewall snapshot broker (Linux packages)
 
-The packaged agent unit keeps `NoNewPrivileges=true` and a bounding set of one capability, so it
-cannot read the nftables ruleset or the legacy iptables tables itself. The `.deb` and `.rpm` ship a
+The packaged agent unit keeps `NoNewPrivileges=true` and has no `CAP_NET_ADMIN` in its bounding
+set, so it cannot read the nftables ruleset or the legacy iptables tables itself. The `.deb` and `.rpm` ship a
 root-owned socket unit for that, and the agent unit pulls it in (`Wants=yuzu-fw-snapshot.socket`).
 The units need systemd 239 or later; on a host with the legacy cgroup hierarchy `IPAddressDeny` is
 parsed and not enforced (measured on Rocky 8.10, systemd 239) and the address-family list is the
