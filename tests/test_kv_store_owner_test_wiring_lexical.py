@@ -18,9 +18,11 @@ agent's own, without having read an owner. This gate pins:
 
 `//` comments are stripped and whitespace is collapsed before matching, so line wrapping and comment
 text cannot satisfy or break a check. Lexical only: code disabled by `#if 0` or wrapped in `/* */`
-still matches, and a `foreign_owner(` result that is stored first and negated later is not seen. The
-self-test applies in-memory mutations and requires each to go red; one whose pattern no longer
-matches fails as stale.
+still matches, a `foreign_owner(` result that is stored first and negated later is not seen, and
+neither is a change of control flow that leaves the pinned statements as they are (review-enforced):
+for example an early `return result;` in secure_db_files(), or the first `main_ours = true;` moved
+out of its `if (!existed)` block. The self-test applies in-memory mutations and requires each to go
+red; one whose pattern no longer matches fails as stale.
 
 Usage: python3 tests/test_kv_store_owner_test_wiring_lexical.py
 """

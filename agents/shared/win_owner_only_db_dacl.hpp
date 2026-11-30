@@ -285,12 +285,13 @@ struct SecuredDbFiles {
             if (auto owned_by = probe.foreign_owner(h.get(), &owner_rc)) {
                 why = std::move(*owned_by);
                 remedy = std::format(
-                    "move it aside or remove it, then restart the agent; if its owner "
-                    "SID is a former agent account's, set the owner of {0}, {0}-wal, "
-                    "{0}-shm and {0}-journal to the Administrators group (an "
-                    "administrator's own account as owner is refused too) and grant "
-                    "the agent account full access instead",
-                    db_label);
+                    "move it aside or remove it{1}, then restart the agent; if its owner "
+                    "SID is a former agent account's, check the files first, as the "
+                    "upgrading guide describes, and only if its stop rule allows set the "
+                    "owner of {0}, {0}-wal, {0}-shm and {0}-journal to the Administrators "
+                    "group (an administrator's own account as owner is refused too) and "
+                    "grant the agent account full access instead",
+                    db_label, is_main ? ", together with its -wal, -shm and -journal files" : "");
             } else if (auto linked = yuzu::win::EchoDbOwnerProbe::extra_links(h.get())) {
                 why = std::move(*linked);
                 remedy = std::format("remove the other links (fsutil hardlink list \"{}\" names "
