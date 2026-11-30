@@ -1358,8 +1358,8 @@ peer that wants to hold connections, and this is what it does on each listener:
   Recv-Q of `ss -ltn '( sport = :50063 )'` (connections the kernel accepted that the
   listener has not); on the server, `yuzu_server_gateway_forward_total{status="unavailable"}`
   rising, which counts commands to gateway-connected agents dropped after three
-  attempts, whatever the cause, so it says the forward path is failing, not why. An alert on `increase(yuzu_server_gateway_forward_total{status="unavailable"}[5m]) > 0`
-  is recommended; none ships. *Recovery*: find the source address in the `ss` output and
+  attempts, whatever the cause, so it says the forward path is failing, not why. The shipped alert `YuzuGatewayForwardUnavailable` fires on
+  `increase(yuzu_server_gateway_forward_total{status="unavailable"}[10m]) > 0`. *Recovery*: find the source address in the `ss` output and
   block it at the firewall. A process restart does not clear it (the peer reconnects), and
   the server's established connection is unaffected throughout.
 

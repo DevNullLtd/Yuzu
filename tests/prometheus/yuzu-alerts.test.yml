@@ -12746,7 +12746,13 @@ tests:
         values: "0x40"
       - series: 'yuzu_server_gateway_forward_total{job="yuzu",instance="s2",cluster_id="default",status="unavailable"}'
         values: "0x2 3x40"
+      # a different status rising (here a forward that succeeded) is not this alert
+      - series: 'yuzu_server_gateway_forward_total{job="yuzu",instance="s3",cluster_id="default",status="ok"}'
+        values: "0+3x40"
     promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuGatewayForwardUnavailable", instance="s3"}'
+        eval_time: 30m
+        exp_samples: []
       - expr: 'ALERTS{alertname="YuzuGatewayForwardUnavailable", instance="s1"}'
         eval_time: 30m
         exp_samples: []
