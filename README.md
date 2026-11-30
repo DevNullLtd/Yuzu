@@ -144,15 +144,13 @@ Yuzu/
 
 Prebuilt artifacts are published with every tagged release. If you just want to run Yuzu, start here — you do not need to build from source.
 
-- **Release binaries & installers** (server and agent for Linux, agent for Windows and macOS; Compose Wizard zip): [GitHub Releases](https://github.com/DevNullLtd/Yuzu/releases). Latest stable is v0.15.0, a fresh-deployment release: it supports initial deployment into a new database only, with no in-place upgrade from, and no return to, 0.14.x or earlier (see [Upgrading](docs/user-manual/upgrading.md#behaviour-change-stored-responses-of-forensics-tier-plugins-need-forensicsread-4990-fresh-deployment-only), Deployment contract).
+- **Release binaries & installers** (server and agent for Linux, agent for Windows and macOS; Compose Wizard zip): [GitHub Releases](https://github.com/DevNullLtd/Yuzu/releases). Latest stable is v0.16.0, a fresh-deployment release: it supports initial deployment into a new database only, with no in-place upgrade from, and no return to, 0.15.x or earlier (see [Upgrading](docs/user-manual/upgrading.md#behaviour-change-stored-responses-of-forensics-tier-plugins-need-forensicsread-4990-fresh-deployment-only), Deployment contract).
 - **Container images** (published to GHCR on every tag):
   - `ghcr.io/devnullltd/yuzu-server:<version>`
   - `ghcr.io/devnullltd/yuzu-postgres:<version>`
   - `ghcr.io/devnullltd/yuzu-agent-chisel:<version>`
   - `ghcr.io/devnullltd/yuzu-gateway:<version>`
 - **Docker Compose** quickstart: an evaluation stack for one Docker host, not a production install (for production, read [Server administration](docs/user-manual/server-admin.md) and [Security hardening](docs/user-manual/security-hardening.md)). It downloads [`deploy/docker/docker-compose.reference.yml`](deploy/docker/docker-compose.reference.yml) from the release tag, which pulls the released `yuzu-server` and `yuzu-postgres` images at the tag in `YUZU_VERSION`. On first start the server creates its own certificate authority and serves the dashboard and REST API over HTTPS on port 8443. Server data, the certificate authority and the secrets key (`/etc/yuzu/certs`) are kept in named volumes. You need bash or zsh on Linux, macOS or WSL2, Docker Compose v2.1.1 or later, `curl`, `openssl` and `python3`. Run one install per Docker host: the Compose project name, and so the volume names, is the directory name, and the containers have fixed names.
-
-**Release candidate window.** Until v0.16.0 is tagged, the `v0.16.0` download URL and `YUZU_VERSION=0.16.0` in step 1 do not exist. To try the release candidate, use `v0.16.0-rc1` in the URL and `YUZU_VERSION=0.16.0-rc1` in `.env`. Remove this paragraph when v0.16.0 is tagged.
 
 Step 1 creates a `yuzu` directory, downloads the compose file into it and writes `.env` with the release and two different Postgres passwords. It stops if any of a `yuzu` Compose project's volumes (`yuzu_server-data`, `yuzu_certs`, `yuzu_postgres-data`) already exists on this Docker host or the directory already exists, writes `.env` only after both passwords were generated, and never overwrites a file, so pasting it again cannot replace your passwords or attach to another install's data.
 
