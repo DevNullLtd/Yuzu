@@ -1711,8 +1711,12 @@ public:
 #ifdef _WIN32
                         spdlog::warn("SparkEngine: File path verification: OFF (interval 0); "
                                      "a renamed, moved or replaced watched directory is "
-                                     "detected only where its parent directory can be watched, "
-                                     "and not at all where it cannot");
+                                     "detected only where the watch on its parent directory is "
+                                     "armed (an ancestor held while the directory is missing "
+                                     "is otherwise only re-confirmed about every 300 s); the "
+                                     "parent watch has no setting, opens each watched "
+                                     "directory's parent at any interval, and only "
+                                     "--spark-disable removes it");
 #else
                         spdlog::info("SparkEngine: File path verification: off "
                                      "(Windows only; ignored)");
