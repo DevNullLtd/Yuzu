@@ -24771,4 +24771,357 @@ TEST_CASE("Registry spark (real mechanism): unwatch and stop while verification 
     }
 }
 
+// ── #7877 R3 commit A0-1 (W37): the Emit outcome walk of a failed sweeper pass ────────────────
+//
+// What A0-1 fixes. commit_locked stages a resync Emit and CLEARS the watch's needs_resync debt
+// at staging ("submitted below; restored only if the submit throws"). A pass that throws AFTER
+// run_off_lock was entered (`dispatched == true`) used to skip the restore in
+// unwind_pass_locked altogether, so an Emit that the throw kept from ever being attempted was
+// lost for good: nothing re-staged it and the consumer never saw the resync. The walk now
+// reads each Action's own outcome (Unattempted, Submitted, Failed) instead of the pass-wide
+// flag, and restores the debt of an Emit that was not attempted.
+//
+// Section 1 (and its positive control) drives that through the real mechanism behind an engine
+// (RegVerifyHarness) on the RF-12 recipe: a one-slot probe lane held by a parked probe makes
+// siblings admission-refused and Deferred, so their retries are launches the sweeper stages on
+// a backoff, and emit_bookkeeping_hook (which runs only on a pass that staged a launch) parks
+// the sweeper off-lock on the first such pass and throws on a later one. Three Target watches:
+//   A (specs[0])  carries the Emit: its re-arm probe parks in probe_hook and holds the one slot;
+//   B (specs[1])  its refused retry is the launch that makes the first pass call the hook;
+//   C (specs[2])  its refused retry (made due during the park) is the launch that makes the
+//                 NEXT pass call the hook too, after that pass has harvested A.
+// Why a third watch: whether B is due again after the park rests on a 2 ms deadline against an
+// immediate wake, and a pass that harvests A with no launch staged never calls the hook and
+// delivers the Emit normally. C is certainly due (its deadline passed during the park).
+//
+// Three details keep it honest (each is a place the plain recipe could go wrong):
+//  * The hook is flag-driven and installed in the harness's one controls call. The sweeper
+//    copies the hook at the start of a pass, before any park, so a hook installed later would
+//    not be the one a parked pass holds. It is INERT until `hook_live`, set after the harness
+//    is established and idle, because with a one-slot lane the establishment launches of B and
+//    C can be refused too and a park inside the harness constructor would hang it.
+//  * A's park is waited for (gate.parked) BEFORE B is written. Otherwise B could take the one
+//    lane slot and the sequence would invert (A refused, B parked).
+//  * The sweeper's visit budget (kSweepTimeBudget, 5 ms) can end a pass before it reaches A, so
+//    the throwing call is not necessarily the pass that staged the Emit. The hook therefore
+//    reads synthetic_fires itself and throws only when it grew past its value taken during the
+//    park (a commit staged the Emit) AND the Emit has not been delivered (fired(0) stays at
+//    f0 + 1 for a settle window). A hook that never throws fails `threw` rather than passing:
+//    the case cannot go green on the unfixed code by throwing in a pass with no Emit staged.
+//    (counters() and fired() are safe in the hook: it runs off mu_, and counters() would
+//    deadlock only against a thread parked UNDER mu_, which this case never does.)
+//
+// Inconclusive attempts. The hook only runs on a pass that staged a launch, and the visit budget
+// above can make the pass that harvests A stage none, so the Emit is then delivered without ever
+// being held by a throwing pass. Such an attempt asserts nothing about the code under test and is
+// retried (3 attempts, fresh harness each); three inconclusive attempts FAIL the case, so a loaded
+// runner can cost a retry or a red but can never produce a green without the walk exercised.
+// The `synthetic_fires` growth the hook keys on counts B's and C's re-arm Emits as well as A's,
+// so a throw can land in a pass holding B's or C's Emit rather than A's; resync_retries (any
+// watch's restored Emit) is the discriminating observable and the walk under test is the same.
+//
+// Mutation pinned (M53): the pre-A0-1 shape, the restore skipped whenever dispatch had begun
+// (`if (!dispatched)` around the whole restore): resync_retries stays 0 and
+// fired(0) stays at f0 + 1 for the whole bound (the immediate emit of on_fire arrived, the
+// resync never does); resync_retries is the discriminating observable, fired(0) the confirming
+// one. A restore that also restores Submitted Emits (a double delivery) has no executable red
+// case here: nothing with a seam throws after the actions loop inside the same pass, so that
+// part is a review item.
+namespace {
+
+/// Destroyed BEFORE the harness (declared after it): opens the sweeper's park, opens the probe
+/// gate and stops the engine while every object the hooks read is still alive.
+struct W37StopOnExit {
+    ProbeGate& gate;
+    ParkGate& park;
+    RegVerifyHarness& h;
+    std::atomic<bool>& live;
+    W37StopOnExit(ProbeGate& g, ParkGate& p, RegVerifyHarness& hh, std::atomic<bool>& l)
+        : gate(g), park(p), h(hh), live(l) {}
+    ~W37StopOnExit() {
+        live.store(false, std::memory_order_release);
+        park.release();
+        gate.release();
+        h.engine.stop();
+    }
+    W37StopOnExit(const W37StopOnExit&) = delete;
+    W37StopOnExit& operator=(const W37StopOnExit&) = delete;
+};
+
+/// The W37 section 1 choreography. `inject_throw` true is the case; false is its positive
+/// control (the same choreography, the hook never throws, the Emit is delivered in the pass
+/// that staged it). Returns false when the choreography was INCONCLUSIVE (the sweeper's visit
+/// budget or a loaded runner made the pass that harvested A stage no launch, so the hook was
+/// never the one holding a staged Emit); nothing about the code under test was asserted in
+/// that attempt. A conclusive attempt asserts everything and returns true.
+[[nodiscard]] bool w37_resync_emit_after_dispatch(bool inject_throw) {
+    ScratchRegKey a("w37_a"), b("w37_b"), c("w37_c");
+    REQUIRE(a.h != nullptr);
+    REQUIRE(b.h != nullptr);
+    REQUIRE(c.h != nullptr);
+    // Everything a hook captures is declared BEFORE the harness (a failed REQUIRE destroys the
+    // harness, which joins the sweeper, before any of this is destroyed).
+    ProbeGate gate; // parks only A's probes; open through the establishment
+    gate.open = true;
+    ParkGate hook_park;
+    std::atomic<bool> hook_live{false};
+    std::atomic<bool> arm_throw{false};
+    std::atomic<bool> threw{false};
+    std::atomic<bool> already_delivered{false};
+    std::atomic<int> hook_calls{0};
+    std::atomic<std::size_t> f0_seen{0};
+    std::atomic<std::size_t> fired_at_throw{0};
+    std::atomic<std::uint64_t> synth_at_park{0};
+    std::atomic<std::uint64_t> synth_at_throw{0};
+    std::atomic<std::uint64_t> synth_last_seen{0};
+    std::atomic<RegVerifyHarness*> hp{nullptr};
+
+    RegistryMechanismTestControls ctl;
+    ctl.probe_lane_cap = 1;
+    ctl.admission_backoff_seed = 1ms;
+    ctl.sweep_cadence = 10ms;
+    // A watch deferred past the grace would fault, and a grace deadline inside the park would
+    // wake the sweeper early.
+    ctl.health_grace = 60s;
+    ctl.caller_wait_budget = 5000ms; // establishment commits inside its own watch() call
+    ctl.path_verify_interval = 86400s;
+    ctl.probe_hook = gate.hook_for(a.sub);
+    ctl.emit_bookkeeping_hook = [&] {
+        if (!hook_live.load(std::memory_order_acquire))
+            return; // establishment and idle time: inert
+        const int n = hook_calls.fetch_add(1, std::memory_order_acq_rel) + 1;
+        if (n == 1) {
+            hook_park.park(); // the first pass that staged a launch (B's refused retry)
+            return;
+        }
+        if (!arm_throw.load(std::memory_order_acquire) || threw.load(std::memory_order_acquire))
+            return;
+        RegVerifyHarness* const p = hp.load(std::memory_order_acquire);
+        if (p == nullptr)
+            return;
+        const auto synth = p->counters().synthetic_fires;
+        synth_last_seen.store(synth, std::memory_order_release);
+        if (synth <= synth_at_park.load(std::memory_order_acquire))
+            return; // this pass staged no resync Emit (A not harvested yet): wait for a later one
+        // An Emit staged in an EARLIER pass would already be delivered; give the engine's
+        // queued delivery a short window to show it. Only an Emit still undelivered is the one
+        // this pass holds.
+        const auto until = std::chrono::steady_clock::now() + 100ms;
+        while (std::chrono::steady_clock::now() < until) {
+            if (p->fired(0) >= f0_seen.load(std::memory_order_acquire) + 2) {
+                already_delivered.store(true, std::memory_order_release);
+                return;
+            }
+            std::this_thread::sleep_for(2ms);
+        }
+        fired_at_throw.store(p->fired(0), std::memory_order_release);
+        synth_at_throw.store(synth, std::memory_order_release);
+        threw.store(true, std::memory_order_release);
+        throw std::runtime_error("injected failure after dispatch began, with a resync Emit staged");
+    };
+
+    RegVerifyHarness h({a.sub, b.sub, c.sub}, std::move(ctl));
+    W37StopOnExit stop_on_exit{gate, hook_park, h, hook_live}; // after `h`: unwinds first
+    hp.store(&h, std::memory_order_release);
+    // Establishment is complete; wait for the lane to be idle so no establishment launch can
+    // still be in flight when the hook goes live.
+    REQUIRE(eventually([&] { return h.counters().probe_workers_active == 0; }, kDeafBound));
+    const auto f0 = h.fired(0);
+    f0_seen.store(f0, std::memory_order_release);
+    const auto base = h.counters();
+    const auto parked0 = gate.parked.load();
+    {
+        std::lock_guard lk(gate.mu);
+        gate.open = false; // A's next probe (its re-arm) parks and holds the one lane slot
+    }
+    hook_live.store(true, std::memory_order_release);
+
+    // A fires: on_fire emits at once (fired(0) == f0 + 1 before any resync exists), sets
+    // needs_resync and launches the re-arm, which parks. WAIT for that park before B is written.
+    a.write(1);
+    REQUIRE(eventually([&] { return gate.parked.load() > parked0 && h.fired(0) >= f0 + 1; },
+                       kDeafBound));
+    CHECK(h.fired(0) == f0 + 1);
+
+    // B fires: its re-arm is refused (the one slot is held) and Deferred. The sweeper stages its
+    // retry on the 1 ms backoff and the hook's first call parks it off-lock.
+    b.write(1);
+    REQUIRE(hook_park.wait_entered(kDeafBound));
+    const auto rej_b = h.counters().probe_admission_rejected; // sweeper parked off mu_: readable
+    REQUIRE(rej_b > base.probe_admission_rejected);
+
+    // During the park: C fires and is refused too (A still holds the slot). Then A's worker is
+    // released and finishes, and a lower-bound sleep outlasts C's 1 ms deadline.
+    c.write(1);
+    REQUIRE(eventually([&] { return h.counters().probe_admission_rejected > rej_b; }, kDeafBound));
+    gate.release();
+    REQUIRE(eventually([&] { return h.counters().probe_workers_active == 0; }, kDeafBound));
+    std::this_thread::sleep_for(100ms); // a LOWER bound only: nothing can visit C while parked
+    synth_at_park.store(h.counters().synthetic_fires, std::memory_order_release);
+    arm_throw.store(inject_throw, std::memory_order_release);
+    hook_park.release();
+
+    if (inject_throw) {
+        INFO("hook_calls=" << hook_calls.load() << " synth_at_park=" << synth_at_park.load()
+                           << " synth_last_seen=" << synth_last_seen.load()
+                           << " already_delivered=" << already_delivered.load());
+        // The throw landed in a pass whose Emit was staged and undelivered (the hook enforces
+        // both; see the section comment), after dispatch had begun. If the hook instead saw the
+        // Emit already delivered, or never got a pass to throw in, this attempt is inconclusive:
+        // report it to the caller, which retries and fails loudly if no attempt is conclusive.
+        // The code under test is never asserted on an inconclusive attempt, so this cannot turn
+        // a red into a green: on the unfixed code a conclusive attempt still reaches `restored`.
+        (void)eventually(
+            [&] {
+                return threw.load(std::memory_order_acquire) ||
+                       already_delivered.load(std::memory_order_acquire);
+            },
+            kDeafBound);
+        if (!threw.load(std::memory_order_acquire))
+            return false;
+        CHECK(synth_at_throw.load() > synth_at_park.load());
+        CHECK(fired_at_throw.load() == f0 + 1);
+        // Exactly one pass failed; the Emit was never attempted, so emit_failed is unchanged.
+        REQUIRE(eventually(
+            [&] { return h.counters().sweep_pass_failed == base.sweep_pass_failed + 1; },
+            kDeafBound));
+        // The restored debt is re-staged (resync_retries) and delivered: the immediate emit plus
+        // the resync. On the unfixed code neither happens, for the whole bound.
+        const bool restored = eventually(
+            [&] { return h.counters().resync_retries >= 1 && h.fired(0) >= f0 + 2; }, kDeafBound);
+        INFO("resync_retries=" << h.counters().resync_retries << " fired(0)=" << h.fired(0)
+                               << " f0=" << f0);
+        REQUIRE(restored);
+    } else {
+        REQUIRE(eventually([&] { return h.fired(0) >= f0 + 2; }, kDeafBound));
+        if (hook_calls.load() < 2)
+            return false; // the choreography did not reach a second hooked pass: inconclusive
+        CHECK_FALSE(threw.load());
+    }
+
+    REQUIRE(eventually([&] { return h.all_notification(); }, kDeafBound));
+    CHECK(h.engine.stats().armed_faulted == 0);
+    // One debt, one delivery: settle, then nothing more arrives for A.
+    std::this_thread::sleep_for(300ms);
+    CHECK(h.fired(0) == f0 + 2);
+    const auto fin = h.counters();
+    CHECK(fin.probe_admission_rejected > base.probe_admission_rejected); // a refusal really happened
+    CHECK(fin.emit_failed == base.emit_failed); // the Emit was never attempted, never failed
+    if (inject_throw) {
+        CHECK(fin.sweep_pass_failed == base.sweep_pass_failed + 1);
+    } else {
+        CHECK(fin.sweep_pass_failed == base.sweep_pass_failed);
+        CHECK(fin.resync_retries == base.resync_retries); // delivered where it was staged
+    }
+    h.engine.stop();
+    return true;
+}
+
+/// Runs the choreography up to kAttempts times; each attempt uses fresh keys and a fresh
+/// harness. A conclusive attempt decides (and asserts) the case. All attempts inconclusive is a
+/// FAILURE, never a pass: the test must not go green without having exercised the walk.
+void w37_run_conclusive(bool inject_throw) {
+    constexpr int kAttempts = 3;
+    for (int i = 0; i < kAttempts; ++i) {
+        if (w37_resync_emit_after_dispatch(inject_throw))
+            return;
+    }
+    FAIL("W37: " << kAttempts << " attempts were inconclusive (the sweeper never held a staged "
+                    "resync Emit at the injected throw); the walk was not exercised");
+}
+
+} // namespace
+
+TEST_CASE("Registry mechanism (Windows): a pass that throws AFTER dispatch began restores a "
+          "resync Emit it never attempted, and the Failed path is kept (#7877 R3 A0-1, W37)",
+          "[spark][mechanism][windows][5719][7877]") {
+    SECTION("1: a throw after dispatch on the pass that carries the Emit restores and retries "
+            "it") {
+        w37_run_conclusive(/*inject_throw=*/true);
+    }
+    SECTION("1 control: the same choreography with no throw delivers the Emit in the pass that "
+            "staged it") {
+        w37_run_conclusive(/*inject_throw=*/false);
+    }
+    SECTION("2: a sink that throws on the resync submission keeps the Failed path: one debt, "
+            "one delivery") {
+        // Mechanism-direct (the case supplies the SparkEmitFn; the engine harness cannot make
+        // the sink throw), in the shape of the existing emit-throw case. One watch, a sink that
+        // throws on exactly the SECOND counted submission and delivers every other. The first is
+        // on_fire's immediate emit; the second is the re-arm commit's synthetic resync, the
+        // sweeper's own emit, which the walk records as Failed. A probe gate holds the re-arm
+        // until the immediate emit has been counted, so the order of the two submissions is
+        // fixed rather than raced. Submissions made while establishing are not counted.
+        ScratchRegKey a("w37_failed");
+        REQUIRE(a.h != nullptr);
+        ProbeGate gate; // declared before `mech`: it outlives the detached probe workers
+        gate.open = true;
+        std::atomic<bool> counting{false};
+        std::atomic<int> submits{0};
+        std::atomic<int> delivered{0};
+        auto mech = make_registry_mechanism();
+        REQUIRE(mech != nullptr);
+        {
+            RegistryMechanismTestControls ctl;
+            ctl.admission_backoff_seed = 50ms; // the resync retry schedule's seed
+            ctl.health_grace = 60s;            // a deferred-past-grace fault edge must not intrude
+            ctl.caller_wait_budget = 5000ms;   // establishment commits inside its own watch()
+            ctl.probe_hook = gate.hook_for(a.sub);
+            REQUIRE(set_registry_test_controls_for_test(*mech, std::move(ctl)));
+        }
+        mech->start(
+            [&](const std::string&, SparkData) {
+                if (!counting.load(std::memory_order_acquire))
+                    return;
+                if (submits.fetch_add(1, std::memory_order_acq_rel) + 1 == 2)
+                    throw std::runtime_error("injected failure on the resync submission");
+                delivered.fetch_add(1, std::memory_order_acq_rel);
+            },
+            [](const std::string&, bool, std::string_view) {});
+        const auto spec = registry_spec("HKCU", a.sub);
+        REQUIRE(mech->watch(spark_key(spec), spec.params).has_value());
+        REQUIRE(eventually(
+            [&] { return registry_debug_counters_for_test(*mech)->probe_workers_active == 0; },
+            kDeafBound));
+        std::this_thread::sleep_for(150ms); // let the notify arm and any establishment emit land
+        const auto base = registry_debug_counters_for_test(*mech);
+        REQUIRE(base.has_value());
+        const auto parked0 = gate.parked.load();
+        {
+            std::lock_guard lk(gate.mu);
+            gate.open = false; // the re-arm probe parks until the immediate emit is counted
+        }
+        counting.store(true, std::memory_order_release);
+
+        a.write(1);
+        REQUIRE(eventually([&] { return gate.parked.load() > parked0 && submits.load() >= 1; },
+                           kDeafBound));
+        CHECK(submits.load() == 1); // on_fire's immediate emit, delivered
+        gate.release();
+        // The commit's synthetic resync is submission 2 (throws, recorded Failed); the debt is
+        // restored on the doubling schedule and re-staged after about one seed (submission 3).
+        REQUIRE(eventually([&] { return delivered.load(std::memory_order_acquire) >= 2; },
+                           kDeafBound));
+        {
+            const auto d = registry_debug_counters_for_test(*mech);
+            REQUIRE(d.has_value());
+            INFO("submits=" << submits.load() << " delivered=" << delivered.load()
+                            << " emit_failed=" << d->emit_failed
+                            << " resync_retries=" << d->resync_retries);
+            CHECK(d->emit_failed == base->emit_failed + 1); // the sweeper's emit, not on_fire's
+            CHECK(d->resync_retries >= 1);                  // the Failed arm restored the debt
+        }
+        std::this_thread::sleep_for(300ms);
+        CHECK(delivered.load(std::memory_order_acquire) == 2); // one debt, one delivery of it
+        CHECK(submits.load(std::memory_order_acquire) == 3);
+        mech->stop();
+        CHECK(eventually(
+            [&] { return registry_debug_counters_for_test(*mech)->probe_workers_active == 0; },
+            kDeafBound));
+    }
+    // Section 3, stated and not tested: the second allocation failure (the key copy inside the
+    // per-action catch) cannot be forced. With A0-1 there is no allocating statement in that
+    // catch or in either walk; that is pinned by the type of Action::outcome and by review.
+}
+
 #endif // _WIN32

@@ -1181,6 +1181,19 @@ struct SweepWork {
         /// pointer, because a watch retired and re-created at the SAME address under the same
         /// key passes the pointer compare alone (#8849; the twin of StagedWarn::serial).
         std::uint64_t serial{0};
+        /// What became of this action, recorded IN PLACE by run_off_lock()'s actions loop
+        /// (a scalar store, never an allocation) and read by publish_locked() and
+        /// unwind_pass_locked() to decide what to restore. The LAST member, with a default
+        /// member initialiser, because Action is positionally brace-initialised at its three
+        /// staging sites, none of which names it (the shape of spark_file.cpp's
+        /// FilePassWork::Notice::Outcome).
+        ///   Unattempted - never offered to a sink (the pass threw before the loop reached it).
+        ///   Submitted   - emit_/fault_ returned.
+        ///   Failed      - emit_/fault_ threw.
+        ///   Stale       - deliberately not delivered and never restored: a Fault edge for a
+        ///                 re-created key (UP-1), or no sink to deliver to.
+        enum class Outcome : std::uint8_t { Unattempted, Submitted, Failed, Stale };
+        Outcome outcome{Outcome::Unattempted};
     };
     /// A staged establishment-signal report (rung 9c PR-6 item 1). Mirrors
     /// spark_service.cpp's PendingEstablished, minus `key_epoch`: Registry's
@@ -1233,8 +1246,6 @@ struct SweepWork {
         std::uint64_t serial{0}; ///< RegWatch::serial of the watch the line was staged for
     };
     std::vector<StagedWarn> warns;
-    std::vector<std::pair<std::string, std::uint64_t>> failed_emits;    ///< restore needs_resync
-    std::vector<std::pair<std::string, std::uint64_t>> succeeded_emits; ///< reset the retry schedule
     /// Captured under mu_ at the top of sweep_locked() (the live member can be
     /// rewritten off-lock by a test at any time - this is the pass's own
     /// snapshot, race-free to read in run_off_lock()). Null outside tests.
@@ -3045,8 +3056,6 @@ private:
         // dead result, <= 1 stale call.
         const std::size_t cap = std::min(watches_.size(), kSweepMaxItems) + 1;
         work.actions.reserve(2 * cap); // Emit + health edge per visit
-        work.succeeded_emits.reserve(2 * cap);
-        work.failed_emits.reserve(2 * cap);
         work.probe_launches.reserve(cap);
         work.old_events.reserve(cap);
         work.old_keys.reserve(cap); // also takes a never-launched job's duplicate (<= 1 per visit)
@@ -3219,9 +3228,13 @@ private:
         // PR #4225 review: nothing below this point is wrapped in a try/catch
         // that would keep a throw from escaping run_off_lock() entirely - the
         // actions loop's own try/catch(...) absorbs a throw from emit_()/
-        // fault_() or from staging succeeded_emits/failed_emits, but a throw
-        // from drain-outcome bookkeeping, or ANY throw at this exact point,
-        // propagates straight out. If a probe launch above already succeeded
+        // fault_() (it records the outcome on the action by a scalar store, so
+        // the catch itself cannot throw), but a throw from drain-outcome
+        // bookkeeping, or ANY throw at this exact point, propagates straight
+        // out, with the staged actions not yet attempted still Unattempted:
+        // unwind_pass_locked() then restores each by its own recorded
+        // outcome (an action the loop already settled is left alone),
+        // whether or not this function was entered. If a probe launch above already succeeded
         // (its `pl.job` is now reset), the caller's catch handler must still
         // reconcile it - see reconcile_probe_launches_locked()'s doc comment.
         // The test-only hook below (fired only on a pass that actually staged
@@ -3290,35 +3303,40 @@ private:
         // start() (before this thread exists) and by stop() after this thread has
         // been joined, so no copy is needed - and a std::function copy under mu_
         // was an allocation the sweeper must not make (governance cs-3).
-        for (const auto& a : work.actions) {
+        //
+        // Each action's delivery is recorded on the action itself (`outcome`) by a
+        // scalar store, so nothing after a sink returns, and nothing in the catch,
+        // allocates or can throw: an Emit that needs restoring is never lost to a
+        // second allocation failure. A null sink is unreachable while this thread
+        // runs (start() sets both before the thread exists and stop() nulls them
+        // after the join); that branch exists for totality and records Stale, never
+        // Unattempted, so a sinkless pass could not re-stage the same Emit on every
+        // pass (there is no sink to deliver to, so no obligation is lost).
+        for (auto& a : work.actions) {
             try {
                 if (a.kind == SweepWork::Action::Kind::Fault) {
-                    if (!fault_action_still_current(a))
+                    if (!fault_action_still_current(a)) {
+                        a.outcome = SweepWork::Action::Outcome::Stale;
                         continue; // UP-1: the key was re-created since this edge was staged
-                    if (fault_)
+                    }
+                    if (fault_) {
                         fault_(a.key, a.faulted, a.reason);
+                        a.outcome = SweepWork::Action::Outcome::Submitted;
+                    } else {
+                        a.outcome = SweepWork::Action::Outcome::Stale;
+                    }
                 } else if (emit_) {
                     emit_(a.key, SparkData{std::monostate{}});
-                    // PR #4225 review: the vector's CAPACITY is reserved (no
-                    // reallocation), but constructing the pair's std::string
-                    // key here is a separate heap allocation reserve() does
-                    // not cover - this can throw, and IS caught by this
-                    // action's own catch(...) below (converted to a counted
-                    // failed_emits entry) rather than escaping run_off_lock()
-                    // - the run_off_lock()-escaping case this PR fixes is
-                    // modelled by the hook near the top of that function
-                    // instead, since only a throw with no enclosing catch
-                    // reaches unwind_pass_locked() with a probe already
-                    // launched.
-                    work.succeeded_emits.emplace_back(a.key, a.epoch);
+                    a.outcome = SweepWork::Action::Outcome::Submitted;
+                } else {
+                    a.outcome = SweepWork::Action::Outcome::Stale;
                 }
             } catch (...) {
-                if (a.kind == SweepWork::Action::Kind::Emit) {
+                a.outcome = SweepWork::Action::Outcome::Failed;
+                if (a.kind == SweepWork::Action::Kind::Emit)
                     emit_failed_.fetch_add(1, std::memory_order_relaxed);
-                    work.failed_emits.emplace_back(a.key, a.epoch); // same allocation caveat as above
-                } else {
+                else
                     fault_failed_.fetch_add(1, std::memory_order_relaxed);
-                }
             }
         }
     }
@@ -3437,35 +3455,73 @@ private:
             }
         }
         drain_outcomes_.clear();
-        for (const auto& [key, epoch] : work.succeeded_emits) {
-            auto it = watches_.find(key);
-            if (it != watches_.end() && it->second->resync_epoch == epoch)
-                it->second->resync_attempts = 0;
+        // LAST, so a throw above (park_lost_locked() formats a log line) reaches
+        // unwind_pass_locked() with every action still carrying its outcome. The walk
+        // allocates nothing and cannot throw (an enum compare, map::find on a
+        // const std::string&, scalar writes); the log lines come after it, each guarded.
+        for (const auto& a : work.actions) {
+            if (a.kind != SweepWork::Action::Kind::Emit)
+                continue; // a Failed Fault edge is counted only (fault_failed_), never re-staged
+            auto it = watches_.find(a.key);
+            switch (a.outcome) {
+            case SweepWork::Action::Outcome::Submitted:
+                if (it != watches_.end() && it->second->resync_epoch == a.epoch)
+                    it->second->resync_attempts = 0;
+                break;
+            case SweepWork::Action::Outcome::Failed: {
+                if (it == watches_.end() || !it->second->active ||
+                    it->second->resync_epoch != a.epoch)
+                    break; // retired, or a newer obligation already superseded this one
+                RegWatch& w = *it->second;
+                w.needs_resync = true;
+                ++w.resync_attempts;
+                w.resync_retry_at = Clock::now() + doubled(admission_seed(), w.resync_attempts,
+                                                           kRegAdmissionBackoffCap);
+                break;
+            }
+            case SweepWork::Action::Outcome::Unattempted:
+                // Unreachable once the null-sink branches record Stale; kept for totality.
+                // Restored with no backoff: the sink was never asked.
+                if (it != watches_.end() && it->second->resync_epoch == a.epoch)
+                    it->second->needs_resync = true;
+                break;
+            case SweepWork::Action::Outcome::Stale:
+                break;
+            }
         }
-        work.succeeded_emits.clear();
-        for (const auto& [key, epoch] : work.failed_emits) {
-            auto it = watches_.find(key);
-            if (it == watches_.end() || !it->second->active || it->second->resync_epoch != epoch)
-                continue; // retired, or a newer obligation already superseded this one
-            RegWatch& w = *it->second;
-            w.needs_resync = true;
-            ++w.resync_attempts;
-            const auto delay = doubled(admission_seed(), w.resync_attempts, kRegAdmissionBackoffCap);
-            w.resync_retry_at = Clock::now() + delay;
-            spdlog::warn("spark_registry: synthetic fire for '{}' threw on submit (attempt {}) - "
-                         "retrying in {} ms",
-                         ::yuzu::log_key_token(w.spark_key), w.resync_attempts,
-                         std::chrono::duration_cast<std::chrono::milliseconds>(delay).count());
+        // The diagnostics for the Failed restores above: the same identity test the walk
+        // applied, so a line is written exactly for an obligation the walk restored.
+        for (const auto& a : work.actions) {
+            if (a.kind != SweepWork::Action::Kind::Emit ||
+                a.outcome != SweepWork::Action::Outcome::Failed)
+                continue;
+            auto it = watches_.find(a.key);
+            if (it == watches_.end() || !it->second->active || it->second->resync_epoch != a.epoch)
+                continue;
+            const RegWatch& w = *it->second;
+            try {
+                const auto delay =
+                    doubled(admission_seed(), w.resync_attempts, kRegAdmissionBackoffCap);
+                spdlog::warn("spark_registry: synthetic fire for '{}' threw on submit (attempt {}) - "
+                             "retrying in {} ms",
+                             ::yuzu::log_key_token(w.spark_key), w.resync_attempts,
+                             std::chrono::duration_cast<std::chrono::milliseconds>(delay).count());
+            } catch (...) {
+            }
         }
-        work.failed_emits.clear();
     }
 
     /// Undo a pass that threw, under mu_, without allocating: retirements it
     /// unlinked go back on the lost list; launches it staged but never made go
-    /// back to Deferred on the admission schedule; if nothing was dispatched yet,
-    /// resync debt it cleared is restored and health edges it marked reported are
-    /// un-marked so the next pass re-stages them (the engine dedups repeats).
-    void unwind_pass_locked(SweepWork& work, bool dispatched) noexcept {
+    /// back to Deferred on the admission schedule; and, whatever point the pass had
+    /// reached, each staged action is settled by the outcome run_off_lock() recorded
+    /// on it: an Emit still Unattempted or Failed gets its resync debt back (the
+    /// same restore publish_locked() makes, epoch-checked so a re-created key is
+    /// not handed a stale one), and a Fault edge still Unattempted is un-marked
+    /// reported so the next pass re-stages it (the engine dedups repeats). A
+    /// Submitted or Stale action is never touched: restoring a Submitted Emit would
+    /// deliver it twice. A Failed Fault edge is counted only, as in publish_locked().
+    void unwind_pass_locked(SweepWork& work) noexcept {
         for (auto& dj : work.drain_launches) {
             if (dj.w) {
                 RegWatch* w = dj.w.release();
@@ -3486,13 +3542,13 @@ private:
         // doc comment for the full failure chain and why it is safe to call
         // unconditionally here.
         reconcile_probe_launches_locked(work);
-        // Re-mark every staged establishment report REGARDLESS of `dispatched`:
-        // `dispatched == true` only means run_off_lock()
-        // was ENTERED, not that it reached this pass's established-dispatch
-        // loop before the throw that brought us here - the same distinction
-        // work.actions' own `dispatched` guard cannot make either. Do NOT
-        // restore the staged value: the next pass re-stages the watch's
-        // CURRENT coverage, which is at least as fresh as what was lost here.
+        // Re-mark every staged establishment report REGARDLESS of how far the
+        // pass got: run_off_lock() may have been entered without reaching this
+        // pass's established-dispatch loop before the throw that brought us
+        // here. (The actions below carry their own per-action outcome for the
+        // same reason.) Do NOT restore the staged value: the next pass
+        // re-stages the watch's CURRENT coverage, which is at least as fresh
+        // as what was lost here.
         // map::find on a const std::string& does not allocate, so this stays
         // safe for the noexcept contract.
         for (const auto& e : work.established) {
@@ -3501,20 +3557,30 @@ private:
                 it->second->coverage_report_due = true;
         }
         work.established.clear();
-        if (!dispatched) {
-            for (const auto& a : work.actions) {
-                auto it = watches_.find(a.key);
-                if (it == watches_.end())
-                    continue;
-                RegWatch& w = *it->second;
-                if (a.kind == SweepWork::Action::Kind::Emit) {
-                    if (w.resync_epoch == a.epoch)
-                        w.needs_resync = true;
-                } else {
-                    w.faulted_reported = !w.faulted_now; // re-stage the edge next pass
+        for (const auto& a : work.actions) {
+            auto it = watches_.find(a.key);
+            if (it == watches_.end())
+                continue;
+            RegWatch& w = *it->second;
+            if (a.kind == SweepWork::Action::Kind::Emit) {
+                if (w.resync_epoch != a.epoch)
+                    continue; // a newer obligation (or a re-created key) superseded this one
+                if (a.outcome == SweepWork::Action::Outcome::Unattempted) {
+                    w.needs_resync = true;
+                } else if (a.outcome == SweepWork::Action::Outcome::Failed && w.active) {
+                    // As publish_locked()'s Failed restore, minus its log line (noexcept).
+                    w.needs_resync = true;
+                    ++w.resync_attempts;
+                    w.resync_retry_at = Clock::now() + doubled(admission_seed(), w.resync_attempts,
+                                                               kRegAdmissionBackoffCap);
                 }
+            } else if (a.outcome == SweepWork::Action::Outcome::Unattempted &&
+                       it->second.get() == a.watch && w.serial == a.serial) {
+                // The same identity test fault_action_still_current() applies (pointer AND
+                // serial): this arm is now reachable for a throw inside run_off_lock(),
+                // which runs off mu_, so the key may have been re-created since staging.
+                w.faulted_reported = !w.faulted_now; // re-stage the edge next pass
             }
-            work.actions.clear();
         }
         nudged_ = false; // the backoff wait below decides when the next pass runs
     }
@@ -3573,11 +3639,9 @@ private:
             nudged_ = false;
             SweepWork work;
             bool ok = true;
-            bool dispatched = false; // run_off_lock reached: every staged action was offered
             try {
                 sweep_locked(work);
                 lk.unlock();
-                dispatched = true;
                 run_off_lock(work);
                 lk.lock();
                 publish_locked(work);
@@ -3593,7 +3657,7 @@ private:
                 ok = false;
                 if (!lk.owns_lock())
                     lk.lock();
-                unwind_pass_locked(work, dispatched);
+                unwind_pass_locked(work);
             }
             if (ok) {
                 PassOutcome po;
