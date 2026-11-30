@@ -207,9 +207,9 @@ cap|ambient|0000000000000000
 - Changelog: `changelog.d/8071-process_introspect-windows-leg.added.md`
 <!-- END GENERATED -->
 
-### Recorded rulings for the Windows leg (from the routed-concern row)
+### Recorded rulings for the Windows leg
 
 - **No `NtQueryObject` and no other `Nt*`/`Zw*` call.** No facet needs a handle's name or type and the leg opens no handle but the target process; only two `NtQueryObject` classes are documented, and a name query can block (measured in a harness on one host, never shipped code: on a synchronous pipe handle with a pending read it returned only when the read completed, about 8 seconds). A handle-listing facet needs its own design note.
 - **No `DuplicateHandle`.** It is not acceptable for a read-only plugin: it needs `PROCESS_DUP_HANDLE`, which the process-rights documentation says lets the holder duplicate the target's own process handle and so gain full access, a duplicated handle is a live capability on the target's object, and protected processes refuse the right.
 - **Protected processes are read like any other, and the plugin never refuses on its own.** The two rights asked for are not among those a protected process refuses; the Privileges row records the measured result.
-- **The environment and `ReadProcessMemory` are out.** Another process's environment is reachable only by reading its memory (`PROCESS_VM_READ`), which brings value bytes into the agent even if only key names were emitted; the 2026-11-16 decision is key names only, and clause 6 of the routed-concern row bans the call without a new design note.
+- **The environment and `ReadProcessMemory` are out.** Another process's environment is reachable only by reading its memory (`PROCESS_VM_READ`), which would bring value bytes into the agent even if only key names were emitted. This leg reads no environment, and clause 6 of the routed-concern row bans the call without a new design note.

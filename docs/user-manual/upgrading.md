@@ -11,6 +11,20 @@ A statement elsewhere on this page that a rollback, a mixed fleet or an in-place
 
 Running `dev` between releases? Some entries below describe changes on `dev` that are not in a release yet. For what a `git pull` of `dev` changed, run the repository script `python3 scripts/whats-new.py` (`--versions` for the version bumps, rebuild notes and Docker image bumps); see `changelog.d/README.md`.
 
+## Behaviour change: `process_introspect.inspect` now answers on Windows (#8071)
+
+**In short:** the Windows agent used to answer this action as planned. It now reads one facet,
+`sched` (the priority class and the CPU list of the process's primary processor group). The other
+five facets answer one `unsupported` status row.
+
+**Who is affected:** the action is off by default. A deployment that has already turned the plugin
+on for all platforms gains Windows dispatch with the upgrade. On the one host measured, an agent
+running as LocalSystem could read every process tried, protected processes included; under a
+virtual service account, another account's process answered `permission_denied`.
+
+**What to do:** nothing if the plugin is off. If it is on, check that Windows dispatch is wanted;
+the `Forensics` securable and the approval gate control who can use it.
+
 ## ⚠️ Breaking: the packaged Linux agent reads other accounts' processes, and what it starts cannot use `ptrace`, `process_vm_writev` or `pidfd_getfd` (#8072)
 
 **What changed.** The `.deb` and `.rpm` agent's systemd unit now grants the agent two Linux capabilities, `CAP_DAC_READ_SEARCH` and `CAP_SYS_PTRACE`, as ambient capabilities, and the capability bounding set is those two. The unit also blocks three system calls, `ptrace`, `process_vm_writev` and `pidfd_getfd`, for the agent and for every process it starts: each answers `EPERM`. `NoNewPrivileges=true` is kept and the agent still clears its inheritable and ambient sets at start. Both are on by default. The security review record is [ADR-3009](../adr/3009-cap-sys-ptrace-on-the-packaged-linux-agent.md).
