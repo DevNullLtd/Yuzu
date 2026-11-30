@@ -1,9 +1,16 @@
 # Unit tests for docs/prometheus/yuzu-alerts.yml, run with promtool.
 #
 # WHERE THESE RUN. CI runs them in the `docs-lint` workflow's own
-# `prometheus-rules` job (its own job deliberately -- it is the only Docker Hub
+# Prometheus jobs (their own jobs deliberately -- they are the only Docker Hub
 # dependency in that workflow, and a registry outage must report under a
-# name that says so). `meson test --suite docs` runs them too, via
+# name that says so): each `prometheus-rules-slice` leg runs every Nth case,
+# and the `prometheus-rules` job checks the legs together ran every case.
+# Slicing cuts this file's bytes case by case, so CI fails at once on a shape
+# it cannot cut exactly: a YAML anchor or alias, a merge key, a repeated key,
+# or a flow-style `tests:` list (a file of one case or none is not cut at all,
+# and only the anchor/alias and repeated-key refusals apply to it). Keep each
+# case a plain block entry.
+# `meson test --suite docs` runs them too, via
 # `tests/prometheus/run_promtool_tests.py`, but ONLY where a promtool is
 # actually available: that harness needs a native promtool of the pinned major,
 # or an explicit `YUZU_TEST_ENABLE_PROMTOOL_DOCKER=1` opt-in, and skips
