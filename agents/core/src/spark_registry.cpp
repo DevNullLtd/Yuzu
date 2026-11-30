@@ -181,8 +181,8 @@
  *     backoff (50 ms doubling to kRegAdmissionBackoffCap, 30 s) on each launch the
  *     verification lane refused: a refused verification launch increments
  *     verify_admission_attempts (not admission_attempts, so it never lengthens the
- *     backoff of a re-arm or retry of the same watch), which a resolved verification, a
- *     fire's conversion of the verification and a commit reset, so with more than
+ *     backoff of a re-arm or retry of the same watch), which is reset by a resolved
+ *     verification, by a fire's conversion of the verification and by a commit, so with more than
  *     kRegVerifyLaneCap (4) watches verifying together the bound is NOT the configured
  *     interval. The interval is a sampling period,
  *     not a measured value; the test control
@@ -3340,9 +3340,12 @@ private:
         // the catch itself cannot throw), but a throw from drain-outcome
         // bookkeeping, or ANY throw at this exact point, propagates straight
         // out, with the staged actions not yet attempted still Unattempted:
-        // unwind_pass_locked() then restores each by its own recorded
-        // outcome (an action the loop already settled is left alone),
-        // whether or not this function was entered. If a probe launch above already succeeded
+        // unwind_pass_locked() then settles each by its own recorded
+        // outcome: an action already recorded Submitted or Stale is left
+        // alone, while an Emit recorded Failed or still Unattempted gets its
+        // resync debt back and a Fault edge recorded Failed or still
+        // Unattempted is re-staged, whether or not this function was entered.
+        // If a probe launch above already succeeded
         // (its `pl.job` is now reset), the caller's catch handler must still
         // reconcile it - see reconcile_probe_launches_locked()'s doc comment.
         // The test-only hook below (fired only on a pass that actually staged
@@ -3593,8 +3596,19 @@ private:
         // allocates nothing and cannot throw (an enum compare, map::find on a
         // const std::string&, scalar writes); the log lines come after it, each guarded.
         for (const auto& a : work.actions) {
-            if (a.kind != SweepWork::Action::Kind::Emit)
-                continue; // a Failed Fault edge is counted only (fault_failed_), never re-staged
+            if (a.kind != SweepWork::Action::Kind::Emit) {
+                // A Fault edge whose fault_() threw is counted (fault_failed_) AND un-marked
+                // reported, so the next pass re-stages it (the engine dedups a repeat). Same
+                // pointer-and-serial identity test as fault_action_still_current(): the key
+                // may have been re-created while the pass ran off mu_.
+                if (a.outcome == SweepWork::Action::Outcome::Failed) {
+                    auto fit = watches_.find(a.key);
+                    if (fit != watches_.end() && fit->second.get() == a.watch &&
+                        fit->second->serial == a.serial)
+                        fit->second->faulted_reported = !fit->second->faulted_now;
+                }
+                continue;
+            }
             auto it = watches_.find(a.key);
             switch (a.outcome) {
             case SweepWork::Action::Outcome::Submitted:
@@ -3650,10 +3664,10 @@ private:
     /// reached, each staged action is settled by the outcome run_off_lock() recorded
     /// on it: an Emit still Unattempted or Failed gets its resync debt back (the
     /// same restore publish_locked() makes, epoch-checked so a re-created key is
-    /// not handed a stale one), and a Fault edge still Unattempted is un-marked
-    /// reported so the next pass re-stages it (the engine dedups repeats). A
-    /// Submitted or Stale action is never touched: restoring a Submitted Emit would
-    /// deliver it twice. A Failed Fault edge is counted only, as in publish_locked().
+    /// not handed a stale one), and a Fault edge still Unattempted or recorded Failed
+    /// is un-marked reported so the next pass re-stages it (pointer and serial
+    /// checked; the engine dedups repeats). A Submitted or Stale action is never
+    /// touched: restoring a Submitted Emit would deliver it twice.
     void unwind_pass_locked(SweepWork& work) noexcept {
         for (auto& dj : work.drain_launches) {
             if (dj.w) {
@@ -3707,11 +3721,13 @@ private:
                     w.resync_retry_at = Clock::now() + doubled(admission_seed(), w.resync_attempts,
                                                                kRegAdmissionBackoffCap);
                 }
-            } else if (a.outcome == SweepWork::Action::Outcome::Unattempted &&
+            } else if ((a.outcome == SweepWork::Action::Outcome::Unattempted ||
+                        a.outcome == SweepWork::Action::Outcome::Failed) &&
                        it->second.get() == a.watch && w.serial == a.serial) {
                 // The same identity test fault_action_still_current() applies (pointer AND
-                // serial): this arm is now reachable for a throw inside run_off_lock(),
-                // which runs off mu_, so the key may have been re-created since staging.
+                // serial): this arm is reachable for a throw inside run_off_lock(), which
+                // runs off mu_, so the key may have been re-created since staging. A Failed
+                // edge (fault_() threw) is restored the same way as publish_locked() does.
                 w.faulted_reported = !w.faulted_now; // re-stage the edge next pass
             }
         }
@@ -3875,12 +3891,20 @@ private:
         drain_retry_at_ =
             Clock::now() + doubled(admission_seed(), drain_refusals_, kRegAdmissionBackoffCap);
         if ((drain_refusals_ & (drain_refusals_ - 1)) == 0) {
-            spdlog::warn("spark_registry: drain worker for '{}' {} ({} retirement(s) backlogged, "
-                         "refusal #{}) - relaunching on a backoff",
-                         ::yuzu::log_key_token(w->spark_key),
-                         why == DetachedLaunch::Rejected ? "refused by the lane cap"
-                                                          : "could not be started",
-                         lost_count_, drain_refusals_);
+            // Guarded as a whole: log_key_token() builds a std::string BEFORE spdlog's own
+            // exception handling is entered, so an allocation failure here would escape out
+            // of publish_locked()'s drain loop and skip the drain_outcomes_.clear() after it,
+            // leaving a released DrainJob for the next pass to re-walk. The park above is
+            // already complete, so losing the line loses only the diagnostic.
+            try {
+                spdlog::warn("spark_registry: drain worker for '{}' {} ({} retirement(s) "
+                             "backlogged, refusal #{}) - relaunching on a backoff",
+                             ::yuzu::log_key_token(w->spark_key),
+                             why == DetachedLaunch::Rejected ? "refused by the lane cap"
+                                                              : "could not be started",
+                             lost_count_, drain_refusals_);
+            } catch (...) {
+            }
         }
     }
 

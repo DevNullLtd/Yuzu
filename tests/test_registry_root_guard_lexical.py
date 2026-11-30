@@ -25,7 +25,16 @@ agents/core/src/spark_registry.cpp:
      moved into the drain lane, and member initialisers run in DECLARATION order: a verification
      lane declared after the drain lane would copy a moved-from pointer, so its workers would never
      be counted by the agent's F3 hard-exit decision, and nothing else would notice. W27 proves the
-     count at run time on Windows; this pin is the cross-platform second net.
+     count at run time on Windows; this pin is the cross-platform second net. Two more parts of
+     the same pin: `kRegVerifyLaneCap` is defined exactly once and to the literal `4` (W25 counts
+     against the production cap and expects four, and the lane's bound is a documented fleet-wide
+     claim), and `std::move(f3_counter)` is the first argument of exactly ONE lane initialiser,
+     `drain_lane_(`, so a move placed on the probe or verification lane (which would leave the
+     drain lane, initialised last, copying a moved-from pointer) is reported. The only other
+     `std::move(f3_counter)` the file may hold is the factory's own forward into
+     `std::make_unique<...>(`; any other occurrence is reported. The
+     in-memory mutations of the self-test are the M34 family: the declaration order, the cap
+     literal, and the place of the move.
 
 Robustness: `//` and `/* */` comments are blanked (the text of a string or character literal is
 blanked too, so a log or stage string that names an API cannot count as a call) and whitespace is
@@ -63,6 +72,9 @@ NEGATED_ARG = "!is_predefined_hkey(h_)"  # the member the reset() guard tests, a
 # Pin 7 (A0-2): the two lane declarations whose ORDER carries the F3 counter hand-off.
 VERIFY_LANE = "SparkDetachedLane verify_lane_;"
 DRAIN_LANE = "SparkDetachedLane drain_lane_;"
+VERIFY_CAP = "kRegVerifyLaneCap"
+MOVE_F3 = "std::move(f3_counter)"
+DRAIN_INIT = "drain_lane_("
 HINT = (" (this gate pins the hive pseudo-handle guards of the Registry mechanism; if the code"
         " was legitimately restructured, update tests/test_registry_root_guard_lexical.py)")
 
@@ -212,6 +224,30 @@ def problems(src):
         out.append(f"{SOURCE}: `{VERIFY_LANE}` must be declared BEFORE `{DRAIN_LANE}`: the"
                    f" constructor copies the F3 counter into the verification lane before moving"
                    f" it into the drain lane, and initialisers run in declaration order (pin 7)")
+
+    # Pin 7, the cap: defined exactly once, to the literal 4.
+    caps = re.findall(r"(?<![A-Za-z0-9_])" + VERIFY_CAP + r" = ([^;]*);", t)
+    if len(caps) != 1:
+        out.append(f"{SOURCE}: expected exactly 1 definition of {VERIFY_CAP}, found {len(caps)}"
+                   f" (pin 7)")
+    elif caps[0].strip() != "4":
+        out.append(f"{SOURCE}: {VERIFY_CAP} must be the literal 4, found `{caps[0].strip()}`"
+                   f" (pin 7)")
+
+    # Pin 7, the move: the F3 counter is moved into exactly ONE lane initialiser, the drain
+    # lane's (initialised last); the only other `std::move(f3_counter)` the file may hold is the
+    # factory's own forward into the constructor (`std::make_unique<...>(std::move(f3_counter)`).
+    lane_moves = re.findall(r"([A-Za-z0-9_]+) ?\( ?" + re.escape(MOVE_F3), t)
+    lane_moves = [n for n in lane_moves if n.endswith("_lane_")]
+    total = len(re.findall(re.escape(MOVE_F3), t))
+    forwards = len(re.findall(r"std::make_unique<[A-Za-z0-9_:]+> ?\( ?" + re.escape(MOVE_F3), t))
+    if lane_moves != ["drain_lane_"]:
+        out.append(f"{SOURCE}: `{MOVE_F3}` must be the first argument of exactly one lane"
+                   f" initialiser, `{DRAIN_INIT}...)`, found {lane_moves}: a move on another lane"
+                   f" leaves the drain lane copying a moved-from pointer (pin 7)")
+    elif total != len(lane_moves) + forwards:
+        out.append(f"{SOURCE}: `{MOVE_F3}` appears {total} times, expected the drain lane's one"
+                   f" plus the factory's {forwards} forward into make_unique (pin 7)")
     return out
 
 
@@ -262,13 +298,25 @@ struct ProbeJob {
     }
     bool confirm(HKEY k) { return ::RegOpenKeyExW(root, subkey_w.c_str(), 0, KEY_NOTIFY, &k) == 0; }
 };
+constexpr std::size_t kRegVerifyLaneCap = 4;
 class Mechanism {
+public:
+    // The drain lane takes the std::move of the counter, so it is initialised LAST.
+    Mechanism(std::shared_ptr<std::atomic<std::size_t>> f3_counter)
+        : probe_lane_(f3_counter, kProbeLaneCap),
+          verify_lane_(f3_counter, kRegVerifyLaneCap),
+          drain_lane_(std::move(f3_counter), kDrainLaneCap) {}
+private:
     // The three lanes, in the order the real file declares them (pin 7).
     SparkDetachedLane probe_lane_;
     /// Periodic path verifications only. DECLARED BEFORE drain_lane_.
     SparkDetachedLane verify_lane_;
     SparkDetachedLane drain_lane_;
 };
+std::unique_ptr<ISparkMechanism> make_registry_mechanism(
+    std::shared_ptr<std::atomic<std::size_t>> f3_counter, std::chrono::milliseconds pv) {
+    return std::make_unique<Mechanism>(std::move(f3_counter), pv);
+}
 '''
 
 
@@ -347,6 +395,42 @@ class RegistryRootGuardPin(unittest.TestCase):
                 mutate(GOOD, DRAIN_LANE, DRAIN_LANE + "\n    " + DRAIN_LANE),
             "the verify lane declaration only in a comment":
                 mutate(GOOD, VERIFY_LANE, "// " + VERIFY_LANE),
+            # Pin 7 (A0-2), the cap literal and the place of the F3 move (M34 family).
+            "verify cap changed to 8":
+                mutate(GOOD, "kRegVerifyLaneCap = 4;", "kRegVerifyLaneCap = 8;"),
+            "verify cap computed instead of a literal":
+                mutate(GOOD, "kRegVerifyLaneCap = 4;", "kRegVerifyLaneCap = 2 + 2;"),
+            "verify cap with a suffix":
+                mutate(GOOD, "kRegVerifyLaneCap = 4;", "kRegVerifyLaneCap = 4U;"),
+            "verify cap definition removed":
+                mutate(GOOD, "constexpr std::size_t kRegVerifyLaneCap = 4;\n", ""),
+            "verify cap defined twice":
+                mutate(GOOD, "constexpr std::size_t kRegVerifyLaneCap = 4;",
+                       "constexpr std::size_t kRegVerifyLaneCap = 4;\n"
+                       "constexpr std::size_t kRegVerifyLaneCap = 4;"),
+            "verify cap defined only in a comment":
+                mutate(GOOD, "constexpr std::size_t kRegVerifyLaneCap = 4;",
+                       "// constexpr std::size_t kRegVerifyLaneCap = 4;"),
+            "the move on the probe lane, the drain lane copying":
+                mutate(mutate(GOOD, "probe_lane_(f3_counter,", "probe_lane_(std::move(f3_counter),"),
+                       "drain_lane_(std::move(f3_counter),", "drain_lane_(f3_counter,"),
+            "the move on the verify lane, the drain lane copying":
+                mutate(mutate(GOOD, "verify_lane_(f3_counter,", "verify_lane_(std::move(f3_counter),"),
+                       "drain_lane_(std::move(f3_counter),", "drain_lane_(f3_counter,"),
+            "a second move on the probe lane":
+                mutate(GOOD, "probe_lane_(f3_counter,", "probe_lane_(std::move(f3_counter),"),
+            "the drain lane no longer takes the move":
+                mutate(GOOD, "drain_lane_(std::move(f3_counter),", "drain_lane_(f3_counter,"),
+            "the move only in a comment":
+                mutate(GOOD, "drain_lane_(std::move(f3_counter),",
+                       "drain_lane_(f3_counter /* std::move(f3_counter) */,"),
+            "the drain initialiser removed":
+                mutate(GOOD, "drain_lane_(std::move(f3_counter), kDrainLaneCap)", "dummy_(1)"),
+            "a stray move of the counter in the constructor body":
+                mutate(GOOD, "kDrainLaneCap) {}", "kDrainLaneCap) { auto k = std::move(f3_counter); }"),
+            "a stray move of the counter outside the factory":
+                GOOD + "\nvoid other(std::shared_ptr<std::atomic<std::size_t>> f3_counter)"
+                       " { keep(std::move(f3_counter)); }\n",
         }
         for name, mutated in cases.items():
             with self.subTest(mutation=name):
@@ -368,6 +452,12 @@ class RegistryRootGuardPin(unittest.TestCase):
                 swap(src, VERIFY_LANE, DRAIN_LANE),
             "verify lane declaration removed": mutate(src, VERIFY_LANE, ""),
             "verify lane declared twice": mutate(src, VERIFY_LANE, VERIFY_LANE + " " + VERIFY_LANE),
+            "verify cap changed to 8": mutate(src, "kRegVerifyLaneCap = 4;", "kRegVerifyLaneCap = 8;"),
+            "the move on the probe lane, the drain lane copying":
+                mutate(mutate(src, "probe_lane_(f3_counter,", "probe_lane_(std::move(f3_counter),"),
+                       "drain_lane_(std::move(f3_counter),", "drain_lane_(f3_counter,"),
+            "a second move on the verify lane":
+                mutate(src, "verify_lane_(f3_counter,", "verify_lane_(std::move(f3_counter),"),
         }
         for name, mutated in cases.items():
             with self.subTest(mutation=name):
