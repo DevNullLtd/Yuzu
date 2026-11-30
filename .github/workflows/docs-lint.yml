@@ -519,6 +519,13 @@ jobs:
           YUZU_REQUIRE_PWSH_TEST: '1'
         run: python3 -I tests/test_release_agent_only.py
 
+      # docker/metadata-action latest flavor (#9074): every metadata-action step
+      # in every workflow sets `flavor: latest=false`, so the explicit raw rule
+      # stays the one source of :latest (v0.16.0 run 46326352497 failed on a
+      # duplicate). Mutation-tests itself. Stdlib only.
+      - name: Metadata-action latest flavor lint
+        run: python3 -I tests/test_metadata_action_flavor.py
+
       # Agent-bundle release verification (#7529): build-agent-bundle.sh
       # verifies SHA256SUMS' cosign signature (exact identity per signing era)
       # before use and matches each file to its own line. Offline: stub gh and

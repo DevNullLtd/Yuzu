@@ -3831,6 +3831,16 @@ test('agent-only release lint',
   timeout: 30,
 )
 
+# docker/metadata-action latest flavor (#9074): every metadata-action step in
+# every workflow sets `flavor: latest=false`, so the explicit raw rule stays
+# the one source of :latest. Lints source text with a mutation self-test.
+test('metadata-action latest flavor lint',
+  _python3_test,
+  args: [files('test_metadata_action_flavor.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
 # Agent-bundle release verification (#7529): build-agent-bundle.sh must verify
 # SHA256SUMS' cosign signature (exact identity per signing era) before use and
 # match each file to its OWN line. Runs `--verify-only` against stub gh/cosign,
