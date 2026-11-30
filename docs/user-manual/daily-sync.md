@@ -432,7 +432,7 @@ device normally holds them by its second collection (see the limit below).
 - **The limit.** The hold covers the window only when one heartbeat reaches a healthy server
   between the first acknowledgement and the second collection. A server that is unreachable for
   that whole span can let the second collection run before the settings arrive. Delivering the
-  switches at registration is a protocol change that is not built.
+  switches at registration is a protocol change that is not built (#9054).
 
 ### Status-only tokens and what they mean
 
@@ -452,8 +452,9 @@ its own, built from these words, in this order:
 | `cut=rows` | The section was cut at 20,000 rows. A partial marker |
 | `cut=bytes` | The section was cut to fit the report's byte budget. A partial marker |
 
-The kinds are `java`, `python`, `node` and `native`. Tokens are comma-joined, in kind order, then
-`lim=1`, then `cut=`.
+The kinds are `java`, `python`, `node` and `native`. Tokens are comma-joined: the kind markers in
+kind order, then `lim=1`, then a `<kind>=part` added for a kind two of whose rows shared a path (when
+that kind is not already marked), then `cut=`. Match a token by its words, not by its position.
 
 ### Which devices have incomplete coverage
 

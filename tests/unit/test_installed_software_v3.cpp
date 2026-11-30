@@ -1721,9 +1721,11 @@ std::vector<SwComponent> sample_comp_rows(const char* sample) {
 TEST_CASE("plan_component_section: the committed plugin samples plan whole, every row kept",
           "[v3][components][planner][sample]") {
     // A repeated (kind, path) is dropped, counted, and marks its kind partial. The macOS capture
-    // repeats twenty pairs, all native: the file holds two captures, and the pairs differ in
-    // their mtime by one second. A single sweep visits each file once, so a device's own rows do
-    // not repeat a path; the planner keeps the first sorted row and counts the rest.
+    // repeats twenty pairs, all native and all in one bundle, inside its native section. The rows
+    // differ only in mtime, by one second, because the capture's redaction writes every
+    // application-bundle library path as one template whatever folder of the bundle held the file;
+    // the sweep section holds each path once. The planner keeps the first sorted row, counts the
+    // rest and marks the kind partial.
     // No sample row holds a `!`: the nested form is pinned by the literal vectors above.
     const std::tuple<const char*, std::size_t, const char*> samples[] = {
         {"linux.txt", 0, ""}, {"macos.txt", 20, "native=part"}, {"windows.txt", 0, ""}};

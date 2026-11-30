@@ -538,7 +538,7 @@ struct CollectorTuning {
 /// `not_collected`, `awaiting_settings`, cached like any answer for kPassCooldown, so the
 /// components arrive at the device's SECOND cycle. LIMIT: that covers the window only when one
 /// heartbeat reaches a healthy server between the first acknowledgement and the second cycle; the
-/// root fix (the switches delivered at registration) is a protocol change, deferred. The
+/// root fix (the switches delivered at registration) is a protocol change, #9054. The
 /// plugin-wide switch and an all-kinds-off state come before the hold.
 YUZU_EXPORT SyncSource make_installed_software_source(
     SyncPluginMap plugins, SyncScheduler::KvGetFn kv_get, SyncScheduler::KvSetFn kv_set,

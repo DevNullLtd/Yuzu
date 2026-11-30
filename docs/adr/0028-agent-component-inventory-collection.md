@@ -1772,7 +1772,7 @@ the facet `not_collected` with the token `awaiting_settings`, so a device never 
 switched off fleet-wide before its settings arrive; its components arrive at its second collection. A
 restarted agent whose acknowledged sets are stored is not held. The hold relies on one heartbeat
 reaching a healthy server before the second collection; delivering the switches at registration is a
-protocol change, not built.
+protocol change, not built (#9054).
 
 **Bounds, per collection cycle, as shipped.**
 
