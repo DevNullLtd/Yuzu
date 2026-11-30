@@ -4378,7 +4378,7 @@ std::string without_run_counts(std::string data) {
 // reasoning holds only against the PRIMARY; the pool DSN points at the primary
 // (ADR-0007), so this is safe as wired — a future standby-read routing would
 // need it re-argued per connection.
-std::expected<int, std::string> ExecutionTracker::publish_unconfirmed_commits(PGconn* conn) {
+std::expected<int, std::string> ExecutionTracker::publish_unconfirmed_commits() {
     std::vector<std::string> xids;
     {
         std::lock_guard lock(unconfirmed_mu_);
@@ -4387,41 +4387,6 @@ std::expected<int, std::string> ExecutionTracker::publish_unconfirmed_commits(PG
     if (xids.empty())
         return 0;
     std::vector<std::string_view> views(xids.begin(), xids.end());
-    // Only SETTLED xids come back (below xmin: committed or rolled back); a rolled-back one
-    // joins no row. The per-pass limit is applied AFTER that filter, over every remembered
-    // xid, so one that cannot settle yet (e.g. above a promoted primary's counter) never holds
-    // back the others. The origin filter keeps a reused xid on another history to our own rows.
-    //
-    // WHAT IS SENT, AND WHY NOT EVERYTHING. This publish is LATE: newer events of the same run
-    // may already be on the bus, and a subscriber applies what arrives last. So:
-    //   - the run's `execution-completed` event is sent, WITHOUT its run counts: a finished
-    //     run's status does not change, but a device answer after the finish can move the
-    //     counts, and a count sent now could arrive after a newer one. The terminal-flagged
-    //     `execution-progress` of the same commit carries the counts, so it is not sent.
-    //   - a DEVICE'S OWN FINAL RESULT ("agent-transition") is sent only while the database
-    //     still stores it (see late_result_is_current) and the run is unfinished. After a
-    //     finish it is skipped: a non-terminal publish would recreate a collected bus channel
-    //     that nothing collects. A made-up delivery failure is never sent late.
-    //   - progress and 'running' updates are not re-sent.
-    // The device-result check is a read made before the publish. A stored device result is
-    // never replaced, but the run can finish in between. The row filters stay in ON: a settled
-    // xid with no matching row must still come back, or it is never forgotten.
-    pg::PgResult res = pg::exec_params(
-        conn,
-        "WITH settled AS (SELECT u.x FROM unnest($1::text[]::xid8[]) AS u(x) "
-        "  WHERE u.x < pg_snapshot_xmin(pg_current_snapshot()) ORDER BY u.x LIMIT $3::int) "
-        "SELECT s.x::text, e.execution_id, e.event_type, e.data, e.is_terminal, "
-        "  r.status IN ('succeeded','completed','cancelled') "
-        "FROM settled s LEFT JOIN execution_tracker.event_outbox e "
-        "  ON e.w_xid = s.x AND e.origin_replica = $2 "
-        "  AND (e.is_terminal OR e.event_type = 'agent-transition') "
-        "LEFT JOIN execution_tracker.executions r ON r.id = e.execution_id "
-        "ORDER BY s.x, e.event_id",
-        std::vector<std::string>{pg::to_text_array(views), replica_id_,
-                                 std::to_string(kUnconfirmedXidsPerPass)});
-    if (res.status() != PGRES_TUPLES_OK)
-        return std::unexpected(std::string("event_outbox unconfirmed commits: ") +
-                               PQerrorMessage(conn));
     // Everything is read before anything is published, so a failed read leaves the whole late
     // publish to be retried on the next pass.
     struct LateEvent {
@@ -4432,27 +4397,72 @@ std::expected<int, std::string> ExecutionTracker::publish_unconfirmed_commits(PG
     };
     std::vector<LateEvent> late;
     std::unordered_set<std::string> settled;
-    for (int i = 0; i < PQntuples(res.get()); ++i) {
-        settled.insert(col_str(res.get(), i, 0));
-        if (PQgetisnull(res.get(), i, 1))
-            continue;
-        LateEvent ev{col_str(res.get(), i, 1), col_str(res.get(), i, 2),
-                     col_str(res.get(), i, 3), std::string_view(col(res.get(), i, 4)) == "t"};
-        const bool has_run = !PQgetisnull(res.get(), i, 5);
-        if (ev.terminal) {
-            if (ev.type != "execution-completed")
+    // The reads use their own lease, returned before anything is published.
+    {
+        auto lease = pool_.try_acquire_for(kReadTimeout);
+        if (!lease)
+            return std::unexpected(
+                std::string("event_outbox unconfirmed commits: pool acquire timeout — ") +
+                pool_.last_error());
+        PGconn* conn = lease.get();
+
+        // Only SETTLED xids come back (below xmin: committed or rolled back); a rolled-back one
+        // joins no row. The per-pass limit is applied AFTER that filter, over every remembered
+        // xid, so one that cannot settle yet (e.g. above a promoted primary's counter) never holds
+        // back the others. The origin filter keeps a reused xid on another history to our own rows.
+        //
+        // WHAT IS SENT, AND WHY NOT EVERYTHING. This publish is LATE: newer events of the same run
+        // may already be on the bus, and a subscriber applies what arrives last. So:
+        //   - the run's `execution-completed` event is sent, WITHOUT its run counts: a finished
+        //     run's status does not change, but a device answer after the finish can move the
+        //     counts, and a count sent now could arrive after a newer one. The terminal-flagged
+        //     `execution-progress` of the same commit carries the counts, so it is not sent.
+        //   - a DEVICE'S OWN FINAL RESULT ("agent-transition") is sent only while the database
+        //     still stores it (see late_result_is_current) and the run is unfinished. After a
+        //     finish it is skipped: a non-terminal publish would recreate a collected bus channel
+        //     that nothing collects. A made-up delivery failure is never sent late.
+        //   - progress and 'running' updates are not re-sent.
+        // The device-result check is a read made before the publish. A stored device result is
+        // never replaced, but the run can finish in between. The row filters stay in ON: a settled
+        // xid with no matching row must still come back, or it is never forgotten.
+        pg::PgResult res = pg::exec_params(
+            conn,
+            "WITH settled AS (SELECT u.x FROM unnest($1::text[]::xid8[]) AS u(x) "
+            "  WHERE u.x < pg_snapshot_xmin(pg_current_snapshot()) ORDER BY u.x LIMIT $3::int) "
+            "SELECT s.x::text, e.execution_id, e.event_type, e.data, e.is_terminal, "
+            "  r.status IN ('succeeded','completed','cancelled') "
+            "FROM settled s LEFT JOIN execution_tracker.event_outbox e "
+            "  ON e.w_xid = s.x AND e.origin_replica = $2 "
+            "  AND (e.is_terminal OR e.event_type = 'agent-transition') "
+            "LEFT JOIN execution_tracker.executions r ON r.id = e.execution_id "
+            "ORDER BY s.x, e.event_id",
+            std::vector<std::string>{pg::to_text_array(views), replica_id_,
+                                     std::to_string(kUnconfirmedXidsPerPass)});
+        if (res.status() != PGRES_TUPLES_OK)
+            return std::unexpected(std::string("event_outbox unconfirmed commits: ") +
+                                   PQerrorMessage(conn));
+        for (int i = 0; i < PQntuples(res.get()); ++i) {
+            settled.insert(col_str(res.get(), i, 0));
+            if (PQgetisnull(res.get(), i, 1))
                 continue;
-            ev.data = without_run_counts(std::move(ev.data));
-        } else {
-            if (!has_run || std::string_view(col(res.get(), i, 5)) == "t")
-                continue;
-            auto current = late_result_is_current(conn, ev.execution_id, ev.data);
-            if (!current)
-                return std::unexpected(current.error());
-            if (!*current)
-                continue;
+            LateEvent ev{col_str(res.get(), i, 1), col_str(res.get(), i, 2),
+                         col_str(res.get(), i, 3), std::string_view(col(res.get(), i, 4)) == "t"};
+            const bool has_run = !PQgetisnull(res.get(), i, 5);
+            if (ev.terminal) {
+                if (ev.type != "execution-completed")
+                    continue;
+                ev.data = without_run_counts(std::move(ev.data));
+            } else {
+                if (!has_run || std::string_view(col(res.get(), i, 5)) == "t")
+                    continue;
+                auto current = late_result_is_current(conn, ev.execution_id, ev.data);
+                if (!current)
+                    return std::unexpected(current.error());
+                if (!*current)
+                    continue;
+            }
+            late.push_back(std::move(ev));
         }
-        late.push_back(std::move(ev));
     }
     int published = 0;
     for (const auto& ev : late) {
@@ -4482,6 +4492,14 @@ std::expected<int, std::string> ExecutionTracker::poll_event_outbox_once() {
     if (!open_ || !event_bus_)
         return 0; // nothing to drain into
 
+    // The late publish runs first, before this pass takes its own lease, and not on a pass
+    // that only sets the cursor. If it fails it must not hold back the window read below: the
+    // ids stay remembered for the next pass, and the failure is returned once the window has
+    // been delivered.
+    std::expected<int, std::string> recovered{0};
+    if (poll_initialized_)
+        recovered = publish_unconfirmed_commits();
+
     auto lease = pool_.try_acquire_for(kReadTimeout);
     if (!lease)
         return std::unexpected(std::string("event_outbox poll: pool acquire timeout — ") +
@@ -4500,10 +4518,6 @@ std::expected<int, std::string> ExecutionTracker::poll_event_outbox_once() {
         poll_initialized_ = true;
         return 0;
     }
-
-    // A failed late publish must not hold back the window read below: the ids stay remembered
-    // for the next pass, and the failure is returned once the window has been delivered.
-    const auto recovered = publish_unconfirmed_commits(conn);
 
     // s LEFT JOIN outbox: the settle-horizon xmin (s.x) always comes back — even when the
     // window matches no cross-replica rows — so the horizon can advance to the SAME xmin the

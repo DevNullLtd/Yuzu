@@ -3347,6 +3347,30 @@ TEST_CASE("ExecutionTracker: #3844 a cancel whose commit was reported failed is 
     CHECK(bus.snapshot(*id).size() == 1);
 }
 
+TEST_CASE("ExecutionTracker: #3844 the late send publishes with no pool connection held",
+          "[pg][execution_tracker][outbox]") {
+    yuzu::test::ExecutionTrackerPg tracker_bundle;
+    ExecutionTracker& tracker = *tracker_bundle;
+    ExecutionEventBus bus;
+    tracker.set_event_bus(&bus);
+
+    auto id = tracker.create_execution(make_execution());
+    REQUIRE(id.has_value());
+    tracker.report_commits_as_failed_for_test(1);
+    CHECK(tracker.mark_cancelled_checked(*id, "admin") ==
+          ExecutionTracker::MarkCancelledOutcome::kFailed);
+
+    std::vector<std::size_t> in_use;
+    bus.subscribe(*id,
+                  [&](const ExecutionEvent&) { in_use.push_back(tracker_bundle.pool().in_use()); });
+    wait_until_settled(tracker_bundle.pool(), *id);
+    auto got = tracker.poll_event_outbox_once();
+    REQUIRE(got.has_value());
+    CHECK(*got == 1);
+    REQUIRE(in_use.size() == 1);
+    CHECK(in_use[0] == 0);
+}
+
 TEST_CASE("ExecutionTracker: #3844 an in-progress update whose commits were reported "
           "failed is not published late over a newer one",
           "[pg][execution_tracker][outbox]") {
