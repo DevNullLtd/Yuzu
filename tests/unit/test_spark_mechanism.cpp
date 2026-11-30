@@ -18205,6 +18205,506 @@ TEST_CASE("File spark (real mechanism): a saturated verification lane serves wat
 //    and a replace loop faster than the verify interval: documented in the flip gate as
 //    residuals and Gate 5 scenarios.
 
+// ── #7877 F2: the parent-directory watch (the "sentinel"), Windows ───────────
+//
+// Every case here is tagged [f2sentinel] and NOT [7877]: these cases have a shard of their own
+// (agent shard E). Unless a case says otherwise the mechanism is built with the periodic
+// identity check OFF (factory interval 0), so nothing but the parent watch can explain what it
+// observes. Trees are nested one private level (the isolation rule at ScratchDir).
+namespace {
+
+FileMechanismDebugCounters f2_counters(ISparkMechanism& mech) {
+    const auto d = file_debug_counters_for_test(mech);
+    REQUIRE(d.has_value());
+    return *d;
+}
+
+std::uint64_t f2_unarmed(ISparkMechanism& mech, file_sentinel::UnarmedReason r) {
+    return f2_counters(mech).sentinel_unarmed[static_cast<std::size_t>(r)];
+}
+
+/// base/p/watched/file.txt under a private root, plus a sibling directory beside `watched`.
+/// `p` is the parent the sentinel watches; `base` exists so a test can rename an ANCESTOR of
+/// every directory the mechanism could hold (a leaked handle on `p` or `watched` refuses that).
+struct F2Tree {
+    std::filesystem::path root, base, p, watched, file;
+    explicit F2Tree(const char* tag) {
+        try {
+            root = yuzu::test::unique_temp_path(std::string("yuzu_test_f2_") + tag + "_");
+            base = root / "base";
+            p = base / "p";
+            watched = p / "watched";
+            file = watched / "file.txt";
+            std::filesystem::create_directories(watched);
+            std::ofstream(file) << "seed";
+        } catch (...) {
+            std::error_code ec;
+            std::filesystem::remove_all(root, ec);
+            throw;
+        }
+    }
+    ~F2Tree() {
+        std::error_code ec;
+        std::filesystem::remove_all(root, ec);
+    }
+    F2Tree(const F2Tree&) = delete;
+    F2Tree& operator=(const F2Tree&) = delete;
+};
+
+/// Short grace, sweep and retry values, the periodic check left as the factory built it, and
+/// the sentinel floor shortened to 300 ms.
+FileMechanismTestControls f2_controls() {
+    auto ctl = identity_controls(0ms);
+    ctl.sentinel_floor = 300ms;
+    return ctl;
+}
+
+} // namespace
+
+TEST_CASE("File spark (real mechanism): an established watch arms one parent-directory watch "
+          "(#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    F2Tree tree("arm");
+    Collector got;
+    SparkEngine engine;
+    auto mech = make_file_mechanism(nullptr, 0ms);
+    ISparkMechanism* raw = mech.get();
+    REQUIRE(engine.register_mechanism(SparkType::File, std::move(mech)).has_value());
+    REQUIRE(set_file_test_controls_for_test(*raw, f2_controls()));
+    auto c = engine.register_consumer("c", got.handler());
+    REQUIRE(c.has_value());
+    const auto spec = file_spec(tree.file.string());
+    auto sub = engine.arm(*c, spec);
+    REQUIRE(sub.has_value());
+    engine.start();
+    REQUIRE(eventually(
+        [&] { return deaf_coverage(engine, *sub) == SparkCoverage::Notification; }, kDeafBound));
+
+    const auto d = f2_counters(*raw);
+    CHECK(d.live_sentinels == 1);
+    CHECK(d.sentinel_armed == 1);
+    CHECK(d.sentinel_members == 1);
+    CHECK(d.sentinel_unarmed_now_target == 0);
+    CHECK(d.sentinel_refcount_mismatch == 0);
+    CHECK(d.sentinel_stray_completion == 0);
+    // Arming is not a failure and not a coverage change.
+    CHECK(d.pass_failed == 0);
+    CHECK_FALSE(raw->stats().inert);
+    CHECK(engine.stats().armed_faulted == 0);
+    // The watch itself still works.
+    expect_fire_after_repair(*raw, engine, got, *sub, spec, tree.file);
+
+    engine.disarm(*sub);
+    // The last member left: the slot is retired and its cancelled read drains.
+    CHECK(eventually(
+        [&] {
+            const auto x = f2_counters(*raw);
+            return x.live_sentinels == 0 && x.sentinel_retiring == 0;
+        },
+        kDeafBound));
+    CHECK(f2_counters(*raw).sentinel_refcount_mismatch == 0);
+    engine.stop();
+}
+
+TEST_CASE("File spark (real mechanism): the parent watch reads directory-name records and "
+          "matches only those that name a member (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    F2Tree tree("records");
+    Collector got;
+    SparkEngine engine;
+    auto mech = make_file_mechanism(nullptr, 0ms);
+    ISparkMechanism* raw = mech.get();
+    REQUIRE(engine.register_mechanism(SparkType::File, std::move(mech)).has_value());
+    REQUIRE(set_file_test_controls_for_test(*raw, f2_controls()));
+    auto c = engine.register_consumer("c", got.handler());
+    REQUIRE(c.has_value());
+    const auto spec = file_spec(tree.file.string());
+    auto sub = engine.arm(*c, spec);
+    REQUIRE(sub.has_value());
+    engine.start();
+    REQUIRE(eventually(
+        [&] { return deaf_coverage(engine, *sub) == SparkCoverage::Notification; }, kDeafBound));
+    REQUIRE(f2_counters(*raw).live_sentinels == 1);
+
+    // Unrelated children of the parent: created, renamed, deleted. A FILE change in the
+    // parent is not a directory-name record and must not be read at all.
+    const auto base0 = f2_counters(*raw);
+    std::error_code ec;
+    for (int i = 0; i < 50; ++i) {
+        const auto a = tree.p / ("sibling_" + std::to_string(i));
+        const auto b = tree.p / ("sibling_moved_" + std::to_string(i));
+        std::filesystem::create_directory(a, ec);
+        REQUIRE_FALSE(ec);
+        std::filesystem::rename(a, b, ec);
+        REQUIRE_FALSE(ec);
+        std::filesystem::remove(b, ec);
+        REQUIRE_FALSE(ec);
+    }
+    { std::ofstream(tree.p / "a_file_in_the_parent.txt") << "x"; }
+    // Not vacuous: records really arrived.
+    REQUIRE(eventually(
+        [&] { return f2_counters(*raw).sentinel_records >= base0.sentinel_records + 50; },
+        kDeafBound));
+    {
+        const auto d = f2_counters(*raw);
+        // Mutation M9: every record matched -> unrelated churn in the parent names the member.
+        CHECK(d.sentinel_records_matched == base0.sentinel_records_matched);
+        CHECK(d.sentinel_stray_completion == 0);
+        CHECK(d.live_sentinels == 1); // every read was reissued
+        CHECK(d.pass_failed == 0);
+    }
+
+    // The member's own name: a rename away and back is four records naming it (old and new
+    // name of each leg; the two legs that carry the other name do not match by name).
+    const auto renamed = tree.p / "watched_away";
+    const auto base1 = f2_counters(*raw);
+    std::filesystem::rename(tree.watched, renamed, ec);
+    REQUIRE_FALSE(ec);
+    std::filesystem::rename(renamed, tree.watched, ec);
+    REQUIRE_FALSE(ec);
+    CHECK(eventually(
+        [&] {
+            return f2_counters(*raw).sentinel_records_matched >= base1.sentinel_records_matched + 2;
+        },
+        kDeafBound));
+    // A differently-cased spelling of the member's name still matches (the fold).
+    const auto base2 = f2_counters(*raw);
+    std::filesystem::rename(tree.watched, tree.p / "WATCHED", ec);
+    REQUIRE_FALSE(ec);
+    CHECK(eventually(
+        [&] {
+            return f2_counters(*raw).sentinel_records_matched >= base2.sentinel_records_matched + 2;
+        },
+        kDeafBound));
+    engine.disarm(*sub);
+    engine.stop();
+}
+
+TEST_CASE("File spark (real mechanism): watches under one parent share one parent watch, "
+          "refcounted (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    F2Tree tree("dedupe");
+    const auto second = tree.p / "second";
+    const auto second_file = second / "file.txt";
+    std::filesystem::create_directories(second);
+    { std::ofstream(second_file) << "seed"; }
+    Collector got;
+    SparkEngine engine;
+    auto mech = make_file_mechanism(nullptr, 0ms);
+    ISparkMechanism* raw = mech.get();
+    REQUIRE(engine.register_mechanism(SparkType::File, std::move(mech)).has_value());
+    REQUIRE(set_file_test_controls_for_test(*raw, f2_controls()));
+    auto c = engine.register_consumer("c", got.handler());
+    REQUIRE(c.has_value());
+    const auto spec_a = file_spec(tree.file.string());
+    const auto spec_b = file_spec(second_file.string());
+    auto sub_a = engine.arm(*c, spec_a);
+    auto sub_b = engine.arm(*c, spec_b);
+    REQUIRE(sub_a.has_value());
+    REQUIRE(sub_b.has_value());
+    engine.start();
+    REQUIRE(eventually(
+        [&] {
+            return deaf_coverage(engine, *sub_a) == SparkCoverage::Notification &&
+                   deaf_coverage(engine, *sub_b) == SparkCoverage::Notification;
+        },
+        kDeafBound));
+    {
+        const auto d = f2_counters(*raw);
+        CHECK(d.live_sentinels == 1); // ONE slot for the shared parent
+        CHECK(d.sentinel_armed == 1);
+        CHECK(d.sentinel_members == 2);
+        CHECK(d.sentinel_refcount_mismatch == 0);
+    }
+    // One member leaves: the slot stays for the other. Mutation M16: the slot retired at the
+    // first detach -> live_sentinels drops to 0 here.
+    engine.disarm(*sub_a);
+    REQUIRE(eventually([&] { return f2_counters(*raw).sentinel_members == 1; }, kDeafBound));
+    {
+        const auto d = f2_counters(*raw);
+        CHECK(d.live_sentinels == 1);
+        CHECK(d.sentinel_retiring == 0);
+        CHECK(d.sentinel_refcount_mismatch == 0);
+    }
+    // The survivor's slot still reads: a record naming it is matched.
+    const auto base = f2_counters(*raw);
+    std::error_code ec;
+    std::filesystem::rename(second, tree.p / "second_away", ec);
+    REQUIRE_FALSE(ec);
+    std::filesystem::rename(tree.p / "second_away", second, ec);
+    REQUIRE_FALSE(ec);
+    CHECK(eventually(
+        [&] {
+            return f2_counters(*raw).sentinel_records_matched >= base.sentinel_records_matched + 2;
+        },
+        kDeafBound));
+    // Both gone: the slot is retired and drains. Mutation M17: the refcount never decremented
+    // -> live_sentinels never returns to 0.
+    engine.disarm(*sub_b);
+    CHECK(eventually(
+        [&] {
+            const auto x = f2_counters(*raw);
+            return x.live_sentinels == 0 && x.sentinel_retiring == 0 && x.sentinel_members == 0;
+        },
+        kDeafBound));
+    engine.stop();
+}
+
+TEST_CASE("File spark (real mechanism): a parent that cannot be opened leaves the watch working "
+          "and unarmed, with a reason (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    F2Tree tree("denied");
+    Collector got;
+    SparkEngine engine;
+    auto mech = make_file_mechanism(nullptr, 0ms);
+    ISparkMechanism* raw = mech.get();
+    REQUIRE(engine.register_mechanism(SparkType::File, std::move(mech)).has_value());
+    auto opens = std::make_shared<std::atomic<int>>(0);
+    auto ctl = f2_controls();
+    ctl.sentinel_open_hook = [opens](std::wstring_view) -> unsigned long {
+        opens->fetch_add(1, std::memory_order_relaxed);
+        return 5; // ERROR_ACCESS_DENIED
+    };
+    REQUIRE(set_file_test_controls_for_test(*raw, std::move(ctl)));
+    auto c = engine.register_consumer("c", got.handler());
+    REQUIRE(c.has_value());
+    const auto spec = file_spec(tree.file.string());
+    auto sub = engine.arm(*c, spec);
+    REQUIRE(sub.has_value());
+    engine.start();
+    // The watch commits and reports Notification: a sentinel failure is not a coverage change.
+    REQUIRE(eventually(
+        [&] { return deaf_coverage(engine, *sub) == SparkCoverage::Notification; }, kDeafBound));
+    CHECK(opens->load() >= 1); // the hook really stood in for the parent open
+    {
+        const auto d = f2_counters(*raw);
+        CHECK(d.live_sentinels == 0);
+        CHECK(d.sentinel_armed == 0);
+        CHECK(d.sentinel_unarmed_now_target == 1);
+        CHECK(d.sentinel_unarmed[static_cast<std::size_t>(file_sentinel::UnarmedReason::Denied)] == 1);
+        CHECK(d.sentinel_refcount_mismatch == 0);
+        CHECK(d.pass_failed == 0);
+    }
+    CHECK_FALSE(raw->stats().inert);
+    CHECK_FALSE(raw->stats().boot_inert);
+    CHECK(engine.stats().armed_faulted == 0);
+    expect_fire_after_repair(*raw, engine, got, *sub, spec, tree.file);
+    engine.disarm(*sub);
+    engine.stop();
+}
+
+TEST_CASE("File spark (real mechanism): a watched volume root has no parent to watch, and that "
+          "is not a failure (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    // A file directly in a volume root: the watched directory IS the root. The file is never
+    // created (nothing is written to the root); the root itself exists, so the watch commits.
+    const auto root = std::filesystem::temp_directory_path().root_path();
+    const auto file = root / ("yuzu_test_f2_root_" +
+                              std::to_string(yuzu::test::process_random_salt()) + ".txt");
+    Collector got;
+    SparkEngine engine;
+    auto mech = make_file_mechanism(nullptr, 0ms);
+    ISparkMechanism* raw = mech.get();
+    REQUIRE(engine.register_mechanism(SparkType::File, std::move(mech)).has_value());
+    REQUIRE(set_file_test_controls_for_test(*raw, f2_controls()));
+    auto c = engine.register_consumer("c", got.handler());
+    REQUIRE(c.has_value());
+    auto sub = engine.arm(*c, file_spec(file.string()));
+    REQUIRE(sub.has_value());
+    engine.start();
+    REQUIRE(eventually(
+        [&] { return deaf_coverage(engine, *sub) == SparkCoverage::Notification; }, kDeafBound));
+    const auto d = f2_counters(*raw);
+    CHECK(d.live_sentinels == 0);
+    CHECK(d.sentinel_unarmed[static_cast<std::size_t>(file_sentinel::UnarmedReason::Root)] == 1);
+    CHECK(d.sentinel_rearm_failed == 0);
+    CHECK(d.sentinel_completion_failed == 0);
+    CHECK(d.pass_failed == 0);
+    CHECK(engine.stats().armed_faulted == 0);
+    engine.disarm(*sub);
+    engine.stop();
+}
+
+TEST_CASE("File spark (real mechanism): stop() with parent-watch reads outstanding cancels and "
+          "reaps them before anything is freed (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    F2Tree tree("stop");
+    const auto second = tree.base / "p2" / "watched";
+    std::filesystem::create_directories(second);
+    { std::ofstream(second / "file.txt") << "seed"; }
+    auto f3 = std::make_shared<std::atomic<std::size_t>>(0);
+    Collector got;
+    std::uint64_t freed_before = 0;
+    std::uint64_t quarantined_before = 0;
+    {
+        SparkEngine engine;
+        auto mech = make_file_mechanism(f3, 0ms);
+        ISparkMechanism* raw = mech.get();
+        REQUIRE(engine.register_mechanism(SparkType::File, std::move(mech)).has_value());
+        REQUIRE(set_file_test_controls_for_test(*raw, f2_controls()));
+        auto c = engine.register_consumer("c", got.handler());
+        REQUIRE(c.has_value());
+        auto sub_a = engine.arm(*c, file_spec(tree.file.string()));
+        auto sub_b = engine.arm(*c, file_spec((second / "file.txt").string()));
+        REQUIRE(sub_a.has_value());
+        REQUIRE(sub_b.has_value());
+        engine.start();
+        REQUIRE(eventually(
+            [&] {
+                return deaf_coverage(engine, *sub_a) == SparkCoverage::Notification &&
+                       deaf_coverage(engine, *sub_b) == SparkCoverage::Notification;
+            },
+            kDeafBound));
+        // Two distinct parents: two slots, each with a read outstanding. Also retire one slot
+        // (disarm a watch) right before the stop, so a RETIRING slot is in the drain too.
+        REQUIRE(f2_counters(*raw).live_sentinels == 2);
+        freed_before = f2_counters(*raw).sentinel_freed_with_read_outstanding;
+        quarantined_before = raw->stats().quarantined_total;
+        engine.disarm(*sub_b);
+        engine.stop(); // the watches of sub_a are still armed: stop() owns the drain
+        // The real oracle. Mutation M27: stop() does not cancel, or does not reap, the sentinel
+        // reads -> a slot is destroyed with its read outstanding and this counter moves. (A
+        // sanitizer does not see a kernel write, and the handle still closes, so nothing else
+        // distinguishes the two.)
+        const auto d = file_debug_counters_for_test(*raw);
+        REQUIRE(d.has_value());
+        CHECK(d->sentinel_freed_with_read_outstanding == freed_before);
+        CHECK(d->live_sentinels == 0);
+        CHECK(d->sentinel_retiring == 0);
+        CHECK(raw->stats().quarantined_total == quarantined_before);
+    }
+    CHECK(eventually([&] { return f3->load(std::memory_order_acquire) == 0; }, kDeafBound));
+    // No handle is left on `p`, `p2` or either watched directory: a held handle below `base`
+    // refuses a rename of `base` (renaming `p` itself would prove nothing).
+    std::error_code ec;
+    std::filesystem::rename(tree.base, tree.root / "base_renamed", ec);
+    CHECK_FALSE(ec);
+}
+
+TEST_CASE("File spark (real mechanism): arm and disarm churn of two siblings leaves no parent "
+          "watch, no backlog and never refuses a watch (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    F2Tree tree("churn");
+    const auto second = tree.p / "second";
+    std::filesystem::create_directories(second);
+    { std::ofstream(second / "file.txt") << "seed"; }
+    Collector got;
+    SparkEngine engine;
+    auto mech = make_file_mechanism(nullptr, 0ms);
+    ISparkMechanism* raw = mech.get();
+    REQUIRE(engine.register_mechanism(SparkType::File, std::move(mech)).has_value());
+    REQUIRE(set_file_test_controls_for_test(*raw, f2_controls()));
+    auto c = engine.register_consumer("c", got.handler());
+    REQUIRE(c.has_value());
+    engine.start();
+    const auto spec_a = file_spec(tree.file.string());
+    const auto spec_b = file_spec((second / "file.txt").string());
+    std::optional<SparkEngine::SubscriptionId> a, b;
+    for (int cycle = 0; cycle < 200; ++cycle) {
+        if (cycle % 2 == 0) {
+            auto s = engine.arm(*c, spec_a);
+            REQUIRE(s.has_value());
+            if (b) {
+                engine.disarm(*b);
+                b.reset();
+            }
+            a = *s;
+        } else {
+            auto s = engine.arm(*c, spec_b);
+            REQUIRE(s.has_value());
+            if (a) {
+                engine.disarm(*a);
+                a.reset();
+            }
+            b = *s;
+        }
+    }
+    if (a)
+        engine.disarm(*a);
+    if (b)
+        engine.disarm(*b);
+    CHECK(eventually(
+        [&] {
+            const auto x = f2_counters(*raw);
+            return x.live_sentinels == 0 && x.sentinel_retiring == 0 && x.sentinel_members == 0 &&
+                   x.live_dirs == 0;
+        },
+        kDeafBound));
+    const auto d = f2_counters(*raw);
+    // Mutation M18: a detach site removed -> a watch stays a member of a slot it left.
+    CHECK(d.sentinel_refcount_mismatch == 0);
+    CHECK(d.sentinel_stray_completion == 0);
+    CHECK(d.sentinel_armed >= 1); // not vacuous: slots really were armed
+    CHECK(d.pass_failed == 0);
+    // Sentinel churn never refuses a File watch (its retiring list is its own).
+    CHECK(raw->stats().watch_rejected_total == 0);
+    engine.stop();
+    CHECK(f2_counters(*raw).sentinel_freed_with_read_outstanding ==
+          d.sentinel_freed_with_read_outstanding);
+}
+
+TEST_CASE("File spark (real mechanism): a parent watch that fails at any stage never fails a "
+          "worker pass or the watch it guards (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    using Stage = FileSentinelStage;
+    for (const Stage stage : {Stage::Allocate, Stage::Associate, Stage::Issue, Stage::Reissue}) {
+        CAPTURE(static_cast<int>(stage));
+        F2Tree tree("fail");
+        Collector got;
+        SparkEngine engine;
+        auto mech = make_file_mechanism(nullptr, 0ms);
+        ISparkMechanism* raw = mech.get();
+        REQUIRE(engine.register_mechanism(SparkType::File, std::move(mech)).has_value());
+        auto hits = std::make_shared<std::atomic<int>>(0);
+        auto ctl = f2_controls();
+        ctl.sentinel_fail_hook = [hits, stage](Stage st, std::wstring_view) {
+            if (st != stage)
+                return false;
+            hits->fetch_add(1, std::memory_order_relaxed);
+            return true;
+        };
+        REQUIRE(set_file_test_controls_for_test(*raw, std::move(ctl)));
+        auto c = engine.register_consumer("c", got.handler());
+        REQUIRE(c.has_value());
+        const auto spec = file_spec(tree.file.string());
+        auto sub = engine.arm(*c, spec);
+        REQUIRE(sub.has_value());
+        engine.start();
+        REQUIRE(eventually(
+            [&] { return deaf_coverage(engine, *sub) == SparkCoverage::Notification; },
+            kDeafBound));
+        if (stage == Stage::Reissue) {
+            // Armed; the first completion's reissue fails and the slot is killed.
+            REQUIRE(f2_counters(*raw).live_sentinels == 1);
+            std::error_code ec;
+            std::filesystem::create_directory(tree.p / "sibling", ec);
+            REQUIRE_FALSE(ec);
+            REQUIRE(eventually([&] { return f2_counters(*raw).live_sentinels == 0; }, kDeafBound));
+            CHECK(f2_counters(*raw).sentinel_completion_failed == 1);
+            CHECK(f2_unarmed(*raw, file_sentinel::UnarmedReason::ReadFailed) == 1);
+        } else {
+            CHECK(f2_counters(*raw).live_sentinels == 0);
+            CHECK(f2_unarmed(*raw, file_sentinel::UnarmedReason::Error) == 1);
+            CHECK(f2_counters(*raw).sentinel_rearm_failed == 1);
+        }
+        CHECK(hits->load() >= 1); // the stage really was failed by the hook
+        const auto d = f2_counters(*raw);
+        CHECK(d.sentinel_unarmed_now_target == 1);
+        CHECK(d.sentinel_refcount_mismatch == 0);
+        // Mutation M23: an attach failure escaping as a throw -> a failed pass (or, on the
+        // caller thread, a failed arm).
+        CHECK(d.pass_failed == 0);
+        CHECK(d.pass_failures_consecutive == 0);
+        CHECK_FALSE(raw->stats().inert);
+        CHECK_FALSE(raw->stats().boot_inert);
+        CHECK(engine.stats().armed_faulted == 0);
+        CHECK(deaf_coverage(engine, *sub) == SparkCoverage::Notification);
+        expect_fire_after_repair(*raw, engine, got, *sub, spec, tree.file);
+        engine.disarm(*sub);
+        engine.stop();
+    }
+}
+
 TEST_CASE("File spark (real mechanism): a failed ancestor re-arm plus a failing re-probe faults "
           "the watch inside the bound and recovers (#5719 item 5)",
           "[spark][mechanism][windows][5719]") {
