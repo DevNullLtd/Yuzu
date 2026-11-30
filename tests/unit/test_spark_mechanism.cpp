@@ -19976,8 +19976,12 @@ struct F2ShelterRig {
     SparkEngine::ConsumerId consumer{0};
     SparkSpec spec;
     SparkEngine::SubscriptionId sub{0};
+    std::vector<SparkEngine::SubscriptionId> extra_subs; ///< further dependents of the same shelter
     std::string key;
-    F2ShelterRig(const char* tag, FileMechanismTestControls ctl) : tree(tag) {
+    /// `extra_dependents` more files, each in a directory of its own under base/p that does not
+    /// exist either, are armed before the engine starts: they share the shelter base/p.
+    F2ShelterRig(const char* tag, FileMechanismTestControls ctl, unsigned extra_dependents = 0)
+        : tree(tag) {
         std::error_code ec;
         std::filesystem::remove_all(tree.watched, ec);
         REQUIRE_FALSE(ec);
@@ -19993,11 +19997,20 @@ struct F2ShelterRig {
         REQUIRE(s.has_value());
         sub = *s;
         key = spark_key(spec);
+        for (unsigned i = 0; i < extra_dependents; ++i) {
+            auto e = engine.arm(
+                consumer,
+                file_spec((tree.p / ("dep" + std::to_string(i + 2)) / "file.txt").string()));
+            REQUIRE(e.has_value());
+            extra_subs.push_back(*e);
+        }
         engine.start();
         REQUIRE(eventually([&] { return d().live_ancestors == 1; }, kDeafBound));
         quiesce_probes();
     }
     ~F2ShelterRig() {
+        for (const auto id : extra_subs)
+            engine.disarm(id);
         engine.disarm(sub);
         engine.stop();
     }
@@ -20613,6 +20626,50 @@ TEST_CASE("File spark (real mechanism): three resource-class refusals then succe
     CHECK(d.sentinel_extended_downgraded == 0);
     CHECK(d.sentinel_name_only == 0);
     CHECK(d.pass_failed == 0);
+}
+
+TEST_CASE("File spark (real mechanism): a resource-class refusal of the extended read on a SHELTER "
+          "arms it by name at once, with no retry and no strike (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    // UP-G8C-1/2. The retry of a resource-class refusal belongs to a watched directory, which
+    // has a timed re-arm. A shelter has none of its own (only the slow re-confirmation, which
+    // runs while a dependent is idle), and its strikes live on the shared shelter and are burned
+    // by each dependent's commit with no schedule between attempts: so a shelter downgrades at
+    // once, as before the retry existed, and still hears a rename of itself by name.
+    auto ctl = f2_controls();
+    ctl.sentinel_extended_read_fail = 1450;
+    ctl.sentinel_extended_read_fail_count = 100; // every extended first issue is refused
+    F2ShelterRig rig("shelter_ext_refusal", std::move(ctl), 3); // four dependents, one shelter
+    // Mutation M51: the retry branch applies to a shelter too -> the shelter is struck out
+    // instead (transient != 0), and is unarmed until the strikes run out.
+    REQUIRE(eventually(
+        [&] {
+            const auto x = rig.d();
+            return x.live_sentinels == 1 && x.sentinel_armed == 1;
+        },
+        kDeafBound));
+    {
+        const auto d = rig.d();
+        CHECK(d.sentinel_extended_transient == 0);
+        CHECK(d.sentinel_extended_downgraded == 1);
+        CHECK(d.sentinel_name_only == 1);
+        CHECK(d.sentinel_unarmed_now_shelter == 0);
+        CHECK(d.sentinel_unarmed[static_cast<std::size_t>(file_sentinel::UnarmedReason::Error)] == 0);
+        CHECK(d.pass_failed == 0);
+    }
+    // The name-only slot hears the shelter renamed away: a new directory takes its path and the
+    // first dependent's target appears there.
+    std::error_code ec;
+    std::filesystem::rename(rig.tree.p, rig.tree.base / "p_old", ec);
+    REQUIRE_FALSE(ec);
+    std::filesystem::create_directory(rig.tree.p, ec);
+    REQUIRE_FALSE(ec);
+    rig.create_target();
+    CHECK(eventually([&] { return rig.fired() >= 1; }, kDeafBound));
+    CHECK(rig.d().sentinel_shelter_invalidations >= 1);
+    // (sentinel_extended_transient is not asserted again here: once the target directory exists
+    // it is a watched directory, which IS retried, and the seam still refuses every first read.)
+    CHECK(rig.d().pass_failed == 0);
 }
 
 TEST_CASE("File spark (real mechanism): a check that stays in flight for three floors is reported "
