@@ -849,7 +849,7 @@ def _alarm(signum, frame):
 
 
 class _DropAuthOnRedirectAway(urllib.request.HTTPRedirectHandler):
-    """Follow a redirect, but send the registry bearer token only to the scheme and host it was issued for."""
+    """Follow a redirect, but never forward an Authorization header to another scheme or host (the retry of the manifest GET carries the registry token)."""
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         new = super().redirect_request(req, fp, code, msg, headers, newurl)

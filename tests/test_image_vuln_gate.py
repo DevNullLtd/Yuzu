@@ -2381,10 +2381,48 @@ class ResolveDigestRedirect(unittest.TestCase):
     def test_same_origin_redirect_keeps_the_token(self):
         self.assertEqual(self.redirect("https://ghcr.io/v2/other").get_header("Authorization"), "Bearer t")
 
-    def test_resolve_digest_uses_the_handler(self):
-        src = (Path(__file__).resolve().parent.parent / "scripts" / "ci" / "image-vuln-gate-checks.py").read_text()
-        self.assertIn("build_opener(_DropAuthOnRedirectAway)", src)
-        self.assertIn("opener.open(req, timeout=timeout)", src)
+    def test_resolve_digest_fetches_the_manifest_through_the_handler(self):
+        import io
+        import unittest.mock as mock
+
+        class Resp(io.BytesIO):
+            headers = {}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        seen = {}
+        opener = mock.Mock()
+        opener.open.side_effect = lambda req, timeout=None: Resp(b"{}")
+
+        def build(*handlers):
+            seen["handlers"] = handlers
+            return opener
+
+        with mock.patch.object(self.mod.urllib.request, "build_opener", build), \
+                mock.patch.object(self.mod.urllib.request, "urlopen", side_effect=AssertionError("bypassed")):
+            rc = self.mod._resolve_digest("ghcr.io/o/i:1", 5)
+        self.assertEqual(rc, 0)
+        self.assertEqual(seen["handlers"], (self.mod._DropAuthOnRedirectAway,))
+        self.assertEqual(opener.open.call_count, 1)
+
+    def test_a_purl_with_a_subpath_still_counts(self):
+        import contextlib
+        import io
+        import json
+        import tempfile
+        with tempfile.TemporaryDirectory(prefix="yuzu_test_") as d:
+            f = Path(d) / "c.json"
+            f.write_text(json.dumps({"components": [
+                {"name": "erlang", "version": "28.5.0.8", "purl": "pkg:generic/erlang@28.5.0.8#sub"}]}))
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = self.mod.cmd_grype_components(str(f), ["erlang=28.5.0.8"])
+        self.assertEqual(rc, 0)
+        self.assertIn("component_erlang=28.5.0.8", out.getvalue())
 
 
 @unittest.skipUnless(have_bash(), "uses the gate's checker the same way the gate does")
