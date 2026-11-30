@@ -37801,6 +37801,38 @@ TEST_CASE("MCP set_tag operator sets the tag and fires the agent tag-push",
     CHECK(write_tool_structured(res) == payload);
 }
 
+TEST_CASE("MCP set_tag: a service tag write creates no management group (#6352)",
+          "[pg][mcp][integration][tag]") {
+    // MCP set_tag never created a `Service: <value>` group. Pin it so it never
+    // starts: a real group store is wired and must be unchanged by the write.
+    yuzu::test::TagStorePg tag_bundle;
+    yuzu::server::TagStore& store = *tag_bundle;
+    REQUIRE(store.is_open());
+    yuzu::test::ManagementGroupStorePg groups;
+    auto before = groups->list_groups_checked();
+    REQUIRE(before.has_value());
+
+    McpTestServer ts;
+    ts.tag_store_for_test = &store;
+    ts.mgmt_store_for_test = groups.get();
+    ts.scoped_perm_fn_for_test = [](const httplib::Request&, httplib::Response&,
+                                    const std::string&, const std::string&,
+                                    const std::string&) -> bool { return true; };
+    ts.start("operator");
+
+    auto res = ts.call(
+        R"({"jsonrpc":"2.0","method":"tools/call","id":202,"params":{"name":"set_tag","arguments":{"agent_id":"agent-1","key":"service","value":"printers"}}})");
+    REQUIRE(res);
+    auto payload = write_tool_payload(res);
+    CHECK(payload["set"] == true);
+    CHECK(tag_val(store, "agent-1", "service") == "printers");
+
+    CHECK_FALSE(groups->find_group_by_name("Service: printers").has_value());
+    auto after = groups->list_groups_checked();
+    REQUIRE(after.has_value());
+    CHECK(after->size() == before->size());
+}
+
 TEST_CASE("MCP set_tag rejects an invalid category value", "[pg][mcp][integration][tag]") {
     yuzu::test::TagStorePg tag_bundle;
     yuzu::server::TagStore& store = *tag_bundle;

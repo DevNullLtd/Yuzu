@@ -692,3 +692,26 @@ TEST_CASE("tag_routes: wiring -- server.cpp still calls register_tag_routes",
     std::string src{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
     CHECK(src.find("register_tag_routes(") != std::string::npos);
 }
+
+// #6352: best-effort lexical backstop. No route creates a management group as a
+// side effect of a `service` tag write: the server helper is gone and nothing in
+// the two tag-route files or server.cpp may name it or call the one function
+// that helper fed. A string scan, not proof: a renamed helper would pass. The
+// behavioural cases above are the real pins on the REST and legacy routes.
+// `refresh_dynamic_membership(` has no production caller today; its removal or
+// replacement belongs to the dynamic-membership work, which owns the second
+// string.
+TEST_CASE("tag_routes: wiring -- no service-group creation is reachable from the tag routes",
+          "[server][routes][tag_routes]") {
+#ifndef YUZU_SERVER_SRC_DIR
+#error "YUZU_SERVER_SRC_DIR must be injected by tests/meson.build."
+#endif
+    for (const char* file : {"server.cpp", "tag_routes.cpp", "rest_api_v1.cpp"}) {
+        INFO("file: " << file);
+        std::ifstream in(std::filesystem::path(YUZU_SERVER_SRC_DIR) / file);
+        REQUIRE(in.is_open());
+        std::string src{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+        CHECK(src.find("ensure_service_management_group") == std::string::npos);
+        CHECK(src.find("refresh_dynamic_membership(") == std::string::npos);
+    }
+}

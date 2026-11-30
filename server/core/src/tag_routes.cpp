@@ -96,10 +96,9 @@ void register_tag_routes(HttpRouteSink& sink, Deps deps) {
         // lowercase BEFORE anything downstream compares against them —
         // mirrors the REST v1 twin (rest_api_v1.cpp), which already did
         // this. Without it, a caller writing `key="Service"` (capital)
-        // stored the tag under the wrong case and silently skipped the
-        // `ensure_service_management_group` side effect below (a
-        // case-sensitive literal comparison), even though it isn't a
-        // security issue — the #3289 guard's own key check is already
+        // stored the tag under the wrong case, where an exact-match read of
+        // the `service` key could miss it, even though it isn't a security
+        // issue — the #3289 guard's own key check is already
         // case-insensitive regardless of this normalization. Uses
         // `kCategoryKeys` (the same constant the tag-push block 40 lines
         // below already reads) rather than a second hardcoded literal
