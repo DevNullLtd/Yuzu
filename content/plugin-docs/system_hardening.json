@@ -177,7 +177,7 @@
     {
       "grant": "None; the thirteen allowlisted `/proc/sys` files are world-readable on the measured kernels (7.0.12 and 6.18.58.1, 2026-11-28). On older kernels the four `fs.protected_*` files were root-only (mode 0600), so a non-root agent there reads them `unreadable` (`<key>:eacces`) and the action reports `PERMISSION_DENIED`; that is from kernel history and was not measured here",
       "if_refused": "`EACCES`/`EPERM` reports the key `unreadable` with reason `<key>:eacces` and the action reports `PERMISSION_DENIED`/`PARTIAL`; a leaf that is not a regular file reports `unreadable` with `<key>:not_regular`; any other errno reports `unreadable` with `<key>:errno_<n>`; a missing file (`ENOENT`, for example `kernel.yama.ptrace_scope` on a kernel that does not expose Yama) reports it `absent` with no token, but only once `statfs` confirms the nearest existing directory above it is a mounted procfs, otherwise it is remapped to `ENODEV` and reads `unreadable` with `<key>:errno_19` (a refused confirmation `statfs` is never downgraded to `ENODEV`; it reads `unreadable` with `<key>:eacces`). If EVERY key reads `ENOENT` on a confirmed procfs, one additional `proc_sys:not_visible` token downgrades the result to `CONSTRAINED` (each row still reads `absent`)",
-      "measured": "2026-11-28, Ubuntu 26.04.1 x86_64 VM, non-root (`euid 65534`, host network namespace): a real live capture of the built `.so` (`docs/samples/linux.txt`); it was taken with one more key than the shipped allowlist (held back pending #8971), so it ends `PERMISSION_DENIED`/`PARTIAL` and is owed a re-capture. Further hand runs during development (with the then eleven keys, a tmpfs over `/proc/sys` and a `subset=pid` procfs each gave eleven `errno_19` rows and `CONSTRAINED`/`PARTIAL`; a tmpfs over `/proc/sys/kernel` made only the six `kernel.*` keys `unreadable`; the ten keys then present on kernel 7.0 read world-readable, mode 0644, as a non-root user, uid 65534, in a container) are not captured in a committed file; the surface check itself is covered by a fake-statfs unit test (`tests/unit/test_system_hardening_parsers.cpp`)",
+      "measured": "2026-11-30, Ubuntu 26.04.1 x86_64 VM, kernel 6.18.58.1, non-root (`euid 65534`, host network namespace): a real live capture of the built `.so` with the shipped thirteen-key allowlist (`docs/samples/linux.txt`), ending `OK`/`FULL`; one further key is held back pending #8971. Further hand runs during development (with the then eleven keys, a tmpfs over `/proc/sys` and a `subset=pid` procfs each gave eleven `errno_19` rows and `CONSTRAINED`/`PARTIAL`; a tmpfs over `/proc/sys/kernel` made only the six `kernel.*` keys `unreadable`; the ten keys then present on kernel 7.0 read world-readable, mode 0644, as a non-root user, uid 65534, in a container) are not captured in a committed file; the surface check itself is covered by a fake-statfs unit test (`tests/unit/test_system_hardening_parsers.cpp`)",
       "os": "Linux",
       "runs_as": "agent daemon, dedicated unprivileged account (the agent never runs as root on Linux)"
     }
@@ -218,11 +218,11 @@
           "params": "",
           "rc": 0,
           "result_status": {
-            "completeness": "PARTIAL",
-            "provenance": "net.core.bpf_jit_harden:eacces",
-            "status": "PERMISSION_DENIED"
+            "completeness": "FULL",
+            "provenance": "",
+            "status": "OK"
           },
-          "row_count": 14,
+          "row_count": 13,
           "rows": [
             "posture|linux|kernel.randomize_va_space|2|enabled",
             "posture|linux|kernel.kptr_restrict|1|partial",
@@ -234,7 +234,7 @@
         }
       ],
       "stamp": {
-        "date": "2026-11-28",
+        "date": "2026-11-30",
         "host_class": "vm",
         "leg_hash": "e678758a486f",
         "os": "linux",
