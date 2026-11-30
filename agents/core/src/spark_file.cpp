@@ -21,8 +21,8 @@
  * Stage 2. It DOES port guard_file's watch-resilience: the nearest-existing-
  * ancestor watch that survives a deleted+recreated parent, and arm-before-check
  * ordering (ReadDirectoryChangesW issued before anything reads state). That order is
- * strict for the directory's OWN read. The parent watch (below) is relaxed on purpose (the
- * design record's D2): the worker opens the directory first, the commit then issues the
+ * strict for the directory's OWN read. The parent watch (below) is relaxed on purpose: the
+ * worker opens the directory first, the commit then issues the
  * parent's read, and only then the directory's own read, so a rename between the worker's
  * open and the parent's read is not heard by the parent watch; a confirming identity check
  * is owed from the arm and covers it.
