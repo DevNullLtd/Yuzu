@@ -665,20 +665,23 @@ inline constexpr std::size_t kRearmRetryCount = static_cast<std::size_t>(RearmRe
     return win32_error == 8 || win32_error == 14 || win32_error == 1450 || win32_error == 1816;
 }
 
-/// How many CONSECUTIVE resource-class refusals of the first extended read a member is allowed
-/// before the next one downgrades the slot to names anyway. A filesystem that persistently
+/// How many CONSECUTIVE resource-class refusals of the first extended read a watched directory (a
+/// Target) is retried after, before the next one (the fourth) downgrades the slot to names
+/// anyway. A shelter is never retried, so it never holds a strike. A filesystem that persistently
 /// answers the first extended issue with one of the four resource-class codes where the plain
 /// read would succeed would otherwise leave the member unarmed for good: no protection at
 /// interval 0, and a parent open on every retry. After this many, the slot is armed in the plain
 /// layout with its one warning, the same outcome as any other refusal. The count is per member,
 /// reset when the member arms and by a refusal that goes through the attach path's refuse()
-/// (spark_file.cpp); it is NOT reset by the callers of set_sentinel_unarmed_locked that do not
+/// (spark_file.cpp), except a retried resource-class refusal, which restores prior+1 after
+/// refuse() zeroes it; it is NOT reset by the callers of set_sentinel_unarmed_locked that do not
 /// go through refuse() (a failed re-arm job, a stale or an orphan unarmed).
 inline constexpr unsigned kSentinelExtendedTransientStrikes = 3;
 
 /// Whether this refusal of the first extended read is retried as an ordinary failed arm (true)
 /// or falls through to the plain-layout downgrade (false): it must be resource-class AND the
-/// member must have fewer than kSentinelExtendedTransientStrikes such refusals already.
+/// member must have fewer than kSentinelExtendedTransientStrikes such refusals already. The
+/// caller applies it to a Target only (a shelter has no timed re-arm of its own to retry on).
 /// `prior_strikes` is the number of consecutive resource-class refusals before this one.
 [[nodiscard]] constexpr bool extended_refusal_is_retried(std::uint32_t win32_error,
                                                          unsigned prior_strikes) noexcept {

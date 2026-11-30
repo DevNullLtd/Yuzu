@@ -344,9 +344,9 @@ public:
 /// Zero switches the PERIODIC check off. It does not switch off the mechanism's watch on each
 /// watched directory's parent (#7877 F2), which has no setting: where that watch is armed a
 /// renamed, moved or replaced directory is still noticed at zero (one check at each
-/// establishment and one after each change that names the directory); where it is not armed,
-/// such a directory stays healthy with no fault reported, and a directory that cannot be
-/// verified is not faulted. A value of 1..4 is raised to the 5 s floor, a value above the ceiling
+/// establishment, and at most one per floor for a run of changes that name the directory);
+/// where it is not armed, such a directory stays healthy with no fault reported, and a
+/// directory that cannot be verified is not faulted. A value of 1..4 is raised to the 5 s floor, a value above the ceiling
 /// is lowered to it. A NEGATIVE value maps to the default (verification stays ON): that
 /// is defence for a direct caller of this helper, because the command-line check refuses
 /// a negative value before it can reach here. Unlike the Registry helper below, where a
@@ -882,7 +882,8 @@ struct FileMechanismDebugCounters {
     // ── Parent-directory watch, the "sentinel" (#7877 F2) ────────────────────────────────────
     // Test-visible only; nothing here is exported as a metric.
     // "Sentinel-driven" checks are counted apart from verify_launched and its siblings above,
-    // which keep meaning "periodic".
+    // which keep meaning "periodic". The exceptions are verify_refused and verify_launch_failed,
+    // which count EVERY launch, periodic or sentinel-driven.
 
     std::size_t live_sentinels{0};    ///< gauge: sentinel slots armed (one per distinct parent directory)
     std::size_t sentinel_members{0};  ///< gauge: members attached across all slots
@@ -936,8 +937,10 @@ struct FileMechanismDebugCounters {
                                                        ///< after the extended read was refused; each
                                                        ///< logs one warning naming an alias rename
     std::uint64_t sentinel_extended_transient{0};      ///< extended reads refused with a resource-class
-                                                       ///< error: the arm failed (retried); no downgrade
-                                                       ///< until the strike bound (3 refusals)
+                                                       ///< error on a watched directory: the arm failed
+                                                       ///< (retried); no downgrade until the strike bound
+                                                       ///< (after three retried refusals, on the fourth).
+                                                       ///< A shelter never counts here (it downgrades)
     std::uint64_t sentinel_verify_hung_warned{0};      ///< check workers in flight for more than three
                                                        ///< floors, once per member per episode
     std::uint64_t sentinel_shelter_gate_warned{0};     ///< shelters whose sentinel-driven invalidation
