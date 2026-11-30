@@ -4961,10 +4961,14 @@ Big Tam cutover the legacy shared `yuzu-ci-postgres` container on
 with run-lifetime shared clones (one clone and persistent pool for each
 instantiated eligible high-volume test file) and per-process **template** databases
 (`yuzu_test_tpl_<epoch>_<salt>_<key>`, built once by `PgTestTemplate` and
-dropped at `testRunEnded`). At run end the listener invokes one ordered shared
-cleanup primitive: it drains every persistent pool first, drops those clones,
-then drops the templates, all before libpq/OpenSSL teardown. The active footprint
-is therefore the per-case databases currently in flight, one clone per
+dropped at `testRunEnded`). Per-case drops are deferred to one background thread
+per test process (`PgDeferredDropper`, at most 16 databases waiting or being
+dropped; `docs/testing/unit-test-conventions.md`, "Deferred drops"). At run end
+the listener invokes one ordered shared cleanup primitive: it drains every
+persistent pool first, drops those clones, then drops the templates, and finally
+drains the deferred per-case drops, all before libpq/OpenSSL teardown. The active
+footprint is therefore the per-case databases currently in flight plus up to 16
+more per test process awaiting their drop, one clone per
 instantiated shared-fixture file, and up to ~a dozen templates for each of the
 box's 4 runner agents. A pile-up is NOT
 automatically "teardown is failing": names embed their creation epoch, and

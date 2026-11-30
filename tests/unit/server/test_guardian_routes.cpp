@@ -466,7 +466,9 @@ TEST_CASE("deploy_baseline on a store degraded AFTER open reports degraded, neve
     h.seed_guard("g1", "GuardOne");
     h.seed_baseline("bl1", "BL1", {"g1"}); // genuinely exists before the drop
 
-    h.bl_db_pg.reset(); // DROP DATABASE ... WITH (FORCE) — kills bl_pool's connections
+    // drop_now(), not reset(): the destructor may only QUEUE the drop
+    // (PgDeferredDropper), and the deploy below must find the database gone.
+    h.bl_db_pg->drop_now(); // DROP DATABASE ... WITH (FORCE) — kills bl_pool's connections
 
     auto res = h.sink.dispatch("POST", "/fragments/guardian/baseline/bl1/deploy", "",
                                "application/x-www-form-urlencoded");

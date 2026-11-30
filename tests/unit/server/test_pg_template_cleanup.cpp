@@ -8,9 +8,13 @@
 //    in every test-database name; the threshold is far beyond a server-
 //    suite job's lifetime, so a live concurrent suite on the shared
 //    instance can never be swept.
+//    Then enable PgDeferredDropper: from here on ~PostgresTestDb hands its
+//    DROP DATABASE to a background thread instead of running it inline.
 //  - testRunEnded: drain the shared-DB + TRUNCATE fixtures' persistent pools,
 //    then drop their per-file clones and this process's template databases
-//    while libpq's TLS stack is still alive. PgTestTemplate::Registry's static
+//    while libpq's TLS stack is still alive, and finally drain the deferred
+//    per-test drops (last, so the few shared clones and templates are not
+//    starved of meson's 0.5 s SIGTERM-to-SIGKILL grace on a timeout kill). PgTestTemplate::Registry's static
 //    dtor is only a backstop: its __cxa_atexit slot is claimed when the first
 //    [pg] fixture runs, so on Catch2-filtered runs OpenSSL's own atexit cleanup
 //    can land AFTER it and the exit-time PQconnectdb fails (see
@@ -27,11 +31,13 @@
 #if defined(YUZU_TEST_ENABLE_PG)
 
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <optional>
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/reporters/catch_reporter_event_listener.hpp>
@@ -64,10 +70,12 @@ public:
     void testRunEnded(Catch::TestRunStats const& /*stats*/) override {
         // The shared cleanup primitive drains every persistent pool BEFORE it
         // drops any clone. All libpq work runs here, while TLS is alive. The
-        // deferred per-test drops finish first.
-        yuzu::test::PgDeferredDropper::drain();
+        // deferred per-test drops go last: they are independent of the shared
+        // clones and templates, and up to 16 of them per process should not
+        // use up a timeout kill's grace before those few are dropped.
         yuzu::test::SharedPgDbRegistry::cleanup_all_shared();
         yuzu::test::PgTestTemplate::drop_all_built();
+        yuzu::test::PgDeferredDropper::drain();
     }
 };
 
@@ -425,6 +433,13 @@ TEST_CASE("PgDeferredDropper: a per-test database is gone once deferred drops ar
     // off (YUZU_TEST_PG_DEFERRED_DROP=0: the destructor drops synchronously
     // and flush() returns at once). A destructor that neither drops nor
     // hands the drop over leaves the database behind and fails here.
+    const char* knob = std::getenv("YUZU_TEST_PG_DEFERRED_DROP");
+    if (knob == nullptr || std::string_view(knob) != "0") {
+        // The listener's testRunStarting must have enabled deferral: without
+        // this, a lost enable() call would leave every drop synchronous and
+        // this test green while the speed-up silently disappears.
+        CHECK(yuzu::test::PgDeferredDropper::active());
+    }
     std::string name;
     {
         yuzu::test::PostgresTestDb db;
@@ -435,6 +450,31 @@ TEST_CASE("PgDeferredDropper: a per-test database is gone once deferred drops ar
     }
     yuzu::test::PgDeferredDropper::flush();
     CHECK_FALSE(database_exists(admin, name));
+}
+
+TEST_CASE("PostgresTestDb::drop_now drops synchronously even while drops are deferred",
+          "[pg][template]") {
+    if (yuzu::test::pg_admin_dsn_env() == nullptr) {
+        SKIP("YUZU_TEST_POSTGRES_DSN not set - Postgres test skipped");
+    }
+    const std::string admin = yuzu::test::pg_admin_dsn_env();
+    yuzu::test::PostgresTestDb db;
+    INFO("fixture error: " << db.error());
+    REQUIRE(db.available());
+    const std::string name = db.db_name();
+    yuzu::server::pg::PgConn victim{PQconnectdb(db.dsn().c_str())};
+    REQUIRE(PQstatus(victim.get()) == CONNECTION_OK);
+
+    db.drop_now();
+
+    // No flush(): the database must be gone, and the open connection on it
+    // terminated, by the time drop_now() returns. This is what the
+    // drop-out-from-under-a-store tests rely on.
+    CHECK_FALSE(database_exists(admin, name));
+    CHECK_FALSE(db.available());
+    CHECK(db.db_name().empty());
+    yuzu::server::pg::PgResult res{PQexec(victim.get(), "SELECT 1")};
+    CHECK_FALSE(res.ok());
 }
 
 TEST_CASE("sweep_stale_test_databases: end-to-end against a live instance", "[pg][template]") {

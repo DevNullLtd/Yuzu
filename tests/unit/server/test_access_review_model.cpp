@@ -560,7 +560,9 @@ TEST_CASE("build_access_review: R1 — a genuine read failure MID-enumeration re
     // so the top-of-function `!engines->is_open()` guard still passes — this
     // is a REAL mid-enumeration failure on `list_all_checked`, not the
     // trivial "the call never even started" guard case.
-    engine_db.reset(); // DROP DATABASE ... WITH (FORCE)
+    // drop_now(), not reset(): the destructor may only QUEUE the drop
+    // (PgDeferredDropper), and the read below must find the database gone.
+    engine_db->drop_now(); // DROP DATABASE ... WITH (FORCE), synchronously
 
     auto result = build_access_review(auth_db.get(), &rbac, engines.get(), nullptr, nullptr);
     REQUIRE_FALSE(result.has_value());
