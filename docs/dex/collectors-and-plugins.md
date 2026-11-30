@@ -211,7 +211,7 @@ same way, so their replies are held there too.
 | Logged-in users (`users`) | `users`, `logged_on` | `UserManagement:Read` | Windows, macOS, Linux |
 | Adapters and IP (`netconfig`) | `network_config`, `ip_addresses` | `Infrastructure:Read` | Windows, macOS, Linux |
 | ARP (`arp`) | `network_config`, `arp` | `Infrastructure:Read` | Windows, macOS, Linux (IPv4 only on Linux; no interface or type on macOS) |
-| DNS cache (`dns_cache`) | `network_config`, `dns_cache` | `Infrastructure:Read` | Windows (macOS and a current Linux return no names) |
+| DNS cache (`dns_cache`) | `network_config`, `dns_cache` | `Infrastructure:Read` | Windows (macOS returns no names, and neither did the one Linux host observed, systemd 259) |
 | Listening ports (`listening`) | `network_diag`, `listening` | `Infrastructure:Read` | Windows, macOS, Linux |
 | Active connections (`connections`) | `network_diag`, `connections` | `Infrastructure:Read` | Windows, macOS, Linux (the last column is a socket inode on Linux) |
 | Capture sources (`capture_sources`) | `echo`, `status` | `Infrastructure:Read` | Windows, macOS, Linux |
