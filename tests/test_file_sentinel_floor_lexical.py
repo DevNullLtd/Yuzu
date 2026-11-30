@@ -22,12 +22,18 @@ literals kept) and collapse whitespace first, so a comment quoting a pattern can
 Carries an in-memory mutation self-test; a mutation whose anchor no longer matches fails loudly
 (stale anchor) rather than passing vacuously.
 
-WHAT THIS CANNOT PROVE: it is lexical and it reads one file. It does not prove that
-spark_file.cpp passes this floor (and not some other value) to the pure functions, and it does
-not look at spark_file.cpp at all: the mechanism code that holds the floor in an atomic for the
-test control does not exist yet, and a check of a function that is not there would pass
-vacuously. That check (the floor accessor reads only its own atomic) is owed with the Windows
-mechanism change, as are the Windows cases that observe the floor at interval 0.
+And in agents/core/src/spark_file.cpp (the Windows mechanism, read as text on every platform):
+
+  4. the floor accessor `sentinel_floor()` is defined exactly once and its body is exactly
+     `return std::chrono::milliseconds(sentinel_floor_ms_.load(std::memory_order_relaxed));`:
+     it reads its own atomic and nothing else;
+  5. `sentinel_floor_ms_` is declared once, seeded from `fsn::kSentinelFloor.count()`, and is
+     stored to at exactly one site, which is guarded by `c.sentinel_floor.count() > 0` (the
+     test control can shorten or lengthen the floor but never make it zero).
+
+WHAT THIS CANNOT PROVE: it is lexical. It does not prove that spark_file.cpp passes
+`sentinel_floor()` (and not some other value) at every call of the pure functions; the Windows
+cases that observe the floor with the periodic check off are the pin for that.
 
 Usage: python3 tests/test_file_sentinel_floor_lexical.py
 """
@@ -38,6 +44,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 HEADER = ROOT / "agents" / "core" / "src" / "spark_file_sentinel.hpp"
+MECHANISM = ROOT / "agents" / "core" / "src" / "spark_file.cpp"
 HINT = (" (this gate pins the File parent-watch floor; if the header was legitimately"
         " restructured, update the patterns AND the MUTATIONS in"
         " tests/test_file_sentinel_floor_lexical.py)")
@@ -94,6 +101,56 @@ def header_problems(raw):
     return problems
 
 
+ACCESSOR = re.compile(
+    r"std::chrono::milliseconds sentinel_floor\(\) const \{ (.*?) \}")
+ACCESSOR_BODY = ("return std::chrono::milliseconds("
+                 "sentinel_floor_ms_.load(std::memory_order_relaxed));")
+ATOM_DECL = "std::atomic<std::int64_t> sentinel_floor_ms_{fsn::kSentinelFloor.count()};"
+ATOM_STORE = re.compile(r"sentinel_floor_ms_\s*\.\s*store\(|sentinel_floor_ms_\s*=[^=]")
+GUARDED_STORE = ("if (c.sentinel_floor.count() > 0) "
+                 "sentinel_floor_ms_.store(c.sentinel_floor.count(), std::memory_order_relaxed);")
+
+
+def mechanism_problems(raw):
+    """Every way spark_file.cpp's text breaks checks 4 and 5."""
+    problems = []
+    src = normalise(raw)
+    bodies = ACCESSOR.findall(src)
+    if len(bodies) != 1:
+        problems.append(f"expected exactly one `sentinel_floor() const` definition, found {len(bodies)}")
+    elif bodies[0].strip() != ACCESSOR_BODY:
+        problems.append("sentinel_floor() must return its own atomic and nothing else; its body is: "
+                        + bodies[0].strip())
+    if src.count(ATOM_DECL) != 1:
+        problems.append("expected exactly one `" + ATOM_DECL + "`")
+    stores = ATOM_STORE.findall(src)
+    if len(stores) != 1:
+        problems.append(f"sentinel_floor_ms_ must be written at exactly one site, found {len(stores)}")
+    if src.count(GUARDED_STORE) != 1:
+        problems.append("the one store to sentinel_floor_ms_ must be `" + GUARDED_STORE + "`")
+    return problems
+
+
+MECH_MUTATIONS = [
+    ("the accessor reads the periodic interval",
+     "return std::chrono::milliseconds(sentinel_floor_ms_.load(std::memory_order_relaxed));",
+     "return path_verify_interval();"),
+    ("the accessor takes the smaller of the floor and the periodic interval",
+     "return std::chrono::milliseconds(sentinel_floor_ms_.load(std::memory_order_relaxed));",
+     "return (std::min)(std::chrono::milliseconds(sentinel_floor_ms_.load("
+     "std::memory_order_relaxed)), path_verify_interval());"),
+    ("the atomic seeded from the periodic default",
+     "std::atomic<std::int64_t> sentinel_floor_ms_{fsn::kSentinelFloor.count()};",
+     "std::atomic<std::int64_t> sentinel_floor_ms_{kFilePathVerifyInterval.count()};"),
+    ("the control can store zero",
+     "if (c.sentinel_floor.count() > 0) // zero or negative: unchanged, so the floor is never zero",
+     "if (c.sentinel_floor.count() >= 0)"),
+    ("a second store that copies the periodic interval",
+     "sentinel_fail_hook_ = std::move(c.sentinel_fail_hook); // only under mu_",
+     "sentinel_floor_ms_.store(path_verify_ms_.load()); "
+     "sentinel_fail_hook_ = std::move(c.sentinel_fail_hook);"),
+]
+
 # (label, anchor in the real header, replacement). Each must turn the gate red.
 MUTATIONS = [
     ("the floor read from the periodic interval",
@@ -141,6 +198,19 @@ class SentinelFloorLexical(unittest.TestCase):
                     f" {self.raw.count(anchor)} times in the header" + HINT)
                 mutated = self.raw.replace(anchor, replacement)
                 self.assertNotEqual(header_problems(mutated), [],
+                                    f"mutation '{label}' was not caught" + HINT)
+
+    def test_mechanism_floor_accessor_holds(self):
+        problems = mechanism_problems(MECHANISM.read_text(encoding="utf-8"))
+        self.assertEqual(problems, [], "\n".join(problems) + HINT)
+
+    def test_mechanism_mutations_turn_the_gate_red(self):
+        raw = MECHANISM.read_text(encoding="utf-8")
+        for label, anchor, replacement in MECH_MUTATIONS:
+            with self.subTest(mutation=label):
+                self.assertEqual(raw.count(anchor), 1,
+                                 f"stale mutation anchor for '{label}': {anchor!r}" + HINT)
+                self.assertNotEqual(mechanism_problems(raw.replace(anchor, replacement)), [],
                                     f"mutation '{label}' was not caught" + HINT)
 
     def test_comment_cannot_satisfy_the_declaration_check(self):

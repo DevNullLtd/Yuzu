@@ -153,6 +153,14 @@ namespace fs = std::filesystem;
 
 using detail::DirHandle;
 using Clock = std::chrono::steady_clock;
+namespace fsn = file_sentinel; // the pure half of the parent-directory watch (#7877 F2)
+static_assert(std::is_same_v<Clock::time_point, fsn::TimePoint>,
+              "the pure sentinel header and this file must use the same clock");
+
+/// Sentinel slots destroyed while their read was still outstanding (#7877 F2). Process-global
+/// because the destructor that counts it has no mechanism to reach; expected 0, and the only
+/// detector of a shutdown path that frees a slot the kernel may still write into.
+inline std::atomic<std::uint64_t> g_sentinel_freed_with_read_outstanding{0};
 
 constexpr DWORD kFilter = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME |
                           FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE |
@@ -1444,6 +1452,30 @@ public:
             suppressed_.reserve(8);
             replay_.reserve(8);
         }
+        // Parent-directory watch, the "sentinel" (#7877 F2).
+        parent_sentinel_off_ = c.parent_sentinel_off; // replaced on every call, like the hooks
+        if (c.sentinel_floor.count() > 0) // zero or negative: unchanged, so the floor is never zero
+            sentinel_floor_ms_.store(c.sentinel_floor.count(), std::memory_order_relaxed);
+        if (c.sentinel_buffer_bytes != 0)
+            sentinel_buffer_bytes_.store((std::max)(c.sentinel_buffer_bytes, fsn::kSentinelBufMinBytes),
+                                         std::memory_order_relaxed);
+        // Read by detached workers with no lock, hence shared_ptrs (the verify_hook pattern).
+        if (c.sentinel_open_hook)
+            sentinel_open_hook_ = std::make_shared<const std::function<DWORD(std::wstring_view)>>(
+                [h = std::move(c.sentinel_open_hook)](std::wstring_view d) {
+                    return static_cast<DWORD>(h(d));
+                });
+        else
+            sentinel_open_hook_.reset();
+        if (c.probe_post_open_hook)
+            probe_post_open_hook_ = std::make_shared<const std::function<void(std::wstring_view)>>(
+                std::move(c.probe_post_open_hook));
+        else
+            probe_post_open_hook_.reset();
+        sentinel_fail_hook_ = std::move(c.sentinel_fail_hook); // only under mu_
+        if (c.verify_lane_cap)
+            verify_lane_.set_cap_for_test(c.verify_lane_cap);
+        shelter_gate_retiring_bias_ = c.shelter_gate_retiring_bias; // replaced on every call
         if (c.release_suppressed_completions) {
             // Hand every stashed completion back. Nothing is posted to the IOCP and no
             // pointer is kept: run() synthesizes each completion from this owned state
@@ -1485,6 +1517,37 @@ public:
         d.sweep_passes = sweep_passes_.load(std::memory_order_relaxed);
         d.stash_dropped = stash_dropped_.load(std::memory_order_relaxed);
         d.probe_workers_active = probe_lane_.active_workers();
+        // Parent-directory watch, the "sentinel" (#7877 F2).
+        const auto ld = [](const std::atomic<std::uint64_t>& a) {
+            return a.load(std::memory_order_relaxed);
+        };
+        d.sentinel_armed = ld(sentinel_armed_);
+        for (std::size_t i = 0; i < d.sentinel_unarmed.size(); ++i)
+            d.sentinel_unarmed[i] = ld(sentinel_unarmed_[i]);
+        d.sentinel_gate_deferred = ld(sentinel_gate_deferred_);
+        d.sentinel_shelter_reconfirms = ld(sentinel_shelter_reconfirms_);
+        d.sentinel_freed_with_read_outstanding = ld(g_sentinel_freed_with_read_outstanding);
+        d.sentinel_records = ld(sentinel_records_);
+        d.sentinel_records_matched = ld(sentinel_records_matched_);
+        d.sentinel_records_matched_id_only = ld(sentinel_records_matched_id_only_);
+        d.sentinel_overflows = ld(sentinel_overflows_);
+        d.sentinel_debt_created = ld(sentinel_debt_created_);
+        d.sentinel_debt_starved = ld(sentinel_debt_starved_);
+        d.sentinel_verify_launched = ld(sentinel_verify_launched_);
+        d.sentinel_verify_same = ld(sentinel_verify_same_);
+        d.sentinel_verify_lost = ld(sentinel_verify_lost_);
+        d.sentinel_verify_unverifiable = ld(sentinel_verify_unverifiable_);
+        d.sentinel_same_resync = ld(sentinel_same_resync_);
+        d.sentinel_retry_pulled = ld(sentinel_retry_pulled_);
+        d.sentinel_shelter_invalidations = ld(sentinel_shelter_invalidations_);
+        d.sentinel_shelter_live_teardowns = ld(sentinel_shelter_live_teardowns_);
+        d.sentinel_completion_failed = ld(sentinel_completion_failed_);
+        d.sentinel_rearm_launched = ld(sentinel_rearm_launched_);
+        d.sentinel_rearm_failed = ld(sentinel_rearm_failed_);
+        d.sentinel_stale_slot = ld(sentinel_stale_slot_);
+        d.sentinel_stray_completion = ld(sentinel_stray_completion_);
+        d.sentinel_maintenance_forced = ld(sentinel_maintenance_forced_);
+        d.sentinel_local_failures = ld(sentinel_local_failures_);
         std::lock_guard lk(mu_);
         d.pass_failures_consecutive = pass_failures_;
         d.pass_backoff_ms = pass_backoff_.count();
@@ -1524,6 +1587,12 @@ private:
     }
     [[nodiscard]] std::chrono::milliseconds path_verify_interval() const {
         return std::chrono::milliseconds(path_verify_ms_.load(std::memory_order_relaxed));
+    }
+    /// The sentinel floor. Its own atomic, seeded from the pure header's constant and changed
+    /// only by the test control (positive values only). It reads NOTHING else: in particular
+    /// not the periodic check's interval, which can be zero (a lexical test pins this body).
+    [[nodiscard]] std::chrono::milliseconds sentinel_floor() const {
+        return std::chrono::milliseconds(sentinel_floor_ms_.load(std::memory_order_relaxed));
     }
     [[nodiscard]] std::chrono::milliseconds path_lost_stuck_deadline() const {
         return std::chrono::milliseconds(path_lost_stuck_ms_.load(std::memory_order_relaxed));
@@ -4202,6 +4271,43 @@ private:
     std::atomic<std::uint64_t> verify_starved_{0};       ///< due verifications unlaunched past the threshold
     std::atomic<std::uint64_t> sweep_passes_{0};         ///< sweep_probes_locked passes (debug: spin check)
     std::atomic<std::uint64_t> stash_dropped_{0};        ///< handed-back stash entries dropped, not replayed
+
+    // Parent-directory watch, the "sentinel" (#7877 F2): counters (test surface only) and the
+    // test-control state. See FileMechanismDebugCounters for what each counter means.
+    std::atomic<std::uint64_t> sentinel_armed_{0};
+    std::array<std::atomic<std::uint64_t>, fsn::kUnarmedReasonCount> sentinel_unarmed_{};
+    std::atomic<std::uint64_t> sentinel_gate_deferred_{0};
+    std::atomic<std::uint64_t> sentinel_shelter_reconfirms_{0};
+    std::atomic<std::uint64_t> sentinel_records_{0};
+    std::atomic<std::uint64_t> sentinel_records_matched_{0};
+    std::atomic<std::uint64_t> sentinel_records_matched_id_only_{0};
+    std::atomic<std::uint64_t> sentinel_overflows_{0};
+    std::atomic<std::uint64_t> sentinel_debt_created_{0};
+    std::atomic<std::uint64_t> sentinel_debt_starved_{0};
+    std::atomic<std::uint64_t> sentinel_verify_launched_{0};
+    std::atomic<std::uint64_t> sentinel_verify_same_{0};
+    std::atomic<std::uint64_t> sentinel_verify_lost_{0};
+    std::atomic<std::uint64_t> sentinel_verify_unverifiable_{0};
+    std::atomic<std::uint64_t> sentinel_same_resync_{0};
+    std::atomic<std::uint64_t> sentinel_retry_pulled_{0};
+    std::atomic<std::uint64_t> sentinel_shelter_invalidations_{0};
+    std::atomic<std::uint64_t> sentinel_shelter_live_teardowns_{0};
+    std::atomic<std::uint64_t> sentinel_completion_failed_{0};
+    std::atomic<std::uint64_t> sentinel_rearm_launched_{0};
+    std::atomic<std::uint64_t> sentinel_rearm_failed_{0};
+    std::atomic<std::uint64_t> sentinel_stale_slot_{0};
+    std::atomic<std::uint64_t> sentinel_stray_completion_{0};
+    std::atomic<std::uint64_t> sentinel_maintenance_forced_{0};
+    std::atomic<std::uint64_t> sentinel_local_failures_{0};
+    std::atomic<std::int64_t> sentinel_floor_ms_{fsn::kSentinelFloor.count()};
+    std::atomic<std::size_t> sentinel_buffer_bytes_{fsn::kSentinelBufBytes};
+    bool parent_sentinel_off_{false};          ///< test control; only under mu_
+    std::size_t shelter_gate_retiring_bias_{0}; ///< test control; only under mu_
+    /// Test seams read by detached workers with no lock (hence shared_ptrs, set under mu_).
+    std::shared_ptr<const std::function<DWORD(std::wstring_view)>> sentinel_open_hook_;
+    std::shared_ptr<const std::function<void(std::wstring_view)>> probe_post_open_hook_;
+    /// Test seam; only under mu_.
+    std::function<bool(FileSentinelStage, std::wstring_view)> sentinel_fail_hook_;
 
     std::atomic<std::size_t> retiring_cap_override_{0}; ///< 0 = use kRetiringCap
     std::atomic<std::int64_t> caller_wait_ms_{kFileCallerWaitBudget.count()};

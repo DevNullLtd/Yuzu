@@ -5066,9 +5066,9 @@ test('file path-verification default-on wiring lexical gate (#7877 item 48)',
 # functions of spark_file_sentinel.hpp take the floor as a parameter, so the Catch2 cases cannot
 # see where a caller gets it from. This pins that the header never names the periodic check's
 # setting (comments included), declares the floor once as a positive literal with its
-# static_assert, and stays portable. It reads the header only; the matching check of the
-# mechanism's floor accessor is owed with the Windows mechanism change. Carries its own
-# in-memory mutation self-test. No build required.
+# static_assert, and stays portable; and that spark_file.cpp's sentinel_floor() accessor returns
+# its own atomic and nothing else, with one guarded store. Carries its own in-memory mutation
+# self-test. No build required.
 test('file parent-watch floor lexical gate (#7877 F2)',
   _python3_test,
   args: [files('test_file_sentinel_floor_lexical.py')],
