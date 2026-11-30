@@ -18,7 +18,8 @@ anchors and aliases, folded scalars and flow style all resolve to the values
 GitHub sees. An earlier stdlib line reader lost that race one shape at a time
 (#9074 governance, owner decision 2026-11-30). On top of the parser, the test
 fails closed on the YAML that PyYAML and GitHub might read differently:
-duplicate keys, merge keys (`<<`), non-scalar keys, values that are not a mapping, sequence, string, number, boolean or null
+duplicate keys, merge keys (`<<`), non-scalar keys, values that are not a
+mapping, sequence, string, number, boolean or null
 (`!!set`, `!!omap`, `!!pairs`, `!!binary`, timestamps), and the
 line-break-like characters YAML 1.1 and 1.2 treat differently (U+0085, U+2028,
 U+2029) or a BOM/form feed/vertical tab. Mapping keys are kept as their text,
@@ -237,9 +238,9 @@ def check_step(where, step):
     w = step["with"]
     if not isinstance(w, dict):
         return [f"{where}: metadata-action step's `with` is not a mapping"]
-    odd = [k for k in w if not isinstance(k, str) or "${{" in k]
+    odd = [k for k in w if "${{" in k]  # keys are always text (StrictLoader)
     if odd:
-        return [f"{where}: metadata-action step has `with` keys that are not plain strings or contain `${{{{`: {odd}"]
+        return [f"{where}: metadata-action step has `with` keys containing `${{{{`: {odd}"]
     flavors = [k for k in w if k.lower() == "flavor"]
     if not flavors:
         return [f"{where}: metadata-action step has no `flavor` under `with`, expected latest=false"]
@@ -439,7 +440,7 @@ class MetadataActionFlavor(unittest.TestCase):
             "duplicate flavor key": (r.replace(FLAVOR, FLAVOR + "          flavor: latest=auto\n", 1), "duplicate key 'flavor'"),
             "case-variant flavor key": (r.replace(FLAVOR, FLAVOR + "          Flavor: latest=auto\n", 1), "flavor keys ['flavor', 'Flavor']"),
             "expression key beside flavor": (r.replace(FLAVOR, FLAVOR + "          ${{ 'flav' }}or: latest=auto\n", 1),
-                                             "contain `${{`"),
+                                             "containing `${{`"),
             "flavor at step level": (no_flavor.replace(self.meta_with, self.meta_line + "        flavor: latest=false\n" + WITH_LINE, 1),
                                      "no `flavor`"),
             "capitalised With": (no_flavor.replace(self.meta_with, self.meta_line + "        With:\n", 1), "`with` keys ['With']"),
@@ -592,7 +593,8 @@ if __name__ == "__main__":
         print("test_metadata_action_flavor: PyYAML is not installed", file=sys.stderr)
         sys.exit(1 if os.environ.get("YUZU_REQUIRE_PYYAML") == "1" else 77)
     if os.environ.get(CHILD_ENV) == "1":
-        print("test_metadata_action_flavor: PyYAML visible under -S; refusing to rerun the suite", file=sys.stderr)
+        print("test_metadata_action_flavor: PyYAML is importable under -I -S, so the missing-PyYAML child "
+              "cannot test the no-PyYAML path; refusing to rerun the suite (exit 2)", file=sys.stderr)
         sys.exit(2)
     result = unittest.main(exit=False, verbosity=1).result
     ran_all = (result.testsRun == EXPECTED_TESTS and not result.skipped)
