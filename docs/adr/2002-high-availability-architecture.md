@@ -363,8 +363,10 @@ target above and the target stands. The live bus `id` is still a per-channel cou
 lower id can commit after a higher one. The poll also publishes some of a process's own events from a
 transaction whose COMMIT was reported failed (remembered in memory only): the **completion** event, without
 run counts, and a device's own final result while it still stands and the run is unfinished. When `xmin`
-goes below the cursor (a lossy promotion or restore) the cursor moves down to it and nothing earlier is
-read again. Not covered: that transaction's other events, more than 1024 outstanding such transactions,
+goes below the cursor (a lossy promotion or restore) the cursor moves down to it and the poll does not go
+back for earlier rows. After a change of database history (a restore into a new server, #9106; logically
+copied rows; polls moving between two histories) rows at or above the cursor can still be delivered again
+or late. Not covered: that transaction's other events, more than 1024 outstanding such transactions,
 other processes' rows below the moved cursor or under reused ids that `xmin` has already passed (left to
 the durable replay), a restart (remembered transactions are lost), rows that settled before the first pass
 when the boot cursor read failed, events past the 24 h retention,

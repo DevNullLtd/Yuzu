@@ -4350,12 +4350,15 @@ std::string without_run_counts(std::string data) {
 //
 // FAILOVER / RESTORE. xmin only rises on ONE primary history. After a lossy promotion
 // or a restore it can be below the horizon: the window is then empty, the horizon moves
-// down to xmin (logged and counted), and rows written from there on are delivered.
-// NOTHING is read again (#3844, maintainer decision): re-delivery would put older state
-// after newer. So other processes' rows below the new horizon are not delivered, nor
-// are rows under reused transaction ids that lie below a horizon xmin has already
-// passed by the next pass; recovering them belongs to the durable replay (not built).
-// A row destroyed by the failover itself is gone with its paired state write.
+// down to xmin (logged and counted), and rows at or above it are delivered.
+// The poll does NOT go back for earlier rows (#3844, maintainer decision): re-delivery
+// would put older state after newer. That does not rule out repeats once the database
+// history has changed: after a restore into a new server (#9106), a logical copy of the
+// rows, or polls moving between two histories, rows at or above the horizon can be
+// delivered again or late. Other processes' rows below the new horizon are not
+// delivered, nor are rows under reused transaction ids that lie below a horizon xmin has
+// already passed by the next pass; recovering them belongs to the durable replay (not
+// built). A row destroyed by the failover itself is gone with its paired state write.
 //
 // OPERATIONAL (head-of-line, architect review): the horizon is the server's
 // GLOBAL all-committed xmin, so one long-running transaction anywhere on that

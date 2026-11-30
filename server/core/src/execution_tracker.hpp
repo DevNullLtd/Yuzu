@@ -1129,7 +1129,9 @@ public:
     /// skipping earlier history. Each pass reads `w_xid IN [horizon, xmin)`
     /// skip-own, ORDER BY (w_xid, event_id), and advances the horizon to xmin. If
     /// the database's xmin is below the horizon (a lossy failover or restore), the
-    /// horizon moves down to it and nothing earlier is read again.
+    /// horizon moves down to it and the poll does not go back for earlier rows. After a
+    /// change of database history, rows at or above it can still arrive again or late
+    /// (see FAILOVER / RESTORE at the definition).
     /// See the DERIVATION at the definition for why the xmin horizon — not a bare
     /// `event_id` cursor nor an `(w_xid,event_id)` keyset — is the loss-free
     /// cursor, and why the batch cap is a compile-time floor.

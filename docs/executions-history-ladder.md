@@ -680,9 +680,12 @@ than letting them go silent.
   are forgotten without a message.
 - **Failover and restore (#3844).** If the database's xmin is below the cursor (a
   lossy promotion or a restore), the cursor moves down to it
-  (`yuzu_exec_outbox_poll_horizon_rewind_total`) and nothing earlier is read
-  again: delivering rows a second time would put older state after newer. Not
-  delivered: other server processes' rows below the moved cursor, rows under
+  (`yuzu_exec_outbox_poll_horizon_rewind_total`) and the poll does not go back
+  for earlier rows: delivering rows a second time would put older state after
+  newer. That does not rule out repeats once the database history has changed:
+  after a restore into a new database server (#9106), a logical copy of the rows,
+  or polls moving between two histories, rows at or above the cursor can still be
+  delivered, again or late. Not delivered: other server processes' rows below the moved cursor, rows under
   reused transaction ids that lie below a cursor xmin has already passed by the
   next pass (the §3 residuals of ADR-2002), and rows the failover itself
   destroyed (their paired state writes are destroyed with them). Recovering the

@@ -15334,7 +15334,7 @@ The browser-oriented `/sse/executions/{id}` route is preserved for the dashboard
   "event_id": 12,
   "timestamp_ms": 1716000000000,
   "type": "agent-transition",
-  "payload": {"agent_id": "a-1", "status": "success", "exit_code": 0}
+  "payload": {"agent_id": "a-1", "status": "success", "exit_code": 0, "completed_at": 1716000000}
 }
 ```
 
@@ -15407,22 +15407,30 @@ curl -N \
 ```
 id: 1
 event: agent-transition
-data: {"execution_id":"exec-abc123","event_id":1,"timestamp_ms":1716000000000,"type":"agent-transition","payload":{"agent_id":"a-1","status":"running"}}
+data: {"execution_id":"exec-abc123","event_id":1,"timestamp_ms":1716000000000,"type":"agent-transition","payload":{"agent_id":"a-1","status":"running","exit_code":0,"completed_at":0}}
 
 id: 2
 event: agent-transition
-data: {"execution_id":"exec-abc123","event_id":2,"timestamp_ms":1716000002034,"type":"agent-transition","payload":{"agent_id":"a-1","status":"success","exit_code":0,"duration_ms":4218}}
+data: {"execution_id":"exec-abc123","event_id":2,"timestamp_ms":1716000002034,"type":"agent-transition","payload":{"agent_id":"a-1","status":"success","exit_code":0,"completed_at":1716000002}}
 
 event: heartbeat
 data:
 
 id: 3
 event: execution-progress
-data: {"execution_id":"exec-abc123","event_id":3,"timestamp_ms":1716000005112,"type":"execution-progress","payload":{"total":2,"succeeded":1,"failed":0,"running":1,"pending":0}}
+data: {"execution_id":"exec-abc123","event_id":3,"timestamp_ms":1716000005112,"type":"execution-progress","payload":{"agents_targeted":2,"agents_responded":1,"agents_success":1,"agents_failure":0}}
 
 id: 4
+event: agent-transition
+data: {"execution_id":"exec-abc123","event_id":4,"timestamp_ms":1716000010120,"type":"agent-transition","payload":{"agent_id":"a-2","status":"success","exit_code":0,"completed_at":1716000010}}
+
+id: 5
+event: execution-progress
+data: {"execution_id":"exec-abc123","event_id":5,"timestamp_ms":1716000010298,"type":"execution-progress","payload":{"agents_targeted":2,"agents_responded":2,"agents_success":2,"agents_failure":0,"status":"succeeded"}}
+
+id: 6
 event: execution-completed
-data: {"execution_id":"exec-abc123","event_id":4,"timestamp_ms":1716000010301,"type":"execution-completed","payload":{"status":"succeeded"}}
+data: {"execution_id":"exec-abc123","event_id":6,"timestamp_ms":1716000010301,"type":"execution-completed","payload":{"status":"succeeded","agents_success":2,"agents_failure":0}}
 ```
 
 **Example output (late reconnect — replay-gap envelope):**
