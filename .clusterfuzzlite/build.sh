@@ -43,6 +43,9 @@ build_target fuzz_binary_header_elf \
 build_target fuzz_binary_header_macho \
   "$SRC_DIR/tests/fuzz/fuzz_binary_header_macho.cpp"
 
+build_target fuzz_binary_version \
+  "$SRC_DIR/tests/fuzz/fuzz_binary_version.cpp"
+
 build_target fuzz_component_native \
   "$SRC_DIR/tests/fuzz/fuzz_component_native.cpp"
 
