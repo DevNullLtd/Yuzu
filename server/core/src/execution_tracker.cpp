@@ -4896,8 +4896,11 @@ bool ExecutionTracker::overlay_server_outcomes(
     if (execution_ids.empty())
         return true;
     auto lease = pool_.try_acquire_for(kReadTimeout);
-    if (!lease)
+    if (!lease) {
+        spdlog::warn("ExecutionTracker::overlay_server_outcomes: pool acquire timed out: {}",
+                     pool_.last_error());
         return false;
+    }
     std::vector<std::string_view> views(execution_ids.begin(), execution_ids.end());
     std::string sql =
         "SELECT execution_id, agent_id, outcome FROM execution_tracker.execution_target "

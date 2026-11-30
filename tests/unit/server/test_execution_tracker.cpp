@@ -3319,7 +3319,7 @@ TEST_CASE("ExecutionTracker: #3844 an in-progress update whose commits were repo
 }
 
 TEST_CASE("ExecutionTracker: #3844 a recount whose commit was reported failed publishes "
-          "the finish events late, once",
+          "the completion late, once",
           "[pg][execution_tracker][outbox]") {
     yuzu::test::ExecutionTrackerPg tracker_bundle;
     ExecutionTracker& tracker = *tracker_bundle;

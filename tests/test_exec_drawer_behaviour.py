@@ -6,10 +6,13 @@ test_instruction_extras_ui.cpp pins the script's text; this runs it. The functio
 executed under node against a fake DOM, fake timers, a fake EventSource and a recording
 htmx, then asserts what an operator would see: one final re-read after the run completes
 (also with a refresh already pending), one after the server refuses or ends the stream,
-none while the browser is reconnecting, and none once the drawer is closed.
+none while the browser is reconnecting, and none once the drawer is closed. The re-read is
+issued from the run's row so that htmx orders it after the row's first-load request.
 
-Skips cleanly when `node` is not on PATH. Stdlib only.
+Skips cleanly (exit 77) when `node` is not on PATH, unless YUZU_REQUIRE_NODE=1 is set, in
+which case a missing node fails (exit 1); docs-lint.yml sets it. Stdlib only.
 """
+import os
 import pathlib
 import shutil
 import subprocess
@@ -53,6 +56,7 @@ function open() {
   detail = { classList: classes('exec-detail'), querySelector: () => content, querySelectorAll: () => [] };
   row = { classList: classes('exec-row'), nextElementSibling: detail,
     getAttribute: k => ({ 'data-execution-id': 'e1', 'data-execution-status': 'running' })[k] };
+  detail.previousElementSibling = row;
   toggleExecDetail(row);
   runTimers(); // the deferred start of live updates
   ok(sources.length === 1 && sources[0].url === '/sse/executions/e1', 'opening starts one stream');
@@ -64,6 +68,8 @@ function expect(n, what) {
   if (n && reads.length) {
     ok(reads[0].method === 'GET' && reads[0].url === '/fragments/executions/e1/detail', what + ': url');
     ok(reads[0].opts.target === content && reads[0].opts.swap === 'innerHTML', what + ': target');
+    // Issued from the row, so htmx queues it behind the row's own first-load request.
+    ok(reads[0].opts.source === row, what + ': source is the row');
   }
 }
 let es = open(); es.emit('execution-completed'); ok(es.closed, 'completion closes the stream');
@@ -91,6 +97,11 @@ console.log('executions drawer behaviour ok');
 def main() -> int:
     node = shutil.which("node")
     if node is None:
+        if os.environ.get("YUZU_REQUIRE_NODE") == "1":
+            # docs-lint.yml runs this on a hosted image that ships node: a missing node
+            # there must fail, not skip the only check that runs this script.
+            print("YUZU_REQUIRE_NODE=1 but node is not on PATH")
+            return 1
         print("SKIP: node not on PATH")
         return 77
     text = SRC.read_text(encoding="utf-8")

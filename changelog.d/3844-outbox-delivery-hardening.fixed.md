@@ -9,12 +9,14 @@
   confirm a run's state with `GET /api/v1/executions/{id}`. Reconnecting to a different server
   replica is still not loss-free, and a second replica remains unsupported.
 - **An unconfirmed execution cancel or rerun is no longer described as one that changed nothing
-  (#3844).** On REST v1 and MCP, the `503` answer now reads "could not be confirmed" and carries
+  (#3844).** The REST v1 `503` and the MCP error now read "could not be confirmed" and carry
   advice on what to check, and the advice after a thrown rerun points to the original's children.
   The API description and the manual say a write reported failed may be stored, and the manual
   records where an unconfirmed save leaves no audit row.
-- **The execution views show a finished run (#3844).** The Instructions drawer now re-reads a run
-  when it completes or its live stream is closed (the final refresh was cancelled as soon as it
-  was scheduled), and counts and lists the devices the server gave up on as failed. The Operate
-  cancel dialog no longer says that devices which have not started will not run the command:
-  cancel sends nothing to any device.
+- **The Instructions drawer shows a finished run (#3844).** The drawer now re-reads a run when it
+  completes (the final refresh was cancelled as soon as it was scheduled) and when the server
+  refuses or ends its live stream, only after its first load has landed, and counts and lists the
+  devices the server gave up on as failed. If those outcomes cannot be read it shows the reported
+  results and says so.
+- **The Operate cancel dialog no longer says that devices which have not started will not run the
+  command (#3844).** Cancel sends nothing to any device.

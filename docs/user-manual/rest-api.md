@@ -8260,8 +8260,9 @@ gateway-routed command, which the gateway forward ends at 300 seconds (recorded 
 MCP `get_execution_status`), a device the server gave up on is listed as `timed_out` or `unknown` and
 counted as failed, even if its answer arrived later; a gateway-made delivery failure shows as
 `failure`. Devices that were never reached are not listed, and no route lists them. The legacy
-`GET /api/executions/{id}/agents` route and the Executions page's per-device views show reported
-results only. A management-group-confined caller gets counts over visible devices only. Its list,
+`GET /api/executions/{id}/agents` route and the Executions page's (`/executions`) per-device views show reported
+results only. The Instructions drawer lists a given-up device as failed, with no exit code or
+duration. A management-group-confined caller gets counts over visible devices only. Its list,
 detail and summary counts (REST, MCP and dashboard) include the `timed_out` and `unknown` devices the
 server decided, as failures. A confined caller who did not dispatch the run still needs a reported
 result from a visible device to read it.
@@ -15224,8 +15225,8 @@ inline drawer's live updates on the **Instructions → Executions** tab.
 
 | Event | Emitted on | Payload (JSON in `data:`) |
 |---|---|---|
-| `agent-transition` | One per agent state change (`update_agent_status` write) | `AgentExecStatus` snapshot — `agent_id`, `status`, `exit_code`, `duration_ms`, `error` |
-| `execution-progress` | Every `refresh_counts` recompute | counts snapshot — `total`, `succeeded`, `failed`, `running`, `pending` |
+| `agent-transition` | One per agent state change (`update_agent_status` write) | `agent_id`, `status`, `exit_code`, `completed_at`, and when set `error_detail` and `plugin_result_status` |
+| `execution-progress` | Every `refresh_counts` recompute | counts snapshot — `agents_targeted`, `agents_responded`, `agents_success`, `agents_failure`, and `status` on the one that finishes the run |
 | `execution-completed` | No contacted device is still awaited (answers, server-decided `timed_out`/`unknown` and delivery failures all close a device), the server finishing an overdue run, OR `mark_cancelled`. A run without a saved device list finishes when as many devices have answered as were targeted | terminal status — `{"status":"succeeded"\|"completed"\|"cancelled"}`; a status other than `cancelled` also carries `agents_success` and `agents_failure`, except on an event sent late after a write reported failed (see Delivery guarantees), which carries no run count. Client should close the EventSource after this event. |
 
 **Confined-subscriber event projection (#1634).** A management-group-confined subscriber (not the execution's dispatcher) does not receive the raw event stream verbatim — a shared projector (`execution_event_scope.hpp`) applies one of three treatments per event, so a subscriber can never learn about agents outside their visible set:
@@ -15268,27 +15269,27 @@ curl -N -H "Cookie: yuzu_session=abc123" \
 ```
 event: agent-transition
 id: 1
-data: {"agent_id":"a-1","status":"running","exit_code":null,"duration_ms":null}
+data: {"agent_id":"a-1","status":"running","exit_code":0,"completed_at":0}
 
 event: agent-transition
 id: 2
-data: {"agent_id":"a-1","status":"success","exit_code":0,"duration_ms":4218}
+data: {"agent_id":"a-1","status":"success","exit_code":0,"completed_at":1764511204}
 
 event: execution-progress
 id: 3
-data: {"total":2,"succeeded":1,"failed":0,"running":1,"pending":0}
+data: {"agents_targeted":2,"agents_responded":1,"agents_success":1,"agents_failure":0}
 
 event: agent-transition
 id: 4
-data: {"agent_id":"a-2","status":"success","exit_code":0,"duration_ms":5102}
+data: {"agent_id":"a-2","status":"success","exit_code":0,"completed_at":1764511209}
 
 event: execution-progress
 id: 5
-data: {"total":2,"succeeded":2,"failed":0,"running":0,"pending":0}
+data: {"agents_targeted":2,"agents_responded":2,"agents_success":2,"agents_failure":0,"status":"succeeded"}
 
 event: execution-completed
 id: 6
-data: {"status":"succeeded"}
+data: {"status":"succeeded","agents_success":2,"agents_failure":0}
 ```
 
 #### `GET /api/v1/events`

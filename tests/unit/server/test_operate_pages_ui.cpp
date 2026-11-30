@@ -547,6 +547,7 @@ TEST_CASE("operate pages: the cancel dialog says nothing is sent to devices (#38
     // stops or never starts the work.
     const auto& js = yuzu::server::kYuzuOperateJs;
     CHECK(has(js, "This only marks the record cancelled. It sends nothing to devices"));
-    CHECK(has(js, "stop or recall a command."));
+    CHECK(has(js, "and does not '"));
+    CHECK(has(js, "'stop or recall a command."));
     CHECK_FALSE(has(js, "will not run it"));
 }

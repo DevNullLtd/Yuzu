@@ -739,8 +739,10 @@ function execScheduleDrawerRefresh(drawerEl, execId) {
     var content = drawerEl.querySelector('.exec-detail-content');
     if (!content) return;
     if (typeof htmx === 'undefined') return; // graceful no-op in tests
+    /* Issued from the row, like its first-load request, so htmx runs one after the
+       other: a slow first load cannot land after this read and overwrite it (#3844). */
     htmx.ajax('GET', '/fragments/executions/' + encodeURIComponent(execId) + '/detail',
-              { target: content, swap: 'innerHTML' });
+              { source: drawerEl.previousElementSibling, target: content, swap: 'innerHTML' });
   }, 500);
   execDrawerRefreshTimers.set(execId, t);
 }

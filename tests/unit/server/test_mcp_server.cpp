@@ -54044,7 +54044,7 @@ TEST_CASE("MCP cancel_execution / record_execution_rerun: an unconfirmed or thro
             auto res = exec_tool_call(ts, tool, R"({"execution_id":"exec-1"})");
             REQUIRE(res);
             const auto body = nlohmann::json::parse(res->body);
-            const auto advice = body["error"]["data"].value("remediation", std::string{});
+            const auto advice = body.at("error").at("data").value("remediation", std::string{});
             if (!threw) {
                 CHECK(body["error"]["message"].get<std::string>().find("could not be confirmed") !=
                       std::string::npos);

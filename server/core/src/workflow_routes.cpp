@@ -65,9 +65,9 @@ constexpr std::size_t kYamlEnvelopeMaxJsonValues = 1'000;
 constexpr const char* kParamRejectRoute = "instruction_execute";
 constexpr const char* kParamRejectReasons[] = {"shape", "violation", "schema_invalid"};
 
-// A status the server decided itself for a device that sent no answer (#2673). Only
-// `ExecutionTracker::overlay_server_outcomes` puts one in a list, and such a row has no exit
-// code or duration to show.
+// A status the server decided itself when it gave up on a device (#2673), even if an answer
+// arrived later. Only `ExecutionTracker::overlay_server_outcomes` puts one in a list; the
+// drawer shows no exit code or duration for it.
 [[nodiscard]] bool drawer_server_outcome(std::string_view status) {
     return status == "timed_out" || status == "unknown";
 }
@@ -1003,17 +1003,15 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             // re-read that follows `execution-completed` drops them. `agents` keeps the stored
             // rows for the responses section below.
             auto shown = agents;
+            bool given_up_unread = false;
             {
                 std::optional<std::vector<std::string>> visible;
                 if (gate.scope)
                     visible.emplace(gate.scope->begin(), gate.scope->end());
-                if (!execution_tracker->overlay_server_outcomes(exec.id, shown, visible)) {
-                    res.status = 503;
-                    res.set_content("<div class=\"empty-state\">Execution tracker degraded — retry "
-                                    "shortly.</div>",
-                                    "text/html; charset=utf-8");
-                    return;
-                }
+                // On failure `shown` keeps the stored rows and the drawer says so. A 503 here
+                // would not be swapped in, and the row's one-time load would stay "Loading…".
+                given_up_unread =
+                    !execution_tracker->overlay_server_outcomes(exec.id, shown, visible);
             }
 
             // -- Per-agent metrics: bucket counts + duration vector ----------
@@ -1068,6 +1066,11 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
 
             std::string html;
             html.reserve(8192);
+            if (given_up_unread)
+                html += "<div class=\"empty-state result-degrade-banner\" "
+                        "data-given-up-unread=\"true\"><b>Figures may be incomplete.</b> "
+                        "The devices the server gave up on could not be read, so only "
+                        "reported results are counted. Reload the page to retry.</div>";
             html += "<div class=\"exec-detail-grid\">";
 
             // KPI strip — id-tagged for the SSE drawer (#exec-kpi-{id}). PR 3
@@ -1218,8 +1221,8 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                       });
 
             for (const auto& a : sorted_agents) {
-                // Wire vocabulary for `a.status`: success / failure /
-                // timeout / rejected / running / pending. DOM/CSS
+                // Wire vocabulary for `a.status`: success / failure / timeout / rejected /
+                // running / pending, plus the server's own timed_out / unknown. DOM/CSS
                 // vocabulary is a separate set: succeeded / failed /
                 // running / pending. Previous code emitted
                 // `"status-" + a.status` — producing `.status-success` /
@@ -1267,8 +1270,8 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                 // status-class on this span without re-rendering the row.
                 html += "<td><span class=\"status-badge per-agent-status " + status_cls + "\">" +
                         html_escape(a.status) + "</span></td>";
-                // A server-decided outcome has no exit code or duration: "0" would read as
-                // a clean exit.
+                // No exit code or duration for a server-decided outcome: with no answer, a
+                // "0" would read as a clean exit.
                 if (drawer_server_outcome(a.status)) {
                     html += "<td class=\"per-agent-exit-code\">—</td><td>—</td>";
                 } else {

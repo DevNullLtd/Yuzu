@@ -1297,15 +1297,21 @@ TEST_CASE("executions drawer: a device the server gave up on is counted and list
     h.make_def("def-G", "G def");
     const auto eid = h.make_exec("def-G", "completed", 3, 1, 0, 1735689600, "carol");
     h.agent_status(eid, "agent-in", "success");
+    h.agent_status(eid, "agent-running", "running");
     REQUIRE(h.tracker->record_dispatch_targets(
         eid,
         {{"agent-in", yuzu::server::TargetDisposition::Contacted},
          {"agent-silent", yuzu::server::TargetDisposition::Contacted},
+         {"agent-lost", yuzu::server::TargetDisposition::Contacted},
+         {"agent-running", yuzu::server::TargetDisposition::Contacted},
          {"agent-out", yuzu::server::TargetDisposition::Contacted}},
         /*connected_only=*/false));
-    // What the deadline sweep stores for a silent device: an outcome, and no agent row.
+    // What the deadline sweep stores for a device it gives up on: an outcome on the target,
+    // with no agent row (silent, lost, out) or over a stored `running` one.
     exec_sql(db.dsn(), "UPDATE execution_tracker.execution_target SET outcome = 'timed_out' "
-                       "WHERE agent_id IN ('agent-silent', 'agent-out')");
+                       "WHERE agent_id IN ('agent-silent', 'agent-running', 'agent-out')");
+    exec_sql(db.dsn(), "UPDATE execution_tracker.execution_target SET outcome = 'unknown' "
+                       "WHERE agent_id = 'agent-lost'");
 
     const auto failed_kpi = [](int n) {
         return "exec-kpi-value--err\">" + std::to_string(n) + "</div>";
@@ -1313,10 +1319,13 @@ TEST_CASE("executions drawer: a device the server gave up on is counted and list
     auto all = h.sink.Get("/fragments/executions/" + eid + "/detail");
     REQUIRE(all);
     REQUIRE(all->status == 200);
-    CHECK(all->body.find(failed_kpi(2)) != std::string::npos);
-    CHECK(occurrences(all->body, "status-failed\">timed_out</span>") == 2);
-    CHECK(occurrences(all->body, "<td class=\"per-agent-exit-code\">—</td>") == 2);
-    CHECK(occurrences(all->body, "agent-cell agent-cell--failed") == 2);
+    CHECK(all->body.find(failed_kpi(4)) != std::string::npos);
+    CHECK(occurrences(all->body, "status-failed\">timed_out</span>") == 3);
+    CHECK(occurrences(all->body, "status-failed\">unknown</span>") == 1);
+    // Exit code and duration are both dashed, also over the stored running row.
+    CHECK(occurrences(all->body, "<td class=\"per-agent-exit-code\">—</td><td>—</td>") == 4);
+    CHECK(occurrences(all->body, "agent-cell agent-cell--failed") == 4);
+    CHECK(all->body.find("data-given-up-unread") == std::string::npos);
 
     // Confined: only the in-scope silent device is added, and the total counts what is shown.
     h.fleet_read_scope = yuzu::server::authz::VisibleSet{
@@ -1329,6 +1338,17 @@ TEST_CASE("executions drawer: a device the server gave up on is counted and list
           std::string::npos);
     CHECK(occurrences(scoped->body, "status-failed\">timed_out</span>") == 1);
     CHECK(scoped->body.find("agent-out") == std::string::npos);
+
+    // The extra read fails: the stored rows are still served, with a notice, not a 503.
+    h.fleet_read_scope = std::nullopt;
+    exec_sql(db.dsn(), "ALTER TABLE execution_tracker.execution_target RENAME TO target_hidden_3844");
+    auto degraded = h.sink.Get("/fragments/executions/" + eid + "/detail");
+    exec_sql(db.dsn(), "ALTER TABLE execution_tracker.target_hidden_3844 RENAME TO execution_target");
+    REQUIRE(degraded);
+    CHECK(degraded->status == 200);
+    CHECK(degraded->body.find("data-given-up-unread=\"true\"") != std::string::npos);
+    CHECK(degraded->body.find("agent-in") != std::string::npos);
+    CHECK(degraded->body.find("agent-silent") == std::string::npos);
 }
 
 TEST_CASE("executions page detail: the responses list is scope-filtered before the total and "
