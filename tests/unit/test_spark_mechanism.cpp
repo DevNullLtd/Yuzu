@@ -19960,6 +19960,405 @@ TEST_CASE("File spark (real mechanism): a shelter replaced at the same path is n
     CHECK_FALSE(ec); // the torn-down slot's handle on the old directory is closed too
 }
 
+namespace {
+/// One file whose directory (base/p/watched) does NOT exist: the watch is sheltered by base/p,
+/// whose parent is base. Armed and settled: the shelter exists, coverage is None, and the one
+/// owed shelter confirmation has landed, so nothing is about to re-probe by itself.
+struct F2ShelterRig {
+    F2Tree tree;
+    Collector got;
+    SparkEngine engine;
+    ISparkMechanism* raw{nullptr};
+    SparkEngine::ConsumerId consumer{0};
+    SparkSpec spec;
+    SparkEngine::SubscriptionId sub{0};
+    std::string key;
+    F2ShelterRig(const char* tag, FileMechanismTestControls ctl) : tree(tag) {
+        std::error_code ec;
+        std::filesystem::remove_all(tree.watched, ec);
+        REQUIRE_FALSE(ec);
+        spec = file_spec(tree.file.string());
+        auto mech = make_file_mechanism(nullptr, 0ms);
+        raw = mech.get();
+        REQUIRE(engine.register_mechanism(SparkType::File, std::move(mech)).has_value());
+        REQUIRE(set_file_test_controls_for_test(*raw, std::move(ctl)));
+        auto c = engine.register_consumer("c", got.handler());
+        REQUIRE(c.has_value());
+        consumer = *c;
+        auto s = engine.arm(consumer, spec);
+        REQUIRE(s.has_value());
+        sub = *s;
+        key = spark_key(spec);
+        engine.start();
+        REQUIRE(eventually([&] { return d().live_ancestors == 1; }, kDeafBound));
+        quiesce_probes();
+    }
+    ~F2ShelterRig() {
+        engine.disarm(sub);
+        engine.stop();
+    }
+    FileMechanismDebugCounters d() { return f2_counters(*raw); }
+    std::size_t fired() { return count_kind(got, key, SparkEventKind::Fired); }
+    /// No probe launched across two 200 ms samples.
+    void quiesce_probes() {
+        std::uint64_t last = d().probe_launched;
+        REQUIRE(eventually(
+            [&] {
+                std::this_thread::sleep_for(200ms);
+                const auto now = d().probe_launched;
+                const bool same = now == last;
+                last = now;
+                return same;
+            },
+            kDeafBound));
+    }
+    /// Create the target's directory and file at the ORIGINAL path.
+    void create_target() {
+        std::error_code ec;
+        std::filesystem::create_directories(tree.watched, ec);
+        REQUIRE_FALSE(ec);
+        std::ofstream(tree.file) << "appeared";
+    }
+};
+} // namespace
+
+TEST_CASE("File spark (real mechanism): a shelter renamed away is noticed through the watch on "
+          "ITS parent, and the target is found under its replacement (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    for (const bool armed : {true, false}) {
+        CAPTURE(armed);
+        auto ctl = f2_controls();
+        ctl.parent_sentinel_off = !armed;
+        F2ShelterRig rig("shelter_rename", std::move(ctl));
+        if (armed) {
+            REQUIRE(rig.d().live_sentinels == 1); // the sentinel on base, for the shelter base/p
+            REQUIRE(rig.d().sentinel_unarmed_now_shelter == 0);
+        } else {
+            REQUIRE(rig.d().live_sentinels == 0);
+        }
+        // The shelter itself is renamed away and LEFT ALONE: nothing changes inside it, so its
+        // own read never completes. A new directory takes its path and the target appears there.
+        std::error_code ec;
+        std::filesystem::rename(rig.tree.p, rig.tree.base / "p_old", ec);
+        REQUIRE_FALSE(ec);
+        std::filesystem::create_directory(rig.tree.p, ec);
+        REQUIRE_FALSE(ec);
+        rig.create_target();
+        if (armed) {
+            // Mutation M19: a shelter record takes no action -> identical to the control below.
+            CHECK(eventually(
+                [&] { return deaf_coverage(rig.engine, rig.sub) == SparkCoverage::Notification; },
+                kDeafBound));
+            CHECK(eventually([&] { return rig.fired() >= 1; }, kDeafBound));
+            CHECK(rig.d().sentinel_shelter_invalidations >= 1);
+        } else {
+            // The control documents the state before this change (and of a shelter whose
+            // parent cannot be watched, until its slow re-confirmation): deaf.
+            std::this_thread::sleep_for(1500ms);
+            CHECK(deaf_coverage(rig.engine, rig.sub) == SparkCoverage::None);
+            CHECK(rig.fired() == 0);
+        }
+        CHECK(rig.d().pass_failed == 0);
+        CHECK(rig.d().sentinel_refcount_mismatch == 0);
+    }
+}
+
+TEST_CASE("File spark (real mechanism): a shelter invalidated by its sentinel is torn down with "
+          "its read still live, and nothing leaks (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    for (const bool retire_throws : {false, true}) {
+        CAPTURE(retire_throws);
+        F2Tree* tree_ptr = nullptr;
+        {
+            F2ShelterRig rig("shelter_teardown", f2_controls());
+            tree_ptr = &rig.tree;
+            REQUIRE(rig.d().live_sentinels == 1);
+            const auto teardowns = rig.d().sentinel_shelter_live_teardowns;
+            if (retire_throws) {
+                // The retire of the live slot throws once: it must stay whole, cancelled, and
+                // be reclaimed when its completion drains.
+                REQUIRE(set_file_retire_fault_hook_for_test(
+                    *rig.raw, [] { throw std::bad_alloc(); }));
+            }
+            std::error_code ec;
+            std::filesystem::rename(rig.tree.p, rig.tree.base / "p_old", ec);
+            REQUIRE_FALSE(ec);
+            // Fenced on the counter, not on a transient reading of the retiring gauge.
+            // Mutation M32: the invalidation erases a live slot without cancel-and-retire ->
+            // this counter does not move (and the kernel would write into freed memory).
+            REQUIRE(eventually(
+                [&] { return rig.d().sentinel_shelter_live_teardowns == teardowns + 1; },
+                kDeafBound));
+            // The dependent re-shelters (now under base, the nearest directory that exists).
+            CHECK(eventually(
+                [&] {
+                    const auto d = rig.d();
+                    return d.live_ancestors == 1 && d.retiring == 0;
+                },
+                kDeafBound));
+            CHECK(rig.d().pass_failed == 0);
+            CHECK(rig.d().sentinel_refcount_mismatch == 0);
+            CHECK(rig.raw->stats().quarantined_total == 0);
+            // Move it out of the way so the rename oracle below has only `base` to consider.
+            std::filesystem::rename(rig.tree.base / "p_old", rig.tree.root / "p_old", ec);
+            REQUIRE_FALSE(ec);
+            rig.engine.disarm(rig.sub);
+            rig.engine.stop();
+            std::filesystem::rename(rig.tree.base, rig.tree.root / "base_renamed", ec);
+            CHECK_FALSE(ec); // no handle left anywhere below (or on a moved) `base`
+            std::filesystem::rename(rig.tree.root / "p_old", rig.tree.root / "p_old2", ec);
+            CHECK_FALSE(ec);
+        }
+        (void)tree_ptr;
+    }
+}
+
+TEST_CASE("File spark (real mechanism): sentinel-driven shelter invalidation is bounded by the "
+          "floor (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    auto ctl = f2_controls();
+    ctl.sentinel_floor = 2000ms;
+    F2ShelterRig rig("shelter_floor", std::move(ctl));
+    REQUIRE(rig.d().live_sentinels == 1);
+    const auto d0 = rig.d();
+    const auto away = rig.tree.base / "p_away";
+    const auto t0 = std::chrono::steady_clock::now();
+    std::error_code ec;
+    int cycles = 0;
+    for (; cycles < 10 && std::chrono::steady_clock::now() - t0 < 6000ms; ++cycles) {
+        std::filesystem::rename(rig.tree.p, away, ec);
+        REQUIRE_FALSE(ec);
+        std::filesystem::rename(away, rig.tree.p, ec);
+        REQUIRE_FALSE(ec);
+        std::this_thread::sleep_for(250ms);
+    }
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0);
+    const auto d = rig.d();
+    const auto invalidations = d.sentinel_shelter_invalidations - d0.sentinel_shelter_invalidations;
+    INFO(cycles << " rename cycles in " << elapsed.count() << " ms: " << invalidations
+                << " invalidations (floor 2000 ms)");
+    CHECK(invalidations >= 1); // not vacuous
+    // Mutation M21: no shelter floor -> one invalidation (a teardown, a probe and a resync per
+    // dependent) per cycle.
+    CHECK(invalidations <= static_cast<std::uint64_t>(elapsed.count() / 2000 + 1));
+    CHECK(d.retiring <= 2);
+    CHECK(d.pass_failed == 0);
+    CHECK(rig.raw->stats().watch_rejected_total == 0);
+}
+
+TEST_CASE("File spark (real mechanism): a shelter invalidation the retiring gate holds back, or "
+          "that keeps failing, never spins the worker and is not lost (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    SECTION("held behind the half-cap gate") {
+        const auto controls = [&](std::size_t bias) {
+            auto ctl = f2_controls();
+            ctl.shelter_gate_retiring_bias = bias; // counts toward the gate only
+            return ctl;
+        };
+        F2ShelterRig rig("shelter_gate", controls(1'000));
+        REQUIRE(rig.d().live_sentinels == 1);
+        const auto d0 = rig.d();
+        std::error_code ec;
+        std::filesystem::rename(rig.tree.p, rig.tree.base / "p_old", ec);
+        REQUIRE_FALSE(ec);
+        // The precondition FIRST: the invalidation is due and is being refused.
+        REQUIRE(eventually(
+            [&] { return rig.d().sentinel_gate_deferred >= d0.sentinel_gate_deferred + 2; },
+            kDeafBound));
+        const auto p0 = rig.d().sweep_passes;
+        std::this_thread::sleep_for(1500ms);
+        const auto passes = rig.d().sweep_passes - p0;
+        INFO("sweep passes in 1500 ms with a shelter invalidation held by the gate: " << passes);
+        // Mutation M35: a gated due item not restamped -> a zero timeout every pass, thousands.
+        CHECK(passes <= 200);
+        CHECK(rig.d().sentinel_shelter_invalidations == d0.sentinel_shelter_invalidations);
+        CHECK(rig.d().live_ancestors == 1); // the debt is kept, the shelter untouched
+        // The gate opens: the invalidation runs.
+        REQUIRE(set_file_test_controls_for_test(*rig.raw, controls(0)));
+        CHECK(eventually(
+            [&] {
+                return rig.d().sentinel_shelter_invalidations ==
+                       d0.sentinel_shelter_invalidations + 1;
+            },
+            kDeafBound));
+        CHECK(rig.d().pass_failed == 0);
+        CHECK(rig.raw->stats().watch_rejected_total == 0); // the bias never reaches watch()
+    }
+    SECTION("failing every time it is tried") {
+        auto fail = std::make_shared<std::atomic<bool>>(true);
+        const auto controls = [&] {
+            auto ctl = f2_controls();
+            ctl.ancestor_invalidate_fail_hook = [fail](std::wstring_view) {
+                if (fail->load(std::memory_order_acquire))
+                    throw std::bad_alloc();
+            };
+            return ctl;
+        };
+        F2ShelterRig rig("shelter_inval_fail", controls());
+        REQUIRE(rig.d().live_sentinels == 1);
+        const auto d0 = rig.d();
+        std::error_code ec;
+        std::filesystem::rename(rig.tree.p, rig.tree.base / "p_old", ec);
+        REQUIRE_FALSE(ec);
+        REQUIRE(eventually(
+            [&] { return rig.d().sentinel_local_failures >= d0.sentinel_local_failures + 2; },
+            kDeafBound));
+        const auto p0 = rig.d().sweep_passes;
+        std::this_thread::sleep_for(1500ms);
+        const auto passes = rig.d().sweep_passes - p0;
+        INFO("sweep passes in 1500 ms with the invalidation failing every time: " << passes);
+        // Mutation M41: a caught invalidation failure not restamped -> the pass succeeds, no
+        // backoff engages, and the expired due time is a zero timeout: thousands.
+        CHECK(passes <= 200);
+        CHECK(rig.d().pass_failed == 0); // caught locally: never a failed pass
+        CHECK(rig.d().live_ancestors == 1); // the debt is kept
+        CHECK(rig.d().sentinel_shelter_invalidations == d0.sentinel_shelter_invalidations);
+        fail->store(false, std::memory_order_release);
+        CHECK(eventually(
+            [&] {
+                return rig.d().sentinel_shelter_invalidations ==
+                       d0.sentinel_shelter_invalidations + 1;
+            },
+            60'000ms)); // the capped backoff (30 s at most) must elapse once
+    }
+}
+
+TEST_CASE("File spark (real mechanism): a shelter whose parent cannot be watched is re-confirmed "
+          "slowly, and only while it is unarmed (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    auto deny = std::make_shared<std::atomic<bool>>(true);
+    const auto controls = [&] {
+        auto ctl = f2_controls();
+        ctl.backend_retry_base = 100ms; // re-confirmation period: ten times this, 1 s
+        ctl.sentinel_open_hook = [deny](std::wstring_view) -> unsigned long {
+            return deny->load(std::memory_order_acquire) ? 5 : 0;
+        };
+        return ctl;
+    };
+    F2ShelterRig rig("shelter_unarmed", controls());
+    {
+        const auto d = rig.d();
+        REQUIRE(d.live_sentinels == 0);
+        // The gauges are split by member kind: this is a shelter resting on the slow
+        // re-confirmation only, not a watched directory resting on the periodic check.
+        CHECK(d.sentinel_unarmed_now_shelter == 1);
+        CHECK(d.sentinel_unarmed_now_target == 0);
+    }
+    // (ii) Nothing changes for three periods: about one probe per period, and no fire.
+    const auto d0 = rig.d();
+    std::this_thread::sleep_for(3300ms);
+    {
+        const auto d = rig.d();
+        const auto probes = d.probe_launched - d0.probe_launched;
+        INFO("probes in 3300 ms, period 1000 ms: " << probes);
+        CHECK(probes >= 2);
+        CHECK(probes <= 5);
+        CHECK(d.sentinel_shelter_reconfirms >= d0.sentinel_shelter_reconfirms + 2);
+        CHECK(rig.fired() == 0);
+        CHECK(deaf_coverage(rig.engine, rig.sub) == SparkCoverage::None);
+    }
+    // (i) The shelter is replaced at the same path and the target created under the new one:
+    // the next re-confirmation commits Target mode, WITH a fire. Mutation M36: the
+    // re-confirmation without the reappearance latch -> a silent Target commit.
+    std::error_code ec;
+    std::filesystem::rename(rig.tree.p, rig.tree.base / "p_old", ec);
+    REQUIRE_FALSE(ec);
+    std::filesystem::create_directory(rig.tree.p, ec);
+    REQUIRE_FALSE(ec);
+    rig.create_target();
+    CHECK(eventually(
+        [&] { return deaf_coverage(rig.engine, rig.sub) == SparkCoverage::Notification; },
+        kDeafBound));
+    CHECK(eventually([&] { return rig.fired() >= 1; }, kDeafBound));
+    CHECK(rig.d().pass_failed == 0);
+}
+
+TEST_CASE("File spark (real mechanism): once a shelter's parent can be watched the sentinel is "
+          "armed by the next re-confirmation, which then stops (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    auto deny = std::make_shared<std::atomic<bool>>(true);
+    const auto controls = [&] {
+        auto ctl = f2_controls();
+        ctl.backend_retry_base = 100ms;
+        ctl.sentinel_open_hook = [deny](std::wstring_view) -> unsigned long {
+            return deny->load(std::memory_order_acquire) ? 5 : 0;
+        };
+        return ctl;
+    };
+    F2ShelterRig rig("shelter_rearm", controls());
+    REQUIRE(rig.d().live_sentinels == 0);
+    deny->store(false, std::memory_order_release);
+    REQUIRE(eventually([&] { return rig.d().live_sentinels == 1; }, kDeafBound));
+    CHECK(rig.d().sentinel_unarmed_now_shelter == 0);
+    // The arm owes exactly one more probe (the shelter could have been renamed between the
+    // probe's opens and the arm), and then nothing: armed means no more re-confirmation.
+    // Mutation M37: the re-confirmation runs while armed -> probes keep coming every period.
+    rig.quiesce_probes();
+    const auto probes = rig.d().probe_launched;
+    const auto reconfirms = rig.d().sentinel_shelter_reconfirms;
+    std::this_thread::sleep_for(2500ms); // two and a half periods
+    CHECK(rig.d().probe_launched == probes);
+    CHECK(rig.d().sentinel_shelter_reconfirms == reconfirms);
+    CHECK(rig.fired() == 0);
+    // And the armed sentinel works: the shelter renamed away, the target under its replacement.
+    std::error_code ec;
+    std::filesystem::rename(rig.tree.p, rig.tree.base / "p_old", ec);
+    REQUIRE_FALSE(ec);
+    std::filesystem::create_directory(rig.tree.p, ec);
+    REQUIRE_FALSE(ec);
+    rig.create_target();
+    CHECK(eventually(
+        [&] { return deaf_coverage(rig.engine, rig.sub) == SparkCoverage::Notification; },
+        kDeafBound));
+}
+
+TEST_CASE("File spark (real mechanism): a shelter replaced between the probe's opens and the arm "
+          "of its sentinel is still found (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    // The arm gap on an UNCHANGED shelter. The re-confirmation probe opens the shelter's parent
+    // and the shelter, and is parked there. The shelter is then renamed away and a new one,
+    // with the target, created at its path. The commit arms the sentinel AFTER both changes;
+    // the fresh handle and the slot both identify the OLD shelter, so path and identity agree.
+    auto deny = std::make_shared<std::atomic<bool>>(true);
+    auto gate = std::make_shared<F2Gate>();
+    F2GateRelease release_at_exit{gate};
+    const auto controls = [&] {
+        auto ctl = f2_controls();
+        ctl.backend_retry_base = 100ms;
+        ctl.sentinel_open_hook = [deny](std::wstring_view) -> unsigned long {
+            return deny->load(std::memory_order_acquire) ? 5 : 0;
+        };
+        ctl.probe_post_open_hook = [gate](std::wstring_view) { gate->wait_if_parking(); };
+        return ctl;
+    };
+    F2ShelterRig rig("shelter_arm_gap", controls());
+    REQUIRE(rig.d().live_sentinels == 0);
+    const auto parked0 = gate->parked.load();
+    gate->park.store(true, std::memory_order_release);
+    deny->store(false, std::memory_order_release);
+    // The next re-confirmation probe has opened the parent and the shelter, and waits.
+    REQUIRE(eventually([&] { return gate->parked.load() >= parked0 + 1; }, kDeafBound));
+    std::error_code ec;
+    std::filesystem::rename(rig.tree.p, rig.tree.base / "p_old", ec);
+    REQUIRE_FALSE(ec);
+    std::filesystem::create_directory(rig.tree.p, ec);
+    REQUIRE_FALSE(ec);
+    rig.create_target();
+    const auto probes = rig.d().probe_launched;
+    gate->release();
+    REQUIRE(eventually([&] { return rig.d().live_sentinels == 1; }, kDeafBound));
+    // Mutation M39: an arm transition on a reused shelter owes no confirmation -> no further
+    // probe (the slow re-confirmation has stopped: the sentinel is armed), and the watch stays
+    // sheltered by a directory that is no longer at its path, for good.
+    CHECK(eventually([&] { return rig.d().probe_launched >= probes + 1; }, kDeafBound));
+    CHECK(eventually(
+        [&] { return deaf_coverage(rig.engine, rig.sub) == SparkCoverage::Notification; },
+        kDeafBound));
+    CHECK(eventually([&] { return rig.fired() >= 1; }, kDeafBound));
+    CHECK(rig.d().pass_failed == 0);
+}
+
 TEST_CASE("File spark (real mechanism): a failed ancestor re-arm plus a failing re-probe faults "
           "the watch inside the bound and recovers (#5719 item 5)",
           "[spark][mechanism][windows][5719]") {

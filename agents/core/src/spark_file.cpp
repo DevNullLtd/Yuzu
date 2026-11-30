@@ -645,6 +645,16 @@ struct FileProbeJob {
                 r.mode = WatchMode::Ancestor;
                 return r;
             }
+            // The shelter's PARENT first, like the Target branch (#7877 F2), unless the walk has
+            // no budget left for one more open: then the shelter is reported unarmed (`budget`)
+            // and a dependent's later re-confirmation tries again.
+            if (Clock::now() - t0 > traversal_budget) {
+                drop_parent(r);
+                r.parent_tried = true;
+                r.parent_reason = fsn::UnarmedReason::Budget;
+            } else {
+                open_parent(anc, r);
+            }
             DirHandle h;
             if (open_dir(anc, h, err)) {
                 // The shelter's identity, from the exact handle that is returned (#7877 F2):
@@ -666,6 +676,7 @@ struct FileProbeJob {
             // scratch (a fresh walk) on the next scheduled probe — never a
             // silent give-up (the pre-PR-B2 arm_ancestor() used to erase the
             // candidate slot and return false here with no further recovery).
+            drop_parent(r); // the shelter was not opened: nothing for this parent to guard
             r.err = err;
             r.stage = "CreateFileW(ancestor)";
             r.mode = WatchMode::Ancestor;
@@ -917,6 +928,22 @@ struct DirWatch {
     std::uint64_t verify_slot_id{0};     ///< ... of this slot
     Clock::time_point debt_wait_since{}; ///< first pass the debt was due and not launched; {} = none
     bool debt_starved{false};            ///< that wait passed three floors (counted and warned once)
+    // Shelter side of the parent watch (#7877 F2). An ancestor shelter is a sentinel MEMBER
+    // too (kind Shelter, of the watch on ITS parent): a shelter that is renamed away gets no
+    // completion on its own read and nothing ever verifies it. A record naming it, an overflow
+    // or a dead sentinel read sets `shelter_debt`; when due the sweep INVALIDATES the shelter,
+    // which makes every dependent re-probe from its original path. Floor-bounded, because the
+    // response tears a live read down and a rename loop would otherwise be a probe storm.
+    bool shelter_debt{false};              ///< ancestor entries: an invalidation is owed
+    Clock::time_point shelter_due_at{};    ///< ancestor entries: when it may run
+    Clock::time_point shelter_floor_until{}; ///< ancestor entries: floor carried in from dependents
+    unsigned shelter_fail_attempts{0};     ///< ancestor entries: caught invalidation failures in a row
+    /// Ancestor entries: next slow re-confirmation, only while this shelter has NO sentinel
+    /// (epoch = none). An unarmed shelter has no other rename protection at any interval.
+    Clock::time_point shelter_reconfirm_at{};
+    /// Real dirs: when this dependent's shelter was last invalidated by the sentinel. The floor
+    /// anchor has to live HERE: the invalidation destroys the shelter slot itself.
+    Clock::time_point shelter_inval_at{};
     /// The outstanding standalone re-arm job, engaged once its launch is published. Watched
     /// directories only: a shelter's sentinel is re-armed through a dependent's probe.
     std::optional<DetachedCall<FileProbeResult>> sentinel_call;
@@ -2542,6 +2569,8 @@ private:
             if (a && a->sentinel_id == id) {
                 a->sentinel_id = 0;
                 set_sentinel_unarmed_locked(*a, reason, 0, now);
+                note_shelter_debt_locked(*a, now); // same reasoning, shelter side
+                stamp_shelter_reconfirm_locked(*a, now);
             }
     }
 
@@ -2779,6 +2808,43 @@ private:
         return true;
     }
 
+    /// A shelter is owed an invalidation: its name changed in its parent, or records about it
+    /// may have been lost. Due at once, or when the floor carried from its dependents ends.
+    /// Scalars only. Under mu_.
+    void note_shelter_debt_locked(DirWatch& anc, Clock::time_point now) noexcept {
+        if (!anc.shelter_debt) {
+            anc.shelter_debt = true;
+            anc.shelter_due_at = (std::max)(now, anc.shelter_floor_until);
+        }
+        sentinel_debt_created_.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    /// Start (or keep) the slow re-confirmation clock of a shelter that has no sentinel. A
+    /// volume root has no parent and cannot be renamed, so it needs none. Under mu_.
+    void stamp_shelter_reconfirm_locked(DirWatch& anc, Clock::time_point now) noexcept {
+        if (anc.sentinel_id != 0 || anc.sentinel_reason == fsn::UnarmedReason::Root) {
+            anc.shelter_reconfirm_at = {};
+            return;
+        }
+        if (anc.shelter_reconfirm_at == Clock::time_point{})
+            anc.shelter_reconfirm_at = now + 10 * backend_retry_base();
+    }
+
+    /// Attach the sentinel of shelter `anc` from the parent handle a dependent's probe result
+    /// `res` brought, inside that dependent's commit. A shelter's sentinel is armed ONLY here:
+    /// it never runs a job of its own. Returns whether this call took the shelter's sentinel
+    /// from unarmed to armed, or onto a different slot: the caller then owes one more probe of
+    /// the committing dependent, because the shelter may have been renamed between the probe's
+    /// opens and this arm, and a shelter found "the same" by path and by a stale identity gets
+    /// no confirmation otherwise. Under mu_.
+    [[nodiscard]] bool attach_shelter_sentinel_locked(DirWatch& anc, FileProbeResult& res,
+                                                      FilePassWork& work) noexcept {
+        const std::uint64_t before = anc.sentinel_id;
+        const bool armed = attach_sentinel_locked(anc, fsn::MemberKind::Shelter, res, work);
+        stamp_shelter_reconfirm_locked(anc, Clock::now());
+        return armed && anc.sentinel_id != before;
+    }
+
     /// A debt-creating fact for a watched directory. Scalars only. Under mu_.
     void note_sentinel_debt_locked(DirWatch& w, fsn::DebtCause cause, Clock::time_point now) noexcept {
         fsn::note_debt(w.debt, cause, now, sentinel_floor());
@@ -2805,8 +2871,14 @@ private:
         bool changed = false;
         const fsn::MatchCount m = s.members.for_match(
             folded_leaf, file_id, [&](fsn::MemberKind kind, std::wstring_view map_key) noexcept {
-                if (kind != fsn::MemberKind::Target)
+                if (kind == fsn::MemberKind::Shelter) {
+                    for (auto& [k, a] : ancestors_)
+                        if (a && a->sentinel_id == s.id && std::wstring_view(a->map_key) == map_key) {
+                            note_shelter_debt_locked(*a, now);
+                            changed = true;
+                        }
                     return;
+                }
                 if (DirWatch* w = sentinel_target_locked(s.id, map_key)) {
                     note_sentinel_debt_locked(*w, fsn::DebtCause::Event, now);
                     changed = true;
@@ -2840,6 +2912,11 @@ private:
         for (auto& [k, w] : dirs_)
             if (w && w->sentinel_id == s.id) {
                 note_sentinel_debt_locked(*w, fsn::DebtCause::Overflow, now);
+                changed = true;
+            }
+        for (auto& [k, a] : ancestors_)
+            if (a && a->sentinel_id == s.id) {
+                note_shelter_debt_locked(*a, now);
                 changed = true;
             }
         return changed;
@@ -2985,6 +3062,7 @@ private:
             return;
         if (--it->second->refcount > 0)
             return;
+        detach_sentinel_locked(*it->second, fsn::MemberKind::Shelter); // before the retire below
         if (it->second->handle && it->second->io_pending) {
             it->second->removing = true;
             ::CancelIoEx(it->second->handle.get(), &it->second->ov);
@@ -3116,19 +3194,35 @@ private:
         }
         if (w.ancestor_key != akey)
             release_ancestor_locked(w);
+        bool shelter_newly_armed = false;
+        const auto carry_floor = [&](DirWatch& anc) noexcept {
+            // A dependent whose last shelter was invalidated by the sentinel carries the floor
+            // into whichever shelter it lands on.
+            if (w.shelter_inval_at != Clock::time_point{})
+                anc.shelter_floor_until =
+                    (std::max)(anc.shelter_floor_until, w.shelter_inval_at + sentinel_floor());
+        };
         if (w.ancestor_key == akey) {
+            // Already sheltered here. The fresh probe still brought a parent handle: arm (or
+            // re-check) this shelter's sentinel from it before the duplicate is discarded.
+            if (auto same = ancestors_.find(akey); same != ancestors_.end() && same->second) {
+                shelter_newly_armed = attach_shelter_sentinel_locked(*same->second, res, work);
+                carry_floor(*same->second);
+            }
             work.dead_results.push_back(std::move(res)); // duplicate handle — already sheltered here
         } else {
             auto ait = ancestors_.find(akey);
             if (ait != ancestors_.end() && ait->second && !ait->second->removing &&
                 ait->second->io_pending) {
-                work.dead_results.push_back(std::move(res));
                 // Move-assign (nothrow — `akey` is a local, owned value) BEFORE
                 // bumping refcount: a copy-assign here could throw and leave the
                 // refcount incremented with no dependent actually pointing at it
                 // (the same trap-table line-626 hazard create_ancestor_from_
                 // probe_locked's own ordering closes — this reuse path had it
                 // open).
+                shelter_newly_armed = attach_shelter_sentinel_locked(*ait->second, res, work);
+                carry_floor(*ait->second);
+                work.dead_results.push_back(std::move(res));
                 w.ancestor_key = std::move(akey);
                 ait->second->refcount++;
             } else {
@@ -3155,6 +3249,7 @@ private:
                         // via the same path any other cancelled watch uses, free
                         // the key, and create a fresh one below.
                         bool erase_now = true;
+                        detach_sentinel_locked(*ait->second, fsn::MemberKind::Shelter);
                         if (ait->second->removing || ait->second->io_pending) {
                             try {
                                 push_retiring(ait->second);
@@ -3178,6 +3273,17 @@ private:
                     return false; // already routed through fail_backend_locked/
                                   // defer_backend_retry_locked, per report_health
             }
+        }
+        if (shelter_newly_armed) {
+            // "Same shelter" and "sentinel newly armed" are two separate facts (#7877 F2). This
+            // commit just armed (or replaced) the shelter's sentinel AFTER the probe opened the
+            // shelter: a rename in between is on no record, and the path and a stale identity
+            // both still say "same". One more probe, started now that the read is live, sees
+            // it; the reappearance latch makes a resulting Target commit fire. It cannot
+            // perpetuate: the follow-up probe finds the slot armed with an equal identity, which
+            // is a reuse and no transition.
+            w.confirmation_due = true;
+            w.probe_is_reappearance = true;
         }
         if (!same_shelter)
             w.confirmation_due = true; // re-probe the target once more shortly, independent
@@ -3260,10 +3366,17 @@ private:
             ancestors_.erase(akey); // nothing armed yet — safe to discard whole
             return fail("ancestor bookkeeping allocation failed", 0);
         }
+        // The shelter's sentinel first (#7877 F2): its read is issued before the shelter's own.
+        // A new shelter always owes its dependent a confirmation probe (below, via
+        // attach_ancestor_locked), which runs after both reads are live.
+        (void)attach_shelter_sentinel_locked(*slot, res, work);
+        if (w.shelter_inval_at != Clock::time_point{})
+            slot->shelter_floor_until = w.shelter_inval_at + sentinel_floor();
         DirHandle new_handle = std::move(res.handle);
         if (!::CreateIoCompletionPort(new_handle.get(), iocp_.get(),
                                       reinterpret_cast<ULONG_PTR>(slot.get()), 0)) {
             const DWORD err = ::GetLastError();
+            detach_sentinel_locked(*slot, fsn::MemberKind::Shelter);
             ancestors_.erase(akey); // handle never associated — nothing live; safe
             return fail("ancestor IOCP associate failed", err);
         }
@@ -3271,6 +3384,7 @@ private:
                                                     FALSE, kFilter, nullptr, &slot->ov, nullptr) != 0;
         if (!queued) {
             const DWORD err = ::GetLastError();
+            detach_sentinel_locked(*slot, fsn::MemberKind::Shelter);
             ancestors_.erase(akey); // associated but no I/O was ever queued — safe
             return fail("ancestor ReadDirectoryChangesW failed", err);
         }
@@ -3504,6 +3618,10 @@ private:
             if (slot && slot->ancestor_key == dead_key)
                 dependents.push_back(slot.get());
 
+        // After the throwing work above and before the teardown: a throw leaves the shelter a
+        // member, so the retry still has its sentinel.
+        detach_sentinel_locked(anc, fsn::MemberKind::Shelter);
+        anc.shelter_debt = false;
         bool torn_down = true;
         auto ait = ancestors_.find(dead_key);
         if (ait != ancestors_.end() && ait->second.get() == &anc) {
@@ -3856,14 +3974,77 @@ private:
         // Ahead of the dirs_ loop below: an invalidated ancestor's
         // dependents may themselves need a fresh probe reserved this same
         // pass.
+        std::size_t shelters_invalidated = 0;
         for (auto it = ancestors_.begin(); it != ancestors_.end();) {
             if (it->second && it->second->dead_pending_invalidate) {
                 DirWatch& anc = *it->second;
                 ++it; // advance past this entry FIRST — invalidate_ancestor_locked may erase it,
                      // and unordered_map only invalidates iterators to the ERASED element
                 invalidate_ancestor_locked(anc);
-            } else {
+                continue;
+            }
+            if (!it->second || it->second->removing) {
                 ++it;
+                continue;
+            }
+            DirWatch& anc = *it->second;
+            ++it; // as above: the invalidation below may erase this entry
+            if (anc.shelter_debt && now >= anc.shelter_due_at) {
+                // Sentinel-driven invalidation (#7877 F2). It retires the shelter's live read
+                // into retiring_, whose cap gates new File watches, so it is held while that
+                // list is at half its cap and capped per pass. A refusal restamps this item's
+                // OWN due time (never a zero-timeout spin) and is counted.
+                const auto gate = fsn::shelter_invalidation_gate(
+                    shelters_invalidated, retiring_.size() + shelter_gate_retiring_bias_,
+                    retiring_cap());
+                if (gate != fsn::ShelterGate::Admit) {
+                    anc.shelter_due_at = fsn::gate_restamp(now, sweep_cadence());
+                    sentinel_gate_deferred_.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
+                // The floor anchor goes on each dependent first (scalars): the slot is destroyed.
+                for (auto& [dk, dep] : dirs_)
+                    if (dep && dep->ancestor_key == anc.map_key)
+                        dep->shelter_inval_at = now;
+                try {
+                    invalidate_ancestor_locked(anc); // `anc` is gone after this
+                    ++shelters_invalidated;
+                    sentinel_shelter_invalidations_.fetch_add(1, std::memory_order_relaxed);
+                } catch (...) {
+                    // Caught HERE, so the pass succeeds and its backoff never engages: the
+                    // debt is kept and its due time restamped with a doubling backoff, or an
+                    // expired due time would be a zero-timeout spin. (The throw points are all
+                    // before the teardown, so `anc` is intact and still a sentinel member.)
+                    anc.shelter_due_at = fsn::failure_restamp(now, admission_seed(),
+                                                              ++anc.shelter_fail_attempts,
+                                                              kFileAdmissionBackoffCap);
+                    sentinel_local_failures_.fetch_add(1, std::memory_order_relaxed);
+                }
+                continue;
+            }
+            if (anc.sentinel_id == 0 && anc.shelter_reconfirm_at != Clock::time_point{} &&
+                now >= anc.shelter_reconfirm_at) {
+                // The slow re-confirmation of a shelter with NO sentinel: mark ONE idle
+                // dependent to re-probe. That probe brings a fresh parent handle (so the
+                // sentinel is armed if the parent can now be opened), re-opens the shelter by
+                // path (so the identity guard replaces one that was swapped), and commits
+                // Target mode WITH a resync if the target is there (the reappearance latch).
+                // Nothing fires when nothing changed. Not run at all while armed.
+                DirWatch* idle = nullptr;
+                for (auto& [dk, dep] : dirs_)
+                    if (dep && dep->ancestor_key == anc.map_key && dep->probe == ProbeState::Idle) {
+                        idle = dep.get();
+                        break;
+                    }
+                if (idle != nullptr) {
+                    idle->confirmation_due = true;
+                    idle->probe_is_reappearance = true;
+                    anc.shelter_reconfirm_at = now + 10 * backend_retry_base();
+                    sentinel_shelter_reconfirms_.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    anc.shelter_reconfirm_at = fsn::gate_restamp(now, sweep_cadence());
+                    sentinel_gate_deferred_.fetch_add(1, std::memory_order_relaxed);
+                }
             }
         }
         sweep_passes_.fetch_add(1, std::memory_order_relaxed);
@@ -4235,6 +4416,18 @@ private:
         for (const auto& [akey, aslot] : ancestors_) {
             if (aslot && aslot->dead_pending_invalidate) {
                 wake = std::min(wake, now);
+                any = true;
+            }
+            if (!aslot || aslot->removing)
+                continue;
+            // Both stamps are restamped by the sweep whenever it serves OR refuses them, so
+            // neither can return a zero timeout twice.
+            if (aslot->shelter_debt) {
+                wake = std::min(wake, aslot->shelter_due_at);
+                any = true;
+            }
+            if (aslot->sentinel_id == 0 && aslot->shelter_reconfirm_at != Clock::time_point{}) {
+                wake = std::min(wake, aslot->shelter_reconfirm_at);
                 any = true;
             }
         }
