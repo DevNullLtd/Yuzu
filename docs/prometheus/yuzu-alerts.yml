@@ -1374,6 +1374,40 @@ groups:
             Caveat: an occurrence in the ~1h window right after this
             process started may be missed (increase() startup-window gap).
 
+      # HA WS-13 slice 13.7 (#7062) — the server could not deliver a command to a
+      # gateway's management plane. The spike (docs/ha-spikes/ws13-0-gateway-failover.md,
+      # finding 5) showed that behind a dead `--gateway-command-addr` node no probe was
+      # delivered and the only server-side signal was this counter rising: the
+      # execution row records `gateway_unavailable` about six seconds after the
+      # command was audited as sent, so an operator sees "sent" first.
+      - alert: YuzuGatewayForwardUnavailable
+        expr: |
+          increase(yuzu_server_gateway_forward_total{status="unavailable"}[10m]) > 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Commands to gateway-connected agents are not being delivered ({{ $value }} in 10m, cluster {{ $labels.cluster_id }})"
+          description: >-
+            SendCommand to the gateway management plane failed UNAVAILABLE on
+            every one of its 3 attempts, or the forwarding pool is configured
+            but unusable (cluster_id="unknown"). The command was NOT delivered
+            and is not retried by the outbox: its execution row ends
+            `gateway_unavailable`, a missed scheduled occurrence does not run
+            again, and a protective command (quarantine, release) is among
+            them (the quarantine reconciler re-drives a stored quarantine
+            once the address reaches a live node; it cannot while this
+            alert fires). Most often the node behind `--gateway-command-addr` is down
+            or silently dropping traffic, or the one name in front of the
+            gateway nodes resolves to a dead node (HA WS-13 slice 13.7, #7062;
+            the keepalive finds a silent node in about 40 s). Check the
+            management address, then the gateway nodes behind it. On the device
+            page only "Confirmed on device at the last status read" is evidence
+            that a quarantine applied. See docs/user-manual/gateway.md
+            "Management address" and ADR-2002 §7f (f).
+            Caveat: an occurrence in the ~10m window right after this process
+            started may be missed (increase() startup-window gap).
+
       # HA WS-4 #4555 — gateway multi-node cluster FORMATION (ADR-2002 §7b).
       # Fail-open boot semantics (a node that resolves zero peers still boots
       # and serves its own agents fine) mean a misconfigured seed name fails
