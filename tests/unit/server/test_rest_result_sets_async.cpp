@@ -4246,8 +4246,12 @@ TEST_CASE("from-inventory-query: a failed continuation does not create a partial
     AsyncHarness h(pool, /*with_dispatch=*/true, &inventory);
     const auto ids = yuzu::test::seed_paged_inventory(db.dsn());
     const auto parent = h.seed_materialized("paged-parent", ids);
-    const bool stale_ordering = GENERATE(false, true);
-    if (stale_ordering)
+    using Fault = yuzu::test::ParentReadFault;
+    const auto fault =
+        GENERATE(Fault::Continuation, Fault::StaleOrdering, Fault::CatalogPermission);
+    if (fault == Fault::CatalogPermission)
+        yuzu::test::deny_parent_catalog_read(db.dsn(), pool);
+    else if (fault == Fault::StaleOrdering)
         yuzu::test::seed_stale_result_set_collation(db.dsn());
     else
         yuzu::test::fail_on_second_result_page(db.dsn());
@@ -4258,7 +4262,13 @@ TEST_CASE("from-inventory-query: a failed continuation does not create a partial
     request["parent_id"] = parent;
     const auto body = h.post("/api/v1/result-sets/from-inventory-query", request.dump(), status);
     REQUIRE(status == 503);
-    if (stale_ordering) {
+    if (fault == Fault::CatalogPermission) {
+        CHECK(body["error"]["message"] == "RESULT_SET_CATALOG_PERMISSION_DENIED");
+        const auto& detail = body["error"];
+        CHECK(detail.at("retry_after_ms").is_null());
+        CHECK(detail.at("remediation") ==
+              "restore catalog privileges for the Yuzu PostgreSQL role");
+    } else if (fault == Fault::StaleOrdering) {
         CHECK(body["error"]["message"].get<std::string>().find("RESULT_SET_ORDERING_UNAVAILABLE") !=
               std::string::npos);
         CHECK(body["error"]["retry_after_ms"] == 60000);

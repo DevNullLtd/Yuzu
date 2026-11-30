@@ -5022,8 +5022,9 @@ The check repeats every hour while its picture is settled (the last conclusive v
 **Inventory-query result sets with a parent.** This producer checks the collation on its
 own database connection in the same transaction as the membership read. Different versions,
 a missing actual version for a recorded version, or an invalid index in `result_set_store`
-when the versions agree return `RESULT_SET_ORDERING_UNAVAILABLE`. A catalog query failure
-returns the ordinary store-error response. Both failures leave the child uncreated. The
+when the versions agree return `RESULT_SET_ORDERING_UNAVAILABLE`. SQLSTATE 42501 returns
+`RESULT_SET_CATALOG_PERMISSION_DENIED` with a null retry hint. Restore the Yuzu PostgreSQL
+role’s catalog privileges. Other catalog query failures return the ordinary store error. Both failures leave the child uncreated. The
 result-set check has no dedicated metric or alert. Repair the indexes before refreshing
 the recorded version. Equal versions release the refusal if the check finds no invalid
 result-set index. PostgreSQL's refresh command cannot establish that the rebuild completed.

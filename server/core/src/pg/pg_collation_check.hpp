@@ -120,12 +120,18 @@ struct CollationFacts {
     /// changes the answer); false otherwise, so a row of the decision table that never reads it
     /// is unaffected.
     bool invalid_index{false};
+    std::string database{}; ///< Name of the database supplying the facts, when available.
+};
+
+struct CollationReadError {
+    std::string message;
+    bool permission_denied{false};
+    std::string database{};
 };
 
 /// Read the default-collation and schema index facts on the caller's connection and snapshot.
-/// The optional database name is used by the periodic operator-facing report.
-[[nodiscard]] std::expected<CollationFacts, std::string>
-read_collation_facts(pg_conn* conn, std::string_view schema, std::string* database = nullptr);
+[[nodiscard]] std::expected<CollationFacts, CollationReadError>
+read_collation_facts(pg_conn* conn, std::string_view schema);
 
 /// Pure. No I/O.
 [[nodiscard]] CollationVerdict decide_collation_verdict(const CollationFacts& facts) noexcept;

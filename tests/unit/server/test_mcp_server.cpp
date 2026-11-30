@@ -45589,8 +45589,12 @@ TEST_CASE("MCP create_result_set_from_inventory_query: a failed continuation lea
     cr.source_payload = "{}";
     auto parent = store->create_materialized(cr, yuzu::test::seed_paged_inventory(store.dsn()));
     REQUIRE(parent.has_value());
-    const bool stale_ordering = GENERATE(false, true);
-    if (stale_ordering)
+    using Fault = yuzu::test::ParentReadFault;
+    const auto fault =
+        GENERATE(Fault::Continuation, Fault::StaleOrdering, Fault::CatalogPermission);
+    if (fault == Fault::CatalogPermission)
+        yuzu::test::deny_parent_catalog_read(store.dsn(), store.pool());
+    else if (fault == Fault::StaleOrdering)
         yuzu::test::seed_stale_result_set_collation(store.dsn());
     else
         yuzu::test::fail_on_second_result_page(store.dsn());
@@ -45606,7 +45610,13 @@ TEST_CASE("MCP create_result_set_from_inventory_query: a failed continuation lea
     REQUIRE(res);
     const auto body = nlohmann::json::parse(res->body);
     CHECK(body["error"]["code"] == kInternalError);
-    if (stale_ordering) {
+    if (fault == Fault::CatalogPermission) {
+        CHECK(body["error"]["message"] == "RESULT_SET_CATALOG_PERMISSION_DENIED");
+        const auto& detail = body["error"]["data"];
+        CHECK(detail.at("retry_after_ms").is_null());
+        CHECK(detail.at("remediation") ==
+              "restore catalog privileges for the Yuzu PostgreSQL role");
+    } else if (fault == Fault::StaleOrdering) {
         CHECK(body["error"]["message"].get<std::string>().find("RESULT_SET_ORDERING_UNAVAILABLE") !=
               std::string::npos);
         CHECK(body["error"]["data"]["retry_after_ms"] == 60000);

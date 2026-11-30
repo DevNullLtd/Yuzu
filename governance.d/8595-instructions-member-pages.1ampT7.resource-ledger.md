@@ -7,6 +7,14 @@
 | Candidate filter and page buffer | A single operation owns its candidate set, each page and the bounded accumulated matches. | No callback escapes the transaction. Stack unwinding destroys the containers. |
 | Test database and instrumentation | Each PostgreSQL fixture owns its isolated database. A local connection installs the fault view. The marker is transaction-local. | RAII releases connections before the database is removed. Captured logging is detached before reading assertions. |
 
+| Extra test resource | Owner and release |
+| --- | --- |
+| Disposable database catalog version | A separately owned test PgConn updates the clone's recorded version. The update commits in the clone; teardown drops the clone. The PgResult and connection are destroyed on every return. |
+| Invalid concurrent index | A separately owned test PgConn attempts a unique index build against repeated parent IDs. PostgreSQL retains the invalid stub on the clone after SQLSTATE 23505. The check reads it and clone teardown drops it. PgResult objects own both the provider query and the failed DDL result. |
+| Catalog lock | The store-fault section owns a PgConn, starts a transaction and takes an ACCESS EXCLUSIVE lock on the clone's pg_attribute. The production pool lease uses a 150 ms lock timeout. Connection destruction rolls the locker transaction back and releases its lock before clone teardown, including assertions and skipped sections. |
+
+| Catalog permission fixture | Revoke function EXECUTE only in the disposable clone. One RAII admin connection and one lease per pool session arrange the restricted read role. Releasing the held leases returns them to this fixture’s isolated pool; its destruction closes the sessions, and clone deletion removes the catalog ACL change. |
+
 ## PostgreSQL collation and the parent-page query
 
 On 23 November 2026 Nathan approved (Instructions wiki D71) using PostgreSQL's existing maintenance rule for this producer. Rebuild affected indexes after a locale change before refreshing the database collation metadata. The comparison and ordering use the same database collation as the index. The check reads the catalog in the transaction that produces the members. An administrator's premature refresh, or changed sort rules with the same reported version, can leave undetected stale indexes. The runbook covers repair and verification of affected sets.

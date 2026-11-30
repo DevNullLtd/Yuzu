@@ -82,6 +82,8 @@ const char* to_string(ResultSetError e) {
         return "RESULT_SET_PINNED";
     case ResultSetError::TooManyMembers:
         return "RESULT_SET_TOO_MANY_MEMBERS";
+    case ResultSetError::CatalogPermissionDenied:
+        return "RESULT_SET_CATALOG_PERMISSION_DENIED";
     case ResultSetError::OrderingUnavailable:
         return "RESULT_SET_ORDERING_UNAVAILABLE";
     case ResultSetError::DbError:
@@ -612,7 +614,9 @@ ResultSetStore::matching_parent_members(const std::string& id,
         const auto facts = pg::read_collation_facts(conn, "result_set_store");
         if (!facts) {
             spdlog::error("ResultSetStore: parent intersection collation query failed: {}",
-                          facts.error());
+                          facts.error().message);
+            if (facts.error().permission_denied)
+                failure = ResultSetError::CatalogPermissionDenied;
             return false;
         }
         const auto ordering = pg::decide_collation_verdict(*facts);

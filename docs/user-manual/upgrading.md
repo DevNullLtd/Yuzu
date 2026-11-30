@@ -241,9 +241,9 @@ The REST and MCP inventory-query producers read a materialized parent in pages. 
 `RESULT_SET_ORDERING_UNAVAILABLE`, check the reason in the server log. Allow any current
 concurrent index rebuild to finish, then retry. For version mismatch, a missing actual
 version, or an invalid index left after a failed rebuild, follow the
-[PostgreSQL collation repair procedure](server-admin.md#postgresql-collation-version). A five-second `RESULT_SET_STORE_UNAVAILABLE` retry hint can also indicate a
-persistent catalog permission problem. Check the server’s parent-intersection error log and
-restore catalog read access when the same refusal persists.
+[PostgreSQL collation repair procedure](server-admin.md#postgresql-collation-version). If PostgreSQL denies catalog access, both producers return
+`RESULT_SET_CATALOG_PERMISSION_DENIED` with a null retry hint. An administrator must restore the
+Yuzu database role’s catalog privileges before retrying.
 
 ## ⚠️ Breaking: second-factor failure budget (auth schema v4), first-run password prompt needs a terminal on Linux and macOS
 

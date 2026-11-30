@@ -117,7 +117,7 @@ before refreshing the recorded version. The indexed keyset relies on this proced
 A premature refresh or a change in sort rules with the same version can leave a stale
 index undetected and a stored child incomplete. Revisit the decision if the keyset or
 supported maintenance procedure changes.
-A catalog SQL error or failed page audits `store_degraded`. Both producers discard accumulated
+A catalog SQL error or failed page audits `store_degraded`. SQLSTATE 42501 requires operator repair and supplies no retry hint. Both producers discard accumulated
 matches before returning the error. Server memory covers the bounded candidates, their
 matches and one page, independently of the parent size. Materialized membership is immutable. The
 child insert references the parent through a foreign key, so a parent removed before insertion

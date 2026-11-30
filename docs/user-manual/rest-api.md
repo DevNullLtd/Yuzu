@@ -9144,7 +9144,7 @@ The parent intersection uses one PostgreSQL snapshot and checks its database col
 before paging. Different versions, a missing actual version for a recorded version, or an invalid result-set index with equal versions return **503**
 `RESULT_SET_ORDERING_UNAVAILABLE` with a 60-second retry hint. A failed continuation
 returns `RESULT_SET_STORE_UNAVAILABLE` with a 5-second retry hint. Neither case creates a
-partial child. See [PostgreSQL collation maintenance](server-admin.md#postgresql-collation-version)
+partial child. A PostgreSQL catalog privilege denial returns **503** `RESULT_SET_CATALOG_PERMISSION_DENIED` with a null retry hint and instructions to restore the database role’s catalog privileges. See [PostgreSQL collation maintenance](server-admin.md#postgresql-collation-version)
 for the check's limits and operator repair steps.
 One behavior worth calling out here: when the underlying inventory read hits
 the server row cap or 8 MiB aggregate payload cap, the route returns **503**

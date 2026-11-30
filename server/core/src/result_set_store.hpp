@@ -220,6 +220,8 @@ enum class ResultSetError {
     DbError,
     /// A parent intersection refused a collation mismatch, unknown actual version or invalid index.
     OrderingUnavailable,
+    /// The PostgreSQL role lacks a privilege needed to read collation facts (SQLSTATE 42501).
+    CatalogPermissionDenied,
     /// The set exists and is owned, but is still `pending`: it has no membership yet, and may
     /// fill. Returned by `member_set_owned` only.
     NotReady,

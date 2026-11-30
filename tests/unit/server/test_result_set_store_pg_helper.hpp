@@ -20,6 +20,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <chrono>
 #include <memory>
 #include <optional>
 #include <string>
@@ -61,6 +62,34 @@ inline std::string seed_stale_result_set_collation(const std::string& dsn) {
     REQUIRE(PQntuples(seed.get()) == 1);
     return std::string_view(PQgetvalue(seed.get(), 0, 0)) == "t" ? "actual version unavailable"
                                                                  : "version mismatch";
+}
+
+enum class ParentReadFault { Continuation, StaleOrdering, CatalogPermission };
+
+/// Exercise real SQLSTATE 42501 on the fixture database only. Keep all leases until each
+/// session has the read-only role. The fixture owns and destroys this pool and clone.
+inline void deny_parent_catalog_read(const std::string& dsn, yuzu::server::pg::PgPool& pool) {
+    using namespace yuzu::server::pg;
+    PgConn admin{PQconnectdb(dsn.c_str())};
+    REQUIRE(PQstatus(admin.get()) == CONNECTION_OK);
+    if (PQserverVersion(admin.get()) < 150000)
+        SKIP("database collation catalog function requires PostgreSQL 15");
+    PgResult privilege{PQexec(admin.get(), "SELECT current_setting('is_superuser')")};
+    REQUIRE(privilege.status() == PGRES_TUPLES_OK);
+    if (std::string_view(PQgetvalue(privilege.get(), 0, 0)) != "on")
+        SKIP("changing the disposable database catalog privilege requires a superuser");
+    PgResult revoke{
+        PQexec(admin.get(), "REVOKE EXECUTE ON FUNCTION "
+                            "pg_catalog.pg_database_collation_actual_version(oid) FROM PUBLIC")};
+    REQUIRE(revoke.ok());
+    std::vector<PgPool::Lease> leases;
+    for (std::size_t i = 0; i < pool.size(); ++i) {
+        auto lease = pool.try_acquire_for(std::chrono::seconds(2));
+        REQUIRE(lease);
+        PgResult change{PQexec(lease.get(), "SET ROLE pg_read_all_data")};
+        REQUIRE(change.ok());
+        leases.push_back(std::move(lease));
+    }
 }
 
 /// Fault after a complete page, on the production connection inside its read-only transaction.
