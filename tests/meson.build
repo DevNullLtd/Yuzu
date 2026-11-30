@@ -3833,8 +3833,9 @@ test('agent-only release lint',
 
 # docker/metadata-action latest flavor (#9074): every metadata-action step in
 # every workflow and composite action sets `flavor: latest=false`, so the
-# explicit raw rule stays the one source of :latest. Lints source text with a
-# mutation self-test.
+# explicit raw rule stays the one source of :latest. Parses with PyYAML, with a
+# mutation self-test; exits 77 (SKIP) where PyYAML is absent. Docs Lint runs it
+# with YUZU_REQUIRE_PYYAML=1, so the gating copy cannot skip.
 test('metadata-action latest flavor lint',
   _python3_test,
   args: [files('test_metadata_action_flavor.py')],

@@ -522,8 +522,12 @@ jobs:
       # docker/metadata-action latest flavor (#9074): every metadata-action step
       # in every workflow and composite action sets `flavor: latest=false`, so
       # the explicit raw rule stays the one source of :latest (v0.16.0 run
-      # 46326352497 failed on a duplicate). Runs a mutation self-test. Stdlib only.
+      # 46326352497 failed on a duplicate). Runs a mutation self-test. Parses
+      # with the runner image's system PyYAML, required here so the lint
+      # cannot skip (exit 77) in this job.
       - name: Metadata-action latest flavor lint
+        env:
+          YUZU_REQUIRE_PYYAML: '1'
         run: python3 -I tests/test_metadata_action_flavor.py
 
       # Agent-bundle release verification (#7529): build-agent-bundle.sh
