@@ -457,9 +457,10 @@ TEST_CASE("live_result_json: the flat-table kinds render their wire format from 
         CHECK(j["columns"] == json::array({"user", "host_or_domain", "logon_type", "session"}));
         CHECK(j["rows"][1] == json::array({"bob", "10.0.0.5", "remote", "pts/0"}));
         CHECK(j["rows"][2] == json::array({"carol", "CORP", "console", "2"}));
-        // Not an escaping kind: a pipe inside a host shifts the cells after it, as on the dashboard.
+        // Not an escaping kind: a pipe inside a host is absorbed by the host cell, and the two cells
+        // after it are read from the end of the row (CPP-1), so logon_type and session never shift.
         const auto [r2, j2] = render("users", "user|d|a|b|c|e\n");
-        CHECK(j2["rows"][0] == json::array({"d", "a", "b", "c"})); // a surplus cell is trimmed
+        CHECK(j2["rows"][0] == json::array({"d", "a|b", "c", "e"}));
     }
     SECTION("netconfig, arp and listening/connections rows") {
         const auto [r, j] = render("netconfig", "ip|eth0|10.0.0.5|24|10.0.0.1\nip|eth0|fe80::1|64|-\n");
@@ -549,6 +550,19 @@ TEST_CASE("live_result_json: the flat-table kinds render their wire format from 
         CHECK(je["notes"].size() == 1);
         // A macOS getifaddrs failure writes nothing with rc 0: device_error, never an empty answer.
         CHECK(live::live_result_json("adapters", "")->empty);
+    }
+    SECTION("adapters: the Windows all-ones speed sentinel (an adapter with no link) reads 0") {
+        // The Windows agent writes UINT64_MAX / 10^6 for an adapter with no link (X1); Linux and macOS
+        // write 0 for unknown. The server maps that exact value, golden below, and nothing else.
+        const auto [r, j] = render("adapters",
+                                   "adapter|Ethernet|AA:BB:CC:DD:EE:FF|1000|up\n"
+                                   "adapter|Wi-Fi|-|18446744073709|down\n"
+                                   "adapter|Other|-|18446744073710|down\n");
+        CHECK(r.count == 3);
+        CHECK(j["rows"][0] == json::array({"Ethernet", "AA:BB:CC:DD:EE:FF", "1000", "up"}));
+        CHECK(j["rows"][1] == json::array({"Wi-Fi", "-", "0", "down"}));
+        CHECK(j["rows"][2] == json::array({"Other", "-", "18446744073710", "down"}));
+        CHECK(r.body.find("18446744073709,") == std::string::npos);
     }
     SECTION("wifi: an escaped pipe in an SSID stays in one cell; both status rows are notes") {
         const auto [r, j] = render("wifi",
@@ -1170,4 +1184,187 @@ TEST_CASE("live_result_json: process_tree with no process row is empty, and text
     REQUIRE(bad);
     CHECK_NOTHROW(json::parse(bad->body));
     CHECK_FALSE(bad->empty);
+}
+
+// ── FIX-A: process_tree bounds (SG-F1, CH-1, CS-F1, CH-2) ───────────────────────────────────────────────
+
+namespace {
+std::string dup_pid_tree(std::size_t n) {
+    std::string t;
+    for (std::size_t i = 0; i < n; ++i)
+        t += "proc|7|0|n|\n";
+    return t;
+}
+std::size_t count_of(const std::string& hay, const std::string& needle) {
+    std::size_t c = 0;
+    for (auto p = hay.find(needle); p != std::string::npos; p = hay.find(needle, p + needle.size()))
+        ++c;
+    return c;
+}
+} // namespace
+
+TEST_CASE("live_result_json: process_tree lists a pid's connections once, however many nodes share the pid",
+          "[live][json][tree][security]") {
+    constexpr std::size_t kNodes = 64;
+    // One connection line near the 1 MiB secondary read cap whose remote address is the bulk of it.
+    const std::size_t big = (1u << 20) - 64;
+    for (const char fill : {'A', '\x01', '\xff'}) {
+        CAPTURE(static_cast<int>(static_cast<unsigned char>(fill)));
+        const std::string conn = "conn|tcp|1.1.1.1|1|" + std::string(big, fill) + "|2|7\n";
+        const auto r = render_tree(dup_pid_tree(kNodes), conns_read(conn));
+        REQUIRE(r);
+        // Unfixed this body was kNodes x the line (about 64 MiB, 6x that for control bytes). Fixed it is
+        // the nodes plus ONE address clamped to kLiveTreeMaxAddrBytes (6 bytes per control byte or
+        // replacement character at most).
+        CHECK(r->body.size() < 64u * 1024u);
+        const auto d = json::parse(r->body);
+        REQUIRE(d["processes"].size() == kNodes);
+        std::size_t listed = 0;
+        for (const auto& p : d["processes"]) {
+            CHECK(p["connections_total"] == 1); // information is not lost on any node
+            if (p.contains("connections")) {
+                ++listed;
+                REQUIRE(p["connections"].size() == 1);
+                CHECK(p["connections"][0]["remote_addr"].get<std::string>().size() <=
+                      6 * live::kLiveTreeMaxAddrBytes);
+            }
+        }
+        CHECK(listed == 1);
+        CHECK(d["processes"][0].contains("connections")); // the first node of the pid
+        CHECK_FALSE(r->truncated); // a connection cut never refuses the REST answer
+        bool says_shared = false, says_cut = false;
+        for (const auto& n : d["notes"]) {
+            says_shared = says_shared || n.get<std::string>().find("share a pid") != std::string::npos;
+            says_cut = says_cut || n.get<std::string>().find("cut to their byte bound") != std::string::npos;
+        }
+        CHECK(says_shared);
+        CHECK(says_cut);
+    }
+}
+
+TEST_CASE("live_result_json: process_tree sixteen fat connections on one pid stay bounded",
+          "[live][json][tree][security]") {
+    const std::size_t each = (1u << 20) / 16 - 64;
+    std::string conns;
+    for (int i = 0; i < 16; ++i)
+        conns += "conn|tcp|1.1.1.1|" + std::to_string(1000 + i) + "|" + std::string(each, 'B') + "|2|7\n";
+    const auto r = render_tree(dup_pid_tree(64), conns_read(conns));
+    REQUIRE(r);
+    CHECK(r->body.size() < 128u * 1024u);
+    const auto d = json::parse(r->body);
+    CHECK(d["processes"][0]["connections"].size() == 16);
+    CHECK(d["processes"][0]["connections_total"] == 16);
+    CHECK(count_of(r->body, "\"connections\":") == 1); // key appears on the first node only
+}
+
+TEST_CASE("live_result_json: every free-text field of a node is cut to its byte bound on a character boundary",
+          "[live][json][tree][security]") {
+    // A name of 3-byte characters whose bound falls inside one, and an oversized hash and path.
+    std::string name;
+    for (std::size_t i = 0; i < 2000; ++i)
+        name += "\xe2\x82\xac"; // U+20AC
+    const auto r = render_tree("proc|1|0|" + name + "|" + std::string(500, 'h') + "|" +
+                                   std::string(live::kLiveTreeMaxPathBytes + 100, 'p') + "\n",
+                               conns_read(""));
+    REQUIRE(r);
+    const auto d = json::parse(r->body);
+    const auto& p = d["processes"][0];
+    CHECK(p["name"].get<std::string>().size() <= live::kLiveTreeMaxNameBytes);
+    CHECK(p["name"].get<std::string>().size() % 3 == 0); // never ends inside a character
+    CHECK(p["sha256"].get<std::string>().size() == live::kLiveTreeMaxHashBytes);
+    CHECK(p["path"].get<std::string>().size() == live::kLiveTreeMaxPathBytes);
+    CHECK(d["notes"][0].get<std::string>() == "process_tree: 3 text fields were cut to their byte bound");
+    CHECK_FALSE(r->truncated);
+}
+
+TEST_CASE("live_result_json: process_tree has a total byte bound; a cut list is truncated and says so",
+          "[live][json][tree][security]") {
+    // 2500 nodes of about 5 KiB each is about 13 MB of device text: past kLiveTreeMaxBodyBytes (8 MiB).
+    std::string tree;
+    const std::string path(live::kLiveTreeMaxPathBytes, 'p');
+    const std::string name(live::kLiveTreeMaxNameBytes, 'n');
+    for (int i = 1; i <= 2500; ++i)
+        tree += "proc|" + std::to_string(i) + "|0|" + name + "||" + path + "\n";
+    const auto r = render_tree(tree, conns_read(""));
+    REQUIRE(r);
+    CHECK(r->truncated);
+    CHECK(r->count < 2500);
+    CHECK(r->count > 1000);
+    const auto d = json::parse(r->body);
+    CHECK(d["processes"].size() == r->count);
+    CHECK(d["count"] == r->count);
+    CHECK(r->body.size() < live::kLiveTreeMaxBodyBytes + 64u * 1024u);
+    CHECK(d["notes"][0].get<std::string>().rfind("processes: the list was cut at 8388608 bytes", 0) == 0);
+    // The bound is on the rendered bytes, so control bytes (6 bytes each as \u0001) hit it sooner.
+    std::string ctl;
+    const std::string ctl_path(live::kLiveTreeMaxPathBytes, '\x01');
+    for (int i = 1; i <= 600; ++i)
+        ctl += "proc|" + std::to_string(i) + "|0|n||" + ctl_path + "\n";
+    const auto rc = render_tree(ctl, conns_read(""));
+    REQUIRE(rc);
+    CHECK(rc->truncated);
+    CHECK(rc->count < 600);
+    CHECK(rc->body.size() < live::kLiveTreeMaxBodyBytes + 64u * 1024u);
+    // A tree under the bound is untouched.
+    CHECK_FALSE(render_tree(dup_pid_tree(500), conns_read(""))->truncated);
+}
+
+TEST_CASE("order_process_tree: duplicate pids cost no extra stack, and the order and depths are unchanged",
+          "[live][json][tree][security]") {
+    SECTION("the CH-2 shape: one pid listed many times, each with a distinct parent") {
+        // proc|1|0|a ; proc|100+i|1|k ; proc|1|100+i|b : unfixed the walk held about n^2 entries.
+        constexpr int n = 800;
+        std::string tree = "proc|1|0|a|\n";
+        for (int i = 1; i <= n; ++i)
+            tree += "proc|" + std::to_string(100 + i) + "|1|k|\n";
+        for (int i = 1; i <= n; ++i)
+            tree += "proc|1|" + std::to_string(100 + i) + "|b|\n";
+        const auto nodes = live::parse_process_tree(tree);
+        REQUIRE(nodes.size() == 1 + 2 * n);
+        live::ProcessTreeWalkStats st;
+        const auto order = live::order_process_tree(nodes, &st);
+        CHECK(order.size() == nodes.size()); // every node exactly once
+        CHECK(st.max_stack <= nodes.size());
+        CHECK(st.pushes <= nodes.size() + 1);
+        // The same through the renderer.
+        const auto r = render_tree(tree, conns_read(""));
+        REQUIRE(r);
+        CHECK(r->count == nodes.size());
+    }
+    SECTION("duplicates of one pid expand its children once; order and depth as before") {
+        const auto nodes = live::parse_process_tree("proc|1|0|init|\nproc|4|1|a|\nproc|4|1|a2|\nproc|9|4|kid|\n");
+        live::ProcessTreeWalkStats st;
+        const auto order = live::order_process_tree(nodes, &st);
+        std::vector<std::pair<std::size_t, std::size_t>> got;
+        for (const auto& o : order)
+            got.emplace_back(nodes[o.index].pid, o.depth);
+        using P = std::pair<std::size_t, std::size_t>;
+        CHECK(got == std::vector<P>{{1, 0}, {4, 1}, {9, 2}, {4, 1}});
+        CHECK(st.pushes == nodes.size());
+        CHECK(st.max_stack <= nodes.size());
+    }
+    SECTION("a doubled list (every row delivered twice) is linear") {
+        std::string once;
+        for (int i = 1; i <= 500; ++i)
+            once += "proc|" + std::to_string(i) + "|" + std::to_string(i / 2) + "|n|\n";
+        const auto nodes = live::parse_process_tree(once + once);
+        live::ProcessTreeWalkStats st;
+        const auto order = live::order_process_tree(nodes, &st);
+        CHECK(order.size() == nodes.size());
+        CHECK(st.pushes <= nodes.size());
+        CHECK(st.max_stack <= nodes.size());
+    }
+    SECTION("all rows one pid with ppid 0, and self-parent duplicates") {
+        std::string same, self;
+        for (int i = 0; i < 1000; ++i) {
+            same += "proc|3|0|n|\n";
+            self += "proc|3|3|n|\n";
+        }
+        for (const auto& in : {same, self}) {
+            const auto nodes = live::parse_process_tree(in);
+            live::ProcessTreeWalkStats st;
+            CHECK(live::order_process_tree(nodes, &st).size() == 1000);
+            CHECK(st.max_stack <= nodes.size());
+        }
+    }
 }

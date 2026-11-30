@@ -11,12 +11,20 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <cstdint>
+#include <fstream>
 #include <functional>
 #include <map>
 #include <set>
 #include <string>
 #include <utility>
 #include <vector>
+
+#if defined(__linux__)
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 using namespace yuzu::server;
 namespace live = yuzu::server::live;
@@ -1156,14 +1164,19 @@ TEST_CASE("live kind table: services carries per-OS shapes and no columns of its
     CHECK(sv->status_rows[0].size() == 1);
     CHECK(sv->status_rows[0][0].column == 0);
     CHECK(sv->status_rows[0][0].value == "__truncated__");
-    // No other kind has per-OS shapes or an absorb rule of its own.
+    // No other kind has per-OS shapes, and only `users` has an absorb rule of its own (CPP-1).
     for (const auto& k : all_kinds()) {
         const auto d = live::resolve_dashboard_kind(k);
         REQUIRE(d);
         CAPTURE(k);
         CHECK(d->os_shapes.empty() == (std::string_view(k) != "services"));
-        CHECK(d->absorb_column == live::kNoAbsorb);
+        CHECK((d->absorb_column == live::kNoAbsorb) == (std::string_view(k) != "users"));
     }
+    const auto users = live::resolve_rest_kind("users");
+    REQUIRE(users);
+    CHECK(users->absorb_column == 1); // host_or_domain
+    CHECK(users->absorb_tail == 2);   // logon_type, session
+    CHECK(users->absorb_column + 1 + users->absorb_tail <= users->columns.size());
 
     const auto cs = live::resolve_rest_kind("capture_sources");
     REQUIRE(cs);
@@ -1296,9 +1309,9 @@ TEST_CASE("services rows: macOS exposes pid and last_exit_status and never a sta
 TEST_CASE("absorb: the rule applies only to a kind that declares it, only to a longer row, and never to an escaped kind",
           "[live][model][services][absorb]") {
     // A kind with no absorb rule trims a surplus cell, as ever.
-    const auto users = live::resolve_rest_kind("users");
-    REQUIRE(users);
-    const auto g = live::parse_generic_rows(*users, "user|d|a|b|c|e|f\n");
+    const auto netconfig = live::resolve_rest_kind("netconfig");
+    REQUIRE(netconfig);
+    const auto g = live::parse_generic_rows(*netconfig, "ip|d|a|b|c|e|f\n");
     REQUIRE(g.rows.size() == 1);
     CHECK(g.rows[0] == std::vector<std::string>{"d", "a", "b", "c"});
     // A kind that is escape-aware never absorbs: its pipes are escaped, so a surplus cell is a defect.
@@ -1409,4 +1422,174 @@ TEST_CASE("parse_capture_status: the source list is bounded by the parser cap",
     const auto st = live::parse_capture_status(out);
     CHECK(st.sources.size() == live::kMaxLiveRows);
     CHECK(st.capped);
+}
+
+// ── FIX-A: users absorb (CPP-1), the adapters unknown-speed sentinel (X1), tree parser bounds (CPP-2) ──
+
+TEST_CASE("users rows: a pipe in ut_host or ut_user never moves a cell into logon_type or session",
+          "[live][model][users][absorb]") {
+    const auto users = live::resolve_rest_kind("users");
+    REQUIRE(users);
+    const auto rows = [&](const std::string& out) {
+        const auto g = live::parse_generic_rows(*users, out);
+        std::vector<std::vector<std::string>> r(g.rows.begin(), g.rows.end());
+        return r;
+    };
+    using Rows = std::vector<std::vector<std::string>>;
+    // The CPP-1 wire example: a host written as `x|console|1` (raw utmp text) used to give
+    // logon_type `console` and session `1` to a remote pts session.
+    CHECK(rows("user|alice|x|console|1|remote|pts/0\n") ==
+          Rows{{"alice", "x|console|1", "remote", "pts/0"}});
+    // Hostile pipes in the host: one, several, leading, trailing, adjacent.
+    CHECK(rows("user|a|h|1|remote|pts/1\n"
+               "user|b||h|remote|pts/2\n"
+               "user|c|h||remote|pts/3\n"
+               "user|d|h||||remote|pts/4\n") ==
+          Rows{{"a", "h|1", "remote", "pts/1"},
+               {"b", "|h", "remote", "pts/2"},
+               {"c", "h|", "remote", "pts/3"},
+               {"d", "h|||", "remote", "pts/4"}});
+    // A pipe in ut_user shifts the user/host split only: the two anchored cells stay put.
+    const auto u = rows("user|al|ice|host|console|tty1\n");
+    REQUIRE(u.size() == 1);
+    CHECK(u[0][2] == "console");
+    CHECK(u[0][3] == "tty1");
+    // The shapes of all three OS legs (Linux `local` or a host, macOS `local` or a paren host,
+    // Windows a domain or `local`) are four cells and are untouched, and a short row is padded.
+    CHECK(rows("user|root|local|console|tty1\nuser|bob|10.0.0.5|remote|pts/0\n"
+               "user|carol|CORP|console|2\nuser|dan\n") ==
+          Rows{{"root", "local", "console", "tty1"},
+               {"bob", "10.0.0.5", "remote", "pts/0"},
+               {"carol", "CORP", "console", "2"},
+               {"dan", "", "", ""}});
+}
+
+TEST_CASE("adapters rows: the Windows all-ones speed sentinel reads 0, any other speed is kept",
+          "[live][model][adapters]") {
+    // UINT64_MAX / 10^6 with integer division: what the Windows agent writes for an adapter with no link.
+    static_assert(UINT64_MAX / 1'000'000ULL == 18446744073709ULL);
+    CHECK(live::kUnknownLinkSpeedMbps == "18446744073709");
+    const auto adapters = live::resolve_rest_kind("adapters");
+    REQUIRE(adapters);
+    CHECK(adapters->unknown_speed_column == 2);
+    const auto g = live::parse_generic_rows(
+        *adapters,
+        "adapter|Ethernet|AA:BB:CC:DD:EE:FF|1000|up\n"
+        "adapter|Wi-Fi 2|-|18446744073709|down\n"
+        "adapter|Odd|-|18446744073710|down\n"
+        "adapter|Odd2|-|184467440737090|down\n"
+        "adapter|tun0|-|0|unknown\n"
+        "adapter|18446744073709|18446744073709|5|up\n");
+    REQUIRE(g.rows.size() == 6);
+    CHECK(g.rows[0][2] == "1000");
+    CHECK(g.rows[1][2] == "0");              // the sentinel
+    CHECK(g.rows[2][2] == "18446744073710"); // one above: the device's own number
+    CHECK(g.rows[3][2] == "184467440737090");
+    CHECK(g.rows[4][2] == "0");
+    CHECK(g.rows[5][0] == "18446744073709"); // other columns are never mapped
+    CHECK(g.rows[5][1] == "18446744073709");
+    // No other kind maps a speed.
+    for (const auto& k : all_kinds()) {
+        const auto d = live::resolve_dashboard_kind(k);
+        REQUIRE(d);
+        CAPTURE(k);
+        CHECK((d->unknown_speed_column == live::kNoAbsorb) == (std::string_view(k) != "adapters"));
+    }
+}
+
+TEST_CASE("process tree parsers: a line of pipes builds at most the cells they read",
+          "[live][model][tree][security]") {
+    const std::string pipes(1u << 20, '|');
+    // A pipe-only line has no pid: it is a skipped line, not a node or a connection.
+    std::vector<std::string> skipped;
+    std::size_t dropped = 0;
+    CHECK(live::parse_process_tree("proc" + pipes + "\n", &skipped, &dropped).empty());
+    CHECK(skipped.size() == 1);
+    skipped.clear();
+    CHECK(live::parse_process_conns("conn" + pipes + "\n", &skipped, &dropped).empty());
+    CHECK(skipped.size() == 1);
+    // A valid row followed by a flood of pipes keeps fields 0 to 5 exactly (the path ends at the next
+    // pipe, as before the bound), and a valid connection likewise.
+    const auto nodes = live::parse_process_tree("proc|5|1|name|hash|/p/x" + pipes + "\n");
+    REQUIRE(nodes.size() == 1);
+    CHECK(nodes[0].pid == 5);
+    CHECK(nodes[0].ppid == 1);
+    CHECK(nodes[0].name == "name");
+    CHECK(nodes[0].sha256 == "hash");
+    CHECK(nodes[0].path == "/p/x");
+    const auto conns = live::parse_process_conns("conn|tcp|1.1.1.1|80|2.2.2.2|443|77" + pipes + "\n");
+    REQUIRE(conns.size() == 1);
+    CHECK(conns[0].pid == 77);
+    CHECK(conns[0].remote_addr == "2.2.2.2");
+    CHECK(conns[0].remote_port == 443);
+    // A four-cell proc row and a seven-cell conn row are the minimum, unchanged.
+    CHECK(live::parse_process_tree("proc|1|0|n\n").size() == 1);
+    CHECK(live::parse_process_conns("conn|tcp|a|1|b|2|9\n").size() == 1);
+    CHECK(live::parse_process_conns("conn|tcp|a|1|b|2\n").empty());
+}
+
+#if defined(__linux__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__) && \
+    !defined(__SANITIZE_UNDEFINED__)
+#if defined(__has_feature)
+#if !__has_feature(address_sanitizer) && !__has_feature(thread_sanitizer)
+#define YUZU_LIVE_MODEL_RLIMIT_TEST 1
+#endif
+#else
+#define YUZU_LIVE_MODEL_RLIMIT_TEST 1
+#endif
+#endif
+#ifdef YUZU_LIVE_MODEL_RLIMIT_TEST
+// The allocation bound itself: the pipe-only line is parsed in a child whose address space may grow by
+// only 160 MiB. Parsing one 16 MiB line into every cell (unbounded pipe_fields) needs 16 M strings of
+// 32 bytes, about 512 MiB, which the limit refuses; the bounded parse needs a few copies of the line.
+TEST_CASE("process tree parsers: a 16 MiB pipe-only line parses inside a bounded address space",
+          "[live][model][tree][security][rlimit]") {
+    const std::string pipes(16u << 20, '|');
+    const std::string tree_in = "proc" + pipes + "\n";
+    const std::string conn_in = "conn" + pipes + "\n";
+    std::ifstream statm("/proc/self/statm");
+    unsigned long pages = 0;
+    statm >> pages;
+    const auto here = static_cast<rlim_t>(pages) * static_cast<rlim_t>(::sysconf(_SC_PAGESIZE));
+    const pid_t child = ::fork();
+    REQUIRE(child >= 0);
+    if (child == 0) {
+        const rlimit lim{here + (160ull << 20), here + (160ull << 20)};
+        if (::setrlimit(RLIMIT_AS, &lim) != 0)
+            ::_exit(3);
+        try {
+            const auto n = live::parse_process_tree(tree_in);
+            const auto c = live::parse_process_conns(conn_in);
+            ::_exit(n.empty() && c.empty() ? 0 : 1);
+        } catch (...) {
+            ::_exit(2); // std::bad_alloc: the parse was not bounded
+        }
+    }
+    int status = 0;
+    REQUIRE(::waitpid(child, &status, 0) == child);
+    CHECK(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == 0);
+}
+#endif
+
+TEST_CASE("capture status parser: a flood of unique source names is capped, and the cap is reported",
+          "[live][model][capture][security]") {
+    std::string out;
+    for (std::size_t i = 0; i < live::kMaxLiveRows + 50; ++i)
+        out += "config|s" + std::to_string(i) + "_enabled|true\nconfig|s" + std::to_string(i) + "_rows|7\n";
+    // Bad `_rows` values for a flood of names add notes only up to the same bound.
+    for (std::size_t i = 0; i < live::kMaxLiveRows + 50; ++i)
+        out += "config|x" + std::to_string(i) + "_rows|nan\n";
+    const auto st = live::parse_capture_status(out);
+    CHECK(st.capped);
+    CHECK(st.sources.size() == live::kMaxLiveRows);
+    CHECK(st.sources[0].name == "s0");
+    CHECK(st.sources[0].rows == 7);
+    CHECK(st.notes.size() <= live::kMaxLiveRows);
+    // A repeated key is still a note and the first line still wins.
+    const auto rep = live::parse_capture_status("config|a_enabled|true\nconfig|a_enabled|false\n");
+    REQUIRE(rep.sources.size() == 1);
+    CHECK(rep.sources[0].enabled == "true");
+    CHECK(rep.notes.size() == 1);
+    CHECK_FALSE(rep.capped);
 }

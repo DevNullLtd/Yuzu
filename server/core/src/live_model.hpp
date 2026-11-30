@@ -220,7 +220,19 @@ struct LiveKind {
     /// padded as for every generic kind. `kNoAbsorb` (the default) leaves a long row trimmed.
     std::size_t absorb_column{kNoAbsorb};
     std::size_t absorb_tail{0};
+    /// A column whose all-ones "speed unknown" sentinel is mapped to `0` before the row reaches the
+    /// JSON (adapters, `speed_mbps`; `kNoAbsorb` means none). The Windows agent divides the API's
+    /// all-ones link speed (no link) by 10^6 without a check, so such an adapter reads
+    /// `kUnknownLinkSpeedMbps` megabits per second; Linux and macOS already write `0` for unknown.
+    /// Only that exact value is mapped: any other number is the device's own and is kept.
+    std::size_t unknown_speed_column{kNoAbsorb};
 };
+
+/// The `speed_mbps` the Windows agent writes for an adapter with no link: UINT64_MAX bits per second
+/// (`IP_ADAPTER_ADDRESSES::TransmitLinkSpeed`, all ones when unknown) divided by 1000000 with integer
+/// division (agents/plugins/network_config/src/network_config_parsers.hpp). Derived, never typed.
+inline constexpr std::string_view kUnknownLinkSpeedMbps = "18446744073709";
+static_assert(UINT64_MAX / 1'000'000ULL == 18446744073709ULL);
 
 /// Any of the 22 dashboard kinds (the closed allowlist the dashboard routes accept).
 ///
@@ -340,13 +352,31 @@ inline constexpr std::string_view kConnectionsOsUnknown = "os_unknown";
 /// included: no (`os_unknown`; the tree is still served, never refused for want of the OS).
 struct LiveConnectionsPlan {
     bool dispatch{false};
-    std::string_view skip_reason; ///< empty iff `dispatch`
+    /// Empty iff `dispatch`. Always one of the static `kConnections*` constants, so it never dangles
+    /// and may outlive the `agent_os` argument it was computed from.
+    std::string_view skip_reason;
 };
 [[nodiscard]] LiveConnectionsPlan plan_process_tree_connections(std::string_view agent_os);
 
 /// The most connections one tree node carries in the JSON answer (the rest are counted in the node's
 /// `connections_total`). One value for REST and MCP, so the two surfaces cannot drift.
 inline constexpr std::size_t kLiveTreeMaxConnsPerNode = 16;
+
+/// Byte bounds on the device's free text in a process_tree answer (cut on a character boundary after
+/// invalid bytes are replaced; a cut field is counted in a note). An address is at most 45 bytes as an
+/// IPv6 literal (64 leaves room for a zone id); a process name is at most 260 UTF-16 units on
+/// Windows (1024 bytes covers any realistic one); a hex SHA-256 is 64; a path is PATH_MAX on Linux
+/// and macOS (4096; a longer Windows extended path is cut).
+inline constexpr std::size_t kLiveTreeMaxAddrBytes = 64;
+inline constexpr std::size_t kLiveTreeMaxNameBytes = 1024;
+inline constexpr std::size_t kLiveTreeMaxHashBytes = 128;
+inline constexpr std::size_t kLiveTreeMaxPathBytes = 4096;
+
+/// The most bytes the rendered `processes[]` of one answer may take (8 MiB, twice the 4 MiB REST
+/// device-output cap: the JSON keys and the joined connections add to the device's own text, and
+/// nothing legitimate comes near it). Past it the list is cut at a node boundary and the answer is
+/// `truncated` (REST refuses it as `output_too_large`, MCP flags it). One value for both surfaces.
+inline constexpr std::size_t kLiveTreeMaxBodyBytes = 8u * 1024u * 1024u;
 
 struct LiveServices {
     std::vector<LiveService> rows;

@@ -33,7 +33,10 @@
 ///             on Linux, `os_unknown`, or an outcome token such as `dispatch_denied`, `timeout`,
 ///             `incomplete`, `device_error`, `output_too_large`). An omission is never a failed
 ///             request. `connections_unattributed` counts the read connections whose pid is no
-///             listed process. A connection cut (a node over its cap, or more attached connections
+///             listed process. A pid that several nodes share lists its connections on the FIRST
+///             of them only; the others carry `connections_total` alone (one note says so). Every
+///             free-text field is cut to its kLiveTreeMax*Bytes bound, and the whole `processes`
+///             list to kLiveTreeMaxBodyBytes (a cut list is `truncated`). A connection cut (a node over its cap, or more attached connections
 ///             than the node cap) is NOT `truncated`: it is `connections_total` above the length of
 ///             `connections` plus a note. `result_status` is the tree's; the connections' own grade
 ///             is `connections_result_status`.
@@ -90,12 +93,14 @@
 /// Wire-format parsing stays in live_model.hpp; this unit only maps the parsed fields to JSON.
 /// Pure: no store, httplib or HTML. Enrolled in the `device` seam-closure family.
 
+#include "live_model.hpp"
 #include "live_outcome.hpp"
 
 #include <cstddef>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace yuzu::server::live {
 
@@ -124,12 +129,34 @@ struct LiveConnectionsRead {
 /// `{.agent_os = "windows", .connections = LiveConnectionsRead{...}}`.
 struct LiveRenderContext {
     /// The device's registered OS (`windows`, `linux` or `darwin`); only a kind with per-OS shapes
-    /// (services) reads it.
+    /// (services) reads it. A borrowed view: the caller keeps the string alive for the duration of the
+    /// `live_result_json` call, and nothing in the result refers to it afterwards.
     std::string_view agent_os;
     /// Only process_tree reads it. Absent is read as "the connections were not read":
     /// `connections_omitted` true with reason `unavailable`, never an assumption that there are none.
     std::optional<LiveConnectionsRead> connections;
 };
+
+/// One listed process in depth-first order. `depth` is 0 for a root.
+struct OrderedNode {
+    std::size_t index;
+    std::size_t depth;
+};
+
+/// Work counters of one `order_process_tree` walk, for a test to pin its bound (the stack never
+/// holds more entries than there are nodes, and the walk is linear in them).
+struct ProcessTreeWalkStats {
+    std::size_t max_stack{0};
+    std::size_t pushes{0};
+};
+
+/// The process list as a depth-first order, a parent before its children and siblings by pid (then
+/// by their order on the wire). Every node appears exactly once. A pid's child list is expanded once,
+/// by the first node of that pid the walk reaches, so duplicate pids cost no extra stack. `stats`,
+/// when not null, receives the walk's counters. Exported for the unit tests; the surfaces call it only
+/// through `live_result_json`.
+[[nodiscard]] std::vector<OrderedNode> order_process_tree(const std::vector<LiveProcNode>& nodes,
+                                                          ProcessTreeWalkStats* stats);
 
 struct LiveResultJson {
     /// The `data` object, serialised; no envelope fields.

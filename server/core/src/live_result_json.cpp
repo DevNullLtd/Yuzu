@@ -125,18 +125,18 @@ LiveResultJson render_generic(const LiveKind& lk, const std::string& token, cons
 }
 
 
-/// One listed process in depth-first order. `depth` is 0 for a root.
-struct OrderedNode {
-    std::size_t index;
-    std::size_t depth;
-};
 
-/// The process list as a depth-first order, a parent before its children and siblings by pid (then
-/// by their order on the wire). Roots are a ppid of 0, a node's own pid, or a ppid that names no
-/// listed process (the dashboard's rule). A node no root reaches (an ancestry cycle) is then walked
-/// as a root of its own, so every node appears exactly once and none vanishes. Iterative: a chain
-/// of 20000 parents cannot overflow the stack.
-std::vector<OrderedNode> order_process_tree(const std::vector<LiveProcNode>& nodes) {
+} // namespace
+
+/// Roots are a ppid of 0, a node's own pid, or a ppid that names no listed process (the dashboard's
+/// rule). A node no root reaches (an ancestry cycle) is then walked as a root of its own, so every
+/// node appears exactly once and none vanishes. Iterative: a chain of 20000 parents cannot overflow
+/// the stack. A pid's child list is expanded ONCE, by the first node of that pid the walk pops, so
+/// the stack never holds more than one entry per node however many nodes share a pid (expanding it
+/// per duplicate made the stack quadratic). A duplicate pid nested under itself keeps its children
+/// at the depth of that first expansion.
+std::vector<OrderedNode> order_process_tree(const std::vector<LiveProcNode>& nodes,
+                                            ProcessTreeWalkStats* stats) {
     std::unordered_set<std::uint32_t> pids;
     pids.reserve(nodes.size());
     for (const auto& n : nodes)
@@ -161,19 +161,27 @@ std::vector<OrderedNode> order_process_tree(const std::vector<LiveProcNode>& nod
     out.reserve(nodes.size());
     std::vector<bool> visited(nodes.size(), false);
     std::vector<OrderedNode> stack;
+    std::unordered_set<std::uint32_t> expanded; // pids whose child list is already on the stack
+    ProcessTreeWalkStats local;
+    const auto push = [&](OrderedNode n) {
+        stack.push_back(n);
+        ++local.pushes;
+        local.max_stack = std::max(local.max_stack, stack.size());
+    };
     const auto walk = [&](std::size_t root) {
-        stack.push_back({root, 0});
+        push({root, 0});
         while (!stack.empty()) {
             const auto cur = stack.back();
             stack.pop_back();
             if (visited[cur.index])
-                continue; // a duplicate pid shares its children list: each node renders once
+                continue; // a node is rendered once
             visited[cur.index] = true;
             out.push_back(cur);
-            if (const auto it = children.find(nodes[cur.index].pid); it != children.end()) {
+            const auto pid = nodes[cur.index].pid;
+            if (const auto it = children.find(pid); it != children.end() && expanded.insert(pid).second) {
                 for (auto k = it->second.rbegin(); k != it->second.rend(); ++k) {
                     if (!visited[*k])
-                        stack.push_back({*k, cur.depth + 1});
+                        push({*k, cur.depth + 1});
                 }
             }
         }
@@ -188,8 +196,12 @@ std::vector<OrderedNode> order_process_tree(const std::vector<LiveProcNode>& nod
     std::ranges::sort(unreached, by_pid);
     for (const auto i : unreached)
         walk(i);
+    if (stats != nullptr)
+        *stats = local;
     return out;
 }
+
+namespace {
 
 /// process_tree: the flat ordered process list, the connections joined by pid when they were read.
 LiveResultJson render_process_tree(const std::string& output, std::size_t max_rows,
@@ -231,7 +243,7 @@ LiveResultJson render_process_tree(const std::string& output, std::size_t max_ro
     r.connections_omitted = !omitted.empty();
     r.connections_omitted_reason = omitted;
 
-    auto order = order_process_tree(nodes);
+    auto order = order_process_tree(nodes, nullptr);
     if (max_rows > 0 && order.size() > max_rows) {
         order.resize(max_rows); // a prefix of the depth-first order: every kept node's ancestors are kept
         r.truncated = true;
@@ -253,6 +265,18 @@ LiveResultJson render_process_tree(const std::string& output, std::size_t max_ro
     const std::size_t attach_cap = max_rows > 0 ? max_rows : kMaxLiveRows;
     std::size_t attached = 0;
     std::size_t not_shown = 0;
+    std::size_t fields_cut = 0;
+    std::size_t repeat_pid_nodes = 0;
+    bool body_cut = false;
+    std::size_t body_bytes = 0;
+    std::unordered_set<std::uint32_t> pids_listed; // pids whose connections are already on a node
+    // Device text is cut to its byte bound before it is copied into the answer (invalid bytes are
+    // replaced first); a cut is counted, never silent.
+    const auto field = [&fields_cut](const std::string& s, std::size_t max_bytes) {
+        if (s.size() > max_bytes)
+            ++fields_cut;
+        return yuzu::server::utf8_clean_clamp(s, max_bytes);
+    };
 
     json procs = json::array();
     for (const auto& on : order) {
@@ -261,35 +285,66 @@ LiveResultJson render_process_tree(const std::string& output, std::size_t max_ro
         p["pid"] = n.pid;
         p["ppid"] = n.ppid;
         p["depth"] = on.depth;
-        p["name"] = n.name;
-        p["sha256"] = n.sha256;
-        p["path"] = n.path;
+        p["name"] = field(n.name, kLiveTreeMaxNameBytes);
+        p["sha256"] = field(n.sha256, kLiveTreeMaxHashBytes);
+        p["path"] = field(n.path, kLiveTreeMaxPathBytes);
         if (const auto it = by_pid.find(n.pid); it != by_pid.end() && !it->second.empty()) {
             const auto& all = it->second;
-            const std::size_t room = attach_cap > attached ? attach_cap - attached : 0;
-            const std::size_t shown = std::min({all.size(), kLiveTreeMaxConnsPerNode, room});
-            json cs = json::array();
-            for (std::size_t i = 0; i < shown; ++i) {
-                cs.push_back(json{{"local_port", all[i]->local_port},
-                                  {"remote_addr", all[i]->remote_addr},
-                                  {"remote_port", all[i]->remote_port}});
+            // A pid's connections are listed ONCE, on the first node of that pid: copying them onto
+            // every duplicate-pid node multiplied the answer by the number of nodes sharing the pid.
+            // Every node of the pid still carries the true total.
+            if (pids_listed.insert(n.pid).second) {
+                const std::size_t room = attach_cap > attached ? attach_cap - attached : 0;
+                const std::size_t shown = std::min({all.size(), kLiveTreeMaxConnsPerNode, room});
+                json cs = json::array();
+                for (std::size_t i = 0; i < shown; ++i) {
+                    cs.push_back(json{{"local_port", all[i]->local_port},
+                                      {"remote_addr", field(all[i]->remote_addr, kLiveTreeMaxAddrBytes)},
+                                      {"remote_port", all[i]->remote_port}});
+                }
+                attached += shown;
+                not_shown += all.size() - shown;
+                p["connections"] = std::move(cs);
+            } else {
+                ++repeat_pid_nodes;
             }
-            attached += shown;
-            not_shown += all.size() - shown;
-            p["connections"] = std::move(cs);
             p["connections_total"] = all.size();
-            // A duplicate pid lists the same connections on each of its nodes; the list is a
-            // property of the pid, as on the dashboard.
         }
+        // The list as rendered is bounded in bytes as well as in nodes: a node is added only while
+        // the running total stays within kLiveTreeMaxBodyBytes (each node's own size is exact, as
+        // dumped, with the same replacement of invalid bytes as the final body).
+        const auto node_bytes =
+            p.dump(-1, ' ', false, json::error_handler_t::replace).size() + 1; // + the separating comma
+        if (body_bytes + node_bytes > kLiveTreeMaxBodyBytes) {
+            body_cut = true;
+            break;
+        }
+        body_bytes += node_bytes;
         procs.push_back(std::move(p));
     }
+    // The notes that say something was not shown go FIRST: put_notes keeps the first
+    // kLiveMaxNotes, so a noisy tree must not push them into `notes_omitted`.
+    std::vector<std::string> cut_notes;
+    if (body_cut) {
+        r.truncated = true;
+        cut_notes.push_back("processes: the list was cut at " + std::to_string(kLiveTreeMaxBodyBytes) +
+                            " bytes; count is the number shown");
+    }
     if (not_shown > 0)
-        notes.push_back("connections: " + std::to_string(not_shown) +
-                        " not shown (per-process or per-answer cap); connections_total has the full count");
+        cut_notes.push_back("connections: " + std::to_string(not_shown) +
+                            " not shown (per-process or per-answer cap); connections_total has the full count");
+    if (repeat_pid_nodes > 0)
+        cut_notes.push_back("connections: " + std::to_string(repeat_pid_nodes) +
+                            " nodes share a pid with an earlier node; the connections are listed on the first, and these carry connections_total only");
+    if (fields_cut > 0)
+        cut_notes.push_back("process_tree: " + std::to_string(fields_cut) +
+                            " text fields were cut to their byte bound");
+    notes.insert(notes.begin(), cut_notes.begin(), cut_notes.end());
 
     json o = json::object();
     o["kind"] = "process_tree";
     o["result_status"] = std::string(to_token(result_status));
+    r.count = procs.size();
     o["processes"] = std::move(procs);
     o["connections_omitted"] = r.connections_omitted;
     if (r.connections_omitted) {
@@ -299,7 +354,6 @@ LiveResultJson render_process_tree(const std::string& output, std::size_t max_ro
         o["connections_unattributed"] = unattributed;
     }
     put_notes(o, notes, skipped_dropped);
-    r.count = order.size();
     o["count"] = r.count;
     r.empty = nodes.empty();
     finish(r, o);

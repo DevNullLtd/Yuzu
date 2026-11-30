@@ -99,12 +99,17 @@ const std::vector<KindEntry>& kind_table() {
         // and nothing else (users_plugin.cpp do_logged_on), so nobody logged on is zero lines. Column
         // 3 is the remote host on Linux and macOS and the DOMAIN (or `local`) on Windows, hence
         // `host_or_domain`. Free text is written raw (no safe_output_field), so `escaped_rows` stays
-        // false: a Linux user or host string can hold a pipe. A silently failed read (Linux
-        // nothing, macOS `who` runner failure forwarded with rc 0) also reads as 200 count 0.
+        // false: a Linux user or host string can hold a pipe, so the host cell absorbs surplus cells and
+        // the last two (logon_type, session) are anchored from the row end, which keeps a hostile
+        // ut_host or ut_user from moving a cell into logon_type or session (the user and host
+        // cells themselves can still be split wrongly). A silently failed read (Linux nothing,
+        // macOS `who` runner failure forwarded with rc 0) also reads as 200 count 0.
         LiveKind users{"users", "logged_on", "Logged-in users", "device.live.users", "", "",
                        "user", {"user", "host_or_domain", "logon_type", "session"}};
         users.empty_is_normal = true;
         users.no_output_is_normal = true;
+        users.absorb_column = 1; // host_or_domain
+        users.absorb_tail = 2;   // logon_type, session
         users.mcp_max_rows = 256; // a Windows RDS host can hold hundreds of sessions
         users.rest_v1 = true;
         add("users", std::move(users));
@@ -338,11 +343,15 @@ const std::vector<KindEntry>& kind_table() {
         // (rc 1, so a device_failed before parsing). Every reachable device has an adapter, so no data
         // row stays a device_error (this also covers a macOS getifaddrs failure, which writes nothing
         // with rc 0, and a Linux network namespace with only loopback). mcp_max_rows 256: a container
-        // host has hundreds of veth devices.
+        // host has hundreds of veth devices. SPEED: a Windows adapter with no link reads
+        // 18446744073709 in `speed_mbps` (the API's all-ones speed over 10^6, written unchecked by
+        // the agent); the server maps exactly that value to 0 (`unknown_speed_column`), as Linux and
+        // macOS write unknown. 0 therefore means "no speed known" on every OS (owner ruling, X1).
         LiveKind adapters{"network_config", "adapters", "Network adapters", "device.live.adapters",
                           "", "", "adapter", {"name", "mac", "speed_mbps", "status"}};
         adapters.status_rows = {{{0, "No adapters found", true}},
                                 {{0, "Error enumerating adapters", true}}};
+        adapters.unknown_speed_column = 2;
         adapters.mcp_max_rows = 256;
         adapters.rest_v1 = true;
         add("adapters", std::move(adapters));
@@ -636,7 +645,9 @@ std::vector<LiveProcNode> parse_process_tree(const std::string& output,
             keep_skipped(skipped, skipped_dropped, l);
             continue;
         }
-        auto f = pipe_fields(l);
+        // `proc|pid|ppid|name|sha256|path`: six cells are all that is read, so a line made of pipes
+        // builds at most six strings (the last kept cell ends at the next pipe, as before).
+        auto f = pipe_fields(l, 6);
         if (f.size() < 4) {
             keep_skipped(skipped, skipped_dropped, l);
             continue;
@@ -688,7 +699,8 @@ std::vector<LiveConn> parse_process_conns(const std::string& output,
             keep_skipped(skipped, skipped_dropped, l);
             continue;
         }
-        auto f = pipe_fields(l);
+        // `conn|proto|lip|lport|rip|rport|pid`: seven cells are all that is read (see the tree parser).
+        auto f = pipe_fields(l, 7);
         if (f.size() < 7) {
             keep_skipped(skipped, skipped_dropped, l);
             continue;
@@ -1077,6 +1089,8 @@ LiveGenericRows parse_generic_rows(const LiveKind& kind, const std::string& outp
         }
         f.erase(f.begin());             // drop the prefix token itself
         f.resize(kind.columns.size());  // pad short / trim long rows to the declared width
+        if (kind.unknown_speed_column < f.size() && f[kind.unknown_speed_column] == kUnknownLinkSpeedMbps)
+            f[kind.unknown_speed_column] = "0"; // an adapter with no link, as Linux and macOS write it
         out.rows.push_back(std::move(f));
     }
     return out;
@@ -1128,10 +1142,12 @@ LiveCaptureStatus parse_capture_status(const std::string& output) {
                     note(l);
                 } else if (value != "true" && value != "false" && value != "errored") {
                     note(l);
+                } else if (pending.size() >= kMaxLiveRows) {
+                    // Checked BEFORE `seen` grows, so a flood of unique names holds at most
+                    // kMaxLiveRows entries in every side map (a repeat past the cap is the cap).
+                    out.capped = true;
                 } else if (!seen.emplace(name, true).second) {
                     note(l); // a repeated key: the first line wins
-                } else if (pending.size() >= kMaxLiveRows) {
-                    out.capped = true;
                 } else {
                     pending.push_back({name, value});
                 }
@@ -1142,12 +1158,15 @@ LiveCaptureStatus parse_capture_status(const std::string& output) {
                 try {
                     std::size_t used = 0;
                     const long long n = std::stoll(value, &used);
-                    if (used == value.size() && n >= 0)
-                        rows_by_name.emplace(name, n); // first wins, as for `_enabled`
-                    else
+                    if (used == value.size() && n >= 0) {
+                        if (rows_by_name.size() < kMaxLiveRows)
+                            rows_by_name.emplace(name, n); // first wins, as for `_enabled`
+                    } else if (bad_rows.size() < kMaxLiveRows) {
                         bad_rows.push_back(name);
+                    }
                 } catch (...) {
-                    bad_rows.push_back(name);
+                    if (bad_rows.size() < kMaxLiveRows)
+                        bad_rows.push_back(name);
                 }
             }
             continue;
