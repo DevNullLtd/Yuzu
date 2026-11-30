@@ -88,7 +88,8 @@
  *     unpacked, half-configured, triggers-awaited, triggers-pending and half-installed (files are partly
  *     on disk). PackageInstance::state carries the state word, so nothing is passed off as installed.
  *     config-files is NOT an instance: the package is removed and only its leftover configuration remains.
- *     (Detection, the any_installed test, is unchanged and still wants an `installed` stanza.)
+ *     (read_host_packages' detection, the any_installed test, is unchanged and still wants an
+ *     `installed` stanza; read_package_files takes the dpkg path for any stanza in a state with files.)
  *   - dpkg, which file: the package's list lives in a SEPARATE file from its status stanza. dpkg opens ONE
  *     path for it (lib/dpkg/db-ctrl-format.c, pkg_infodb_get_file): var/lib/dpkg/info/<pkg>:<arch>.list
  *     only for a package whose stanza says Multi-Arch: same in an info database of format 1 (the
@@ -182,11 +183,11 @@ struct Limits {
     /// of the `rpm -qa` call (kToolOutputCap in installed_apps_plugin.cpp), above the collector's
     /// 3.5 MiB outer cap, so no host the old path could report is newly refused.
     std::uint64_t rpm_max_kept_bytes = 8ull * 1024 * 1024;
-    /// The most text a FILE-LIST read (read_package_files) keeps, in total, in either ecosystem: every
+    /// The most text a FILE-LIST read (read_package_files) keeps, in total, across BOTH ecosystems: every
     /// path is charged its length plus sizeof(std::string) before it is copied. Larger than the rpm
     /// roster figure above, which was sized for a roster's strings: a package of 60,000 files at about 90
     /// bytes and the per-string charge is about 7 MiB, near that bound. The rpm read of
-    /// read_package_files takes this as its kept bound; read_host_packages keeps 8 MiB.
+    /// read_package_files takes what the dpkg lists left of it; read_host_packages keeps 8 MiB.
     std::uint64_t file_list_max_kept_bytes = 32ull * 1024 * 1024;
     std::chrono::milliseconds wall{20000};                    ///< milliseconds so a test can use a short wall
     int sqlite_busy_ms = 2000;
@@ -664,6 +665,14 @@ read_rpm_sqlite(const std::string& db_path, int dir_fd, const char* name, int fd
         sqlite3_db_config(db.get(), SQLITE_DBCONFIG_TRUSTED_SCHEMA, 0, nullptr) != SQLITE_OK)
         return std::unexpected(PkgDbCause::unreadable);
     sqlite3_busy_timeout(db.get(), lim.sqlite_busy_ms);
+    // The progress handler stops a statement as SQLITE_INTERRUPT; the cause is then the budget's own
+    // (timeout, or unreadable when `expired` threw), never a guess from the sqlite code.
+    const auto sqlite_cause = [&budget](int code) {
+        if ((code & 0xFF) == SQLITE_INTERRUPT)
+            if (const auto t = budget.check_time(); !t)
+                return t.error();
+        return cause_of_sqlite(code);
+    };
     sqlite3_progress_handler(
         db.get(), 1000,
         +[](void* p) noexcept -> int {
@@ -673,12 +682,12 @@ read_rpm_sqlite(const std::string& db_path, int dir_fd, const char* name, int fd
     if (const int rc = sqlite3_exec(db.get(), "PRAGMA query_only=1; PRAGMA cell_size_check=ON",
                                     nullptr, nullptr, nullptr);
         rc != SQLITE_OK)
-        return std::unexpected(cause_of_sqlite(rc));
+        return std::unexpected(sqlite_cause(rc));
 
     sqlite3_stmt* raw_stmt = nullptr;
     if (const int rc = sqlite3_prepare_v2(db.get(), "SELECT blob FROM Packages", -1, &raw_stmt, nullptr);
         rc != SQLITE_OK)
-        return std::unexpected(cause_of_sqlite(rc));
+        return std::unexpected(sqlite_cause(rc));
     std::unique_ptr<sqlite3_stmt, StmtFinalizer> stmt{raw_stmt};
 
     for (;;) {
@@ -686,7 +695,7 @@ read_rpm_sqlite(const std::string& db_path, int dir_fd, const char* name, int fd
         if (rc == SQLITE_DONE)
             break;
         if (rc != SQLITE_ROW)
-            return std::unexpected(cause_of_sqlite(rc));
+            return std::unexpected(sqlite_cause(rc));
         // The progress handler fires every 1000 VM steps, which a small table never reaches; poll
         // the deadline once per row as well so the cause is deterministic at any size.
         if (auto t = budget.check_time(); !t)
@@ -1190,7 +1199,8 @@ template <typename ReadList>
 [[nodiscard]] inline std::string
 dpkg_package_files(const std::string& root, const DpkgQuery& query, const std::vector<DpkgPackage>& status,
                    const RosterStamp& before, const Limits& lim, const std::function<bool()>& expired,
-                   ReadList& read_list, std::vector<PackageInstance>& instances) {
+                   ReadList& read_list, std::uint64_t& kept_left,
+                   std::vector<PackageInstance>& instances) {
     constexpr std::string_view kSource = "dpkg_list";
 
     std::vector<const DpkgPackage*> selected;
@@ -1205,7 +1215,7 @@ dpkg_package_files(const std::string& root, const DpkgQuery& query, const std::v
 
     PkgDbBudget budget{.rows_left = lim.max_packages,
                        .bytes_left = lim.dpkg_max_bytes,
-                       .kept_left = lim.file_list_max_kept_bytes,
+                       .kept_left = kept_left,
                        .max_item_bytes = lim.dpkg_max_bytes,
                        .expired = expired};
     if (auto t = budget.check_time(); !t)
@@ -1240,6 +1250,8 @@ dpkg_package_files(const std::string& root, const DpkgQuery& query, const std::v
         }
     }
 
+    kept_left = budget.kept_left;
+
     // The closing half of the bracket: a journal record, or a different roster identity, means dpkg ran
     // since the status read and a list above may not belong to it.
     if (auto journal = dpkg_updates_failure(root, lim, budget); !journal.empty())
@@ -1257,7 +1269,7 @@ dpkg_package_files(const std::string& root, const DpkgQuery& query, const std::v
 } // namespace detail
 
 /// The instances of package `name` that have files on disk, with their file lists, under `root` ("/" in
-/// production). Unlike read_host_packages this queries BOTH databases: dpkg when a stanza is installed
+/// production). Unlike read_host_packages this queries BOTH databases: dpkg when a stanza has files
 /// (every instance of the name, by exact comparison with the roster; `name` may carry a ":<arch>" suffix
 /// there to select one architecture), then the rpm database always, so a stale installed dpkg stanza on
 /// an rpm host hides nothing. `name` is only ever COMPARED with names in the databases (dpkg's roster, the
@@ -1280,10 +1292,14 @@ read_package_files(const std::string& root, std::string_view name, const Limits&
     auto dpkg = detail::read_dpkg(root, lim, expired);
     if (!dpkg.failure.empty())
         return failed(std::move(dpkg.failure));
-    if (detail::any_installed(dpkg.packages)) {
+    // One kept-bytes allowance for the whole answer: what the dpkg lists keep is not there for rpm.
+    std::uint64_t kept_left = lim.file_list_max_kept_bytes;
+    if (std::any_of(dpkg.packages.begin(), dpkg.packages.end(),
+                    [](const auto& p) { return detail::dpkg_state_has_files(p.status); })) {
         out.database_found = true;
         if (auto failure = detail::dpkg_package_files(root, detail::split_dpkg_query(name), dpkg.packages,
-                                                      *before, lim, expired, read_list, out.instances);
+                                                      *before, lim, expired, read_list, kept_left,
+                                                      out.instances);
             !failure.empty())
             return failed(std::move(failure));
     }
@@ -1291,7 +1307,7 @@ read_package_files(const std::string& root, std::string_view name, const Limits&
     // rpm names may carry any character, ':' included, so the name is compared whole. The file-list kept
     // bound replaces the roster one for this read.
     Limits rpm_lim = lim;
-    rpm_lim.rpm_max_kept_bytes = lim.file_list_max_kept_bytes;
+    rpm_lim.rpm_max_kept_bytes = kept_left;
     const auto rpm = detail::read_rpm_host(
         root, rpm_lim, expired,
         [&](std::span<const std::uint8_t> blob, PkgDbBudget& budget) -> yuzu::shared::PkgDbVoid {

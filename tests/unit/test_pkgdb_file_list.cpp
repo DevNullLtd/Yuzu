@@ -53,6 +53,7 @@
 #include <memory>
 #include <set>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -725,6 +726,27 @@ TEST_CASE("file list, dpkg: a package in a state that has files on disk is an in
     }
 }
 
+TEST_CASE("file list, dpkg: a root whose ONLY stanza is in a state with files still answers from dpkg "
+          "(edited real status)",
+          "[pkgdb][file_list]") {
+    // No other stanza is installed, so nothing but this stanza's own state can open the dpkg path.
+    for (const char* state :
+         {"unpacked", "half-configured", "triggers-awaited", "triggers-pending", "half-installed"}) {
+        CAPTURE(state);
+        Root root;
+        root.put_text("var/lib/dpkg/status",
+                      stanza_of(status_with_libacl1(std::string{"install ok "} + state), "libacl1") + "\n");
+        put_format(root, "1\n");
+        root.put_text("var/lib/dpkg/info/libacl1:arm64.list", std::string{kAclList});
+        const auto got = pkgdb::read_package_files(root.str(), "libacl1", pkgdb::Limits{}, {});
+        REQUIRE(got.failure.empty());
+        CHECK(got.database_found);
+        REQUIRE(got.instances.size() == 1);
+        CHECK(got.instances[0].state == state);
+        CHECK(got.instances[0].files == kAclFiles);
+    }
+}
+
 TEST_CASE("file list, dpkg: a name outside the policy grammar is found by exact comparison", "[pkgdb][file_list]") {
     Root root;
     root.put_text("var/lib/dpkg/status", make_stanza("my_tool", "amd64") + make_stanza("r", "all") +
@@ -1049,6 +1071,79 @@ TEST_CASE("file list, dpkg: an untouched tree passes the closing check and retur
     CHECK(got.failure.empty());
     REQUIRE(got.instances.size() == 1);
     CHECK(got.instances[0].files.size() == 3);
+}
+
+TEST_CASE("file list: the kept bound is one allowance across both databases", "[pkgdb][file_list]") {
+    const auto gmp = oracle_files("fedora41").at("gmp");
+    std::uint64_t dpkg_charge = 0;
+    std::string list = "/.\n";
+    for (const auto& path : gmp) {
+        dpkg_charge += sizeof(std::string) + path.size();
+        list += path + "\n";
+    }
+
+    Root rpm_only;
+    install(rpm_only, kRpm[0]);
+    // The least the rpm half needs on its own, found by bisection (its paths plus the package's strings).
+    std::uint64_t low = dpkg_charge, high = dpkg_charge + 4096;
+    while (low < high) {
+        pkgdb::Limits lim;
+        lim.file_list_max_kept_bytes = low + (high - low) / 2;
+        if (pkgdb::read_package_files(rpm_only.str(), "gmp", lim, {}).failure.empty())
+            high = lim.file_list_max_kept_bytes;
+        else
+            low = lim.file_list_max_kept_bytes + 1;
+    }
+    const std::uint64_t rpm_need = low;
+
+    Root both;
+    install(both, kRpm[0]);
+    both.put_text("var/lib/dpkg/status", make_stanza("gmp", "amd64"));
+    both.put_text("var/lib/dpkg/info/gmp.list", list);
+
+    pkgdb::Limits lim;
+    lim.file_list_max_kept_bytes = dpkg_charge + rpm_need - 1; // either half alone fits easily
+    const auto over = pkgdb::read_package_files(both.str(), "gmp", lim, {});
+    CHECK(over.failure == "rpm_sqlite:byte_cap");
+    CHECK(over.instances.empty());
+
+    lim.file_list_max_kept_bytes = dpkg_charge + rpm_need;
+    const auto fits = pkgdb::read_package_files(both.str(), "gmp", lim, {});
+    REQUIRE(fits.failure.empty());
+    CHECK(fits.instances.size() == 2);
+}
+
+TEST_CASE("file list: a deadline callback that throws is an unreadable failure at whichever call it throws",
+          "[pkgdb][file_list]") {
+    // Enough rpm rows that sqlite's progress handler (every 1000 VM steps) is among the callers: it is
+    // a C callback, so a throw that escaped it would end the process.
+    Root root;
+    install(root, kRpm[0]);
+    for (int i = 0; i < 3; ++i)
+        append_rows_of(root.at("var/lib/rpm/rpmdb.sqlite"), fixture("alma9", "rpmdb.sqlite"));
+    root.put_text("var/lib/dpkg/status", make_stanza("toolbox", "amd64"));
+    root.put_text("var/lib/dpkg/info/toolbox.list", "/.\n/usr/bin/toolbox\n");
+
+    std::size_t calls = 0;
+    const auto counted = pkgdb::read_package_files(root.str(), "toolbox", pkgdb::Limits{},
+                                                   [&calls] { ++calls; return false; });
+    REQUIRE(counted.failure.empty());
+    REQUIRE(calls > 0);
+
+    // Throws once, on the nth call only: the failure must stay the named one, not become a timeout.
+    for (std::size_t nth = 1; nth <= calls; ++nth) {
+        CAPTURE(nth, calls);
+        std::size_t seen = 0;
+        const auto got = pkgdb::read_package_files(root.str(), "toolbox", pkgdb::Limits{},
+                                                   [&seen, nth]() -> bool {
+                                                       if (++seen == nth)
+                                                           throw std::runtime_error("clock failed");
+                                                       return false;
+                                                   });
+        REQUIRE(got.failure.ends_with(":unreadable"));
+        CHECK(got.instances.empty());
+        CHECK_FALSE(got.database_found);
+    }
 }
 
 TEST_CASE("file list: both databases are queried, dpkg's instances first, and a failure in either returns "
