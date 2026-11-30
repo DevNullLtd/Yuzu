@@ -1504,6 +1504,26 @@ TEST_CASE("File sentinel extended read: only a resource-class refusal is held ba
     // never arms at all; always false -> a transient refusal downgrades a slot for life.
 }
 
+TEST_CASE("File sentinel extended read: a resource-class refusal is retried only up to the strike "
+          "bound, then the slot downgrades like any other refusal (#7877 F2 SG-G8-3)",
+          "[spark][mechanism][f2sentinel]") {
+    // Three consecutive resource-class refusals are retried; the fourth falls through. The bound
+    // is the named constant, so a change to it is a change to this case.
+    static_assert(kSentinelExtendedTransientStrikes == 3);
+    for (const std::uint32_t e : {8u, 14u, 1450u, 1816u}) {
+        for (unsigned prior = 0; prior < kSentinelExtendedTransientStrikes; ++prior)
+            CHECK(extended_refusal_is_retried(e, prior));
+        // Mutation: the strike bound removed (the predicate ignores prior_strikes) -> this is red.
+        CHECK_FALSE(extended_refusal_is_retried(e, kSentinelExtendedTransientStrikes));
+        CHECK_FALSE(extended_refusal_is_retried(e, kSentinelExtendedTransientStrikes + 1));
+        CHECK_FALSE(extended_refusal_is_retried(e, 1000u));
+    }
+    // A refusal that is not resource-class is never retried, at any strike count.
+    for (const std::uint32_t e : {0u, 50u, 87u, 1451u})
+        for (unsigned prior = 0; prior <= kSentinelExtendedTransientStrikes + 1; ++prior)
+            CHECK_FALSE(extended_refusal_is_retried(e, prior));
+}
+
 TEST_CASE("File sentinel re-arm schedule: every retry class names a kind at both moments, and an "
           "unknown class is never guessed as doubling (#7877 F2 CA-4)",
           "[spark][mechanism][f2sentinel]") {
@@ -1526,9 +1546,21 @@ TEST_CASE("File sentinel re-arm schedule: every retry class names a kind at both
         CHECK(rearm_when(r.cls, false) == r.unarmed);
         CHECK(rearm_when(r.cls, true) == r.staged);
     }
-    // Every enumerator is in the table: the last one, plus one, is the table's size. A class
-    // added after Admission without a row here fails this, and so does the mapping below.
-    CHECK(static_cast<std::size_t>(RearmRetry::Admission) + 1 == rows.size());
+    // Every enumerator is in the table: the header's count comes from its trailing enumerator
+    // (Count_), so a class added before it without a row here changes the count and fails this,
+    // and each ordinal below the count must be the class the row at that index names, in order.
+    // Mutation: a class added before Count_ with no row -> the size check goes red.
+    CHECK(kRearmRetryCount == rows.size());
+    for (std::size_t i = 0; i < kRearmRetryCount && i < rows.size(); ++i)
+        CHECK(static_cast<std::size_t>(rows[i].cls) == i);
+    // The same for the kinds a class maps to: every kind is produced by some row.
+    for (std::size_t k = 0; k < kRearmWhenCount; ++k) {
+        bool produced = false;
+        for (const Row& r : rows)
+            produced = produced || static_cast<std::size_t>(r.unarmed) == k ||
+                       static_cast<std::size_t>(r.staged) == k;
+        CHECK(produced);
+    }
     // A value outside the enum is not scheduled, never doubling.
     const auto unknown = static_cast<RearmRetry>(250);
     CHECK(rearm_when(unknown, false) == RearmWhen::Unscheduled);

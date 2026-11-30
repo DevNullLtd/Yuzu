@@ -619,8 +619,14 @@ enum class RearmRetry : std::uint8_t {
     FlatTenBase,           ///< every ten times the backend retry base, flat
     Doubling,              ///< the backend retry base, doubling to its cap
     ImmediateThenDoubling, ///< at once, then the doubling schedule
-    Admission              ///< the admission schedule: a refusal, not an attempt
+    Admission,             ///< the admission schedule: a refusal, not an attempt
+    Count_                 ///< NOT a class: the number of classes. Add every new class BEFORE it
 };
+
+/// The number of retry classes, derived from the trailing enumerator so that a class added
+/// before it is counted without anyone remembering to bump a literal. The Linux case iterates
+/// every ordinal below it and requires a table row for each.
+inline constexpr std::size_t kRearmRetryCount = static_cast<std::size_t>(RearmRetry::Count_);
 
 [[nodiscard]] constexpr RearmRetry rearm_retry_class(UnarmedReason r) noexcept {
     switch (r) {
@@ -659,6 +665,25 @@ enum class RearmRetry : std::uint8_t {
     return win32_error == 8 || win32_error == 14 || win32_error == 1450 || win32_error == 1816;
 }
 
+/// How many CONSECUTIVE resource-class refusals of the first extended read a member is allowed
+/// before the next one downgrades the slot to names anyway. A filesystem that persistently
+/// answers the first extended issue with one of the four resource-class codes where the plain
+/// read would succeed would otherwise leave the member unarmed for good: no protection at
+/// interval 0, and a parent open on every retry. After this many, the slot is armed in the plain
+/// layout with its one warning, the same outcome as any other refusal. The count is per member,
+/// reset when the member arms or is refused for a different reason (spark_file.cpp).
+inline constexpr unsigned kSentinelExtendedTransientStrikes = 3;
+
+/// Whether this refusal of the first extended read is retried as an ordinary failed arm (true)
+/// or falls through to the plain-layout downgrade (false): it must be resource-class AND the
+/// member must have fewer than kSentinelExtendedTransientStrikes such refusals already.
+/// `prior_strikes` is the number of consecutive resource-class refusals before this one.
+[[nodiscard]] constexpr bool extended_refusal_is_retried(std::uint32_t win32_error,
+                                                         unsigned prior_strikes) noexcept {
+    return extended_refusal_is_transient(win32_error) &&
+           prior_strikes < kSentinelExtendedTransientStrikes;
+}
+
 // ── Timed re-arm schedule ────────────────────────────────────────────────────────────────────
 
 /// What kind of time a member's next timed re-arm is stamped with (the pure half of
@@ -672,8 +697,14 @@ enum class RearmWhen : std::uint8_t {
     Now,         ///< due at once
     Flat,        ///< ten times the backend retry base
     Doubling,    ///< the backend retry base, doubling to its cap
-    Admission    ///< the sweep cadence: an admission refusal, not an attempt
+    Admission,   ///< the sweep cadence: an admission refusal, not an attempt
+    Count_       ///< NOT a kind: the number of kinds. Add every new kind BEFORE it
 };
+
+/// The number of kinds, derived like kRearmRetryCount. spark_file.cpp's rearm_retry_at switches
+/// over every kind and static_asserts that this equals its own count of cases, so a kind added
+/// without a case there is a build break on MSVC, where the switch itself is not diagnosed.
+inline constexpr std::size_t kRearmWhenCount = static_cast<std::size_t>(RearmWhen::Count_);
 
 [[nodiscard]] constexpr RearmWhen rearm_when(RearmRetry cls, bool at_staging) noexcept {
     switch (cls) {
@@ -687,6 +718,8 @@ enum class RearmWhen : std::uint8_t {
         return at_staging ? RearmWhen::Doubling : RearmWhen::Now;
     case RearmRetry::Admission:
         return at_staging ? RearmWhen::Doubling : RearmWhen::Admission;
+    case RearmRetry::Count_:
+        break; // not a class
     }
     return RearmWhen::Unscheduled;
 }

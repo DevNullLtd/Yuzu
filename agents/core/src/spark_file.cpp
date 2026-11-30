@@ -20,7 +20,12 @@
  * shape). The compare + enforce move to Guardian as an inline consumer in
  * Stage 2. It DOES port guard_file's watch-resilience: the nearest-existing-
  * ancestor watch that survives a deleted+recreated parent, and arm-before-check
- * ordering (ReadDirectoryChangesW issued before anything reads state).
+ * ordering (ReadDirectoryChangesW issued before anything reads state). That order is
+ * strict for the directory's OWN read. The parent watch (below) is relaxed on purpose (the
+ * design record's D2): the worker opens the directory first, the commit then issues the
+ * parent's read, and only then the directory's own read, so a rename between the worker's
+ * open and the parent's read is not heard by the parent watch; a confirming identity check
+ * is owed from the arm and covers it.
  *
  * Since #7877 F2 it also ports guard_file's watch on the PARENT of each held
  * directory (a watched directory, or an ancestor shelter): one shared,
@@ -431,7 +436,8 @@ struct FileProbeJob {
     /// A verification staged for sentinel debt, for a watch attached to a sentinel slot: also
     /// re-open the PARENT by path and return its identity (parent_id / parent_reason; the
     /// handle is closed here on the worker), so the owner can tell a slot that is no longer on
-    /// the directory's parent. One more open per sentinel-driven check, none per periodic one.
+    /// the directory's parent. One more open per sentinel-driven check, and per periodic check
+    /// that finds debt owed (a periodic check that covers owed debt re-opens the parent too).
     bool verify_parent{false};
     /// The standalone re-arm of a watched directory's sentinel: open the PARENT of `dir`, read
     /// its identity and return the handle. Nothing else: `dir` itself is not opened, no walk,
@@ -764,8 +770,16 @@ static_assert(fsn::kExNameOff == offsetof(FILE_NOTIFY_EXTENDED_INFORMATION, File
 /// under mu_, by the owner of the moment: on a failed associate or issue (nothing was ever
 /// queued, so the close cannot wait on I/O), when a completed-in-error or unreissuable read
 /// kills the slot, and when the freed slot's destructor runs. `handle` is declared AFTER `ov`
-/// and `buf` so that it is destroyed (and a read still outstanding on it cancelled) BEFORE the
-/// buffer and the OVERLAPPED the kernel would write into are released.
+/// and `buf` so that it is destroyed BEFORE the buffer and the OVERLAPPED the kernel would
+/// write into. That order is a margin, not the protection: DirHandle closes through
+/// cancel_and_close_ (guard_win_handle.hpp), whose CancelIo cancels only I/O issued by the
+/// CALLING thread, and the thread that destroys a slot is not always the one that issued its
+/// read. What actually keeps a read from landing in freed memory is the io_pending invariant (a
+/// slot is destroyed only with no read outstanding: retired slots wait in sentinel_retiring_
+/// for their cancelled read to drain), the id-keyed completion lookup (a stray completion
+/// resolves to nothing), and the quarantine of a slot whose read never drains. A violation of
+/// the invariant is detected by counter (g_sentinel_freed_with_read_outstanding), not
+/// prevented here.
 struct ParentSentinel {
     const std::uint64_t id{next_watch_id()}; ///< never reused; the completion key is derived from it
     OVERLAPPED ov{};
@@ -957,6 +971,8 @@ struct DirWatch {
     Clock::time_point sentinel_retry_at{}; ///< next timed re-arm; epoch = none scheduled
     unsigned sentinel_attempts{0};       ///< failed arms in a row (seeds the doubling retry)
     bool sentinel_warned{false};         ///< the unarmed episode was already logged
+    unsigned extended_strikes{0};        ///< consecutive resource-class refusals of the first
+                                         ///< extended read (fsn::kSentinelExtendedTransientStrikes)
     /// Reconciliation debt (see spark_file_sentinel.hpp): owed from a record naming this
     /// directory, an overflow, a dead sentinel read or an arm, until a DECIDED identity check
     /// covers it. Plain scalars on the watch, so it survives loss, drain, retry and commit.
@@ -1796,6 +1812,9 @@ public:
         shelter_gate_retiring_bias_ = c.shelter_gate_retiring_bias; // replaced on every call
         health_edge_fail_hook_ = std::move(c.health_edge_fail_hook); // only under mu_
         sentinel_extended_fail_err_ = static_cast<DWORD>(c.sentinel_extended_read_fail); // replaced
+        sentinel_extended_fail_left_ = c.sentinel_extended_read_fail != 0
+                                           ? c.sentinel_extended_read_fail_count
+                                           : 0u;
         if (c.release_suppressed_completions) {
             // Hand every stashed completion back. Nothing is posted to the IOCP and no
             // pointer is kept: run() synthesizes each completion from this owned state
@@ -2514,7 +2533,7 @@ private:
     // dead_pending_invalidate call in sweep_probes_locked can still throw out of a pass. The pass
     // unwinds with state consistent: the debt's due time is stamped before anything allocates,
     // so the debt stays owed and is retried, never lost and never a hot loop. The completion
-    // handler is noexcept and, apart from the one warning its kill path logs inside a
+    // handler is noexcept and, apart from the one warning per member its kill path logs inside a
     // try/catch (set_sentinel_unarmed_locked), allocates nothing.
     //
     // Detach sites (debug_counters() recounts membership to check the list is complete). A
@@ -2583,6 +2602,9 @@ private:
     /// can see it. An unscheduled member is not staged at all (its retry time is unset).
     [[nodiscard]] Clock::time_point rearm_retry_at(fsn::RearmRetry cls, bool at_staging,
                                                    unsigned attempts, Clock::time_point now) const {
+        // The switch below names five kinds. MSVC at this warning level does not diagnose a
+        // kind added without a case, so the count is pinned: add the case, then raise this.
+        static_assert(fsn::kRearmWhenCount == 5, "rearm_retry_at must handle every RearmWhen kind");
         switch (fsn::rearm_when(cls, at_staging)) {
         case fsn::RearmWhen::Unscheduled:
             return {};
@@ -2594,6 +2616,8 @@ private:
             return now + doubled(backend_retry_base(), attempts, kFileBackendRetryCap);
         case fsn::RearmWhen::Admission:
             return fsn::gate_restamp(now, sweep_cadence());
+        case fsn::RearmWhen::Count_:
+            break; // not a kind
         }
         return {};
     }
@@ -2609,9 +2633,10 @@ private:
         if (cls == fsn::RearmRetry::Doubling)
             ++w.sentinel_attempts; // only a real failed arm lengthens the doubling
         w.sentinel_retry_at = rearm_retry_at(cls, false, w.sentinel_attempts, now);
-        // Quiet by design: a volume root has no parent (nothing to watch), `disabled` is the
-        // operator's own switch, and `backlog` is reported once for the whole mechanism
-        // (note_sentinel_retiring_size_locked), not once per member.
+        // Quiet by design: a volume root has no parent (nothing to watch), `disabled` is a test
+        // control (spark_file_sentinel.hpp; the operator's switch is --spark-disable, which
+        // removes the mechanism and so never reaches here), and `backlog` is reported once for
+        // the whole mechanism (note_sentinel_retiring_size_locked), not once per member.
         const bool quiet = reason == fsn::UnarmedReason::Root ||
                            reason == fsn::UnarmedReason::Disabled ||
                            reason == fsn::UnarmedReason::Backlog;
@@ -2639,7 +2664,8 @@ private:
 
     /// The edge warning of the sentinel retiring list (SR2-4): at the bound NEW parent watches
     /// are refused as `backlog`, which is quiet per member by design, so the mechanism says so
-    /// once when the list REACHES the bound and again only after it has fallen below half of it.
+    /// once when the list REACHES the bound (admission resumes below it) and again only after it
+    /// has fallen below half of it (the latch's re-arm point, not the admission point).
     /// Called after every change of the list. Scalars plus one caught log line. Under mu_.
     void note_sentinel_retiring_size_locked() noexcept {
         const std::size_t n = sentinel_retiring_.size();
@@ -2650,9 +2676,11 @@ private:
             try {
                 spdlog::warn("spark_file: {} parent-directory watch slots are waiting for a "
                              "cancelled read to drain (the bound): no new parent-directory watch "
-                             "is armed until fewer than {} are (the directories that need one "
-                             "rest on the periodic check, shelters on their slow re-confirmation)",
-                             n, fsn::kSentinelRetiringCap / 2);
+                             "is armed while {} or more are, and this line is not repeated until "
+                             "the number has fallen below {} (a watched directory that needs one "
+                             "rests on the periodic check, if that is on, and a shelter on its "
+                             "slow re-confirmation)",
+                             n, fsn::kSentinelRetiringCap, fsn::kSentinelRetiringCap / 2);
             } catch (...) {
             }
         }
@@ -2833,6 +2861,7 @@ private:
             }
         };
         const auto refuse = [&](fsn::UnarmedReason reason, DWORD err) noexcept {
+            w.extended_strikes = 0; // "consecutive": a refusal for another reason ends the run
             detach_sentinel_locked(w, kind);
             discard_parent();
             set_sentinel_unarmed_locked(w, reason, err, now, kind);
@@ -2909,6 +2938,7 @@ private:
                 if (!sentinel_by_id_.reserve_entry(sp->id, sp))
                     throw std::bad_alloc();
                 reserved_id = sp->id;
+                unsigned strikes_after = 0; // the member's strike count if this arm is refused
                 const bool associated =
                     !sentinel_stage_fails(FileSentinelStage::Associate, sp->dir) &&
                     ::CreateIoCompletionPort(res.parent_handle.get(), iocp_.get(),
@@ -2921,18 +2951,20 @@ private:
                     const bool hooked = sentinel_stage_fails(FileSentinelStage::Issue, sp->dir);
                     sp->extended = read_ex_ != nullptr; // file ids when the system has them
                     DWORD first_err = 0; // the error of the failed extended issue, read BEFORE the retry
-                    if (!hooked && sp->extended && sentinel_extended_fail_err_ != 0) {
+                    if (!hooked && sp->extended && sentinel_extended_fail_err_ != 0 &&
+                        sentinel_extended_fail_left_ != 0) {
                         // Test seam: the extended read is refused with this error and never
                         // issued, so exactly one read is ever outstanding on this OVERLAPPED.
                         first_err = sentinel_extended_fail_err_;
-                        sentinel_extended_fail_err_ = 0;
+                        if (--sentinel_extended_fail_left_ == 0)
+                            sentinel_extended_fail_err_ = 0;
                     } else {
                         queued = !hooked && issue_sentinel_read(*sp);
                         if (!queued && !hooked && sp->extended)
                             first_err = ::GetLastError();
                     }
                     if (!queued && !hooked && sp->extended) {
-                        if (fsn::extended_refusal_is_transient(first_err)) {
+                        if (fsn::extended_refusal_is_retried(first_err, w.extended_strikes)) {
                             // A resource-class refusal (memory, quota, system resources) says
                             // nothing about the filesystem, only about this moment. A plain slot
                             // is for the life of the slot and cannot see an alias rename (UP-8),
@@ -2940,6 +2972,7 @@ private:
                             // the error and the timed retry asks for the extended read again.
                             sentinel_extended_transient_.fetch_add(1, std::memory_order_relaxed);
                             err = first_err;
+                            strikes_after = w.extended_strikes + 1;
                         } else {
                             // The extended read was refused (a filesystem that does not support
                             // it): fall back to plain records and name-only matching.
@@ -2959,7 +2992,9 @@ private:
                     sentinel_by_id_.erase(reserved_id);
                     sentinels_.erase(ins);
                     sentinel_rearm_failed_.fetch_add(1, std::memory_order_relaxed);
-                    return refuse(fsn::UnarmedReason::Error, err);
+                    const bool armed = refuse(fsn::UnarmedReason::Error, err); // zeroes the strikes
+                    w.extended_strikes = strikes_after; // only a retried refusal keeps its count
+                    return armed;
                 }
                 sp->io_pending = true;
                 ins->second = std::move(slot); // noexcept: the live read is now map-owned
@@ -2993,6 +3028,7 @@ private:
         w.sentinel_attempts = 0;
         w.sentinel_retry_at = {};
         w.sentinel_warned = false;
+        w.extended_strikes = 0;
         return true;
     }
 
@@ -3126,7 +3162,8 @@ private:
     /// any FilePassWork exists and cannot throw: the leaf of each record is folded into a fixed
     /// stack buffer and looked up through a transparent hash, with no allocation on that path.
     /// The one exception is the kill path (a read that completed in error or could not be
-    /// reissued), which logs one warning through spdlog inside a try/catch: that call may
+    /// reissued), which logs one warning PER MEMBER of the slot through spdlog inside a
+    /// try/catch (set_sentinel_unarmed_locked, from orphan_sentinel_members_locked): that call may
     /// allocate, and a throw from it is swallowed. Parse always
     /// precedes the reissue, because the reissue hands the same buffer back to the kernel.
     /// Returns whether a sweep pass has something new to do (false: back to the wait, no pass):
@@ -5898,6 +5935,7 @@ private:
     /// Test seam; only under mu_. Nonzero: the next extended first read of a slot fails with
     /// this error without being issued (then cleared).
     DWORD sentinel_extended_fail_err_{0};
+    unsigned sentinel_extended_fail_left_{0}; ///< how many more extended first reads it fails
 
     std::atomic<std::size_t> retiring_cap_override_{0}; ///< 0 = use kRetiringCap
     std::atomic<std::int64_t> caller_wait_ms_{kFileCallerWaitBudget.count()};

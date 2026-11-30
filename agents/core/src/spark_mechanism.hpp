@@ -818,9 +818,15 @@ struct FileMechanismTestControls {
     /// Makes the NEXT extended-layout first read of a parent-watch slot fail with this Win32
     /// error, without calling the system: the read is never issued, so the slot behaves exactly
     /// as if the extended request had been refused with that error. Consumed by the first slot
-    /// armed after the call that finds an extended read to issue, then cleared. Zero (the
-    /// default) leaves it off. Replaced on every call, like the hooks.
+    /// armed after the call that finds an extended read to issue, then cleared (after
+    /// sentinel_extended_read_fail_count such reads). Zero (the default) leaves it off.
+    /// Replaced on every call, like the hooks.
     unsigned long sentinel_extended_read_fail{0};
+    /// How many consecutive extended first reads fail with that error before the next one is
+    /// really issued (default 1: the first slot armed only). More than
+    /// fsn::kSentinelExtendedTransientStrikes drives a member into the strike bound. Ignored
+    /// while sentinel_extended_read_fail is zero. Replaced on every call.
+    unsigned sentinel_extended_read_fail_count{1};
 };
 
 /// Mechanism-internal counters the public SparkMechanismStats does not carry.

@@ -20555,6 +20555,66 @@ TEST_CASE("File spark (real mechanism): another refusal of the extended read dow
     CHECK(rig.d().sentinel_extended_downgraded == 1); // once per slot, not per record
 }
 
+TEST_CASE("File spark (real mechanism): a persistent resource-class refusal of the extended read "
+          "is retried three times, then the slot downgrades to names only, once (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    // SG-G8-3. A filesystem that answers the FIRST extended issue with a resource-class error
+    // where the plain read would succeed must not leave the member unarmed for good: after
+    // kSentinelExtendedTransientStrikes consecutive refusals the next one downgrades.
+    auto ctl = f2_controls();
+    ctl.backend_retry_base = 100ms;
+    ctl.sentinel_extended_read_fail = 1450;
+    ctl.sentinel_extended_read_fail_count = 100; // every extended first issue is refused
+    F2Rig rig("ext_strikes", std::move(ctl));
+    // Mutation M50: the strike bound removed (the predicate ignores the count) -> the member is
+    // retried for ever, never arms, and this never becomes true.
+    REQUIRE(eventually(
+        [&] {
+            const auto x = rig.d();
+            return x.live_sentinels == 1 && x.sentinel_armed == 1;
+        },
+        kDeafBound));
+    rig.settle();
+    {
+        const auto d = rig.d();
+        CHECK(d.sentinel_extended_transient == file_sentinel::kSentinelExtendedTransientStrikes);
+        CHECK(d.sentinel_unarmed[static_cast<std::size_t>(file_sentinel::UnarmedReason::Error)] ==
+              file_sentinel::kSentinelExtendedTransientStrikes);
+        CHECK(d.sentinel_extended_downgraded == 1);
+        CHECK(d.sentinel_name_only == 1);
+        CHECK(d.live_sentinels == 1);
+        CHECK(d.pass_failed == 0);
+    }
+    // The name-only slot hears a rename of the directory itself.
+    const auto fired0 = rig.fired();
+    f2_round_trip(rig.tree.watched);
+    CHECK(eventually([&] { return rig.fired() >= fired0 + 1; }, kDeafBound));
+}
+
+TEST_CASE("File spark (real mechanism): three resource-class refusals then success arm the "
+          "extended read, with no downgrade (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    // SG-G8-3, the boundary: exactly the bound's worth of refusals, then the real extended read
+    // is issued and accepted, so the slot is NOT downgraded.
+    auto ctl = f2_controls();
+    ctl.backend_retry_base = 100ms;
+    ctl.sentinel_extended_read_fail = 1450;
+    ctl.sentinel_extended_read_fail_count = file_sentinel::kSentinelExtendedTransientStrikes;
+    F2Rig rig("ext_strikes_ok", std::move(ctl));
+    REQUIRE(eventually(
+        [&] {
+            const auto x = rig.d();
+            return x.live_sentinels == 1 && x.sentinel_armed == 1;
+        },
+        kDeafBound));
+    rig.settle();
+    const auto d = rig.d();
+    CHECK(d.sentinel_extended_transient == file_sentinel::kSentinelExtendedTransientStrikes);
+    CHECK(d.sentinel_extended_downgraded == 0);
+    CHECK(d.sentinel_name_only == 0);
+    CHECK(d.pass_failed == 0);
+}
+
 TEST_CASE("File spark (real mechanism): a check that stays in flight for three floors is reported "
           "once, on the member that is hung (#7877 F2)",
           "[spark][mechanism][windows][5719][f2sentinel]") {
