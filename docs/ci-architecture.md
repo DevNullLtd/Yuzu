@@ -1318,7 +1318,7 @@ after Trivy:
   `pkg:generic/erlang@<version>`, not an OS package of that name) at exactly the OTP version the
   image's Dockerfile pins (`grype did not catalogue erlang`, or `erlang <version> (expected ...)`
   for a version grype misread, or any other catalogued copy of `erlang` at a different version).
-  Both images were checked to show `erlang 28.5.0.8` on 2026-11-20.
+  On 2026-11-20 the only distinct `erlang` version catalogued in each image was `28.5.0.8`.
   The table is `GRYPE_REQUIRED_COMPONENTS` in the script; `tests/test_image_vuln_gate.py` fails when
   its versions differ from the OTP that `Dockerfile.gateway` and `Dockerfile.gateway.chisel` pin, so
   a builder bump updates the table in the same change (and runs the real gate, "grype" below).
@@ -2014,9 +2014,12 @@ except the agent bundle:
   the pinned grype does not recognise; a newer grype or a supported OS release is a commit, so re-tag.
 - **grype did not catalogue erlang** (`grype did not catalogue erlang`, or `erlang <version>
   (expected ...)`): grype no longer recognises the gateway's bundled OTP runtime, or reads another
-  version than the table pins (a grype bump, a builder change that moved or stripped `beam.smp`, or
-  a builder bump without the table). Find which change did it; a fix is a commit, so re-tag. Do not drop the requirement
+  version than the table pins (a grype bump, a builder change that moved or stripped `beam.smp`,
+  a builder bump without the table, or a second copy of the runtime at another version in the image). Find which change did it; a fix is a commit, so re-tag. Do not drop the requirement
   to pass: without it the runtime ships unscanned.
+- **grype is not the pinned version** (`<grype> is not grype <version> (exit N; <cause>)`): the
+  binary the gate runs is not the pinned grype, or could not run. `exit N` is the probe's status and
+  the cause is its first 300 bytes of stderr; fix the install or the pin, so re-tag.
 - **grype's record and gate scans disagree** (`grype's record and gate scans disagree`): the gate
   scan passed while the record lists a fixable CRITICAL no acceptance covers. Treat it as a
   finding: read the record (`grype-<image>.attempt-<N>.txt`), and fix or accept it.
