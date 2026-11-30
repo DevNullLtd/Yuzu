@@ -256,7 +256,8 @@ GRYPE_STUB = textwrap.dedent(
     match = {"vulnerability": {"id": fid, "severity": "Critical", "fix": {"state": "fixed"}},
              "artifact": {"name": "erlang", "version": "28.5.0.2", "type": "binary"}}
     rep = {"descriptor": {"name": "grype", "version": "0.121.3"},
-           "source": {"type": "image", "target": {"imageID": "sha256:" + "9" * 64}},
+           "source": {"type": "image",
+                      "target": {"imageID": "sha256:" + "9" * 64}},
            "distro": {"name": fam, "version": ver} if fam else {},
            "matches": [match] if mode in ("findings", "disagree") and not suppressed else [],
            "ignoredMatches": [match] if mode == "findings" and suppressed else []}
@@ -268,6 +269,8 @@ GRYPE_STUB = textwrap.dedent(
               "purl": "pkg:generic/erlang@28.5.0.8"}]
     if mode == "no-erlang":
         comps = []
+    if mode == "two-erlangs":  # the pinned runtime and an older copy of it
+        comps.append({"name": "erlang", "version": "27.3.4", "purl": "pkg:generic/erlang@27.3.4"})
     if mode == "erlang-misread":  # grype reads the ERTS version instead of OTP's
         comps = [{"name": "erlang", "version": "16.4.0.7", "purl": "pkg:generic/erlang@16.4.0.7"}]
     if mode == "os-erlang":  # an OS package of the same name is not the runtime
@@ -1344,6 +1347,10 @@ class GateBehaviour(unittest.TestCase):
         r = self.run_gate("yuzu-gateway=img:1", grype_mode="erlang-misread")
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("erlang 16.4.0.7 (expected 28.5.0.8)", r.stdout + r.stderr)
+        # A second, older runtime beside the pinned one is not a pass.
+        r = self.run_gate("yuzu-gateway=img:1", grype_mode="two-erlangs")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("erlang 27.3.4, 28.5.0.8 (expected 28.5.0.8)", r.stdout + r.stderr)
         # An image with no required component is not held to it.
         r = self.run_gate("yuzu-server=img:1", grype_mode="no-erlang")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
