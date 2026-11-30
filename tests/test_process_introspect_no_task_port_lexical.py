@@ -54,7 +54,8 @@ extension list: any list is a bypass list):
      argument holds no comma or parenthesis); in the plugin directory none of the six appears
      outside a string. In the agent-core TU every call of an uppercase-initial name (the Win32
      spelling, with or without ::) is one of the six, GetLastError or the ProcSnapshot type, so
-     a seventh Win32 call fails here whatever its name (<windows.h> declares nearly all of it).
+     a direct `Name(` call of any other uppercase-initial name fails here. Best-effort: a
+     lowercase-initial, templated or indirect call is not seen.
 """
 import pathlib
 import re
@@ -272,7 +273,7 @@ def self_check() -> list[str]:
     for bad in core_bad:
         if bad == libproc_good or not findings(LIBPROC_TU, bad):
             errs.append(f"self-check: did not flag {bad!r} as the agent-core TU")
-    # The plugin directory never makes any of the five calls, and names no other process right.
+    # The plugin directory never makes any of the six calls, and names no other process right.
     for bad in (open_call, *queries, 'int m = PROCESS_VM_READ;', 'int m = PROCESS_DUP_HANDLE;',
                 'int m = PROCESS_QUERY_INFORMATION;', 'int m = PROCESS_ALL_ACCESS;',
                 'auto n = L"SeDebugPrivilege";'):
