@@ -137,7 +137,7 @@ sets `lock_timeout` for the pass's transaction (`set_config(..., true)`, so it e
 cannot reach the next lease) in the statement right after it wins the advisory lock. The value set is the
 SMALLER of the connection's own `lock_timeout` (read from `pg_settings`, 0 meaning none) and this field, so a
 stricter bound an operator put in the connection string is never loosened. The value is a bind parameter, a
-plain integer of at most 2147483647 (a larger one makes the statement fail and the pass with it).
+plain integer; a value above 2147483647 (PostgreSQL's ceiling, in milliseconds) is clamped to it.
 
 Why it exists: the pool injects its own `lock_timeout` (10 s) and `statement_timeout` (30 s) at connection start,
 and since chaos run 8 (device removals feed) it also does so when the DSN carries `options` or `PGOPTIONS` for other

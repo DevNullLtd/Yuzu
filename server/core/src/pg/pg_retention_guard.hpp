@@ -169,8 +169,8 @@ struct ClockGuardedPruneSpec {
     /// beside a DSN's other `options`, so this is the guard's second line for a connection whose
     /// options name `lock_timeout` as 0 or as something long. It bounds lock waits only:
     /// `statement_timeout` is not touched, and PostgreSQL's own timers stall while the database
-    /// clock steps backward. At most 2147483647
-    /// (a larger value makes the statement fail and the pass with it). A plain integer, never text.
+    /// clock steps backward. A value above 2147483647
+    /// (PostgreSQL's ceiling) is clamped to it. A plain integer, never text.
     std::int64_t lock_timeout_ms = 0;
 };
 

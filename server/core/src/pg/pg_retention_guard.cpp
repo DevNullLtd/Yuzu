@@ -6,6 +6,7 @@
 #include <libpq-fe.h>
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
 #include <charconv>
 #include <cstdint>
 #include <cstring>
@@ -80,13 +81,17 @@ ClockGuardedPruneOutcome run_clock_guarded_prune(PgPool& pool, const ClockGuarde
         // of the connection's own lock_timeout (pg_settings.setting is in milliseconds, 0 = none)
         // and the spec's, so a stricter bound the operator set is never loosened. The value is a
         // bind parameter. Placed after the lock decision: a lock-skipped pass runs nothing extra.
+        // PostgreSQL rejects a lock_timeout above INT32 max (milliseconds), which would fail every
+        // pass for good, so a larger spec value is clamped to the ceiling instead.
+        constexpr std::int64_t kMaxPgTimeoutMs = 2'147'483'647;
+        const std::int64_t bound_ms = std::min(spec.lock_timeout_ms, kMaxPgTimeoutMs);
         if (spec.lock_timeout_ms > 0 &&
             pg::exec_params(
                 conn,
                 "SELECT set_config('lock_timeout', CASE WHEN s.v = 0 OR s.v > $1::bigint "
                 "THEN $1::text ELSE s.v::text END, true) "
                 "FROM (SELECT setting::bigint AS v FROM pg_settings WHERE name = 'lock_timeout') s",
-                std::vector<std::string>{std::to_string(spec.lock_timeout_ms)})
+                std::vector<std::string>{std::to_string(bound_ms)})
                     .status() != PGRES_TUPLES_OK) {
             spdlog::error("clock_guarded_prune[{}]: lock timeout set failed: {}", spec.store_label,
                           PQerrorMessage(conn));

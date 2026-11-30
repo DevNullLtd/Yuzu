@@ -715,6 +715,13 @@ DeviceInventoryStore::DeviceInventoryStore(pg::PgPool& pool) : pool_(pool) {
                       pool_.last_error());
         return;
     }
+    if (!server_version_supported(PQserverVersion(lease.get()))) {
+        spdlog::error("DeviceInventoryStore: PostgreSQL server version {} is older than 15 (the claim "
+                      "repair needs MERGE; the documented floor is 16) - device-CI persistence "
+                      "disabled; the server will not start",
+                      PQserverVersion(lease.get()));
+        return;
+    }
     if (!pg::PgMigrationRunner::run(lease.get(), kStoreName, migrations())) {
         spdlog::error("DeviceInventoryStore: schema migration failed — device-CI persistence "
                       "disabled");

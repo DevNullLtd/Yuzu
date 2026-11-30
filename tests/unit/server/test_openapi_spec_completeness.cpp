@@ -640,7 +640,7 @@ TEST_CASE("openapi_spec_json(): GET /inventory/removals documents the removals f
     for (const char* needle :
          {"fleet-wide Inventory:Read grant", "next_removed_since", "FIRST response", "at-least-once",
           "erase the hardware CI and the installed software you hold", "UNLESS the device registered again after removed_at",
-          "AT OR AFTER removed_at, compared with >=, so a same-second registration keeps the row", "a gap under 300 seconds means keep it and verify on the next full walk", "make the erase idempotent", "complete_since", "full walk", "never derive it from max(removed_at)",
+          "AT OR AFTER removed_at, compared with >=, so a same-second registration keeps the row", "a software last_seen up to 300 seconds BEFORE removed_at means keep it and verify on the next full walk", "make the erase idempotent", "complete_since", "full walk", "never derive it from max(removed_at)",
           "never resume a saved cursor across runs", "inventory.devices.removals", "no-store",
           "does not block re-ingest"}) {
         INFO(needle);

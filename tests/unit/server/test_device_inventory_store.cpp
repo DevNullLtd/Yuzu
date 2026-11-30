@@ -6177,6 +6177,22 @@ TEST_CASE("run_retention_prune_removals: an operator transaction on the claim ro
     CHECK(store.removals_complete_since().value_or(0) > kOldClaim);
 }
 
+// The store refuses to open below PostgreSQL 15 (the claim repair is a MERGE). A real older server is not
+// available here, so the decision is the pure function the constructor calls, and the real server opens.
+TEST_CASE("DeviceInventoryStore: the server version floor is 15, the real test server is above it",
+          "[pg][device_ci][removals][version-floor]") {
+    CHECK_FALSE(DeviceInventoryStore::server_version_supported(140012));
+    CHECK_FALSE(DeviceInventoryStore::server_version_supported(149999));
+    CHECK(DeviceInventoryStore::server_version_supported(150000));
+    CHECK(DeviceInventoryStore::server_version_supported(160016));
+    CHECK(DeviceInventoryStore::server_version_supported(180004));
+    YUZU_REQUIRE_PG_DB_TPL(db, device_ci_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    REQUIRE(pool.valid());
+    DeviceInventoryStore store{pool};
+    CHECK(store.is_open());
+}
+
 // Chaos run 8 (NEW-2): a DSN whose `options` (or PGOPTIONS) name `lock_timeout=0` replace the
 // pool's `lock_timeout` (before the pool merged its timeouts, any `options` did), and the guard transaction used to wait for an operator's lock for as long as the
 // operator held it, parking the pre-flight runner thread (which also runs the other retention

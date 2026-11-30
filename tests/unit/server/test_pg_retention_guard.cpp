@@ -989,3 +989,20 @@ TEST_CASE("retention guard: lock_timeout_ms never loosens a stricter connection 
     CHECK(looser.waited >= 800ms);
     CHECK(looser.waited < 15s);
 }
+
+// A lock_timeout_ms above PostgreSQL's ceiling (INT32 max) is clamped, not refused: the pass still runs and prunes.
+// Kills: passing the raw value (set_config rejects it, so every pass would fail closed forever).
+TEST_CASE("retention guard: a lock_timeout_ms above the PostgreSQL ceiling is clamped and the pass prunes",
+          "[pg][store][retention-guard][lock-timeout]") {
+    YUZU_REQUIRE_PG_DB(db);
+    PgPool pool{{.conninfo = db.dsn(), .size = 3, .statement_timeout_ms = 0, .lock_timeout_ms = 0}};
+    setup_schema(pool);
+    seed(pool, 3, 3'600'000);
+    seed(pool, 1, 0);
+    auto s = spec(60'000, 100, MissingAnchorPolicy::Proceed);
+    s.lock_timeout_ms = 5'000'000'000LL; // far above 2147483647
+    const auto r = run_clock_guarded_prune(pool, s, 2000ms);
+    CHECK_FALSE(r.error);
+    CHECK(r.deleted == 3);
+    CHECK(count_rows(pool) == 1);
+}

@@ -4081,7 +4081,7 @@ TEST_CASE("mcp list_device_removals: served, confined Inventory:Read, read-only,
     const std::string d = tool["description"];
     for (const char* needle :
          {"erase the hardware CI AND the installed software", "removed_since is REQUIRED", "next_removed_since",
-          "UNLESS the device registered again after removed_at", "AT OR AFTER removed_at, compared with >=, so a same-second registration keeps the row", "a gap under 300 seconds means keep it and verify on the next full walk", "at-least-once", "complete_since",
+          "UNLESS the device registered again after removed_at", "AT OR AFTER removed_at, compared with >=, so a same-second registration keeps the row", "a software last_seen up to 300 seconds BEFORE removed_at means keep it and verify on the next full walk", "at-least-once", "complete_since",
           "fleet-wide Inventory:Read grant", "retry_after_ms, 5000", "retry_after_ms 2000", "fails CLOSED",
           "inventory.devices.removals", "never resume a saved cursor across runs",
           "(1) call this tool with removed_since set to the current time",
