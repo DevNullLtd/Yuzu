@@ -157,8 +157,6 @@ void register_tag_routes(HttpRouteSink& sink, Deps deps) {
                             "application/json");
             return;
         }
-        if (key == "service")
-            deps.ensure_service_management_group_fn(value);
         // Push updated tags to agent if a structured category changed
         // Case-insensitive: API may receive "Role" but kCategoryKeys are lowercase
         {

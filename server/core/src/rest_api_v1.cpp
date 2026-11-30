@@ -4125,7 +4125,7 @@ void RestApiV1::register_routes(
     ResponseStore* response_store, InstructionStore* instruction_store,
     ExecutionTracker* execution_tracker, ScheduleEngine* schedule_engine,
     ApprovalManager* approval_manager, TagStore* tag_store, AuditStore* audit_store,
-    ServiceGroupFn service_group_fn, TagPushFn tag_push_fn, InventoryStore* inventory_store,
+    ServiceGroupFn /*unused, removed next commit*/, TagPushFn tag_push_fn, InventoryStore* inventory_store,
     ProductPackStore* product_pack_store, SoftwareDeploymentStore* sw_deploy_store,
     DeviceTokenStore* device_token_store, LicenseStore* license_store,
     GuaranteedStateStore* guaranteed_state_store, yuzu::MetricsRegistry* metrics_registry,
@@ -10203,7 +10203,7 @@ void RestApiV1::register_routes(
                  res.set_content(ok_json(obj.str()), "application/json");
              });
 
-    sink.Put("/api/v1/tags", [auth_fn, scoped_perm_fn, audit_fn, tag_store, service_group_fn,
+    sink.Put("/api/v1/tags", [auth_fn, scoped_perm_fn, audit_fn, tag_store,
                               tag_push_fn](const httplib::Request& req, httplib::Response& res) {
         // CDX-R4-02: authenticate BEFORE any store/body work (401 first, never a
         // 503/400 to an unauthenticated caller).
@@ -10316,8 +10316,6 @@ void RestApiV1::register_routes(
             }
             return;
         }
-        if (key == "service" && service_group_fn)
-            service_group_fn(value);
         if (tag_push_fn)
             tag_push_fn(agent_id, key);
         audit_fn(req, "tag.set", "success", "Tag", agent_id + ":" + key, value);

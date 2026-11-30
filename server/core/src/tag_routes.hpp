@@ -105,8 +105,6 @@ struct Deps {
     using AuditFn = std::function<bool(const httplib::Request&, const std::string& action,
                                        const std::string& result, const std::string& target_type,
                                        const std::string& target_id, const std::string& detail)>;
-    /// Wraps `ServerImpl::ensure_service_management_group`.
-    using EnsureServiceManagementGroupFn = std::function<void(const std::string& service_value)>;
     /// Wraps `ServerImpl::push_asset_tags_to_agent`.
     using PushAssetTagsToAgentFn = std::function<void(const std::string& agent_id)>;
 
@@ -115,7 +113,6 @@ struct Deps {
     ScopedPermFn scoped_perm_fn;
     DenyServiceScopedTagMutationFn deny_service_scoped_tag_mutation_fn;
     AuditFn audit_fn;
-    EnsureServiceManagementGroupFn ensure_service_management_group_fn;
     PushAssetTagsToAgentFn push_asset_tags_to_agent_fn;
     /// `ServerImpl::tag_store_`. Null -> every route answers 503 without
     /// touching it; GET additionally checks `is_open()` (see this file's

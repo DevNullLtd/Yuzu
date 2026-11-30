@@ -22,15 +22,15 @@
 ///     hand-rolling a second one). Covers: `deny_service_scoped_tag_
 ///     mutation_fn` firing BEFORE `scoped_perm_fn` (#3289 TOCTOU guard
 ///     ordering), `scoped_perm_fn`'s exact (type, op, agent_id) per route,
-///     the two `ServerImpl`-side-effect closures
-///     (`ensure_service_management_group_fn` on `key=="service"`,
-///     `push_asset_tags_to_agent_fn` on a structured-category key), the
+///     the `ServerImpl`-side-effect closure
+///     (`push_asset_tags_to_agent_fn` on a structured-category key), the
 ///     audit-row asymmetry `tag_routes.hpp` documents, and
 ///     a genuine happy-path round-trip for all 4 routes.
 
 #include "tag_routes.hpp"
 #include "test_route_sink.hpp"
 
+#include "test_mgmt_group_pg_helper.hpp"
 #include "test_tag_store_pg_helper.hpp"
 
 #include "../test_helpers.hpp"
@@ -118,7 +118,6 @@ struct MockHarness {
             audits.push_back({a, r, tt, ti, d});
             return true;
         };
-        deps.ensure_service_management_group_fn = [](const std::string&) {};
         deps.push_asset_tags_to_agent_fn = [](const std::string&) {};
         tag::register_tag_routes(sink, deps);
     }
@@ -237,7 +236,6 @@ struct PgHarness {
     std::vector<DenyCall> deny_calls;
 
     std::vector<AuditRow> audits;
-    std::vector<std::string> ensure_calls;
     std::vector<std::string> push_calls;
 
     yuzu::server::test::TestRouteSink sink; // LAST — see MockHarness's comment.
@@ -299,9 +297,6 @@ struct PgHarness {
                                const std::string& d) -> bool {
             audits.push_back({a, r, tt, ti, d});
             return true;
-        };
-        deps.ensure_service_management_group_fn = [this](const std::string& v) {
-            ensure_calls.push_back(v);
         };
         deps.push_asset_tags_to_agent_fn = [this](const std::string& id) {
             push_calls.push_back(id);
@@ -377,19 +372,36 @@ TEST_CASE("POST /api/tags/set: happy path writes the tag, audits success, and tr
 
     REQUIRE(h.push_calls.size() == 1);
     CHECK(h.push_calls[0] == "agent-1");
-    CHECK(h.ensure_calls.empty()); // key != "service"
 }
 
-TEST_CASE("POST /api/tags/set: key=\"service\" triggers ensure_service_management_group_fn "
-          "with the tag value",
+TEST_CASE("POST /api/tags/set: a service tag write creates no management group (#6352)",
           "[server][routes][tag_routes][rest][pg]") {
+    // The route used to create a dynamic `Service: <value>` group as a side
+    // effect of a `service` tag write. `tag::Deps` now holds no handle on any
+    // group store, so this case cannot fail by construction on this route: it
+    // documents the intent and runs against a real group store. The guard
+    // that fails if the side effect returns is the source tripwire in the
+    // wiring case at the end of this file (added later in the same PR).
     PgHarness h;
+    yuzu::test::ManagementGroupStorePg groups;
+    auto before = groups->list_groups_checked();
+    REQUIRE(before.has_value());
+
     auto r = h.sink.Post("/api/tags/set",
                          R"({"agent_id":"agent-1","key":"service","value":"printers"})");
     REQUIRE(r);
     CHECK(r->status == 200);
-    REQUIRE(h.ensure_calls.size() == 1);
-    CHECK(h.ensure_calls[0] == "printers");
+
+    auto tags = h.tag_store->get_all_tags("agent-1");
+    REQUIRE(tags.has_value());
+    REQUIRE(tags->size() == 1);
+    CHECK((*tags)[0].key == "service");
+    CHECK((*tags)[0].value == "printers");
+
+    CHECK_FALSE(groups->find_group_by_name("Service: printers").has_value());
+    auto after = groups->list_groups_checked();
+    REQUIRE(after.has_value());
+    CHECK(after->size() == before->size());
 }
 
 TEST_CASE("POST /api/tags/set: an out-of-set value for a closed category is a 400, audited "
