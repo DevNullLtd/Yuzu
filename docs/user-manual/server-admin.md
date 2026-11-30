@@ -899,7 +899,9 @@ command not delivered`:
 | `gateway_forward_failed` | Any other gateway `SendCommand` RPC failure | The gateway's own logs for the specific gRPC error |
 | `gateway_forward_spawn_failed` | The server could not set up or start the thread that forwards this command to the gateway (the operating system refused a thread, or an allocation failed while the command was being set up: resource exhaustion). The command that failed to spawn, and each later command drained in the same pass whose own spawn also fails, is resolved as failed on a best-effort basis (the terminal write can itself fail under the same pressure; that is logged at error level, and the execution then stays `running` until an operator cancels it); a later command whose spawn succeeds is forwarded normally. No `yuzu_server_gateway_forward_total` status is added for it | The server's thread and memory limits (`ulimit -u`, the container pids limit, memory pressure); the server log line `forwarding could not be set up` (thread creation or allocation failed) |
 
-**Recovery:** there is no automatic re-drive for a gateway-forward failure — re-dispatch the
+**Recovery:** there is no automatic re-drive for a gateway-forward failure, except that the
+quarantine reconciler re-drives a stored quarantine or release (by code reading, once the
+management address reaches a live node) — for anything else, re-dispatch the
 command once the underlying cause is fixed. Automatic durable retry is tracked as a follow-up
 in #4690. One case is not yet covered by this fix: a gateway response stream that closes
 cleanly with zero frames still leaves the command stuck at RUNNING (tracked separately, #4691).

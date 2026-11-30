@@ -3834,6 +3834,21 @@ test('agent-only release lint',
   timeout: 30,
 )
 
+# docker/metadata-action latest flavor (#9074): every metadata-action step in
+# every workflow and composite action sets `flavor: latest=false`, so the
+# explicit raw rule stays the one source of :latest. Parses with PyYAML, with a
+# mutation self-test; exits 77 (SKIP) where PyYAML is absent. A server build
+# already requires PyYAML at configure (server/core/meson.build), so the SKIP is
+# reached only where the server is not built, or where PyYAML was removed after
+# configure. Docs Lint runs it with
+# YUZU_REQUIRE_PYYAML=1, so the gating copy cannot skip.
+test('metadata-action latest flavor lint',
+  _python3_test,
+  args: [files('test_metadata_action_flavor.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
 # Agent-bundle release verification (#7529): build-agent-bundle.sh must verify
 # SHA256SUMS' cosign signature (exact identity per signing era) before use and
 # match each file to its OWN line. Runs `--verify-only` against stub gh/cosign,
