@@ -54,11 +54,18 @@
  *     its KEY, so a renamed PARENT key leaves the watch healthy and silent on
  *     the renamed tree. When the operator opts in (OFF by default, see below) the
  *     sweeper stages, once per configured interval (floor 5 s), an idle,
- *     armed, Target-mode watch as a Deferred probe (RegWatch::verify_probe) that
+ *     armed watch of either mode (not the empty-subkey root-key watch, which has no path to
+ *     resolve) as a Deferred probe (RegWatch::verify_probe) that
  *     runs through the ordinary probe lane, F3-counted: no new long-lived
- *     thread, but one short-lived detached worker per watched key per check. A
- *     result that resolves in Ancestor mode (the path no longer names a key)
- *     faults the watch and re-opens the path on the ordinary backend retry. A
+ *     thread, but one short-lived detached worker per watched key per check. For a
+ *     Target-mode watch a result that resolves in Ancestor mode (the path no longer names a
+ *     key) faults the watch and re-opens the path on the ordinary backend retry. An
+ *     Ancestor-mode watch (its target does not exist; it holds the nearest existing
+ *     ancestor, the "shelter") is re-resolved the same way, every sample, and judged by a
+ *     total verdict table (registry_verdict::ancestor_verdict; resolve_ancestor_verify_locked):
+ *     a better shelter is re-committed, the target's appearance stages an ordinary confirmed
+ *     re-arm, a shelter moved or re-pointed with nothing committable faults, and a result
+ *     that cannot decide is a strike (see below). A
  *     Target result is also checked by NAME (#7877 item 31, R1; see resolve_verify_
  *     locked): the probe records the canonical NT name of every key it commits, and
  *     a verification compares the HELD handle's current name (NtQueryKey on a
@@ -70,9 +77,11 @@
  *     the agent can no longer open; it faults the watch like the Ancestor verdict
  *     and recovers on the same backend retry. An undecided result (open refused,
  *     probe threw, a name that could not be read) leaves the live handle in place: it
- *     is counted (test-only counters until #7658) and warned once per watch per blind
+ *     is counted (test-only counters until #7658), warned once per watch per blind
  *     episode in the agent log, which says the watch is not protected until a check
- *     decides. A name past the buffer (the 4096-byte stack buffer holds a 4-byte header, so
+ *     decides, and, since R2 item 32, is a strike: the third consecutive one faults the
+ *     watch (see resolve_verify_locked). A name past the buffer (the 4096-byte stack buffer
+ *     holds a 4-byte header, so
  *     one call covers names up to about 4092 bytes, 2046 UTF-16 units; a deep path of
  *     255-character components is longer) is read
  *     through a one-time retry up to 64 KiB, and one past that cap is a proven mismatch
@@ -84,21 +93,34 @@
  *     residuals before the governance fix rounds and are closed in R1 (the confirmation
  *     narrows the window to a flip between two back-to-back reads; the next verification
  *     catches that one). With the check OFF (the default) none of this runs: see below.
- *     Residuals, the family is NOT closed by R1 (register: docs/spark-flip-gate.md; the
+ *     Residuals, the family is NOT closed (register: docs/spark-flip-gate.md; the
  *     decisions below are Dave, no independent adjudicator, 2026-11-26): a rename away
  *     and back inside one interval is not noticed (the held name is back at its
  *     commit-time value; the same class as the File residual, left to the spike outcome and
  *     R3); an undecided verification keeps the old handle, so a rename it saw but could not
- *     conclude on is missed until the next verification that decides, and an administrator
- *     can FORCE the persistent case (UP-1: a link re-pointed, or an HKCR key shadowed, onto a
- *     target that denies only KEY_NOTIFY to the agent, so the fresh open is refused while the
- *     held name is unmoved; also an unreadable name, a failed duplicate, handle exhaustion):
- *     inherited, not fixed in R1, closed by R2 item 32 (undecided becomes a visible fault
- *     after 3 results); the verification phase is deterministic (commit time plus a fixed
+ *     conclude on is missed until a verification that decides, but R2 item 32 (while the opt-in
+ *     check is enabled) turns the persistent case into a visible fault: an administrator can
+ *     FORCE it (UP-1: a link re-pointed, or an HKCR key shadowed, onto a target that denies
+ *     only KEY_NOTIFY to the agent, so the fresh open is refused while the held name is
+ *     unmoved; also an unreadable name, a failed duplicate, handle exhaustion), and the THIRD
+ *     consecutive undecided verification RESULT now faults the watch (reason "registry watch
+ *     unverifiable") and the ordinary backend retry re-opens the path; refused launches and
+ *     never-returning probes are not results, so the time to the fault is an estimate and not a
+ *     bound; the verification phase is deterministic (commit time plus a fixed
  *     interval), so an attacker who observes one sample can schedule a decoy between two
- *     (UP-3): jitter is deferred to a follow-up; an Ancestor-mode watch is never verified,
- *     including one a verdict just re-committed in Ancestor mode, so a later rename of its
- *     shelter ancestor is missed (R2 item 33); a flip of the name between the two
+ *     (UP-3): jitter is deferred to a follow-up; an Ancestor-mode watch is verified since R2
+ *     item 33 (while the check is enabled), so a rename of its shelter ancestor is detected at
+ *     the next sample; a refused ancestor of the walk makes the shelter shallower than the path
+ *     allows (the pre-existing gap, now counted, warned at most once per commit and verified
+ *     as a steady state: ShelterConstrained, tracked as a follow-up issue); a root-sheltered watch
+ *     is verified by path and the hive root is never opened, closed, duplicated or armed by a
+ *     verification (verification-only root outcome); the strike rule on an unreadable held
+ *     name is measured only on Windows build 26100, earlier builds are not covered (on a build
+ *     that refuses NtQueryKey on the KEY_NOTIFY-only duplicate, three consecutive refusals
+ *     fault the watch); a verification of an Ancestor watch runs the walk every sample and
+ *     the walk's own traversal budget (kRegProbeTraversalBudget, 50 ms) is NOT widened for it,
+ *     so a hive slow enough to exceed it is an undecided result (a strike) each sample, three
+ *     of which fault the watch; a flip of the name between the two
  *     back-to-back reads of the commit confirmation is not caught by it (the next
  *     verification does); HKCR is a
  *     merged view, so a user-hive key appearing later changes what the path resolves
@@ -219,6 +241,7 @@
 
 #include "guard_win_handle.hpp" // detail::EventHandle
 #include "spark_detached_call.hpp"
+#include "spark_registry_verdict.hpp" // the pure verdict classifier (every-platform header)
 #include <yuzu/log_token.hpp>
 
 #include <spdlog/spdlog.h>
@@ -295,6 +318,17 @@ constexpr std::chrono::milliseconds kSweepTimeBudget{5};
 /// inert on the heartbeat (the existing capability-gap signal) - a dark sweeper
 /// must never read as a healthy idle one (governance sre6-1).
 constexpr unsigned kSweeperInertAfterFailures = 3;
+/// Consecutive verification RESULTS that could not decide after which the watch is reported
+/// Faulted (#7877 item 32, Registry R2; the File mechanism's twin is
+/// kVerifyUnverifiableFaultStreak). Only a RESULT counts, one strike per result however many of
+/// its checks (the path, the fresh name, the held name) were undecided: a refused launch, a job
+/// that was never launched, a verification a fire converted into the re-arm and a job that never
+/// returns are not results. A decided result and an accepted commit reset the streak; a deleted
+/// held key that is the SOLE indecision is excused once per installed handle and neither counts
+/// nor resets (see resolve_verify_locked). The fault is reached at about this many intervals
+/// plus a sweep wake and the probe latencies in the ordinary case: an estimate, not a bound (a
+/// blocked OS call has no completion bound, and a refused launch adds the admission backoff).
+constexpr unsigned kRegVerifyUnverifiableFaultStreak = 3;
 
 // The caller wait budget is the only one of the five that a Guardian control-path
 // caller can be made to wait through under the per-type lock; it must sit inside
@@ -304,9 +338,25 @@ constexpr unsigned kSweeperInertAfterFailures = 3;
 static_assert(spark_deadline_below_guardian_backend_op(kRegCallerWaitBudget),
               "kRegCallerWaitBudget must be strictly below Guardian's backend_op deadline");
 
+/// True for a PREDEFINED registry handle (HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE,
+/// HKEY_USERS and the rest of the 0x80000000 range): one process-wide pseudo-handle, never a
+/// kernel handle that a close releases. The SDK writes them sign-extended on a 64-bit build and a
+/// real handle is a small positive multiple of four, so bit 31 plus a pure sign or zero extension
+/// above it is a test no opened key can pass. Rig measurements, build 26100.2605 (round 1 and 2,
+/// RESULTS.md): closing the pseudo-handle completes EVERY notification pending on it, so closing
+/// it as a retired watch's superseded handle makes each root-sheltered watch consume the fire of
+/// every other (and of itself), the runaway re-arm loop. Used by RegKeyHandle::reset below.
+[[nodiscard]] inline bool is_predefined_hkey(HKEY h) noexcept {
+    const auto v = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(h));
+    const std::uint64_t hi = v >> 32;
+    return (v & 0x80000000u) != 0 && (hi == 0 || hi == 0xFFFFFFFFu);
+}
+
 /// Hand-rolled HKEY owner (the ScopedWinHandle template is HANDLE-typed;
 /// mirrors guard_registry.cpp's RegKeyHandle). Movable since PR-B1 so a probe
 /// result can carry an opened key across threads (by move; nothing releases).
+/// A predefined hive root held here is never closed: it is not owned (it is the process-wide
+/// pseudo-handle) and closing it signals every pending notify on it (is_predefined_hkey).
 class RegKeyHandle {
 public:
     RegKeyHandle() = default;
@@ -323,7 +373,7 @@ public:
         return *this;
     }
     void reset(HKEY h = nullptr) {
-        if (h_ && h_ != h)
+        if (h_ && h_ != h && !is_predefined_hkey(h_))
             ::RegCloseKey(h_);
         h_ = h;
     }
@@ -406,7 +456,9 @@ std::string parent_path(const std::string& key) {
 //   0x80000005 buffer overflow, on the FRESH  -> a path name past the cap while the held name
 //              query                            was readable: the path names another key;
 //   everything else (0xC0000008 invalid handle, 0xC0000022 access denied, 0xC0000023 buffer
-//   too small, 0xC000017C key deleted, the local sentinels below) -> UNDECIDED.
+//   too small, 0xC000017C key deleted, the local sentinels below) -> UNDECIDED: a strike of
+//   the item 32 streak (#7877, R2), except that a deleted HELD key which is the sole
+//   indecision is excused once per installed handle (the delete's own notify is in flight).
 // [[maybe_unused]]: a named undecided row need not have a branch of its own.
 constexpr LONG kStatusBufferOverflow = static_cast<LONG>(0x80000005);
 constexpr LONG kStatusInvalidHandle [[maybe_unused]] = static_cast<LONG>(0xC0000008);
@@ -534,10 +586,19 @@ using NtQueryKeyFn = LONG(NTAPI*)(HANDLE, int, PVOID, ULONG, PULONG);
 }
 
 // The three fault reasons of the name verdicts (static strings: a registry path never
-// appears in a reason or a log line). The path-level verdict keeps its own string.
+// appears in a reason or a log line), the path-level verdict's own, and the strike reason of
+// #7877 item 32 (the third consecutive undecided verification result).
 constexpr const char* kReasonKeyMoved = "registry watch key moved from its path";
 constexpr const char* kReasonRepointed = "registry watch path re-pointed to another key";
 constexpr const char* kReasonHiveUnloaded = "registry watch hive unloaded";
+constexpr const char* kReasonPathLost = "registry watch key renamed or replaced";
+constexpr const char* kReasonUnverifiable = "registry watch unverifiable";
+
+// The classifier header carries its own signed-32-bit copies of the three statuses it
+// distinguishes (it names no Windows type); they must be the values above.
+static_assert(registry_verdict::kNtBufferOverflow == kStatusBufferOverflow);
+static_assert(registry_verdict::kNtKeyDeleted == kStatusKeyDeleted);
+static_assert(registry_verdict::kNtHiveUnloaded == kStatusHiveUnloaded);
 
 /// The private pool + its callback environment, shared by lease: the mechanism
 /// holds one reference for its started lifetime, every probe worker that must
@@ -578,7 +639,8 @@ struct ProbeResult {
     std::shared_ptr<PoolCore> core;
     TpWaitHandle wait; ///< created (never armed) only for an initial establishment
     detail::EventHandle event; ///< the per-probe auto-reset event the notify is bound to
-    RegKeyHandle key;          ///< target (Target mode) or nearest ancestor (Ancestor mode)
+    RegKeyHandle key;          ///< target (Target mode) or nearest ancestor (Ancestor mode); null
+                               ///< only for a verification's root outcome (see probe_once)
     WatchMode mode{WatchMode::Target};
     bool ok{false};
     DWORD err{0};
@@ -610,12 +672,25 @@ struct ProbeResult {
     /// A verification result that a concurrent fire converted into the re-arm carries no
     /// confirmation either; resolve_probe_locked retries that one instead of committing it.
     bool commit_unconfirmed{false};
+    /// Ancestor-walk evidence (#7877 item 33, Registry R2; written for EVERY probe, read only by
+    /// the commit and the verification verdict): `walk_refused` counts the ancestor opens of the
+    /// walk that failed with anything but "absent" (saturating at 255), `walk_refused_err` is the
+    /// Win32 error of the last of them (a code, never a path), `walk_reached_root` says the walk
+    /// ended at the hive root itself. Scalars only, so a result stays nothrow-move and a probe
+    /// allocates nothing for them. All zero for a Target result.
+    std::uint8_t walk_refused{0};
+    bool walk_reached_root{false};
+    DWORD walk_refused_err{0};
 };
 static_assert(std::is_nothrow_move_constructible_v<ProbeResult>);
 
 /// True when `r` is a result whose name a commit would record and whose name is worth a second
 /// read: a Target result of a non-root watch whose first name read succeeded. (An Ancestor
-/// commit has no name that guards anything; a failed first read records nothing to confirm.)
+/// commit is not confirmed: the name of a shelter guards nothing against a rename-and-recreate of
+/// the TARGET, and a verification re-commit of one (A1, A4) takes no second by-path open, one more
+/// open on the sibling-churn path and one more audit event on an audited key. A poisoned name is
+/// caught by a later completed verification, with no wall-clock bound. A failed first read
+/// records nothing to confirm.)
 [[nodiscard]] bool name_worth_confirming(const ProbeResult& r, bool non_root) noexcept {
     return non_root && r.ok && r.mode == WatchMode::Target && r.key_name_queried &&
            r.key_name_status == 0;
@@ -681,7 +756,10 @@ struct ProbeJob {
         // held name) and fresh BEFORE held, so a held name is never older than the fresh
         // one: a delete-plus-case-variant-recreate between the two queries then answers
         // STATUS_KEY_DELETED on the held side instead of a case-only mismatch.
-        if (r.ok)
+        // Only a result that holds a key has a fresh name to read: a verification's root outcome
+        // (ok, no key) is never name-queried, so `key_name_queried` stays false by code and the
+        // name_hook seam cannot inject a name for a result that has nothing to name.
+        if (r.ok && r.key)
             capture_name(r.key.get(), /*held=*/false, r.key_name, r.key_name_status,
                          r.key_name_queried);
         if (dup)
@@ -816,10 +894,10 @@ struct ProbeJob {
             return;
         }
         // Target absent: watch the nearest existing ancestor for its (re)creation.
-        // The hive root opens for every caller that reached this far, so the walk
-        // ends. The elapsed budget bounds the WALK (started here, after the target
-        // open, so a slow-but-healthy hive is not pushed onto the backend ladder by
-        // its target open alone - UP-5); a single blocked OS call is not
+        // The hive root is always reachable (the walk assigns the predefined handle, it does
+        // not open it), so the walk ends. The elapsed budget bounds the WALK (started here,
+        // after the target open, so a slow-but-healthy hive is not pushed onto the backend
+        // ladder by its target open alone - UP-5); a single blocked OS call is not
         // interruptible and holds its lane slot until it returns (UP-3, documented
         // limit; the pre-PR-B1 code held the whole per-type lock for it instead).
         const auto t0 = Clock::now();
@@ -830,10 +908,35 @@ struct ProbeJob {
                 r.stage = "ancestor walk exceeded its traversal budget";
                 return;
             }
+            // The verification-only ROOT OUTCOME (#7877 item 33, decision C'). The walk has found
+            // nothing but the hive root, a predefined pseudo-handle, and nothing about the root
+            // itself needs verifying (a predefined root cannot be renamed or re-pointed): what a
+            // verification owes is that every key of the path BELOW it was re-resolved, which the
+            // walk has just done. So it answers "the walk reached the root" and returns BEFORE the
+            // root is assigned, armed or committed: never opened, closed, duplicated, name-queried
+            // or armed here (opening or closing that handle signals every notify pending on it,
+            // arming a notify on it would add a pending one; rig, build 26100.2605). `ok` with a
+            // null key and no armed event. A verification a fire converted into the re-arm gets
+            // this result too and must not be committed: resolve_probe_locked retries it.
+            if (p.empty() && is_verification) {
+                r.mode = WatchMode::Ancestor;
+                r.ok = true;
+                r.walk_reached_root = true;
+                return;
+            }
             HKEY a = nullptr;
-            const std::wstring wp = to_wide(p);
-            const LONG rc =
-                ::RegOpenKeyExW(root, p.empty() ? nullptr : wp.c_str(), 0, KEY_NOTIFY, &a);
+            LONG rc = ERROR_SUCCESS;
+            if (p.empty()) {
+                // The hive root. RegOpenKeyExW(root, null) returns the predefined value itself
+                // (rig, build 26100.2605, round 1 and 2, RESULTS.md) but its OPEN completes every
+                // notification pending on that one process-wide pseudo-handle, so opening it here
+                // made each root-sheltered watch consume every other's fire. Assign it instead:
+                // identical handle, no side effect. It always succeeds, so no refusal evidence.
+                a = root;
+            } else {
+                const std::wstring wp = to_wide(p);
+                rc = ::RegOpenKeyExW(root, wp.c_str(), 0, KEY_NOTIFY, &a);
+            }
             if (rc == ERROR_SUCCESS) {
                 r.key.reset(a);
                 const LONG nrc = ::RegNotifyChangeKeyValue(
@@ -842,6 +945,7 @@ struct ProbeJob {
                 if (nrc == ERROR_SUCCESS) {
                     r.mode = WatchMode::Ancestor;
                     r.ok = true;
+                    r.walk_reached_root = p.empty();
                     return;
                 }
                 r.key.reset();
@@ -849,10 +953,24 @@ struct ProbeJob {
                 r.stage = "RegNotifyChangeKeyValue(ancestor)";
                 return;
             }
-            if (p.empty()) {
-                r.err = static_cast<DWORD>(rc);
-                r.stage = "RegOpenKeyExW(hive root, KEY_NOTIFY)";
-                return;
+            // Evidence only (no behaviour change): an ancestor that EXISTS but refused the open
+            // is not an absent one, and the shelter found above it is then possibly shallower
+            // than the path allows (the UP-2 argument above, applied to an ancestor: a
+            // pre-existing gap whose fix is a follow-up issue). Counted for every walked level;
+            // never a path. It is no longer silent: a commit with refusals counts and warns
+            // (ShelterConstrained, at most once per commit), and a
+            // verification reproducing the same refusals is decided (A6c), never a strike.
+            // A NEW refusal below a working shelter is judged by the verdict table
+            // (spark_registry_verdict.hpp, Held::Readable x FAc): a deeper shelter reached
+            // through it (FreshDeeper) is re-committed (RecommitDeeper, surfaced by the
+            // ShelterConstrained warn and counter, not a strike); the same shelter with the
+            // refusals already known (Equal + shelter_constrained) is SteadyConstrained; the
+            // same shelter with a refusal that was not known at commit, and every other
+            // relation, is a strike.
+            if (rc != ERROR_FILE_NOT_FOUND && rc != ERROR_PATH_NOT_FOUND) {
+                if (r.walk_refused < 255)
+                    r.walk_refused = static_cast<std::uint8_t>(r.walk_refused + 1);
+                r.walk_refused_err = static_cast<DWORD>(rc);
             }
             p = parent_path(p);
         }
@@ -877,15 +995,17 @@ struct RegWatch {
     /// Canonical NT name of `open_key` (#7877 item 31, R1): the PROBE-TIME name of the
     /// handle commit_locked() installed (captured on the probe worker, moved here at
     /// commit - not an atomic snapshot taken at commit). Set for a Target and an Ancestor
-    /// commit alike (`mode` says which key it names); EMPTY when the capture failed or the
-    /// watch is a root key (empty subkey). READ by the verification's primary compare,
-    /// which is disabled while it is empty. Replaced only by commit_locked (nothrow move
+    /// commit alike (`mode` says which key it names); EMPTY when the capture failed, the watch
+    /// is a root key (empty subkey) or an Ancestor watch is sheltered on a predefined hive root.
+    /// READ by the verification's primary compare (both modes), which is disabled while it is
+    /// empty. Replaced only by commit_locked (nothrow move
     /// assignment: commit_locked runs under mu_ and must not allocate for it).
     std::wstring committed_name;
     /// Per-watch "already warned" flags (#7877 item 31, R1), all under mu_ and bounded by the
     /// number of watches. Each is CLAIMED off-lock at log time (claim_warn, with a restore when
     /// the log call throws) and re-armed where the condition it announced ends: a commit that
-    /// records a name clears `name_missing_warned`; a verification that decides clears
+    /// records a name clears `name_missing_warned`; a verification that decides, and any
+    /// accepted commit (#7877 item 32: the episode ends with the old handle), clears
     /// `undecided_warned`; a duplicate that succeeds clears `dup_failed_warned`. So a blind
     /// watch warns once per blind episode, never once per agent per boot.
     bool name_missing_warned{false};
@@ -936,6 +1056,25 @@ struct RegWatch {
     /// and commits the probe as the re-arm.
     Clock::time_point last_verify_at{};
     bool verify_probe{false};
+    /// Undecided-verification strike state (#7877 item 32, Registry R2), under mu_.
+    /// `unverifiable_streak` counts consecutive verification RESULTS that could not decide (one
+    /// per result); the kRegVerifyUnverifiableFaultStreak-th faults the watch. Reset by a
+    /// decided result and by every accepted commit. `deleted_excused` is set when a result whose
+    /// ONLY indecision was "the held key is deleted" was excused; it is cleared only by
+    /// commit_locked (a new handle replenishes the excuse), so a second such answer on the same
+    /// handle is a strike. `shelter_constrained` records that the walk which produced the
+    /// installed shelter was refused at an ancestor (ProbeResult::walk_refused > 0) and
+    /// `shelter_constrained_warned` is its warn flag, claimed when the warn is logged: at
+    /// most once per commit. Both are written at every commit (commit_locked resets the flag)
+    /// and both are cleared by a clean decided sample (finish_verify_locked), but only a
+    /// commit sets `shelter_constrained` again, so that clear never produces a second warn
+    /// before the next commit; an Ancestor watch that re-commits on sibling churn can log it
+    /// once per commit.
+    /// Read only by the Ancestor verdict (#7877 item 33).
+    unsigned unverifiable_streak{0};
+    bool deleted_excused{false};
+    bool shelter_constrained{false};
+    bool shelter_constrained_warned{false};
     /// Establishment-signal state (rung 9c PR-6 item 1), all under mu_ like
     /// everything else in this struct. `incarnation` identifies WHICH watch a
     /// staged/dispatched report is about — forward-only rebind (never
@@ -968,6 +1107,16 @@ struct RegWatch {
 
     ~RegWatch(); // drain_watch() safety net - see below
 };
+
+/// True when the handle the watch holds is a predefined hive root (HKLM/HKCU/HKCR/HKU): an
+/// empty-subkey watch, or an Ancestor watch sheltered at the root. Measured on the rig
+/// (#7877 R2, RESULTS R item 1): RegOpenKeyExW(root, null or empty) returns the predefined
+/// value itself, DuplicateHandle on it fails with ERROR_INVALID_HANDLE and NtQueryKey answers
+/// STATUS_INVALID_HANDLE, so such a watch has no held name to read and nothing to duplicate.
+/// One pointer compare; the value compared with is the watch's own `root`.
+[[nodiscard]] inline bool held_is_hive_root(const RegWatch& w) noexcept {
+    return w.open_key && w.open_key.get() == w.root;
+}
 
 /// Disarm + drain + close a watch's wait, then close its handles. Blocking
 /// (WaitForThreadpoolWaitCallbacks waits for a running callback), so it runs
@@ -1028,6 +1177,10 @@ struct SweepWork {
         /// stick (UP-1). run_off_lock() re-validates identity under mu_ right
         /// before the call and skips a stale edge.
         RegWatch* watch{nullptr};
+        /// Fault actions only: RegWatch::serial of that watch at staging. Compared with the
+        /// pointer, because a watch retired and re-created at the SAME address under the same
+        /// key passes the pointer compare alone (#8849; the twin of StagedWarn::serial).
+        std::uint64_t serial{0};
     };
     /// A staged establishment-signal report (rung 9c PR-6 item 1). Mirrors
     /// spark_service.cpp's PendingEstablished, minus `key_epoch`: Registry's
@@ -1055,9 +1208,11 @@ struct SweepWork {
     /// Per-watch diagnostics staged under mu_ and logged off-lock (a formatted log line is an
     /// allocation): a watch with no recorded name (a Target commit that recorded none, or a
     /// verification of such a watch; only while path verification is on), a verification that
-    /// could not decide, a failed DuplicateHandle, and a commit that could not be confirmed.
+    /// could not decide, a failed DuplicateHandle, a commit that could not be confirmed, and a
+    /// shelter installed or verified as constrained (#7877 item 33, ShelterConstrained).
     /// At most TWO are staged per visited watch per pass (a verification visit can stage a
-    /// no-name warn and an undecided warn; every other visit stages at most one), so the
+    /// no-name warn and one of the undecided and constrained warns, and a commit a no-name warn
+    /// and a constrained one; every other visit stages at most one), so the
     /// per-pass reservation of 2 * `cap` entries bounds it; staged inside a try/catch that
     /// drops the line on an allocation failure (a lost diagnostic, never a failed pass).
     /// `watch` and `serial` are the identity the claim re-checks under mu_ (the pointer is
@@ -1067,7 +1222,8 @@ struct SweepWork {
             NameMissing,
             Undecided,
             DupFailed,
-            CommitUnconfirmed
+            CommitUnconfirmed,
+            ShelterConstrained ///< an ancestor of the path refused the walk's open (code = Win32)
         } kind{Kind::NameMissing};
         std::string key;
         LONG code{0};            ///< an NTSTATUS, or a Win32 error when `win32`; 0 = none
@@ -1289,7 +1445,7 @@ public:
         discards.stale_calls.reserve(1);
         discards.dead_results.reserve(1);
         discards.dead_watches.reserve(1);
-        discards.warns.reserve(1); // one per call at most (commit or deferral; never logged here)
+        discards.warns.reserve(2); // two per call at most (a commit's warns; never logged here)
         {
             std::lock_guard lk(mu_);
             auto it = watches_.find(key);
@@ -1553,6 +1709,7 @@ public:
         else
             name_hook_.reset();
         verify_fail_duplicate_ = c.verify_fail_duplicate; // under mu_, like the hooks
+        fault_serial_skew_ = c.staged_fault_serial_skew;  // under mu_, read at staging
         nudge_locked();
     }
 
@@ -1594,6 +1751,16 @@ public:
         d.warns_claimed_dup_failed = warns_claimed_dup_failed_.load(std::memory_order_relaxed);
         d.warns_claimed_commit_unconfirmed =
             warns_claimed_commit_unconfirmed_.load(std::memory_order_relaxed);
+        d.verify_strike_faults = verify_strike_faults_.load(std::memory_order_relaxed);
+        d.verify_deleted_excused = verify_deleted_excused_.load(std::memory_order_relaxed);
+        d.verify_ancestor_recommitted =
+            verify_ancestor_recommitted_.load(std::memory_order_relaxed);
+        d.verify_ancestor_appeared = verify_ancestor_appeared_.load(std::memory_order_relaxed);
+        d.verify_walk_constrained = verify_walk_constrained_.load(std::memory_order_relaxed);
+        d.commit_shelter_constrained = commit_shelter_constrained_.load(std::memory_order_relaxed);
+        d.warns_claimed_shelter_constrained =
+            warns_claimed_shelter_constrained_.load(std::memory_order_relaxed);
+        d.notifications_consumed = notifications_consumed_.load(std::memory_order_relaxed);
         d.path_verify_ms = path_verify_ms_.load(std::memory_order_relaxed);
         return d;
     }
@@ -1649,6 +1816,7 @@ public:
                 }
             }
             w.armed = false; // this notification is consumed; the watch must re-establish
+            notifications_consumed_.fetch_add(1, std::memory_order_relaxed);
             // RegNotifyChangeKeyValue is one-shot: every
             // consumed notification is a genuine coverage loss, Target mode or
             // Ancestor mode alike, until the re-arm below commits. Unconditional
@@ -1884,11 +2052,44 @@ private:
     /// `next_retry_at` (a Deferred watch), so no nudge is needed. Under mu_.
     void retry_fire_converted_locked(RegWatch& w) {
         commit_capture_retry_.fetch_add(1, std::memory_order_relaxed);
+        retry_rearm_now_locked(w);
+    }
+
+    /// The scalar half of an at-once re-arm retry, shared by retry_fire_converted_locked and by a
+    /// fire-converted verification whose result is the verification-only root outcome (no key to
+    /// commit, no name to confirm: not a confirmation retry, so no `commit_capture_retry` count,
+    /// and the converted-root branch of resolve_probe_locked takes no third cause for it). The
+    /// grace of the obligation the fire recorded restarts here unless it was already reported.
+    /// Scalar writes only. Under mu_.
+    void retry_rearm_now_locked(RegWatch& w) {
         w.probe = ProbeState::Deferred;
         w.call.reset();
         w.next_retry_at = Clock::now();
         if (!w.grace_counted)
             w.accepted_at = w.next_retry_at;
+    }
+
+    /// A verification of an Ancestor-mode watch found the TARGET present (A3: the key was
+    /// re-created above a moved shelter, or the key appeared beside a shelter that vanished): the
+    /// result is NOT committed (its fresh name was read after an open an administrator can race
+    /// and it carried no confirming read), so an ordinary confirmed re-arm is staged at once; its
+    /// Target commit marks Notification and emits the appearance, both eventually, in no order.
+    /// This is a NEW obligation, not a continuation: staging the verification set
+    /// `grace_counted` (so grace could not fault it), and only a fire resets that, so the
+    /// retry restarts the grace itself (`accepted_at = now`, `grace_counted = false`);
+    /// otherwise a hung, refused or never-confirmed retry would leave the watch unfaulted. Never
+    /// counts in `commit_capture_retry` (that counter keeps its two causes). The appearance bit is
+    /// set so the retry emits only if it lands on the target. Scalar writes only. Under mu_.
+    void retry_ancestor_appeared_locked(RegWatch& w) {
+        verify_ancestor_appeared_.fetch_add(1, std::memory_order_relaxed);
+        w.probe = ProbeState::Deferred;
+        w.call.reset();
+        w.next_retry_at = Clock::now();
+        w.accepted_at = w.next_retry_at;
+        w.grace_counted = false;
+        w.rearm_from_ancestor = true;
+        w.unverifiable_streak = 0; // a decided result
+        w.undecided_warned = false;
     }
 
     /// Genuine backend failure: retry on the 30 s doubling schedule, report the
@@ -1924,8 +2125,24 @@ private:
             fail_backend_locked(w, "no TP_WAIT to arm");
             return;
         }
-        // Retire the superseded key/event (closing the old key signals the OLD
-        // event, which is exactly why each probe brings its own) - off-lock.
+        // Retire the superseded key/event (closing a real key signals the OLD event, which is
+        // exactly why each probe brings its own) - off-lock. A superseded or retired
+        // predefined root is never closed (RegKeyHandle::reset, guard 1): that close would
+        // signal every notify pending on the shared pseudo-handle. So its own pending notify
+        // registration (about 90 B of kernel paged pool plus the event reference) stays
+        // queued on the shared pseudo-handle. Measured on HKCU (Round 2 rig, build
+        // 26100.2605): it drains at the next change of a top-level child of that root, and at
+        // an open of the pseudo-handle with a null or empty subkey, or a close of it, by any
+        // code in the process (the legacy guard does this); a pending HKU root notify also
+        // signalled on a hive load (12 of 12; a user logon is expected to load one, inferred).
+        // For HKLM and HKCR this was not measured: it is inferred that they drain rarely, so
+        // the registration may live until process exit. The cost is bounded per arm or retire
+        // cycle, not capped in aggregate. A verification never opens,
+        // arms or closes the root handle itself, but a RootHeld x FA re-commit found by a
+        // verification also retires a root registration (ancestor_verdict answers Recommit and
+        // resolve_ancestor_verify_locked calls this function), as do policy pushes, retries and
+        // abandoned probe results.
+        // Round 2 rig, build 26100.2605, RESULTS.md.
         if (w.event)
             work.old_events.push_back(std::move(w.event));
         if (w.open_key)
@@ -1935,16 +2152,32 @@ private:
         w.mode = res.mode;
         // The name of the handle just installed (probe-time, then confirmed by a second read
         // when the check was on at launch; allocated on the worker, so this is a nothrow
-        // move). A Target commit of a non-root watch that recorded none disables the primary
-        // name compare for this watch until a later commit does: counted every time, never a
-        // fault (an unreadable name is not proof of a rename), and warned once per watch while
-        // the check is on (a commit that records a name re-arms the warn).
+        // move). A commit of a non-root watch that recorded none (a Target key, or an Ancestor
+        // shelter that is not a predefined hive root, which has no name to read) disables the
+        // primary name compare for this watch until a later commit does: counted every time,
+        // never a fault (an unreadable name is not proof of a rename), and warned once per
+        // watch while the check is on (a commit that records a name re-arms the warn).
         w.commit_unconfirmed_warned = false; // an accepted commit ends a deferral episode
+        // A new handle ends the episode of the old one (#7877 item 32): the strike streak, the
+        // deleted excuse and the blind-episode warn all belong to the handle that was replaced,
+        // so the next blind result after a recovery warns again and a repeated delete race on a
+        // long-lived watch cannot walk it to a false fault. The lines item 32 and 33 add to
+        // commit_locked cannot throw out of it: scalar writes plus stage_warn_locked, whose
+        // staging allocation is try-guarded (a failure drops the line). commit_locked as a whole
+        // is NOT nothrow: the Emit staging below (under a pending resync debt) copies spark_key
+        // into a std::string and can throw bad_alloc. The push precedes the needs_resync clear, so the debt is kept, and the sweep pass
+        // unwinds (unwind_pass_locked); the sweeper re-stages the debt on a later pass.
+        w.undecided_warned = false;
+        w.unverifiable_streak = 0;
+        w.deleted_excused = false;
+        w.shelter_constrained_warned = false;
+        w.shelter_constrained = res.walk_refused > 0;
         w.committed_name = std::move(res.key_name);
         if (!w.committed_name.empty()) {
             commit_name_recorded_.fetch_add(1, std::memory_order_relaxed);
             w.name_missing_warned = false;
-        } else if (w.mode == WatchMode::Target && !w.subkey.empty()) {
+        } else if ((w.mode == WatchMode::Target && !w.subkey.empty()) ||
+                   (w.mode == WatchMode::Ancestor && !held_is_hive_root(w))) {
             commit_name_missing_.fetch_add(1, std::memory_order_relaxed);
             // Only with the check on: with it off nothing ever compares this name, so "the
             // rename check is off for this watch" would describe a check that is not running.
@@ -1952,6 +2185,18 @@ private:
                 stage_warn_locked(work, SweepWork::StagedWarn::Kind::NameMissing, w,
                                   res.key_name_status, /*win32=*/false,
                                   "the key's canonical name could not be read at commit");
+        }
+        // A shelter installed after the walk was refused at an ancestor (#7877 item 33): counted
+        // at every such commit, and warned while the check is on (the flag was reset above, so
+        // each commit may warn at most once, and nothing re-arms it between commits: a clean
+        // decided sample clears shelter_constrained together with the flag, and only a commit
+        // sets shelter_constrained again), so a constrained shelter is never silent.
+        if (res.walk_refused > 0) {
+            commit_shelter_constrained_.fetch_add(1, std::memory_order_relaxed);
+            if (path_verify_interval().count() > 0)
+                stage_warn_locked(work, SweepWork::StagedWarn::Kind::ShelterConstrained, w,
+                                  static_cast<LONG>(res.walk_refused_err), /*win32=*/true,
+                                  "an ancestor of the path refused the walk's open");
         }
         ::SetThreadpoolWait(w.wait, w.event.get(), nullptr); // the ONLY place a wait is armed
         w.armed = true;
@@ -1993,23 +2238,41 @@ private:
     }
 
     /// The verdict on a periodic path verification (#7836); `r` came from a probe
-    /// that was launched against an ARMED, Target-mode watch. The result is never
-    /// committed: the live handle and notify stay in place unless the path is
-    /// lost, and whatever the probe opened is discarded off-lock. Under mu_. The name
+    /// that was launched against an ARMED watch of either mode (never the empty-subkey root-key
+    /// watch). The result is committed only by the Ancestor-mode re-commit rows (A1, A4: see
+    /// resolve_ancestor_verify_locked); otherwise the live handle and notify stay in place unless
+    /// the path is lost, and whatever the probe opened is discarded off-lock. Under mu_. The name
     /// verdict (name_verdict_locked) is string compares and counters only (no OS call,
     /// no allocation); the failure branches reach fail_backend_locked, which logs.
+    ///
+    /// A TARGET-mode watch is judged by rows 1-6 below. An ANCESTOR-mode watch (its target does
+    /// not exist; it holds the nearest existing ancestor) skips row 1 and is judged by
+    /// resolve_ancestor_verify_locked: the same C, H, F and the same strike rule, but a TOTAL
+    /// table, registry_verdict::ancestor_verdict (held kind or proven loss x fresh class: the
+    /// target opened, a clean readable ancestor, a refused ancestor, the hive root, an
+    /// unreadable ancestor name, no result), which re-commits a better shelter (A1, A4), stages
+    /// an ordinary confirmed re-arm when the target appeared (A3), faults on a proven loss with
+    /// nothing committable or a shallower or unrelated shelter (A2, A5f), discards an unchanged
+    /// shelter (A6, A6c) and strikes on every undecided cell (A7). The verification of a
+    /// root-sheltered watch never opens, closes, duplicates, name-queries or arms the hive root
+    /// (probe_once's root outcome); a result that outcome produced for a verification a fire
+    /// converted into the re-arm is retried at once, never committed (resolve_probe_locked).
+    /// R-1 limit: the walk runs every sample, and its 50 ms traversal budget
+    /// (kRegProbeTraversalBudget) is not widened for verification, so a hive slow enough to
+    /// exceed it answers ERROR_TIMEOUT (a failed result, a strike): three in a row fault the
+    /// watch, and the retry re-establishes it. The strike rule on an unreadable held name is
+    /// measured only on Windows build 26100; earlier builds are not covered.
     ///
     /// Notation (#7877 item 31, R1): C = w.committed_name, the probe-time name of
     /// the handle the watch holds; H = r->held_name, that SAME handle's name read now
     /// through a duplicate; F = r->key_name, the fresh key the probe armed. Precedence,
     /// first match wins:
-    ///   1. Ancestor mode: the target path no longer resolves (a parent was renamed
-    ///      away, or the key deleted before its notification was consumed). The live
-    ///      handle follows the renamed tree and is deaf to the path: fault, owe a
-    ///      synthetic fire, and re-open the path on the ordinary backend retry (which
-    ///      recovers through commit_locked). While the path is still absent that retry
-    ///      commits in Ancestor mode, which is never verified: residual, tracked in #7877
-    ///      (R2 item 33), a later rename of that watch's shelter ancestor is missed.
+    ///   1. A Target-mode watch whose result is in Ancestor mode: the target path no longer
+    ///      resolves (a parent was renamed away, or the key deleted before its notification
+    ///      was consumed). The live handle follows the renamed tree and is deaf to the path:
+    ///      fault, owe a synthetic fire, and re-open the path on the ordinary backend retry
+    ///      (which recovers through commit_locked). While the path is still absent that retry
+    ///      commits in Ancestor mode, and that watch is then verified like any other (item 33).
     ///   2. PRIMARY, held versus commit-time: H != C, with both readable and C recorded.
     ///      Unconditional on `r->ok`: it runs on every result the worker returns,
     ///      including a failed fresh open (a deny-ACE re-creation fails the open with
@@ -2032,7 +2295,9 @@ private:
     ///      probes/unload-run5.local.out, 2026-11-24, author-reported; an unload against
     ///      THIS mechanism is not measured), and normally the TP callback reaches on_fire
     ///      first, clears `armed` and turns this verification into the re-arm (so this row is
-    ///      not reached and the re-arm walks to the HKU root without a fault); this verdict
+    ///      not reached and the re-arm walks to the HKU root without a fault; the shelter
+    ///      there is the predefined handle itself, assigned by the walk, never closed, and a
+    ///      verification of it never touches it); this verdict
     ///      stands only when the sweeper resolves the probe BEFORE the callback takes mu_.
     ///      Same event, two outcomes, both converge; the absence of this reason is not
     ///      evidence about unloads.
@@ -2048,26 +2313,48 @@ private:
     ///      by a committed case (test_spark_mechanism.cpp, "(#7877 item 31, HKCR)" and
     ///      "(#7877 item 31, link)") and give one fault with this reason.
     ///      Fault: re-pointed.
-    ///   5. Otherwise, not ok (open or notify refused, hook or probe threw): undecided.
-    ///      The watch keeps its handle and is NOT faulted (an unreadable path is not
-    ///      proof of a rename), and the next verification is one interval away.
-    ///      Residual, tracked in #7877 (UP-1; Dave, no independent adjudicator, 2026-11-26:
-    ///      not fixed in R1, closed by R2 item 32, which makes repeated undecided a visible
-    ///      fault): a rename the probe saw but could not conclude on (its ancestor walk
-    ///      failed, or its fresh open was refused while the held name stayed put) is
-    ///      discarded with it until a later verification decides, and an administrator can
-    ///      FORCE the persistent case (a link re-pointed, or an HKCR key shadowed, onto a
-    ///      target that denies only KEY_NOTIFY to the agent, so the fresh open is refused
-    ///      while the held name does not move). R1 makes it visible, not closed: a per-watch
-    ///      warn in the agent log (once per blind episode) and the test-only counters.
+    ///   5. Otherwise, UNDECIDED: the open or notify was refused, the hook or probe threw, a
+    ///      name could not be read, or no duplicate could be taken. The watch keeps its handle,
+    ///      and an undecided result is a STRIKE (#7877 item 32, R2): the THIRD consecutive strike
+    ///      faults the watch with kReasonUnverifiable, owing the observation gap, so an
+    ///      administrator who can FORCE the persistent case (UP-1: a link re-pointed, or an HKCR
+    ///      key shadowed, onto a target that denies only KEY_NOTIFY to the agent, so the fresh
+    ///      open is refused while the held name does not move; also an unreadable name, a
+    ///      failed duplicate, handle exhaustion) can no longer leave it Healthy and deaf; the
+    ///      ordinary backend retry then re-opens the path. The streak (RegWatch::
+    ///      unverifiable_streak) counts RESULTS, one per call of this function however many of
+    ///      the path, the fresh name and the held name failed; a refused launch, a job that was
+    ///      never launched, a verification a fire converted into the re-arm and a job that never
+    ///      returns are not results. It is reset by a decided result (row 6) and by every
+    ///      accepted commit, and it is NOT time-bounded: results separated by refused launches
+    ///      or a long quiet stretch still add up. A held key that answers STATUS_KEY_DELETED
+    ///      (0xC000017C) where that is the SOLE indecision (the path resolved and the fresh name
+    ///      was readable) is EXCUSED once per installed handle (RegWatch::deleted_excused,
+    ///      cleared only by commit_locked): the delete signals its own CHANGE_NAME notify
+    ///      (delivery measured 20 of 20 on the rig, 0.05 to 0.11 ms; that a verification which
+    ///      sees the answer is ahead of the callback is inferred from it), so such a
+    ///      verification is in the race window before the callback takes mu_; a fault there would
+    ///      run fail_backend_locked (Deferred 30 s) and the arriving callback could not shorten
+    ///      it (a callback on a Deferred watch builds no job). The excused result neither
+    ///      counts nor resets the streak; a SECOND deleted answer on the same handle means the
+    ///      callback did not re-arm within an interval and is a strike, as is a deleted answer
+    ///      beside any other indecision. The strike's fault stages today's "could not decide"
+    ///      warn first when this blind episode has not warned (the duplicate's own warn
+    ///      stands in for it when no duplicate could be taken). Residual: a fire-converted
+    ///      re-arm between two blind verifications re-arms that warn, so that episode can log
+    ///      the "could not decide" line twice. A fault cycle of a watch whose names stay
+    ///      unreadable is about four lines: that warn, fail_backend_locked's "establishing ...
+    ///      failed" warn, the engine's FAULTED warn and its "recovered" info after the retry
+    ///      (spark_engine.cpp). One rule for both modes (D13): an
+    ///      Ancestor watch with a deleted held shelter is excused once only beside a DECIDED
+    ///      constrained or root fresh walk (the sole indecision); beside a clean readable walk it
+    ///      re-commits (the Deleted row: the shelter is re-resolved), beside an appeared target
+    ///      it stages the re-arm (A3), and beside an unreadable fresh name or no result it strikes.
     ///   6. Otherwise a Target result: healthy; the path still resolves to the held key.
-    /// Any other name-query failure (STATUS_KEY_DELETED 0xC000017C included, which the
-    /// delete's own fire converges within milliseconds and which is NOT a rename proof;
-    /// invalid handle, access-denied, no memory, an unstable length, no duplicate; a name
-    /// past the cap on the held side with NO recorded C, or on the fresh side with an
-    /// unreadable H) is UNDECIDED by name: counted in verify_name_undecided, never a fault.
-    /// R2 HAND-OFF (not R1 work): a deleted-key answer must not count as an undecided strike
-    /// for the item 32 escalation, because the fire converges it.
+    /// Any other name-query failure (invalid handle, access-denied, no memory, an unstable
+    /// length, no duplicate; a name past the cap on the held side with NO recorded C, or on the
+    /// fresh side with an unreadable H) is UNDECIDED by name: counted in verify_name_undecided
+    /// and a strike (row 5). A deleted held key is counted there too, and excused once.
     ///
     /// A lost verdict beats a healthy one, so every disagreement between the compares is
     /// a fault. Two classes of false fault are ACCEPTED, both self-healing at the retry
@@ -2083,24 +2370,37 @@ private:
     ///
     /// Counters: `verify_undecided` keeps its PATH-level meaning and is counted BEFORE the
     /// name verdict, so a result with a failed fresh open counts it even when the name verdict
-    /// then faults; `verify_name_lost` counts every name verdict (rows 2-4).
+    /// then faults; `verify_name_lost` counts every name verdict (rows 2-4);
+    /// `verify_deleted_excused` counts the excused results and `verify_strike_faults` the
+    /// threshold-triggered fault transitions (counted when the transition is decided, so a fault
+    /// whose dispatch later fails is still counted). For an Ancestor watch `verify_name_lost`
+    /// counts the faulting verdicts only (A2, A5f; never an A1 or A4 re-commit, which
+    /// `verify_ancestor_recommitted` counts), `verify_ancestor_appeared` the staged re-arms of an
+    /// appeared target, and `verify_walk_constrained` the results whose walk was refused at an
+    /// ancestor that were decided (A6c) or struck (A7).
     void resolve_verify_locked(RegWatch& w, DetachedResult<ProbeResult> r, SweepWork& work) {
         w.call.reset();
-        if (r.has_value() && r->ok && r->mode == WatchMode::Ancestor) {
+        // Row 1, a TARGET watch only: the path no longer names a key, only an ancestor. (An
+        // Ancestor watch's result in Ancestor mode is the normal case, judged below.)
+        if (w.mode == WatchMode::Target && r.has_value() && r->ok &&
+            r->mode == WatchMode::Ancestor) {
             verify_lost_.fetch_add(1, std::memory_order_relaxed);
             work.dead_results.push_back(std::move(*r)); // reserved per visit: nothrow
             w.needs_resync = true;
             w.resync_epoch = ++resync_epoch_;
             w.undecided_warned = false; // a verdict decides: the blind episode (if any) is over
-            fail_backend_locked(w, "registry watch key renamed or replaced");
+            fail_backend_locked(w, kReasonPathLost);
             return; // grace_counted stays true: this is not a missed obligation
         }
         const bool path_undecided = !(r.has_value() && r->ok);
         if (path_undecided)
             verify_undecided_.fetch_add(1, std::memory_order_relaxed);
-        bool name_undecided = false;
-        if (const char* lost =
-                r.has_value() ? name_verdict_locked(w, *r, name_undecided) : nullptr) {
+        if (w.mode == WatchMode::Ancestor) {
+            resolve_ancestor_verify_locked(w, r, work, path_undecided);
+            return;
+        }
+        registry_verdict::TargetNameOutcome names;
+        if (const char* lost = r.has_value() ? name_verdict_locked(w, *r, names) : nullptr) {
             verify_name_lost_.fetch_add(1, std::memory_order_relaxed);
             work.dead_results.push_back(std::move(*r)); // reserved per visit: nothrow
             w.needs_resync = true;
@@ -2109,27 +2409,92 @@ private:
             fail_backend_locked(w, lost);
             return; // grace_counted stays true, as for the path verdict above
         }
+        const bool name_undecided = names.undecided;
         if (name_undecided)
             verify_name_undecided_.fetch_add(1, std::memory_order_relaxed);
+        // The strike gate (#7877 item 32): ONE strike per undecided RESULT. A deleted held key
+        // that is the sole indecision is excused once per installed handle (it neither counts nor
+        // resets); every other undecided result strikes. The excuse is decided before the
+        // streak moves so that a second deleted answer on the same handle strikes.
+        StrikeGate gate = StrikeGate::Decided;
+        if (path_undecided || name_undecided) {
+            const bool deleted_only =
+                names.held_deleted && !path_undecided && !names.other_undecided;
+            gate = (deleted_only && !w.deleted_excused) ? StrikeGate::Excuse : StrikeGate::Strike;
+        }
+        finish_verify_locked(w, r, work, gate, name_undecided, path_undecided);
+    }
+
+    /// How a verification result that reached the shared tail counts against the streak.
+    enum class StrikeGate : std::uint8_t {
+        Decided, ///< the result decided: the streak ends
+        Excuse,  ///< a deleted held key as the sole indecision, first time for this handle
+        Strike   ///< one undecided result
+    };
+
+    /// The tail every verification result that neither faulted on a verdict nor committed
+    /// shares, Target and Ancestor mode alike (under mu_): the no-name warn, the excuse, the
+    /// streak and its fault at the third strike, the blind-episode warn, and the disposal of the
+    /// result. `name_undecided` / `path_undecided` are what the caller already counted; they
+    /// only decide whether the blind-episode warn is staged (a strike with both false, such as a
+    /// new refusal below a working shelter, is still staged: it is a blind sample).
+    void finish_verify_locked(RegWatch& w, DetachedResult<ProbeResult>& r, SweepWork& work,
+                              StrikeGate gate, bool name_undecided, bool path_undecided) {
         // A watch whose commit recorded NO name has nothing to compare the held name with: the
         // primary compare is disabled and a readable held name takes the decided branch below
         // without a word. Say so here too (the commit-time warn is counter-only when the
         // first commit was made by watch(), which never logs, and is gone after a log
         // rotation): staged at most once per episode (the flag), never a fault. The check is
-        // on by construction (a verification ran).
-        if (!w.subkey.empty() && w.committed_name.empty())
+        // on by construction (a verification ran). Never for a watch that holds a predefined
+        // hive root: it has no name to record, and its root cannot be renamed.
+        if (!w.subkey.empty() && w.committed_name.empty() && !held_is_hive_root(w))
             stage_warn_locked(work, SweepWork::StagedWarn::Kind::NameMissing, w, 0, /*win32=*/false,
                               "no canonical name is recorded for this watch, so the held key's "
                               "name has nothing to be compared with");
-        if (name_undecided || path_undecided) {
+        if (gate == StrikeGate::Excuse) {
+            w.deleted_excused = true;
+            verify_deleted_excused_.fetch_add(1, std::memory_order_relaxed);
+        }
+        const bool striking = gate == StrikeGate::Strike;
+        const bool fault_now =
+            striking && ++w.unverifiable_streak >= kRegVerifyUnverifiableFaultStreak;
+        if (name_undecided || path_undecided || striking) {
             // A blind verification (the watch is not protected against a rename-and-recreate
             // for this sample). A failed DuplicateHandle already warned with its own error
-            // code (kind DupFailed), so it does not warn a second time here.
-            const bool dup_missing = r.has_value() && !r->held_queried && !w.subkey.empty();
+            // code (kind DupFailed), so it does not warn a second time here. A watch that holds a
+            // predefined hive root never takes a duplicate, so it is never "missing" one.
+            const bool dup_missing = r.has_value() && !r->held_queried && !w.subkey.empty() &&
+                                     !held_is_hive_root(w);
             if (!dup_missing)
                 stage_undecided_warn_locked(w, r, work);
         } else {
             w.undecided_warned = false; // decided (equal names or none to compare): re-arm the warn
+            w.unverifiable_streak = 0;  // a decided result ends the streak
+            if (r.has_value() && r->walk_refused == 0) {
+                w.shelter_constrained = false; // a clean sample: no refusal below the shelter
+                w.shelter_constrained_warned = false;
+            }
+        }
+        if (fault_now) {
+            // The third consecutive undecided result. The warn above is staged BEFORE the move
+            // of `*r` (it reads the result) and only when this blind episode has not warned
+            // (stage_warn_locked checks the flag); nothing here resets `undecided_warned`, so the
+            // off-lock claim of that warn can never be undone, and the next blind episode after
+            // the retry's commit warns again (commit_locked resets it). The observation gap is
+            // owed as for rows 1-4: a Target watch's debt is the synthetic fire, an Ancestor
+            // watch's is the appearance bit (an existing debt is never cleared).
+            w.unverifiable_streak = 0;
+            verify_strike_faults_.fetch_add(1, std::memory_order_relaxed);
+            if (w.mode == WatchMode::Target) {
+                w.needs_resync = true;
+                w.resync_epoch = ++resync_epoch_;
+            } else {
+                w.rearm_from_ancestor = true;
+            }
+            if (r.has_value())
+                work.dead_results.push_back(std::move(*r)); // reserved per visit: nothrow
+            fail_backend_locked(w, kReasonUnverifiable);
+            return; // grace_counted stays true, as for the verdicts above
         }
         if (r.has_value())
             work.dead_results.push_back(std::move(*r));
@@ -2137,43 +2502,139 @@ private:
         w.grace_counted = false; // as after a commit
     }
 
-    /// The name half of the verdict (rows 2-4 of resolve_verify_locked's table): the
-    /// fault reason if the held tree moved or the path now names another key, else
-    /// nullptr. Sets `undecided` when a name query (or the duplicate it needs) was
-    /// attempted and could not yield a comparable pair. Under mu_; compares only, no
-    /// allocation, no OS call.
-    [[nodiscard]] const char* name_verdict_locked(const RegWatch& w, const ProbeResult& r,
-                                                  bool& undecided) const noexcept {
-        if (r.held_queried) {
-            if (r.held_name_status == 0) {
-                if (!w.committed_name.empty() && r.held_name != w.committed_name)
-                    return kReasonKeyMoved; // row 2, whatever the fresh open did
-            } else if (r.held_name_status == kStatusHiveUnloaded) {
-                return kReasonHiveUnloaded; // row 3
-            } else if (r.held_name_status == kStatusBufferOverflow && !w.committed_name.empty()) {
-                // The held name is past the cap and C fit in it: a PROVEN mismatch, not an
-                // unreadable name. (An adversary-built deep path could otherwise make the held
-                // name unreadable for ever and hide a rename: the single-call-buffer version
-                // of this was the undecided row.)
-                return kReasonKeyMoved; // row 2
-            } else {
-                undecided = true; // deleted, invalid handle, denied, no memory, no C, ...
-            }
-        } else if (!w.subkey.empty()) {
-            undecided = true; // no duplicate for a non-root watch: DuplicateHandle failed
+    /// The verdict on a verification of an ANCESTOR-mode watch (#7877 item 33; under mu_, after
+    /// the path-level count). The decision is registry_verdict::ancestor_verdict, a pure TOTAL
+    /// table; this function only performs what it says. A1/A4 re-commit the fresh shelter through
+    /// commit_locked (coverage stays None, attempt counters reset, the appearance bit cleared);
+    /// A3 stages an ordinary confirmed re-arm because the target exists now (the verification's own
+    /// result is never committed: its name was read after an open an administrator can race); A2
+    /// and A5f fault, owing the appearance bit (never a resync: an Ancestor watch has no key to
+    /// have changed); A6 and A6c keep the live notify and the attempt history; A7 and the
+    /// deleted rows reach the shared tail as a strike or an excuse. No cell sets `needs_resync`.
+    void resolve_ancestor_verify_locked(RegWatch& w, DetachedResult<ProbeResult>& r,
+                                        SweepWork& work, bool path_undecided) {
+        using namespace registry_verdict;
+        const AncestorInputs in = ancestor_inputs_locked(w, r);
+        const AncestorAction act = ancestor_verdict(in);
+        switch (act) {
+        case AncestorAction::Appeared:
+            work.dead_results.push_back(std::move(*r)); // reserved per visit: nothrow
+            retry_ancestor_appeared_locked(w);
+            return;
+        case AncestorAction::Recommit:
+        case AncestorAction::RecommitDeeper:
+            verify_ancestor_recommitted_.fetch_add(1, std::memory_order_relaxed);
+            commit_locked(w, std::move(*r), work); // resets the streak, the flags, the warns
+            return;
+        case AncestorAction::FaultHeldLost:
+        case AncestorAction::FaultRepointed:
+            verify_name_lost_.fetch_add(1, std::memory_order_relaxed);
+            if (r.has_value())
+                work.dead_results.push_back(std::move(*r)); // reserved per visit: nothrow
+            w.rearm_from_ancestor = true;
+            w.undecided_warned = false; // a verdict decides
+            fail_backend_locked(w, act == AncestorAction::FaultRepointed
+                                       ? kReasonRepointed
+                                       : held_loss_reason(in.held.loss));
+            return; // grace_counted stays true, as for the Target verdicts
+        case AncestorAction::Discard:
+        case AncestorAction::SteadyConstrained:
+        case AncestorAction::ExcusedDeleted:
+        case AncestorAction::Strike:
+            break;
         }
-        // A root-key watch (empty subkey) has no name to compare and is skipped here by
-        // design: no duplicate is taken for it and no verdict or undecided count is made.
-        if (!w.subkey.empty() && r.ok && r.mode == WatchMode::Target && r.key_name_queried) {
-            if (r.key_name_status == kStatusBufferOverflow && r.held_queried &&
-                r.held_name_status == 0)
-                return kReasonRepointed; // row 4: F past the cap, H readable (so it fit)
-            if (r.key_name_status != 0)
-                undecided = true;
-            else if (r.held_queried && r.held_name_status == 0 && r.key_name != r.held_name)
-                return kReasonRepointed; // row 4
+        // A result whose fresh walk was refused at an ancestor and was decided or struck.
+        if (in.fresh == FreshClass::FAc &&
+            (act == AncestorAction::SteadyConstrained || act == AncestorAction::Strike)) {
+            verify_walk_constrained_.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (act == AncestorAction::SteadyConstrained)
+            stage_warn_locked(work, SweepWork::StagedWarn::Kind::ShelterConstrained, w,
+                              static_cast<LONG>(r->walk_refused_err), /*win32=*/true,
+                              "an ancestor of the path refused the walk's open");
+        const bool undecided_cell =
+            act == AncestorAction::Strike || act == AncestorAction::ExcusedDeleted;
+        const bool name_undecided =
+            undecided_cell && (in.held.kind == Held::NotQueried || in.held.kind == Held::Unreadable ||
+                               in.held.kind == Held::Deleted || in.fresh == FreshClass::FAu);
+        if (name_undecided)
+            verify_name_undecided_.fetch_add(1, std::memory_order_relaxed);
+        const StrikeGate gate = act == AncestorAction::Strike          ? StrikeGate::Strike
+                                : act == AncestorAction::ExcusedDeleted ? StrikeGate::Excuse
+                                                                        : StrikeGate::Decided;
+        finish_verify_locked(w, r, work, gate, name_undecided, path_undecided);
+    }
+
+    /// The inputs of ancestor_verdict for one result of an Ancestor-mode watch (under mu_;
+    /// compares only, no allocation, no OS call). A probe that produced no result at all is FX
+    /// with no held information.
+    [[nodiscard]] registry_verdict::AncestorInputs
+    ancestor_inputs_locked(const RegWatch& w, const DetachedResult<ProbeResult>& r) const noexcept {
+        using namespace registry_verdict;
+        AncestorInputs in;
+        in.shelter_constrained = w.shelter_constrained;
+        in.deleted_excused = w.deleted_excused;
+        const bool root_held = held_is_hive_root(w);
+        if (!r.has_value()) {
+            in.held = {root_held ? Held::RootHeld : Held::NotQueried, HeldLoss::None};
+            in.fresh = FreshClass::FX;
+            return in;
+        }
+        const ProbeResult& pr = *r;
+        in.held = classify_held(root_held, pr.held_queried,
+                                static_cast<std::int32_t>(pr.held_name_status), pr.held_name,
+                                w.committed_name);
+        // A fresh name exists only for a result that holds an ancestor key and queried it.
+        const bool fresh_considered =
+            pr.ok && pr.mode == WatchMode::Ancestor && static_cast<bool>(pr.key) &&
+            pr.key_name_queried;
+        const Fresh name =
+            classify_fresh(fresh_considered, static_cast<std::int32_t>(pr.key_name_status));
+        in.fresh = classify_ancestor_fresh(true, pr.ok, pr.mode == WatchMode::Target,
+                                           pr.walk_refused, pr.walk_reached_root, name);
+        if (in.held.kind == Held::Readable && name == Fresh::Readable)
+            in.rel = relation<wchar_t>(pr.key_name, pr.held_name);
+        return in;
+    }
+
+    [[nodiscard]] static const char* held_loss_reason(registry_verdict::HeldLoss loss) noexcept {
+        switch (loss) {
+        case registry_verdict::HeldLoss::KeyMoved:
+            return kReasonKeyMoved;
+        case registry_verdict::HeldLoss::HiveUnloaded:
+            return kReasonHiveUnloaded;
+        case registry_verdict::HeldLoss::None:
+            break;
         }
         return nullptr;
+    }
+
+    /// The name half of the verdict (rows 2-4 of resolve_verify_locked's table): the
+    /// fault reason if the held tree moved or the path now names another key, else
+    /// nullptr. `out` carries what the strike rule reads: whether a name query (or the
+    /// duplicate it needs) was attempted and could not yield a comparable pair, whether the held
+    /// key answered "deleted", and whether anything other than that was undecided. The raw
+    /// answers are classified by the every-platform header (spark_registry_verdict.hpp) and the
+    /// Target precedence lives there too. Under mu_; compares only, no allocation, no OS call.
+    [[nodiscard]] const char* name_verdict_locked(const RegWatch& w, const ProbeResult& r,
+                                                  registry_verdict::TargetNameOutcome& out) const
+        noexcept {
+        using namespace registry_verdict;
+        // A root-key watch (empty subkey) or a watch holding a predefined hive root has no name
+        // to compare and is skipped by design: no duplicate is taken for it and no undecided
+        // count is made.
+        const bool root_held = w.subkey.empty() || held_is_hive_root(w);
+        const HeldVerdict hv = classify_held(root_held, r.held_queried,
+                                             static_cast<std::int32_t>(r.held_name_status),
+                                             r.held_name, w.committed_name);
+        const bool fresh_considered =
+            !w.subkey.empty() && r.ok && r.mode == WatchMode::Target && r.key_name_queried;
+        const Fresh fv =
+            classify_fresh(fresh_considered, static_cast<std::int32_t>(r.key_name_status));
+        out = target_name_outcome(NameVerdict{hv.loss, hv.kind, fv}, r.key_name, r.held_name);
+        if (const char* lost = held_loss_reason(out.lost))
+            return lost; // row 2 (moved, whatever the fresh open did) or row 3 (hive unloaded)
+        return out.repointed ? kReasonRepointed : nullptr; // row 4
     }
 
     /// Take the duplicate of the held handle for the verification job just staged as
@@ -2182,10 +2643,15 @@ private:
     /// the rig (build 26100, 2026-11-25, #7877 R1): RegOpenKeyExW(HKCU, HKLM, HKCR or HKU,
     /// empty or null subkey) returns the predefined pseudo-handle itself (the same value),
     /// and NtQueryKey on it answers STATUS_INVALID_HANDLE (0xC0000008), so there is no name
-    /// to read. A second RegNotifyChangeKeyValue on that shared handle signalled the first
-    /// notify's event in a standalone probe, so a verification of a root-key watch converts
-    /// to a re-arm instead of being judged (test T11 records the observation; the engine
-    /// refuses an empty key, so only a direct caller of the mechanism can arm one).
+    /// to read. What signals the other notifies pending on that shared handle is the OPEN of
+    /// the pseudo-handle and its CLOSE (it completes every pending notify); ARMING a second
+    /// notify signals nothing (round 1 and 2 rig measurements, build 26100.2605, RESULTS.md).
+    /// A root-key watch (an empty subkey) is never verified at all (the due test and the wake
+    /// exclude it: nothing to resolve; its own Target open of the pseudo-handle is #8846's
+    /// class, and the engine refuses an empty key, so only a direct caller of the mechanism can
+    /// arm one). A root-SHELTERED Ancestor watch is verified, but its verification returns the
+    /// root outcome before the root is touched (probe_once), and the guard below (a held
+    /// predefined root) takes no duplicate for it either.
     ///
     /// Why under mu_ and not off-lock: under mu_ the watch is in watches_, so it cannot be
     /// retired or drained, and `open_key` is the handle this watch owns at this instant.
@@ -2208,17 +2674,24 @@ private:
     /// proves too costly the named alternative is shared ownership of the handle
     /// (shared_ptr<RegKeyHandle> on RegWatch and ProbeResult).
     ///
-    /// A failure is never a fault and never skips the verification: the path check still
-    /// runs, the verdict counts the name check as undecided, and the failure is warned once
-    /// per watch until a duplicate succeeds (off-lock, with the key token and the error code
-    /// only). A duplicate is taken at EVERY staging, so a verification that is deferred and
+    /// A failure is never a fault by itself and never skips the verification: the path check
+    /// still runs, the verdict counts the name check as undecided (one strike of the item 32
+    /// streak when the result resolves undecided: the third in a row faults the watch), and the
+    /// failure is warned once per watch until a duplicate succeeds (off-lock, with the key
+    /// token and the error code only). Never taken for a watch holding a predefined hive root.
+    /// A duplicate is taken at EVERY staging, so a verification that is deferred and
     /// retried (a refused launch) re-takes it: with Handle Manipulation auditing on that is
     /// two more events per retry.
     /// noexcept: DuplicateHandle and the moves cannot throw; the one allocation (the
     /// staged warning) sits in a try/catch that drops the line.
     void stage_held_duplicate_locked(RegWatch& w, SweepWork& work) noexcept {
-        if (w.subkey.empty() || !w.open_key || work.probe_launches.empty() ||
-            !work.probe_launches.back().job)
+        // Never for a watch that holds a predefined hive root (an empty subkey, or a root-sheltered
+        // Ancestor watch): DuplicateHandle on the pseudo-handle fails with ERROR_INVALID_HANDLE
+        // (measured, always), which would count verify_dup_failed and stage DupFailed every
+        // interval for a watch with nothing to duplicate. Nor is it ever closed or opened by name
+        // here: both signal every pending notify on it.
+        if (w.subkey.empty() || held_is_hive_root(w) || !w.open_key ||
+            work.probe_launches.empty() || !work.probe_launches.back().job)
             return;
         HANDLE dup = nullptr;
         DWORD err = ERROR_GEN_FAILURE; // the seam's answer
@@ -2250,6 +2723,8 @@ private:
             return w.undecided_warned;
         case SweepWork::StagedWarn::Kind::CommitUnconfirmed:
             return w.commit_unconfirmed_warned;
+        case SweepWork::StagedWarn::Kind::ShelterConstrained:
+            return w.shelter_constrained_warned;
         case SweepWork::StagedWarn::Kind::DupFailed:
             break;
         }
@@ -2274,7 +2749,8 @@ private:
     }
 
     /// Under mu_. Stages the "could not decide" warn of a blind verification, naming the step
-    /// that failed (the held name, the fresh name, the open itself, or nothing readable).
+    /// that failed (the held name, the fresh name, the open itself, a refused ancestor of the
+    /// walk, or nothing readable).
     void stage_undecided_warn_locked(RegWatch& w, const DetachedResult<ProbeResult>& r,
                                      SweepWork& work) {
         LONG code = 0;
@@ -2285,14 +2761,21 @@ private:
             if (pr.held_queried && pr.held_name_status != 0) {
                 code = pr.held_name_status;
                 what = "the held key's name could not be read";
-            } else if (pr.ok && pr.mode == WatchMode::Target && pr.key_name_queried &&
-                       pr.key_name_status != 0) {
+            } else if (pr.ok && pr.key_name_queried && pr.key_name_status != 0) {
+                // A Target key or an Ancestor shelter alike; a verification's root outcome has no
+                // key and is never name-queried, so it never reaches here.
                 code = pr.key_name_status;
                 what = "the path's key name could not be read";
             } else if (!pr.ok) {
                 code = static_cast<LONG>(pr.err);
                 win32 = true;
                 what = "the path could not be opened for the check";
+            } else if (pr.walk_refused > 0) {
+                // A strike with decided names: the walk was refused at an ancestor, so the
+                // shelter found is possibly shallower than the path allows (a code, never a path).
+                code = static_cast<LONG>(pr.walk_refused_err);
+                win32 = true;
+                what = "an ancestor of the path refused the check's open";
             } else {
                 what = "the names could not be compared";
             }
@@ -2404,6 +2887,15 @@ private:
                                  "watch until one is",
                                  ::yuzu::log_key_token(wn.key), wn.what);
                     break;
+                case SweepWork::StagedWarn::Kind::ShelterConstrained:
+                    spdlog::warn("spark_registry: the shelter is constrained for '{}' ({}, {}): the "
+                                 "watch is sheltered on an ancestor of its path that may be "
+                                 "shallower than the path allows, because a key between them "
+                                 "refused the open, so a change below the refused key is found "
+                                 "only by the periodic path check and never by a notification; "
+                                 "not logged again for this watch until its next commit",
+                                 ::yuzu::log_key_token(wn.key), wn.what, code);
+                    break;
                 }
                 logged = true;
             } catch (...) {
@@ -2425,6 +2917,9 @@ private:
             case SweepWork::StagedWarn::Kind::CommitUnconfirmed:
                 warns_claimed_commit_unconfirmed_.fetch_add(1, std::memory_order_relaxed);
                 break;
+            case SweepWork::StagedWarn::Kind::ShelterConstrained:
+                warns_claimed_shelter_constrained_.fetch_add(1, std::memory_order_relaxed);
+                break;
             }
         }
     }
@@ -2442,6 +2937,15 @@ private:
             if (r->commit_unconfirmed) { // #7877 item 31, R1: retry, never commit it
                 work.dead_results.push_back(std::move(*r)); // reserved per visit: nothrow
                 defer_commit_unconfirmed_locked(w, work);
+                return;
+            }
+            // A verification a fire converted into the re-arm whose result is the verification-only
+            // root outcome (ok, no key: probe_once): there is nothing to commit, and a null key
+            // installed under an event nobody armed would leave the watch deaf. Retried at once
+            // as an ordinary re-arm (scalar writes; not a confirmation retry).
+            if (!r->key) {
+                work.dead_results.push_back(std::move(*r)); // reserved per visit: nothrow
+                retry_rearm_now_locked(w);
                 return;
             }
             // A verification a fire converted into the re-arm (the fire cleared `armed`): the job
@@ -2512,7 +3016,7 @@ private:
                     wake = std::min(wake, w->resync_retry_at); // restored debt, on its backoff
                 // Without this an idle sweeper sleeps to its 1 h ceiling and the
                 // periodic verification never runs.
-                if (w->armed && w->mode == WatchMode::Target && verify_interval.count() > 0)
+                if (w->armed && !w->subkey.empty() && verify_interval.count() > 0)
                     wake = std::min(wake, w->last_verify_at + verify_interval);
                 continue;
             }
@@ -2547,8 +3051,9 @@ private:
         work.old_events.reserve(cap);
         work.old_keys.reserve(cap); // also takes a never-launched job's duplicate (<= 1 per visit)
         // At most two staged warns per visited watch (one visit runs one arm of the switch: a
-        // commit's NameMissing or a deferral's CommitUnconfirmed, a verification's NameMissing
-        // plus Undecided, or a Deferred launch's DupFailed).
+        // commit's NameMissing plus ShelterConstrained, or a deferral's CommitUnconfirmed, a
+        // verification's NameMissing plus one of Undecided and ShelterConstrained (an Ancestor
+        // re-commit is a commit: its own two), or a Deferred launch's DupFailed).
         work.warns.reserve(2 * cap);
         work.dead_results.reserve(cap);
         work.stale_calls.reserve(cap + kDrainLaneCap);
@@ -2666,13 +3171,14 @@ private:
                     w.needs_resync = false;
                     resync_retries_.fetch_add(1, std::memory_order_relaxed);
                 }
-                // Periodic path verification (#7836): an idle, healthy Target-mode
-                // watch is due. Stage it as a Deferred probe due now, so the NEXT
+                // Periodic path verification (#7836, #7877 item 33): an idle, healthy watch of
+                // either mode is due (an empty subkey names a predefined root: nothing to
+                // resolve, never verified). Stage it as a Deferred probe due now, so the NEXT
                 // pass launches it through the ordinary launch/publish path (a plain
                 // Pending state would let grace_check_locked fault a healthy watch
                 // after the grace period: grace_counted = true pre-empts that).
                 // Scalar writes only, nothing here can throw.
-                if (w.armed && w.mode == WatchMode::Target && path_verify_interval().count() > 0 &&
+                if (w.armed && !w.subkey.empty() && path_verify_interval().count() > 0 &&
                     now - w.last_verify_at >= path_verify_interval()) {
                     w.last_verify_at = now;
                     w.verify_probe = true;
@@ -2691,8 +3197,10 @@ private:
                 // faulted_reported untouched, so the NEXT pass simply
                 // re-attempts this same edge instead of believing (wrongly)
                 // that it was already reported.
+                // `fault_serial_skew_` is 0 outside a test: a seam that stages the edge for a
+                // different incarnation at this watch's own address (#8849).
                 work.actions.push_back({SweepWork::Action::Kind::Fault, w.spark_key, w.faulted_now,
-                                        w.fault_reason, 0, &w});
+                                        w.fault_reason, 0, &w, w.serial + fault_serial_skew_});
                 w.faulted_reported = w.faulted_now;
                 health_edges_.fetch_add(1, std::memory_order_relaxed);
             }
@@ -2816,13 +3324,14 @@ private:
     }
 
     /// A staged health edge is dispatched only if the key still maps to the very
-    /// watch it was recorded for and that watch still wants that state reported
+    /// watch it was recorded for (pointer AND serial: a reused address is a different watch,
+    /// #8849) and that watch still wants that state reported
     /// (a same-key re-arm in between would otherwise inherit W1's edge - UP-1).
     /// A short mu_ acquisition off the sweeper's own lock; never blocks.
     [[nodiscard]] bool fault_action_still_current(const SweepWork::Action& a) {
         std::lock_guard lk(mu_);
         auto it = watches_.find(a.key);
-        if (it == watches_.end() || it->second.get() != a.watch)
+        if (it == watches_.end() || it->second.get() != a.watch || it->second->serial != a.serial)
             return false;
         const RegWatch& w = *it->second;
         return w.active && w.faulted_reported == a.faulted && w.faulted_now == a.faulted;
@@ -3247,6 +3756,7 @@ private:
     std::shared_ptr<const ProbeHook> probe_hook_;                ///< test seam
     std::shared_ptr<const NameHook> name_hook_;                  ///< test seam (#7877 item 31, R1)
     bool verify_fail_duplicate_{false}; ///< test seam, under mu_: DuplicateHandle treated as failed
+    std::uint64_t fault_serial_skew_{0}; ///< test seam, under mu_: added to a staged edge's serial
     std::shared_ptr<const std::function<void()>> sweep_hook_; ///< test seam (sre6-1 coverage)
     std::shared_ptr<const std::function<void()>> emit_bookkeeping_hook_; ///< test seam (PR #4225 review)
     SparkDetachedLane probe_lane_;
@@ -3302,6 +3812,20 @@ private:
     std::atomic<std::uint64_t> warns_claimed_undecided_{0};
     std::atomic<std::uint64_t> warns_claimed_dup_failed_{0};
     std::atomic<std::uint64_t> warns_claimed_commit_unconfirmed_{0};
+    // #7877 item 32, Registry R2 (test-only): threshold-triggered strike faults, deleted-key
+    // results excused once, and fire callbacks that consumed a notification.
+    std::atomic<std::uint64_t> verify_strike_faults_{0};
+    std::atomic<std::uint64_t> verify_deleted_excused_{0};
+    std::atomic<std::uint64_t> notifications_consumed_{0};
+    // #7877 item 33, Registry R2 (test-only): Ancestor-mode verifications that re-committed a
+    // better shelter, that found the target present, results whose walk was refused at an
+    // ancestor and decided or struck, commits that installed such a shelter, and the claimed
+    // once-per-episode warn for it.
+    std::atomic<std::uint64_t> verify_ancestor_recommitted_{0};
+    std::atomic<std::uint64_t> verify_ancestor_appeared_{0};
+    std::atomic<std::uint64_t> verify_walk_constrained_{0};
+    std::atomic<std::uint64_t> commit_shelter_constrained_{0};
+    std::atomic<std::uint64_t> warns_claimed_shelter_constrained_{0};
     std::atomic<std::size_t> retiring_cap_{kRetiringCap};
     std::atomic<std::int64_t> caller_wait_ms_{kRegCallerWaitBudget.count()};
     std::atomic<std::int64_t> health_grace_ms_{kRegHealthGrace.count()};

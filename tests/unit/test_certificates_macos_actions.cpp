@@ -54,6 +54,7 @@
 
 #include <yuzu/agent/keychain_read.hpp>   // yuzu::agent::read_keychain_bounded
 #include <yuzu/agent/plugin_loader.hpp>
+#include "plugin_pin.hpp"
 #include <yuzu/agent/scoped_cfref.hpp>
 #include <yuzu/plugin.h>
 
@@ -115,6 +116,7 @@ std::optional<LoadedPlugin> load_certificates_plugin() {
     auto handle = yuzu::agent::PluginHandle::load(plugin_path);
     if (!handle.has_value())
         return std::nullopt;
+    yuzu::test::pin_loaded_plugin(*handle); // #7872: bounded helpers can outlive dlclose
     const auto* descriptor = handle->descriptor();
     if (!descriptor)
         return std::nullopt;

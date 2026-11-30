@@ -3353,8 +3353,10 @@ public:
         // the fleet sum is not implementable server-side (it needs per-agent deltas and
         // a server-owned counter, #2083) — so their alert templates ship COMMENTED OUT
         // until rung 2 (see the spark preamble in docs/prometheus/yuzu-alerts.yml). The
-        // exception is yuzu_fleet_spark_failed: a STATE gauge recomputed and cleared
-        // every sweep, live-actionable at rung 1 — its `> 0 for: 30m` rule ships ACTIVE.
+        // exceptions are STATE gauges recomputed and cleared every sweep, live-actionable
+        // at rung 1, whose rules ship ACTIVE: yuzu_fleet_spark_failed (`> 0 for: 30m`), and
+        // yuzu_fleet_spark_mechanisms read against yuzu_fleet_spark_reporting (#2084, the
+        // Windows File and Registry mechanism alerts).
         metrics_.describe("yuzu_fleet_spark_reporting",
                           "Agents (per `os`) whose latest heartbeat reported the SparkEngine "
                           "running (spark_running=1) - the denominator for all spark telemetry",
@@ -3369,10 +3371,12 @@ public:
                           "`disabled` on purpose: this is a fault, not a choice - ALERT on it. "
                           "Absent = no agent of that os reported a failure this cycle", "gauge");
         metrics_.describe("yuzu_fleet_spark_mechanisms",
-                          "Agents (per {`os`,`mechanism`}) whose spark capability includes that "
-                          "event-driven mechanism (file / registry / service). An OS with agents "
-                          "reporting but no {mechanism} series does not support it (e.g. no file "
-                          "on linux)", "gauge");
+                          "Agents (per {`os`,`mechanism`}) whose heartbeat lists that event-driven "
+                          "mechanism (file / registry / service) as registered and not inert. No "
+                          "series while the OS has agents in yuzu_fleet_spark_reporting means none "
+                          "of them lists it: unsupported on that OS or build (e.g. no file on "
+                          "linux), failed to register, failed at start, or (File worker / Registry "
+                          "sweeper) degraded at runtime", "gauge");
         metrics_.describe("yuzu_fleet_spark_armed_faulted",
                           "Fleet sum (per `os`) of armed spark watches a mechanism reported deaf "
                           "(a live gauge, not cumulative). > 0 means detection is silently down "
@@ -3458,8 +3462,8 @@ public:
         metrics_.describe(detail::kGuardianIoCeilingTagRejectedGauge,
                           detail::kGuardianIoCeilingTagRejectedHelp, "gauge");
         // #5605 baseline-persistence fleet rollup, from the SAME table recompute_metrics clears and
-        // publishes from. Row 0 is a re-statable current gauge (the alerted one); rows 1 and 2 are
-        // monitor-only - see guardian_baseline_fleet_tags.hpp before writing an alert.
+        // publishes from. Row 0 is a re-statable current gauge (the alerted one); rows 1 to 4
+        // are monitor-only - see guardian_baseline_fleet_tags.hpp before writing an alert.
         for (const auto& m : detail::kGuardianBaselineMetrics)
             metrics_.describe(m.gauge, m.help, "gauge");
         metrics_.describe(detail::kGuardianBaselineReportingGauge,
@@ -7380,6 +7384,21 @@ public:
                               "by exception rather than through its normal degraded path",
                               "counter");
             metrics_.counter("yuzu_server_guardian_reconcile_exceptions_total");
+            // #5718: one increment per agent a Guardian push was dispatched to. The `reason` set
+            // is closed (guardian::kGuardianPushDispatchReasons), so every value is pre-seeded
+            // to 0, including the two that predate #5718. No alert rule is attached to this
+            // family: census_resync is operator-initiated, and the heartbeat reconcile (which
+            // counts here under reason=reconcile) has its own outcome family above.
+            metrics_.describe("yuzu_server_guardian_pushes_dispatched_total",
+                              "Guardian pushes dispatched to an agent, by reason: policy_change "
+                              "(a push without emit_verdicts: an operator push, or a Baseline "
+                              "deploy or delete), reconcile (heartbeat re-push), census_resync "
+                              "(operator push with emit_verdicts, which asks the agent for a "
+                              "fresh verdict from every healthy rule)",
+                              "counter");
+            for (const char* reason : guardian::kGuardianPushDispatchReasons)
+                metrics_.counter("yuzu_server_guardian_pushes_dispatched_total",
+                                 {{"reason", reason}});
             metrics_.describe("yuzu_server_guardian_reconcile_duration_seconds",
                               "Wall time of an ADMITTED Guardian heartbeat reconcile (from "
                               "admission to every exit, including aborted ones); the sizing "
@@ -21495,9 +21514,12 @@ private:
             // Baseline deploy / delete of a deployed Baseline push via the same fan-out the
             // REST endpoint uses. guardian_push_fn_ is assigned just below during
             // REST wiring; this lambda reads it when called (runtime), never at
-            // registration time, so the ordering is fine.
+            // registration time, so the ordering is fine. The third argument is the plain
+            // literal `false` (#5718: emit_verdicts is an operator-only flag), so a Baseline
+            // deploy or delete cannot ask an agent for verdicts; the lexical gate pins the
+            // literal.
             [this](const std::string& scope, bool full_sync) -> int {
-                return guardian_push_fn_ ? guardian_push_fn_(scope, full_sync) : -1;
+                return guardian_push_fn_ ? guardian_push_fn_(scope, full_sync, false, {}) : -1;
             },
             &metrics_, // #4252 — platform-support-matrix-stale counter
             step_up_fn); // Guard edit/delete twins: same MFA step-up as the REST PUT/DELETE
@@ -25010,17 +25032,28 @@ private:
             // Also stored into guardian_push_fn_ (member) so baseline deploy / delete of a
             // deployed Baseline push via this exact fan-out. The parenthesised assignment
             // yields the assigned std::function, which is what gets passed here by value.
-            (guardian_push_fn_ = [this](const std::string& scope, bool full_sync) -> int {
+            // `emit_verdicts` (#5718) asks each agent for a fresh verdict from every healthy,
+            // unchanged rule. It is operator-only: only the two operator push twins (REST
+            // `POST /api/v1/guaranteed-state/push` and the MCP tool `push_guardian_rules`) pass
+            // it through. The dashboard wrapper above passes the literal false, and a Baseline
+            // deploy or delete never sets it.
+            (guardian_push_fn_ = [this](const std::string& scope, bool full_sync,
+                                        bool emit_verdicts,
+                                        const guardian::PushIntentFn& on_intent) -> int {
                 if (!guaranteed_state_store_)
                     return 0;
-                // Parse an explicit scope FIRST. It is a pure check (no store read), and an
-                // invalid scope must be refused (-1) without touching the heartbeat reconcile:
-                // the invalidations below move the bundle cache epoch and withhold every
-                // reconcile that is in flight on this replica, which a push that sends nothing
-                // has no business doing. The parsed expression is used for the target
-                // resolution further down. (A degraded store read below still returns -2 after
-                // the invalidations: a caller that bumps the generation has already done so, and
-                // the heartbeat reconcile converges the fleet once the store recovers.)
+                // Parse an explicit scope FIRST. It is a pure check (no store read), so an
+                // invalid scope is refused (-1) before the cache invalidations below and a
+                // malformed request cannot withhold any in-flight reconcile (the one -1 below,
+                // a shutdown race, is the exception). Every later refusal comes AFTER those
+                // invalidations: a degraded store read (-2) and a refused `attempted` audit
+                // row (kPushAuditRefused) alike. The invalidations move the bundle cache epoch
+                // and withhold every reconcile in flight on this replica, so during an
+                // audit-store outage each refused push withholds them again, each withheld
+                // agent being admitted again when its 25 s claim expires. Nothing is sent and
+                // no per-agent state is touched by a refused push; the heartbeat reconcile
+                // converges the fleet once the store recovers. The parsed expression is used
+                // for the target resolution further down.
                 std::optional<yuzu::scope::Expression> parsed_scope;
                 if (!scope.empty() && !(scope.starts_with("group:") && mgmt_group_store_)) {
                     auto parsed = yuzu::scope::parse(scope);
@@ -25099,7 +25132,7 @@ private:
                 // toggle to the affected rule's scope_expr (was the whole fleet); an
                 // empty scope still means fleet-wide.
                 std::vector<std::string> targets;
-                if (scope.empty()) {
+                if (guardian::push_scope_is_fleet_wide(scope)) {
                     targets = registry_.all_ids();
                 } else if (scope.starts_with("group:") && mgmt_group_store_) {
                     // A degraded membership read aborts the push (-2): an empty
@@ -25171,6 +25204,17 @@ private:
                     return rule_scopes && rule_scopes->contains(expr, aid);
                 };
 
+                // #5718 (G8-CO-B): hand the resolved target list to the operator route so it can
+                // write its `attempted` audit row (push id, count, digest) BEFORE the first send.
+                // This is the list the loop below iterates: the scope is not resolved a second
+                // time for the digest. Nothing has been sent and no per-agent state has been
+                // touched yet, so a refused row (false: the route has already answered 503) costs
+                // the fleet nothing beyond the cache invalidations at the top of this closure
+                // (see the comment there for which refusals reach them). A Baseline deploy or
+                // delete passes an empty hook and writes no row.
+                if (on_intent && !on_intent(targets))
+                    return guardian::kPushAuditRefused;
+
                 // Build and send a per-agent FILTERED push (M4 / #1209): each agent
                 // receives only the enabled rules that target its OS and name it in
                 // scope, so a Linux box is no longer handed Windows registry guards.
@@ -25183,10 +25227,10 @@ private:
                 for (const auto& aid : targets) {
                     auto sess = registry_.get_session(aid);
                     const std::string agent_os = sess ? sess->os : std::string{};
-                    auto push = guardian::build_agent_push(
+                    auto push = guardian::build_operator_push(
                         rules, agent_os,
                         [&](const std::string& expr) { return agent_in_scope(aid, expr); },
-                        full_sync, generation, &metrics_);
+                        full_sync, generation, emit_verdicts, &metrics_);
 
                     // Unique per push (random suffix) so two pushes in the same second
                     // can't collide on the agent's replay-dedup set (hp-F2/cons-S1).
@@ -25213,7 +25257,7 @@ private:
                         ++sent;
                         metrics_
                             .counter("yuzu_server_guardian_pushes_dispatched_total",
-                                     {{"reason", "policy_change"}})
+                                     {{"reason", guardian::push_dispatch_reason(emit_verdicts)}})
                             .increment();
                     }
                 }
@@ -26975,7 +27019,12 @@ private:
     // configured" (REST maps this to 503, distinctly from -1's 400). The two
     // guardian_routes.cpp call sites (baseline deploy and delete) do not need to distinguish
     // -1 from -2 — both already collapse to "push not wired/failed" there.
-    std::function<int(const std::string&, bool)> guardian_push_fn_;
+    // Parameters: (scope, full_sync, emit_verdicts). emit_verdicts (#5718) is per push and never
+    // persisted. It is operator-only: the dashboard wrapper passes the literal false, a Baseline
+    // deploy or delete never sets it, and only the two operator push twins (REST
+    // `POST /api/v1/guaranteed-state/push` and the MCP tool `push_guardian_rules`) pass it
+    // through.
+    std::function<int(const std::string&, bool, bool, const guardian::PushIntentFn&)> guardian_push_fn_;
 
     // Guardian heartbeat-reconcile admission (#1209 hardening: sec-MED1 / perf-S1 / perf-S2,
     // then #5513). Without it, a lagging (or hostile, tight-looping) agent turns EVERY

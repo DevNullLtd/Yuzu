@@ -101,6 +101,7 @@
 #include <exception>
 #include <expected>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -1257,10 +1258,30 @@ public:
     /// rules is still returned (the read cost is per-key, so the non-demoted sibling
     /// already pays it).
     [[nodiscard]] std::vector<std::string> keys_with_pending_initial() const;
+    /// #5718: Armed keys that carry at least one rule owed a forced verdict
+    /// (RuleGeneration::force_verdict set and not yet deferred), in key-map order, at most
+    /// `max_keys` of them. Under registry_mu_ only; it counts only a rule's current active
+    /// generation and never takes outbox_mu_. A rule whose forced pass was rejected at the
+    /// outbox (force_verdict_deferred) is not counted, so a full outbox costs one priority-lane
+    /// read per request, never one per sweep; such a rule is served by passes that run for other
+    /// reasons (its type lane, an Event pass, a pass for a sibling). A key holding one deferred
+    /// and one non-deferred forced rule is still returned. Production passes no argument.
+    [[nodiscard]] std::vector<std::string> keys_with_forced_verdict(
+        std::size_t max_keys = std::numeric_limits<std::size_t>::max()) const;
+    /// #5718 test seam: the two forced-verdict bits of a committed rule, or nullopt when the
+    /// rule has no committed generation.
+    struct ForceVerdictState {
+        bool forced{false};
+        bool deferred{false};
+    };
+    [[nodiscard]] std::optional<ForceVerdictState> force_verdict_state_for_test(
+        const std::string& rule_id) const;
     /// Install a waker the runtime invokes (OUTSIDE its lock) whenever a rule is
     /// newly attached with a pending initial eval, so the scheduler can service
-    /// it immediately rather than waiting a full cadence. Pass {} to clear (the
-    /// scheduler clears it before it tears down).
+    /// it immediately rather than waiting a full cadence. #5718: it is also invoked, outside
+    /// the lock, when an Armed skip sets a forced-verdict bit (VerdictResync::Yes), so the
+    /// scheduler's priority sweep reads keys_with_forced_verdict() promptly. Pass {} to clear
+    /// (the scheduler clears it before it tears down).
     void set_pending_initial_waker(std::function<void()> waker);
     /// Test seam: a copy of the currently-installed waker, to exercise the
     /// copied-waker-outlives-scheduler lifetime path.
@@ -1353,6 +1374,17 @@ private:
         /// stages it, and the engine's stop() sweeps what is left; the baseline keeps detecting
         /// drift meanwhile instead of being re-captured.
         bool baseline_unstaged{false};
+        /// #5718: a fresh verdict is owed for this generation (set by an Armed skip under
+        /// VerdictResync::Yes). registry_mu_-guarded and runtime-owned, like baseline_unstaged:
+        /// RuleEvalState is documented as mutated only under the key's eval_mu and is shared
+        /// evaluator code, so it does not learn runtime concerns. Read and cleared only in
+        /// evaluate_key's commit section; dies with its generation (a rebuild or a detach).
+        bool force_verdict{false};
+        /// #5718: a forced pass for this generation was rejected at the outbox, so the rule has
+        /// used its one priority-lane attempt for the current request and leaves
+        /// keys_with_forced_verdict(). force_verdict stays set; a pass that runs for another
+        /// reason still serves it. Cleared with force_verdict, or by a new request (a new SET).
+        bool force_verdict_deferred{false};
     };
 
     /// M1 item (b) bookkeeping for one rule_id still awaiting its first Known eval.
@@ -1649,6 +1681,9 @@ private:
         /// #5719: why attach_core did NOT skip (None on a skip, a Failed result and the
         /// retained-wedge re-observation that runs before reuse_existing_locked).
         GuardianRebuildReason rebuild_reason{GuardianRebuildReason::None};
+        /// #5718: set only by an Armed skip taken under VerdictResync::Yes, after the
+        /// forced-verdict bit was set on the committed generation.
+        bool verdict_forced{false};
     };
 
 public:
@@ -1656,6 +1691,18 @@ public:
     /// non-waiting attach_rule() overload below - a distinct type, not an easily
     /// missed boolean, so a call site cannot silently pick the wrong overload.
     struct NonWaiting {};
+
+    /// #5718: whether an attach that reuses a healthy, unchanged committed rule (the #4415 Armed
+    /// skip) also marks it owed a fresh verdict. Yes comes only from a push carrying
+    /// emit_verdicts; every other caller passes No (the default), which leaves the skip exactly
+    /// as it was. A bool-backed enum so it cannot be confused with emit_compliant_edge.
+    /// Yes marks only a LIVE generation whose emit_compliant_edge is true: one that cannot emit
+    /// a compliant verdict is left unmarked (verdict_forced=false), because a forced pass over it,
+    /// when it reads compliant, yields no verdict-bearing entry and would consume the request
+    /// having emitted nothing. Refusing to mark such a rule also withholds a drift re-emit,
+    /// deliberately: decide_emit gates only the compliant edge, so a forced pass over a DRIFTED
+    /// generation would still emit drift.detected, but production always passes true.
+    enum class VerdictResync : bool { No, Yes };
 
     /// An OBSERVATION handle onto a claim the non-waiting attach_rule() overload
     /// returned as Accepted (Astra opine review, Blocker 1: "The receipt should be
@@ -1863,6 +1910,14 @@ public:
         /// #5719: why this attach was not skipped (None on a skip, a failure and a wedge
         /// re-observation); see GuardianRebuildReason and reuse_existing_locked.
         GuardianRebuildReason rebuild_reason{GuardianRebuildReason::None};
+        /// #5718: true iff this call was an Armed skip under VerdictResync::Yes and marked the
+        /// committed generation owed a fresh verdict. False for every other outcome, including
+        /// a Reobserved skip (the in-flight arm seeds pending_initial itself when it commits)
+        /// and an Armed skip over a live generation with emit_compliant_edge == false (when it
+        /// reads compliant a forced pass yields no verdict-bearing entry, so no bit is set and the
+        /// request is never consumed silently; a drift re-emit is withheld too, deliberately: the
+        /// combination is unreachable in production, which always passes true).
+        bool verdict_forced{false};
     };
 
     /// rung 9c PR-5c round 2 (#4221, UP-1 residual): the non-waiting attach_rule()
@@ -1903,9 +1958,13 @@ public:
     /// std::string, specifically so that caller can distinguish a refusal that
     /// preserved rule_id's prior state from one that already tore it down - see
     /// ArmError's own doc comment.
+    ///
+    /// #5718: `resync` is defaulted so every existing caller keeps compiling unchanged; only
+    /// GuardianEngine::reconcile_rule_locked passes Yes, for a push carrying emit_verdicts.
     std::expected<ArmOutcome, ArmError> attach_rule(NonWaiting, std::string rule_id,
                                                      SparkSpec spec, RuleAssertion assertion,
-                                                     bool emit_compliant_edge);
+                                                     bool emit_compliant_edge,
+                                                     VerdictResync resync = VerdictResync::No);
 
     /// rung 9c PR-2 Unit 2 (Astra opine review Blocker 2 / coordinator ruling
     /// 2026-09-12): registry-locked expiry transition, callable directly - nobody is
@@ -2127,9 +2186,16 @@ private:
     /// leave the caller's rollback guard looking at a still-null slot on exactly that
     /// throw path, recreating #3831 one level up. The caller (attach_rule()) alone
     /// owns claim_rollback's scope and commit point.
+    ///
+    /// #5718: with `resync == Yes`, an Armed skip (reuse_existing_locked's committed skip, and
+    /// no other outcome) sets RuleGeneration::force_verdict on the COMMITTED generation, never
+    /// on the freshly built pushed one, which the skip discards, and only when that generation's
+    /// emit_compliant_edge is true (otherwise nothing is marked and verdict_forced is false). The
+    /// pending-initial waker is copied before any mutation and, after registry_mu_ is released,
+    /// invoked only when a rule was marked.
     AttachCoreResult attach_core(const std::string& key, std::string rule_id, SparkSpec spec,
                                  RuleAssertion assertion, bool emit_compliant_edge,
-                                 std::shared_ptr<KeyClaim>& arm_claim);
+                                 VerdictResync resync, std::shared_ptr<KeyClaim>& arm_claim);
 
     /// #4415: the backend's own answer to "is this key's subscription healthy", read by
     /// probe_key_health() with registry_mu_ RELEASED and carried into the locked skip decision.
