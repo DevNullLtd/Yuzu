@@ -84,18 +84,19 @@ FileNames resolve_names(const std::vector<NtfsFileId>& ids, StopFn stop_now, Res
 }
 
 /// The record number of an NTFS file id: its low 48 bits. The high 16 are the sequence number,
-/// which a caller may pass as 0.
+/// which the self-link comparison ignores, so `own_id` may carry 0 there.
 inline constexpr std::uint64_t kNtfsRecordNumberMask = 0x0000FFFFFFFFFFFFULL;
 
 /// Appends to `entry.paths` one path per link of the file `own_id`: the path of the link's parent
 /// directory, from `parent_path_of(parent_id)` (empty when it could not be read), then a separator
 /// unless the parent already ends in one, then the name. A link whose parent has the file's own
-/// record number is the root directory's self link: its path is the parent path alone. That is
-/// keyed on the ids, never on the self link's name ".", so another file given that name does not
-/// read as its parent. A link whose parent path is empty is dropped and sets `entry.truncated`: a
-/// path is never guessed. Before each link after the first it asks stop_now(); once true the
-/// remaining links are dropped and `entry.truncated` is set, so one file with many links cannot
-/// run past the budget. The first link is always resolved, the same rule as resolve_names.
+/// record number is a self link (on a consistent volume only the root directory has one): its path
+/// is the parent path alone, since the parent is the file itself. That is keyed on the ids, never
+/// on the self link's name ".", so another file given that name does not read as its parent. A
+/// link whose parent path is empty is dropped and sets `entry.truncated`: a path is never guessed.
+/// Before each link after the first it asks stop_now(); once true the remaining links are dropped
+/// and `entry.truncated` is set, so one file with many links cannot run past the budget. The first
+/// link is always resolved, the same rule as resolve_names.
 template <typename StopFn, typename ParentFn>
 void append_link_paths(const std::vector<yuzu::shared::ntfs::FileLink>& links,
                        std::uint64_t own_id, StopFn stop_now, ParentFn parent_path_of,

@@ -65,14 +65,20 @@ inline constexpr std::chrono::milliseconds kFileNamesDeadline{5000};
 ///   - the page from FRN 937,825 to 3,832,064 (2,894,239 slots, 6,292 records, 560,360 bytes) ran
 ///     past a 5000 ms deadline twice under load (cut off, so its worst is not known) and took
 ///     1171.7 ms, then 797 to 818 ms, with no deadline;
-///   - a 960,000-slot gap on a just-attached VHDX took 1231.9, 1305.0 and 1385.5 ms cold and about
-///     300 ms warm.
-/// NOT BOUNDED: at the cold VHDX rate, about 1.3 to 1.4 ms per 1,000 slots, 4x the time (ADR-3008
-/// D6) fits this constant up to a gap of about 10 million slots on this device class. The cut-off
-/// C: samples were slower (over 1.7 ms per 1,000 slots), so under load it fits less. A larger gap
-/// or a slower device can end a healthy page TimedOut, which is an incomplete walk and never its
-/// end. One page passes at most mft_valid_bytes / bytes_per_file_record slots (NtfsVolume); a
-/// caller that must cover more passes a longer deadline.
+///   - on a just-attached VHDX, the page from FRN 11,942 to 983,654 (971,712 slots, 11,596
+///     records; 960,000 of its 1,000,000 files had been deleted) took 1231.9, 1305.0 and
+///     1385.5 ms cold and about 300 ms warm.
+/// NOT BOUNDED. By extrapolation, not measurement: at the cold VHDX rate, about 1.3 to 1.4 ms per
+/// 1,000 slots, 4x one page's time (ADR-3008 D6) stays inside this constant only up to a gap of
+/// about 10 million slots on this device class. The cut-off C: samples were slower (over 1.7 ms
+/// per 1,000 slots), so under load it covers less. A larger gap or a slower device can end a
+/// healthy page TimedOut, which is an incomplete walk and never its end. One page passes at most
+/// mft_valid_bytes / bytes_per_file_record slots (NtfsVolume); a caller that must cover more
+/// passes a longer deadline. The deadline is also how long one call can hold its caller's thread:
+/// for its own page, or waiting behind a page already in flight (the slot wait is inside the
+/// deadline). A caller on a shared worker pool, a shutdown path or any other time-bound path
+/// passes a deadline that path can afford, or runs the walk where a hold this long is allowed; it
+/// does not pass this constant by default.
 inline constexpr std::chrono::milliseconds kUsnEnumDeadline{60000};
 
 /// The most ids one read_file_names_by_id call takes. More is refused with win_error 87.

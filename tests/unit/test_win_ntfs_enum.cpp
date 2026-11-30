@@ -626,6 +626,12 @@ namespace {
 constexpr const char* kNotLetteredNtfs = "the temp directory is not on a lettered NTFS volume";
 constexpr const char* kNeedsAdministrator = "the volume device open needs an administrator";
 
+/// The page deadline of the real-API cases. They read the first two pages of the system drive and
+/// the page past its end. On the one measured host none of these crossed a large gap, and a page
+/// from FRN 0 took at most 518.7 ms. kUsnEnumDeadline (60 s) is sized for a walk's worst page;
+/// four calls at it would bound these cases at 240 s, a whole agent shard's timeout.
+constexpr std::chrono::milliseconds kRealPageDeadline{15000};
+
 std::string system_drive() {
     char dir[MAX_PATH] = {};
     REQUIRE(::GetWindowsDirectoryA(dir, MAX_PATH) >= 2);
@@ -747,7 +753,7 @@ TEST_CASE("read_ntfs_volume of the system drive answers with this host's rights"
 
 TEST_CASE("read_usn_enum_page from FRN 0 answers with this host's rights",
           "[bounded_os_call][agent]") {
-    const auto r = win::read_usn_enum_page(system_drive(), 0, win::kUsnEnumDeadline);
+    const auto r = win::read_usn_enum_page(system_drive(), 0, kRealPageDeadline);
     REQUIRE(r.status == BoundedStatus::Completed);
     CHECK((r.win_error == 5 || (!r.records.empty() && r.next_frn > 0 && r.volume_serial != 0)));
     CHECK_FALSE(r.parse_error.has_value());
@@ -758,7 +764,7 @@ TEST_CASE("read_usn_enum_page from FRN 0 answers with this host's rights",
 
 TEST_CASE("read_usn_enum_page resumes from the next_frn of the page before it",
           "[bounded_os_call][agent]") {
-    const auto first = win::read_usn_enum_page(system_drive(), 0, win::kUsnEnumDeadline);
+    const auto first = win::read_usn_enum_page(system_drive(), 0, kRealPageDeadline);
     REQUIRE(first.status == BoundedStatus::Completed);
     if (first.win_error == 5)
         SKIP(kNeedsAdministrator);
@@ -767,7 +773,7 @@ TEST_CASE("read_usn_enum_page resumes from the next_frn of the page before it",
     REQUIRE_FALSE(first.records.empty());
 
     // The start id reaches the request: a page from where the first one stopped moves on.
-    const auto second = win::read_usn_enum_page(system_drive(), first.next_frn, win::kUsnEnumDeadline);
+    const auto second = win::read_usn_enum_page(system_drive(), first.next_frn, kRealPageDeadline);
     REQUIRE(second.status == BoundedStatus::Completed);
     REQUIRE(second.win_error == 0);
     REQUIRE_FALSE(second.parse_error.has_value());
@@ -781,7 +787,7 @@ TEST_CASE("read_usn_enum_page resumes from the next_frn of the page before it",
 
 TEST_CASE("read_usn_enum_page past the last record answers end with no records",
           "[bounded_os_call][agent]") {
-    const auto r = win::read_usn_enum_page(system_drive(), UINT64_MAX, win::kUsnEnumDeadline);
+    const auto r = win::read_usn_enum_page(system_drive(), UINT64_MAX, kRealPageDeadline);
     REQUIRE(r.status == BoundedStatus::Completed);
     if (r.win_error == 5)
         SKIP(kNeedsAdministrator);
