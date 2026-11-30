@@ -682,10 +682,11 @@ than letting them go silent.
   lossy promotion or a restore), the cursor moves down to it
   (`yuzu_exec_outbox_poll_horizon_rewind_total`) and the poll does not go back
   for earlier rows: delivering rows a second time would put older state after
-  newer. That does not rule out repeats once the database history has changed:
-  after a restore into a new database server (#9106), a logical copy of the rows,
-  or polls moving between two histories, rows at or above the cursor can still be
-  delivered, again or late. Not delivered: other server processes' rows below the moved cursor, rows under
+  newer. **This guarantee holds only on the same database server**
+  ([#9106](https://github.com/DevNullLtd/Yuzu/issues/9106)). After a restore into
+  a new database server, a logical copy of the rows, or polls moving between two
+  histories, rows at or above the cursor can still be delivered, again or late.
+  Not delivered: other server processes' rows below the moved cursor, rows under
   reused transaction ids that lie below a cursor xmin has already passed by the
   next pass (the §3 residuals of ADR-2002), and rows the failover itself
   destroyed (their paired state writes are destroyed with them). Recovering the
