@@ -293,7 +293,7 @@ could not reach the test database). Verdicts: Codex BLOCK, Kimi PASS with the cl
 HIGH (impact: a wrong result presented as correct; a rare environmental exposure does not lower it). Findings and dispositions: CDX-P1-01 (the repair
 below a deleted tombstone) FIXED as decision 15(g); CDX-P1-02 (a blank line at the end of a test file) FIXED; K1 (no direct REST route test) REFUTED
 (the route is exercised from `tests/unit/server/test_mcp_tools_hardware.cpp`); K2 (epoch functions verified only on PostgreSQL 18) not a finding
-(`DEVREM-EPOCH-PRIVILEGE`); K3 (removals read errors counted under the device-CI label) is recorded here and in a follow-up issue filed at the push (#4095 covers the prune and reconciler counters, not the read-degrade label). The governance
+(`DEVREM-EPOCH-PRIVILEGE`); K3 (removals read errors counted under the device-CI label) is recorded here and tracked by #7853 (the read-degrade reasons; #4095 covers the prune and reconciler counters, not the read-degrade label). The governance
 re-run of the fix found, and the fix closed: the operator statement used the transaction-start `now()` (now `clock_timestamp()`), the 300 s
 late-commit margin shrank after a repair (now the retryable first-page refusal), stale prose at several sites, no user-manual runbook for the
 operator repair, and a drift between the statement in this record and the unit test (now pinned by `tests/test_removals_repair_statement_pin.py`). A second governance pass over that fix found and closed the review-record table damage, the missing user-manual 503 and audit statements, the stale clamp prose, the horizon wording and the unguarded privilege advice in the runbook.
