@@ -14,8 +14,9 @@
 //    then drop their per-file clones and this process's template databases
 //    while libpq's TLS stack is still alive, and finally drain the deferred
 //    per-test drops (last, so the few shared clones and templates are not
-//    starved of meson's 0.5 s SIGTERM-to-SIGKILL grace on a timeout kill). PgTestTemplate::Registry's static
-//    dtor is only a backstop: its __cxa_atexit slot is claimed when the first
+//    starved of meson's 0.5 s SIGTERM-to-SIGKILL grace on a timeout kill).
+//    PgTestTemplate::Registry's static dtor is only a backstop: its
+//    __cxa_atexit slot is claimed when the first
 //    [pg] fixture runs, so on Catch2-filtered runs OpenSSL's own atexit cleanup
 //    can land AFTER it and the exit-time PQconnectdb fails (see
 //    PgTestTemplate::drop_all_built in test_helpers.hpp). Both the shared pools'
