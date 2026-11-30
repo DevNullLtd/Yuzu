@@ -983,7 +983,10 @@ TEST_CASE("ResultSetStore: per-set member cap is enforced", "[pg][result_set][ca
     for (int i = 0; i <= ResultSetStore::kMaxMembersPerSet; ++i)
         members.push_back("dev-" + std::to_string(i));
 
-    auto rs = store.create_materialized(req("alice", "toobig"), members);
+    auto request = req("alice", "toobig");
+    SECTION("operator list") { request.source_kind = std::string(source_kind::kManualCurate); }
+    SECTION("caller-supplied source label") { request.source_kind = "criteria_run"; }
+    auto rs = store.create_materialized(request, members);
     REQUIRE_FALSE(rs.has_value());
     CHECK(rs.error() == ResultSetError::TooManyMembers);
 }
@@ -1012,11 +1015,14 @@ TEST_CASE("ResultSetStore: only the locked pending row can admit a fill",
                  "CREATE TRIGGER count_insert BEFORE INSERT ON result_set_store.result_set_members "
                  "FOR EACH ROW EXECUTE FUNCTION count_insert()");
         std::expected<void, ResultSetError> lost;
+        // The test thread owns winner. On failure its scope cleanup releases the lock
+        // before joining the waiter. On success COMMIT releases it before join_all().
         yuzu::test::Workers workers([&] { winner.reset(); });
         workers.add([&] { lost = store.materialize(pending->id, {"late"}); });
         REQUIRE(yuzu::test::wait_for_lock_waiter(pool));
         REQUIRE(PgResult{PQexec(winner.get(), "COMMIT")}.ok());
         workers.join_all();
+        winner.reset(); // The worker has finished; the destructor callback is now a no-op.
         REQUIRE_FALSE(lost.has_value());
         CHECK(lost.error() == ResultSetError::NotFound);
         CHECK(query_scalar(db.dsn(), "SELECT is_called FROM attempted_fill") == "f");

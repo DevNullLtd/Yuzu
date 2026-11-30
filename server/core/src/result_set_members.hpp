@@ -13,8 +13,6 @@
 /// tracker (which reads no rows) still says every agent answered: a complete-empty set. The async
 /// producers refuse such a source before they dispatch (`plugin_may_seed_result_set`).
 
-#include <spdlog/spdlog.h>
-
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -22,6 +20,8 @@
 #include <unordered_set>
 #include <utility>
 #include <vector>
+
+#include <spdlog/spdlog.h>
 
 #include "response_store.hpp"
 #include "response_tier_filter.hpp"

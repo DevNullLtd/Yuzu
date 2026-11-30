@@ -494,6 +494,20 @@ TEST_CASE("The async producer counts response rows independently of distinct mat
     }
 }
 
+TEST_CASE("Generic REST create checks the submitted size before store deduplication",
+          "[pg][result_set][member_cap]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    AsyncHarness h(pool);
+    const std::vector<std::string> repeated(ResultSetStore::kMaxMembersPerSet + 1, "dev-1");
+    int status = 0;
+    const auto response = h.post("/api/v1/result-sets",
+                                 nlohmann::json{{"source_kind", "criteria_run"},
+                                                {"device_ids", repeated}}.dump(), status);
+    REQUIRE(status == 400);
+    CHECK(response["error"]["message"] == "RESULT_SET_TOO_MANY_MEMBERS");
+}
+
 TEST_CASE("ResultSetStore caps direct fills of an authorized producer's pending row",
           "[pg][result_set][async][member_cap]") {
     YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
@@ -524,6 +538,7 @@ TEST_CASE("ResultSetStore caps direct fills of an authorized producer's pending 
     }
     SECTION("a failed refusal write returns DbError and the pending row can still fill") {
         ids.emplace_back("one-too-many");
+        // This section has its own template clone; fixture teardown drops the entire database.
         exec_sql(db.dsn(), "ALTER TABLE result_set_store.result_sets ADD CHECK (status <> 'failed')");
         const auto fill = h.store->materialize(id, ids);
         REQUIRE_FALSE(fill.has_value());
