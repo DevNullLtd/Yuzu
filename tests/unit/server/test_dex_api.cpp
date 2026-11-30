@@ -1499,8 +1499,8 @@ TEST_CASE("DexApi: a statement the pool cancels is statement_timeout, and its sl
     REQUIRE(store.is_open());
     store.set_metrics(&metrics);
     {
-        // A DSN or PGOPTIONS carrying its own `options` suppresses the pool's value, and the read
-        // would then never be cancelled: fail here instead of hanging.
+        // A DSN or PGOPTIONS that names its own `statement_timeout` replaces the pool's value, and the
+        // read would then never be cancelled: fail here instead of hanging.
         auto lease = pool.try_acquire_for(std::chrono::seconds(5));
         REQUIRE(lease);
         PgResult sh{PQexec(lease.get(), "SHOW statement_timeout")};

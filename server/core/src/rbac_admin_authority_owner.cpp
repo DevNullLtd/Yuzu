@@ -167,7 +167,7 @@ constexpr std::chrono::milliseconds kLifecycleIdleInTxnTimeout{15000};
 // #4966 installs 2000 ms (`kDefaultLifecycleLockTimeout` in rbac_store.hpp; `RbacStore`'s
 // constructor parameter lets a test shorten it, production never does). `rbac_sql::kWriteTimeout`
 // (4000 ms) bounds only the pool ACQUIRE and the pool's own `lock_timeout` defaults to 10000 ms
-// (and is not injected at all when the DSN or `PGOPTIONS` carries its own), so without this a
+// (an operator who names `lock_timeout` in the DSN or `PGOPTIONS` replaces it), so without this a
 // stuck lock holder could pin a pooled connection for 10 s per lock or unbounded. There is no
 // ordering constraint on the value against `AuthDB::recheck_role_locked` (2000 ms) or
 // `CredentialChangeOwner` (1500 ms): those wait on the `auth.users` row this owner takes after
@@ -472,10 +472,9 @@ RbacAdminAuthorityOwner::unassign_role(const std::string& principal_type,
         // invert it. A lock
         // wait here is bounded, for a user Administrator removal, by the lifecycle
         // `lock_timeout` installed as step 0 (2000 ms), and otherwise by the pool's
-        // `lock_timeout` (10 s by default; the
-        // pool does not inject it when the DSN sets its own `options` or `PGOPTIONS` is
-        // set, and the wait is then bounded only if that setting, or the server or role
-        // default, sets a `lock_timeout`); on timeout the statement errors and this
+        // `lock_timeout` (10 s by default; a
+        // DSN or `PGOPTIONS` that names its own `lock_timeout` replaces it, and the wait is
+        // then bounded only by that setting and the pool's statement timeout); on timeout the statement errors and this
         // transaction rolls back. REST answers 503; the MCP twin answers an
         // internal error with a retry hint.
         const bool removed_a_counted_admin =
