@@ -3547,7 +3547,7 @@ TEST_CASE("route: GET /api/v1/hardware-ci changed_since page is audited like a f
           "[hardware][route][rest][ci_page][changed_since][security]") {
     HwHarness h;
     const std::int64_t t = delta_now() - 100;
-    seed_ci_changed(h, "d-1", t);
+    seed_ci_changed(h, "withheld-dev", t);
     auto ok = h.sink.Get("/api/v1/hardware-ci?changed_since=" + std::to_string(t));
     REQUIRE(ok);
     CHECK(ok->status == 200);
@@ -3560,7 +3560,7 @@ TEST_CASE("route: GET /api/v1/hardware-ci changed_since page is audited like a f
     REQUIRE(bad);
     CHECK(bad->status == 503);
     CHECK(bad->get_header_value("Sec-Audit-Failed") == "true");
-    CHECK_FALSE(contains(bad->body, "d-1")); // withheld, not served
+    CHECK_FALSE(contains(bad->body, "withheld-dev")); // withheld, not served. Not "d-1": a correlation id `req-<hex>-<seq>` can contain it
 }
 
 // Kills: a malformed delta filter read as "no filter" (a silent full read), and a future-dated one

@@ -251,12 +251,15 @@ def _retry_after(headers):
 
 
 class _DropAuthOnCrossHost(urllib.request.HTTPRedirectHandler):
-    """Follow a redirect, but send the registry bearer token only to the host it was issued for."""
+    """Follow a redirect, but send the registry bearer token only to the scheme and host it was issued for."""
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         new = super().redirect_request(req, fp, code, msg, headers, newurl)
-        if new is not None and urllib.parse.urlsplit(newurl).netloc != urllib.parse.urlsplit(req.full_url).netloc:
-            new.remove_header("Authorization")
+        if new is not None:
+            a, b = urllib.parse.urlsplit(newurl), urllib.parse.urlsplit(req.full_url)
+            if (a.scheme, a.netloc) != (b.scheme, b.netloc):
+                new.remove_header("Authorization")
+                print("registry redirect to another scheme or host: bearer token not forwarded", file=sys.stderr)
         return new
 
 

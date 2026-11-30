@@ -1088,8 +1088,8 @@ TEST_CASE("CaStore: a publish queued on the lock includes revocations committed 
     CHECK(serials_in_crl == std::vector<std::string>{"AAAA", "BBBB"});
 }
 
-// sec-1: the lock wait must stay bounded even when the pool sets no lock_timeout of its own (a
-// DSN carrying `options=`, or PGOPTIONS). Here the pool-level bounds are disabled outright, so
+// sec-1: the lock wait must stay bounded even when the pool sets no lock_timeout of its own (the
+// pool built with its timeouts at 0, or an operator naming `lock_timeout=0` in `options=` or PGOPTIONS). Here the pool-level bounds are disabled outright, so
 // only the transaction-scoped set_config can end the wait.
 TEST_CASE("CaStore: a publish that cannot get the CRL lock times out without a pool-level bound",
           "[ca_store][pg][crl][ha][negative]") {

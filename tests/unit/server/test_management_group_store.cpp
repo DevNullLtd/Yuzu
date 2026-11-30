@@ -20,6 +20,7 @@
 #include "management_group_store.hpp"
 
 #include "mgmt_group_error.hpp"
+#include "mgmt_group_limits.hpp"
 
 #include "pg/pg_pool.hpp"
 #include "pg/pg_raii.hpp"
@@ -331,9 +332,62 @@ TEST_CASE("ManagementGroupStore: static membership", "[pg][management_group][mem
     REQUIRE(groups->size() == 1);
     CHECK((*groups)[0] == *group_id);
 
-    store.remove_member(*group_id, "agent-001");
+    // An absent member is a success that removed nothing; the held one is then removed.
+    auto absent = store.remove_member(*group_id, "agent-absent");
+    REQUIRE(absent.has_value());
+    CHECK_FALSE(*absent);
+    auto removed = store.remove_member(*group_id, "agent-001");
+    REQUIRE(removed.has_value());
+    CHECK(*removed);
     auto members2 = store.get_members(*group_id);
-    CHECK(members2.size() == 1);
+    REQUIRE(members2.size() == 1);
+    CHECK(members2[0].agent_id == "agent-002"); // the held one went, not the other
+}
+
+// remove_member deletes static rows only. Registration adds an agent to the root group with
+// add_member, which writes a STATIC row, so that row is removable; only a dynamic group's rows
+// (the Service: snapshot is the one production writer) are never touched by this call.
+TEST_CASE("ManagementGroupStore: remove_member removes static rows, including the root group's, "
+          "and never a dynamic row (#6969)",
+          "[pg][management_group][members][6969]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mgmt_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    ManagementGroupStore store{pool};
+
+    {
+        ManagementGroup root;
+        root.id = ManagementGroupStore::kRootGroupId;
+        root.name = "All Devices";
+        root.membership_type = "dynamic";
+        root.scope_expression = "*";
+        root.created_by = "system";
+        REQUIRE(store.create_group(root).has_value());
+    }
+    ManagementGroup d;
+    d.name = "Dynamic group";
+    d.membership_type = "dynamic";
+    const auto dyn = store.create_group(d);
+    REQUIRE(dyn.has_value());
+    store.refresh_dynamic_membership(*dyn, {"agent-dyn"});
+    REQUIRE(store.get_members(*dyn).size() == 1);
+
+    // A dynamic row: a success that removed nothing, and the row stays.
+    auto dynamic_row = store.remove_member(*dyn, "agent-dyn");
+    REQUIRE(dynamic_row.has_value());
+    CHECK_FALSE(*dynamic_row);
+    CHECK(store.get_members(*dyn).size() == 1);
+
+    // An absent group is a success that removed nothing, not an error.
+    auto no_group = store.remove_member("deadbeefdead", "agent-dyn");
+    REQUIRE(no_group.has_value());
+    CHECK_FALSE(*no_group);
+
+    // The root group's enrolment row is static, so it is removed.
+    REQUIRE(store.add_member(ManagementGroupStore::kRootGroupId, "agent-root").has_value());
+    auto root_row = store.remove_member(ManagementGroupStore::kRootGroupId, "agent-root");
+    REQUIRE(root_row.has_value());
+    CHECK(*root_row);
+    CHECK(store.get_members(ManagementGroupStore::kRootGroupId).empty());
 }
 
 // Decommission memberships: the returning-id question, in two phases. Register's only membership
@@ -615,7 +669,15 @@ TEST_CASE("ManagementGroupStore: group role assignments", "[pg][management_group
     CHECK(roles[0].principal_id == "alice");
     CHECK(roles[0].role_name == "Operator");
 
-    store.unassign_role(*group_id, "user", "alice", "Operator");
+    // A grant that is not held is a success that removed nothing; the held one is untouched.
+    auto none = store.unassign_role(*group_id, "user", "nobody", "Operator");
+    REQUIRE(none.has_value());
+    CHECK_FALSE(*none);
+    CHECK(store.get_group_roles(*group_id).size() == 1);
+
+    auto removed = store.unassign_role(*group_id, "user", "alice", "Operator");
+    REQUIRE(removed.has_value());
+    CHECK(*removed);
     auto roles2 = store.get_group_roles(*group_id);
     CHECK(roles2.empty());
 }
@@ -639,6 +701,68 @@ TEST_CASE("ManagementGroupStore: engine principals cannot hold scoped role assig
     a.role_name = "Viewer";
     auto r = store.assign_role(a);
     REQUIRE(!r.has_value());
+}
+
+TEST_CASE("ManagementGroupStore: assign_role bounds the three key fields (#6969)",
+          "[pg][management_group][roles][6969]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mgmt_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    ManagementGroupStore store{pool};
+
+    ManagementGroup g;
+    g.name = "CapGroup";
+    g.membership_type = "static";
+    auto group_id = store.create_group(g);
+    REQUIRE(group_id.has_value());
+
+    // The access review freezes and attests a group role row by exactly these three fields and
+    // refuses one over 1024 bytes, so the write refuses it first: a delegated writer cannot make
+    // every campaign open fail.
+    STATIC_REQUIRE(yuzu::server::kMgmtGroupPrincipalIdMaxBytes == 1024);
+    const std::string at_cap(yuzu::server::kMgmtGroupPrincipalIdMaxBytes, 'x');
+    const std::string over(yuzu::server::kMgmtGroupPrincipalIdMaxBytes + 1, 'x');
+    const auto make = [&](std::string type, std::string id, std::string role) {
+        GroupRoleAssignment a;
+        a.group_id = *group_id;
+        a.principal_type = std::move(type);
+        a.principal_id = std::move(id);
+        a.role_name = std::move(role);
+        return a;
+    };
+    const std::string text(yuzu::server::kMgmtGroupRoleFieldsInvalidText);
+    for (const auto& bad : {make("user", over, "Operator"), make("user", "", "Operator"),
+                            make("user", "alice", over), make("user", "alice", ""),
+                            make("", "alice", "Operator"), make(over, "alice", "Operator"),
+                            // Unclean text: the stored value is sanitised (an invalid byte or a NUL
+                            // becomes 3 bytes), so the cap holds only if the store refuses it.
+                            make("user", std::string("al\xFF" "ice"), "Operator"),
+                            make("user", std::string("al\0ice", 6), "Operator"),
+                            make("user", "al\x01" "ice", "Operator"),
+                            // The bad byte in the other two fields, DEL, a truncated and an
+                            // overlong UTF-8 sequence.
+                            make("user\xFF", "alice", "Operator"),
+                            make("user", "alice", "Operator\x01"),
+                            make("user", "al\x7F" "ice", "Operator"),
+                            make("user", "al\xC3", "Operator"),
+                            make("user", "al\xC0\x80" "ice", "Operator"),
+                            // The same three (DEL, truncated, overlong) in principal_type and
+                            // role_name, so dropping the clean-text check on one field is caught.
+                            make("user\x7F", "alice", "Operator"),
+                            make("user\xC3", "alice", "Operator"),
+                            make("user\xC0\x80", "alice", "Operator"),
+                            make("user", "alice", "Operator\x7F"),
+                            make("user", "alice", "Operator\xC3"),
+                            make("user", "alice", "Operator\xC0\x80")}) {
+        auto r = store.assign_role(bad);
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error() == text); // a fixed text, never an echo of the value
+        CHECK_FALSE(yuzu::server::mgmt_group_error_is_store_fault(r.error())); // a 400, not a 503
+    }
+    CHECK(store.get_group_roles(*group_id).empty()); // nothing was written
+    // The cap itself is accepted, in both the principal and the role name.
+    CHECK(store.assign_role(make("user", at_cap, "Operator")).has_value());
+    CHECK(store.assign_role(make("user", "bob", at_cap)).has_value());
+    CHECK(store.get_group_roles(*group_id).size() == 2);
 }
 
 // PR-1a: the store refuses a group-scoped ITServiceOwner grant. EXACT byte match (no case
@@ -697,25 +821,26 @@ TEST_CASE("ManagementGroupStore: assign_role refuses a group-scoped ITServiceOwn
     }
 
     SECTION("variants of the name are ordinary custom roles (exact byte match)") {
-        const std::string nul_form("ITServiceOwner\0", 15);
-        REQUIRE(nul_form.size() == 15);
-        const std::vector<std::string> variants = {"itserviceowner", "ITServiceOwner ", nul_form};
+        const std::vector<std::string> variants = {"itserviceowner", "ITServiceOwner "};
         for (const auto& v : variants) {
             INFO("variant size " << v.size());
             REQUIRE(store.assign_role(make("user", "bob", v)).has_value());
         }
         auto roles = store.get_group_roles(*group_id);
-        REQUIRE(roles.size() == 3);
+        REQUIRE(roles.size() == 2);
         std::vector<std::string> stored;
         for (const auto& r : roles)
             stored.push_back(r.role_name);
         CHECK(std::find(stored.begin(), stored.end(), "itserviceowner") != stored.end());
         CHECK(std::find(stored.begin(), stored.end(), "ITServiceOwner ") != stored.end());
-        // sanitize_pg_text substitutes the NUL with U+FFFD (never deletes), so the stored name
-        // is a different string from the refused one.
-        CHECK(std::find(stored.begin(), stored.end(), std::string("ITServiceOwner\xEF\xBF\xBD")) !=
-              stored.end());
         CHECK(std::find(stored.begin(), stored.end(), "ITServiceOwner") == stored.end());
+        // A NUL form is refused outright (the key-field bound requires clean text, so it is never
+        // sanitised into a stored U+FFFD variant) and nothing more is stored.
+        const std::string nul_form("ITServiceOwner\0", 15);
+        auto r = store.assign_role(make("user", "bob", nul_form));
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error() == std::string(yuzu::server::kMgmtGroupRoleFieldsInvalidText));
+        CHECK(store.get_group_roles(*group_id).size() == 2);
     }
 
     SECTION("an already-stored row is still read and still removable") {
@@ -728,6 +853,7 @@ TEST_CASE("ManagementGroupStore: assign_role refuses a group-scoped ITServiceOwn
         CHECK_FALSE(store.assign_role(planted).has_value());
         auto d = store.unassign_role(*group_id, "user", "carol", "ITServiceOwner");
         REQUIRE(d.has_value());
+        CHECK(*d);
         CHECK(store.get_group_roles(*group_id).empty());
     }
 }
