@@ -2079,7 +2079,8 @@ public:
         // Seeded so the first refusal reads as an increase from 0.
         metrics_.describe("yuzu_hardware_ci_read_busy_total",
                           "Bulk device-CI reads (GET /api/v1/hardware-ci and MCP "
-                          "list_hardware_ci_records) refused with a retryable 503 because every "
+                          "list_hardware_ci_records) and device removals reads (GET "
+                          "/api/v1/inventory/removals and MCP list_device_removals) refused with a retryable 503 because every "
                           "read slot on this replica was taken, by surface (rest/mcp)",
                           "counter");
         for (const char* surface : {"rest", "mcp"})
@@ -20317,6 +20318,40 @@ private:
                                       "continuing");
                     }
                 }
+                // Device removal feed retention (90 days), beside the SAM-14 prune above and on the same
+                // hourly cadence. Its own tick constant, so each prune's lexical gate sees exactly one
+                // use of its tick condition. Same drain: a pass that hit the cap re-arms immediately
+                // (bounded to 12 passes), any other result stops the drain until the next hour.
+                // ReplicaSafe, no leader_gate call: the guard's advisory lock lets one replica win a
+                // tick.
+                constexpr int kDeviceRemovalPruneEveryNTicks = 60; // ~1h at 60s/tick
+                if (device_inventory_store_ && device_inventory_store_->is_open() &&
+                    !stop_requested_.load(std::memory_order_acquire) &&
+                    tick % kDeviceRemovalPruneEveryNTicks == 1) {
+                    try {
+                        YUZU_ASSERT_BACKGROUND_JOB(
+                            "device_inventory_store.run_retention_prune_removals");
+                        for (int drain = 0;
+                             drain < 12 && !stop_requested_.load(std::memory_order_acquire);
+                             ++drain) {
+                            const int pruned =
+                                device_inventory_store_->run_retention_prune_removals();
+                            if (pruned < 0)
+                                spdlog::warn("device removal feed prune did not run (store not "
+                                             "open, or the pass failed with nothing deleted "
+                                             "or raised, or no connection/transaction); "
+                                             "retrying next hour");
+                            if (pruned != DeviceInventoryStore::kRemovalsPruneCapPerPass)
+                                break;
+                        }
+                    } catch (const std::exception& e) {
+                        spdlog::error("device removal feed prune threw ({}); thread continuing",
+                                      e.what());
+                    } catch (...) {
+                        spdlog::error("device removal feed prune threw unknown exception; "
+                                      "continuing");
+                    }
+                }
                 // #5678 / #1545 UP-4: hourly clock-guarded prune of endpoint_state rows
                 // unseen for roster window + margin. Hosted on THIS thread, not
                 // health_recompute_thread_: the health tick's serial budget is shared
@@ -22411,6 +22446,32 @@ private:
                 return std::nullopt;
             return device_inventory_store_->device_ci_watermark();
         };
+        // The device removals feed behind GET /api/v1/inventory/removals and the MCP list_device_removals
+        // twin: ONE closure per provider for both. An unwired store reads as a degrade (nullopt),
+        // never an empty page or a guessed value. No collation gate: the read never orders by agent_id.
+        auto dev_removals_reader =
+            [this](const DeviceRemovalQuery& q) -> std::optional<std::vector<DeviceRemovalRow>> {
+            if (!device_inventory_store_)
+                return std::nullopt;
+            return device_inventory_store_->list_device_removals(q);
+        };
+        auto dev_removals_complete_since_fn = [this]() -> std::optional<std::int64_t> {
+            if (!device_inventory_store_)
+                return std::nullopt;
+            return device_inventory_store_->removals_complete_since();
+        };
+        auto dev_removals_watermark_fn = [this]() -> std::optional<std::int64_t> {
+            if (!device_inventory_store_)
+                return std::nullopt;
+            return device_inventory_store_->removals_watermark();
+        };
+        // The database epoch (restore / failover detector): read on every removals request, by REST and
+        // MCP through this ONE closure. An unwired store reads as a degrade, never a guessed token.
+        auto dev_removals_epoch_fn = [this]() -> std::optional<std::string> {
+            if (!device_inventory_store_)
+                return std::nullopt;
+            return device_inventory_store_->database_epoch();
+        };
         // Counts a bulk read refused as busy. The label is chosen here from the closed Surface
         // enum, never from request text.
         auto hw_ci_read_busy_fn = [this](hardware_ci_page::Surface surface) {
@@ -22694,6 +22755,10 @@ private:
                              .ci_read_slots = hardware_ci_read_slots_.get(),
                              .ci_read_busy_fn = hw_ci_read_busy_fn,
                              .ci_watermark_fn = hw_ci_watermark_fn,
+                             .removals_reader = dev_removals_reader,
+                             .removals_complete_since_fn = dev_removals_complete_since_fn,
+                             .removals_watermark_fn = dev_removals_watermark_fn,
+                             .removals_epoch_fn = dev_removals_epoch_fn,
                              // Actions lens (generic action runner): the connected
                              // agent's advertised plugins/actions, copied into the
                              // gRPC-free HwPluginActions shape.
@@ -25714,6 +25779,10 @@ private:
             tool_deps.ci_read_slots = hardware_ci_read_slots_.get();
             tool_deps.ci_read_busy_fn = hw_ci_read_busy_fn;
             tool_deps.ci_watermark_fn = hw_ci_watermark_fn;
+            tool_deps.removals_reader = dev_removals_reader;
+            tool_deps.removals_complete_since_fn = dev_removals_complete_since_fn;
+            tool_deps.removals_watermark_fn = dev_removals_watermark_fn;
+            tool_deps.removals_epoch_fn = dev_removals_epoch_fn;
             tool_deps.dex_score_fn = hw_dex_score_fn;
             tool_deps.quarantine_list_fn = hw_quarantine_list_fn;
             // #7624: records an operator ended by force whose device still owes a release, for

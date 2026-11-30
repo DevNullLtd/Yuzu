@@ -7,10 +7,11 @@
 /// however many of its writes failed), firewalled throws, staging attempts that failed (an
 /// allocation failure, counted once per attempt; the rule keeps its baseline and retries
 /// staging at its next evaluations) or displaced a capture (a retarget over a
-/// still-unpersisted capture) and a capture staged with no store. A stop-time loss that is
-/// not a failed write (the flush ran out of wall budget, or was skipped because it started
-/// late AND the stop had shown a slow store) is logged, not counted. A capture that
-/// could not be staged again at stop is counted (per failed attempt) AND logged, but the
+/// still-unpersisted capture) and a capture staged with no store. Every stop() call runs a
+/// flush (#5641). A stop-time shortfall that is not a failed write (a flush ran out of wall
+/// budget, which a later call may make up, or was skipped because it started late AND there
+/// was evidence of a slow store) is logged, not counted. A capture that could not be staged
+/// again at a stop() call is counted (per failed attempt) AND logged (that line once), but the
 /// count dies with the exiting process, so the log line is the evidence. A stop cut off by
 /// the shutdown watchdog leaves not even a log line (exit code 4).
 ///

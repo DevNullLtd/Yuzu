@@ -93,8 +93,8 @@ constexpr std::chrono::milliseconds kWriteTimeout{4000};
 
 // Row-lock wait bound for the two write transactions that queue on a campaign or grant row
 // (record_attestation, close_campaign). Set per transaction with SET LOCAL so the bound does not
-// depend on the DSN: PgPool injects its own lock_timeout only when neither `options=` nor
-// PGOPTIONS is set, and a waiter holds a pooled lease for the whole wait. A waiter that hits it
+// depend on the DSN: an operator can name `lock_timeout` themselves in `options=` or
+// PGOPTIONS and so replace the pool's, and a waiter holds a pooled lease for the whole wait. A waiter that hits it
 // fails with SQLSTATE 55P03 and takes the same retryable path as any other write fault. The bound
 // applies to EACH row-lock wait: an attest can wait on its grant row and then on the campaign row,
 // so up to about 6 s of lock waits on the leased connection (a close has one wait, 3 s). The

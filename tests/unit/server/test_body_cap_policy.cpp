@@ -199,6 +199,10 @@ constexpr ExpectedResolution kExpected[] = {
     // `ci` stays under the `hardware` row through the per-id route.
     {"GET",    "/api/v1/hardware-ci",                     4u * 1024 * 1024,   false, "default"},
     {"GET",    "/api/v1/hardware/ci",                     4u * 1024,          true,  "hardware"},
+    // The device removals feed (`GET /api/v1/inventory/removals`, hardware_routes.cpp) is a bodyless
+    // GET under no named `inventory` row (only `/api/v1/inventory/software/...` prefixes exist), so
+    // it resolves to the catch-all, the reviewed decision for a bodyless GET, like the bulk CI read.
+    {"GET",    "/api/v1/inventory/removals",              4u * 1024 * 1024,   false, "default"},
     {"POST",   "/api/v1/hardware/agent-1/sync",           4u * 1024,          true,  "hardware"},
     {"POST",   "/api/v1/hardware/sync",                   4u * 1024,          true,  "hardware"},
     // body_cap_policy.hpp rbac_role_assignment row — A2 global human role
