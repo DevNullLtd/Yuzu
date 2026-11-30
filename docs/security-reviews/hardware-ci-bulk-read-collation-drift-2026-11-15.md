@@ -308,6 +308,17 @@ write-side behaviour) for release.
   acceptance is revisited then. The owner set no end date.
 - No GitHub comment was made. The pull request description is expected to repeat this record.
 
+## Removals read (PR 2)
+
+The device removals feed (`GET /api/v1/inventory/removals`, MCP `list_device_removals`; record
+`docs/security-reviews/device-removals-feed-2026-11.md`) is deliberately NOT behind the collation gate. It never orders,
+compares or looks up by `agent_id`: it pages by the integer identity `seq` and filters by the integer `removed_at`, so a
+collation change cannot make it skip or duplicate a row. The frozen items of this record (the byte-wise keyset SQL, the
+v4 index, the `h1` cursor and the other gated reads) are untouched. The write side follows the existing pause: while the
+gate reads Mismatch the device store's `delete_agent` is not attempted, so the write pause also pauses the tombstone
+(no tombstone is recorded for a decommission that did not reach the device store; see the record's
+`DEVREM-PARTIAL-CASCADE`).
+
 ## Appendix: reproduction
 
 Image `postgres:18.4-bookworm` (libc locale `en_US.utf8` is built into it), a superuser connection, a

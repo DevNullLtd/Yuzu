@@ -57,6 +57,7 @@ inline constexpr std::uint64_t kStampThrewLogEvery = 100;
 struct Config;
 class RbacStore;
 class AccessReviewStore;
+class AccessReviewGrantOwner; // #6969, borrowed (access-review grant population)
 class DirectorySync;
 class ScimStore;
 
@@ -237,6 +238,14 @@ public:
     /// ctor param to keep the stacked-PR wiring in server.cpp low-risk.
     void set_engine_principal_store(EnginePrincipalStore* store) {
         engine_principal_store_ = store;
+    }
+
+    /// #6969 - the cross-store grant owner the Access Reviews grants fragment reads the grant
+    /// population through (fleet-wide AND management-group role grants, one statement).
+    /// Borrowed; must outlive this object. Unset (nullptr) = the fragment renders its
+    /// "data unavailable" row, never a fleet-grants-only table.
+    void set_access_review_grant_owner(const AccessReviewGrantOwner* owner) {
+        access_review_grant_owner_ = owner;
     }
 
     /// Inject the RBAC store (nullable — same deferred-wiring pattern as
@@ -459,7 +468,19 @@ private:
     /// `httplib::Response`, mirroring `dex_routes.cpp`'s `can_execute`
     /// pattern — never gates the whole route on Attest, since a read-only
     /// auditor must still see the table). `req` is needed for that probe.
-    std::string render_access_review_fragment(const httplib::Request& req);
+    ///
+    /// `audit`, when non-null, receives what the read owes the audit trail, set ONLY for a read
+    /// that succeeded (a refused or failed read writes no row, as on the Access page and the REST
+    /// export); the route writes the rows.
+    struct AccessReviewReadAudit {
+        /// The `detail` of the `access_review.exported` row for the grants table; empty = none owed.
+        std::string exported_detail;
+        /// The campaign whose evidentiary state the response carries (a validated id); empty =
+        /// none was served, so no `access_review.get` row is owed.
+        std::string served_campaign_id;
+    };
+    std::string render_access_review_fragment(const httplib::Request& req,
+                                              AccessReviewReadAudit* audit);
 
     /// Render one review campaign's evidentiary state (metadata + frozen
     /// attestation rows) as a sub-fragment — used both for the initial
@@ -469,8 +490,10 @@ private:
     /// buttons and the Close-campaign button are additionally probed against
     /// `AccessReview:Attest` inside this function, same pattern as the top-level
     /// fragment above. Empty `campaign_id` renders an empty container.
+    /// `audit`, when non-null, receives `served_campaign_id` once the campaign was read.
     std::string render_access_review_campaign_fragment(const httplib::Request& req,
-                                                        const std::string& campaign_id);
+                                                        const std::string& campaign_id,
+                                                        AccessReviewReadAudit* audit = nullptr);
 
     // -- Dependency pointers (stored by register_routes) -----------------------
 
@@ -524,6 +547,7 @@ private:
     // Nullable — see set_engine_principal_store(). Non-owning; lifetime is
     // server.cpp's, which outlives this object.
     EnginePrincipalStore* engine_principal_store_{nullptr};
+    const AccessReviewGrantOwner* access_review_grant_owner_{nullptr}; // #6969, borrowed
     // Nullable — see set_rbac_store() / set_access_review_store() /
     // set_access_review_directory_sync(). Non-owning; lifetime is
     // server.cpp's, which outlives this object.

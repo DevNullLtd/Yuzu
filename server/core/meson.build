@@ -815,6 +815,7 @@ yuzu_server_core_lib = static_library(
     'src/management_group_store.cpp',
     'src/api_token_store.cpp',
     'src/engine_principal_store.cpp',
+    'src/access_review_grant_owner.cpp',
     'src/access_review_model.cpp',
     'src/access_review_store.cpp',
     'src/session_store.cpp',
@@ -885,6 +886,7 @@ yuzu_server_core_lib = static_library(
     'src/hardware_list_model.cpp',
     'src/hardware_section_integrity.cpp', # #7159: section-integrity counter + sampled WARN (the pure model stays metrics-free)
     'src/hardware_ci_page_model.cpp', # bulk device-CI keyset page (GET /api/v1/hardware-ci + MCP twin)
+    'src/device_removals_page_model.cpp', # device removals keyset page (GET /api/v1/inventory/removals + MCP twin)
     'src/device_containment_render.cpp',
     'src/device_estate_render.cpp',
     'src/software_catalog_rollup.cpp',
