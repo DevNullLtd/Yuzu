@@ -37,10 +37,12 @@
  */
 
 #include "access_review_attest_gate.hpp"
+#include "access_review_grant_owner.hpp"
 #include "access_review_model.hpp"
 #include "access_review_store.hpp"
 #include "access_reviews_routes.hpp"
 #include "engine_principal_store.hpp"
+#include "management_group_store.hpp"
 #include "mcp_jsonrpc.hpp"
 #include "mcp_server.hpp"
 #include "openapi_spec_access.hpp"
@@ -73,6 +75,7 @@
 #include <vector>
 
 #include "test_auth_db_pg_helper.hpp"
+#include "test_mgmt_group_pg_helper.hpp"
 #include "../test_log_capture.hpp"
 
 using namespace yuzu::server;
@@ -101,6 +104,13 @@ void setup_access_review_rest_pg_template(const std::string& dsn) {
     RbacStore rbac{pool};
     if (!rbac.is_open())
         throw std::runtime_error("access_review rest template: rbac store failed to migrate");
+    // #6969: the grant owner reads management_group_store.management_group_roles beside
+    // rbac_store.principal_roles in one statement, so both schemas live in this one database
+    // (the production shape: one pool).
+    yuzu::server::ManagementGroupStore groups{pool};
+    if (!groups.is_open())
+        throw std::runtime_error("access_review rest template: management group store failed to "
+                                 "migrate");
 }
 
 yuzu::test::PgTestTemplate access_review_rest_tpl{"accrevresttx",
@@ -168,6 +178,9 @@ void acc_rev_reset() {
         "access_review_store.access_review_attestation, "
         "access_review_store.access_review_attestation_history, "
         "rbac_store.principal_roles, rbac_store.group_members, rbac_store.groups, "
+        "management_group_store.management_group_roles, "
+        "management_group_store.management_group_members, "
+        "management_group_store.management_groups, "
         "rbac_store.role_permissions, rbac_store.roles RESTART IDENTITY CASCADE",
         std::vector<std::string>{});
     INFO("[acc_rev_reset] " << PQresultErrorMessage(trunc.get()));
@@ -200,6 +213,13 @@ struct AccessReviewHarness {
     std::unique_ptr<RbacStore> rbac;
     std::unique_ptr<EnginePrincipalStore> eps;
     std::unique_ptr<AccessReviewStore> access_review_store;
+    /// #6969: the management-group store (tests assign group roles through it) and the grant
+    /// owner both transports read the population through. Same pool as the three stores above.
+    std::unique_ptr<yuzu::server::ManagementGroupStore> groups;
+    std::unique_ptr<yuzu::server::AccessReviewGrantOwner> grants;
+    /// false = register NO grant owner on either transport (the unwired-owner 503 path, B14).
+    /// Read at construction.
+    bool grants_wired{true};
 
     std::string session_user{"admin"};
     auth::Role session_role{auth::Role::admin};
@@ -249,7 +269,9 @@ struct AccessReviewHarness {
     /// of the file-wide shared one, and skips the shared reset. Needed where a test DROPs a table:
     /// the shared clone's TRUNCATE reset cannot repair a dropped table.
     explicit AccessReviewHarness(bool auth_db_available = true, bool store_available = true,
-                                 yuzu::server::pg::PgPool* own_pool = nullptr) {
+                                 yuzu::server::pg::PgPool* own_pool = nullptr,
+                                 bool wire_grant_owner = true) {
+        grants_wired = wire_grant_owner;
         // Redundant with AuthDbPgShared's own SKIP above (both gate on the
         // same env var) — kept as a defence-in-depth guard directly on this
         // fixture's own PG dependencies (RbacStore + EnginePrincipalStore +
@@ -277,6 +299,11 @@ struct AccessReviewHarness {
         access_review_store = std::make_unique<AccessReviewStore>(*pool);
         REQUIRE(access_review_store->is_open());
         AccessReviewStore* ars_ptr = store_available ? access_review_store.get() : nullptr;
+        groups = std::make_unique<yuzu::server::ManagementGroupStore>(*pool);
+        REQUIRE(groups->is_open());
+        grants = std::make_unique<yuzu::server::AccessReviewGrantOwner>(*pool, &metrics);
+        const yuzu::server::AccessReviewGrantOwner* grants_ptr =
+            grants_wired ? grants.get() : nullptr;
 
         AuthDB* auth_db_ptr = auth_db_available ? auth_db.get() : nullptr;
 
@@ -315,6 +342,7 @@ struct AccessReviewHarness {
         // per the setter's own doc comment (captures the pointer's value at
         // registration time).
         api.set_engine_principal_store(eps.get());
+        api.set_access_review_grant_owner(grants_ptr); // #6969, before register_routes (captured)
 
         api.register_routes(sink, rest_auth_fn, rest_perm_fn, rest_audit_fn,
                             /*rbac_store=*/rbac.get(),
@@ -394,6 +422,7 @@ struct AccessReviewHarness {
         // MEMBER), not the `engine_principal_store` build_handler parameter
         // (that one backs the PR 4.2 assign/unassign/list_engine_roles tools).
         mcp.set_engine_principal_store(eps.get());
+        mcp.set_access_review_grant_owner(grants_ptr); // #6969
 
         mcp_handler = mcp.build_handler(
             std::move(mcp_auth_fn), std::move(mcp_perm_fn), std::move(mcp_audit_fn),
@@ -3531,6 +3560,12 @@ TEST_CASE(
           keys_of(bob["history"][0]));
     CHECK(att_schema["properties"]["history"]["items"]["$ref"] ==
           "#/components/schemas/AccessReviewAttestationHistoryEntry");
+    // The served previous_decision enum is the three live values, with no empty member, and the
+    // campaign's rbac_enforcement enum likewise (a fresh database never stores either empty).
+    const auto three = nlohmann::json::array({"pending", "attested", "flagged_revoke"});
+    CHECK(hist_schema["properties"]["previous_decision"]["enum"] == three);
+    CHECK(schemas["AccessReviewCampaign"]["properties"]["rbac_enforcement"]["enum"] ==
+          nlohmann::json::array({"enabled", "disabled", "degraded"}));
     // The OpenAPI prose states the preview length from the constant, so a change to one that
     // leaves the other behind fails.
     const std::string preview_chars =
@@ -4265,11 +4300,12 @@ TEST_CASE("attest scope request: a missing or contradictory scope is refused on 
     CHECK(row.history.empty());
     CHECK(h.audit_log.empty());
 
-    // Every message says what to do (a stale page is reloaded, an API caller sends scope) and
-    // none promises the caller can read the campaign.
+    // Every message says what to do (send the scope as listed on the grant's row), names no page
+    // or earlier state, and none promises the caller can read the campaign.
     for (const auto& msg : {invalid, fleet_id, group_id}) {
-        CHECK(msg.find("reload the page so it sends the scope") != std::string::npos);
-        CHECK(msg.find("API callers must send scope") != std::string::npos);
+        CHECK(msg.find("as listed on the grant's row in the campaign") != std::string::npos);
+        CHECK(msg.find("reload") == std::string::npos);
+        CHECK(msg.find("before this field existed") == std::string::npos);
         CHECK(msg.find("read access") == std::string::npos);
     }
 }
@@ -4548,4 +4584,471 @@ TEST_CASE("campaign get: every attestation row carries scope, scope_group_id and
     const auto& body_req = body_schema["required"];
     CHECK(std::find(body_req.begin(), body_req.end(), "scope") != body_req.end());
     CHECK(body_schema["properties"]["scope_group_id"]["maxLength"] == 256);
+}
+
+// ── #6969 PR-B: management-group role grants in the export and the campaigns ─────────────────
+
+namespace {
+
+/// A group with a caller-chosen id and name on the harness's pool.
+std::string pb_group(AccessReviewHarness& h, const std::string& id, const std::string& name) {
+    yuzu::server::ManagementGroup g;
+    g.id = id;
+    g.name = name;
+    g.created_by = "test";
+    auto r = h.groups->create_group(g);
+    REQUIRE(r.has_value());
+    return *r;
+}
+
+/// Every export row of one principal, from the REST JSON export.
+std::vector<nlohmann::json> rest_rows_of(AccessReviewHarness& h, const std::string& principal) {
+    auto res = h.sink.Get("/api/v1/access-reviews/export");
+    REQUIRE(res);
+    REQUIRE(res->status == 200);
+    std::vector<nlohmann::json> out;
+    for (auto& row : nlohmann::json::parse(res->body)["data"])
+        if (row["principal_id"] == principal)
+            out.push_back(row);
+    return out;
+}
+
+std::vector<nlohmann::json> mcp_rows_of(AccessReviewHarness& h, const std::string& principal) {
+    auto res = h.mcp_call_tool("export_access_review", nlohmann::json::object());
+    REQUIRE(res);
+    auto body = nlohmann::json::parse(res->body);
+    std::vector<nlohmann::json> out;
+    for (auto& row : body["result"]["structuredContent"]["rows"])
+        if (row["principal_id"] == principal)
+            out.push_back(row);
+    return out;
+}
+
+const AuditRecord* last_audit(const AccessReviewHarness& h, const std::string& action) {
+    const AuditRecord* found = nullptr;
+    for (const auto& a : h.audit_log)
+        if (a.action == action && a.result == "success")
+            found = &a;
+    return found;
+}
+
+} // namespace
+
+// B10: a group grant reaches an attestable campaign row, REST and MCP agree on the scope fields,
+// `grant_count` counts it, and the subject of a group row is refused on that row.
+TEST_CASE("PR-B: a management-group grant flows to the export, the campaign and an attestation on "
+          "both transports (#6969 B10)",
+          "[pg][access_review][rest][6969]") {
+    AccessReviewHarness h;
+    REQUIRE(h.rbac->create_role({.name = "GrpRole", .description = "d"}).has_value());
+    REQUIRE(h.auth_db->upsert_user("gina", "hash", "salt", auth::Role::user).has_value());
+    REQUIRE(h.rbac->assign_role({"user", "gina", "GrpRole"}).has_value());
+    const auto gid = pb_group(h, "grp-branch", "Branch Offices");
+    REQUIRE(h.groups->assign_role({gid, "user", "gina", "GrpRole"}).has_value());
+
+    const auto rest = rest_rows_of(h, "gina");
+    const auto mcp = mcp_rows_of(h, "gina");
+    REQUIRE(rest.size() == 2);
+    REQUIRE(mcp.size() == 2);
+    CHECK(rest[0]["scope"] == "fleet");
+    CHECK(rest[0]["scope_group_id"] == "");
+    CHECK(rest[0]["scope_group_name"] == "");
+    CHECK(rest[1]["scope"] == "management_group");
+    CHECK(rest[1]["scope_group_id"] == "grp-branch");
+    CHECK(rest[1]["scope_group_name"] == "Branch Offices");
+    for (std::size_t i = 0; i < 2; ++i) {
+        INFO("row " << i);
+        CHECK(rest[i]["scope"] == mcp[i]["scope"]);
+        CHECK(rest[i]["scope_group_id"] == mcp[i]["scope_group_id"]);
+        CHECK(rest[i]["scope_group_name"] == mcp[i]["scope_group_name"]);
+    }
+
+    auto open = h.sink.Post("/api/v1/access-reviews", nlohmann::json{{"title", "t"}}.dump());
+    REQUIRE(open);
+    REQUIRE(open->status == 201);
+    const auto cid = nlohmann::json::parse(open->body)["data"]["campaign_id"].get<std::string>();
+    CHECK(nlohmann::json::parse(open->body)["data"]["grant_count"] == 2); // fleet + group
+
+    // Attest the GROUP row; the fleet row stays pending.
+    auto attest = h.sink.Post(
+        "/api/v1/access-reviews/" + cid + "/attestations",
+        nlohmann::json{{"principal_type", "user"}, {"principal_id", "gina"}, {"role_name", "GrpRole"},
+                       {"scope", "management_group"}, {"scope_group_id", "grp-branch"},
+                       {"decision", "attested"}}
+            .dump());
+    REQUIRE(attest);
+    CHECK(attest->status == 200);
+    const auto* audited = last_audit(h, "access_review.attested");
+    REQUIRE(audited != nullptr);
+    CHECK(audited->detail.find("scope=management_group scope_group_id=grp-branch") !=
+          std::string::npos);
+    auto got = h.sink.Get("/api/v1/access-reviews/" + cid);
+    REQUIRE(got);
+    int attested = 0, pending = 0;
+    for (auto& a : nlohmann::json::parse(got->body)["data"]["attestations"]) {
+        if (a["decision"] == "attested") {
+            ++attested;
+            CHECK(a["scope"] == "management_group");
+        } else {
+            ++pending;
+            CHECK(a["scope"] == "fleet");
+        }
+    }
+    CHECK(attested == 1);
+    CHECK(pending == 1);
+
+    // The subject of a group row is refused on that row, on both transports (the session is "admin").
+    REQUIRE(h.groups->assign_role({gid, "user", "admin", "GrpRole"}).has_value());
+    const auto cid2 = h.open_campaign_rest("subject");
+    auto self = h.sink.Post(
+        "/api/v1/access-reviews/" + cid2 + "/attestations",
+        nlohmann::json{{"principal_type", "user"}, {"principal_id", "admin"}, {"role_name", "GrpRole"},
+                       {"scope", "management_group"}, {"scope_group_id", "grp-branch"},
+                       {"decision", "attested"}}
+            .dump());
+    REQUIRE(self);
+    CHECK(self->status == 403);
+    auto self_mcp = h.mcp_call_tool(
+        "record_attestation",
+        {{"campaign_id", cid2}, {"principal_type", "user"}, {"principal_id", "admin"},
+         {"role_name", "GrpRole"}, {"scope", "management_group"}, {"scope_group_id", "grp-branch"},
+         {"decision", "attested"}});
+    REQUIRE(self_mcp);
+    CHECK(nlohmann::json::parse(self_mcp->body)["error"]["code"] ==
+          yuzu::server::mcp::kPermissionDenied);
+}
+
+// An unattestable grant refuses the open on both transports as a client error that names the
+// grant, never a 503, creates no campaign and leaves the export able to list it. The over-long role
+// name is seeded through the fleet RbacStore, which has no length cap of its own (the group role
+// write is capped, so it cannot be the source).
+TEST_CASE("an unattestable grant refuses the open with 400 / invalid params, naming the grant, and "
+          "creates no campaign (#6969)",
+          "[pg][access_review][rest][6969]") {
+    AccessReviewHarness h;
+    const std::string long_role(yuzu::server::kRoleNameMaxLen + 1, 'r');
+    REQUIRE(h.rbac->create_role({.name = long_role, .description = "d"}).has_value());
+    REQUIRE(h.auth_db->upsert_user("gina", "hash", "salt", auth::Role::user).has_value());
+    REQUIRE(h.rbac->assign_role({"user", "gina", long_role}).has_value());
+
+    // The export still lists the grant (it is how an operator finds it).
+    CHECK(rest_rows_of(h, "gina").size() == 1);
+
+    auto open = h.sink.Post("/api/v1/access-reviews", nlohmann::json{{"title", "t"}}.dump());
+    REQUIRE(open);
+    CHECK(open->status == 400);
+    const auto msg = nlohmann::json::parse(open->body)["error"]["message"].get<std::string>();
+    CHECK(msg.starts_with("bad_request: principal_type, principal_id and role_name must be 1-1024 "
+                          "bytes without NUL (grant "));
+    CHECK(msg.find("principal_id gina (4 bytes)") != std::string::npos);
+    CHECK(msg.find("role_name " + std::string(64, 'r') + " (1025 bytes)") != std::string::npos);
+    CHECK(msg.size() < 600);
+    const AuditRecord* failed = nullptr;
+    for (const auto& a : h.audit_log)
+        if (a.action == "access_review.campaign_opened" && a.result == "failure")
+            failed = &a;
+    REQUIRE(failed != nullptr);
+    CHECK(failed->detail.starts_with("bad_request: "));
+    CHECK(failed->detail.size() < 600);
+    auto list = h.sink.Get("/api/v1/access-reviews");
+    REQUIRE(list);
+    CHECK(nlohmann::json::parse(list->body)["data"].size() == 0); // no campaign was created
+
+    auto mcp = h.mcp_call_tool("open_access_review", {{"title", "t"}});
+    REQUIRE(mcp);
+    const auto body = nlohmann::json::parse(mcp->body);
+    CHECK(body["error"]["code"] == yuzu::server::mcp::kInvalidParams);
+    CHECK(body["error"]["message"].get<std::string>().find("principal_id gina (4 bytes)") !=
+          std::string::npos);
+    auto list2 = h.sink.Get("/api/v1/access-reviews");
+    REQUIRE(list2);
+    CHECK(nlohmann::json::parse(list2->body)["data"].size() == 0);
+}
+
+// B12: audit units on the REST and MCP export and open sites. A scoped row holding two roles
+// makes rows (export rows) and grants (frozen grants) differ, so a mixed-up unit is visible.
+TEST_CASE("PR-B: group_scoped_rows counts export rows and group_scoped_grants counts frozen "
+          "grants, on both transports (#6969 B12)",
+          "[pg][access_review][rest][6969]") {
+    AccessReviewHarness h;
+    REQUIRE(h.rbac->create_role({.name = "R1", .description = "d"}).has_value());
+    REQUIRE(h.rbac->create_role({.name = "R2", .description = "d"}).has_value());
+    REQUIRE(h.auth_db->upsert_user("gina", "hash", "salt", auth::Role::user).has_value());
+    REQUIRE(h.rbac->assign_role({"user", "gina", "R1"}).has_value());
+    const auto gid = pb_group(h, "grp-two", "Two Roles");
+    REQUIRE(h.groups->assign_role({gid, "user", "gina", "R1"}).has_value());
+    REQUIRE(h.groups->assign_role({gid, "user", "gina", "R2"}).has_value());
+    // gina: 2 export rows (fleet, group); 3 frozen grants (R1 fleet, R1 + R2 on the group).
+
+    auto exp = h.sink.Get("/api/v1/access-reviews/export");
+    REQUIRE(exp);
+    const auto* a = last_audit(h, "access_review.exported");
+    REQUIRE(a != nullptr);
+    CHECK(a->detail == "format=json rows=2 rbac_enforcement=disabled group_scoped_rows=1");
+
+    h.audit_log.clear();
+    auto mexp = h.mcp_call_tool("export_access_review", nlohmann::json::object());
+    REQUIRE(mexp);
+    a = last_audit(h, "access_review.exported");
+    REQUIRE(a != nullptr);
+    CHECK(a->detail == "rows=2 rbac_enforcement=disabled group_scoped_rows=1");
+
+    h.audit_log.clear();
+    (void)h.open_campaign_rest("units");
+    a = last_audit(h, "access_review.campaign_opened");
+    REQUIRE(a != nullptr);
+    CHECK(a->detail == "grants=3 rbac_enforcement=disabled group_scoped_grants=2");
+
+    h.audit_log.clear();
+    auto mopen = h.mcp_call_tool("open_access_review", {{"title", "units"}});
+    REQUIRE(mopen);
+    a = last_audit(h, "access_review.campaign_opened");
+    REQUIRE(a != nullptr);
+    CHECK(a->detail == "grants=3 rbac_enforcement=disabled group_scoped_grants=2");
+    // The result body carries the same unit: grants frozen (3), not export rows (2).
+    const auto mbody = nlohmann::json::parse(mopen->body);
+    CHECK(mbody["result"]["structuredContent"]["grant_count"].get<std::int64_t>() == 3);
+}
+
+// REST CSV end to end with a group-scoped row: the scope columns sit right after principal_id,
+// and a group name that needs CSV quoting survives the route.
+TEST_CASE("PR-B: the REST CSV export carries the scope columns for a group-scoped row (#6969)",
+          "[pg][access_review][rest][6969]") {
+    AccessReviewHarness h;
+    REQUIRE(h.rbac->create_role({.name = "GrpRole", .description = "d"}).has_value());
+    REQUIRE(h.auth_db->upsert_user("gina", "hash", "salt", auth::Role::user).has_value());
+    REQUIRE(h.rbac->assign_role({"user", "gina", "GrpRole"}).has_value());
+    const auto gid = pb_group(h, "grp-csv", "Branch, North");
+    REQUIRE(h.groups->assign_role({gid, "user", "gina", "GrpRole"}).has_value());
+
+    auto res = h.sink.Get("/api/v1/access-reviews/export?format=csv");
+    REQUIRE(res);
+    REQUIRE(res->status == 200);
+    CHECK(res->body.find("principal_type,principal_id,scope,scope_group_id,scope_group_name,"
+                         "display_name,") != std::string::npos);
+    CHECK(res->body.find("user,gina,fleet,,,") != std::string::npos);
+    CHECK(res->body.find("user,gina,management_group,grp-csv,\"Branch, North\",") !=
+          std::string::npos);
+}
+
+// B14: no grant owner wired is a retryable failure on both transports for both reads, never a
+// fleet-only list.
+TEST_CASE("PR-B: an unwired grant owner makes the export and the open fail closed on both "
+          "transports (#6969 B14)",
+          "[pg][access_review][rest][6969]") {
+    AccessReviewHarness h{/*auth_db_available=*/true, /*store_available=*/true,
+                          /*own_pool=*/nullptr, /*wire_grant_owner=*/false};
+    REQUIRE(h.rbac->create_role({.name = "R1", .description = "d"}).has_value());
+    REQUIRE(h.auth_db->upsert_user("gina", "hash", "salt", auth::Role::user).has_value());
+    REQUIRE(h.rbac->assign_role({"user", "gina", "R1"}).has_value());
+
+    auto exp = h.sink.Get("/api/v1/access-reviews/export");
+    REQUIRE(exp);
+    CHECK(exp->status == 503);
+    CHECK(exp->body.find("grant owner unavailable") != std::string::npos);
+    CHECK(exp->body.find("retry_after_ms") != std::string::npos);
+
+    auto open = h.sink.Post("/api/v1/access-reviews", nlohmann::json{{"title", "t"}}.dump());
+    REQUIRE(open);
+    CHECK(open->status == 503);
+
+    for (const char* tool : {"export_access_review", "open_access_review"}) {
+        INFO(tool);
+        auto res = h.mcp_call_tool(tool, std::string(tool) == "open_access_review"
+                                             ? nlohmann::json{{"title", "t"}}
+                                             : nlohmann::json::object());
+        REQUIRE(res);
+        auto body = nlohmann::json::parse(res->body);
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] == yuzu::server::mcp::kInternalError);
+    }
+    auto list = h.access_review_store->list_campaigns();
+    REQUIRE(list.has_value());
+    CHECK(list->empty()); // nothing was opened
+}
+
+// #6969 in-flight budget: with every slot taken, each surface refuses as a retryable failure and
+// builds nothing; releasing a slot restores service. The refusal is the owner's typed, counted
+// `concurrency_budget`, never dressed up as a failed read, and never a shortened list.
+TEST_CASE("PR-B: a spent in-flight budget refuses the export and the open on both transports, "
+          "builds nothing, and recovers when a slot returns (#6969)",
+          "[pg][access_review][rest][inflight][6969]") {
+    AccessReviewHarness h;
+    REQUIRE(h.rbac->create_role({.name = "R1", .description = "d"}).has_value());
+    REQUIRE(h.auth_db->upsert_user("gina", "hash", "salt", auth::Role::user).has_value());
+    REQUIRE(h.rbac->assign_role({"user", "gina", "R1"}).has_value());
+
+    // Take every slot, exactly as three concurrent builds would.
+    std::vector<yuzu::server::AccessReviewInflightBudget::Lease> held;
+    for (int i = 0; i < yuzu::server::AccessReviewGrantOwner::kDefaultMaxInflight; ++i) {
+        auto l = h.grants->begin_population_build();
+        REQUIRE(l.has_value());
+        held.push_back(std::move(*l));
+    }
+
+    const std::string busy = yuzu::server::AccessReviewGrantOwner::kPopulationBusyMessage;
+    auto exp = h.sink.Get("/api/v1/access-reviews/export");
+    REQUIRE(exp);
+    CHECK(exp->status == 503);
+    CHECK(exp->body.find(busy) != std::string::npos);
+    CHECK(exp->body.find("\"retry_after_ms\":5000") != std::string::npos);
+    CHECK(exp->body.find("failed to read grants") == std::string::npos);
+    // Not a list of any kind: no row, not even a header, came back.
+    CHECK(exp->body.find("gina") == std::string::npos);
+
+    auto csv = h.sink.Get("/api/v1/access-reviews/export?format=csv");
+    REQUIRE(csv);
+    CHECK(csv->status == 503);
+
+    auto open = h.sink.Post("/api/v1/access-reviews", nlohmann::json{{"title", "t"}}.dump());
+    REQUIRE(open);
+    CHECK(open->status == 503);
+    CHECK(open->body.find(busy) != std::string::npos);
+    CHECK(open->body.find("\"retry_after_ms\":5000") != std::string::npos);
+
+    // The docs say a refused REST request writes NO audit row (the counter is its only record)...
+    const auto audit_rows = [&](const char* action, const char* result) {
+        return std::count_if(h.audit_log.begin(), h.audit_log.end(), [&](const auto& a) {
+            return a.action == action && a.result == result;
+        });
+    };
+    CHECK(audit_rows("access_review.exported", "failure") == 0);
+    CHECK(audit_rows("access_review.exported", "success") == 0);
+    CHECK(audit_rows("access_review.campaign_opened", "failure") == 0);
+
+    for (const char* tool : {"export_access_review", "open_access_review"}) {
+        INFO(tool);
+        auto res = h.mcp_call_tool(tool, std::string(tool) == "open_access_review"
+                                             ? nlohmann::json{{"title", "t"}}
+                                             : nlohmann::json::object());
+        REQUIRE(res);
+        auto body = nlohmann::json::parse(res->body);
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] == yuzu::server::mcp::kInternalError);
+        CHECK(body["error"]["message"].get<std::string>().find(busy) != std::string::npos);
+        CHECK(body["error"].dump().find("\"retry_after_ms\":5000") != std::string::npos);
+    }
+    // ...and that an MCP refusal writes one `result=failure` row per tool.
+    CHECK(audit_rows("access_review.exported", "failure") == 1);
+    CHECK(audit_rows("access_review.campaign_opened", "failure") == 1);
+    auto list = h.access_review_store->list_campaigns();
+    REQUIRE(list.has_value());
+    CHECK(list->empty()); // nothing was opened
+
+    // Three REST and two MCP refusals above: five, all counted under the one reason.
+    CHECK(h.metrics.counter("yuzu_access_review_grant_read_degrade_total",
+                            {{"reason", "concurrency_budget"}})
+              .value() == 5);
+    CHECK(h.metrics.counter("yuzu_access_review_grant_read_degrade_total",
+                            {{"reason", "query_error"}})
+              .value() == 0);
+
+    held.pop_back(); // one slot returns: service resumes
+    auto ok = h.sink.Get("/api/v1/access-reviews/export");
+    REQUIRE(ok);
+    CHECK(ok->status == 200);
+    CHECK(ok->body.find("gina") != std::string::npos);
+}
+
+// B15: a group role row with a principal type the attestation table refuses is EXPORTED (clause
+// 3: nothing is dropped) and makes the campaign open fail as a store fault, leaving no campaign.
+TEST_CASE("PR-B: an unknown principal_type on a group role row is exported, and the open fails "
+          "with no campaign left behind (#6969 B15)",
+          "[pg][access_review][rest][6969]") {
+    AccessReviewHarness h;
+    REQUIRE(h.rbac->create_role({.name = "R1", .description = "d"}).has_value());
+    const auto gid = pb_group(h, "grp-odd", "Odd");
+    yuzu::test::plant_group_role_row(acc_rev_shared().db.dsn(), {gid, "robot", "r2", "R1"});
+
+    auto rows = rest_rows_of(h, "r2");
+    REQUIRE(rows.size() == 1);
+    CHECK(rows[0]["principal_type"] == "robot");
+    CHECK(rows[0]["scope_group_id"] == "grp-odd");
+    CHECK(rows[0]["source"] == "orphan");
+
+    auto open = h.sink.Post("/api/v1/access-reviews", nlohmann::json{{"title", "t"}}.dump());
+    REQUIRE(open);
+    CHECK(open->status == 503); // an unclassified store fault: a retryable server error
+    // The database's own error text (constraint name, the offending row's values) is logged
+    // server-side only; the response and the audit detail carry a fixed text.
+    CHECK(open->body.find("attestation freeze insert failed") != std::string::npos);
+    CHECK(open->body.find("violates") == std::string::npos);
+    CHECK(open->body.find("Failing row") == std::string::npos);
+    CHECK(open->body.find("robot") == std::string::npos);
+    auto list = h.access_review_store->list_campaigns();
+    REQUIRE(list.has_value());
+    CHECK(list->empty());
+}
+
+// B16: flag != revoke for a group row. Flagging records evidence only: both grant tables are
+// unchanged, and the principal's fleet row keeps its own (pending) decision.
+TEST_CASE("PR-B: flagging a group row changes neither grant table nor the fleet row (#6969 B16)",
+          "[pg][access_review][rest][6969]") {
+    AccessReviewHarness h;
+    REQUIRE(h.rbac->create_role({.name = "R1", .description = "d"}).has_value());
+    REQUIRE(h.auth_db->upsert_user("gina", "hash", "salt", auth::Role::user).has_value());
+    REQUIRE(h.rbac->assign_role({"user", "gina", "R1"}).has_value());
+    const auto gid = pb_group(h, "grp-flag", "Flag Me");
+    REQUIRE(h.groups->assign_role({gid, "user", "gina", "R1"}).has_value());
+    const auto before_fleet = h.rbac->list_all_principal_roles_checked();
+    REQUIRE(before_fleet.has_value());
+    const auto before_group = h.groups->get_group_roles(gid);
+
+    const auto cid = h.open_campaign_rest("flag");
+    auto flag = h.sink.Post(
+        "/api/v1/access-reviews/" + cid + "/attestations",
+        nlohmann::json{{"principal_type", "user"}, {"principal_id", "gina"}, {"role_name", "R1"},
+                       {"scope", "management_group"}, {"scope_group_id", gid},
+                       {"decision", "flagged_revoke"}}
+            .dump());
+    REQUIRE(flag);
+    CHECK(flag->status == 200);
+
+    const auto after_fleet = h.rbac->list_all_principal_roles_checked();
+    REQUIRE(after_fleet.has_value());
+    CHECK(after_fleet->size() == before_fleet->size());
+    CHECK(h.groups->get_group_roles(gid).size() == before_group.size());
+    auto got = h.sink.Get("/api/v1/access-reviews/" + cid);
+    REQUIRE(got);
+    for (auto& a : nlohmann::json::parse(got->body)["data"]["attestations"]) {
+        if (a["scope"] == "fleet")
+            CHECK(a["decision"] == "pending");
+        else
+            CHECK(a["decision"] == "flagged_revoke");
+    }
+}
+
+// #6969: the served OpenAPI row schema names exactly the keys the REST export emits, and the MCP
+// export row carries the same keys (the three scope fields are required in both).
+TEST_CASE("PR-B: the export row keys equal the OpenAPI AccessReviewExportRow schema and the MCP row "
+          "(#6969)",
+          "[pg][access_review][rest][6969]") {
+    AccessReviewHarness h;
+    REQUIRE(h.rbac->create_role({.name = "R1", .description = "d"}).has_value());
+    REQUIRE(h.auth_db->upsert_user("gina", "hash", "salt", auth::Role::user).has_value());
+    const auto gid = pb_group(h, "grp-schema", "Schema");
+    REQUIRE(h.groups->assign_role({gid, "user", "gina", "R1"}).has_value());
+
+    const auto rest = rest_rows_of(h, "gina");
+    const auto mcp = mcp_rows_of(h, "gina");
+    REQUIRE(rest.size() == 1);
+    REQUIRE(mcp.size() == 1);
+    std::set<std::string> rest_keys, mcp_keys;
+    for (auto it = rest[0].begin(); it != rest[0].end(); ++it)
+        rest_keys.insert(it.key());
+    for (auto it = mcp[0].begin(); it != mcp[0].end(); ++it)
+        mcp_keys.insert(it.key());
+    CHECK(rest_keys == mcp_keys);
+
+    const auto spec = nlohmann::json::parse(yuzu::server::openapi_spec_json());
+    const auto& row = spec["components"]["schemas"]["AccessReviewExportRow"];
+    std::set<std::string> props, required;
+    for (auto it = row["properties"].begin(); it != row["properties"].end(); ++it)
+        props.insert(it.key());
+    for (const auto& r : row["required"])
+        required.insert(r.get<std::string>());
+    CHECK(props == rest_keys);
+    CHECK(required == rest_keys);
+    for (const char* k : {"scope", "scope_group_id", "scope_group_name"})
+        CHECK(rest_keys.count(k) == 1);
 }

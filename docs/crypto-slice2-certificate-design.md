@@ -1963,8 +1963,9 @@ Each is defined by the property it must prove.
   a custom role granted `RevocationSource:Write` under RBAC on is refused; floor on
   `RevocationSource:Read`; a `PUT` dropping a URL or key removes its rows; `log_token` on URLs in
   audit and logs; the fuzz target.
-- **SOC 2:** the access-review export (`GET /api/v1/rbac/roles/assignments` and the access-review
-  campaign) lists grants of both new securables.
+- **SOC 2:** the access-review export (`GET /api/v1/access-reviews/export`) and a campaign opened from it
+  list grants of both new securables, fleet-wide and through a management group; `GET /api/v1/rbac/roles/assignments`
+  lists the fleet-wide grants only.
 - **Alerts:** a `promtool test rules` case for each new alert, including the no-leader rule.
 - **Capacity:** the D13 counts statement on a seeded fleet-scale table (see [Capacity](#capacity))
   finishes inside its statement timeout, and a forced timeout answers 503.
