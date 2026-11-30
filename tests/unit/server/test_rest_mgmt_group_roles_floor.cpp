@@ -1214,7 +1214,8 @@ TEST_CASE("DELETE /management-groups/{id}/members/{agent}: an agent id that is n
 // gate on every management-group mutation, so a caller with no rights on the group adds no
 // audit rows for it. Each case sends a value the handler would otherwise refuse and audit.
 TEST_CASE("management-group mutations: a caller without ManagementGroup:Write gets 403 and no "
-          "audit row, whatever the body holds",
+          "audit row, whatever the field values hold (a body that is not an object of strings is "
+          "400 first)",
           "[pg][rest][mgmt_group][validation][authz]") {
     GroupRolesHarness h;
     const std::string gid = make_group(h, "mg-gate-before-audit");

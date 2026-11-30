@@ -328,7 +328,7 @@ Returns `200 OK`:
 }
 ```
 
-Only removes static membership records. Dynamic membership entries (the root group's enrollment members and the one-time snapshot of a `Service: {name}` group) are not removed by this endpoint. `removed` is `false`, with a `200`, when nothing matched: an absent member, an absent group or a dynamic entry.
+Only removes static membership records. The one-time snapshot of a `Service: {name}` group is dynamic and is not removed by this endpoint. The root group's enrollment rows are static, so this endpoint removes one (the agent rejoins the root group at its next registration). `removed` is `false`, with a `200`, when nothing matched: an absent member, an absent group or a dynamic entry.
 
 ### Decommissioning a Device
 

@@ -340,7 +340,54 @@ TEST_CASE("ManagementGroupStore: static membership", "[pg][management_group][mem
     REQUIRE(removed.has_value());
     CHECK(*removed);
     auto members2 = store.get_members(*group_id);
-    CHECK(members2.size() == 1);
+    REQUIRE(members2.size() == 1);
+    CHECK(members2[0].agent_id == "agent-002"); // the held one went, not the other
+}
+
+// remove_member deletes static rows only. Registration adds an agent to the root group with
+// add_member, which writes a STATIC row, so that row is removable; only a dynamic group's rows
+// (the Service: snapshot is the one production writer) are never touched by this call.
+TEST_CASE("ManagementGroupStore: remove_member removes static rows, including the root group's, "
+          "and never a dynamic row (#6969)",
+          "[pg][management_group][members][6969]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mgmt_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    ManagementGroupStore store{pool};
+
+    {
+        ManagementGroup root;
+        root.id = ManagementGroupStore::kRootGroupId;
+        root.name = "All Devices";
+        root.membership_type = "dynamic";
+        root.scope_expression = "*";
+        root.created_by = "system";
+        REQUIRE(store.create_group(root).has_value());
+    }
+    ManagementGroup d;
+    d.name = "Dynamic group";
+    d.membership_type = "dynamic";
+    const auto dyn = store.create_group(d);
+    REQUIRE(dyn.has_value());
+    store.refresh_dynamic_membership(*dyn, {"agent-dyn"});
+    REQUIRE(store.get_members(*dyn).size() == 1);
+
+    // A dynamic row: a success that removed nothing, and the row stays.
+    auto dynamic_row = store.remove_member(*dyn, "agent-dyn");
+    REQUIRE(dynamic_row.has_value());
+    CHECK_FALSE(*dynamic_row);
+    CHECK(store.get_members(*dyn).size() == 1);
+
+    // An absent group is a success that removed nothing, not an error.
+    auto no_group = store.remove_member("deadbeefdead", "agent-dyn");
+    REQUIRE(no_group.has_value());
+    CHECK_FALSE(*no_group);
+
+    // The root group's enrolment row is static, so it is removed.
+    REQUIRE(store.add_member(ManagementGroupStore::kRootGroupId, "agent-root").has_value());
+    auto root_row = store.remove_member(ManagementGroupStore::kRootGroupId, "agent-root");
+    REQUIRE(root_row.has_value());
+    CHECK(*root_row);
+    CHECK(store.get_members(ManagementGroupStore::kRootGroupId).empty());
 }
 
 // Decommission memberships: the returning-id question, in two phases. Register's only membership
