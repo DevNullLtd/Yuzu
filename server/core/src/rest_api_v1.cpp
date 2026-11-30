@@ -20518,9 +20518,10 @@ void RestApiV1::register_routes(
             // scoped grant: this is the only place they are re-decided. Each gate has
             // written its own refusal; the row that exists gets its outcome, and because that
             // row is the only evidence the probe was NOT sent, a lost one is flagged on the
-            // answer (`Sec-Audit-Failed`). The typed gate (when wired) tells a withdrawn
-            // permission from a gate that could not read its authority: a store degrade is
-            // `gate_unreadable`, retryable, and never reported as a revocation.
+            // answer (`Sec-Audit-Failed`). The typed gate tells a withdrawn permission from a
+            // gate that could not read its authority: a store degrade is `gate_unreadable`,
+            // retryable, and never reported as a revocation. An unwired typed gate is the same
+            // `gate_unreadable`, never a bool fallback.
             const auto fail = [&](const std::string& why) {
                 (void)detail::emit_behavioral_audit(live_audit, req, res, audit_action, "failure",
                                                     "Agent", agent_id, why + " cid=" + cid);
@@ -20530,9 +20531,22 @@ void RestApiV1::register_routes(
                 regate = scoped_gate_fn(req, res, "GuaranteedState", "Read", agent_id);
                 if (regate == ScopedGateOutcome::Admitted)
                     regate = scoped_gate_fn(req, res, "Execution", "Execute", agent_id);
-            } else if (!scoped_perm_fn(req, res, "GuaranteedState", "Read", agent_id) ||
-                       !scoped_perm_fn(req, res, "Execution", "Execute", agent_id)) {
-                regate = ScopedGateOutcome::Denied; // the bool gate cannot say more
+            } else {
+                // An unwired typed gate must not fall back to the bool gate: the bool gate cannot
+                // tell a withdrawn grant from an unreadable store, so this re-decision would
+                // answer differently from the MCP twin (`get_device_live`), which fails closed
+                // here (check-api-parity gate parity). Nothing is dispatched; the refusal is the
+                // same retryable `gate_unreadable` a degraded gate gives, and this branch writes
+                // its body because there is no gate to write one.
+                regate = ScopedGateOutcome::Unavailable;
+                res.status = 503;
+                detail::A4ErrorOpts opts;
+                opts.retry_after_ms = 5000;
+                opts.remediation = "retry the request";
+                opts.reason = live::to_token(live::LiveOutcome::kGateUnreadable);
+                res.set_content(
+                    detail::error_json_a4(503, "authorization store unavailable", cid, opts),
+                    "application/json");
             }
             if (regate != ScopedGateOutcome::Admitted) {
                 outcome = live::live_outcome_for(regate);

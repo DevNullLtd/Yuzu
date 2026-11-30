@@ -500,6 +500,10 @@ struct RestGsHarness {
     /// store object still exists for seeding. Set by the constructor, read at registration.
     bool wire_baseline_store{true};
 
+    /// false -> `wire_scoped_perm` still wires the bool gate but the typed `scoped_gate_fn` is left
+    /// unwired, the state the live route's re-decision must refuse (never fall back to the bool).
+    bool wire_typed_gate{true};
+
     // Declared LAST (was first): sink's registered handlers capture `this` and
     // dereference owner members (auth_routes_, rbac_/mgmt_ bundles, api, ...)
     // declared above — CLAUDE.md's test-conventions rule ("fixtures must
@@ -549,13 +553,16 @@ struct RestGsHarness {
                                yuzu::server::detail::kTargetHeldOpenStreamsDefault,
                            // false: the Forensics plugin set is never wired, the state the live
                            // route must refuse up front (the poll would refuse every row).
-                           bool wire_forensics_set = true)
+                           bool wire_forensics_set = true,
+                           // false: the typed per-device gate is never wired (see the member).
+                           bool wire_typed_gate_arg = true)
         : wire_live_deps(live_deps),
           live_budget(yuzu::server::detail::StreamBudget::Config{.global_cap = live_global_cap}),
           wire_exec_visible(with_exec_visible),
           wire_list_read_fn_(wire_list_read_fn), wire_dex_api_(wire_dex_api),
           wire_baseline_store(wire_baseline_store_arg),
-          wire_closed_baseline_store(closed_baseline_store_arg) {
+          wire_closed_baseline_store(closed_baseline_store_arg),
+          wire_typed_gate(wire_typed_gate_arg) {
         if (yuzu::test::pg_admin_dsn_env() == nullptr) {
             SKIP("YUZU_TEST_POSTGRES_DSN not set - Postgres test skipped");
         }
@@ -716,7 +723,7 @@ struct RestGsHarness {
 
         // The typed twin of the stub above, the one the live route's #7110 re-decision reads: the
         // same decision, as a refusal class, unless `typed_gate_refusal` arms a specific one.
-        if (wire_scoped_perm) {
+        if (wire_scoped_perm && wire_typed_gate) {
             api.set_scoped_gate_fn(
                 [this, scoped_perm_fn](const httplib::Request& req, httplib::Response& res,
                                        const std::string& securable_type,
@@ -7431,6 +7438,34 @@ TEST_CASE("REST dex/devices/{id}/live: an unreadable gate at the re-decision is 
             CHECK(h.live_budget.active() == 0);
         }
     }
+}
+
+// The re-decision never falls back to the bool gate: with the typed gate unwired the read is
+// refused `gate_unreadable` (503, retryable) after the `requested` row, and nothing is sent. This
+// is the MCP twin's posture (check-api-parity gate parity).
+TEST_CASE("REST dex/devices/{id}/live: an unwired typed gate at the re-decision is gate_unreadable "
+          "and sends nothing, never a bool-gate fallback",
+          "[pg][rest][dex][device][live][scope][7110]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    RestGsHarness h(true, true, true, true, &pool, true, nullptr, true, {}, true, false,
+                    yuzu::server::detail::kTargetHeldOpenStreamsDefault, true,
+                    /*wire_typed_gate_arg=*/false);
+    auto res = h.sink.Post("/api/v1/dex/devices/WS-1/live?kind=uptime", "");
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    const auto j = nlohmann::json::parse(res->body);
+    CHECK(j["error"]["reason"].get<std::string>() == "gate_unreadable");
+    CHECK(j["error"]["retry_after_ms"].get<int>() == 5000);
+    CHECK(h.live_dispatches == 0);
+    CHECK(h.last_live_plugin.empty());
+    REQUIRE(h.audit_log.size() == 2);
+    CHECK(h.audit_log[0].result == "requested");
+    CHECK(h.audit_log[1].action == "device.live.uptime");
+    CHECK(h.audit_log[1].result == "failure");
+    CHECK(h.audit_log[1].detail.find("gate_unreadable") == 0);
+    CHECK(rest_live_count(h, "uptime", "gate_unreadable") == 1.0);
+    CHECK(h.live_budget.active() == 0);
 }
 
 // CS-1 (a): a draining server refuses a live read at admission. 503 shutting_down, no retry hint,
