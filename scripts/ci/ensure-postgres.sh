@@ -205,7 +205,7 @@ if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
   # --foreground) so the whole process group is killed at 10 s and sed sees
   # EOF even if a docker wrapper forked a child; neither side keeps fd 9.
   show_container_log() {
-    timeout 10 docker logs --tail 20 "$CONTAINER" 2>&1 9>&- | sed 's/^/    /' 9>&- >&2 || true
+    timeout -k 5 10 docker logs --tail 20 "$CONTAINER" 2>&1 9>&- | sed 's/^/    /' 9>&- >&2 || true
   }
   LOCK_HELD=0
   if command -v flock >/dev/null 2>&1; then
@@ -280,7 +280,7 @@ if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
     UP_SINCE="$(docker inspect -f '{{.State.StartedAt}}' "$CONTAINER" 2>/dev/null || true)"
     # Connections still open here were left by an earlier job (a cancelled
     # job's orphan, for instance); the restart ends them, so log the count.
-    CLIENTS="$(timeout 10 docker exec "$CONTAINER" psql -U yuzu -d yuzu_test -Atc \
+    CLIENTS="$(timeout -k 5 10 docker exec "$CONTAINER" psql -U yuzu -d yuzu_test -Atc \
       "SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'client backend' AND pid <> pg_backend_pid()" \
       9>&- 2>/dev/null || true)"
     if RESTART_ERR="$(timeout --foreground -k 5 90 docker restart -t 30 "$CONTAINER" 9>&- 2>&1 >/dev/null)"; then
