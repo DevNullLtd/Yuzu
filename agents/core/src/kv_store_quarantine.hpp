@@ -11,19 +11,21 @@
 /// Header-only, platform-neutral and with NO sqlite, windows.h or logging dependency, so the
 /// branches are unit-tested without Windows (tests/unit/test_kv_store.cpp).
 ///
-///  - It never reads the main file: status, one move, nothing else. The caller supplies HOW files
-///    are moved and removed (`ops`): on Windows a rename and a delete that also work on a file the
-///    account has no entry on (kv_store.cpp).
-///  - `dest` nullopt means the file was NOT moved and the caller must refuse the open; the notes
-///    say why. The file just moved is never pruned.
+///  - It never reads the main file: its status, one move and, where the file has one name only, the
+///    owner-only mode or read-only attribute change the shared primitive makes. The caller supplies
+///    HOW files are moved and removed (`ops`): on Windows a rename and a delete that also work on a
+///    file the account has no entry on (kv_store.cpp).
+///  - `dest` nullopt means the caller must refuse the open; the notes say why. The file was then
+///    NOT moved, except where the undo of a stopped move could not finish: the notes then name each
+///    file still under an aside name. The file just moved is never pruned.
 ///  - The bound covers the new aside set and the ones whose names order below it. A name ordered
 ///    above it is neither counted nor removed (prune_old_quarantines, `ignore_newer`).
 ///  - Sidecars go with the main file or nothing moves: one that is not empty and cannot be moved
 ///    undoes the move (the primitive's rule for a rename claim, FsOps::claim).
 ///  - Crash semantics: the main file moves by ONE rename, so a crash leaves it under exactly one
 ///    name, the live one or the aside one. A crash after it moved and before a sidecar did leaves
-///    that sidecar at its live name; `sidecar_left_by_a_move` finds it before the next open can
-///    remove it.
+///    that sidecar at its live name; `sidecar_left_by_a_move` finds it, in a directory that holds
+///    an aside store (`is_aside_main_name`), before the next open can remove it.
 
 #include <sqlite_quarantine.hpp>
 
@@ -54,8 +56,35 @@ struct MovedAside {
     std::vector<std::string> notes;            ///< for the caller to log
 };
 
+/// A file or directory name in the platform's own characters.
+using NativeName = std::basic_string_view<std::filesystem::path::value_type>;
+
+/// True for exactly `<stem><digits>` or `<stem><digits>-<digits>`, with `stem` being
+/// `<db filename>.planted-`: the name of an aside MAIN file, never of an aside sidecar. Decided
+/// one native character at a time, so the name is never narrowed.
+[[nodiscard]] inline bool is_aside_main_name(NativeName name, NativeName stem) {
+    if (!name.starts_with(stem))
+        return false;
+    name.remove_prefix(stem.size());
+    bool dashed = false;
+    bool digit_last = false;
+    for (const auto c : name) {
+        if (c >= '0' && c <= '9') {
+            digit_last = true;
+        } else if (c == '-' && digit_last && !dashed) {
+            dashed = true;
+            digit_last = false;
+        } else {
+            return false;
+        }
+    }
+    return digit_last;
+}
+
 /// A -wal or -journal that holds data at its live name beside no `db`, in a directory that already
-/// has an aside store; else nullopt. The main file moves first, so a stop between it and a sidecar
+/// has an aside store; else nullopt. An aside store here is a regular file, examined without
+/// following a link, under an aside MAIN name (`is_aside_main_name`); no other entry is one.
+/// The main file moves first, so a stop between it and a sidecar
 /// leaves that sidecar here, and the next open would lose it: the pass removes one that is not the
 /// agent's own, and SQLite removes one beside a new, empty database. So this is asked BEFORE
 /// anything can create `db`, and the caller refuses the open. An EMPTY `db` counts as none for the
@@ -84,7 +113,7 @@ sidecar_left_by_a_move(const std::filesystem::path& db) {
     }
     if (!left)
         return std::nullopt;
-    // Compared as native strings, so no directory entry's name is ever narrowed (a name the code
+    // Matched on native strings, so no directory entry's name is ever narrowed (a name the code
     // page cannot hold would throw).
     fs::path aside = db.filename();
     aside += kRefusedSuffix;
@@ -92,7 +121,10 @@ sidecar_left_by_a_move(const std::filesystem::path& db) {
     const fs::path dir = db.has_parent_path() ? db.parent_path() : fs::path{"."};
     for (fs::directory_iterator it(dir, list_ec), end; !list_ec && it != end;
          it.increment(list_ec)) {
-        if (it->path().filename().native().starts_with(aside.native()))
+        if (!is_aside_main_name(it->path().filename().native(), aside.native()))
+            continue;
+        std::error_code type_ec;
+        if (fs::is_regular_file(fs::symlink_status(it->path(), type_ec)))
             return left;
     }
     return list_ec ? left : std::nullopt;

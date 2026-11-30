@@ -392,12 +392,11 @@ struct KvSecured {
 KvSecured secure_or_recover_kv_db_files(const std::filesystem::path& db,
                                         yuzu::win::OwnerOnlyDbDacl& dacl) {
     if (const auto left = kv_quarantine::sidecar_left_by_a_move(db)) {
-        return {std::format("{} holds data, but kv_store.db is missing or empty and there is an "
-                            "aside store in the directory: a move aside may have stopped part way, "
-                            "and this file may hold that store's latest changes. Nothing was "
-                            "changed: give it the aside store's name with the same ending (-wal or "
-                            "-journal) to keep the two together, or remove it, then restart the "
-                            "agent",
+        return {std::format("{} holds data, but kv_store.db is missing or empty and the directory "
+                            "holds an aside store: a move aside may have stopped part way, and "
+                            "this file may hold a store's latest changes. Nothing was changed: "
+                            "move this file out of the data directory and keep it, then restart "
+                            "the agent",
                             yuzu::win::from_wide(left->c_str())),
                 false};
     }

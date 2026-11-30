@@ -10,12 +10,13 @@
 /// windows.h (agents/shared convention): every function RETURNS notes and the caller logs them.
 ///
 /// GUARANTEE: nothing here ever overwrites an existing file at a quarantine name. A name is
-/// CLAIMED with a hard link (`create_hard_link` fails with EEXIST when the name is taken, where a
-/// check-then-`rename` would not: `rename` replaces its destination on POSIX and Windows, so two
-/// recoveries in the same second could destroy each other's evidence), then the original name is
-/// dropped. PRECONDITION: the directory's filesystem supports hard links (NTFS, ReFS, ext4, xfs,
-/// APFS, tmpfs all do). Without hard links the claim FAILS CLOSED (nullopt plus a note naming the
-/// directory): there is deliberately no check-then-rename fallback, and callers refuse to proceed
+/// CLAIMED with a hard link (except when `FsOps::claim` is set): `create_hard_link` fails with
+/// EEXIST when the name is taken, where a check-then-`rename` would not (`rename` replaces its
+/// destination on POSIX and Windows, so two recoveries in the same second could destroy each
+/// other's evidence); then the original name is dropped. PRECONDITION: the directory's filesystem
+/// supports hard links (NTFS, ReFS, ext4, xfs, APFS, tmpfs all do). Without hard links the claim
+/// FAILS CLOSED (nullopt plus a note naming the directory): there is deliberately no
+/// check-then-rename fallback, and callers refuse to proceed
 /// rather than risk destroying evidence. Only the main file's name is claimed this way; a
 /// sidecar's quarantine name is derived from that exclusively claimed name (`<claimed>-wal`), so
 /// the plain exists-then-rename step used for sidecars cannot collide with another recovery.
@@ -86,11 +87,13 @@
 /// (`<file>-wal`): it travels into the set as a regular file and its target's mode is tightened
 /// the same way. The link count is deliberately not checked there, because an
 /// interrupted earlier claim legitimately leaves the re-quarantined file under two names (above),
-/// and skipping the change would leave that evidence at its live mode.
+/// and skipping the change would leave that evidence at its live mode. With `FsOps::claim` set it
+/// is checked, and a file with a second name keeps its mode.
 ///
 /// Names have the exact form `<file><suffix><epoch>[-<n>]` (suffix `.corrupt-` or `.planted-`),
 /// which `parse_quarantine_name` / `prune_old_quarantines` (below) rely on.
 
+#include <algorithm>
 #include <atomic>
 #include <charconv>
 #include <chrono>
@@ -197,7 +200,9 @@ struct FsOps {
     /// When set, replaces the whole hard-link claim of the MAIN file: move `from` to `to` in one
     /// step and never replace. Fail with `std::errc::file_exists` when `to` is taken (the next name
     /// is then tried); fail with any other error when the file cannot be moved, leaving nothing at
-    /// `to`. The checks that follow a hard-link claim (the claimed name and the original must both
+    /// `to`. A candidate name also counts as taken, and is not passed to this, when an entry is
+    /// known to exist at that name plus a sidecar ending (a status that cannot be read is not).
+    /// The checks that follow a hard-link claim (the claimed name and the original must both
     /// still be the judged file) do not run, because after a rename there is no original name left
     /// to compare. Whoever sets it owns the binding (see BINDING above): KvStore on Windows, where
     /// `file_identity` is nullopt and the regular-file check is the whole binding anyway. A POSIX
@@ -437,7 +442,8 @@ struct QuarantineResult {
 /// quarantine. `judged`, when given, is the identity the caller read at the name right after it
 /// opened the file (`file_identity`); otherwise the name is read here, just before the claim.
 /// `epoch_seconds` is clamped to >= 0 (a pre-1970 clock would otherwise write `.corrupt--5`,
-/// which the dedup prune parser rejects, so the file could never be pruned).
+/// which the dedup prune parser rejects, so the file could never be pruned). With `FsOps::claim`
+/// set, a candidate whose sidecar names are not all free (see that member) is passed over.
 [[nodiscard]] inline std::optional<std::filesystem::path>
 claim_quarantine_name(const std::filesystem::path& file, std::int64_t epoch_seconds,
                       std::string_view suffix, std::vector<std::string>* notes = nullptr,
@@ -480,6 +486,15 @@ claim_quarantine_name(const std::filesystem::path& file, std::int64_t epoch_seco
         dest += n == 0 ? std::format("{}{}", suffix, epoch)
                        : std::format("{}{}-{}", suffix, epoch, n);
         if (ops.claim) {
+            const auto sidecar_name_in_use = [&](std::string_view sfx) {
+                fs::path side = dest;
+                side += sfx;
+                std::error_code sec;
+                // False for a status that cannot be read: the sidecar step decides that one.
+                return fs::exists(fs::symlink_status(side, sec));
+            };
+            if (std::ranges::any_of(kSidecars, sidecar_name_in_use))
+                continue; // taken too: try the next suffix
             std::error_code cec;
             ops.claim(file, dest, cec);
             if (cec == std::errc::file_exists)
@@ -563,11 +578,14 @@ claim_quarantine_name(const std::filesystem::path& file, std::int64_t epoch_seco
 /// Move a corrupt database aside to `<path><suffix><epoch>[-n]` (`suffix` defaults to `.corrupt-`;
 /// KvStore passes `.planted-`) and carry its non-empty
 /// -wal/-shm/-journal sidecars with it (`<that name>-wal`, ...). `dest` nullopt = the main file
-/// was NOT quarantined and the caller MUST fail closed. In every case but one the original is
-/// untouched; the one exception is `claim_quarantine_name`'s keep outcome (schedules A and D),
+/// was NOT quarantined and the caller MUST fail closed. In every case but two the original is
+/// untouched. The first exception is `claim_quarantine_name`'s keep outcome (schedules A and D),
 /// which leaves the judged file under the claimed `.corrupt-` name WITH THE MODE IT HAD (it is
 /// not set owner-only), its -wal/-shm/-journal at the live names, and whatever is now at the
-/// original name as found. An EMPTY sidecar holds no evidence and is removed. A sidecar that
+/// original name as found. The second, only with `FsOps::claim` set, is an undo that could not
+/// finish: what was not moved back stays under its aside name, and the notes give each such file's
+/// aside name and the live name it came from.
+/// An EMPTY sidecar holds no evidence and is removed. A sidecar that
 /// cannot be renamed is COPIED to its quarantine name (never over an existing file) and the
 /// original then removed, so the fresh database can neither replay a stale WAL nor lose the
 /// evidence; if even the copy fails the original is still removed (a note says the evidence was
@@ -581,7 +599,8 @@ claim_quarantine_name(const std::filesystem::path& file, std::int64_t epoch_seco
 /// cannot be renamed is neither copied nor removed, and the whole move is undone (see that
 /// member). Empty means a regular file of size 0, examined without following a link: a link is
 /// never sized through. The moved files are then set owner-only, best effort (0600 on POSIX; a
-/// read-only-attribute toggle on Windows).
+/// read-only-attribute toggle on Windows); with `FsOps::claim` set, not a file that has a second
+/// name or whose link count cannot be read.
 /// Two recorded limits of the sidecar step. It is exists-then-rename on the derived name, so a
 /// writer of the directory who squats `<claimed>-wal` ahead of time makes the rename and the copy
 /// fail and the sidecar is removed under the rule above, its content not kept. And on Windows the
@@ -619,6 +638,10 @@ quarantine_corrupt_db(const std::filesystem::path& path, std::int64_t epoch_seco
     // ENOTSUP on glibc before 2.32, which would silently skip the change).
     const auto secure = [&](const fs::path& p) {
         if (!is_regular_file_no_follow(p))
+            return;
+        // A second name shares the file's mode and attributes: a rename claim leaves such a file.
+        std::error_code links_ec;
+        if (ops.claim && (fs::hard_link_count(p, links_ec) > 1 || links_ec))
             return;
 #ifdef _WIN32
         std::error_code pec;
@@ -792,20 +815,31 @@ quarantine_corrupt_db(const std::filesystem::path& path, std::int64_t epoch_seco
         // Sidecars first: if one cannot go back, the main file stays under its claimed name with
         // the sidecars still there.
         std::error_code back;
-        for (auto it = moved.rbegin(); it != moved.rend() && !back; ++it) {
+        auto stuck = moved.rbegin(); // from here to rend(): still under an aside name
+        for (; stuck != moved.rend(); ++stuck) {
             if (ops.move)
-                ops.move(it->second, it->first, back);
+                ops.move(stuck->second, stuck->first, back);
             else
-                fs::rename(it->second, it->first, back);
+                fs::rename(stuck->second, stuck->first, back);
+            if (back)
+                break;
         }
         if (!back)
             ops.claim(dest, path, back);
-        result.notes.push_back(
-            back ? std::format("the move of {} could not be undone ({}): {} and any sidecar not "
-                               "moved back stay under that name",
-                               path.string(), back.message(), dest.string())
-                 : std::format("{} was not moved aside, and no sidecar with content was removed",
-                               path.string()));
+        if (!back) {
+            result.notes.push_back(std::format(
+                "{} was not moved aside, and no sidecar with content was removed", path.string()));
+        } else {
+            result.notes.push_back(std::format("the move of {} could not be undone ({})",
+                                               path.string(), back.message()));
+            const auto left_aside = [&](const fs::path& live, const fs::path& aside) {
+                result.notes.push_back(std::format("the file from {} is still at {}",
+                                                   live.string(), aside.string()));
+            };
+            for (; stuck != moved.rend(); ++stuck)
+                left_aside(stuck->first, stuck->second);
+            left_aside(path, dest); // the main file goes back last, so it is still aside too
+        }
         result.dest.reset(); // `dest` refers into it: nothing below may use it
     }
     return result;
@@ -889,7 +923,12 @@ inline PruneResult prune_old_quarantines(const std::filesystem::path& db_path,
         std::error_code ec;
         for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end;
              it.increment(ec)) {
-            if (auto key = parse_quarantine_name(stem, it->path().filename().string()))
+            const auto name = it->path().filename();
+            // A quarantine name is ASCII by its grammar: any other is skipped, never narrowed.
+            if (std::ranges::any_of(name.native(),
+                                    [](auto c) { return static_cast<std::uint32_t>(c) >= 0x80; }))
+                continue;
+            if (auto key = parse_quarantine_name(stem, name.string()))
                 groups[*key].push_back(it->path());
         }
         if (ec) {

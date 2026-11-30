@@ -1746,6 +1746,29 @@ TEST_CASE("KvStore quarantine: look-alike names are left alone and a taken name 
     CHECK(slurp_file(dir.path / "kv_store.db.planted-100-1") == "second");
 }
 
+TEST_CASE("KvStore quarantine: an entry with a name outside ASCII does not stop the prune",
+          "[kv_store][quarantine]") {
+    // On macOS and Linux a name needs no conversion, so this passes with or without the prune's
+    // skip. Only a Windows run, where a name is converted through the code page, can show it work.
+    yuzu::test::TempDir dir{"yuzu_test_kvq_"};
+    fs::create_directories(dir.path);
+    const fs::path db = dir.path / "kv_store.db";
+    for (const char* name : {"kv_store.db.planted-10", "kv_store.db.planted-11",
+                             "kv_store.db.planted-12", "kv_store.db.planted-13"})
+        put_file(dir.path / name, name);
+    const fs::path odd = dir.path / fs::path{u8"kv_store.db.planted-中"};
+    put_file(odd, "odd");
+    put_file(db, "main");
+
+    CountingOps c;
+    const auto moved = kvq::move_refused_store_aside(db, 100, c.ops);
+    REQUIRE(moved.dest.has_value());
+    CHECK(moved.notes.empty());
+    CHECK(moved.pruned.size() == 2); // five sets with the new one: the two oldest go
+    CHECK_FALSE(fs::exists(dir.path / "kv_store.db.planted-10"));
+    CHECK(slurp_file(odd) == "odd");
+}
+
 TEST_CASE("KvStore quarantine: with nothing to move nothing is claimed", "[kv_store][quarantine]") {
     yuzu::test::TempDir dir{"yuzu_test_kvq_"};
     fs::create_directories(dir.path);
@@ -1826,13 +1849,18 @@ TEST_CASE("KvStore quarantine: a sidecar that cannot be moved stops the whole mo
         check_nothing_moved(kvq::move_refused_store_aside(db, 100, c.ops));
         CHECK(names_starting(dir.path, "kv_store.db.planted-").empty());
     }
-    SECTION("its aside name is taken") {
+    SECTION("a taken sidecar aside name takes the next number") {
         const fs::path taken = dir.path / "kv_store.db.planted-100-journal";
         put_file(taken, "taken");
-        check_nothing_moved(kvq::move_refused_store_aside(db, 100, c.ops));
-        CHECK(names_starting(dir.path, "kv_store.db.planted-") ==
-              std::vector<std::string>{"kv_store.db.planted-100-journal"});
+        const auto moved = kvq::move_refused_store_aside(db, 100, c.ops);
+        REQUIRE(moved.dest.has_value());
+        CHECK(moved.dest->filename().string() == "kv_store.db.planted-100-1");
+        CHECK(slurp_file(*moved.dest) == "main");
+        CHECK(slurp_file(dir.path / "kv_store.db.planted-100-1-wal") == "wal");
+        CHECK(slurp_file(dir.path / "kv_store.db.planted-100-1-journal") == "journal");
         CHECK(slurp_file(taken) == "taken");
+        for (const fs::path& live : {db, wal, journal})
+            CHECK_FALSE(fs::exists(live));
     }
     SECTION("the undo cannot finish either") {
         c.ops.move = [&](const fs::path& f, const fs::path& t, std::error_code& ec) {
@@ -1850,7 +1878,74 @@ TEST_CASE("KvStore quarantine: a sidecar that cannot be moved stops the whole mo
         CHECK(slurp_file(journal) == "journal");
         CHECK_FALSE(fs::exists(db));
         CHECK(kvq::sidecar_left_by_a_move(db) == std::optional<fs::path>{journal});
+        // One note for each file still under an aside name: that name and the name it came from.
+        const auto noted = [&](const fs::path& live, const char* aside_name) {
+            return std::ranges::find(moved.notes, std::format("the file from {} is still at {}",
+                                                              live.string(),
+                                                              (dir.path / aside_name).string())) !=
+                   moved.notes.end();
+        };
+        CHECK(noted(wal, "kv_store.db.planted-100-wal"));
+        CHECK(noted(db, "kv_store.db.planted-100"));
     }
+}
+
+#ifndef _WIN32
+TEST_CASE("KvStore quarantine: a sidecar that cannot be examined stops the whole move",
+          "[kv_store][quarantine]") {
+    yuzu::test::TempDir dir{"yuzu_test_kvq_"};
+    fs::create_directories(dir.path);
+    // A 250-byte name: -wal and -shm are only absent, -journal is too long a name to examine.
+    const fs::path db = dir.path / std::string(250, 'k');
+    put_file(db, "main");
+    std::error_code premise;
+    (void)fs::symlink_status(fs::path{db.string() + "-journal"}, premise);
+    REQUIRE(premise == std::errc::filename_too_long);
+    CountingOps c;
+    // Reports success and renames nothing: the real aside name would be too long as well.
+    c.ops.claim = [&c](const fs::path&, const fs::path&, std::error_code& ec) {
+        ++c.claims;
+        ec.clear();
+    };
+    const auto moved = kvq::move_refused_store_aside(db, 100, c.ops);
+    CHECK_FALSE(moved.dest.has_value());
+    CHECK(c.claims == 2); // the move and its undo
+    CHECK(c.moves == 0);
+    CHECK(c.removes == 0);
+    CHECK(std::ranges::any_of(moved.notes, [](const std::string& n) {
+        return n.find("could not examine") != std::string::npos;
+    }));
+}
+#endif
+
+TEST_CASE("KvStore quarantine: a moved file that has a second name keeps its mode",
+          "[kv_store][quarantine]") {
+    yuzu::test::TempDir dir{"yuzu_test_kvq_"};
+    fs::create_directories(dir.path);
+    const fs::path db = dir.path / "kv_store.db";
+    const fs::path other = dir.path / "other-name.bin";
+    const fs::path wal{db.string() + "-wal"}; // one name only: the control
+    put_file(db, "main");
+    put_file(wal, "wal");
+    std::error_code link_ec;
+    fs::create_hard_link(db, other, link_ec);
+    if (link_ec)
+        SKIP("this directory has no hard links");
+    fs::permissions(db, fs::perms::owner_read);
+    fs::permissions(wal, fs::perms::owner_read);
+    const yuzu::test::ScopeExit writable{[&] { // so the temp directory can be removed
+        std::error_code ec;
+        fs::permissions(other, fs::perms::owner_write, fs::perm_options::add, ec);
+    }};
+    const fs::perms before = fs::status(other).permissions();
+
+    CountingOps c;
+    const auto moved = kvq::move_refused_store_aside(db, 100, c.ops);
+    REQUIRE(moved.dest.has_value());
+    CHECK(fs::hard_link_count(*moved.dest) == 2);
+    CHECK(fs::status(other).permissions() == before);
+    const auto wal_mode = fs::status(dir.path / "kv_store.db.planted-100-wal").permissions();
+    CHECK((wal_mode & fs::perms::owner_write) != fs::perms::none); // set as before
 }
 
 TEST_CASE("KvStore quarantine: a sidecar a stopped move left behind is found while kv_store.db is "
@@ -1878,6 +1973,38 @@ TEST_CASE("KvStore quarantine: a sidecar a stopped move left behind is found whi
     CHECK(found() == std::optional<fs::path>{journal});
     put_file(journal, "");
     CHECK_FALSE(found().has_value()); // empty sidecars hold nothing
+
+    // An aside store is a regular file under an aside MAIN name, and nothing else is one.
+    const fs::path aside = dir.path / "kv_store.db.planted-100";
+    fs::remove(aside);
+    put_file(journal, "journal");
+    CHECK_FALSE(found().has_value());
+    const auto found_beside = [&](const char* name) {
+        put_file(dir.path / name, "aside");
+        const bool is_found = found() == std::optional<fs::path>{journal};
+        fs::remove(dir.path / name);
+        return is_found;
+    };
+    for (const char* name :
+         {"kv_store.db.planted-x", "kv_store.db.planted-100-wal", "kv_store.db.planted-",
+          "kv_store.db.planted-100-", "kv_store.db.planted-100-2-3"}) {
+        CAPTURE(name);
+        CHECK_FALSE(found_beside(name));
+    }
+    for (const char* name : {"kv_store.db.planted-100", "kv_store.db.planted-100-2"}) {
+        CAPTURE(name);
+        CHECK(found_beside(name));
+    }
+    fs::create_directory(aside);
+    CHECK_FALSE(found().has_value()); // a directory under an aside name
+    fs::remove(aside);
+    const fs::path target = dir.path / "target.bin";
+    put_file(target, "aside");
+    std::error_code link_ec;
+    fs::create_symlink(target, aside, link_ec);
+    if (link_ec)
+        SKIP("this host does not allow a symbolic link"); // the last row: nothing after it is lost
+    CHECK_FALSE(found().has_value()); // a link under an aside name
 }
 
 TEST_CASE("KvStore quarantine: a sidecar that is a link is never sized through the link",
