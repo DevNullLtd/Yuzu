@@ -24,6 +24,11 @@ context-refs: ["docs/agent-privilege-model.md", "docs/os-capability-matrix.md", 
 
 # ADR-3007: OS-activated read helpers
 
+> **Update (2026-11-28).** The packaged agent unit's bounding set is now two capabilities,
+> `CAP_DAC_READ_SEARCH` and `CAP_SYS_PTRACE`, with three system calls blocked
+> ([ADR-3009](3009-cap-sys-ptrace-on-the-packaged-linux-agent.md)); the "one capability" wording
+> below is from before that grant. The decision here is unchanged.
+
 ## Context
 
 The packaged Linux agent runs as `yuzu-agent` under `NoNewPrivileges=true` with a bounding set of

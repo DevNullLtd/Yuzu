@@ -108,8 +108,8 @@ Run each component under its own system user:
 
 ### Firewall snapshot broker (Linux packages)
 
-The packaged agent unit keeps `NoNewPrivileges=true` and a bounding set of one capability, so it
-cannot read the nftables ruleset or the legacy iptables tables itself. The `.deb` and `.rpm` ship a
+The packaged agent unit keeps `NoNewPrivileges=true` and has no `CAP_NET_ADMIN` in its bounding
+set, so it cannot read the nftables ruleset or the legacy iptables tables itself. The `.deb` and `.rpm` ship a
 root-owned socket unit for that, and the agent unit pulls it in (`Wants=yuzu-fw-snapshot.socket`).
 The units need systemd 239 or later; on a host with the legacy cgroup hierarchy `IPAddressDeny` is
 parsed and not enforced (measured on Rocky 8.10, systemd 239) and the address-family list is the
@@ -298,8 +298,8 @@ the one that faces agents or the database. The shipped composes do not publish i
 gateway cannot verify the firewall or the interface separation. To detect a flood, count
 `ss -Htn state established '( sport = :50063 )'` on the gateway host against the number of
 server replicas, and watch `yuzu_server_gateway_forward_total{status="unavailable"}` on the
-server (commands dropped after three attempts; an alert on its `increase` is recommended and
-none ships). To recover, block the source at the firewall; a process restart does not
+server (commands dropped after three attempts; the alert
+`YuzuGatewayForwardUnavailable` fires on its `increase` over 10 minutes). To recover, block the source at the firewall; a process restart does not
 clear it. The agent listener has the matching
 residual risk: its 60000-connection ceiling bounds file descriptors, but a peer that
 completes the handshake and keeps sending can hold connections open and fill it, after which

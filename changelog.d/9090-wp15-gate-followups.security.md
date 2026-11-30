@@ -1,0 +1,1 @@
+- The release image gate no longer sends the registry token to another scheme or host on a redirect, counts a second `erlang` whose purl carries qualifiers, and shows grype's own error when its version probe fails. (#9088, #9090)

@@ -9,7 +9,9 @@
 // THIS IS HYGIENE, NOT A BOUNDARY. The bit is still permitted on the thread, so code running on it can
 // raise it with the same two calls this header makes, and every other thread of the agent holds it
 // effective throughout. It shrinks what a bug in the matching, row or cursor code can do while it runs on
-// the worker; it does not stop the worker. docs/agent-privilege-model.md says the same.
+// the worker; it does not stop the worker. docs/agent-privilege-model.md says the same. The packaged unit
+// also grants CAP_SYS_PTRACE (ADR-3009); nothing in this header drops it, so it stays in the worker's
+// effective set throughout.
 //
 // MECHANISM. Raw capget(2) and capset(2), header version 3, pid 0 (the calling thread: the raw system
 // calls are per thread, unlike libcap's process-wide setter). Only the effective set is ever written; the

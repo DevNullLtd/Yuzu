@@ -775,7 +775,7 @@ On a `503` other than the collation refusal, wait `retry_after_ms` and retry the
 What a delta does not tell you:
 
 - **`last_seen` is not a change signal.** The daily sync that finds nothing new moves `ci.last_seen` but not `changed_at`, so on an unchanged device `last_seen` in your CMDB goes stale under a delta pull. If you use `last_seen` as a staleness signal for retirement, read it from a full walk or `?agent_id=`.
-- **There is still no removal signal.** A decommissioned device simply stops appearing; a delta never says that a device is gone. Confirm absence with `GET /api/v1/hardware-ci?agent_id=<id>` (without `changed_since`) and retire a configuration item only through your own decommission process. A removals feed (tombstones carrying `agent_id` and `removed_at`) is a planned follow-up, with no date promised. Erasure: `changed_at` and its index live and die with the `device_ci` row, so a decommission deletes them; a copy of a serial number, MAC address or system UUID that your CMDB already holds is NOT erased by a decommission, and until the removals feed exists a delta consumer receives no signal to erase it. The removals feed will need a retention rule under the clock-guarded retention rules and a data classification.
+- **A delta carries no removal signal, but the removals feed does.** A decommissioned device simply stops appearing in `GET /api/v1/hardware-ci`; a delta never says that a device is gone. Pull `GET /api/v1/inventory/removals` (MCP: `list_device_removals`) for that: it lists the devices that were decommissioned, as `agent_id` and `removed_at` only, and covers the installed software as well as the hardware CI (see the consumer recipe under that route). Erasure: `changed_at` and its index live and die with the `device_ci` row, so a decommission deletes them, and a copy of a serial number, MAC address or system UUID that your CMDB already holds is erased by acting on the removals feed (erase what you hold for each `agent_id`, unless the device registered again at or after `removed_at`, compared with `>=`). Never retire a configuration item from the mere absence of a device in a walk; the feed, the confirm read `GET /api/v1/hardware-ci?agent_id=<id>` (without `changed_since`) and your own decommission process are the sources. The feed keeps tombstones for 90 days (`complete_since` says how far back it is complete) and is not a substitute for the periodic full walk.
 - **A device entering the caller's scope does not change its record,** so it would not appear in a scoped delta. That is why `changed_since` needs a global-read credential, and a scope-confined caller who sends it is refused (`400`, terminal, naming no device and no count). Such a caller keeps using the full walk.
 - **The value is bound to the cursor.** A `cursor` issued for one `agent_id` or one `changed_since` is refused with another (`400`, `invalid cursor; restart from the first page`): restart from the first page (omit `cursor`) when you change either.
 
@@ -863,6 +863,135 @@ printf '%s\n' "$first" > "$tmp" && mv "$tmp" "$state"   # only after an empty ne
 If the script exits early, the state file is untouched and the next run repeats the same delta from page 1 (it never resumes a cursor). Run the script under an overall `timeout` (for example `timeout 3600 ./delta.sh`) so that a hung consumer step, such as a stalled upsert, cannot hold the lock for ever and make every later run skip. A run that is skipped or stuck gives no other signal, so alert when the state file's modification time is older than twice the schedule interval (or the file is missing after the first full walk should have completed). A `SIGKILL` or an out-of-memory kill skips the `trap` and can leave two files behind: the token header file from `mktemp` (mode 600, it holds the token) and `$state.XXXXXX`; delete stale ones. The loop has no retry: production code retries a `503` on the same cursor as described above, and handles a persistent delta `503` as in "Delta sync" step 6.
 
 **Audit:** `inventory.devices.ci`, one row per served page, written after the read and fail-closed: serial, system UUID, MAC and the chassis and board serials are personal data, so a page whose audit row does not persist is not served. The detail is `hardware CI records (REST): rows=<n>[ page=continuation] scope=<fleet|authority_scoped>`; it never lists device ids. The target is `Inventory`/`fleet`, or `Agent`/`<agent_id>` when `agent_id` was given. A failed store read writes the same verb with `result=failure`. A named `agent_id` outside the caller's scope writes ONE `result=denied` row (detail `hardware CI records (REST) state=agent_id outside the caller's scope`, target `Agent`/`<agent_id>`) and the answer is the same empty page as for a device with no record; a scope over 10,000 devices with no `agent_id` writes one `result=denied` row (detail `hardware CI records (REST) state=scope too wide`), and a scope-confined caller that sends `changed_since` writes one `result=denied` row (detail `hardware CI records (REST) state=changed_since needs global read`; a served delta page carries the same `success` detail as a full page). Two kinds of row are fail-closed: the `success` row of a served page and the `denied` row of a named out-of-scope `agent_id` (if either does not persist, nothing is served). Two kinds are best effort, because nothing is served on those paths and the answer is an error either way: the `denied` rows of the two scope refusals (scope over 10,000 devices, and `changed_since` from a scope-confined caller) and the `failure` rows. A best-effort row that does not persist can mark the response `Sec-Audit-Failed: true` (the `400` of either scope refusal, or the `503` of an unreadable store; the row for an unwired provider never sets it), and the error stands. A served delta page writes the same `success` row as a full page: its detail carries no delta marker, so the audit trail cannot tell a delta read from a full read. A request refused for a malformed parameter or cursor writes no row, because nothing was served. Field-level detail is in [audit-log.md](audit-log.md).
+
+---
+
+#### `GET /api/v1/inventory/removals`
+
+The device removals feed: one keyset page of tombstones, one per device that was decommissioned (`DELETE /api/v1/sle/agents/{agent_id}`). It is the signal a CMDB needs to erase what it holds for a device that is gone, because a decommission deletes the device's rows and a pull of `GET /api/v1/hardware-ci` or of the installed-software inventory then simply stops returning them. One feed covers both: the route is named for the device, not for hardware, because the instruction to the consumer is "erase everything you hold for this device" (the hardware CI and the installed software alike). MCP twin: `list_device_removals` (see `docs/user-manual/mcp.md`). Every page also names the database's **epoch**, so a consumer can tell that the database was restored or failed over since it kept its watermark (see "Restore and failover detection" below).
+
+**Permission:** `Inventory:Read`, via `require_fleet_read`, the only gate on the route. It needs a credential with a fleet-wide `Inventory:Read` grant, the same one a `changed_since` delta needs (see "Credential for a delta account" under `GET /api/v1/hardware-ci`). A caller whose read is confined to a scope is refused, and never answered with a partial list: a removed device has left every management group, so a scope cannot be applied to its tombstone. The refusal depends on the caller. A management-group caller gets a terminal `400` with a remediation naming the credential it needs. A service-scoped token gets `403` when RBAC enforcement is off or the ITServiceOwner ceiling lacks `Inventory:Read`, and the terminal `400` (the same scope refusal) when RBAC is on and the ceiling admits it. The MCP twin always refuses a service-scoped token. The refusal is decided after the arguments are parsed and before any store read, so a request with bad arguments gets only the argument `400`.
+
+**What a tombstone holds.** `agent_id` and `removed_at` (epoch seconds, database clock) and nothing else. It carries no hostname, serial number, MAC address or system UUID, so a copy of the feed is not a second copy of the data that was erased. A tombstone is the record that a decommission happened, not a ban: the feed does not stop a still-running agent from registering and reporting again, which repopulates the device's rows (see the recipe below).
+
+**Query parameters:**
+
+| Parameter | Meaning |
+|---|---|
+| `removed_since` | **Required.** Only tombstones whose `removed_at` is at or after this value, in Unix epoch seconds (decimal digits only). Pass the `next_removed_since` your previous run kept. The accepted range is 0 up to the server's current time plus 60 seconds. A missing, malformed, negative or future value is a `400`. A value older than the server's `complete_since` (below) is a terminal `400` (message `removed_since is older than this server's removal history (complete_since=<epoch>): keep next_removed_since from a first page requested with removed_since set to the current time, then run a full walk of GET /api/v1/hardware-ci and of the installed-software inventory, reconcile, and continue from the kept value`, with `<epoch>` replaced by the server's `complete_since`). The message gives the order to follow: take a fresh watermark first, walk afterwards. |
+| `cursor` | The `next_cursor` of the previous page. Omit it for the first page; an empty `cursor=` means "not given". It is opaque, has its own format (not the `GET /api/v1/hardware-ci` cursor), is bound to the `removed_since` it was issued for and to the database epoch it was issued under, and a cursor issued for a different `removed_since` is refused as `invalid cursor; restart from the first page`. A cursor issued under a different epoch is refused with the epoch `400` of the `epoch` row below, whether or not you send `epoch`, so a walk that spans a restore or failover is never continued. Do not parse it. |
+| `epoch` | Optional, and recommended on every request. The `epoch` that the first page of your last walk returned (`e1:` and 16 lowercase hex digits, for example `e1:4be1a07c93d25f68`); keep it together with that page's `next_removed_since`. It is checked on EVERY request, cursor pages included, against the database's current epoch, and a mismatch is a terminal `400` (message `database epoch changed (restore or failover): request a first page with removed_since set to the current time and no epoch parameter, keep its next_removed_since and epoch, then run the full walks of GET /api/v1/hardware-ci and of the installed-software inventory, reconcile, and continue from the kept values`). A value that is empty or is not an epoch token is a `400` (message `invalid epoch (expected the epoch string a previous page returned: e1: and 16 lowercase hex digits)`). A request without `epoch` is served as before and is NOT protected against a database restore (only a cursor carries its own epoch, which protects a walk in progress). The value is opaque: compare it for equality, never parse it. Omit `epoch` on the re-baselining first page, then send the new one on every pull: a first page sent WITH the stale `epoch` is refused again, so a worker that keeps sending it loops on terminal `400`s. |
+| `limit` | Tombstones per page, `1` to `1000`, default `100`. An integer outside the range is clamped; text that is not a plain decimal integer is a `400`. |
+
+A repeated parameter keeps its first value and an unknown parameter is ignored.
+
+**Response:** `{ "data": { "removals": [ { "agent_id": "agent-001", "removed_at": 1762689000 } ], "next_cursor": null, "complete_since": 1754913600, "epoch": "e1:4be1a07c93d25f68", "next_removed_since": 1762689700 }, "meta": { "api_version": "v1" } }`.
+
+- `removals` is ordered by the order the tombstones were recorded (a keyset on an append-only sequence), not by `agent_id` and not by `removed_at`. The page can be empty (`[]`): nothing was removed at or after `removed_since`.
+- `next_cursor` is `null` on the last page. A non-empty value means more remain, so never take a short page as the last.
+- `epoch` is on EVERY page: a token (`e1:` and 16 lowercase hex digits) that names this database's identity and timeline for the feed. It is worked out from the database cluster's identity, its current WAL timeline and the identity of the `device_removal` table, on each request (nothing is stored), and it stays the same on every page, across routine restarts of the database and of the server, until the database is restored, failed over or recreated. Keep it together with `next_removed_since`, from the SAME first page, and send it back as `epoch` on every pull. It is not folded into `next_removed_since`, which stays the integer that `GET /api/v1/hardware-ci` uses too.
+- `complete_since` is the epoch second from which the feed is complete: tombstones older than the retention window are pruned. It is the STORED claim and the route reports it as stored. A usable claim takes only three kinds of value: the seed (the database clock at creation minus 300 seconds); the cutoff of a committed deleting prune pass, raised in that pass's own transaction from the same cutoff the pass used to delete (so it is never ahead of a delete that did not commit); or, after a repair (below), the database clock at the moment of the repair. No retention pass and no automatic repair lowers a usable claim; only the operator repair of a claim a clock step left in the future (the review record's DEVREM-CLOCK-STEP, with the runbook in the server administration guide) or a hand edit can. On a new deployment it stays at the seed (the creation time minus 300 s) until a retention pass first deletes expired tombstones, which cannot happen before the store is about 90 days old. It is therefore never above the `next_removed_since` of a first page in the normal case, and a watermark the route handed out is not refused later because the claim slid. A forward step of the database clock below one day is not flagged by the retention guard and moves the claim by that step, leaving it ahead of the true "now minus 90 days" by less than one day: a consumer lagging into that band gets the refusal below and re-baselines, and is never served a short page. A larger step moves it by the full step once it has been held for several hourly passes, and a step over 90 days that is then corrected backward leaves the claim in the future, so `removed_since` set to the current time is refused as too old until real time passes the claim or an operator repairs it. A refusal is always the answer, never a short page, provided the claim row was not edited by hand (the claim is honest about the deletes that happened). A `removed_since` below it is refused (above) rather than answered with a feed that silently lacks removals.
+
+**Repair of the claim.** The claim is one stored row. Every hourly retention pass that holds the lock and is not declined (a pass that finds nothing expired included) first checks it, before it deletes anything: a missing row, or a value that is not 10 to 18 decimal digits with no leading zero (the pattern `^[1-9][0-9]{9,17}$`: a word, an empty or negative value, a zero-padded value such as `0000000001`, a 19-digit value, or any epoch second below 1,000,000,000, which is September 2001), is reset to the database clock, and a usable value is left untouched. The pass's own raise to the delete cutoff also tolerates a damaged value. Until the repair has run, a read that finds the claim damaged or missing is the `503` of an unreadable store (the route never guesses a bound), so a damaged claim heals on the next pass that is not declined, normally within an hour. A repair writes a warning to the server log (the `clock_guarded_prune[device_inventory_store]` line that says the every-pass statement changed a row); there is no counter. A read that finds the claim damaged logs one sampled warning, `DeviceInventoryStore: removals complete_since read failed: no value`, and counts a `query_error` read degrade (`yuzu_inventory_read_degrade_total{reason="query_error",source="device_ci"}`): search the log for that string. Because `complete_since` is read last, a request that meets a damaged claim does the whole read first and fails with the `503` at the end, so a consumer that retries every 5 seconds keeps using the shared bulk-read slots until the repair pass has run. After a repair the claim stays at the database clock of the repairing pass until the 90 day cutoff overtakes it (about 90 days), so every consumer whose kept watermark predates the repair is refused as too old and re-baselines, and for the first 300 seconds after the repair a first page answers the retryable `503` above; a valid claim that is far too low is not repaired and corrects itself at the next pass that deletes something. A consumer whose kept watermark is older than the repaired claim gets the terminal `400` for a too-old `removed_since` and re-baselines. The repair covers only a claim that is missing or not a usable number. It does not detect a hand edit to another plausible number, and it does not lower a claim that sits in the future after a database clock step (the operator repair in the server administration guide, "Device removals feed: repairing the completeness record after a clock anomaly", applies there).
+- `page_bytes_capped` is present (`true`) only when the page ended early at the 4 MiB byte budget; it is absent otherwise. Such a page still carries a non-empty `next_cursor`, so keep following it.
+- `next_removed_since` is present on the FIRST response of a walk only (the response that carries no `cursor`); cursor pages omit the key entirely (absent, not `null`, not `0`). It is the database clock when that first page is served, minus 300 seconds, in epoch seconds, and it is the value to keep for the next pull. It is never below `complete_since`: a first page whose watermark would be below it (the claim was repaired to the clock within the last 300 seconds) is refused with a retryable `503` and a `Retry-After` header instead, and the same request succeeds once the claim is 300 seconds old. The 300 seconds are the same margin as `GET /api/v1/hardware-ci`'s `next_changed_since`: a tombstone committed late, behind a transaction that stayed open, is still at or above the watermark. It is an estimate, not a proof, so run the periodic full walk below.
+
+**Read order.** A request that passes its argument and scope checks takes a bulk-read slot, then reads the database epoch and compares it with the `epoch` parameter (when given) and with the epoch inside the `cursor` (when given): a mismatch is the terminal epoch `400` before any row is read, so nothing is discarded; an epoch that cannot be read is the `503` of an unreadable store. It then reads the page of tombstones (and, on a first page, the watermark), and only then reads `complete_since` and checks it against `removed_since`. The completeness check comes last on purpose: a prune that commits while the request is in flight is caught by it, the rows already read are discarded and the request is refused with the terminal `400`. A request the prune overtakes is refused, never served short. The refusal for a first page whose watermark is below the claim (the retryable `503` after a repair) is decided at the same point, after the rows and the claim are read and after the too-old check, and nothing is served. The prune pass raises `complete_since` in the same transaction as its delete, so the two are never out of step.
+
+**Restore and failover detection.** A database restore reverts the tombstones, the claim and the identity sequence together, so a watermark or a cursor that a consumer kept no longer describes the feed: a removal recorded after the backup is simply gone, and new tombstones can reuse sequence numbers the consumer has already passed. The `epoch` lets the feed say so. A consumer that sends `epoch` is refused with the terminal `400` when the epoch changed; a consumer that does not send it is served as before and is not protected (its cursors still are, because a cursor carries its epoch). The epoch is computed from the cluster identity, the WAL timeline, the table identity and an optional operator nonce, which only the documented epoch bump statement writes (below).
+
+| The epoch CHANGES (the feed refuses a consumer that sends `epoch`) | The epoch does NOT change by itself (not detected automatically; the operator bump closes them) |
+|---|---|
+| A point-in-time or base-backup restore that is promoted onto a new timeline. | A file-system or virtual-machine snapshot of a stopped primary that is reverted. |
+| A `pg_dump` and `pg_restore` into a new cluster (a new cluster identity), or into the same cluster (a new `device_removal` table). | A base backup restored without a recovery signal file, so that it recovers on the same timeline (crash recovery). |
+| A failover to a standby (a new timeline). | A data-only restore into the same table (for example `pg_restore --data-only`). |
+| The promotion of a logical replica (its cluster has a different system identifier, so the epoch differs even though the timeline may not). | Two promotions that land on the SAME timeline number from the same base backup (a restore re-run from the same backup, an archive that lacks the earlier timeline history file, diverged clones or a split-brain promotion): the cluster identity, the timeline and the table are all equal, so the epoch repeats while the data differs. |
+| | `TRUNCATE ... RESTART IDENTITY` on the `device_removal` table (the table is the same, the epoch is unchanged and the sequence starts again). |
+
+The left column has one false positive by design. A failover changes the timeline whether or not it lost anything: if replication lost nothing, a consumer is refused needlessly and re-baselines once; if asynchronous replication lost recent tombstones, the refusal is the correct answer. Every failover or promotion therefore costs each consumer that sends `epoch` one full re-baseline (a first page and the full walks). The right column is the limit of the automatic detection. The operator closes those five by running the documented epoch bump after the restore: one SQL statement that stores a fresh random nonce, which is part of the epoch, so every consumer that sends `epoch` is refused on its next pull and re-baselines. The statement, who runs it and when are in the runbook [Device removals feed: operator epoch bump after a restore](server-admin.md#device-removals-feed-operator-epoch-bump-after-a-restore). The bump is manual: nothing runs it for the operator, it helps only if it is run, and until it is run the feed goes on answering `200` after a restore of one of those kinds, with the periodic full walk (and an operator who tells the consumers) the only cover. Running it when unsure costs each consumer one re-baseline. A managed PostgreSQL service that replicates storage underneath the database may keep the timeline across a failover (not verified): on such a service treat a failover as the same-timeline case above and run the bump after it. This feed's restore detection does not extend to `GET /api/v1/hardware-ci` (see "Delta sync" above, whose restore rule is unchanged).
+
+**Errors:**
+
+| Status | Meaning |
+|---|---|
+| `200` | A page. |
+| `400` | `removed_since` is missing, malformed, negative or in the future; `removed_since` is older than `complete_since` (terminal, message above); `limit` is not an integer; `cursor` is malformed, over 2,048 bytes, is not valid UTF-8, or was issued for a different `removed_since` (message `invalid cursor; restart from the first page`); `epoch` is empty or is not an epoch token (message above); the `epoch` sent, or the epoch inside the `cursor`, is not the database's current epoch, because the database was restored or failed over (terminal, message above, with a remediation that repeats the order; no `retry_after_ms`); or the caller is scope-confined (a management-group caller, or a service-scoped caller whose RBAC ceiling admits `Inventory:Read`: terminal, with a remediation naming the credential it needs). |
+| `401` / `403` | Unauthenticated, or the caller lacks `Inventory:Read` (the same refusals as `GET /api/v1/hardware-ci`, including an engine principal without an explicit grant). A service-scoped token gets `403` when RBAC enforcement is off or its ITServiceOwner ceiling lacks `Inventory:Read`; with RBAC on and a ceiling that admits it, it gets the terminal `400` above instead. |
+| `429` | The server's per-source-address rate limit (and, for an engine principal, its own per-principal limits); wait and retry the same cursor. |
+| `503` | The store could not be read, including its epoch (`retry_after_ms` 5000), the audit row for the page could not be persisted (the page is withheld; `Sec-Audit-Failed: true`, `retry_after_ms` 5000), every bulk-read slot on this replica is taken (`retry_after_ms` 2000, `Retry-After: 2`, nothing read, no audit row), or a FIRST page is requested within 300 seconds after a repair of the completeness claim (`Retry-After` is the exact wait in seconds, 1 to 600, with the same wait in milliseconds in `retry_after_ms`; nothing is served and no audit row is written; the message reads "the device removals feed is refreshing its completeness record after a repair; retry after the hint"). A failed store read is never a `200` with an empty page. |
+
+Every response this route produces carries `Cache-Control: no-store`, and a refusal carries the A4 error envelope. Wait `retry_after_ms` and retry the SAME cursor on a `503`; the exception is the first-page refusal after a repair, which has no cursor: wait the `Retry-After` and send the SAME first request again (no cursor). A `400` is terminal and retrying it unchanged cannot succeed.
+
+**Bulk-read slots.** The route takes one of the same per-replica bulk-read slots as `GET /api/v1/hardware-ci` and shares its cap (`--hardware-ci-read-concurrency`, see [server-admin.md](server-admin.md#bulk-device-ci-read-concurrency)), so a removals pull and a hardware pull compete for the same capacity. Walk one page at a time.
+
+**Examples.** Set `TOKEN` to an API token that holds a fleet-wide `Inventory:Read` grant (see above). First page of a walk, asking for removals since a time (`1762600000`) with `limit=2`; the response carries two rows, a non-null `next_cursor` (more remain), the `epoch` and `next_removed_since`, which are the pair to keep. This first page is requested without `epoch`, because there is nothing kept yet to send:
+
+```bash
+curl -sS -H "Authorization: Bearer $TOKEN" \
+  "https://yuzu.example.com/api/v1/inventory/removals?removed_since=1762600000&limit=2"
+```
+
+```json
+{
+  "data": {
+    "removals": [
+      { "agent_id": "agent-001", "removed_at": 1762689000 },
+      { "agent_id": "agent-017", "removed_at": 1762689412 }
+    ],
+    "next_cursor": "r1:998f4d3b5efac0b9:Mjo0Mh8xOTplMTo0YmUxYTA3YzkzZDI1ZjY4Hw",
+    "complete_since": 1754913600,
+    "epoch": "e1:4be1a07c93d25f68",
+    "next_removed_since": 1762689700
+  },
+  "meta": { "api_version": "v1" }
+}
+```
+
+A cursor page: pass the `next_cursor` back with the SAME `removed_since` (a cursor issued for another `removed_since` is refused) and the kept `epoch` (a cursor issued under another epoch is refused with the epoch `400`). The response carries the `epoch` again and has no `next_removed_since`:
+
+```bash
+curl -sS -H "Authorization: Bearer $TOKEN" \
+  "https://yuzu.example.com/api/v1/inventory/removals?removed_since=1762600000&epoch=e1:4be1a07c93d25f68&cursor=r1:998f4d3b5efac0b9:Mjo0Mh8xOTplMTo0YmUxYTA3YzkzZDI1ZjY4Hw"
+```
+
+Exact boundary: the filter is `removed_at >= removed_since`, so a `removed_since` equal to a tombstone's `removed_at` returns that tombstone again (delivery is at-least-once), and one second later does not:
+
+```bash
+curl -sS -H "Authorization: Bearer $TOKEN" \
+  "https://yuzu.example.com/api/v1/inventory/removals?removed_since=1762689000&epoch=e1:4be1a07c93d25f68"
+```
+
+A refused epoch: the database was restored or failed over since you kept the epoch. The answer is a terminal `400` (`retry_after_ms` is `null`; do not retry it unchanged), and the next step is the re-baseline of recipe step 7:
+
+```json
+{
+  "error": {
+    "code": 400,
+    "message": "database epoch changed (restore or failover): request a first page with removed_since set to the current time and no epoch parameter, keep its next_removed_since and epoch, then run the full walks of GET /api/v1/hardware-ci and of the installed-software inventory, reconcile, and continue from the kept values",
+    "correlation_id": "req-18f2a1c3d-2b",
+    "retry_after_ms": null,
+    "remediation": "request a first page with removed_since set to the current time and no epoch parameter, keep its next_removed_since and epoch, then run full walks of the hardware CI and the installed software, reconcile your copy, and continue pulling removals from the kept values"
+  },
+  "meta": { "api_version": "v1" }
+}
+```
+
+**Consumer recipe.** The feed says which devices were decommissioned; it does not carry the devices' data, so the consumer erases its own copy.
+
+1. Keep two values between runs, as a pair: the `next_removed_since` and the `epoch` of the first response of the last complete pull. To start, do the steps in this order: (a) call this route with `removed_since` set to the current time (epoch seconds) of an NTP-synchronised host (a consumer clock more than 60 s ahead of the server is refused as a future value) and WITHOUT `epoch`, and keep both the `next_removed_since` and the `epoch` from that first page (right after a repair of the completeness claim this first page can answer the retryable `503` for up to 300 seconds: wait the `Retry-After` and send the SAME request again; give up after about 10 minutes of continuous refusals); (b) only then run the full walks of `GET /api/v1/hardware-ci` and of the installed-software inventory and reconcile your CMDB against them; (c) then continue pulling removals, using the kept values as the first `removed_since` and `epoch`. The watermark must be taken BEFORE the walks: a device decommissioned while the walks run then falls at or after the kept value and is delivered by (c), whereas a watermark taken after the walks would never deliver a removal that landed during them.
+2. Each run, request `removed_since=<kept value>&epoch=<kept epoch>` and follow `next_cursor` until it is `null`, sending the same `epoch` on every page. Replace both kept values with this run's first-response `next_removed_since` and `epoch` (the pair from the SAME page) only after the walk reached the end; after a failed or partial walk, reuse the old value and restart from the first page (never resume a saved cursor across runs).
+3. For each `agent_id`, erase the hardware CI and the installed software your CMDB holds for that device, UNLESS the device registered again after `removed_at`: a hardware record whose `changed_at` is at or after `removed_at`, or installed software whose `last_seen` is at or after `removed_at`, belongs to a device that came back, so keep it. The test is `>=`: a device that registered again in the same second as `removed_at` keeps its row. `removed_at` is the database clock and the software `last_seen` is the server receipt time on a replica, so a gap under 300 seconds is "keep it and verify on the next full walk". A tombstone does not block re-ingest; a decommission of a device whose agent is still running is undone by that agent's next report, and the feed will carry the tombstone for it regardless. A tombstone means the DEVICE store deleted its rows, not that all ten cascade stores did: a partial cascade can leave software rows that a walk made before the operator retries the decommission returns again, so apply the "registered again after `removed_at`" test to EVERY row of any later walk for a tombstoned `agent_id`, not only to the first. The two timestamps are in different clock domains (`removed_at` is the database clock; software `last_seen` is the server receipt time on a replica), so a gap under 300 seconds is "keep it and verify on the next full walk".
+4. Delivery is at-least-once. A tombstone can be read again on the next pull (the filter is `removed_at >= removed_since`), and a decommission whose cascade failed and was retried records another tombstone for the same `agent_id`. Erasing a device already erased is a no-op, so the step must be idempotent.
+5. Run the periodic full walk (weekly) of `GET /api/v1/hardware-ci` and of the installed-software inventory, and reconcile your CMDB against it. It is the backstop for the 300 second margin (an estimate) and for everything the feed deliberately does not cover: it reports no removal that happened before `complete_since`, and it carries no removal for a device that stopped reporting but was never decommissioned. It is also the backstop for a database restore of a kind the epoch cannot detect by itself when the operator did not run the epoch bump (see "Restore and failover detection").
+6. Tombstones are kept for 90 days. A consumer whose `removed_since` is older than `complete_since` receives the terminal `400`; `complete_since` is never later than about 90 days back (except on a store younger than about 90 days, where it is the seed (the creation time minus 300 s), and after a repair, where it is the database clock of the repair until the 90 day cutoff overtakes it (about 90 days)), so a consumer that pulls within 90 days is not refused, except that a repair of the claim refuses every consumer whose kept watermark predates it (a longer gap may be served or refused: always act on the refusal). Repeat the start sequence of step 1: call this route with `removed_since` set to the current time and keep the `next_removed_since` of that first page; then run the full walks and reconcile; then continue pulling from the kept value. A first page requested with the current time as `removed_since` is accepted in the normal case, because `complete_since` is never later than a first page's `next_removed_since`. Right after a repair of the claim it is not: for about a second it can be refused as too old (the terminal `400`, because `removed_since` is below the repair value by second rounding, or by as many seconds as your clock lags the server), and then for up to 300 seconds it answers the retryable `503`; wait the `Retry-After` (up to 301 seconds) and send the SAME request again, and give up only after about 10 minutes of continuous refusals.
+7. A `400` with the epoch message means the database was restored or failed over since your pair was kept, or since your cursor was issued. It is terminal: discard the kept pair and any saved cursor, then repeat the start sequence of step 1 (a first page requested with `removed_since` set to the current time and WITHOUT the stale `epoch`: send no `epoch` parameter at all, or you are refused again; keep both values; run the full walks and reconcile; continue from the kept values). If that first page answers the retryable `503` (a repair of the completeness claim in the last 300 seconds), wait the `Retry-After` and send the same first request again. The epoch detects the restore and failover kinds listed under "Restore and failover detection" and does not detect the others there on its own (a reverted snapshot of a stopped primary, a base backup restored without a recovery signal file, a data-only restore into the same table, two promotions that land on the same timeline number, `TRUNCATE ... RESTART IDENTITY`): the operator closes them by running the documented epoch bump after the restore ([Device removals feed: operator epoch bump after a restore](server-admin.md#device-removals-feed-operator-epoch-bump-after-a-restore)), which makes your next pull refuse and sends you here. If the operator did not run it, the feed keeps answering `200`, so the operator must tell every consumer to repeat step 1. A consumer that does not send `epoch` is not protected against a restore at all (its cursors still are), and must be told by the operator after ANY restore (the same rule as the hardware delta, "Delta sync" above).
+8. What Yuzu does not guarantee: there is no per-consumer acknowledgement, a consumer that is past the 90 day horizon keeps its copy until its own full walk, and erasing the CMDB's copy of a decommissioned device is the consumer's duty as controller. The feed is the signal, not the erasure.
+
+A removals pull needs the same global credential as a delta; mint it as described in "Credential for a delta account" under `GET /api/v1/hardware-ci`.
+
+**Audit:** `inventory.devices.removals`, one row per served page, written after the read and fail-closed on the behavioural-PII tier (the `503` with `Sec-Audit-Failed: true` above). The device identifier is still tied to a decommission event, so a page whose audit row does not persist is not served. The detail never lists device ids. A failed store read writes the same verb with `result=failure`. A read refused as busy writes no audit row, neither does the retryable refusal of a first page right after a repair of the completeness claim (on REST; the MCP twin writes only its generic per-call row, never the domain row), and neither does a refused argument (a missing, malformed, future or too-old `removed_since`, a bad `limit` or `cursor`, an empty or malformed `epoch`, or an epoch mismatch). A scope-confined caller's `400` writes one `result=denied` row, best effort on REST. See the `inventory.devices.removals` row of [audit-log.md](audit-log.md).
+
+**Retention.** A background pass deletes tombstones older than 90 days, under the clock-guarded retention rules (`docs/clock-guarded-retention.md`), and records in the store how far back the feed is complete (`complete_since`). The same pass first repairs a missing or damaged `complete_since` row (see "Repair of the claim" above); a database restore or failover is detected by the `epoch`, which the pass does not touch.
 
 ---
 
@@ -1197,7 +1326,9 @@ Remove an agent from a management group.
 }
 ```
 
-**Errors:** `400` if `agent_id` is over 256 bytes (`agent_id must be at most 256 bytes`; no audit row), and `400` if it contains a NUL or other control byte, or is not valid UTF-8 (audited `management_group.remove_member`, `result=denied`, `detail=invalid_agent_id`); a member whose stored id already carries a control byte therefore cannot be removed through this route (see the upgrade note in `upgrading.md`). `404` if the group id in the path is over 256 bytes (no row). There is no check that the group or the member exists: removing an absent member, or from a group that does not exist, answers `200` and writes the `attempted` and `success` rows for a change that did nothing. `503` if the store could not apply the removal (audited `result=failure`, `detail=store_error <agent_id>`). `503` with `Sec-Audit-Failed: true` if the `attempted` audit row that is written before the removal cannot be stored: nothing is removed. `removed: true` and the success audit row are only produced after the store reports the removal. If only the outcome row cannot be stored the `200` stands and the response carries `Sec-Audit-Failed: true`. The session and the permission are checked again after the `attempted` row.
+`removed` is `true` when a static member row was removed and `false` when none matched: an absent member, an absent group or a dynamic member (the snapshot of a `Service:` group, which this call never removes; the root group's enrolment rows are static, so this call removes one and the agent rejoins at its next registration). Either is a `200`, not an error, so a mistyped `agent_id` can be told from a removal. The success audit row records the same as `removed=true` or `removed=false` after the agent id; read it from a `result=success` row only, because the agent id is caller text that may hold spaces (see `audit-log.md`).
+
+**Errors:** `400` if `agent_id` is over 256 bytes (`agent_id must be at most 256 bytes`; no audit row), and `400` if it contains a NUL or other control byte, or is not valid UTF-8 (audited `management_group.remove_member`, `result=denied`, `detail=invalid_agent_id`); a member whose stored id already carries a control byte therefore cannot be removed through this route (see the upgrade note in `upgrading.md`). `404` if the group id in the path is over 256 bytes (no row). There is no check that the group or the member exists: removing an absent member, or from a group that does not exist, answers `200` and writes the `attempted` and `success` rows for a change that did nothing. `503` if the store could not apply the removal (audited `result=failure`, `detail=store_error <agent_id>`). `503` with `Sec-Audit-Failed: true` if the `attempted` audit row that is written before the removal cannot be stored: nothing is removed. The success response and the success audit row are produced only after the store has answered. If only the outcome row cannot be stored the `200` stands and the response carries `Sec-Audit-Failed: true`. The session and the permission are checked again after the `attempted` row.
 
 ---
 
@@ -1282,7 +1413,7 @@ Assign a role to a principal within this management group. Only the `Operator` a
 }
 ```
 
-**Other errors:** `400` if `role_name`, `principal_id` or `principal_type` contains a NUL or other control byte (audited `management_group.assign_role`, `result=denied`, `detail=invalid_role_name`, `invalid_principal_id` or `invalid_principal_type`), or if any of the three is not valid UTF-8; `400` (no audit row) if `principal_type` is anything other than `user` or `group` (`engine` is refused by the store with its own `400`, since engine principals cannot hold scoped role assignments); once the body is a JSON object whose `principal_type`, `principal_id` and `role_name`, where present, are strings, with `principal_id` and `role_name` present (`400`, no row, otherwise), the permission check comes first, so a caller without rights on the group gets `403` and no `management_group.*` audit row whatever the field values hold (the permission check writes its own `auth.*` denied row); `404` if the group does not exist (no audit row, no retry hint); `503` if the store could not apply the assignment (audited `result=failure`, `detail=store_error`, with a retry hint). `assigned: true` and the success audit row are only produced after the store reports the assignment.
+**Other errors:** `400` if `role_name`, `principal_id` or `principal_type` contains a NUL or other control byte (audited `management_group.assign_role`, `result=denied`, `detail=invalid_role_name`, `invalid_principal_id` or `invalid_principal_type`), or if any of the three is not valid UTF-8; `400` (no audit row) if `principal_id` is longer than 1024 bytes (`principal_type, principal_id and role_name must be 1-1024 bytes`; the access review freezes and attests this row by exactly those fields, so a longer one could never be reviewed; an empty `principal_id` or `role_name`, a `role_name` other than Operator or Viewer, and a bad `principal_type` are answered earlier by their own refusals); `400` (no audit row) if `principal_type` is anything other than `user` or `group` (`engine` is refused by the store with its own `400`, since engine principals cannot hold scoped role assignments); once the body is a JSON object whose `principal_type`, `principal_id` and `role_name`, where present, are strings, with `principal_id` and `role_name` present (`400`, no row, otherwise), the permission check comes first, so a caller without rights on the group gets `403` and no `management_group.*` audit row whatever the field values hold (the permission check writes its own `auth.*` denied row); `404` (no audit row, after the permission check) if the group id in the path is over 256 bytes; `404` if the group does not exist when the request is checked (no audit row, no retry hint; a group deleted after the `attempted` row is stored writes a `group_not_found` failure row and answers `404` too); `503` if the store could not apply the assignment (audited `result=failure`, `detail=store_error <principal_id>:<role_name>`, with a retry hint). **Audit-first (#6969, ADR-0033 section 9):** a `management_group.assign_role` `result=attempted` row is stored before the assignment, and `503` with `Sec-Audit-Failed: true` answers (nothing assigned) when it cannot be stored; the session and the permission are decided again after it (`401` / `403`, `result=failure`, `session_revoked` / `permission_revoked`); the engine-principal refusal is a `400` with its own fixed message and a `validation_refused` failure row; a lost outcome row keeps the `201` and sets `Sec-Audit-Failed: true`. The rows and their details are in `audit-log.md`.
 
 ---
 
@@ -1306,12 +1437,14 @@ Remove a role assignment from this management group.
 
 ```json
 {
-  "data": { "unassigned": true },
+  "data": { "unassigned": true, "removed": true },
   "meta": { "api_version": "v1" }
 }
 ```
 
-**Errors:** `400` if `role_name`, `principal_id` or `principal_type` contains a NUL or other control byte, or is not valid UTF-8 (audited `management_group.unassign_role`, `result=denied`, `detail=invalid_role_name`, `invalid_principal_id` or `invalid_principal_type`); a grant whose stored `principal_id` or `role_name` already carries a control byte therefore cannot be removed through this route (see the upgrade note in `upgrading.md`). `503` if the store could not apply the removal (audited `result=failure`, `detail=store_error`). `unassigned: true` and the success audit row are only produced after the store reports the removal.
+`unassigned` is always `true` on success: the call is idempotent, and removing a grant that is not held is not an error. `removed` is `true` when a grant row was removed and `false` when none matched, so a mistyped `principal_id` or `role_name` can be told from a removal; the audit row records the same as `removed=true` or `removed=false`.
+
+**Errors:** `400` if the body is not a JSON object whose `principal_type`, `principal_id` and `role_name` are strings (no audit row); `400` if `role_name`, `principal_id` or `principal_type` contains a NUL or other control byte, or is not valid UTF-8 (audited `management_group.unassign_role`, `result=denied`, `detail=invalid_role_name`, `invalid_principal_id` or `invalid_principal_type`); a grant whose stored `principal_id` or `role_name` already carries a control byte therefore cannot be removed through this route (see the upgrade note in `upgrading.md`). `404` (no audit row; answered before the permission check and the body checks) if the group id in the path is over 256 bytes; a group that does not exist within that bound is the idempotent call (`200`, `removed:false`, with its two rows), so a row that names a deleted group stays removable; `503` if the store could not apply the removal (audited `result=failure`, `detail=store_error <principal_id>:<role_name>`). **Audit-first (#6969, ADR-0033 section 9):** a `management_group.unassign_role` `result=attempted` row is stored before the removal, and `503` with `Sec-Audit-Failed: true` answers (nothing removed) when it cannot be stored; the session and the permission are decided again after it (`401` / `403`, `result=failure`, `session_revoked` / `permission_revoked`); a lost outcome row keeps the `200` and sets `Sec-Audit-Failed: true`. The success response and the success audit row are produced only after the store has answered; a store-fault `503` writes the failure row and no success row. The rows and their details are in `audit-log.md`.
 
 ---
 
@@ -3601,12 +3734,14 @@ Check whether the current user has a specific permission.
 #### `GET /api/v1/rbac/roles/assignments`
 
 Fleet-wide "who currently holds which RBAC role": every
-`(principal_type, principal_id, role_name)` grant row on record, across all
-three principal types (user/group/engine), in one bulk read. This reuses the
-same `RbacStore::list_all_principal_roles_checked()` bulk read the SOC 2
-CC6.2 access-review export (`GET /api/v1/access-reviews/export`) is built on
-— it is the complete, ungated grant table, not a management-group-confined
-slice.
+`(principal_type, principal_id, role_name)` grant row held fleet-wide, across
+all three principal types (user/group/engine), in one bulk read of
+`RbacStore::list_all_principal_roles_checked()`. It is the complete, ungated
+fleet-wide grant table, not a management-group-confined slice. It lists
+**fleet-wide grants only**: a role granted on a management group does not
+appear here. For the complete grant population, management-group role grants
+included, use the access-review export (`GET /api/v1/access-reviews/export`),
+which lists one row per principal per scope.
 
 **Permission:** `AccessReview:Read` — the SAME dedicated securable the
 access-review export uses, deliberately **not** `UserManagement:Read` like
@@ -3624,7 +3759,7 @@ reach this class of surface without full Administrator authority).
 No pagination: `list_all_principal_roles_checked()` is a single bulk read
 with no limit/offset, and the response carries no `pagination` block at all
 (matching `GET /api/v1/access-reviews`, the route this one mirrors) — a
-`data` array of the complete grant table plus `meta` only.
+`data` array of the complete fleet-wide grant table plus `meta` only.
 
 Self-audited as `rbac.assignments.list`.
 
@@ -4913,8 +5048,8 @@ row fails to persist, the response carries a `Sec-Audit-Failed: true` header
 
 ### Access Reviews
 
-Periodic access reviews (SOC 2 **CC6.2**) — a fleet-wide export of every
-principal's current role grants, plus a durable attestation-campaign
+Periodic access reviews (SOC 2 **CC6.2**) — an export of every
+current direct role grant, held fleet-wide or on a management group, plus a durable attestation-campaign
 workflow so a reviewer (manager/security) can sign off on each grant or
 flag it for revocation. Covers all three RBAC principal types: **user**,
 **group**, and **engine**.
@@ -4957,7 +5092,8 @@ shorthand names `data` and `meta` itself it is shown as written). The JSON expor
 `rbac_enforcement` beside them; the CSV export (`?format=csv`) is not wrapped.
 
 **Grant-table-driven completeness.** The export and every campaign freeze
-are driven by the grant table, not a roster walk — a principal with **zero**
+are driven by the grant tables (fleet-wide and management-group role grants,
+read together in one statement), not a roster walk — a principal with **zero**
 role grants produces no row (the export answers "who currently has access",
 not "who exists"), while a grant belonging to a principal that matches
 nothing in any roster (a since-deleted user, a stale IdP row, an OIDC/SSO
@@ -4969,10 +5105,28 @@ rationale and the non-atomic cross-substrate read caveat.
 
 #### `GET /api/v1/access-reviews/export`
 
-Stateless cross-principal grant export — every user/group/engine-principal's
-**direct** role grants right now (user rows do not include group-inherited
-access; that access appears on the group's own row). `?format=json|csv`
-(default `json`).
+Stateless cross-principal grant export — every **direct** role grant right
+now, held fleet-wide or on a management group (user rows do not include
+group-inherited access; that access appears on the group's own row).
+`?format=json|csv` (default `json`).
+
+**One row per principal per scope.** A principal that holds roles fleet-wide
+and on a management group has two rows, each with its own `roles` and
+`effective_permission_count`. `effective_permission_count` is the number of
+distinct allow permissions of **that row's** roles. A group row's permissions
+apply to that group's devices and to the devices of its descendant groups, and
+only while RBAC enforcement is on: with it off, device visibility falls back to
+every enrolled agent and group roles do not narrow it. The
+export is assignment evidence at the moment it is pulled, not a historical
+record of which devices a grant reached: it does not freeze the group
+hierarchy or membership. An IdP or RBAC group that holds a grant appears as
+**one** row; its members are not listed. `GET /api/v1/rbac/roles/assignments`
+lists fleet-wide grants only, so use this export for the complete population.
+
+A management group's id is not a permanent identity for one group: an id can
+be reused after the group is deleted and a group created again with it.
+Identify a frozen group grant by its id, its frozen name and the campaign's
+open time.
 
 **Permission:** `AccessReview:Read`.
 
@@ -4985,10 +5139,14 @@ The export is itself audited as `access_review.exported`.
 | `format` | string | No | `json` or `csv` (default `json`) |
 
 **Responses:** `200` — JSON: `data[]` of `{principal_type, principal_id,
-display_name, owner_or_email, roles[], effective_permission_count,
-last_activity_ms, last_activity_kind, classification, lifecycle_state,
-source}`, plus a top-level `rbac_enforcement` field (`"enabled"` |
-`"disabled"` | `"degraded"` — see below). CSV: the same row fields with a
+scope, scope_group_id, scope_group_name, display_name, owner_or_email,
+roles[], effective_permission_count, last_activity_ms, last_activity_kind,
+classification, lifecycle_state, source}`, plus a top-level
+`rbac_enforcement` field (`"enabled"` | `"disabled"` | `"degraded"` — see
+below). `scope` is `"fleet"` or `"management_group"`; `scope_group_id` is `""`
+for a fleet-wide row; `scope_group_name` is `""` for a fleet-wide row, or when
+the group's name is blank or unavailable. `pagination.total` is the number of
+rows. CSV: the same row fields with a
 `Content-Disposition: attachment` header, **plus an unconditional leading
 metadata line** — `# rbac_enforcement=<enabled|disabled|degraded>` — before
 the header row. This line is present even when the grant population is
@@ -4996,11 +5154,32 @@ empty, so "no grants" is never ambiguous with "the stamp was omitted"; a
 consumer treating the CSV as strict single-header tabular data skips this
 first line before the real header. The CSV is the retained, offline
 evidence artifact an auditor pulls for a hand-off — the stamp travels with
-the file itself, not only this route's JSON form. `400` if `format`
+the file itself, not only this route's JSON form. The CSV header is
+`principal_type,principal_id,scope,scope_group_id,scope_group_name,display_name,owner_or_email,roles,effective_permission_count,last_activity_ms,last_activity_kind,classification,lifecycle_state,source`:
+the three scope columns come right after `principal_id`, so parse the file by
+header name, not by position. An illustrative file:
+
+```
+# rbac_enforcement=enabled
+principal_type,principal_id,scope,scope_group_id,scope_group_name,display_name,owner_or_email,roles,effective_permission_count,last_activity_ms,last_activity_kind,classification,lifecycle_state,source
+user,alice,fleet,,,Alice Example,alice@example.com,Administrator,42,0,n/a,,active,local
+user,alice,management_group,grp-emea,EMEA,Alice Example,alice@example.com,Operator,17,0,n/a,,active,local
+```
+
+`400` if `format`
 is not `json`/`csv`. `403` without `AccessReview:Read` (or an engine-classed
-caller — see the note above). `503` —
-**fail-loud**: a read across users, groups, engine-principals, or tokens
-failed. This endpoint never returns a silent partial export — an empty 200
+caller — see the note above). `503` with
+`retry_after_ms` 5000 —
+**fail-loud**: a read across the grants, users, groups, engine-principals, or
+tokens failed, or the grant reader is not wired (the grant read waits at most
+2 seconds for a database connection), or three access-review builds are already
+in flight on this server process (an export, a campaign open, or an Access or
+Settings page load): the message is `too many access reviews are being built at once; retry shortly`, nothing is queued, and no shortened
+list is returned. A refused REST export writes no audit row; the counter
+`yuzu_access_review_grant_read_degrade_total{reason="concurrency_budget"}` is its
+only record. The export is one complete, unpaginated response whose size grows with the number of grants
+(about 356 MB for JSON at 1.02 million grants on one test server). This endpoint never returns a silent
+partial export, and never a list of fleet-wide grants alone — an empty 200
 always means "no grants", never "the read partially failed". If the
 export's own audit row fails to persist, the response carries a
 `Sec-Audit-Failed: true` header (the export still returns).
@@ -5077,8 +5256,7 @@ was completed: read a campaign with `GET /api/v1/access-reviews/{id}` to see
 created_at_ms, closed_by, closed_at_ms, rbac_enforcement}], meta}`.
 `rbac_enforcement` (`"enabled"` | `"disabled"` | `"degraded"` — see
 `GET .../export` above) is the fleet's RBAC state **at open**, frozen with
-the rest of the campaign; `""` for a campaign opened before this field
-existed. `403` without
+the rest of the campaign. `403` without
 `AccessReview:Read` (or an engine-classed caller). `503` — the access-review
 store is unavailable, or a genuine read failure.
 
@@ -5087,8 +5265,10 @@ Audited as `access_review.list`.
 #### `POST /api/v1/access-reviews`
 
 Open a review campaign — freeze the **current** cross-principal grant
-population (the same rows `GET .../export` returns, expanded to one row per
-`(principal, role)` grant) into a new, durable campaign. A grant created
+population (the same rows `GET .../export` returns, management-group role
+grants included, expanded to one grant per `(principal, scope, role)`) into a
+new, durable campaign. `grant_count` in the response counts those frozen
+grants. A grant created
 after this call returns is out of scope for **this** campaign (review it in
 the next one); a grant revoked afterward stays reviewable — the frozen row
 is not re-derived from live state. This freeze-at-open property is what
@@ -5112,15 +5292,23 @@ below.
 
 **Responses:** `201` — `{campaign_id, grant_count}`. `400` — invalid JSON,
 or `title` missing, empty, longer than 256 bytes or containing a NUL byte (neither an over-long nor a
-NUL-bearing title writes an audit row). `403` without `AccessReview:Attest` (or an
+NUL-bearing title writes an audit row), or a grant in the population that could never be attested (an
+empty, over-long or NUL-bearing `principal_type`, `principal_id` or `role_name`, with the message `bad_request: principal_type,
+principal_id and role_name must be 1-1024 bytes without NUL`; or an over-long `scope_group_id`, with `bad_request: scope_group_id must be at most 256 bytes without NUL`), each followed by the first such grant (its position among the frozen grants, one per principal, scope and role and not an export row, and its fields and scope, each cut to 64 bytes, with the lengths of the id and role) and, when there are several, how many in all. No campaign is created and a
+`failure` `access_review.campaign_opened` row is written. Find the grant in `GET /api/v1/access-reviews/export`; a group role is removed with `DELETE /api/v1/management-groups/{id}/roles` (`ManagementGroup:Write`, or ITServiceOwner of that group for an Operator or Viewer row), taking the group id from the export's `scope_group_id`. `403` without `AccessReview:Attest` (or an
 engine-classed caller), or for a browser (session-cookie) request that
 carries no `Origin`/`Referer` naming this site (audited as `csrf.denied`;
 API-token callers are exempt). `415` — `Content-Type` is not
 `application/json`. `503` — the access-review store is unavailable, or
-the grant-population read failed.
+the grant-population read failed (a failed read of the group-scoped grants is a
+`503` with `retry_after_ms` 5000, never a campaign that froze fleet-wide grants
+alone), or three access-review builds are already in flight on this server
+process (the message is `too many access reviews are being built at once; retry shortly`; no campaign is created).
 
 Audited as `access_review.campaign_opened` (`detail` carries
-`grants=<N> rbac_enforcement=<value>` on success).
+`grants=<N> rbac_enforcement=<value> group_scoped_grants=<m>` on success;
+`<m>` is the number of frozen grants at management-group scope, `0` when
+there are none).
 
 #### `GET /api/v1/access-reviews/{id}`
 
@@ -5170,23 +5358,23 @@ reaches this check (see "Refusals that come before this gate" above).
 
 Each attestation row also carries the scope of its grant, always as three
 fields: `scope` (`"fleet"` or `"management_group"`), `scope_group_id` and
-`scope_group_name`. A fleet-wide grant reads `"fleet"`, `""`, `""`. In this
-build every frozen grant is fleet-wide, because the campaign population is
-unchanged; the fields are present so a client can echo them back to
-`POST .../attestations` (below), where they are required. The scope is part of the
-identity of a grant: the same principal and role at two scopes would be two rows.
+`scope_group_name`. A fleet-wide grant reads `"fleet"`, `""`, `""`. A campaign
+freezes group-scoped grants as well as fleet-wide ones, so a row can carry a
+management group. Echo `scope` and `scope_group_id` exactly as the row shows them
+to `POST .../attestations` (below), where they are required. The scope is part of the
+identity of a grant: the same principal and role at two scopes are two rows, and a
+decision on one does not cover the other.
 
 `decision_seq` is the number of decisions recorded for the grant: `0` exactly
 while it is `pending`, then `1`, `2` and so on. `history[]` lists the grant's
 decisions in `seq` order, oldest first (at most the latest 100), and is empty
 while the grant is pending. Each entry has `seq` (1 for the first decision on the grant; order is by
 `seq`, never by time), `decision`, `previous_decision` (the decision it replaced:
-`pending` for the first one; an empty string means *not recorded*, for a decision
-that predates the history table, and never means pending), `reviewer`,
+`pending` for the first one), `reviewer`,
 `justification`, `justification_truncated` and `decided_at_ms` (authored by the
 database clock, the write transaction's `now()` in epoch milliseconds; it is the transaction START time, so it can precede the
 commit by the lock wait, and a decision queued behind a lock can carry an earlier stamp than the one it follows, so order one
-grant's decisions by `seq`). `created_at_ms` and `closed_at_ms` are authored the same way. A decision stamp later than the campaign's `closed_at_ms` is not a post-close decision: both stamps are the transaction START time, so an attest that begins after a close has begun can take its `FOR SHARE` lock on the campaign row and commit first while the close waits, and that decision then carries a `decided_at_ms` later than `closed_at_ms`. `decision_seq` and commit order, not the stamps, order decisions against each other and against the close. This holds for rows written by this build; rows imported or restored from an earlier build, and legacy rows that predate the history table, keep the replica-clock stamps they were written with. Audit rows are still stamped from the server replica's own system clock (epoch seconds), so comparing a `decided_at_ms` with the audit row's timestamp can differ by the clock skew between the application host and the PostgreSQL host. The grant's own `decision`, `reviewer`,
+grant's decisions by `seq`). `created_at_ms` and `closed_at_ms` are authored the same way. A decision stamp later than the campaign's `closed_at_ms` is not a post-close decision: both stamps are the transaction START time, so an attest that begins after a close has begun can take its `FOR SHARE` lock on the campaign row and commit first while the close waits, and that decision then carries a `decided_at_ms` later than `closed_at_ms`. `decision_seq` and commit order, not the stamps, order decisions against each other and against the close. Audit rows are still stamped from the server replica's own system clock (epoch seconds), so comparing a `decided_at_ms` with the audit row's timestamp can differ by the clock skew between the application host and the PostgreSQL host. The grant's own `decision`, `reviewer`,
 `justification` and `decided_at_ms` are the latest entry. Only the latest entry
 carries its whole `justification`. Every earlier entry carries at most the first
 64 characters of the text it was recorded with (counted in characters, so on a
@@ -5285,6 +5473,15 @@ the flag (unassigning the role, revoking the engine principal, etc.) is a
 separate, explicit operator action performed after reading this evidence.
 flag ≠ revoke.
 
+The access review itself revokes nothing at either scope. A fleet-wide role is removed with
+`DELETE /api/v1/rbac/roles/{name}/assignments/{principal_id}`. A role granted on a
+management group is removed with `DELETE /api/v1/management-groups/{id}/roles` (body
+`principal_type`, `principal_id`, `role_name`), which needs the global
+`ManagementGroup:Write` permission or `ITServiceOwner` on that group (an `ITServiceOwner`
+of the group can remove only `Operator` and `Viewer` assignments; removing an
+`ITServiceOwner` assignment needs the global permission). The seeded `Reviewer` role holds
+neither.
+
 **Responses:** `200` with `{recorded: true, decision_seq, previous_decision}`:
 `decision_seq` is this decision's position in the grant's history (`1` for the
 first) and `previous_decision` is the decision it replaced (`pending` for the
@@ -5300,7 +5497,7 @@ decision. `400`, one cause each:
   change: a request that omits `scope` is refused (see "Breaking: an access-review attestation must name the
   scope of the grant" in `docs/user-manual/upgrading.md`). It is refused before the gate, like the other
   grant-field refusals below, and writes no audit row. The message is one of three, and each ends
-  `reload the page so it sends the scope (a page opened before this field existed sends none); API callers must send scope`.
+  with the action: send `scope` (and `scope_group_id`) as listed on the grant's row in the campaign.
   The first is `scope is required and must be "fleet" or "management_group"` (a missing, non-string or unknown
   `scope`), the second is `scope_group_id must be absent or empty when scope is "fleet"`, and the third is
   `scope_group_id is required when scope is "management_group" and must be a nonempty string of at most 256 bytes without NUL`.
@@ -5310,9 +5507,10 @@ decision. `400`, one cause each:
   message is `principal_type, principal_id and role_name must be 1-1024 bytes without NUL`. It is decided
   before any lookup, so it holds for all three principal types, and it writes no audit row (the schema
   `maxLength` values are discovery metadata; the handler enforces the limit). The limit bounds the
-  audit rows and no known creation path produces a longer id, but a frozen grant whose `principal_id` or
-  `role_name` exceeds 1024 bytes cannot be attested: it stays `pending` and is reported as an incomplete
-  review when the campaign closes.
+  audit rows. The group role assignment routes refuse a longer or empty field where it is written, and a
+  grant that still has one (a role created with a longer name, an engine principal id) makes
+  `POST /api/v1/access-reviews` refuse the open (`400`, the same text with a pointer to the first such
+  grant), so a campaign never holds a grant that cannot be attested.
 - `justification` is present and not a string (a number, boolean, array or object; `null` counts as
   absent). It is refused before the gate and writes no audit row: an entry cannot be corrected once
   recorded, so a note is never read as empty and dropped.
@@ -5431,13 +5629,11 @@ wrapper row and no `access_review.*` row. Each value is passed through the
 audit token filter, which folds spaces and a few separators, so two grants whose ids
 fold to the same text cannot be told apart in a row, a success row included. A
 success row also carries `seq`, which numbers the decisions of one grant: with the
-campaign id and the grant it identifies one history entry. Rows written before this
-build keep the earlier shape (`target_id=<campaign_id>:<principal_type>:<principal_id>:<role_name>`),
-so an archive holds both:
+campaign id and the grant it identifies one history entry:
 
 | Outcome | `result` | `detail` (then the grant, as above) |
 |---|---|---|
-| Recorded | `success` | `decision=<d> previous=<pending\|attested\|flagged_revoke\|-> seq=<n> sod=pass` (`-` for a previous decision that was not recorded) |
+| Recorded | `success` | `decision=<d> previous=<pending\|attested\|flagged_revoke> seq=<n> sod=pass` |
 | Reviewer is the user subject | `denied` | `sod_self_subject` |
 | Reviewer owns the engine now, or owned it when the campaign opened | `denied` | `sod_engine_owner` (covers the live-owner and the frozen-owner refusal; the two cannot be told apart in the audit row) |
 | Reviewer is a group member | `denied` | `sod_group_member` |
@@ -5506,9 +5702,9 @@ Audited as `access_review.closed`.
 
 | Action | Description |
 |---|---|
-| `access_review.exported` | Cross-principal grant export pulled via `GET /api/v1/access-reviews/export`. `target_type=AccessReview`, `detail=format=<json\|csv\|view> rows=<N> rbac_enforcement=<value>` (`view` is the dashboard's Current grants panel, `GET /fragments/access/reviews/grants`). `result=success`. |
+| `access_review.exported` | Cross-principal grant export pulled via `GET /api/v1/access-reviews/export`, the MCP `export_access_review` tool the dashboard's Current grants panel (`GET /fragments/access/reviews/grants`) or the Settings Access reviews grants table (`GET /fragments/settings/access-reviews`, `format=view`, with ` surface=settings` appended to the `detail`). `target_type=AccessReview`, `detail=format=<json\|csv\|view> rows=<N> rbac_enforcement=<value> group_scoped_rows=<m>`, where `<m>` is the number of export rows at management-group scope; the MCP tool's `detail` has no `format=` token (`rows=<N> rbac_enforcement=<value> group_scoped_rows=<m>`). `result=success`. |
 | `access_review.list` | Campaign list pulled via `GET /api/v1/access-reviews` or the dashboard fragment `GET /fragments/access/reviews/campaigns`. `target_type=AccessReview`. `result=success`. |
-| `access_review.campaign_opened` | Review campaign opened via `POST /api/v1/access-reviews`. `target_id=<campaign_id>`, `detail=grants=<N> rbac_enforcement=<value>` on success. `result` ∈ {`success`, `failure`}. |
+| `access_review.campaign_opened` | Review campaign opened via `POST /api/v1/access-reviews`. `target_id=<campaign_id>`, `detail=grants=<N> rbac_enforcement=<value> group_scoped_grants=<m>` on success (`<m>` is the number of frozen grants at management-group scope). `result` ∈ {`success`, `failure`}. |
 | `access_review.attested` | Reviewer recorded `decision=attested` via `POST /api/v1/access-reviews/{id}/attestations` (or MCP `record_attestation`). `target_id=<campaign_id>` alone; the grant is in `detail` (see the attestations route for the `detail` shapes). `result` ∈ {`success`, `failure`, `denied`}: `denied` when the reviewer is the subject of the grant (`sod_self_subject`, `sod_engine_owner`, `sod_group_member`), `failure` when the lookup behind that check was unavailable (`sod_check_unavailable store=engine\|rbac`) or the store failed. |
 | `access_review.flagged` | Reviewer recorded `decision=flagged_revoke` via the same endpoint. Same target/result shape as `access_review.attested` — a separate verb so flagged grants are separately countable/alertable. **Evidence only — does not revoke.** |
 | `access_review.closed` | Campaign closed via `POST /api/v1/access-reviews/{id}/close`. `target_id=<campaign_id>`. `result` ∈ {`success`, `failure`}. |
@@ -5521,7 +5717,10 @@ engine session refused by an MCP twin writes only the `mcp.<tool>` wrapper row a
 `access_review.*` row.
 The Settings Access reviews fragments (`GET /fragments/settings/access-reviews` and its
 `/campaign` view) write the same denied rows, under `access_review.list` and
-`access_review.get`, with an empty `target_id`.
+`access_review.get`, with an empty `target_id`; a successful view of the grants table also writes one
+`access_review.exported` success row (once per Settings page load: nothing reloads the table after an open,
+decision or close), and a campaign view there writes one `access_review.get` success row with the campaign
+as `target_id`.
 `access_review.campaign_opened` and `access_review.attested` also record
 `result=denied`, `detail=content_type_not_json` (empty `target_id`) when a
 request is refused with `415`.
@@ -10660,7 +10859,7 @@ A genuinely licence-free (or unknown) device is `200` with `count: 0`; a `503` m
 
 #### `DELETE /api/v1/sle/agents/{agent_id}`
 
-**Destructive.** The audited whole-device erasure trigger: fans `delete_agent` across **the ten stores in the cascade** (generic inventory, installed-software, device-CI, app-perf, detected-licence, app-usage, the `endpoint_state` presence row that holds the device's last-known hostname, OS, agent version and architecture, the fleet certificate inventory, the Guardian guaranteed-state store under the key `guaranteed_state`, and the device's management-group memberships under the key `management_group_memberships`), durably erasing the decommissioned device's rows — including the Decision-11 `user_ref` personal data. This is the wired whole-device erasure path for the first nine of those ten stores (GDPR Art. 17; the tenth, `management_group_memberships`, removes group links rather than subject data); `guaranteed_state` is erased only in part (census rows, the per-agent emit-order row and pending evidence, with the event log and DEX observations left to retention, see below); per-agent stores outside the cascade are not erased by it, and row-level / per-subject DSAR erasure is a stated gap (#1666). For `guaranteed_state`, `deleted` means the device's compliance-census rows (the per-agent, per-rule state behind `errored_rules` and `uncertain_rules`) and its per-agent emit-order row (`guardian_agent_order`, the row behind `unordered_agents`) were erased and its pending census evidence retired, all in one transaction; the Guardian event log and DEX observations are **not** erased by the decommission and are kept until retention expires (30 days by default; rows stamped while `guardian_event_retention_days` is 0 or below never expire; widening that needs a separate decision). The method is not a rule mutation: it does not bump the policy generation or push anything to agents. Read access to the census is governed by `GuaranteedState:Read`. Deliberately REST-only — no MCP twin (recorded ADR-1005 exception, #2102).
+**Destructive.** The audited whole-device erasure trigger: fans `delete_agent` across **the ten stores in the cascade** (generic inventory, installed-software, device-CI, app-perf, detected-licence, app-usage, the `endpoint_state` presence row that holds the device's last-known hostname, OS, agent version and architecture, the fleet certificate inventory, the Guardian guaranteed-state store under the key `guaranteed_state`, and the device's management-group memberships under the key `management_group_memberships`), durably erasing the decommissioned device's rows — including the Decision-11 `user_ref` personal data. This is the wired whole-device erasure path for the first nine of those ten stores (GDPR Art. 17, with one qualification: the cascade erases the device's rows, and the device-CI store then records the `agent_id` and `removed_at` in the removals feed for 90 days, see "Removal tombstone" below; the tenth, `management_group_memberships`, removes group links rather than subject data); `guaranteed_state` is erased only in part (census rows, the per-agent emit-order row and pending evidence, with the event log and DEX observations left to retention, see below); per-agent stores outside the cascade are not erased by it, and row-level / per-subject DSAR erasure is a stated gap (#1666). For `guaranteed_state`, `deleted` means the device's compliance-census rows (the per-agent, per-rule state behind `errored_rules` and `uncertain_rules`) and its per-agent emit-order row (`guardian_agent_order`, the row behind `unordered_agents`) were erased and its pending census evidence retired, all in one transaction; the Guardian event log and DEX observations are **not** erased by the decommission and are kept until retention expires (30 days by default; rows stamped while `guardian_event_retention_days` is 0 or below never expire; widening that needs a separate decision). The method is not a rule mutation: it does not bump the policy generation or push anything to agents. Read access to the census is governed by `GuaranteedState:Read`. Deliberately REST-only — no MCP twin (recorded ADR-1005 exception, #2102).
 
 **Permission:** a single **per-device-scoped `Decommission:Delete`** securable (ADR-0024 Decision 9, amended Wave 7 PR7.2) — one grant authorizing for the cascade's whole blast radius, replacing the earlier per-store conjunction. A role lacking it is `403`'d, naming `Decommission:Delete` (the seeded Administrator/ITServiceOwner roles hold it by default; a custom role that had assembled the old per-store `Delete` grants must be granted this securable too — the three old grants no longer suffice). `Decommission:Delete` is also the authority to remove the device's membership rows in every management group, including groups the caller could not otherwise write (owner ruling, Dave Rae, 2026-11-17; ADR-0024 Decision 9 update note): a service-scoped token admitted for a device in its service cannot use the member-removal routes, yet its decommission removes the device from every group, and group-targeted compliance policy, Guardian and collection-settings coverage of the device ends. The groups the device left are recorded, best effort, in the `sle.agent.decommission` outcome audit row (see the audit log reference for the `unrecorded` form).
 
@@ -10702,7 +10901,9 @@ Per-store outcomes: `deleted` (the DELETE **committed**), `skipped` (store not c
 | 503 + `Sec-Audit-Failed` | The attempt audit row could not persist — fail-closed, **nothing was erased** |
 | 503 | Scope gate or cascade not configured (A4 envelope) |
 
-A `200` with `decommissioned: true` is confirmed erasure of the rows each cascade store deletes, on the replica that answered (a store reported `skipped` was not erased). For `guaranteed_state`, `deleted` covers the compliance-census rows, the per-agent emit-order row and the pending census evidence only (partial erasure); the Guardian event log and DEX observations are kept until retention expires (30 days by default), and rows stamped while `guardian_event_retention_days` is 0 or below never expire; erasing them with the decommission is a follow-up tracked in #7531. A still-running agent re-creates its census row and its order row on its next census-bearing event (tracker #7532), and an agent's first event can commit an order row just after the DELETE returned, because the DELETE cannot see a row an in-flight first delivery has not yet committed; stop the agent first, and a later decommission deletes the row again. A pending event committed after the cascade read the device's pending list but before it deleted the census rows is not retired (tracker #7147, which also covers the sweep of stranded pending evidence; `delete_rule` has the same list-read gap), and a later pending event for a decommissioned agent stays pending and exempt from the event reaper until something retires it: a rule delete, a later decommission, a redelivery repair, or a later verdict that out-ranks it. Deleting an unknown `agent_id` is a no-op `200` (nothing to erase). The `deleted` count reaches 10 (9 before the management-group membership store joined the cascade, 8 before the Guardian census store joined, 7 before the certificate inventory store, 6 before `offline_endpoint`) when every store is configured. During a rolling upgrade, a DELETE served by a replica that has not been upgraded runs the old cascade and returns `200` without erasing the presence row: a response whose `stores` map has no `offline_endpoint` key did not erase it, and the `sle.agent.decommission` success audit row that replica writes lists its own stores (no `offline_endpoint`), so it is not evidence that the presence row was erased. Re-issue the DELETE once every replica runs this version. The same applies to the eighth store: a DELETE served by a replica older than the certificate inventory store returns `200` without a `certificate_inventory` key in `stores`, and did not erase the device's certificate rows (those exist only once a certificate-collecting agent reports, so the window is empty until then). Re-issue it after the rollout. A rolling upgrade is outside the 0.15.0 deployment contract (see the "Deployment contract (hard cutover)" section of the Upgrading guide, and the maintainers' no-rolling-upgrade decision, recorded in docs/postgres-migration-ladder.md under `SoftwareInventoryStore` v7 and cited from ADR-0008). If a mixed fleet exists anyway, the same applies to the ninth store: a DELETE served by a replica older than the Guardian census store returns `200` without a `guaranteed_state` key in `stores`, and did not erase the device's census rows; re-issue it once every replica runs this version. The same applies to the tenth store: a DELETE served by a replica older than the management-group membership store returns `200` without a `management_group_memberships` key in `stores`, and did not remove the device from its management groups; re-issue it once every replica runs this version.
+A `200` with `decommissioned: true` is confirmed erasure of the rows each cascade store deletes, on the replica that answered (a store reported `skipped` was not erased). For `guaranteed_state`, `deleted` covers the compliance-census rows, the per-agent emit-order row and the pending census evidence only (partial erasure); the Guardian event log and DEX observations are kept until retention expires (30 days by default), and rows stamped while `guardian_event_retention_days` is 0 or below never expire; erasing them with the decommission is a follow-up tracked in #7531. A still-running agent re-creates its census row and its order row on its next census-bearing event (tracker #7532), and an agent's first event can commit an order row just after the DELETE returned, because the DELETE cannot see a row an in-flight first delivery has not yet committed; stop the agent first, and a later decommission deletes the row again. A pending event committed after the cascade read the device's pending list but before it deleted the census rows is not retired (tracker #7147, which also covers the sweep of stranded pending evidence; `delete_rule` has the same list-read gap), and a later pending event for a decommissioned agent stays pending and exempt from the event reaper until something retires it: a rule delete, a later decommission, a redelivery repair, or a later verdict that out-ranks it. Deleting an `agent_id` the cascade finds no rows for answers `200` (nothing to erase), but when the device-CI store is configured the call still appends a removal tombstone, because every DELETE of any id does (see "Removal tombstone" below). The `deleted` count reaches 10 (9 before the management-group membership store joined the cascade, 8 before the Guardian census store joined, 7 before the certificate inventory store, 6 before `offline_endpoint`) when every store is configured. During a rolling upgrade, a DELETE served by a replica that has not been upgraded runs the old cascade and returns `200` without erasing the presence row: a response whose `stores` map has no `offline_endpoint` key did not erase it, and the `sle.agent.decommission` success audit row that replica writes lists its own stores (no `offline_endpoint`), so it is not evidence that the presence row was erased. Re-issue the DELETE once every replica runs this version. The same applies to the eighth store: a DELETE served by a replica older than the certificate inventory store returns `200` without a `certificate_inventory` key in `stores`, and did not erase the device's certificate rows (those exist only once a certificate-collecting agent reports, so the window is empty until then). Re-issue it after the rollout. A rolling upgrade is outside the 0.15.0 deployment contract (see the "Deployment contract (hard cutover)" section of the Upgrading guide, and the maintainers' no-rolling-upgrade decision, recorded in docs/postgres-migration-ladder.md under `SoftwareInventoryStore` v7 and cited from ADR-0008). If a mixed fleet exists anyway, the same applies to the ninth store: a DELETE served by a replica older than the Guardian census store returns `200` without a `guaranteed_state` key in `stores`, and did not erase the device's census rows; re-issue it once every replica runs this version. The same applies to the tenth store: a DELETE served by a replica older than the management-group membership store returns `200` without a `management_group_memberships` key in `stores`, and did not remove the device from its management groups; re-issue it once every replica runs this version.
+
+**Removal tombstone.** When the device-CI store is configured, its `delete_agent` also records one tombstone (`agent_id` and `removed_at`, nothing else) in the same statement, whether or not the device had a CI record, so a device that only had installed software still leaves a signal. The tombstone is what `GET /api/v1/inventory/removals` serves to an external CMDB, so it can erase its own copy of the device's hardware CI and installed software; tombstones are pruned after 90 days. Every DELETE of ANY id appends a tombstone, an id that never existed included, and a repeated DELETE appends another one; that is expected, and a consumer treats a repeat as a repeat (the feed carries no "this device was known" claim). The cascade of the ten stores is still idempotent and its per-store outcome is unchanged; only the feed state is not (each call adds a row). A tombstone is erased only by the 90 day prune, so the `agent_id` it holds stays in the feed that long: treat it as personal data on the same footing as the device identity, because `--agent-id` is operator-set and can embed a hostname.
 
 Erasure does not unenroll the agent: the enrolment row is left as it is (still `approved`), so the same agent id is accepted again on its next registration, with no token and no approval (under the default `--agent-reregistration-proof=audit`; under `enforce` an agent without its current certificate also needs a fresh single-use token, and decommission does not revoke that certificate). It is then added back to the All Devices (root) group only, on a best-effort basis (Register does not fail if that write fails); the other management groups it was in are not restored by the registration. The membership removal is also a point in time, like the rest of the erasure: an operator adding the id to a group, or a dynamic or `Service:` group created later from the tags decommission leaves in place, can put it back in a group after the DELETE returned. Un-enrolling the device is a separate planned change. A still-enrolled device re-syncs on its next daily cycle and re-creates its `offline_endpoint` presence row on its next heartbeat. A still-running agent also re-creates its Guardian census row, but only on its next census-bearing event (after a state change, an agent restart or a rule push; not on a schedule), and a journal replay cannot rebuild the census from the retired evidence (the retained events are redelivered without repair). Erasure is therefore point-in-time; an `offline_endpoint=deleted` entry in the success audit row's store breakdown proves the row was deleted at commit, not that it stayed deleted. Stop or uninstall the agent first: revoking its certificate does not cut off an agent connected through a gateway (#5578), which must be disconnected at the gateway layer as well (see Device Management: [Per-agent mTLS auto-provisioning](device-management.md#per-agent-mtls-auto-provisioning-pki)). If you also revoke its certificate, look up the serial with `GET /api/v1/ca/issued` (needs `Security:Read` and an unconfined view; a management-group-confined account is refused), call `POST /api/v1/ca/revoke` (`Security:Delete`), and wait about 15 s for the next revocation sweep to drop a directly connected agent's stream before you issue the DELETE. Revocation cannot be undone through the API: the server refuses to issue a new certificate for that agent id while the revoked certificate is unexpired (audit `ca.cert.reissue_blocked`), so do not revoke a device you intend to re-enrol.
 
@@ -13044,7 +13245,7 @@ The customer DEX score policy: tier edges and names, deduction weights, scoring 
 - **Outcome unknown (`503`):** after a store error that came back once the write was sent (a connection lost after the commit), the server re-reads the store. If the document you sent is stored, the answer is `200`. Otherwise the answer is `503` with `retry_after_ms: 2000`: the server cannot say whether the write applied, and the message names the revision now stored (or says it could not be re-read). `GET` the policy and compare its revision before sending the change again: if it is the `If-Match` revision you sent, the policy is as it was before your request; any other revision means the write applied or another writer changed the policy, so review it first. To tell those two apart, send a `dry_run=true` of your document with the revision `GET` returned as its `If-Match` and compare its `data.revision` with that revision: equal means the stored policy is your document (a dry run sent with the OLD `If-Match` answers `409` once anything has changed and gives nothing to compare; a dry run writes an audit row, so if it answers `503` with `retry_after_ms: 5000` only the first comparison is available, and any revision other than your `If-Match` is one to review). After a `DELETE`, the revision `default` means no policy is stored. A retry with the old `If-Match` answers `409` unless the stored policy is again at the revision you sent, in which case it is applied again (a `PUT` writes your document, a `DELETE` removes the stored policy). `GET` and compare before retrying.
 - **Audit:** `dex.score_policy.update` (`PUT`), `dex.score_policy.reset` (`DELETE`) and `dex.score_policy.validate` (dry run), `target_type=RuntimeConfig`, `target_id=dex_score_policy`. A refusal of the request's own content or precondition (a missing or malformed `If-Match`, a bad `dry_run`, an invalid document, a stale `If-Match`) leaves a `denied` row. Other answers leave a different row or none, among them: a store that cannot be read or an audit store that refuses a row (`503`, no row), a missing permission (the standing `auth.permission_required` row), a cross-site cookie write (a `csrf.denied` row), an unauthenticated request (`401`) and a `411`, `413` or `415` (counted, not audited). A real write leaves an `attempted` row BEFORE the store is touched (none when auditing is off), then `success` or `failure` (a busy writer, a commit race or a refused commit is a `failure` row, not a `denied` row). If an outcome row cannot be stored after the change was made, the `200` is kept and `Sec-Audit-Failed: true` marks the gap. Details are in the [audit log](audit-log.md). A served `GET` is not audited; a `GET` refused for a missing permission leaves the standing `auth.permission_required` row.
 - **Convergence:** the instance that served the write uses the new policy at once. Every other instance picks it up typically within 5 seconds (see "When a change takes effect" above). When the outcome was resolved by the re-read after a store error, the serving instance can keep the previous policy for up to 5 seconds as well.
-- **Known limit:** the write holds a process-wide writer lock while it commits. The database call is bounded by the connection pool's statement timeout (30 seconds by default), which a frozen database backend cannot enforce, and which is not applied at all when the database DSN carries its own `options=`. A stalled commit therefore holds the initiating request and the writer lock for the stall; every other policy writer answers `503` with `retry_after_ms: 2000` and readers are unaffected. This is documented rather than bounded. To diagnose a persistent `503` that says another score policy write is still running, find who holds the lock: `pg_stat_activity` shows what each session waits on but not who holds the lock, so use `pg_blocking_pids` (query below) for a session blocking `runtime_config_store.runtime_config`. The way out is to wait out the 30-second statement timeout (it never fires when the DSN carries its own `options=`), or to end the blocking session with `SELECT pg_terminate_backend(<blocking_pid>)`; it is typically an `idle in transaction` psql session. The server log line `runtime_config compare_and_set dex_score_policy: SQLSTATE <code>` (or `compare_and_remove`) appears only once the stalled statement fails, so a write that is still stalled has logged nothing yet. Expect `57014` (statement timeout), `55P03` (lock not available) or a connection-class code (`08xxx`, `57P01`); `SQLSTATE none` means the failure came with no server error code, which is a connection-level failure.
+- **Known limit:** the write holds a process-wide writer lock while it commits. The database call is bounded by the connection pool's statement timeout (30 seconds by default), which a frozen database backend cannot enforce, and which a database DSN whose `options=` names its own `statement_timeout` replaces. A stalled commit therefore holds the initiating request and the writer lock for the stall; every other policy writer answers `503` with `retry_after_ms: 2000` and readers are unaffected. This is documented rather than bounded. To diagnose a persistent `503` that says another score policy write is still running, find who holds the lock: `pg_stat_activity` shows what each session waits on but not who holds the lock, so use `pg_blocking_pids` (query below) for a session blocking `runtime_config_store.runtime_config`. The way out is to wait out the 30-second statement timeout (a DSN whose `options=` names its own `statement_timeout` replaces it), or to end the blocking session with `SELECT pg_terminate_backend(<blocking_pid>)`; it is typically an `idle in transaction` psql session. The server log line `runtime_config compare_and_set dex_score_policy: SQLSTATE <code>` (or `compare_and_remove`) appears only once the stalled statement fails, so a write that is still stalled has logged nothing yet. Expect `57014` (statement timeout), `55P03` (lock not available) or a connection-class code (`08xxx`, `57P01`); `SQLSTATE none` means the failure came with no server error code, which is a connection-level failure.
 
 ```sql
 SELECT waiting.pid AS waiting_pid, blocker.pid AS blocking_pid, blocker.state,
@@ -13804,10 +14005,10 @@ One campaign's frozen grants (undecided first, capped at 1000 rows with a banner
 
 **`GET /fragments/access/reviews/grants`**
 
-The live grant population, requested only by the **Show current grants** button. Same gate, read and audit row as `GET /api/v1/access-reviews/export` (MCP `export_access_review`).
+The live grant population, requested only by the **Show current grants** button. Same gate, read and audit row as `GET /api/v1/access-reviews/export` (MCP `export_access_review`). One row per principal per scope; the Scope column reads "Fleet-wide", "Group: <name>" (the group id as its tooltip) or "Group: name unavailable (<id>)". When the grant read fails the panel shows its unavailable state, never a list of fleet-wide grants alone.
 
 - **Response (403):** The gate's own response; an engine-class session is refused exactly as the REST route refuses it (A4 body, `access_review.exported` denied with detail `engine_session_denied`).
-- **Audit:** `access_review.exported`, `detail=format=view rows=<N> rbac_enforcement=<value>`.
+- **Audit:** `access_review.exported`, `detail=format=view rows=<N> rbac_enforcement=<value> group_scoped_rows=<m>`.
 
 Denied-access rows: the campaign list loads itself, so a refused browser session writes none for it; the campaign and grants fragments are requested by a click (or by the `?campaign=<id>` link for the campaign), so a refused caller writes the ordinary permission-denied row. A refused API or MCP token writes one on every fragment.
 
