@@ -6240,42 +6240,91 @@ TEST_CASE("rollback over the driver: what the removal learned rides the rolled_b
     }
 }
 
-// The Windows leg over a store that lost its record on a contained host: our rules are in
-// force, the defaults are block/block and there is no restore image. The leg refuses before
-// its first write, and its removal would fall back to the default policy and lift the
-// containment, so the driver must not roll back.
-TEST_CASE("quarantine: a re-apply on a contained host whose record was lost is refused without "
-          "a rollback",
-          "[agent][firewall_quarantine]") {
-    ScriptRig rig; // an empty store
-    Deadline dl;
-    bool contained = true;
-    WinPriorPolicy captured{};
-    for (auto& profile : captured)
-        profile = {WinAction::block, WinAction::block};
-    rig.leg.on_apply = [&](OsPayload&) {
-        return decide_prior_store(false, contained, captured) == PriorStore::refuse_unrestorable
-                   ? StepResult::fail(std::string{kPriorPolicyUnrestorable})
-                   : StepResult::success();
-    };
-    rig.leg.on_remove = [&](OsPayload&) {
-        contained = false;
-        return StepResult::success();
-    };
+namespace {
 
-    SECTION("the host stays contained and no record is left") {
+/// The scripted leg over a host that is contained but has lost its record, as the Windows leg
+/// finds it: a removal there falls back to the default policy and lifts the containment.
+struct LostRecordRig : ScriptRig {
+    bool contained = true;
+    LostRecordRig() {
+        leg.on_remove = [this](OsPayload&) {
+            contained = false;
+            return StepResult::success();
+        };
+    }
+};
+
+/// A leg failure marked as before the leg's first write.
+StepResult untouched_failure(std::string reason, std::string detail = {}) {
+    auto r = StepResult::fail(std::move(reason), std::move(detail));
+    r.untouched = true;
+    return r;
+}
+
+} // namespace
+
+TEST_CASE("quarantine: a first apply that failed before any write is refused without a rollback",
+          "[agent][firewall_quarantine]") {
+    for (const std::string token :
+         {"com_init", "policy2_create:0x800706d9", "firewall_state_unreadable:Domain",
+          "rule_enumeration_failed", "deadline_exceeded", "storage_unreadable",
+          "prior_policy_unreadable", "prior_policy_unrestorable"}) {
+        CAPTURE(token);
+        LostRecordRig rig; // an empty store
+        Deadline dl;
+        rig.leg.on_apply = [&](OsPayload&) { return untouched_failure(token); };
         const auto o = apply_and_verify(rig.env, rig.request(""), dl);
         CHECK(o.status == "refused");
-        CHECK(o.reason == "prior_policy_unrestorable");
-        CHECK(contained);
+        CHECK(o.reason == token);
+        CHECK(rig.contained);
         CHECK(rig.leg.removes == 0);
         CHECK(rig.store.raw.empty());
         CHECK_FALSE(o.state);
-        CHECK(contains(render_rows(o), "refused|prior_policy_unrestorable"));
+        CHECK(contains(render_rows(o), "refused|" + token));
         // the device says what it is: our rules, no record
         const auto st = report_status(rig.env, dl);
         CHECK(st.status == "degraded");
         CHECK(st.reason == "state_missing_rules_present");
+    }
+}
+
+TEST_CASE("quarantine: what the driver does with a leg's mark that nothing was written",
+          "[agent][firewall_quarantine]") {
+    LostRecordRig rig;
+    Deadline dl;
+    rig.leg.on_apply = [](OsPayload&) { return untouched_failure("prior_policy_unrestorable"); };
+
+    SECTION("a capture with one unreadable default, through the real decide_prior_store") {
+        WinPriorPolicy captured{};
+        for (auto& profile : captured)
+            profile = {WinAction::block, WinAction::block};
+        captured[2].out = WinAction::unknown;
+        rig.leg.on_apply = [&](OsPayload&) {
+            return decide_prior_store(false, rig.contained, captured) ==
+                           PriorStore::refuse_incomplete
+                       ? untouched_failure("prior_policy_unreadable")
+                       : StepResult::success();
+        };
+        const auto o = apply_and_verify(rig.env, rig.request(""), dl);
+        CHECK(o.status == "refused");
+        CHECK(o.reason == "prior_policy_unreadable");
+        CHECK(rig.contained);
+        CHECK(rig.leg.removes == 0);
+    }
+    SECTION("a removal that would fail once and then work is never owed to the next start") {
+        rig.leg.on_apply = [](OsPayload&) { return untouched_failure("deadline_exceeded"); };
+        int remove_faults = 1;
+        rig.leg.on_remove = [&](OsPayload&) {
+            if (remove_faults-- > 0)
+                return StepResult::fail("rule_enumeration_failed");
+            rig.contained = false;
+            return StepResult::success();
+        };
+        CHECK(apply_and_verify(rig.env, rig.request(""), dl).status == "refused");
+        CHECK(rig.store.raw.empty()); // no `releasing` record
+        CHECK(recover_at_init(rig.env, dl).status == "inactive");
+        CHECK(rig.leg.removes == 0);
+        CHECK(rig.contained);
     }
     SECTION("the refused request's time limit is not held: nothing releases the host later") {
         auto req = rig.request("");
@@ -6290,10 +6339,19 @@ TEST_CASE("quarantine: a re-apply on a contained host whose record was lost is r
         ReleaseRequest due;
         due.if_ttl_expired = true;
         CHECK(release(rig.env, due, dl).status == "inactive");
-        CHECK(contained);
+        CHECK(rig.contained);
         CHECK(rig.leg.removes == 0);
     }
-    SECTION("a record that cannot be erased is said, and nothing automatic removes our rules") {
+    SECTION("the leg's detail rides the refusal") {
+        rig.leg.on_apply = [](OsPayload&) {
+            return untouched_failure("prior_policy_unrestorable", "profile Public");
+        };
+        const auto o = apply_and_verify(rig.env, rig.request(""), dl);
+        CHECK(o.status == "refused");
+        CHECK(contains(o.notes, "detail=profile Public"));
+    }
+    SECTION("a record that cannot be erased is said: a retry, the next start and the self-check "
+            "remove nothing") {
         rig.store.fail_erase = true;
         const auto o = apply_and_verify(rig.env, rig.request(""), dl);
         CHECK(o.status == "refused");
@@ -6306,15 +6364,42 @@ TEST_CASE("quarantine: a re-apply on a contained host whose record was lost is r
               "prior_policy_unrestorable");
         CHECK(recover_at_init(rig.env, dl).reason == "reapply_failed:prior_policy_unrestorable");
         CHECK(repair(rig.env, dl).status == "partial");
-        CHECK(contained);
+        CHECK(rig.contained);
         CHECK(rig.leg.removes == 0);
     }
-    SECTION("any other leg failure on an initial apply still rolls back") {
-        rig.leg.on_apply = [](OsPayload&) { return StepResult::fail("too_many_rules"); };
+    SECTION("the driver reads no reason string: unmarked, prior_policy_unrestorable rolls back") {
+        rig.leg.on_apply = [](OsPayload&) {
+            return StepResult::fail("prior_policy_unrestorable");
+        };
         const auto o = apply_and_verify(rig.env, rig.request(""), dl);
         CHECK(o.status == "rolled_back");
-        CHECK(o.reason == "apply_failed:too_many_rules");
+        CHECK(o.reason == "apply_failed:prior_policy_unrestorable");
         CHECK(rig.leg.removes == 1);
+    }
+    SECTION("a failure the leg does not mark still rolls back") {
+        for (const std::string token : {"rule_add_failed:0x80070005", "too_many_rules"}) {
+            CAPTURE(token);
+            LostRecordRig fresh;
+            fresh.leg.on_apply = [&](OsPayload&) { return StepResult::fail(token); };
+            const auto o = apply_and_verify(fresh.env, fresh.request(""), dl);
+            CHECK(o.status == "rolled_back");
+            CHECK(o.reason == "apply_failed:" + token);
+            CHECK(fresh.leg.removes == 1);
+        }
+    }
+    SECTION("an update and a boot re-apply ignore the mark: the record is put back") {
+        rig.leg.on_apply = [](OsPayload&) { return StepResult::success(); };
+        REQUIRE(apply_and_verify(rig.env, rig.request(), dl).status == "active");
+        const auto record = rig.store.raw;
+        rig.leg.on_apply = [](OsPayload&) { return untouched_failure("deadline_exceeded"); };
+        const auto u = update(rig.env, true, {ex("10.0.0.5:22/tcp/in")}, dl);
+        CHECK(u.status == "update_failed");
+        CHECK(u.reason == "deadline_exceeded");
+        CHECK(rig.store.raw == record);
+        rig.leg.status.state = OsState::not_enforcing;
+        CHECK(recover_at_init(rig.env, dl).reason == "reapply_failed:deadline_exceeded");
+        CHECK(rig.store.raw == record);
+        CHECK(rig.leg.removes == 0);
     }
 }
 

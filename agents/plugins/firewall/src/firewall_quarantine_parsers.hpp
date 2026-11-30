@@ -1892,10 +1892,6 @@ inline constexpr std::array<std::string_view, 3> kWinProfileNames{"domain", "pri
 
 enum class PriorStore : std::uint8_t { store, keep_existing, refuse_unrestorable, refuse_incomplete };
 
-/// The leg reason for `refuse_unrestorable`. A leg answers it before its first host
-/// write, and apply_and_verify keys on it: nothing is rolled back.
-inline constexpr std::string_view kPriorPolicyUnrestorable = "prior_policy_unrestorable";
-
 /// Write-once. An existing image always wins (a second quarantine must never
 /// replace the pre-quarantine policy with the quarantine one); an incomplete
 /// capture is refused; a block/block capture is refused ONLY when our own rule
@@ -3137,6 +3133,10 @@ struct StepResult {
     std::string reason;  // token on failure
     std::string detail;  // sanitized first line of tool output, optional
     bool partial = false; // applied, but not completely (e.g. rules_not_disabled)
+    /// The step failed before the leg's first write attempt, to the host or to its own stored
+    /// keys. Read only by apply_and_verify, which then refuses without a rollback: there is
+    /// nothing to undo, and a removal would take out a containment this apply did not make.
+    bool untouched = false;
     std::vector<std::string> notes;
 
     [[nodiscard]] static StepResult success() {
@@ -3201,8 +3201,8 @@ public:
     [[nodiscard]] virtual std::optional<std::string> preflight(Deadline& dl) = 0;
     /// Make `next` the effective generation. On failure the previously effective
     /// generation must still be in force (an initial apply may leave partial
-    /// state, which the caller removes with remove(), except after
-    /// kPriorPolicyUnrestorable, answered before any write). A leg that cannot meet
+    /// state, which the caller removes with remove() unless the result is
+    /// `untouched`). A leg that cannot meet
     /// that after its commit point (the pf anchor load) reports success with
     /// `partial` for an update (`prev_gen != 0`), so the record and the output
     /// describe what is in force. `prev_gen == 0` means only "the driver rolls an
@@ -4198,7 +4198,8 @@ struct ApplyRequest {
 /// `quarantine`. Order matters: validate, preflight, probe the target BEFORE
 /// touching anything, write the `applying` record, only then mutate; verify; on
 /// failure of an initial apply remove our own rules and the record. The one
-/// exception is kPriorPolicyUnrestorable: the record goes, the host is left alone.
+/// exception is a result the leg marks `untouched`: the record goes, the host is
+/// left alone.
 [[nodiscard]] inline Outcome apply_and_verify(Env& env, const ApplyRequest& req, Deadline& dl) {
     std::optional<ProbeTarget> target;
     if (!req.probe_target.empty()) {
@@ -4309,12 +4310,15 @@ struct ApplyRequest {
         return env.store.save(t);
     };
     const auto ap = env.leg.apply(st.allow, st.generation, 0, st.os, dl, persist);
-    if (!ap.ok && ap.reason == kPriorPolicyUnrestorable) {
-        // Our rules were already in force and the record with their restore image is gone,
-        // so a rollback would lift containment this apply did not make (with no image a
-        // removal restores the default policy). Drop only the record written above. No
-        // record is handed on, so no trigger (the time limit's included) is registered.
+    if (!ap.ok && ap.untouched) {
+        // Nothing was written, so there is nothing to undo, and the host may already be
+        // contained with its record and restore image lost: a rollback would lift containment
+        // this apply did not make (with no image the Windows removal restores the default
+        // policy). Drop only the record written above. No record is handed on, so no trigger
+        // (the time limit's included) is registered.
         auto r = refused(ap.reason);
+        if (!ap.detail.empty())
+            r.notes.push_back("detail=" + ap.detail);
         if (!env.store.erase())
             r.notes.emplace_back("state_not_erased=1");
         return r;
