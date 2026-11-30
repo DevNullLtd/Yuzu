@@ -1109,7 +1109,7 @@ TEST_CASE("live kind table: the OpenAPI kind enums and the empty-answer sentence
                     "reason=os_offline)") != std::string::npos);
     // The permanent cause is its own status with no retry hint, and the ceiling is stated.
     CHECK(post.at("responses").at("422").at("description").get<std::string>().find(
-              "reason=os_unsupported") != std::string::npos);
+              "(reason os_unsupported)") != std::string::npos);
     CHECK(desc.find("A service-scoped token is also held to the ITServiceOwner role on every pair the "
                     "kind dispatches, whatever its minter holds: users is outside that role") !=
           std::string::npos);
@@ -1436,7 +1436,7 @@ TEST_CASE("parse_capture_status: the source list is bounded by the parser cap",
     CHECK(st.capped);
 }
 
-// ── FIX-A: users absorb (CPP-1), the adapters unknown-speed sentinel (X1), tree parser bounds (CPP-2) ──
+// ── users absorb, the adapters unknown-speed sentinel, tree parser bounds ──
 
 TEST_CASE("users rows: a pipe in ut_host or ut_user never moves a cell into logon_type or session",
           "[live][model][users][absorb]") {
@@ -1563,10 +1563,18 @@ TEST_CASE("process tree parsers: a 16 MiB pipe-only line parses inside a bounded
     unsigned long pages = 0;
     statm >> pages;
     const auto here = static_cast<rlim_t>(pages) * static_cast<rlim_t>(::sysconf(_SC_PAGESIZE));
+    // Only the SOFT limit is lowered, and never above the hard limit the process already has: raising
+    // the hard limit is refused to an unprivileged process, and a hard limit already below the
+    // headroom this test needs cannot exercise the bound at all, so the test skips rather than fails.
+    rlimit current{};
+    REQUIRE(::getrlimit(RLIMIT_AS, &current) == 0);
+    const rlim_t wanted = here + (160ull << 20);
+    if (current.rlim_max != RLIM_INFINITY && current.rlim_max < wanted)
+        SKIP("the address-space hard limit is below the headroom this test needs");
+    const rlimit lim{std::min(wanted, current.rlim_max), current.rlim_max};
     const pid_t child = ::fork();
     REQUIRE(child >= 0);
     if (child == 0) {
-        const rlimit lim{here + (160ull << 20), here + (160ull << 20)};
         if (::setrlimit(RLIMIT_AS, &lim) != 0)
             ::_exit(3);
         try {

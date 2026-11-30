@@ -525,6 +525,30 @@ void DeviceRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn p
                       "read-only instruction on the device.");
             return;
         }
+        // The service-token CEILING over every pair this card dispatches. The card dispatches as the
+        // system (below), so the minter's grants never decide it; a service-scoped session is held
+        // to the ITServiceOwner role on the same pairs, through the same shared helper REST and MCP
+        // call, BEFORE anything is dispatched. A session that is not service-scoped is admitted
+        // here and sees exactly what it saw before. htmx swallows a raw 4xx (the card would stay at
+        // "Loading"), so a refusal is the card's own note, as the Execute probe above gives; the
+        // ceiling writes its audit row itself, and the JSON body it writes goes to a throwaway.
+        const auto session = auth_fn_(req, res);
+        if (!session) { res.status = 401; res.set_content("auth required", "text/plain"); return; }
+        httplib::Response ceiling_probe;
+        const auto ceiling = yuzu::server::live::decide_live_service_ceiling(
+            service_ceiling_fn_, *session, kind, req, ceiling_probe);
+        if (!ceiling.admitted()) {
+            using Result = yuzu::server::live::LiveCeilingDecision::Result;
+            if (ceiling.result == Result::kNoVerdict)
+                note(res, "Live device query unavailable on this server.");
+            else if (ceiling.refusal == ScopedGateOutcome::Denied)
+                note(res, "This service token may not read this: the <b>ITServiceOwner</b> role "
+                          "does not grant it, so nothing was sent.");
+            else
+                note(res, "The service token's authority could not be checked just now, so nothing "
+                          "was sent. Try again shortly.");
+            return;
+        }
         if (!dispatch_fn_ || !responses_fn_) {
             note(res, "Live device query unavailable on this server.");
             return;
@@ -534,9 +558,10 @@ void DeviceRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn p
         const auto& command_id = dispatch_outcome.command_id;
         const auto sent = dispatch_outcome.sent;
         // Optional SECONDARY dispatch joined at render (process_tree -> connections).
-        // Dispatched to the SAME device; the result route polls it best-effort.
+        // Dispatched to the SAME device; the result route polls it best-effort. A service-scoped
+        // session whose ceiling lacks the second pair gets the tree alone, as REST and MCP serve it.
         std::string command_id2;
-        if (!lk->plugin2.empty() && sent > 0) {
+        if (!lk->plugin2.empty() && sent > 0 && ceiling.secondary_omit.empty()) {
             const auto outcome2 = dispatch_fn_(lk->plugin2, lk->action2, {id}, "", {});
             if (outcome2.sent > 0)
                 command_id2 = outcome2.command_id;
@@ -555,7 +580,10 @@ void DeviceRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn p
             id,
             lk->plugin + "/" + lk->action +
                 (lk->plugin2.empty() ? "" : " + " + lk->plugin2 + "/" + lk->action2) +
-                " -> " + std::to_string(sent) + " agent(s) command_id=" + command_id);
+                " -> " + std::to_string(sent) + " agent(s) command_id=" + command_id +
+                (ceiling.secondary_omit.empty()
+                     ? std::string{}
+                     : " connections_omitted=" + std::string(ceiling.secondary_omit)));
         if (sent == 0) {
             note(res, "Device offline &mdash; live info needs a connected agent.");
             return;

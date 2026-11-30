@@ -514,6 +514,15 @@ struct RestGsHarness {
     /// unwired, the state the live route's re-decision must refuse (never fall back to the bool).
     bool wire_typed_gate{true};
 
+    /// false -> the live route's service-token ceiling function is never wired (a permanent
+    /// misconfiguration the route must refuse for a service-scoped session with a non-retryable 500).
+    bool wire_service_ceiling{true};
+
+    /// false -> the routes register with an EMPTY authenticator: the live route can then not know
+    /// whether the caller is service-scoped, so it refuses (500, not configured) rather than skip
+    /// the ceiling.
+    bool wire_auth_fn{true};
+
     // Declared LAST (was first): sink's registered handlers capture `this` and
     // dereference owner members (auth_routes_, rbac_/mgmt_ bundles, api, ...)
     // declared above — CLAUDE.md's test-conventions rule ("fixtures must
@@ -565,14 +574,19 @@ struct RestGsHarness {
                            // route must refuse up front (the poll would refuse every row).
                            bool wire_forensics_set = true,
                            // false: the typed per-device gate is never wired (see the member).
-                           bool wire_typed_gate_arg = true)
+                           bool wire_typed_gate_arg = true,
+                           // false: the service-token ceiling function is never wired.
+                           bool wire_service_ceiling_arg = true,
+                           // false: the authenticator is never wired.
+                           bool wire_auth_fn_arg = true)
         : wire_live_deps(live_deps),
           live_budget(yuzu::server::detail::StreamBudget::Config{.global_cap = live_global_cap}),
           wire_exec_visible(with_exec_visible),
           wire_list_read_fn_(wire_list_read_fn), wire_dex_api_(wire_dex_api),
           wire_baseline_store(wire_baseline_store_arg),
           wire_closed_baseline_store(closed_baseline_store_arg),
-          wire_typed_gate(wire_typed_gate_arg) {
+          wire_typed_gate(wire_typed_gate_arg), wire_service_ceiling(wire_service_ceiling_arg),
+          wire_auth_fn(wire_auth_fn_arg) {
         if (yuzu::test::pg_admin_dsn_env() == nullptr) {
             SKIP("YUZU_TEST_POSTGRES_DSN not set - Postgres test skipped");
         }
@@ -732,6 +746,7 @@ struct RestGsHarness {
         };
 
         // The live route's service-token ceiling: the real reader unless a test forces an answer.
+        if (wire_service_ceiling)
         api.set_service_ceiling_fn(
             [this](const httplib::Request& req, httplib::Response& res, const auth::Session& session,
                    const std::string& securable, const std::string& operation,
@@ -970,7 +985,9 @@ struct RestGsHarness {
         // plugin set refuses every row.
         if (wire_forensics_set)
             api.set_forensics_plugin_set(&yuzu::server::test::forensics_plugin_set());
-        api.register_routes(sink, auth_fn, perm_fn, audit_fn,
+        api.register_routes(sink,
+                            wire_auth_fn ? RestApiV1::AuthFn{auth_fn} : RestApiV1::AuthFn{},
+                            perm_fn, audit_fn,
                             /*rbac_store=*/&rbac_,
                             /*mgmt_store=*/&mgmt_,
                             /*token_store=*/nullptr,
@@ -10920,7 +10937,8 @@ TEST_CASE("REST dex/devices/{id}/live services: an offline device, a failed OS r
           "[pg][rest][dex][device][live][services]") {
     // Three causes that used to read as one `os_unknown`. The outcome label stays `unavailable` for
     // all three (the metric series are unchanged); the body reason, the status, the retry hint and
-    // the audit `reason=` differ.
+    // the audit `reason=` differ. The permanent one has its own reason, `os_unsupported`, apart from
+    // the retryable `unavailable`.
     struct Case {
         const char* name;
         std::function<void(LiveOsApi&)> shape;
@@ -10934,14 +10952,14 @@ TEST_CASE("REST dex/devices/{id}/live services: an offline device, a failed OS r
          [](LiveOsApi& a) { a.miss = true; }, 503, "no_agents_reached", true, "os_offline"},
         {"the detail read is degraded: a failed lookup, retryable",
          [](LiveOsApi& a) { a.degrade = true; }, 503, "unavailable", true, "os_lookup_failed"},
-        {"the OS is empty: permanent", [](LiveOsApi& a) { a.os = ""; }, 422, "unavailable", false,
-         "os_unsupported"},
+        {"the OS is empty: permanent, its own reason", [](LiveOsApi& a) { a.os = ""; }, 422,
+         "os_unsupported", false, "os_unsupported"},
         {"the OS is the unknown marker: permanent", [](LiveOsApi& a) { a.os = "?"; }, 422,
-         "unavailable", false, "os_unsupported"},
+         "os_unsupported", false, "os_unsupported"},
         {"the OS is outside the agent's vocabulary: permanent", [](LiveOsApi& a) { a.os = "freebsd"; },
-         422, "unavailable", false, "os_unsupported"},
+         422, "os_unsupported", false, "os_unsupported"},
         {"the OS is spelled macos (the agent registers darwin): permanent",
-         [](LiveOsApi& a) { a.os = "macos"; }, 422, "unavailable", false, "os_unsupported"},
+         [](LiveOsApi& a) { a.os = "macos"; }, 422, "os_unsupported", false, "os_unsupported"},
     };
     for (const auto& c : cases) {
         DYNAMIC_SECTION(c.name) {
@@ -11849,6 +11867,91 @@ TEST_CASE("live ceiling decision: no function wired, or a kind with no pair, is 
     // A session that is not service-scoped is admitted without asking.
     session.token_scope_service.clear();
     CHECK(yuzu::server::live::decide_live_service_ceiling({}, session, "arp", req, res).admitted());
+}
+
+namespace {
+// The harness with the live route's wiring varied: the global held-open cap, the service-token
+// ceiling function and the authenticator. Everything else is the default the live tests use.
+struct CeilingWiring {
+    std::size_t global_cap = yuzu::server::detail::kTargetHeldOpenStreamsDefault;
+    bool ceiling = true;
+    bool auth = true;
+};
+} // namespace
+
+TEST_CASE("REST dex/devices/{id}/live: an unwired ceiling function is a non-retryable 500 for a service-scoped session; an unwired authenticator is the same refusal",
+          "[pg][rest][dex][device][live][ceiling]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    const auto harness_for = [&](PgPool& pool, const CeilingWiring& w) {
+        return std::make_unique<RestGsHarness>(
+            true, true, true, true, &pool, true, nullptr, true, std::vector<std::string>{}, true,
+            false, w.global_cap, true, true, w.ceiling, w.auth);
+    };
+    SECTION("no ceiling function: a service-scoped session gets the 500 an unwired scope gate gets, never a retryable 503") {
+        PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+        auto h = harness_for(pool, {.ceiling = false});
+        h->session_token_scope_service = "A";
+        auto res = h->sink.Post(live_ceiling_path("uptime"), "");
+        REQUIRE(res);
+        CHECK(res->status == 500);
+        const auto j = nlohmann::json::parse(res->body);
+        CHECK(j["error"]["message"].get<std::string>().find("ceiling not configured") != std::string::npos);
+        CHECK(j["error"]["retry_after_ms"].is_null());
+        CHECK(h->live_dispatches == 0);
+        CHECK_FALSE(has_live_row(*h, "uptime")); // the refusal precedes the `requested` row
+        CHECK(rest_live_count(*h, "uptime", "not_configured") == 1.0);
+        CHECK(rest_live_count(*h, "uptime", "gate_unreadable") == 0.0);
+        CHECK(lease_returned(*h));
+    }
+    SECTION("control: a session that is not service-scoped never reaches the ceiling, wired or not") {
+        PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+        auto h = harness_for(pool, {.ceiling = false});
+        store_live_answer(*h, "os_info", {"uptime_display|9d"});
+        auto res = h->sink.Post(live_ceiling_path("uptime"), "");
+        REQUIRE(res);
+        CHECK(res->status == 200);
+        CHECK(h->live_dispatches == 1);
+    }
+    SECTION("no authenticator: whether the caller is service-scoped cannot be known, so the read is refused, not run without the ceiling") {
+        PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+        auto h = harness_for(pool, {.auth = false});
+        auto res = h->sink.Post(live_ceiling_path("uptime"), "");
+        REQUIRE(res);
+        CHECK(res->status == 500);
+        CHECK(nlohmann::json::parse(res->body)["error"]["message"].get<std::string>().find(
+                  "authenticator not configured") != std::string::npos);
+        CHECK(h->live_dispatches == 0);
+        CHECK(h->audit_log.empty());
+        CHECK(h->ceiling_calls.empty());
+        CHECK(rest_live_count(*h, "uptime", "not_configured") == 1.0);
+        CHECK(lease_returned(*h));
+    }
+}
+
+TEST_CASE("REST dex/devices/{id}/live: the ceiling runs before the held-open lease, so a denied service-scoped read is a 403 even with the global cap at zero",
+          "[pg][rest][dex][device][live][ceiling]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    RestGsHarness h(true, true, true, true, &pool, true, nullptr, true, {},
+                    /*wire_baseline_store_arg=*/true, /*closed_baseline_store_arg=*/false,
+                    /*live_global_cap=*/std::size_t{0});
+    h.session_token_scope_service = "A";
+    SECTION("users is outside the ceiling: 403 dispatch_denied, not the 429 the cap would give") {
+        auto res = h.sink.Post(live_ceiling_path("users"), "");
+        REQUIRE(res);
+        CHECK(res->status == 403);
+        CHECK(nlohmann::json::parse(res->body)["error"]["reason"] == "dispatch_denied");
+        CHECK(rest_live_count(h, "users", "dispatch_denied") == 1.0);
+        CHECK(rest_live_count(h, "users", "over_budget_global") == 0.0);
+        CHECK(h.live_dispatches == 0);
+        CHECK(lease_returned(h));
+    }
+    SECTION("control: a pair the ceiling admits reaches the lease and is refused by the cap (429)") {
+        auto res = h.sink.Post(live_ceiling_path("uptime"), "");
+        REQUIRE(res);
+        CHECK(res->status == 429);
+        CHECK(h.live_dispatches == 0);
+    }
 }
 
 TEST_CASE("REST dex/devices/{id}/live process_tree: the connections pair is optional data under the ceiling, the tree's own pair is not",

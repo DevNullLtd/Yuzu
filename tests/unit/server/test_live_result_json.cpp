@@ -1186,7 +1186,7 @@ TEST_CASE("live_result_json: process_tree with no process row is empty, and text
     CHECK_FALSE(bad->empty);
 }
 
-// ── FIX-A: process_tree bounds (SG-F1, CH-1, CS-F1, CH-2) ───────────────────────────────────────────────
+// ── process_tree bounds ─────────────────────────────────────────────────────────────────────────────
 
 namespace {
 std::string dup_pid_tree(std::size_t n) {
@@ -1307,6 +1307,48 @@ TEST_CASE("live_result_json: process_tree has a total byte bound; a cut list is 
     CHECK(rc->body.size() < live::kLiveTreeMaxBodyBytes + 64u * 1024u);
     // A tree under the bound is untouched.
     CHECK_FALSE(render_tree(dup_pid_tree(500), conns_read(""))->truncated);
+}
+
+TEST_CASE("live_result_json: process_tree counts a field cut on its CLEANED size, and the counters exclude the node cut at the byte bound",
+          "[live][json][tree][security]") {
+    const auto note_with = [](const json& d, const std::string& needle) -> std::string {
+        for (const auto& n : d["notes"])
+            if (n.get<std::string>().find(needle) != std::string::npos)
+                return n.get<std::string>();
+        return {};
+    };
+    SECTION("a name within its bound as received but past it once invalid bytes become U+FFFD") {
+        // Each 0xFF byte is replaced by U+FFFD (three bytes): half the bound of them is 1.5x the bound.
+        const std::string name(live::kLiveTreeMaxNameBytes / 2, '\xff');
+        const auto r = render_tree("proc|1|0|" + name + "|\n", conns_read(""));
+        REQUIRE(r);
+        const auto d = json::parse(r->body);
+        CHECK(d["processes"][0]["name"].get<std::string>().size() <= live::kLiveTreeMaxNameBytes);
+        CHECK(note_with(d, "text fields were cut") == "process_tree: 1 text fields were cut to their byte bound");
+        // A name that is exactly within its bound after cleaning is not counted.
+        const auto ok = render_tree("proc|1|0|" + std::string(live::kLiveTreeMaxNameBytes / 3, '\xff') + "|\n",
+                                    conns_read(""));
+        REQUIRE(ok);
+        CHECK(note_with(json::parse(ok->body), "text fields were cut").empty());
+    }
+    SECTION("fields_cut and repeat_pid_nodes describe the nodes shown, not the one dropped at the cut") {
+        // Every node shares pid 7 (the first carries the connections, the rest are repeats), has a
+        // name over its bound (one cut each) and a fat path, so the 8 MiB bound drops one node.
+        const std::string name(live::kLiveTreeMaxNameBytes + 10, 'n');
+        const std::string path(live::kLiveTreeMaxPathBytes, 'p');
+        std::string tree;
+        for (int i = 0; i < 2500; ++i)
+            tree += "proc|7|0|" + name + "||" + path + "\n";
+        const auto r = render_tree(tree, conns_read("conn|tcp|1.1.1.1|1000|8.8.8.8|443|7\n"));
+        REQUIRE(r);
+        REQUIRE(r->truncated);
+        REQUIRE(r->count > 1000);
+        REQUIRE(r->count < 2500);
+        const auto d = json::parse(r->body);
+        CHECK(note_with(d, "text fields were cut") ==
+              "process_tree: " + std::to_string(r->count) + " text fields were cut to their byte bound");
+        CHECK(note_with(d, "nodes share a pid").rfind("connections: " + std::to_string(r->count - 1) + " nodes share a pid", 0) == 0);
+    }
 }
 
 TEST_CASE("order_process_tree: duplicate pids cost no extra stack, and the order and depths are unchanged",

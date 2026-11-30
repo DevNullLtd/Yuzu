@@ -6,6 +6,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <unordered_map>
 #include <unordered_set>
@@ -272,15 +273,21 @@ LiveResultJson render_process_tree(const std::string& output, std::size_t max_ro
     std::unordered_set<std::uint32_t> pids_listed; // pids whose connections are already on a node
     // Device text is cut to its byte bound before it is copied into the answer (invalid bytes are
     // replaced first); a cut is counted, never silent.
+    // The cut is decided on the CLEANED text: replacing an invalid byte with U+FFFD makes it three
+    // bytes, so a field that was within its bound as received can exceed it once cleaned.
     const auto field = [&fields_cut](const std::string& s, std::size_t max_bytes) {
-        if (s.size() > max_bytes)
+        const std::string clean = yuzu::server::sanitize_utf8_strict(s);
+        if (clean.size() > max_bytes)
             ++fields_cut;
-        return yuzu::server::utf8_clean_clamp(s, max_bytes);
+        return std::string(yuzu::server::utf8_clamp_prefix(clean, max_bytes));
     };
 
     json procs = json::array();
     for (const auto& on : order) {
         const auto& n = nodes[on.index];
+        // The counters below describe the nodes SHOWN: a node dropped at the byte bound restores them.
+        const auto counters_before = std::array<std::size_t, 4>{attached, not_shown, fields_cut,
+                                                                repeat_pid_nodes};
         json p = json::object();
         p["pid"] = n.pid;
         p["ppid"] = n.ppid;
@@ -317,6 +324,10 @@ LiveResultJson render_process_tree(const std::string& output, std::size_t max_ro
             p.dump(-1, ' ', false, json::error_handler_t::replace).size() + 1; // + the separating comma
         if (body_bytes + node_bytes > kLiveTreeMaxBodyBytes) {
             body_cut = true;
+            attached = counters_before[0];
+            not_shown = counters_before[1];
+            fields_cut = counters_before[2];
+            repeat_pid_nodes = counters_before[3];
             break;
         }
         body_bytes += node_bytes;

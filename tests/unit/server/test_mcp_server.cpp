@@ -14488,7 +14488,7 @@ TEST_CASE("MCP get_device_live: the served description states the lease limits t
         // The three causes of an unusable OS are told apart where the caller reads the kind.
         CHECK(kind_description.find("an offline device answers no_agents_reached, an OS read that failed "
                                     "answers unavailable (retry), an OS outside windows, linux and darwin "
-                                    "answers unavailable with no retry hint") != std::string::npos);
+                                    "answers os_unsupported with no retry hint") != std::string::npos);
         // A service-scoped token is held to the ITServiceOwner role on the kind's own pair: users is
         // outside it, so a caller reading the kind schema learns the refusal before it asks.
         CHECK(kind_description.find("a service-scoped token also needs the ITServiceOwner role to hold it: "
@@ -14517,7 +14517,7 @@ TEST_CASE("MCP get_device_live: the served description states the lease limits t
         CHECK(kind_description.find("hash every row") == std::string::npos);
         // Personal data is named per kind, with the Linux inode and the DNS limit stated.
         CHECK(kind_description.find("socket inode on Linux") != std::string::npos);
-        CHECK(kind_description.find("macOS and a current Linux return no names") != std::string::npos);
+        CHECK(kind_description.find("macOS and the one Linux host observed (systemd 259) return no names") != std::string::npos);
         // The residual of the no-output rule is stated where the rule is.
         CHECK(kind_description.find("a read that failed silently reads the same: read result_status and "
                                     "notes") != std::string::npos);
@@ -16113,7 +16113,7 @@ TEST_CASE("MCP get_device_live: an unreadable ceiling is a retryable refusal at 
               std::vector<std::string>{"device.live.arp|requested", "device.live.arp|failure"});
         CHECK(mcp_lease_returned(f));
     }
-    SECTION("no ceiling function wired: a service-scoped session is refused (503, gate_unreadable), never admitted") {
+    SECTION("no ceiling function wired: a service-scoped session is refused with the non-retryable internal error an unwired scope gate gives, never admitted") {
         LiveMcpFixture f{db.dsn()};
         f.wire_ceiling = false;
         f.ts.mock_token_scope_service = "A";
@@ -16121,10 +16121,34 @@ TEST_CASE("MCP get_device_live: an unreadable ceiling is a retryable refusal at 
         const auto res = f.call("WS-1", "uptime");
         REQUIRE(res);
         const auto err = live_error(res);
-        CHECK(err["data"]["reason"] == "gate_unreadable");
+        CHECK(err["code"] == yuzu::server::mcp::kInternalError);
+        CHECK(err["message"].get<std::string>().find("ceiling not configured") != std::string::npos);
+        CHECK(err["data"]["retry_after_ms"].is_null()); // a misconfiguration: retrying will not help
         CHECK(f.probe.calls == 0);
         CHECK(live_domain_rows(f.ts).empty());
+        CHECK(mcp_live_count(f.metrics, "uptime", "not_configured") == 1.0);
+        CHECK(mcp_live_count(f.metrics, "uptime", "gate_unreadable") == 0.0);
         CHECK(mcp_lease_returned(f));
+    }
+    SECTION("the ceiling runs before the lease: a denied service-scoped read is refused (403) even with the global cap at zero; an admitted one meets the cap (429)") {
+        yuzu::server::detail::StreamBudget zero{{.global_cap = 0}};
+        LiveMcpFixture f{db.dsn()};
+        f.ts.stream_budget_for_test = &zero;
+        f.ts.mock_token_scope_service = "A";
+        f.ceiling_answer = [](const std::string& pair) {
+            return pair == "UserManagement:Read" ? yuzu::server::ScopedGateOutcome::Denied
+                                                 : yuzu::server::ScopedGateOutcome::Admitted;
+        };
+        f.start();
+        const auto denied = f.call("WS-1", "users");
+        REQUIRE(denied);
+        CHECK(denied->status == 403);
+        CHECK(mcp_live_count(f.metrics, "users", "dispatch_denied") == 1.0);
+        CHECK(mcp_live_count(f.metrics, "users", "over_budget_global") == 0.0);
+        const auto capped = f.call("WS-1", "uptime");
+        REQUIRE(capped);
+        CHECK(capped->status == 429);
+        CHECK(f.probe.calls == 0);
     }
     SECTION("no ceiling function wired: a session that is not service-scoped is unaffected") {
         LiveMcpFixture f{db.dsn()};
@@ -65620,7 +65644,8 @@ TEST_CASE("MCP get_device_live services: an offline device, a failed OS read and
     YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
     // Three causes that used to read as one `os_unknown`. The outcome label stays `unavailable` for
     // all three (the metric series are unchanged); the reason, the code, the retry hint and the
-    // audit `reason=` differ.
+    // audit `reason=` differ. The permanent one has its own reason, `os_unsupported`, apart from the
+    // retryable `unavailable`.
     struct Case {
         const char* name;
         std::function<void(LiveMcpFixture&)> shape;
@@ -65643,16 +65668,16 @@ TEST_CASE("MCP get_device_live services: an offline device, a failed OS read and
          kInternalError, "unavailable", true, "os_lookup_failed"},
         {"the OS is empty: permanent",
          [](LiveMcpFixture& f) { f.ts.extra_agents_for_test.push_back(live_agent("WS-x", "")); }, "WS-x",
-         false, kInvalidParams, "unavailable", false, "os_unsupported"},
+         false, kInvalidParams, "os_unsupported", false, "os_unsupported"},
         {"the OS is the unknown marker: permanent",
          [](LiveMcpFixture& f) { f.ts.extra_agents_for_test.push_back(live_agent("WS-x", "?")); }, "WS-x",
-         false, kInvalidParams, "unavailable", false, "os_unsupported"},
+         false, kInvalidParams, "os_unsupported", false, "os_unsupported"},
         {"the OS is outside the agent's vocabulary: permanent",
          [](LiveMcpFixture& f) { f.ts.extra_agents_for_test.push_back(live_agent("WS-x", "freebsd")); },
-         "WS-x", false, kInvalidParams, "unavailable", false, "os_unsupported"},
+         "WS-x", false, kInvalidParams, "os_unsupported", false, "os_unsupported"},
         {"the OS is spelled macos: permanent",
          [](LiveMcpFixture& f) { f.ts.extra_agents_for_test.push_back(live_agent("WS-x", "macos")); },
-         "WS-x", false, kInvalidParams, "unavailable", false, "os_unsupported"},
+         "WS-x", false, kInvalidParams, "os_unsupported", false, "os_unsupported"},
     };
     for (const auto& c : cases) {
         DYNAMIC_SECTION(c.name) {

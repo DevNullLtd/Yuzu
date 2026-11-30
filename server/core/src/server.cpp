@@ -22103,6 +22103,9 @@ private:
             return dex_device_score(guaranteed_state_store_.get(), agent_id, dex_iso_since(7));
         };
         device_routes_ = std::make_unique<DeviceRoutes>();
+        // The "Get live info" cards dispatch as the system, so a service-scoped token is held to the
+        // ITServiceOwner ceiling on the same pairs here too (the SAME function REST and MCP hold).
+        device_routes_->set_service_ceiling_fn(service_ceiling_fn);
         device_routes_->register_routes(
             *web_server_, auth_fn, perm_fn, scoped_perm_fn, device_api, visible_set_fn,
             dex_score_fn,

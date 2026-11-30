@@ -4857,6 +4857,17 @@ test('live-read processes timeout hint equals the plugin action budget (#2146)',
   timeout: 30,
 )
 
+# #2146: pins that server.cpp wires the service-token ceiling function onto the REST live read, the
+# MCP get_device_live tool and the dashboard "Get live info" route, and that each handler decides it
+# before it dispatches. No unit test builds ServerImpl, so a removed call leaves every test green.
+# Carries its own in-memory self-test. No build required; one process, well under a second.
+test('live service ceiling wiring lexical gate (#2146)',
+  _python3_test,
+  args: [files('test_live_service_ceiling_wiring_lexical.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
 # #2182: static lexical gate pinning that agent.cpp still CALLS the tested OtaUpdateThread /
 # CtxSlot stop_seen() primitives (no AgentImpl seam exists to test that, #1492) and keeps the
 # flag-then-cancel_ctx() teardown order. Carries its own in-memory mutation self-test. No build

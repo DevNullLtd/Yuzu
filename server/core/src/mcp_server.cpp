@@ -2861,7 +2861,7 @@ static const ToolDef kTools[] = {
      "later or elsewhere. Mirrors POST /api/v1/dex/devices/{id}/live.",
      R"j({"type":"object","properties":{)j"
      R"j("agent_id":{"type":"string","minLength":1,"maxLength":256,"description":"Exact agent/device id (never __all__)"},)j"
-     R"j("kind":{"type":"string","enum":["uptime","processes","process_tree","services","users","netconfig","arp","dns_cache","listening","connections","capture_sources","disk","hw_disks","hw_memory","hw_processors","hw_drivers","battery","thermal","smart","volumes","adapters","wifi"],"description":"Each kind is one read-only plugin action, audited as device.live.<kind>, with its own global grant (a service-scoped token also needs the ITServiceOwner role to hold it: users is outside that ceiling, so it answers 403). Inventory:Read: uptime (uptime display text and seconds); processes (running processes with pid, name, path and SHA-256, hashing executables on the device; personal data, as paths can contain user names; a row can carry an empty sha256 and path (protected, kernel, network, device or non-fixed images) or a hash_unavailable:<cause> marker; an unprivileged Linux agent cannot read other users' images, and Linux kernel threads have no executable link even for a privileged agent); process_tree (the same processes as a flat depth-first list with ppid and depth, hashing executables on the device; personal data. A SECOND command, network_diag/connections, needs Infrastructure:Read and joins each process's established TCP connections by pid on Windows and macOS only. On Linux (the agent reports a socket inode, not a pid), for an unreadable device OS, without that grant (or outside a service token's ceiling), or when the second command fails or is late, the tree is still returned with connections_omitted true and a connections_omitted_reason: not an error, and retrying the whole tree to get connections re-hashes every image); disk (total and free bytes of the root volume); hw_disks, hw_memory, hw_processors, hw_drivers, battery, thermal, smart, volumes (hardware and power rows). Infrastructure:Read: adapters (name, MAC, speed, status); services (the device's services; the answer carries os and its columns differ per OS: windows name, display_name, status, startup; linux name, status, description; darwin label, pid, last_exit_status, startup, where last_exit_status is launchctl's last exit code and pid - means not running, so no running or stopped state is derived; the device OS is read first, nothing sent when it cannot be used: an offline device answers no_agents_reached, an OS read that failed answers unavailable (retry), an OS outside windows, linux and darwin answers unavailable with no retry hint); capture_sources (Echo capture sources: sources[] of name, enabled true, false or errored, and rows, the row count of the source's finest storage tier); netconfig (adapter, address, prefix length, gateway); arp (neighbour IPs and MACs; personal data); listening (open TCP ports; the last column is the owning PID on Windows and macOS but the socket inode on Linux); connections (established TCP flows with remote endpoints, same last column; personal data); dns_cache (resolved names; personal data; macOS and a current Linux return no names: read notes, and on Linux result_status unavailable); wifi (connected SSID and BSSID; personal data). UserManagement:Read: users (logged-in accounts with remote host or domain; personal data). Slow kinds (retry_after_ms 120000, others 2000, 3000 or 25000): processes, process_tree, services, dns_cache, hw_disks, hw_memory, hw_processors, hw_drivers, battery, thermal, smart, volumes and wifi. No data row is count 0 for users, netconfig, arp, dns_cache, listening, connections, hw_drivers, battery, thermal, smart, volumes and wifi (device_error for every other kind). No line at all is also count 0 for users, netconfig, arp, listening and connections (a read that failed silently reads the same: read result_status and notes), and device_error for the rest."})j"
+     R"j("kind":{"type":"string","enum":["uptime","processes","process_tree","services","users","netconfig","arp","dns_cache","listening","connections","capture_sources","disk","hw_disks","hw_memory","hw_processors","hw_drivers","battery","thermal","smart","volumes","adapters","wifi"],"description":"Each kind is one read-only plugin action, audited as device.live.<kind>, with its own global grant (a service-scoped token also needs the ITServiceOwner role to hold it: users is outside that ceiling, so it answers 403). Inventory:Read: uptime (uptime display text and seconds); processes (running processes with pid, name, path and SHA-256, hashing executables on the device; personal data, as paths can contain user names; a row can carry an empty sha256 and path (protected, kernel, network, device or non-fixed images) or a hash_unavailable:<cause> marker; an unprivileged Linux agent cannot read other users' images, and Linux kernel threads have no executable link even for a privileged agent); process_tree (the same processes as a flat depth-first list with ppid and depth, hashing executables on the device; personal data. A SECOND command, network_diag/connections, needs Infrastructure:Read and joins each process's established TCP connections by pid on Windows and macOS only. On Linux (the agent reports a socket inode, not a pid), for an unreadable device OS, without that grant (or outside a service token's ceiling), or when the second command fails or is late, the tree is still returned with connections_omitted true and a connections_omitted_reason: not an error, and retrying the whole tree to get connections re-hashes every image); disk (total and free bytes of the root volume); hw_disks, hw_memory, hw_processors, hw_drivers, battery, thermal, smart, volumes (hardware and power rows). Infrastructure:Read: adapters (name, MAC, speed, status); services (the device's services; the answer carries os and its columns differ per OS: windows name, display_name, status, startup; linux name, status, description; darwin label, pid, last_exit_status, startup, where last_exit_status is launchctl's last exit code and pid - means not running, so no running or stopped state is derived; the device OS is read first, nothing sent when it cannot be used: an offline device answers no_agents_reached, an OS read that failed answers unavailable (retry), an OS outside windows, linux and darwin answers os_unsupported with no retry hint); capture_sources (Echo capture sources: sources[] of name, enabled true, false or errored, and rows, the row count of the source's finest storage tier); netconfig (adapter, address, prefix length, gateway); arp (neighbour IPs and MACs; personal data); listening (open TCP ports; the last column is the owning PID on Windows and macOS but the socket inode on Linux); connections (established TCP flows with remote endpoints, same last column; personal data); dns_cache (resolved names; personal data; macOS and the one Linux host observed (systemd 259) return no names: read notes, and on Linux result_status unavailable); wifi (connected SSID and BSSID; personal data). UserManagement:Read: users (logged-in accounts with remote host or domain; personal data). Slow kinds (retry_after_ms 120000, others 2000, 3000 or 25000): processes, process_tree, services, dns_cache, hw_disks, hw_memory, hw_processors, hw_drivers, battery, thermal, smart, volumes and wifi. No data row is count 0 for users, netconfig, arp, dns_cache, listening, connections, hw_drivers, battery, thermal, smart, volumes and wifi (device_error for every other kind). No line at all is also count 0 for users, netconfig, arp, listening and connections (a read that failed silently reads the same: read result_status and notes), and device_error for the rest."})j"
      R"j(},"required":["agent_id","kind"],"additionalProperties":false})j",
      R"j({"type":"object","properties":{"agent_id":{"type":"string"},)j"
      R"j("kind":{"type":"string","enum":["uptime","processes","process_tree","services","users","netconfig","arp","dns_cache","listening","connections","capture_sources","disk","hw_disks","hw_memory","hw_processors","hw_drivers","battery","thermal","smart","volumes","adapters","wifi"]},)j"
@@ -2879,7 +2879,7 @@ static const ToolDef kTools[] = {
      R"j("required":["local_port","remote_addr","remote_port"]}},"connections_total":{"type":"integer"}},)j"
      R"j("required":["pid","name","sha256","path"]}},)j"
      R"j("connections_omitted":{"type":"boolean","description":"Only kind=process_tree: true when the connections were not joined. The tree is then still whole."},)j"
-     R"j("connections_omitted_reason":{"type":"string","description":"Only when connections_omitted: no_pid_attribution (Linux), os_unknown, or an outcome token such as dispatch_denied, plugin_not_found, timeout, incomplete, device_failed, device_error, output_too_large."},)j"
+     R"j("connections_omitted_reason":{"type":"string","description":"Only when connections_omitted: no_pid_attribution (Linux), os_unknown, or an outcome token: dispatch_denied, gate_unreadable, unavailable, plugin_not_found, kill_switched_os, quarantined, containment_unreadable, route_unreadable, os_gate_unreadable, no_targets, target_resolution_failed, timeout, incomplete, device_failed, device_error, output_too_large, internal."},)j"
      R"j("connections_result_status":{"type":"string","enum":["undeclared","ok","constrained","unavailable","permission_denied"],"description":"Only kind=process_tree with connections read: the connections command's own result_status."},)j"
      R"j("connections_unattributed":{"type":"integer","description":"Only kind=process_tree with connections read: connections whose pid is no listed process."},)j"
      R"j("filesystems":{"type":"array","maxItems":16,"items":{"type":"object","properties":{)j"
@@ -22831,13 +22831,22 @@ McpServer::HandlerFn McpServer::build_handler(
                     const auto ceiling = live::decide_live_service_ceiling(
                         service_ceiling_fn_, *session, kind, req, res);
                     if (!ceiling.admitted()) {
-                        outcome = ceiling.result == live::LiveCeilingDecision::Result::kRefused
-                                      ? live::live_outcome_for_ceiling(ceiling.refusal)
-                                      : live::LiveOutcome::kGateUnreadable;
-                        // A refusal always answers: no verdict, or a function that refused and
-                        // wrote nothing (a status still below 400), is a refusal, never an empty 200.
-                        if (ceiling.result == live::LiveCeilingDecision::Result::kNoVerdict ||
-                            res.status < 400) {
+                        if (ceiling.result == live::LiveCeilingDecision::Result::kNoVerdict) {
+                            // An unwired function (or a kind with no pair in the table) is a
+                            // permanent misconfiguration, not an outage: the same non-retryable
+                            // answer an unwired scope gate gives. A ceiling that could not be READ
+                            // stays a retryable store fault.
+                            outcome = live::LiveOutcome::kNotConfigured;
+                            res.set_content(a4_error(kInternalError,
+                                                     "service-token ceiling not configured", {}, -1,
+                                                     cid),
+                                            "application/json");
+                            return;
+                        }
+                        outcome = live::live_outcome_for_ceiling(ceiling.refusal);
+                        // A refusal always answers: a function that refused and wrote nothing (a
+                        // status still below 400) is a refusal, never an empty 200.
+                        if (res.status < 400) {
                             const bool denied = ceiling.result ==
                                                     live::LiveCeilingDecision::Result::kRefused &&
                                                 ceiling.refusal == ScopedGateOutcome::Denied;
@@ -22994,10 +23003,18 @@ McpServer::HandlerFn McpServer::build_handler(
                         outcome = ceiling_redecision.result ==
                                           live::LiveCeilingDecision::Result::kRefused
                                       ? live::live_outcome_for_ceiling(ceiling_redecision.refusal)
-                                      : live::LiveOutcome::kGateUnreadable;
+                                      : live::LiveOutcome::kNotConfigured;
                         const std::string withheld(live::to_token(*outcome));
                         const bool row_ok = domain_row("failure", withheld);
                         res.status = 200;
+                        if (*outcome == live::LiveOutcome::kNotConfigured) {
+                            // Unwired (a permanent misconfiguration): not retryable.
+                            res.set_content(a4_error(kInternalError,
+                                                     "service-token ceiling not configured", {}, -1,
+                                                     cid, row_ok, withheld),
+                                            "application/json");
+                            return;
+                        }
                         if (*outcome == live::LiveOutcome::kGateUnreadable) {
                             res.set_content(
                                 a4_error(kInternalError,
@@ -23123,13 +23140,16 @@ McpServer::HandlerFn McpServer::build_handler(
                                                  row_ok, token),
                                         "application/json");
                                 } else {
+                                    // Its own closed token, apart from the retryable `unavailable`;
+                                    // the metric outcome label stays `unavailable`.
                                     res.set_content(
                                         a4_error(kInvalidParams,
                                                  "the device's operating system is not one this read "
                                                  "serves (windows, linux or darwin); nothing was sent",
                                                  "the device reports an operating system this read "
                                                  "has no row shape for; retrying will not help", -1,
-                                                 cid, row_ok, token), // retry-hint-exempt: a permanent refusal for this device, not a store fault
+                                                 cid, row_ok,
+                                                 live::os_cause_token(os_state)), // retry-hint-exempt: a permanent refusal for this device, not a store fault
                                         "application/json");
                                 }
                                 return;

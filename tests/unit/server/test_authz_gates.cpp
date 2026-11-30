@@ -12,6 +12,7 @@
 #include "audit_store.hpp"
 #include "auth_routes.hpp"
 #include "authz_gates.hpp"
+#include "device_routes.hpp"  // the dashboard "Get live info" run route, held to the same ceiling
 #include "live_model.hpp" // kind_grant_pairs: the pairs a live kind asks the ceiling about
 #include "service_scope_policy.hpp"
 
@@ -26,6 +27,7 @@
 #include "test_mgmt_group_pg_helper.hpp" // ManagementGroupStorePg
 
 #include "../test_helpers.hpp"
+#include "test_route_sink.hpp"
 
 #include <yuzu/metrics.hpp>
 #include <yuzu/server/auth.hpp>
@@ -50,6 +52,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -1807,4 +1810,201 @@ TEST_CASE("service_ceiling_pair: under the seeded ITServiceOwner role every kind
         }
     }
     CHECK(checked == 23); // 22 kinds, process_tree with two pairs
+}
+
+// ── the dashboard "Get live info" run route holds a service-scoped session to the same ceiling ──
+//
+// The card dispatches as the SYSTEM, so the minter's grants never decide it; before the ceiling was
+// wired in, a service-scoped token read every card through the dashboard whatever REST and MCP
+// answered. The real AuthRoutes reader decides here, over a real RbacStore.
+
+namespace {
+struct DashRig {
+    GatesRig& r;
+    yuzu::server::test::TestRouteSink sink;
+    DeviceRoutes routes;
+    std::optional<auth::Session> session;
+    std::vector<std::string> dispatches; // "plugin/action"
+    std::vector<std::string> audited;    // "action|result|target"
+    std::string last_detail;             // the detail of the last dashboard audit row
+
+    explicit DashRig(GatesRig& rig, bool wire_ceiling = true) : r(rig) {
+        if (wire_ceiling)
+            routes.set_service_ceiling_fn(
+                [this](const httplib::Request& req, httplib::Response& res,
+                       const auth::Session& s, const std::string& securable,
+                       const std::string& op, live::CeilingWrite write) -> ScopedGateOutcome {
+                    return r.ar->service_ceiling_pair(req, res, s, securable, op,
+                                                      write == live::CeilingWrite::kWriteResponse);
+                });
+        routes.register_routes(
+            sink,
+            [this](const httplib::Request&, httplib::Response&) { return session; },
+            [](const httplib::Request&, httplib::Response&, const std::string&,
+               const std::string&) { return true; },
+            [](const httplib::Request&, httplib::Response&, const std::string&, const std::string&,
+               const std::string&) { return true; },
+            nullptr, /*visible_set_fn=*/{}, /*dex_score_fn=*/{},
+            [this](const std::string& plugin, const std::string& action,
+                   const std::vector<std::string>&, const std::string&,
+                   const std::unordered_map<std::string, std::string>&) -> ConfinedDispatchOutcome {
+                dispatches.push_back(plugin + "/" + action);
+                return {.sent = 1, .command_id = plugin + "-test"};
+            },
+            [](const std::string&, const std::string&) { return std::vector<DexAgentResponse>{}; },
+            [this](const httplib::Request&, const std::string& a, const std::string& res,
+                   const std::string&, const std::string& tid, const std::string& detail) {
+                audited.push_back(a + "|" + res + "|" + tid);
+                last_detail = detail;
+                return true;
+            });
+    }
+    std::unique_ptr<httplib::Response> run(const std::string& kind) {
+        return sink.Get("/fragments/device/live/run?id=a-1&kind=" + kind);
+    }
+};
+auth::Session plain_minter() {
+    auth::Session s;
+    s.username = "minter"; // token_scope_service empty: not service-scoped
+    return s;
+}
+} // namespace
+
+TEST_CASE("dashboard live run: a service-scoped session on a kind outside the ceiling is refused with nothing dispatched",
+          "[pg][auth_routes][authz_gates][service_scope][live][ceiling][device]") {
+    YUZU_REQUIRE_PG_DB_TPL(rbac_db_, rbac_gates_tpl);
+    GatesRig r{rbac_db_.dsn()};
+    // The minter holds UserManagement:Read globally: the ceiling is the role's, never the minter's.
+    REQUIRE(r.rbac.create_role({"UserReader", "", false, 0}).has_value());
+    REQUIRE(r.rbac.set_permission({"UserReader", "UserManagement", "Read", "allow"}).has_value());
+    REQUIRE(r.rbac.assign_role({"user", "minter", "UserReader"}).has_value());
+    DashRig d{r};
+    d.session = service_session();
+    const auto res = d.run("users");
+    REQUIRE(res);
+    CHECK(d.dispatches.empty());
+    CHECK(d.audited.empty()); // no dashboard dispatch row: nothing was dispatched
+    CHECK(res->body.find("gp-note") != std::string::npos); // the card's own note, not raw JSON
+    CHECK(res->body.find("ITServiceOwner") != std::string::npos);
+    CHECK(res->body.find("\"error\"") == std::string::npos);
+    CHECK(res->body.find("\"permission\"") == std::string::npos);
+    auto rows = r.audit_store.query({});
+    REQUIRE(rows.has_value());
+    REQUIRE(rows->size() == 1);
+    CHECK(rows->front().action == "auth.scoped_permission_required");
+    CHECK(rows->front().result == "denied");
+    CHECK(rows->front().detail.find("UserManagement:Read") != std::string::npos);
+
+    SECTION("the same minter with a session that is not service-scoped reaches the dispatch, as before") {
+        DashRig plain{r};
+        plain.session = plain_minter();
+        const auto ok = plain.run("users");
+        REQUIRE(ok);
+        REQUIRE(plain.dispatches.size() == 1);
+        CHECK(plain.dispatches.front() == "users/logged_on");
+        CHECK(plain.audited.size() == 1);
+    }
+}
+
+TEST_CASE("dashboard live run: a pair the ITServiceOwner role holds is admitted; a revoked one is refused",
+          "[pg][auth_routes][authz_gates][service_scope][live][ceiling][device]") {
+    YUZU_REQUIRE_PG_DB_TPL(rbac_db_, rbac_gates_tpl);
+    GatesRig r{rbac_db_.dsn()};
+    DashRig d{r};
+    d.session = service_session();
+    SECTION("uptime (Inventory:Read) is admitted and dispatched") {
+        const auto res = d.run("uptime");
+        REQUIRE(res);
+        REQUIRE(d.dispatches.size() == 1);
+        CHECK(d.dispatches.front() == "os_info/uptime");
+        CHECK(res->body.find("/fragments/device/live/result") != std::string::npos);
+    }
+    SECTION("arp is admitted while the role holds Infrastructure:Read, and refused once it is revoked") {
+        REQUIRE(d.run("arp"));
+        CHECK(d.dispatches.size() == 1);
+        REQUIRE(r.rbac.remove_permission("ITServiceOwner", "Infrastructure", "Read").has_value());
+        d.dispatches.clear();
+        const auto res = d.run("arp");
+        REQUIRE(res);
+        CHECK(d.dispatches.empty());
+        CHECK(res->body.find("ITServiceOwner") != std::string::npos);
+    }
+}
+
+TEST_CASE("dashboard live run: an unwired ceiling function refuses a service-scoped session and never a plain one",
+          "[pg][auth_routes][authz_gates][service_scope][live][ceiling][device]") {
+    YUZU_REQUIRE_PG_DB_TPL(rbac_db_, rbac_gates_tpl);
+    GatesRig r{rbac_db_.dsn()};
+    DashRig d{r, /*wire_ceiling=*/false};
+    d.session = service_session();
+    const auto res = d.run("uptime");
+    REQUIRE(res);
+    CHECK(d.dispatches.empty());
+    CHECK(res->body.find("unavailable on this server") != std::string::npos);
+    d.session = plain_minter();
+    REQUIRE(d.run("uptime"));
+    CHECK(d.dispatches.size() == 1);
+}
+
+TEST_CASE("dashboard live run: the ceiling holds while RBAC enforcement is off",
+          "[pg][auth_routes][authz_gates][service_scope][live][ceiling][device]") {
+    YUZU_REQUIRE_PG_DB_TPL(rbac_db_, rbac_gates_tpl);
+    GatesRig r{rbac_db_.dsn()};
+    r.rbac.set_rbac_enabled(false);
+    DashRig d{r};
+    d.session = service_session();
+    const auto res = d.run("users");
+    REQUIRE(res);
+    CHECK(d.dispatches.empty());
+    CHECK(res->body.find("ITServiceOwner") != std::string::npos);
+}
+
+TEST_CASE("dashboard live run: an unreadable ceiling refuses with a retry note and sends nothing",
+          "[pg][auth_routes][authz_gates][service_scope][live][ceiling][device]") {
+    YUZU_REQUIRE_PG_DB_TPL(rbac_db_, rbac_gates_tpl);
+    GatesRig r{rbac_db_.dsn()};
+    DashRig d{r};
+    d.session = service_session();
+    {
+        yuzu::server::pg::PgConn conn{PQconnectdb(rbac_db_.dsn().c_str())};
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        yuzu::server::pg::PgResult drop{
+            PQexec(conn.get(), "DROP TABLE rbac_store.role_permissions CASCADE")};
+        REQUIRE(drop.ok());
+    }
+    const auto res = d.run("uptime");
+    REQUIRE(res);
+    CHECK(d.dispatches.empty());
+    CHECK(res->body.find("could not be checked") != std::string::npos);
+    CHECK(res->body.find("\"error\"") == std::string::npos);
+}
+
+TEST_CASE("dashboard live run: process_tree sends the connections command only when the ceiling holds its pair",
+          "[pg][auth_routes][authz_gates][service_scope][live][ceiling][device]") {
+    YUZU_REQUIRE_PG_DB_TPL(rbac_db_, rbac_gates_tpl);
+    GatesRig r{rbac_db_.dsn()};
+    DashRig d{r};
+    d.session = service_session();
+    SECTION("both pairs held: the tree and the connections are dispatched") {
+        REQUIRE(d.run("process_tree"));
+        REQUIRE(d.dispatches.size() == 2);
+        CHECK(d.dispatches[0] == "processes/list_tree");
+        CHECK(d.dispatches[1] == "network_diag/connections");
+    }
+    SECTION("the second pair revoked: the tree alone, and the dispatch row says why") {
+        REQUIRE(r.rbac.remove_permission("ITServiceOwner", "Infrastructure", "Read").has_value());
+        const auto res = d.run("process_tree");
+        REQUIRE(res);
+        REQUIRE(d.dispatches.size() == 1);
+        CHECK(d.dispatches[0] == "processes/list_tree");
+        REQUIRE(d.audited.size() == 1);
+        CHECK(d.last_detail.find("connections_omitted=dispatch_denied") != std::string::npos);
+        CHECK(res->body.find("command_id2=") == std::string::npos);
+    }
+    SECTION("the first pair revoked: nothing is dispatched") {
+        REQUIRE(r.rbac.remove_permission("ITServiceOwner", "Inventory", "Read").has_value());
+        const auto res = d.run("process_tree");
+        REQUIRE(res);
+        CHECK(d.dispatches.empty());
+    }
 }

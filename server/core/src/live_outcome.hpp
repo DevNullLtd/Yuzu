@@ -77,7 +77,7 @@ enum class LiveOutcome {
     kNotConfigured,        ///< a required seam (response store, dispatch, caller) is not wired
     kGateRefused,          ///< a permission or scope gate refused the caller
     kBadKind,              ///< the kind is not one the surface serves
-    kUnavailable,          ///< nothing was sent and no more specific cause applies (device offline, or OS unreadable)
+    kUnavailable,          ///< nothing was sent and no more specific cause applies (device offline, OS unreadable, or the permanent unsupported-OS refusal)
     kOverBudgetPrincipal,  ///< StreamBudget per-principal cap
     kOverBudgetSurface,    ///< StreamBudget surface cap
     kOverBudgetGlobal,     ///< StreamBudget global cap

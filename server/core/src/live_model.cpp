@@ -96,8 +96,8 @@ const std::vector<KindEntry>& kind_table() {
         // on a healthy empty device (see its comment in live_model.hpp). Evidence per kind is the
         // producing plugin source named beside the row.
         // users/logged_on: Linux utmp, macOS `who` and Windows WTS write one `user|` row per session
-        // and nothing else (users_plugin.cpp do_logged_on), so nobody logged on is zero lines. Column
-        // 3 is the remote host on Linux and macOS and the DOMAIN (or `local`) on Windows, hence
+        // and nothing else (users_plugin.cpp do_logged_on), so nobody logged on is zero lines. The
+        // second column is the remote host on Linux and macOS and the DOMAIN (or `local`) on Windows, hence
         // `host_or_domain`. Free text is written raw (no safe_output_field), so `escaped_rows` stays
         // false: a Linux user or host string can hold a pipe, so the host cell absorbs surplus cells and
         // the last two (logon_type, session) are anchored from the row end, which keeps a hostile
@@ -141,7 +141,7 @@ const std::vector<KindEntry>& kind_table() {
         // least one line (`dns_cache|empty` or `dns_cache|not_available|...` are sentinels outside the
         // `cache_entry` prefix, so they surface as raw rows and notes with count 0). A Linux line is
         // `cache_entry|<raw resolvectl line>` (one cell, the name column; record_type is then empty).
-        // KNOWN AGENT-SIDE DEFECTS, not fixed here (ledger residuals): (1) on a current systemd the
+        // KNOWN AGENT-SIDE DEFECTS, not fixed here (ledger residuals): (1) on the one host observed (systemd 259) the
         // Linux leg runs `resolvectl cache`, which is not a verb ("Unknown command verb"), and the
         // fallback `systemd-resolve --statistics` no longer exists, so the leg ends in the UNAVAILABLE
         // sentinel `dns_cache|not_available|no systemd-resolved`: the answer is 200 count 0 with
@@ -361,8 +361,9 @@ const std::vector<KindEntry>& kind_table() {
         // column 2: `connected|none|Not connected|0|none|none` (a normal answer on a wired desktop)
         // and `connected|unknown|Wi-Fi connection state could not be determined (...)|0|none|none`
         // with a typed UNAVAILABLE status. The plugin always writes a line, so the no-line rule
-        // applies. Column 5 is an interface description on Windows and Linux and a channel number on
-        // macOS (`interface_or_channel`); an SSID can read `<ssid-withheld>` on macOS. The BSSID is
+        // applies. Column 5 (`interface_or_channel`) is the DEVICE name on Linux (`-` on the iwconfig
+        // leg), an interface description on Windows and the channel number on macOS; an SSID can read
+        // `<ssid-withheld>` on macOS. The BSSID is
         // the access point's hardware address, a location key in public wardriving databases: treat
         // the whole row as personal data. mcp_max_rows 16: Windows writes one row per connected radio.
         LiveKind wifi{"wifi", "connected", "Wi-Fi", "device.live.wifi", "", "", "connected",
@@ -405,7 +406,9 @@ bool kind_is_slow(std::string_view token) {
 std::vector<LiveGrantPair> kind_grant_pairs(std::string_view token) {
     // Every pair is a Read. Keyed by the table token, not by the kind's plugin, so a second kind
     // on the same plugin action cannot inherit a securable by accident. A kind with no entry has
-    // no pair and a caller refuses it (test_live_service_ceiling.cpp walks the whole table).
+    // no pair and a caller refuses it (tests/unit/server/test_live_model.cpp walks the whole table,
+    // test_authz_gates.cpp walks it under the seeded ITServiceOwner role, and
+    // test_capability_catalogue.cpp pins every pair to the catalogue's own row).
     struct Grant {
         std::string_view token;
         std::string_view securable;

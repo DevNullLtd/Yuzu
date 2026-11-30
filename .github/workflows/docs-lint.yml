@@ -297,6 +297,7 @@ jobs:
           python3 -I tests/cpp_lex_helper.py
           python3 -I tests/test_echo_module_signing_wiring_lexical.py
           python3 -I tests/test_services_readback_wiring_lexical.py
+          python3 -I tests/test_live_service_ceiling_wiring_lexical.py
 
       # The one set_known_plugins(...) line in server.cpp bounds the yuzu_fleet_plugin_init_failed
       # label; no unit test builds ServerImpl, so dropping it leaves every test green.
