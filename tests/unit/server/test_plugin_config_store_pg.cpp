@@ -597,7 +597,7 @@ TEST_CASE("Wave 11: ServerImpl's boot sequence actually calls "
 
 namespace {
 
-// The reason text an earlier release's boot seed wrote for component_inventory.native.
+// The reason text an earlier seed wrote for component_inventory.native.
 constexpr std::string_view kNativeSeedReason =
     "default-off: reads every shared library under the application roots; enable per PUT "
     "/api/v1/plugin-config/component_inventory/kill-switch with action=native";
