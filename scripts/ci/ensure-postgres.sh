@@ -199,9 +199,11 @@ fi
 if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
   # The container's own log usually names the cause of a failure (a full
   # disk, a failed recovery); every docker-path ::error shows its tail, so the
-  # job log does not need a box login.
+  # job log does not need a box login. Each line is indented, so a replayed
+  # log line that starts with "::" is never read as a workflow command (the
+  # verify-healthcheck-invariants.sh idiom).
   show_container_log() {
-    timeout 10 docker logs --tail 20 "$CONTAINER" >&2 2>&1 9>&- || true
+    timeout --foreground 10 docker logs --tail 20 "$CONTAINER" 2>&1 9>&- | sed 's/^/    /' >&2 || true
   }
   LOCK_HELD=0
   if command -v flock >/dev/null 2>&1; then
@@ -212,6 +214,7 @@ if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
     exec 9>"/tmp/${CONTAINER}.lock"
     if ! flock -w 120 9; then
       echo "::error::ensure-postgres: timed out waiting for /tmp/${CONTAINER}.lock — another runner may be stuck managing ${CONTAINER}" >&2
+      show_container_log
       exit "$SOFT_EXIT"
     fi
     LOCK_HELD=1
@@ -229,6 +232,7 @@ if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
     docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
     if docker inspect "$CONTAINER" >/dev/null 2>&1; then
       echo "::error::ensure-postgres: failed to remove stale ${CONTAINER} - old tuning still active. See docs/ci-architecture.md 'Postgres for server tests'." >&2
+      show_container_log
       exit "$SOFT_EXIT"
     fi
   fi
@@ -255,22 +259,26 @@ if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
   # A restart that TIMES OUT fails the job: the daemon may still finish it
   # later, which would drop the database under the tests after the DSN had
   # been emitted.
-  # Knob: the repository variable YUZU_CI_PG_RESTART_PER_JOB, which the
-  # workflows pass in as YUZU_CI_PG_RESTART_PER_JOB_VAR (a separate name, so an
-  # unset repository variable, which arrives as "", cannot mask the runner-env
-  # value), else YUZU_CI_PG_RESTART_PER_JOB in the runner environment. "0"
-  # turns the restart off; unset, empty or "1" leaves it on; any other value
-  # warns and leaves it on.
-  RESTART_KNOB="${YUZU_CI_PG_RESTART_PER_JOB_VAR:-${YUZU_CI_PG_RESTART_PER_JOB:-}}"
-  if [[ -n "$RESTART_KNOB" && "$RESTART_KNOB" != "0" && "$RESTART_KNOB" != "1" ]]; then
-    echo "::warning::ensure-postgres: YUZU_CI_PG_RESTART_PER_JOB='${RESTART_KNOB//[^A-Za-z0-9_]/?}' is not '0' or '1'; only the exact value 0 turns the per-job restart off, so it stays on" >&2
-  fi
-  if [[ -n "$AGENT_IDX" && "$LOCK_HELD" == "1" && "$RESTART_KNOB" != "0" \
+  # Knob, two sources: the repository variable YUZU_CI_PG_RESTART_PER_JOB,
+  # which the workflows pass in as YUZU_CI_PG_RESTART_PER_JOB_VAR (a separate
+  # name, so it cannot overwrite the runner value), and
+  # YUZU_CI_PG_RESTART_PER_JOB in the runner environment. "0" in EITHER turns
+  # the restart off, so neither source can turn it back on over the other;
+  # unset, empty or "1" leaves it on; any other value warns and leaves it on.
+  RESTART_OFF=0
+  for knob in "${YUZU_CI_PG_RESTART_PER_JOB_VAR:-}" "${YUZU_CI_PG_RESTART_PER_JOB:-}"; do
+    if [[ "$knob" == "0" ]]; then
+      RESTART_OFF=1
+    elif [[ -n "$knob" && "$knob" != "1" ]]; then
+      echo "::warning::ensure-postgres: YUZU_CI_PG_RESTART_PER_JOB='${knob//[^A-Za-z0-9_]/?}' is not '0' or '1'; only the exact value 0 turns the per-job restart off, so this value leaves it on" >&2
+    fi
+  done
+  if [[ -n "$AGENT_IDX" && "$LOCK_HELD" == "1" && "$RESTART_OFF" == "0" \
         && "$(docker inspect -f '{{.State.Running}}' "$CONTAINER" 2>/dev/null || true)" == "true" ]]; then
     UP_SINCE="$(docker inspect -f '{{.State.StartedAt}}' "$CONTAINER" 2>/dev/null || true)"
     # Connections still open here were left by an earlier job (a cancelled
     # job's orphan, for instance); the restart ends them, so log the count.
-    CLIENTS="$(timeout 10 docker exec "$CONTAINER" psql -U yuzu -d yuzu_test -Atc \
+    CLIENTS="$(timeout --foreground 10 docker exec "$CONTAINER" psql -U yuzu -d yuzu_test -Atc \
       "SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'client backend' AND pid <> pg_backend_pid()" \
       9>&- 2>/dev/null || true)"
     if RESTART_ERR="$(timeout --foreground -k 5 90 docker restart -t 30 "$CONTAINER" 9>&- 2>&1 >/dev/null)"; then
@@ -279,7 +287,7 @@ if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
       RESTART_RC=$?
       RESTART_ERR="$(printf '%s\n' "$RESTART_ERR" | tail -n 1)"
       if [[ "$RESTART_RC" == "124" || "$RESTART_RC" == "137" ]]; then
-        echo "::error::ensure-postgres: restart of ${CONTAINER} timed out after 90 s; the daemon may still complete it and drop the database mid-test, so failing the job. Check the docker daemon on this runner; YUZU_CI_PG_RESTART_PER_JOB=0 turns the restart off." >&2
+        echo "::error::ensure-postgres: restart of ${CONTAINER} timed out after 90 s; the daemon may still complete it and drop the database mid-test, so failing the job. Check the docker daemon on this runner. To turn the restart off, set the repository variable YUZU_CI_PG_RESTART_PER_JOB=0, but first confirm no restart of ${CONTAINER} is still pending (docker ps), or the next job can lose its database mid-test the same way." >&2
         show_container_log
         exit "$SOFT_EXIT"
       fi

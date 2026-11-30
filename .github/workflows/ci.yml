@@ -1441,8 +1441,9 @@ jobs:
       # `yuzu-ci-postgres` on :15432 remains for single-agent boxes) — and
       # exports YUZU_TEST_POSTGRES_DSN via GITHUB_ENV — one-time cost per
       # runner, no per-run install (plus a ~1 s restart per job on the
-      # per-agent containers, to reset DROP DATABASE aging). Required since #1320 PR 1 (SOFT_EXIT=1):
-      # a missing Postgres fails the job here, before the test step.
+      # per-agent containers, to reset DROP DATABASE aging). Required since
+      # #1320 PR 1 (SOFT_EXIT=1): a missing Postgres fails the job here,
+      # before the test step.
       - name: Ensure Postgres (server tests)
         # The script bounds its per-job container restart itself; this bounds
         # the rest (docker inspect/start/run and the image pull have no limit).

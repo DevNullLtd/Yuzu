@@ -4787,13 +4787,13 @@ Resolution order inside the script:
    with no restart between them, took 486 s, 537 s and 528 s: the later runs
    were about 9% slower than the first. That sample is small, so it is a
    pointer rather than proof. A restart takes about a second (0.4 s locally).
-   It runs under `timeout --foreground 90`, because the docker CLI itself
-   waits without a limit (`-t 30` only bounds the daemon's SIGTERM-to-SIGKILL),
-   and with the lock fd closed, so a docker child that outlives the script
-   cannot hold the lock. The step itself has `timeout-minutes: 15` in all four
-   callers (the worst legitimate case, a first container on an agent with a
-   slow image pull behind a 120 s lock wait and a 120 s readiness wait, is
-   about 8 minutes).
+   It runs under `timeout --foreground -k 5 90`, because the docker CLI
+   itself waits without a limit (`-t 30` only bounds the daemon's
+   SIGTERM-to-SIGKILL), and with the lock fd closed, so a docker child that
+   outlives the script cannot hold the lock. The step itself has
+   `timeout-minutes: 15` in all four callers (the worst legitimate case, a
+   first container on an agent with a slow image pull behind a 120 s lock
+   wait and a 120 s readiness wait, is about 8 minutes).
 
    *Why it is safe.* An agent runs one job at a time, so no other job's tests
    use its container, and any connection still open was left by an earlier
@@ -4804,32 +4804,35 @@ Resolution order inside the script:
    fails is a `::warning`: the start/run step that follows brings the
    container up either way, and fails the job with a named `::error` if it
    cannot. A restart that TIMES OUT fails the job with a named `::error`,
-   because the daemon may still complete it later and drop the database under
-   the tests after the DSN was emitted. Every such `::error` prints the tail of
-   the container's log. Known residuals (the weekly sweep race, orphan
-   database directories after a SIGKILLed stop, a port taken in the restart
-   gap) are tracked in #9123.
-   Single-agent boxes (the shared `yuzu-ci-postgres`) are not restarted.
+   because the daemon may still complete it later and drop the database
+   under the tests after the DSN was emitted. Every `::error` on the Docker
+   path prints the tail of the container's log, indented so that no replayed
+   line can act as a workflow command. Single-agent boxes (the shared
+   `yuzu-ci-postgres`) are not restarted. Known residuals (the weekly sweep
+   race, orphan database directories after a SIGKILLed stop, a port taken in
+   the restart gap) are tracked in #9123.
 
    *Kill switch.* Set the repository variable `YUZU_CI_PG_RESTART_PER_JOB` to
    `0`; no code change or runner login is needed. The four Ensure steps pass
-   it in as `YUZU_CI_PG_RESTART_PER_JOB_VAR`, a separate name so that an unset
-   repository variable (which arrives as an empty string) cannot mask a
-   runner-environment `YUZU_CI_PG_RESTART_PER_JOB=0`, the fallback. Only the
-   exact value `0` turns the restart off; `1` or empty leaves it on, and any
-   other value warns and leaves it on. Flipping it changes CI behaviour
-   without a commit, so record the reason in the PR or issue that prompted
-   it. Revert by removing the block in
-   `ensure-postgres.sh`; no container needs recreating. The step log line
-   `restarted yuzu-ci-postgres-<n> (up since ..., N leftover client
-   connection(s))` gives the uptime the job would otherwise have inherited
-   and how many connections an earlier job left open. Neither it nor the
-   failure lines are persisted outside the job log, so after a change here,
-   check a few days of Linux job logs per agent for `restarted
+   it in as `YUZU_CI_PG_RESTART_PER_JOB_VAR`; the runner environment's
+   `YUZU_CI_PG_RESTART_PER_JOB` is read too. `0` in either one turns the
+   restart off, so neither source can turn it back on over the other. Only
+   the exact value `0` turns it off; `1` or empty leaves it on, and any other
+   value warns and leaves it on. Before turning it off after a restart timed
+   out, confirm with `docker ps` that no restart of that container is still
+   pending, or the next job can lose its database mid-test the same way.
+   Flipping it changes CI behaviour without a commit, so record the reason in
+   the PR or issue that prompted it. Revert by removing the block in
+   `ensure-postgres.sh`; no container needs recreating.
+
+   The step log line `restarted yuzu-ci-postgres-<n> (up since ..., N
+   leftover client connection(s))` gives the uptime the job would otherwise
+   have inherited and how many connections an earlier job left open. Neither
+   it nor the failure lines are persisted outside the job log, so after a
+   change here, check a few days of Linux job logs per agent for `restarted
    yuzu-ci-postgres-` against `restart of ... failed` and `timed out after
-   90 s`. The host timer reads
-   the same lock path (`/tmp/yuzu-ci-postgres-<n>.lock`), so renaming it ends
-   the timer's skip.
+   90 s`. The host timer reads the same lock path
+   (`/tmp/yuzu-ci-postgres-<n>.lock`), so renaming it ends the timer's skip.
 
    **Footprint probe and the tmpfs PGDATA experiment (2026-10-21).** The
    Linux full-pg job ends with a `Postgres container footprint (tmpfs sizing
@@ -4848,9 +4851,9 @@ Resolution order inside the script:
    tmpfs cluster is empty after any container restart; the entrypoint then runs
    initdb and creates the database, the same path a brand-new container takes,
    and the script's 120 s `pg_isready` wait covers it. Since restart per job
-   (above), a per-agent container restarts at every job's Ensure step, so a tmpfs
-   cluster would also run initdb on every job. That cost belongs in the tmpfs
-   push's measurement. The change is kept only
+   (above), a per-agent container restarts at every job's Ensure step, so a
+   tmpfs cluster would also run initdb on every job. That cost belongs in the
+   tmpfs push's measurement. The change is kept only
    if the pg step's two samples show a gain; reverting is dropping the flag and
    bumping the label again. Docker Linux path only. Probe output and the
    decision: pending — filled by the push that applies or declines it.
