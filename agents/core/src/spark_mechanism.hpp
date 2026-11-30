@@ -354,6 +354,17 @@ public:
 /// detection.
 inline constexpr std::chrono::milliseconds kFilePathVerifyDefault{5'000};
 inline constexpr std::chrono::milliseconds kFilePathVerifyFloor{5'000};
+
+// Ordering dependency (#7877 F2): the parent watch spaces its own checks by
+// file_sentinel::kSentinelFloor, and a periodic check that finds that debt owed but not yet due
+// (the floor holds it back) takes it over and revalidates the parent (stage_verify_locked).
+// That is only sound while the periodic cadence is never faster than the sentinel floor, so a
+// periodic check never lands inside a window the floor still holds shut for a SHORTER time than
+// the floor itself. Neither constant can see the other in its own header, and the lexical gate
+// on the sentinel header (tests/test_file_sentinel_floor_lexical.py) cannot see this relation;
+// this is the one place both are visible.
+static_assert(kFilePathVerifyFloor >= file_sentinel::kSentinelFloor,
+              "the periodic check's floor must be at least the parent watch's floor");
 inline constexpr std::int64_t kFilePathVerifyMaxSeconds = 86'400;
 
 [[nodiscard]] constexpr std::chrono::milliseconds
@@ -766,7 +777,9 @@ struct FileMechanismTestControls {
     /// a test forces an overflow.
     std::size_t sentinel_buffer_bytes{0};
     /// Runs on the detached probe worker, with no lock, before the open of a PARENT directory
-    /// (in a discovery probe and in a standalone re-arm job). Returns 0 to run the real open,
+    /// (in a discovery probe, in a standalone re-arm job, and in a sentinel-driven identity
+    /// check or a periodic one that found debt owed, which re-open the parent to revalidate the
+    /// slot). Returns 0 to run the real open,
     /// or a Win32 error to fail it with (ERROR_ACCESS_DENIED reads as the reason `denied`).
     /// May park (a hung parent open); the test must release it before stopping. The worker is
     /// detached and never joined, and the hook is copied into it: capture shared state by
@@ -794,6 +807,20 @@ struct FileMechanismTestControls {
     /// retiring figure), so a test can hold that gate closed without a real undrained read.
     /// Replaced on every call (zero clears it).
     std::size_t shelter_gate_retiring_bias{0};
+    /// Runs under the mechanism's lock, in check_health_edge_locked, ONLY when a health edge is
+    /// about to be staged (desired differs from reported), before anything is staged, with the
+    /// watch's directory. Throwing models that function's own allocation failing; the commit
+    /// of an establishment reaches it when it recovers a faulted watch, which is how a test
+    /// lands a throw between the commit's coverage marks and its confirming-check debt. The
+    /// hook runs on every such edge, so a test that wants one throw arms its own flag. Null
+    /// clears it (replaced on every call).
+    std::function<void(std::wstring_view dir)> health_edge_fail_hook;
+    /// Makes the NEXT extended-layout first read of a parent-watch slot fail with this Win32
+    /// error, without calling the system: the read is never issued, so the slot behaves exactly
+    /// as if the extended request had been refused with that error. Consumed by the first slot
+    /// armed after the call that finds an extended read to issue, then cleared. Zero (the
+    /// default) leaves it off. Replaced on every call, like the hooks.
+    unsigned long sentinel_extended_read_fail{0};
 };
 
 /// Mechanism-internal counters the public SparkMechanismStats does not carry.
@@ -896,6 +923,21 @@ struct FileMechanismDebugCounters {
                                                        ///< restamped with the doubling backoff
     std::size_t sentinel_rearm_workers{0};             ///< gauge: re-arm lane workers alive, abandoned
                                                        ///< ones included
+    // Observability closures of the #7877 F2 governance fix round. Test-visible only, one per
+    // latched warning, so a case can assert the warning's condition without capturing a log.
+    // They are the counters #7658 can export if the warnings are promoted to metrics.
+    std::uint64_t sentinel_extended_downgraded{0};     ///< slots armed in the plain (name-only) layout
+                                                       ///< after the extended read was refused; each
+                                                       ///< logs one warning naming an alias rename
+    std::uint64_t sentinel_extended_transient{0};      ///< extended reads refused with a resource-class
+                                                       ///< error: the arm failed (retried), no downgrade
+    std::uint64_t sentinel_verify_hung_warned{0};      ///< check workers in flight for more than three
+                                                       ///< floors, once per member per episode
+    std::uint64_t sentinel_shelter_gate_warned{0};     ///< shelters whose sentinel-driven invalidation
+                                                       ///< was held by the retiring half-cap, once per
+                                                       ///< hold
+    std::uint64_t sentinel_retiring_cap_warned{0};     ///< times the sentinel retiring list reached its
+                                                       ///< cap (re-armed below half)
 };
 
 /// Returns true if `mech` is the Windows File mechanism and the controls were

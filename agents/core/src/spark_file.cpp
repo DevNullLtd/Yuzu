@@ -939,6 +939,10 @@ struct DirWatch {
     bool verify_is_sentinel{false};      ///< the outstanding check was staged for debt, not periodically
     bool verify_attached{false};         ///< this watch was a sentinel member when that check was staged
     std::uint64_t verify_slot_id{0};     ///< ... of this slot
+    bool verify_parent_staged{false};    ///< that check also re-opened the PARENT, so its Same can
+                                         ///< revalidate the slot: staged for debt, OR periodically
+                                         ///< while debt was owed (SG-6: the periodic check that
+                                         ///< covers owed, not yet due, debt owns that revalidation)
     Clock::time_point debt_wait_since{}; ///< first pass the debt was due and not launched; {} = none
     bool debt_starved{false};            ///< that wait passed three floors (counted and warned once)
     // Shelter side of the parent watch (#7877 F2). An ancestor shelter is a sentinel MEMBER
@@ -1762,6 +1766,8 @@ public:
         if (c.verify_lane_cap)
             verify_lane_.set_cap_for_test(c.verify_lane_cap);
         shelter_gate_retiring_bias_ = c.shelter_gate_retiring_bias; // replaced on every call
+        health_edge_fail_hook_ = std::move(c.health_edge_fail_hook); // only under mu_
+        sentinel_extended_fail_err_ = static_cast<DWORD>(c.sentinel_extended_read_fail); // replaced
         if (c.release_suppressed_completions) {
             // Hand every stashed completion back. Nothing is posted to the IOCP and no
             // pointer is kept: run() synthesizes each completion from this owned state
@@ -1835,6 +1841,11 @@ public:
         d.sentinel_stray_completion = ld(sentinel_stray_completion_);
         d.sentinel_maintenance_forced = ld(sentinel_maintenance_forced_);
         d.sentinel_local_failures = ld(sentinel_local_failures_);
+        d.sentinel_extended_downgraded = ld(sentinel_extended_downgraded_);
+        d.sentinel_extended_transient = ld(sentinel_extended_transient_);
+        d.sentinel_verify_hung_warned = ld(sentinel_verify_hung_warned_);
+        d.sentinel_shelter_gate_warned = ld(sentinel_shelter_gate_warned_);
+        d.sentinel_retiring_cap_warned = ld(sentinel_retiring_cap_warned_);
         std::lock_guard lk(mu_);
         d.pass_failures_consecutive = pass_failures_;
         d.pass_backoff_ms = pass_backoff_.count();
@@ -2089,6 +2100,8 @@ private:
     void check_health_edge_locked(DirWatch& w, FilePassWork& work) {
         if (w.health_desired_faulted == w.health_reported_faulted)
             return;
+        if (health_edge_fail_hook_)
+            health_edge_fail_hook_(w.dir); // test seam: may throw to model the reserve below failing
         std::size_t n = 0;
         for (auto& [fname, keys] : w.keys)
             n += keys.size();
@@ -2312,17 +2325,25 @@ private:
         // The debt's due time is stamped FIRST too, then the snapshot (#7877 F2): a check staged
         // by EITHER path covers every fact dequeued before this instant. A throw below leaves
         // the debt owed and due after the admission seed, never at once.
+        // Read BEFORE the snapshot is taken (stage_verify leaves gen and settled alone, so the
+        // order is not load-bearing; it only keeps the question next to its answer): a check
+        // whose snapshot covers owed debt is what settles it, so it is also what must notice a
+        // slot gone deaf. Without this a PERIODIC check that covers debt the floor still holds
+        // back finds the directory Same, settles the debt, and leaves the slot armed but deaf
+        // (SG-6).
+        const bool covers_debt = fsn::owed(w.debt);
         fsn::stage_verify(w.debt, now, admission_seed());
         w.verify_is_sentinel = for_sentinel_debt;
         w.verify_attached = w.sentinel_id != 0;
         w.verify_slot_id = w.sentinel_id;
+        w.verify_parent_staged = w.verify_attached && (for_sentinel_debt || covers_debt);
         w.debt_wait_since = {};
         std::wstring dirkey_copy = w.map_key;
         FileProbeJob job;
         job.dir = w.dir;
         job.verify_only = true;
         job.verify_hook = verify_hook_;
-        job.verify_parent = for_sentinel_debt && w.verify_attached; // revalidate the slot
+        job.verify_parent = w.verify_parent_staged; // revalidate the slot at a Same
         job.sentinel_open_hook = sentinel_open_hook_;
         w.verify_gen = ++gen_;
         work.probe_launches.push_back({std::move(dirkey_copy), w.verify_gen, std::move(job),
@@ -2343,7 +2364,9 @@ private:
         w.verify_call.reset();
         w.last_verify_at = Clock::now();
         const bool for_debt = w.verify_is_sentinel;
+        const bool revalidate_parent = w.verify_parent_staged; // whether the job re-opened the parent
         w.verify_is_sentinel = false;
+        w.verify_parent_staged = false;
         // A result is only meaningful for the handle it was launched against;
         // every commit resets verify_call, so an engaged handle here is that one.
         if (!verify_eligible(w) || w.path_lost) {
@@ -2386,12 +2409,13 @@ private:
                 sentinel_same_resync_.fetch_add(1, std::memory_order_relaxed);
             }
             // Slot revalidation: only for a member still attached to the slot it was staged
-            // on. The check re-opened the PARENT by path; if that is not the directory the slot
-            // watches (the parent was renamed and replaced while this directory was moved out
-            // and back), or it could not be opened, the slot is deaf to this directory. Detach
-            // ONCE, with an immediate retry, and create NO debt: the Same above already staged
-            // whatever fire was owed.
-            if (for_debt && r->has_value() &&
+            // on, and only for a check that re-opened the parent (sentinel-driven, or periodic
+            // with debt owed at staging). The check re-opened the PARENT by path; if that is
+            // not the directory the slot watches (the parent was renamed and replaced while
+            // this directory was moved out and back), or it could not be opened, the slot is
+            // deaf to this directory. Detach ONCE, with an immediate retry, and create NO
+            // debt: the Same above already staged whatever fire was owed.
+            if (revalidate_parent && r->has_value() &&
                 fsn::revalidation_applies(w.verify_attached, w.verify_slot_id,
                                           w.sentinel_id != 0
                                               ? std::optional<std::uint64_t>(w.sentinel_id)
@@ -2477,6 +2501,22 @@ private:
                             kNotifyExtendedClass) != 0;
         return ::ReadDirectoryChangesW(s.handle.get(), s.buf.get(), s.buf_bytes, FALSE,
                                        FILE_NOTIFY_CHANGE_DIR_NAME, nullptr, &s.ov, nullptr) != 0;
+    }
+
+    /// A slot armed in the plain record layout because the extended read was refused with a
+    /// non-transient error `err`: it matches by NAME only, for the life of the slot, and a
+    /// rename of a member through its 8.3 short name is reported under the alias alone (rig
+    /// probe P3), so it is not seen on this slot. One counted, logged line per slot, because a
+    /// slot is armed once. The log call is caught. Under mu_.
+    void note_extended_downgrade_locked(const ParentSentinel& s, DWORD err) noexcept {
+        sentinel_extended_downgraded_.fetch_add(1, std::memory_order_relaxed);
+        try {
+            spdlog::warn("spark_file: the parent-directory watch on '{}' reads names only (the "
+                         "extended read was refused, err={}): a rename of a watched directory "
+                         "made through its 8.3 short name is not matched on this slot",
+                         ::yuzu::log_key_token(fs::path(s.dir).string()), err);
+        } catch (...) {
+        }
     }
 
     /// Record that `w` has no sentinel, why, and when a timed re-arm may try again. Scalars,
@@ -2734,14 +2774,22 @@ private:
                 w.sentinel_id = existing->id;
                 discard_parent(); // the live slot already holds this directory
             } else {
+                // Read BEFORE the detach: leaving `existing` can retire it, and a slot with no
+                // read outstanding is freed on the spot, so `existing` must not be dereferenced
+                // after this point (CS-2). Only its id is kept, and the slot is looked up again
+                // by that id below.
+                const std::uint64_t old_id = existing != nullptr ? existing->id : 0;
                 detach_sentinel_locked(w, kind);
                 if (dec.action == fsn::AttachAction::Replace) {
                     // The slot at this path is on a DIFFERENT directory: the parent was renamed
                     // and replaced while nothing below it was held. Its remaining members are
                     // on the wrong parent too; they re-attach through their own retry.
-                    const std::uint64_t old_id = existing->id;
                     orphan_sentinel_members_locked(old_id, fsn::UnarmedReason::Error, now);
-                    retire_sentinel_locked(*existing);
+                    // Still ours to retire only when the detach above did not already free it
+                    // (this member was its last one and no read was outstanding) or move it to
+                    // the retiring list (then retire_sentinel_locked finds it already there).
+                    if (ParentSentinel* old = sentinel_by_id_.find(old_id); old != nullptr)
+                        retire_sentinel_locked(*old);
                     if (auto again = sentinels_.find(pkey); again != sentinels_.end())
                         return refuse(fsn::UnarmedReason::Backlog, 0); // retired in place
                 }
@@ -2773,15 +2821,39 @@ private:
                     sp->handle = std::move(res.parent_handle); // noexcept
                     const bool hooked = sentinel_stage_fails(FileSentinelStage::Issue, sp->dir);
                     sp->extended = read_ex_ != nullptr; // file ids when the system has them
-                    queued = !hooked && issue_sentinel_read(*sp);
-                    if (!queued && !hooked && sp->extended) {
-                        // The extended read was refused (a filesystem that does not support
-                        // it): fall back to plain records and name-only matching.
-                        sp->extended = false;
-                        queued = issue_sentinel_read(*sp);
+                    DWORD first_err = 0; // the error of the failed extended issue, read BEFORE the retry
+                    if (!hooked && sp->extended && sentinel_extended_fail_err_ != 0) {
+                        // Test seam: the extended read is refused with this error and never
+                        // issued, so exactly one read is ever outstanding on this OVERLAPPED.
+                        first_err = sentinel_extended_fail_err_;
+                        sentinel_extended_fail_err_ = 0;
+                    } else {
+                        queued = !hooked && issue_sentinel_read(*sp);
+                        if (!queued && !hooked && sp->extended)
+                            first_err = ::GetLastError();
                     }
-                    if (!queued)
+                    if (!queued && !hooked && sp->extended) {
+                        if (fsn::extended_refusal_is_transient(first_err)) {
+                            // A resource-class refusal (memory, quota, system resources) says
+                            // nothing about the filesystem, only about this moment. A plain slot
+                            // is for the life of the slot and cannot see an alias rename (UP-8),
+                            // so this is an ordinary failed arm: the member stays unarmed with
+                            // the error and the timed retry asks for the extended read again.
+                            sentinel_extended_transient_.fetch_add(1, std::memory_order_relaxed);
+                            err = first_err;
+                        } else {
+                            // The extended read was refused (a filesystem that does not support
+                            // it): fall back to plain records and name-only matching.
+                            sp->extended = false;
+                            queued = issue_sentinel_read(*sp);
+                            if (queued)
+                                note_extended_downgrade_locked(*sp, first_err);
+                            else
+                                err = ::GetLastError();
+                        }
+                    } else if (!queued) {
                         err = ::GetLastError();
+                    }
                 }
                 if (!queued) {
                     // Nothing is outstanding: the slot (and its handle) can be dropped whole.
@@ -3510,6 +3582,21 @@ private:
                 w.resync_epoch = ++resync_epoch_;
             }
         }
+        // The confirming check (#7877 F2). The sentinel read was issued before this directory's
+        // own read, but the detached probe opened the directory earlier still: a rename in
+        // between is on no record. So every arm inside a commit owes ONE identity check,
+        // launched after both reads are live. It is noted BEFORE every call below that can
+        // throw (the health edge and the resync staging both allocate), so a throw in either
+        // leaves the debt owed and the sweep serves it (UP-1: it used to sit after the health
+        // edge, and a throw there left a committed, armed directory with no debt). Its inputs
+        // are final here: `needs_resync` was set just above for a reappearance and nothing
+        // below changes it before the resync is staged. A resync this commit owes is
+        // dispatched after every earlier record either way, by this commit or by the sweep's
+        // retry, so it covers them.
+        if (res.mode == WatchMode::Target && w.sentinel_id != 0) {
+            fsn::note_establish(w.debt, Clock::now(), sentinel_floor(), w.needs_resync);
+            sentinel_debt_created_.fetch_add(1, std::memory_order_relaxed);
+        }
         // fault_reason is still the reason stamped at detection here (static literals, so a
         // pointer compare); read BEFORE the clear below overwrites it. Damping scope: a failed
         // re-establishment (fail_backend_locked replaced the reason) or an Ancestor shelter
@@ -3522,16 +3609,6 @@ private:
             w.health_desired_faulted = false;
             w.fault_reason = "recovered";
             check_health_edge_locked(w, work);
-        }
-        // The confirming check (#7877 F2). The sentinel read was issued before this directory's
-        // own read, but the detached probe opened the directory earlier still: a rename in
-        // between is on no record. So every arm inside a commit owes ONE identity check,
-        // launched after both reads are live. It is noted BEFORE the resync below is staged
-        // (which can throw): a resync this commit owes is dispatched after every earlier
-        // record either way, by this commit or by the sweep's retry, so it covers them.
-        if (res.mode == WatchMode::Target && w.sentinel_id != 0) {
-            fsn::note_establish(w.debt, Clock::now(), sentinel_floor(), w.needs_resync);
-            sentinel_debt_created_.fetch_add(1, std::memory_order_relaxed);
         }
         if (w.needs_resync)
             stage_resync_emit_locked(w, work);
@@ -5646,6 +5723,11 @@ private:
     std::atomic<std::uint64_t> sentinel_stray_completion_{0};
     std::atomic<std::uint64_t> sentinel_maintenance_forced_{0};
     std::atomic<std::uint64_t> sentinel_local_failures_{0};
+    std::atomic<std::uint64_t> sentinel_extended_downgraded_{0};
+    std::atomic<std::uint64_t> sentinel_extended_transient_{0};
+    std::atomic<std::uint64_t> sentinel_verify_hung_warned_{0};
+    std::atomic<std::uint64_t> sentinel_shelter_gate_warned_{0};
+    std::atomic<std::uint64_t> sentinel_retiring_cap_warned_{0};
     std::atomic<std::int64_t> sentinel_floor_ms_{fsn::kSentinelFloor.count()};
     std::atomic<std::size_t> sentinel_buffer_bytes_{fsn::kSentinelBufBytes};
     bool parent_sentinel_off_{false};          ///< test control; only under mu_
@@ -5655,6 +5737,10 @@ private:
     std::shared_ptr<const std::function<void(std::wstring_view)>> probe_post_open_hook_;
     /// Test seam; only under mu_.
     std::function<bool(FileSentinelStage, std::wstring_view)> sentinel_fail_hook_;
+    std::function<void(std::wstring_view)> health_edge_fail_hook_; ///< test seam; only under mu_
+    /// Test seam; only under mu_. Nonzero: the next extended first read of a slot fails with
+    /// this error without being issued (then cleared).
+    DWORD sentinel_extended_fail_err_{0};
 
     std::atomic<std::size_t> retiring_cap_override_{0}; ///< 0 = use kRetiringCap
     std::atomic<std::int64_t> caller_wait_ms_{kFileCallerWaitBudget.count()};

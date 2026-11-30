@@ -643,6 +643,20 @@ enum class RearmRetry : std::uint8_t {
     return RearmRetry::Never;
 }
 
+// ── Extended-read refusal ────────────────────────────────────────────────────────────────────
+
+/// Whether a refused FIRST extended read of a slot (the layout that carries file ids) was refused
+/// for a reason that is about the moment and not about the filesystem: out of memory, quota or
+/// system resources. Such a refusal must not downgrade the slot to names only, because a slot is
+/// armed once and a plain slot cannot see a rename made through a member's 8.3 short name for
+/// its whole life. The Win32 values are written out (this header includes no platform header):
+/// ERROR_NOT_ENOUGH_MEMORY 8, ERROR_OUTOFMEMORY 14, ERROR_NO_SYSTEM_RESOURCES 1450,
+/// ERROR_NOT_ENOUGH_QUOTA 1816. Every other error keeps the downgrade, because the codes a
+/// filesystem that lacks the extended record answers with were not measured and are not guessed.
+[[nodiscard]] constexpr bool extended_refusal_is_transient(std::uint32_t win32_error) noexcept {
+    return win32_error == 8 || win32_error == 14 || win32_error == 1450 || win32_error == 1816;
+}
+
 // ── Attach decision ──────────────────────────────────────────────────────────────────────────
 //
 // One slot per distinct parent directory, keyed by the folded parent path AND carrying the

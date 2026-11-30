@@ -461,7 +461,10 @@ TEST_CASE("File sentinel walker: 10,000 seeded random buffers never read out of 
                 std::u16string name(rng() % 40, u'\0');
                 for (auto& c : name)
                     c = static_cast<char16_t>(rng() & 0xFFFF);
-                b.add(1 + rng() % 5, name, rng());
+                // Named locals: two rng() calls in one argument list have an unspecified order.
+                const std::uint32_t action = 1 + static_cast<std::uint32_t>(rng() % 5);
+                const std::uint64_t file_id = rng();
+                b.add(action, name, file_id);
             }
             raw = b.bytes;
             if (shape == 2) {
@@ -1481,4 +1484,19 @@ TEST_CASE("File sentinel unarmed reasons: every reason has a token and a retry c
     CHECK(rearm_retry_class(UnarmedReason::Stale) == RearmRetry::ImmediateThenDoubling);
     // A backlog refusal is an admission refusal, not an attempt.
     CHECK(rearm_retry_class(UnarmedReason::Backlog) == RearmRetry::Admission);
+}
+
+TEST_CASE("File sentinel extended read: only a resource-class refusal is held back from the "
+          "name-only downgrade (#7877 F2 UP-8)",
+          "[spark][mechanism][f2sentinel]") {
+    // The four resource-class Win32 errors: memory, memory, system resources, quota.
+    for (const std::uint32_t e : {8u, 14u, 1450u, 1816u})
+        CHECK(extended_refusal_is_transient(e));
+    // Everything else downgrades as before: no error code of a filesystem without the extended
+    // record was measured, so none is guessed. Neighbours of the four and the common codes.
+    for (const std::uint32_t e : {0u, 1u, 5u, 7u, 9u, 13u, 15u, 50u, 87u, 1449u, 1451u, 1815u,
+                                  1817u, 0xFFFFFFFFu})
+        CHECK_FALSE(extended_refusal_is_transient(e));
+    // Mutation: the predicate always true -> a filesystem that cannot read the extended record
+    // never arms at all; always false -> a transient refusal downgrades a slot for life.
 }

@@ -18308,8 +18308,10 @@ struct F2Rig {
     SparkSpec spec;
     SparkEngine::SubscriptionId sub{0};
     std::string key;
+    /// `wait_established` false skips the wait for the first commit: a case that parks the first
+    /// probe has no Notification coverage yet, by design.
     F2Rig(const char* tag, FileMechanismTestControls ctl,
-          std::chrono::milliseconds periodic = 0ms)
+          std::chrono::milliseconds periodic = 0ms, bool wait_established = true)
         : tree(tag), spec(file_spec(tree.file.string())) {
         auto mech = make_file_mechanism(nullptr, periodic);
         raw = mech.get();
@@ -18323,8 +18325,10 @@ struct F2Rig {
         sub = *s;
         key = spark_key(spec);
         engine.start();
-        REQUIRE(eventually(
-            [&] { return deaf_coverage(engine, sub) == SparkCoverage::Notification; }, kDeafBound));
+        if (wait_established)
+            REQUIRE(eventually(
+                [&] { return deaf_coverage(engine, sub) == SparkCoverage::Notification; },
+                kDeafBound));
     }
     ~F2Rig() {
         engine.disarm(sub);
@@ -20357,6 +20361,183 @@ TEST_CASE("File spark (real mechanism): a shelter replaced between the probe's o
         kDeafBound));
     CHECK(eventually([&] { return rig.fired() >= 1; }, kDeafBound));
     CHECK(rig.d().pass_failed == 0);
+}
+
+TEST_CASE("File spark (real mechanism): a recovery commit whose health edge throws still owes "
+          "its confirming check (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    // UP-1. The establishment after a grace fault is a recovery commit: it clears the fault and
+    // stages the recovered edge, which allocates and can throw. The confirming check's debt must
+    // be noted BEFORE that call, or a throw leaves a committed, armed directory with nothing
+    // owed. The rename lands between the probe's opens and the commit's arm, so it is on no
+    // record and ONLY the confirming check can find it. No sentinel exists before the commit
+    // (the first probe is parked), so no earlier record can owe a check on its own.
+    const auto periodic = GENERATE(0ms, 3000ms);
+    INFO("periodic interval ms: " << periodic.count());
+    auto gate = std::make_shared<F2Gate>();
+    F2GateRelease release_at_exit{gate};
+    auto throw_armed = std::make_shared<std::atomic<bool>>(false);
+    auto thrown = std::make_shared<std::atomic<int>>(0);
+    auto ctl = f2_controls();
+    ctl.caller_wait_budget = 100ms;
+    ctl.probe_post_open_hook = [gate](std::wstring_view) { gate->wait_if_parking(); };
+    ctl.health_edge_fail_hook = [throw_armed, thrown](std::wstring_view) {
+        if (throw_armed->exchange(false, std::memory_order_acq_rel)) {
+            thrown->fetch_add(1, std::memory_order_acq_rel);
+            throw std::bad_alloc();
+        }
+    };
+    if (periodic > 0ms)
+        ctl.path_verify_interval = periodic;
+    gate->park.store(true, std::memory_order_release);
+    F2Rig rig("health_edge_throw", std::move(ctl), 0ms, /*wait_established=*/false);
+    REQUIRE(eventually([&] { return gate->parked.load() >= 1; }, kDeafBound));
+    // The health grace passes with the probe parked: the fault is reported.
+    REQUIRE(eventually([&] { return rig.faulted() >= 1; }, kDeafBound));
+    REQUIRE(rig.d().live_sentinels == 0);
+    const auto d0 = rig.d();
+    throw_armed->store(true, std::memory_order_release);
+    std::error_code ec;
+    std::filesystem::rename(rig.tree.watched, rig.tree.p / "renamed", ec);
+    REQUIRE_FALSE(ec);
+    gate->release();
+    REQUIRE(eventually([&] { return thrown->load() == 1; }, kDeafBound));
+    // Mutation M44: the Establish debt noted after the health edge -> the throw skips it, no
+    // check is ever launched by the parent watch, and none of the three below happens (with the
+    // periodic check on, its own counter moves instead: sentinel_verify_launched stays 0).
+    CHECK(eventually(
+        [&] { return rig.d().sentinel_debt_created > d0.sentinel_debt_created; }, kDeafBound));
+    CHECK(eventually([&] { return rig.d().sentinel_verify_launched >= 1; }, kDeafBound));
+    CHECK(eventually([&] { return rig.d().sentinel_verify_lost >= 1; }, kDeafBound));
+    CHECK(rig.d().pass_failed >= 1);
+}
+
+TEST_CASE("File spark (real mechanism): a periodic check that covers owed debt revalidates the "
+          "parent, so a replaced parent is found stale (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    // SG-6. Debt that is owed but not yet due (the floor holds it back) is covered by a
+    // PERIODIC check whose snapshot includes it; that check's Same settles the debt. It must
+    // also revalidate the parent, or the slot stays armed on a parent that was replaced while
+    // the directory was moved out and back, and nothing is left to find that out.
+    auto gate = std::make_shared<F2Gate>();
+    F2GateRelease release_at_exit{gate};
+    auto ctl = f2_controls();
+    ctl.sentinel_floor = 30'000ms; // the record's own check is held far out of the case
+    ctl.verify_hook = f2_gate_hook(gate);
+    F2Rig rig("periodic_stale", std::move(ctl));
+    rig.settle();
+    const auto d0 = rig.d();
+    const auto fired0 = rig.fired();
+    const auto outside = rig.tree.base / "watched_outside";
+    const auto p_old = rig.tree.base / "p_old";
+
+    gate->park.store(true, std::memory_order_release); // any check that starts waits
+    std::error_code ec;
+    std::filesystem::rename(rig.tree.watched, outside, ec); // out of the parent
+    REQUIRE_FALSE(ec);
+    REQUIRE(eventually(
+        [&] { return rig.d().sentinel_records_matched > d0.sentinel_records_matched; }, kDeafBound));
+    // Only now turn the periodic check on (the periodic check is off until this point, so
+    // nothing before the record could have staged one): its first check starts after the
+    // record was dequeued, so its snapshot covers the debt, and it parks.
+    {
+        auto on = f2_controls();
+        on.sentinel_floor = 30'000ms;
+        on.path_verify_interval = 300ms;
+        on.verify_hook = f2_gate_hook(gate);
+        REQUIRE(set_file_test_controls_for_test(*rig.raw, std::move(on)));
+    }
+    REQUIRE(eventually([&] { return gate->parked.load() >= 1; }, kDeafBound));
+    std::filesystem::rename(rig.tree.p, p_old, ec); // nothing below it is held now
+    REQUIRE_FALSE(ec);
+    std::filesystem::create_directory(rig.tree.p, ec); // a NEW parent at the same path
+    REQUIRE_FALSE(ec);
+    std::filesystem::rename(outside, rig.tree.watched, ec); // back in, under the new parent
+    REQUIRE_FALSE(ec);
+    gate->release();
+
+    // The same directory is back at the path: the periodic check's Same, and the fire owed.
+    CHECK(eventually([&] { return rig.fired() >= fired0 + 1; }, kDeafBound));
+    // Mutation M45: a periodic check never revalidates the parent -> the slot stays on the OLD
+    // parent, armed and deaf, and this stays 0.
+    CHECK(eventually([&] { return rig.d().sentinel_stale_slot == 1; }, kDeafBound));
+    const auto d = rig.d();
+    // It was the periodic check, not the parent watch's own: the sentinel counters did not move.
+    CHECK(d.verify_same >= 1);
+    CHECK(d.sentinel_verify_same == d0.sentinel_verify_same);
+    CHECK(d.sentinel_verify_launched == d0.sentinel_verify_launched);
+    CHECK(d.sentinel_unarmed[static_cast<std::size_t>(file_sentinel::UnarmedReason::Stale)] == 1);
+    CHECK(rig.faulted() == 0);
+    // The stale member is re-armed at once on a fresh slot for the new parent.
+    CHECK(eventually(
+        [&] {
+            const auto x = rig.d();
+            return x.sentinel_armed == 2 && x.live_sentinels == 1 && x.sentinel_members == 1;
+        },
+        kDeafBound));
+    CHECK(rig.d().sentinel_refcount_mismatch == 0);
+    CHECK(rig.d().pass_failed == 0);
+}
+
+TEST_CASE("File spark (real mechanism): a resource-class refusal of the extended read is retried "
+          "and never downgrades the slot to names only (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    // UP-8. The first extended read is refused with ERROR_NO_SYSTEM_RESOURCES (1450). A plain
+    // slot cannot see a rename made through a directory's 8.3 short name for its whole life, so
+    // this must be an ordinary failed arm: the member is unarmed with that error, and the timed
+    // retry asks for the extended read again and gets it.
+    auto ctl = f2_controls();
+    ctl.backend_retry_base = 100ms;
+    ctl.sentinel_extended_read_fail = 1450;
+    F2Rig rig("ext_transient", std::move(ctl));
+    // Mutation M46: the resource-class branch removed -> the slot arms at once, name-only, and
+    // the counters below read the other way.
+    REQUIRE(eventually(
+        [&] {
+            const auto x = rig.d();
+            return x.live_sentinels == 1 && x.sentinel_armed == 1;
+        },
+        kDeafBound));
+    {
+        const auto d = rig.d();
+        CHECK(d.sentinel_extended_transient == 1);
+        CHECK(d.sentinel_unarmed[static_cast<std::size_t>(file_sentinel::UnarmedReason::Error)] == 1);
+        CHECK(d.sentinel_extended_downgraded == 0);
+        CHECK(d.sentinel_name_only == 0);
+        CHECK(d.sentinel_rearm_launched >= 1); // armed by the timed re-arm, not in the commit
+        CHECK(d.pass_failed == 0);
+    }
+    // The re-armed slot hears the directory.
+    rig.settle();
+    const auto fired0 = rig.fired();
+    f2_round_trip(rig.tree.watched);
+    CHECK(eventually([&] { return rig.fired() >= fired0 + 1; }, kDeafBound));
+}
+
+TEST_CASE("File spark (real mechanism): another refusal of the extended read downgrades the slot "
+          "to names only, once, with a counted warning (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    // UP-8, the other direction: an error that is not resource-class (50, ERROR_NOT_SUPPORTED)
+    // is what a filesystem without the extended record answers with, so the slot downgrades as
+    // before, and now says so.
+    auto ctl = f2_controls();
+    ctl.sentinel_extended_read_fail = 50;
+    F2Rig rig("ext_downgrade", std::move(ctl));
+    rig.settle();
+    {
+        const auto d = rig.d();
+        CHECK(d.sentinel_extended_downgraded == 1);
+        CHECK(d.sentinel_name_only == 1);
+        CHECK(d.sentinel_extended_transient == 0);
+        CHECK(d.sentinel_unarmed[static_cast<std::size_t>(file_sentinel::UnarmedReason::Error)] == 0);
+        CHECK(d.sentinel_armed == 1);
+        CHECK(d.live_sentinels == 1);
+    }
+    // Name matching still hears a rename of the directory itself.
+    const auto fired0 = rig.fired();
+    f2_round_trip(rig.tree.watched);
+    CHECK(eventually([&] { return rig.fired() >= fired0 + 1; }, kDeafBound));
+    CHECK(rig.d().sentinel_extended_downgraded == 1); // once per slot, not per record
 }
 
 TEST_CASE("File spark (real mechanism): a failed ancestor re-arm plus a failing re-probe faults "
