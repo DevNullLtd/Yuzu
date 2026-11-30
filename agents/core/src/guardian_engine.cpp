@@ -1493,8 +1493,10 @@ void GuardianEngine::stop() {
     // function shares ONE 20 s deadline, kShutdownDeadlineGrace (agent.cpp), which
     // AgentImpl::stop() arms BEFORE it calls this function. It also covers what
     // AgentImpl::stop() runs after this function (the DEX observer, the Spark engine and the
-    // updater stops). run()'s exit teardown (its own call of this function, plugin shutdown,
-    // thread_pool_.reset()) is under a second, independent 20 s guard of its own.
+    // updater stops). run()'s ScopeExit (its own call of this function, plugin shutdown on that
+    // path, thread_pool_.reset()) is under a second, independent 20 s guard of its own. The
+    // reconnect loop's normal final plugin shutdown runs before that guard is armed (agent.cpp,
+    // #3756 item 5).
     // When the guard expires hard_exit(4) ends the process: later teardown steps are cut, a
     // Windows service is restarted by the SCM, and neither hard_exit nor ShutdownDeadlineGuard
     // writes any log line, so exit code 4 is the only evidence.

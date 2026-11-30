@@ -11378,6 +11378,9 @@ TEST_CASE("#5641 ~GuardianEngine: the destructor's stop() saves a capture an ear
 TEST_CASE("#5641 stop(): two concurrent stop() calls write each staged capture once",
           "[spark][guardian][baseline][reconcile]") {
     // A safety case, not a retry check: it also passes when only the first stop() runs the pass.
+    // The threads share only a start flag, so one stop() may finish before the other begins; it
+    // does not prove the two calls overlapped, only that two threads calling stop() write each
+    // capture once and leave nothing staged.
     SparkReconcileFixture f{3'600'000, std::nullopt, SparkType::File};
     f.engine->drain_worker_for_test()->stop();
     auto* persister = f.engine->baseline_persister_for_test();
