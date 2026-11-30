@@ -19,6 +19,13 @@ agents/core/src/spark_registry.cpp:
      such as `|| true` makes the guard vacuous) and must contain it with the handle being closed
      as its argument, `!is_predefined_hkey(h_)` (whitespace ignored), so a guard that tests some
      other handle, such as `!is_predefined_hkey(h)` or `(nullptr)`, is reported.
+  3. Lane order (#7877 R3 commit A0-2, pin 7): the file declares `SparkDetachedLane verify_lane_;`
+     exactly once and `SparkDetachedLane drain_lane_;` exactly once, the verification lane FIRST.
+     The constructor initialises the verification lane from the F3 counter before the counter is
+     moved into the drain lane, and member initialisers run in DECLARATION order: a verification
+     lane declared after the drain lane would copy a moved-from pointer, so its workers would never
+     be counted by the agent's F3 hard-exit decision, and nothing else would notice. W27 proves the
+     count at run time on Windows; this pin is the cross-platform second net.
 
 Robustness: `//` and `/* */` comments are blanked (the text of a string or character literal is
 blanked too, so a log or stage string that names an API cannot count as a call) and whitespace is
@@ -53,6 +60,9 @@ CLOSE = "RegCloseKey("
 PREDEFINED = "is_predefined_hkey("
 NEGATED = "!is_predefined_hkey("
 NEGATED_ARG = "!is_predefined_hkey(h_)"  # the member the reset() guard tests, argument included
+# Pin 7 (A0-2): the two lane declarations whose ORDER carries the F3 counter hand-off.
+VERIFY_LANE = "SparkDetachedLane verify_lane_;"
+DRAIN_LANE = "SparkDetachedLane drain_lane_;"
 HINT = (" (this gate pins the hive pseudo-handle guards of the Registry mechanism; if the code"
         " was legitimately restructured, update tests/test_registry_root_guard_lexical.py)")
 
@@ -187,7 +197,34 @@ def problems(src):
                     out.append(f"{SOURCE}: the condition guarding {CLOSE} in RegKeyHandle::reset"
                                f" must not contain `||` (a disjunction such as `|| true` makes"
                                f" the guard vacuous), found `{cond}`")
+
+    # Pin 7: the verification lane is declared exactly once, exactly one drain lane is declared,
+    # and the verification lane comes first (initialisation follows declaration order).
+    verify_at = [m.start() for m in re.finditer(_decl_pattern(VERIFY_LANE), t)]
+    drain_at = [m.start() for m in re.finditer(_decl_pattern(DRAIN_LANE), t)]
+    if len(verify_at) != 1:
+        out.append(f"{SOURCE}: expected exactly 1 `{VERIFY_LANE}` declaration, found"
+                   f" {len(verify_at)} (pin 7)")
+    if len(drain_at) != 1:
+        out.append(f"{SOURCE}: expected exactly 1 `{DRAIN_LANE}` declaration, found"
+                   f" {len(drain_at)} (pin 7)")
+    if len(verify_at) == 1 and len(drain_at) == 1 and verify_at[0] > drain_at[0]:
+        out.append(f"{SOURCE}: `{VERIFY_LANE}` must be declared BEFORE `{DRAIN_LANE}`: the"
+                   f" constructor copies the F3 counter into the verification lane before moving"
+                   f" it into the drain lane, and initialisers run in declaration order (pin 7)")
     return out
+
+
+def _decl_pattern(decl):
+    """A declaration token on normalised text, not preceded by an identifier character."""
+    return r"(?<![A-Za-z0-9_])" + re.escape(decl)
+
+
+def swap(src, a, b):
+    """Exchange the first `a` and the first `b` (each must be present: a stale pattern fails)."""
+    assert a in src and b in src, f"stale swap pattern: {a!r} / {b!r}"
+    tmp = "\0swap\0"
+    return src.replace(a, tmp, 1).replace(b, a, 1).replace(tmp, b, 1)
 
 
 def mutate(src, old, new, which="first"):
@@ -224,6 +261,13 @@ struct ProbeJob {
         }
     }
     bool confirm(HKEY k) { return ::RegOpenKeyExW(root, subkey_w.c_str(), 0, KEY_NOTIFY, &k) == 0; }
+};
+class Mechanism {
+    // The three lanes, in the order the real file declares them (pin 7).
+    SparkDetachedLane probe_lane_;
+    /// Periodic path verifications only. DECLARED BEFORE drain_lane_.
+    SparkDetachedLane verify_lane_;
+    SparkDetachedLane drain_lane_;
 };
 '''
 
@@ -288,6 +332,21 @@ class RegistryRootGuardPin(unittest.TestCase):
                 mutate(GOOD, "void reset(HKEY h = nullptr)", "void release(HKEY h = nullptr)"),
             "probe_once renamed away":
                 mutate(GOOD, "void probe_once(ProbeResult& r)", "void probe_it(ProbeResult& r)"),
+            # Pin 7 (A0-2), M34: the lane declaration order that carries the F3 counter hand-off.
+            "verify lane declared after the drain lane (M34)":
+                swap(GOOD, VERIFY_LANE, DRAIN_LANE),
+            "verify lane declaration removed":
+                mutate(GOOD, VERIFY_LANE, ""),
+            "verify lane declared twice":
+                mutate(GOOD, VERIFY_LANE, VERIFY_LANE + "\n    " + VERIFY_LANE),
+            "verify lane renamed away":
+                mutate(GOOD, VERIFY_LANE, "SparkDetachedLane verify_lane2_;"),
+            "drain lane declaration removed":
+                mutate(GOOD, DRAIN_LANE, ""),
+            "drain lane declared twice":
+                mutate(GOOD, DRAIN_LANE, DRAIN_LANE + "\n    " + DRAIN_LANE),
+            "the verify lane declaration only in a comment":
+                mutate(GOOD, VERIFY_LANE, "// " + VERIFY_LANE),
         }
         for name, mutated in cases.items():
             with self.subTest(mutation=name):
@@ -304,6 +363,11 @@ class RegistryRootGuardPin(unittest.TestCase):
             "|| true appended": mutate(src, guard, guard + " || true"),
             "guard removed": mutate(src, " && " + "!is_predefined_hkey(h_)", ""),
             "guard tests another handle": mutate(src, guard, "h_ != h && !is_predefined_hkey(h)"),
+            # Pin 7 (A0-2), M34, planted in the real declarations.
+            "verify lane declared after the drain lane (M34)":
+                swap(src, VERIFY_LANE, DRAIN_LANE),
+            "verify lane declaration removed": mutate(src, VERIFY_LANE, ""),
+            "verify lane declared twice": mutate(src, VERIFY_LANE, VERIFY_LANE + " " + VERIFY_LANE),
         }
         for name, mutated in cases.items():
             with self.subTest(mutation=name):

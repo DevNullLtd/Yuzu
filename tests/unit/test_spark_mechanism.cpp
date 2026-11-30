@@ -603,9 +603,17 @@ TEST_CASE("Registry name-verdict test seams: declared everywhere, default off, a
     CHECK(zero.commit_shelter_constrained == 0);
     CHECK(zero.warns_claimed_shelter_constrained == 0);
     CHECK(zero.notifications_consumed == 0);
+    // #7877 R3 A0-2: the verification lane's controls default off and its counters to zero.
+    CHECK(ctl.verify_lane_cap == 0);
+    CHECK_FALSE(ctl.verify_lane_fail_launch);
+    CHECK(zero.verify_admission_rejected == 0);
+    CHECK(zero.verify_workers_active == 0);
 
     FakeMechanism fake;
     CHECK_FALSE(registry_committed_name_for_test(fake, "any-key").has_value());
+    // #7877 R3 A0-2: the admission observer refuses a non-Registry mechanism the same way, and a
+    // non-Windows build has no Registry mechanism for it to read.
+    CHECK_FALSE(registry_watch_admission_for_test(fake, "any-key").has_value());
     CHECK_FALSE(set_registry_test_controls_for_test(fake, std::move(ctl)));
 #ifndef _WIN32
     // Off Windows there is no Registry mechanism at all, so the observer has nothing to read.
@@ -19815,9 +19823,9 @@ TEST_CASE("Registry spark (real mechanism): a fire while a verification is outst
     h.engine.stop();
 }
 
-TEST_CASE("Registry spark (real mechanism): a refused verification launch does not demote a "
-          "healthy watch (#5719 item 5)",
-          "[spark][mechanism][windows][5719]") {
+TEST_CASE("Registry spark (real mechanism): a verification launch refused by the verify lane "
+          "does not demote a healthy watch (#5719 item 5, #7877 R3 A0-2)",
+          "[spark][mechanism][windows][5719][7877]") {
     RegRenameRig rig("deaf5719_lanecap");
     REQUIRE(rig.ok);
     ScratchRegKey other("deaf5719_lanecap_b");
@@ -19825,25 +19833,28 @@ TEST_CASE("Registry spark (real mechanism): a refused verification launch does n
     other.close();
     ProbeGate gate; // parks only the first key's probes; before the harness (see above)
     gate.open = true;
+    // A0-2: a periodic verification runs on its OWN lane, so the cap that makes the refusal is
+    // the verify lane's; the probe lane (arms, re-arms) is not involved and keeps its default.
     auto ctl = [&](std::chrono::milliseconds verify) {
         auto c = rename_controls(verify);
-        c.probe_lane_cap = 1;
+        c.verify_lane_cap = 1;
         c.admission_backoff_seed = 20ms;
         c.probe_hook = gate.hook_for(rig.child);
         return c;
     };
     RegVerifyHarness h({rig.child, other.sub}, ctl(60s));
     const auto parked0 = gate.parked.load();
-    const auto rejected0 = h.counters().probe_admission_rejected;
+    const auto rejected0 = h.counters().verify_admission_rejected;
+    const auto probe_rejected0 = h.counters().probe_admission_rejected;
     {
         std::lock_guard lk(gate.mu);
         gate.open = false;
     }
-    h.apply(ctl(50ms)); // both keys are now due; the one lane holds the parked probe
+    h.apply(ctl(50ms)); // both keys are now due; the one verify slot holds the parked probe
     REQUIRE(eventually(
         [&] {
             return gate.parked.load() > parked0 &&
-                   h.counters().probe_admission_rejected > rejected0;
+                   h.counters().verify_admission_rejected > rejected0;
         },
         kDeafBound));
 
@@ -19855,6 +19866,8 @@ TEST_CASE("Registry spark (real mechanism): a refused verification launch does n
         std::this_thread::sleep_for(5ms);
     }
     CHECK(steady); // a refusal is not a loss of coverage: both notifies are still live
+    // The refusal is counted as a verification refusal only (A0-2), never as a refusal of an arm.
+    CHECK(h.counters().probe_admission_rejected == probe_rejected0);
     h.apply(ctl(60s));
     gate.release();
     CHECK(eventually([&] { return h.all_notification() && h.engine.stats().armed_faulted == 0; },
@@ -20397,7 +20410,7 @@ TEST_CASE("Registry spark (real mechanism): a verification worker parked while h
     h.apply(ctl(50ms));
     REQUIRE(eventually([&] { return gate.parked.load() > parked0; }, kDeafBound));
     CHECK(f3->load() >= 1);
-    CHECK(h.counters().probe_workers_active >= 1);
+    CHECK(h.counters().verify_workers_active >= 1); // the parked worker is a VERIFICATION (A0-2)
 
     SECTION("the watch is disarmed while the worker is parked") {
         const auto discarded0 = h.counters().probe_discarded;
@@ -20407,7 +20420,7 @@ TEST_CASE("Registry spark (real mechanism): a verification worker parked while h
         gate.release();
         CHECK(eventually([&] { return names->held_calls.load() >= 1; }, kDeafBound));
         CHECK(eventually([&] { return f3->load() == 0; }, kDeafBound));
-        CHECK(eventually([&] { return h.counters().probe_workers_active == 0; }, kDeafBound));
+        CHECK(eventually([&] { return h.counters().verify_workers_active == 0; }, kDeafBound));
         CHECK(eventually(
             [&] {
                 const auto d = h.counters();
@@ -20423,13 +20436,14 @@ TEST_CASE("Registry spark (real mechanism): a verification worker parked while h
         gate.release();
         CHECK(eventually([&] { return names->held_calls.load() >= 1; }, kDeafBound));
         CHECK(eventually([&] { return f3->load() == 0; }, kDeafBound));
-        CHECK(eventually([&] { return h.counters().probe_workers_active == 0; }, kDeafBound));
+        CHECK(eventually([&] { return h.counters().verify_workers_active == 0; }, kDeafBound));
     }
 }
 
-// A verification refused by the probe lane hands its job back to the sweeper, which drops it
+// A verification refused by the verify lane hands its job back to the sweeper, which drops it
 // (and the duplicate it carries) off-lock; the retry re-enters with a fresh duplicate. Proved
-// end to end for the RETRY: while key A's verification parks in the only lane slot, key B's
+// end to end for the RETRY: while key A's verification parks in the only verify-lane slot (the
+// verification lane has its own cap since #7877 R3 A0-2), key B's
 // verifications are refused repeatedly; B's world is then changed; once the lane frees, B's
 // retried verification (with a NEW duplicate, shown by the held-name hook being reached)
 // catches the rename-plus-recreate. A stays healthy throughout. That the refused job's own
@@ -20437,8 +20451,9 @@ TEST_CASE("Registry spark (real mechanism): a verification worker parked while h
 // of one per refusal would show only in the process-handle-count case. The truly
 // never-OFFERED path (a throw between staging and the launch loop,
 // reconcile_probe_launches_locked) has no seam and is not reachable deterministically: review.
-TEST_CASE("Registry spark (real mechanism): a verification refused by the probe lane is retried "
-          "and the retried one still compares names through a fresh duplicate (#7877 item 31)",
+TEST_CASE("Registry spark (real mechanism): a verification refused by the verify lane is retried "
+          "and the retried one still compares names through a fresh duplicate (#7877 item 31, "
+          "R3 A0-2)",
           "[spark][mechanism][windows][5719][7877]") {
     RegRenameRig rig("name_lane_a");
     RegRenameRig other("name_lane_b");
@@ -20449,7 +20464,7 @@ TEST_CASE("Registry spark (real mechanism): a verification refused by the probe 
     auto names = std::make_shared<KeyedNameCount>(); // pass-through; counts queries per key
     auto ctl = [&](std::chrono::milliseconds verify) {
         auto c = rename_controls(verify);
-        c.probe_lane_cap = 1;
+        c.verify_lane_cap = 1;
         c.admission_backoff_seed = 20ms;
         c.probe_hook = gate.hook_for(rig.child);
         c.name_hook = keyed_count_hook(names);
@@ -20457,7 +20472,7 @@ TEST_CASE("Registry spark (real mechanism): a verification refused by the probe 
     };
     RegVerifyHarness h({rig.child, other.child}, ctl(60s));
     const auto parked0 = gate.parked.load();
-    const auto rejected0 = h.counters().probe_admission_rejected;
+    const auto rejected0 = h.counters().verify_admission_rejected;
     {
         std::lock_guard lk(gate.mu);
         gate.open = false;
@@ -20466,7 +20481,7 @@ TEST_CASE("Registry spark (real mechanism): a verification refused by the probe 
     REQUIRE(eventually(
         [&] {
             return gate.parked.load() > parked0 &&
-                   h.counters().probe_admission_rejected > rejected0;
+                   h.counters().verify_admission_rejected > rejected0;
         },
         kDeafBound));
 
@@ -20801,7 +20816,12 @@ struct DeepKeyRig : SaltedHkcuTree {
 /// had two cadences to close what a finished pass left behind (a dead SweepWork closes its
 /// handles one pass after the result is taken).
 [[nodiscard]] bool quiesced(RegVerifyHarness& h) {
-    if (!eventually([&] { return h.counters().probe_workers_active == 0; }, kDeafBound))
+    if (!eventually(
+            [&] {
+                const auto c = h.counters();
+                return c.probe_workers_active == 0 && c.verify_workers_active == 0;
+            },
+            kDeafBound))
         return false;
     std::this_thread::sleep_for(150ms);
     return true;
@@ -20837,7 +20857,12 @@ void parked_worker_stop_cycle() {
     gate.release();
     REQUIRE(eventually([&] { return names->held_calls.load() >= 1; }, kDeafBound));
     REQUIRE(eventually([&] { return f3->load() == 0; }, kDeafBound));
-    REQUIRE(eventually([&] { return h.counters().probe_workers_active == 0; }, kDeafBound));
+    REQUIRE(eventually(
+        [&] {
+            const auto c = h.counters();
+            return c.probe_workers_active == 0 && c.verify_workers_active == 0;
+        },
+        kDeafBound)); // the parked worker is a verification: its gauge is the verify lane's
 }
 } // namespace
 
@@ -22506,7 +22531,8 @@ void establish_root_sheltered(RegVerifyHarness& h, std::size_t n) {
     CHECK(eventually(
         [&] {
             const auto c = h.counters();
-            return c.live_watches == n && c.probe_workers_active == 0;
+            return c.live_watches == n && c.probe_workers_active == 0 &&
+                   c.verify_workers_active == 0;
         },
         kDeafBound));
     for (std::size_t i = 0; i < n; ++i) {
@@ -24625,20 +24651,28 @@ TEST_CASE("Registry spark (real mechanism): a change made inside the Deferred wi
     h.engine.stop();
 }
 
-// CH-2: unwatch and stop() while verification probes are parked in the shared probe lane, one
-// of them the walk of an ANCESTOR-mode watch (no other case stops the mechanism with an Ancestor
-// walk parked: the Ancestor cases above always release first). The lane holds two slots and
+// CH-2: unwatch and stop() while verification probes are parked in the VERIFY lane, one of them
+// the walk of an ANCESTOR-mode watch (no other case stops the mechanism with an Ancestor walk
+// parked: the Ancestor cases above always release first). The verify lane holds two slots and
 // both are taken by parked verification workers, one per watch. The lane's slot is held until
-// the worker RETURNS, however its watch went (the documented #8188 item 35 residual), so:
+// the worker RETURNS, however its watch went (the hung-verification residual of #8188 item 35,
+// which since #7877 R3 A0-2 is confined to the verify lane), so:
 //   unwatch  the Ancestor watch is unwatched: its worker stays counted and its slot stays
-//            taken, so a NEW watch armed now is refused by admission (counted as an admission
-//            refusal, never a backend failure), deferred rather than lost or faulted, and
-//            establishes, with the gap it owes delivered, once the gate opens. Both workers
-//            then run to the end and are gone (F3 counter 0).
+//            taken, and a NEW watch armed now is NOT refused: arms and re-arms use the probe
+//            lane, which no verification occupies, so its arm is admitted at once (never
+//            deferred) and it reaches Notification while both verifications stay parked. This
+//            section used to pin the OLD
+//            residual (a full shared lane refused the new watch, deferred it and counted an
+//            admission refusal); A0-2 removed that residual, and by the case's own earlier
+//            comment it was then to be rewritten, not relaxed. The new watch's own verification
+//            (the interval is 50 ms here) finds the verify lane full and is refused, which
+//            must neither demote its healthy watch nor count as a refusal of an arm. Both
+//            parked workers then run to the end and are gone (F3 counter 0).
 //   stop     the engine stops with both parked: stop() returns (bounded, it does not wait for
 //            a probe worker), each live watch's undone probe is counted as one orphan, and the
 //            F3 counter, which a process-wide teardown reads, still counts exactly those two
-//            physical workers; after the gate opens they dispose of themselves and it is 0.
+//            physical workers (the verify lane is built over the live counter, W27); after the
+//            gate opens they dispose of themselves and it is 0.
 // Memory safety is not observable here; what runs under the sanitizer legs is that nothing
 // touches a freed watch when the parked workers return after the unwatch or the stop. The gate
 // is a ProbeGate (OpenGateOnExit takes a ParkGate), whose destructor opens it and waits for
@@ -24646,8 +24680,8 @@ TEST_CASE("Registry spark (real mechanism): a change made inside the Deferred wi
 // the harness first (a stop with workers parked, which is what the case shows is bounded) and
 // the gate opens after.
 TEST_CASE("Registry spark (real mechanism): unwatch and stop while verification probes are "
-          "parked in the probe lane, one of them an Ancestor walk, stay bounded and the new "
-          "watch is deferred, not lost (compound CH-2, #7877 item 35)",
+          "parked in the verify lane, one of them an Ancestor walk, stay bounded and a new "
+          "watch still arms on the free probe lane (compound CH-2, #7877 item 35, R3 A0-2)",
           "[spark][mechanism][windows][5719][7877]") {
     RegRenameRig target("ch2_target");
     RegShelterRig anc("ch2_anc", 0);
@@ -24661,7 +24695,7 @@ TEST_CASE("Registry spark (real mechanism): unwatch and stop while verification 
     gate.open = true; // pass-through until the verifications are to be parked
     auto ctl = [&](std::chrono::milliseconds verify) {
         auto c = strike_controls(verify);
-        c.probe_lane_cap = 2;
+        c.verify_lane_cap = 2;
         c.admission_backoff_seed = 20ms;
         c.health_grace = 60000ms; // a watch deferred by admission past the grace would fault
         // One probe_hook slot, two keys: each closure parks only its own key and returns at once
@@ -24681,7 +24715,12 @@ TEST_CASE("Registry spark (real mechanism): unwatch and stop while verification 
         [&] { return deaf_coverage(h.engine, h.subs[0]) == SparkCoverage::Notification; },
         kDeafBound));
     REQUIRE(await_shelter(h, 1, anc.b));
-    REQUIRE(eventually([&] { return h.counters().probe_workers_active == 0; }, kDeafBound));
+    REQUIRE(eventually(
+        [&] {
+            const auto c = h.counters();
+            return c.probe_workers_active == 0 && c.verify_workers_active == 0;
+        },
+        kDeafBound));
 
     const auto parked0 = gate.parked.load();
     {
@@ -24691,15 +24730,16 @@ TEST_CASE("Registry spark (real mechanism): unwatch and stop while verification 
     h.apply(ctl(50ms)); // both watches are due: one verification each, both parked
     REQUIRE(eventually([&] { return gate.parked.load() >= parked0 + 2; }, kDeafBound));
     REQUIRE(eventually(
-        [&] { return h.counters().probe_workers_active == 2 && f3->load() == 2; }, kDeafBound));
+        [&] { return h.counters().verify_workers_active == 2 && f3->load() == 2; }, kDeafBound));
     CHECK(gate.parked.load() == parked0 + 2);
     CHECK(h.counters().verify_launched >= 2);
+    CHECK(h.counters().probe_workers_active == 0); // the parked workers are on the VERIFY lane
 
-    SECTION("an Ancestor watch is unwatched and a new watch is deferred by admission, not lost") {
-        // Pins the documented #8188 item 35 residual: the lane slot stays held until the parked
-        // worker returns. A fix that frees the slot at unwatch turns the admission-rejected
-        // REQUIRE below red, and the case is then to be rewritten, not relaxed.
+    SECTION("an Ancestor watch is unwatched and a new watch still arms, on the free probe lane") {
+        // The verify lane's slot stays held until the parked worker returns (the residual,
+        // confined to that lane); the new watch's arm does not need it.
         const auto rejected0 = h.counters().probe_admission_rejected;
+        const auto failed0 = h.counters().probe_launch_failed;
         const auto backend0 = h.counters().probe_backend_failed;
         const auto discarded0 = h.counters().probe_discarded;
         h.engine.disarm(h.subs[1]); // unwatch the Ancestor watch under its parked walk
@@ -24718,35 +24758,42 @@ TEST_CASE("Registry spark (real mechanism): unwatch and stop while verification 
         const auto spec = registry_spec("HKCU", late.sub);
         const std::string key = spark_key(spec);
         auto sub = h.engine.arm(*consumer, spec);
-        REQUIRE(sub.has_value()); // a refusal by the lane cap defers the watch, it is no error
-        REQUIRE(eventually([&] { return h.counters().probe_admission_rejected > rejected0; },
-                           kDeafBound));
+        REQUIRE(sub.has_value());
+        // It ARMS while both verifications stay parked: coverage Notification, no fault.
+        REQUIRE(eventually(
+            [&] { return deaf_coverage(h.engine, *sub) == SparkCoverage::Notification; },
+            kDeafBound));
         bool steady = true;
         const auto until = std::chrono::steady_clock::now() + 300ms;
         while (std::chrono::steady_clock::now() < until) {
-            if (h.counters().probe_workers_active != 2 || f3->load() != 2 ||
+            const auto c = h.counters();
+            if (c.verify_workers_active != 2 || f3->load() != 2 ||
                 h.engine.stats().armed_faulted != 0 ||
-                deaf_coverage(h.engine, *sub) == SparkCoverage::Notification)
+                deaf_coverage(h.engine, *sub) != SparkCoverage::Notification)
                 steady = false;
             std::this_thread::sleep_for(5ms);
         }
-        CHECK(steady); // the slot is held, the new watch is neither established nor faulted
+        CHECK(steady); // the slot is held, the new watch stays established and unfaulted
         CHECK(h.counters().live_watches == 2);
-        CHECK(h.counters().probe_backend_failed == backend0); // admission, never a backend failure
+        // No arm was refused: the probe lane was never full. (The new watch's own verification
+        // is refused by the full verify lane, which counts in verify_admission_rejected only.)
+        CHECK(h.counters().probe_admission_rejected == rejected0);
+        CHECK(h.counters().probe_launch_failed == failed0);
+        CHECK(h.counters().probe_backend_failed == backend0); // never a backend failure either
+        CHECK(h.counters().probe_workers_active == 0);
         CHECK(count_kind(h.got, key, SparkEventKind::Faulted) == 0);
 
         gate.release();
         h.apply(ctl(60s)); // no further verification while the case settles
         CHECK(eventually(
-            [&] { return deaf_coverage(h.engine, *sub) == SparkCoverage::Notification; },
-            kDeafBound));
-        // Deferred at arm, so the gap since arm is owed and delivered at the commit.
-        CHECK(eventually([&] { return count_kind(h.got, key, SparkEventKind::Fired) >= 1; },
-                         kDeafBound));
-        CHECK(eventually(
-            [&] { return f3->load() == 0 && h.counters().probe_workers_active == 0; },
+            [&] {
+                const auto c = h.counters();
+                return f3->load() == 0 && c.probe_workers_active == 0 &&
+                       c.verify_workers_active == 0;
+            },
             kDeafBound));
         CHECK(eventually([&] { return h.engine.stats().armed_faulted == 0; }, kDeafBound));
+        CHECK(deaf_coverage(h.engine, *sub) == SparkCoverage::Notification);
         CHECK(count_kind(h.got, key, SparkEventKind::Faulted) == 0);
         h.engine.stop();
     }
@@ -24763,11 +24810,16 @@ TEST_CASE("Registry spark (real mechanism): unwatch and stop while verification 
         const auto orphans = h.raw->stats().quarantined_total - quarantined0;
         CHECK(orphans == 2);
         CHECK(f3->load() == 2); // the physical workers, which a process teardown must wait for
-        CHECK(h.counters().probe_workers_active == 2);
+        CHECK(h.counters().verify_workers_active == 2);
 
         gate.release();
         CHECK(eventually([&] { return f3->load() == 0; }, kDeafBound));
-        CHECK(eventually([&] { return h.counters().probe_workers_active == 0; }, kDeafBound));
+        CHECK(eventually(
+            [&] {
+                const auto c = h.counters();
+                return c.probe_workers_active == 0 && c.verify_workers_active == 0;
+            },
+            kDeafBound));
     }
 }
 
@@ -25122,6 +25174,481 @@ TEST_CASE("Registry mechanism (Windows): a pass that throws AFTER dispatch began
     // Section 3, stated and not tested: the second allocation failure (the key copy inside the
     // per-action catch) cannot be forced. With A0-1 there is no allocating statement in that
     // catch or in either walk; that is pinned by the type of Action::outcome and by review.
+}
+
+// ── #7877 R3 commit A0-2 (W25, W26, W27): the verification lane and the admission reset ───────
+//
+// What A0-2 changes. A periodic path verification no longer shares the 16-slot probe lane with
+// arms and re-arms: it runs on its own lane (kRegVerifyLaneCap, 4 slots), built over the same F3
+// counter, so a hung verification costs one of FOUR verification slots and never an arm. A
+// refused verification launch ratchets its own counter (`verify_admission_attempts`, backoff and
+// all), not `admission_attempts`, and is counted in `verify_admission_rejected` instead of the two
+// ordinary refusal counters. And a verification that has NOT launched when its target fires is
+// converted into the re-arm at once, at the two places such a verification can meet a fire (site
+// 1, on_fire's Deferred arm; site 2, reconcile_probe_launches_locked after the staged launch was
+// refused), rather than waiting for a stored verification deadline.
+//
+// Rules the three cases keep (plan 8.1): every park names its thread (W25's parks are on the
+// detached probe WORKERS; W26 B parks the SWEEPER off-lock, in emit_bookkeeping_hook, which runs
+// in run_off_lock and holds no lock), and no counter is read and no control changed while a
+// thread the case parked holds mu_ (none of these parks is under mu_, so every read below is
+// safe, including registry_watch_admission_for_test, which takes mu_). Every hook the case needs
+// is supplied in EVERY controls call it makes (a re-apply clears each hook not passed again), and
+// `verify_lane_fail_launch` is assigned, not latched, by every call, so a call that wants the
+// refusal passes it again.
+
+namespace {
+
+/// The admission observer for watch `i` of `h` (nullopt: no such watch, or not the Registry
+/// mechanism). Takes the mechanism's lock: never call it while a thread the case parked holds it.
+[[nodiscard]] std::optional<RegistryWatchAdmission> admission_of(RegVerifyHarness& h,
+                                                                 std::size_t i) {
+    return registry_watch_admission_for_test(*h.raw, spark_key(h.specs.at(i)));
+}
+
+/// The controls W26 starts from: every VERIFICATION launch is refused (LaunchFailed), the
+/// admission backoff seed is 500 ms (so refusals are due after 0.5, 1 and 2 s: the third refusal
+/// is about 1.5 s after the first and the stored retry about 3.5 s after it; at the default seed
+/// they are 50, 100 and 200 ms), and the health grace is long enough that no deadline of a
+/// Deferred watch intrudes.
+[[nodiscard]] RegistryMechanismTestControls w26_controls(std::chrono::milliseconds verify,
+                                                         bool refuse_verifications) {
+    RegistryMechanismTestControls c;
+    c.verify_lane_fail_launch = refuse_verifications;
+    c.admission_backoff_seed = 500ms;
+    c.health_grace = 60s;
+    c.sweep_cadence = 20ms;
+    c.caller_wait_budget = 5000ms; // establishment commits inside its own watch()
+    c.path_verify_interval = verify;
+    return c;
+}
+
+} // namespace
+
+// W25. Mutation M25 (the lane selector always probe_lane_): the sixteen verifications then run on
+// the 16-slot probe lane, so `verify_workers_active` stays 0 (and `probe_workers_active` reaches
+// 16, and the new watch's establishment is refused by the full probe lane): the first REQUIRE is
+// red. Positive control inside the case: the new watch, whose key is not parked, arms while the
+// four verification slots are taken, and `probe_workers_active` is 0 throughout.
+TEST_CASE("Registry mechanism (Windows): verifications run on their own lane: 16 offered, 4 run, "
+          "12 stay Deferred, and a new watch still arms on the free probe lane "
+          "(#7877 R3 A0-2, W25)",
+          "[spark][mechanism][windows][5719][7877]") {
+    constexpr std::size_t kWatches = 16;
+    constexpr std::size_t kVerifyCap = 4; // the production value, stated so the case counts against it
+    std::deque<ScratchRegKey> keys;       // built in place: ScratchRegKey is neither copy nor move
+    ScratchRegKey late("w25_late");
+    REQUIRE(late.h != nullptr);
+    late.close(); // the mechanism's watch is the only handle open on it
+    std::vector<std::string> subs;
+    for (std::size_t i = 0; i < kWatches; ++i) {
+        keys.emplace_back("w25");
+        REQUIRE(keys.back().h != nullptr);
+        subs.push_back(keys.back().sub);
+        keys.back().close();
+    }
+    ProbeGate gate; // before the harness: it must outlive the engine's detached workers
+    gate.open = true; // pass-through until the verifications are to be parked
+    // ProbeGate parks one subkey per hook, and the controls hold ONE probe_hook, so the hook is
+    // the sixteen per-key hooks in a row. They share the gate's state: one release opens all.
+    std::vector<std::function<void(std::string_view)>> park_hooks;
+    for (const auto& sub : subs)
+        park_hooks.push_back(gate.hook_for(sub));
+    auto ctl = [&](std::chrono::milliseconds verify) {
+        RegistryMechanismTestControls c;
+        c.verify_lane_cap = kVerifyCap;
+        c.admission_backoff_seed = 2000ms; // a refused watch stays Deferred long enough to observe
+        c.health_grace = 60s;
+        c.sweep_cadence = 20ms;
+        c.caller_wait_budget = 5000ms; // establishments commit inside their own watch() calls
+        c.path_verify_interval = verify;
+        c.probe_hook = [hooks = park_hooks](std::string_view sub) {
+            for (const auto& hook : hooks)
+                hook(sub);
+        };
+        return c;
+    };
+    RegVerifyHarness h(subs, ctl(86400s)); // no verification is due while the gate is closed below
+    const auto base = h.counters();
+    const auto parked0 = gate.parked.load();
+    {
+        std::lock_guard lk(gate.mu);
+        gate.open = false; // the next probe of any of the sixteen keys parks on its worker
+    }
+    h.apply(ctl(1s)); // all sixteen are now due at once
+
+    REQUIRE(eventually([&] { return h.counters().verify_workers_active == kVerifyCap; },
+                       kDeafBound));
+    REQUIRE(eventually([&] { return gate.parked.load() >= parked0 + static_cast<int>(kVerifyCap); },
+                       kDeafBound));
+    bool steady = true;
+    const auto until = std::chrono::steady_clock::now() + 500ms;
+    while (std::chrono::steady_clock::now() < until) {
+        const auto c = h.counters();
+        // The cap holds (never more than four), and no verification sits on the probe lane.
+        if (c.verify_workers_active != kVerifyCap || c.probe_workers_active != 0)
+            steady = false;
+        std::this_thread::sleep_for(5ms);
+    }
+    CHECK(steady);
+    CHECK(gate.parked.load() == parked0 + static_cast<int>(kVerifyCap)); // only four ever ran
+
+    // Sixteen offered, four run (Pending, parked), twelve refused and Deferred on the
+    // VERIFICATION schedule: their own counter ratcheted, the ordinary one untouched.
+    std::vector<RegistryWatchAdmission> snaps;
+    const auto census = [&] {
+        snaps.clear();
+        std::size_t pending = 0;
+        std::size_t deferred = 0;
+        for (std::size_t i = 0; i < kWatches; ++i) {
+            const auto a = admission_of(h, i);
+            if (!a || !a->verify_probe)
+                return false;
+            snaps.push_back(*a);
+            if (a->probe == RegistryWatchAdmission::Probe::Pending)
+                ++pending;
+            else if (a->probe == RegistryWatchAdmission::Probe::Deferred)
+                ++deferred;
+        }
+        return pending == kVerifyCap && deferred == kWatches - kVerifyCap;
+    };
+    REQUIRE(eventually(census, kDeafBound));
+    for (const auto& a : snaps) {
+        if (a.probe != RegistryWatchAdmission::Probe::Deferred)
+            continue;
+        CHECK(a.armed); // a refused verification does not demote a healthy watch
+        CHECK(a.verify_admission_attempts >= 1);
+        CHECK(a.admission_attempts == 0);
+    }
+    {
+        const auto c = h.counters();
+        CHECK(c.verify_admission_rejected >= kWatches - kVerifyCap);
+        CHECK(c.probe_admission_rejected == base.probe_admission_rejected);
+        CHECK(c.probe_launch_failed == base.probe_launch_failed);
+    }
+
+    // The probe lane is free, so a new watch arms while the four verification slots stay taken.
+    auto consumer = h.engine.register_consumer("w25_late", h.got.handler());
+    REQUIRE(consumer.has_value());
+    const auto late_spec = registry_spec("HKCU", late.sub);
+    auto late_sub = h.engine.arm(*consumer, late_spec);
+    REQUIRE(late_sub.has_value());
+    REQUIRE(eventually(
+        [&] { return deaf_coverage(h.engine, *late_sub) == SparkCoverage::Notification; },
+        kDeafBound));
+    {
+        const auto c = h.counters();
+        CHECK(c.verify_workers_active == kVerifyCap); // the four are still parked
+        CHECK(c.probe_admission_rejected == base.probe_admission_rejected); // the arm was admitted
+        CHECK(c.probe_launch_failed == base.probe_launch_failed);
+    }
+    CHECK(eventually([&] { return h.counters().probe_workers_active == 0; }, kDeafBound));
+    CHECK(h.engine.stats().armed_faulted == 0);
+    CHECK(eventually(census, kDeafBound)); // still four running and twelve Deferred
+
+    gate.release();
+    h.apply(ctl(86400s)); // no further verification is staged while the case winds down
+    CHECK(eventually([&] { return gate.inside.load() == 0; }, kDeafBound));
+    h.engine.stop();
+}
+
+// W26. Item 36 complete, in two sections, both with every VERIFICATION launch refused
+// (`verify_lane_fail_launch`) and the admission backoff seed at 500 ms.
+//
+// Section A (site 1, on_fire's Deferred arm). Four watches at a 1 s interval; each watch's
+// verification is refused three times and then waits for its stored retry. Observer snapshots
+// show the verification schedule (probe Deferred, verify_probe true, verify_admission_attempts 3,
+// next_retry_in about 2 s) and the ordinary counter untouched (admission_attempts 0). Firing one
+// target converts its still-Deferred verification into the re-arm AT ONCE: verify_probe false,
+// verify_admission_attempts 0, next_retry_in not positive, the re-arm launches on the probe lane
+// BEFORE the stored retry would have been due, and coverage returns. The other three watches are
+// the control: still verifications on their schedule. Second half: the refusal is lifted and the
+// three untouched watches' stored retries run, resolve, and reset their verification counter.
+//   M26 (admission_attempts still ratcheted by a verification refusal): admission_attempts is 3
+//       in the snapshot, not 0.
+//   M27 (verify_admission_attempts never reset, i.e. the reset at the tail of finish_verify_locked
+//       and the one in commit_locked removed): the three untouched watches keep their counter
+//       after their verifications resolve in the second half. (The commit_locked reset is
+//       shadowed here by site 1's own explicit zero; this case does not discriminate it alone.)
+//   M33a (the conversion at site 1 removed): the fired watch stays a Deferred verification on a
+//       lane that refuses every launch, so verify_probe never clears, probe_launched never grows
+//       and coverage never returns.
+//   M45 (a verification refusal counted in probe_admission_rejected or probe_launch_failed): the
+//       two ordinary counters move from their baseline.
+//
+// Section B (site 2, reconcile_probe_launches_locked, the staged-Pending window). The sweeper
+// stages the verification launch (the watch is Pending with no call), the launch loop has already
+// had it refused, and emit_bookkeeping_hook PARKS the sweeper off-lock (it runs after the launch
+// loop on a pass that staged a launch, so the refused launch has already happened). The target
+// fires inside that window (armed false, verify_probe still true, Pending: shown by a snapshot
+// taken while parked, so the case cannot pass without having landed in the window). On release,
+// reconcile finds `!armed && verify_probe` and converts: verify_probe false, the verification
+// counter untouched, the deadline not in the future, the re-arm launches on the probe lane and
+// coverage returns; the refusal is counted in verify_admission_rejected, never in the ordinary
+// counters, and the converted launch is not counted in verify_launched.
+//   M33b (the conversion at site 2 removed): the refused launch takes the verification backoff,
+//       verify_probe stays true and the retry is refused again for as long as the lane refuses.
+//   The never-launched branch of site 2 (pl.job still populated) has no seam between staging and
+//   reconcile and is review-pinned only.
+TEST_CASE("Registry mechanism (Windows): a fire converts a verification that has not launched "
+          "into the re-arm, at both sites, and a refused verification keeps its own backoff "
+          "(#7877 R3 A0-2, W26)",
+          "[spark][mechanism][windows][5719][7877]") {
+    SECTION("A: a fire converts a Deferred verification into the re-arm at once (site 1)") {
+        ScratchRegKey k0("w26a0"), k1("w26a1"), k2("w26a2"), k3("w26a3");
+        REQUIRE(k0.h != nullptr);
+        REQUIRE(k1.h != nullptr);
+        REQUIRE(k2.h != nullptr);
+        REQUIRE(k3.h != nullptr);
+        RegVerifyHarness h({k0.sub, k1.sub, k2.sub, k3.sub}, w26_controls(86400s, true));
+        const auto base = h.counters();
+        h.apply(w26_controls(1s, true)); // all four are due about a second after their commits
+
+        // Three refusals each: a verification-schedule snapshot, the ordinary counter untouched.
+        std::vector<RegistryWatchAdmission> snaps;
+        std::chrono::steady_clock::time_point t_snap{};
+        REQUIRE(eventually(
+            [&] {
+                t_snap = std::chrono::steady_clock::now(); // before the reads: a conservative stamp
+                snaps.clear();
+                for (std::size_t i = 0; i < 4; ++i) {
+                    const auto a = admission_of(h, i);
+                    if (!a || a->verify_admission_attempts != 3)
+                        return false;
+                    snaps.push_back(*a);
+                }
+                return true;
+            },
+            kDeafBound));
+        for (std::size_t i = 0; i < snaps.size(); ++i) {
+            INFO("watch " << i);
+            CHECK(snaps[i].probe == RegistryWatchAdmission::Probe::Deferred);
+            CHECK(snaps[i].verify_probe);
+            CHECK(snaps[i].armed);
+            CHECK(snaps[i].admission_attempts == 0); // M26
+            CHECK(snaps[i].next_retry_in >= 1500ms); // the third refusal's 2 s, less the reads' lag
+            CHECK(snaps[i].next_retry_in <= 2500ms);
+        }
+        {
+            const auto c = h.counters();
+            CHECK(c.verify_admission_rejected >= 12); // 4 watches x 3 refusals
+            CHECK(c.probe_launch_failed == base.probe_launch_failed);           // M45
+            CHECK(c.probe_admission_rejected == base.probe_admission_rejected); // M45
+            CHECK(c.verify_launched == 0); // a refused launch is not a launch
+        }
+
+        // Fire watch 0's target. Its verification is Deferred, so site 1 converts it.
+        const auto f0 = h.fired(0);
+        const auto rsyn0 = h.counters().synthetic_fires;
+        const auto launched0 = h.counters().probe_launched;
+        const auto stored_retry_at = t_snap + snaps[0].next_retry_in; // when it would have launched
+        k0.write(1);
+        RegistryWatchAdmission after{};
+        REQUIRE(eventually(
+            [&] {
+                const auto a = admission_of(h, 0);
+                if (!a)
+                    return false;
+                after = *a;
+                return !a->verify_probe; // M33a: never clears
+            },
+            kDeafBound));
+        CHECK(after.verify_admission_attempts == 0);
+        CHECK(after.next_retry_in <= 0ms);
+        CHECK(after.admission_attempts == 0);
+        {
+            // Control: a watch nobody fired is still a verification on its own schedule.
+            const auto other = admission_of(h, 1);
+            REQUIRE(other.has_value());
+            CHECK(other->verify_probe);
+            CHECK(other->verify_admission_attempts >= 3);
+        }
+        // The re-arm launches on the probe lane promptly: before the stored retry was due.
+        REQUIRE(eventually([&] { return h.counters().probe_launched > launched0; }, kDeafBound));
+        CHECK(std::chrono::steady_clock::now() < stored_retry_at);
+        // And coverage returns, the observation gap delivered (the immediate emit plus the
+        // commit's synthetic one).
+        REQUIRE(eventually([&] { return h.settled(f0, rsyn0); }, kDeafBound));
+        CHECK(h.fired(0) >= f0 + 2);
+        CHECK(h.counters().verify_launched == 0); // the converted verification is no longer counted
+        CHECK(h.counters().probe_launch_failed == base.probe_launch_failed);
+
+        // Second half: lift the refusal. The three untouched watches' stored retries launch on
+        // the verify lane, resolve, and each resolution resets its verification counter (M27).
+        const auto launched1 = h.counters().verify_launched;
+        h.apply(w26_controls(1s, false));
+        REQUIRE(eventually([&] { return h.counters().verify_launched >= launched1 + 3; },
+                           kDeafBound));
+        REQUIRE(eventually(
+            [&] {
+                for (std::size_t i = 1; i < 4; ++i) {
+                    const auto a = admission_of(h, i);
+                    if (!a || a->verify_admission_attempts != 0)
+                        return false;
+                }
+                return true;
+            },
+            kDeafBound));
+        CHECK(h.engine.stats().armed_faulted == 0);
+        h.engine.stop();
+    }
+    SECTION("B: a fire inside the staged-Pending window converts the refused launch (site 2)") {
+        ScratchRegKey k("w26b");
+        REQUIRE(k.h != nullptr);
+        // Declared before the harness (the sweeper's hook reads them) and the park opened by a
+        // guard declared AFTER it, so a failed REQUIRE unparks the sweeper before the harness
+        // joins it.
+        ParkGate hook_park;
+        std::atomic<bool> hook_live{false};
+        std::atomic<int> hook_calls{0};
+        const auto with_hook = [&](std::chrono::milliseconds verify) {
+            auto c = w26_controls(verify, true);
+            c.emit_bookkeeping_hook = [&] {
+                if (!hook_live.load(std::memory_order_acquire))
+                    return; // establishment and idle time: inert
+                if (hook_calls.fetch_add(1, std::memory_order_acq_rel) == 0)
+                    hook_park.park(); // the FIRST pass that staged a launch: the verification's
+            };
+            return c;
+        };
+        RegVerifyHarness h({k.sub}, with_hook(86400s));
+        OpenGateOnExit open_park{hook_park};
+        const auto base = h.counters();
+        const auto f0 = h.fired(0);
+        const auto rsyn0 = base.synthetic_fires;
+        hook_live.store(true, std::memory_order_release);
+        h.apply(with_hook(1s)); // the verification is due about a second after the commit
+
+        // The sweeper has staged the launch, had it refused, and is parked off-lock.
+        REQUIRE(hook_park.wait_entered(kDeafBound));
+        {
+            // Off-lock park: mu_ is free, so the observer and the counters are readable. The
+            // snapshot proves the watch is in the window: Pending, a verification, still armed,
+            // nothing reconciled yet.
+            const auto during = admission_of(h, 0);
+            REQUIRE(during.has_value());
+            CHECK(during->probe == RegistryWatchAdmission::Probe::Pending);
+            CHECK(during->verify_probe);
+            CHECK(during->armed);
+            CHECK(during->verify_admission_attempts == 0);
+        }
+        const auto rejected_parked = h.counters().verify_admission_rejected;
+        const auto consumed0 = h.counters().notifications_consumed;
+        const auto launched0 = h.counters().probe_launched;
+        k.write(1); // the target fires INSIDE the staged-Pending window
+        REQUIRE(eventually([&] { return h.counters().notifications_consumed > consumed0; },
+                           kDeafBound));
+        {
+            const auto fired_in = admission_of(h, 0);
+            REQUIRE(fired_in.has_value());
+            CHECK(fired_in->probe == RegistryWatchAdmission::Probe::Pending);
+            CHECK(fired_in->verify_probe);
+            CHECK_FALSE(fired_in->armed); // the window really was hit
+        }
+        hook_park.release();
+
+        // Reconcile finds !armed && verify_probe and converts.
+        RegistryWatchAdmission after{};
+        REQUIRE(eventually(
+            [&] {
+                const auto a = admission_of(h, 0);
+                if (!a)
+                    return false;
+                after = *a;
+                return !a->verify_probe; // M33b: stays true on the verification backoff
+            },
+            kDeafBound));
+        CHECK(after.verify_admission_attempts == 0);
+        CHECK(after.admission_attempts == 0);
+        CHECK(after.next_retry_in <= 0ms); // not a verification deadline
+        REQUIRE(eventually([&] { return h.counters().probe_launched > launched0; }, kDeafBound));
+        REQUIRE(eventually([&] { return h.settled(f0, rsyn0); }, kDeafBound));
+        const auto c = h.counters();
+        CHECK(c.verify_admission_rejected > rejected_parked); // the refusal is counted first
+        CHECK(c.probe_launch_failed == base.probe_launch_failed);           // M45
+        CHECK(c.probe_admission_rejected == base.probe_admission_rejected); // M45
+        CHECK(c.verify_launched == 0); // the converted launch is an ordinary re-arm
+        h.engine.stop();
+    }
+}
+
+// W27. Mutation M34 (verify_lane_ declared after drain_lane_): the verification lane would copy
+// the F3 counter AFTER it was moved into the drain lane, so its workers would never be counted.
+// Section 1: a verification worker still parked when the engine stops is counted on the shared F3
+// counter, and uncounted once it exits; with M34 the counter reads 0 at the first CHECK. Section 2
+// is the positive control: a PROBE-lane worker (a re-arm) parked at stop is counted the same way,
+// so section 1's expectation is the established behaviour, not an artefact of the harness. The
+// lexical gate (pin 7 of tests/test_registry_root_guard_lexical.py) is the cross-platform second
+// net for the declaration order.
+TEST_CASE("Registry mechanism (Windows): a verification worker parked at stop is counted on the "
+          "shared F3 counter exactly as a probe worker is (#7877 R3 A0-2, W27)",
+          "[spark][mechanism][windows][5719][7877]") {
+    SECTION("1: a parked VERIFICATION worker") {
+        ScratchRegKey k("w27_verify");
+        REQUIRE(k.h != nullptr);
+        auto f3 = std::make_shared<std::atomic<std::size_t>>(0);
+        ProbeGate gate; // before the harness: it must outlive the engine's detached workers
+        gate.open = true;
+        auto ctl = [&](std::chrono::milliseconds verify) {
+            RegistryMechanismTestControls c;
+            c.health_grace = 60s;
+            c.sweep_cadence = 20ms;
+            c.caller_wait_budget = 5000ms;
+            c.path_verify_interval = verify;
+            c.probe_hook = gate.hook_for(k.sub);
+            return c;
+        };
+        RegVerifyHarness h({k.sub}, ctl(86400s), [&] { return make_registry_mechanism(f3); });
+        CHECK(f3->load() == 0); // the establishment worker is gone
+        const auto parked0 = gate.parked.load();
+        {
+            std::lock_guard lk(gate.mu);
+            gate.open = false; // the next probe of the key parks on its worker
+        }
+        h.apply(ctl(1s));
+        REQUIRE(eventually([&] { return gate.parked.load() > parked0; }, kDeafBound));
+        REQUIRE(eventually([&] { return h.counters().verify_workers_active == 1; }, kDeafBound));
+        CHECK(h.counters().probe_workers_active == 0);
+        CHECK(f3->load() == 1); // M34: 0
+
+        h.engine.stop();
+        CHECK(h.raw->stats().quarantined_total >= 1); // leaked-and-counted: stop() did not wait
+        CHECK(f3->load() == 1); // still parked at stop, still counted
+        gate.release();
+        CHECK(eventually([&] { return f3->load() == 0; }, kDeafBound));
+        CHECK(eventually([&] { return h.counters().verify_workers_active == 0; }, kDeafBound));
+    }
+    SECTION("2 control: a parked PROBE worker (a re-arm) is counted the same way") {
+        ScratchRegKey k("w27_probe");
+        REQUIRE(k.h != nullptr);
+        auto f3 = std::make_shared<std::atomic<std::size_t>>(0);
+        ProbeGate gate;
+        gate.open = true;
+        RegistryMechanismTestControls c;
+        c.health_grace = 60s;
+        c.sweep_cadence = 20ms;
+        c.caller_wait_budget = 5000ms;
+        c.path_verify_interval = 86400s; // no verification: the parked worker is the re-arm
+        c.probe_hook = gate.hook_for(k.sub);
+        RegVerifyHarness h({k.sub}, std::move(c), [&] { return make_registry_mechanism(f3); });
+        CHECK(f3->load() == 0);
+        const auto parked0 = gate.parked.load();
+        {
+            std::lock_guard lk(gate.mu);
+            gate.open = false; // the next probe parks: the re-arm of the fire below
+        }
+        k.write(1);
+        REQUIRE(eventually([&] { return gate.parked.load() > parked0; }, kDeafBound));
+        REQUIRE(eventually([&] { return h.counters().probe_workers_active == 1; }, kDeafBound));
+        CHECK(h.counters().verify_workers_active == 0);
+        CHECK(f3->load() == 1);
+
+        h.engine.stop();
+        CHECK(f3->load() == 1);
+        gate.release();
+        CHECK(eventually([&] { return f3->load() == 0; }, kDeafBound));
+        CHECK(eventually([&] { return h.counters().probe_workers_active == 0; }, kDeafBound));
+    }
 }
 
 #endif // _WIN32

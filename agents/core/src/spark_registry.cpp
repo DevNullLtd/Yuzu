@@ -56,8 +56,10 @@
  *     sweeper stages, once per configured interval (floor 5 s), an idle,
  *     armed watch of either mode (not the empty-subkey root-key watch, which has no path to
  *     resolve) as a Deferred probe (RegWatch::verify_probe) that
- *     runs through the ordinary probe lane, F3-counted: no new long-lived
- *     thread, but one short-lived detached worker per watched key per check. For a
+ *     runs on its own F3-counted verification lane (`verify_lane_`,
+ *     kRegVerifyLaneCap slots, apart from the probe lane that serves arms, re-arms and
+ *     retries): no new long-lived thread, but one short-lived detached worker per
+ *     watched key per check. For a
  *     Target-mode watch a result that resolves in Ancestor mode (the path no longer names a
  *     key) faults the watch and re-opens the path on the ordinary backend retry. An
  *     Ancestor-mode watch (its target does not exist; it holds the nearest existing
@@ -138,10 +140,15 @@
  *     deleted while held answers 0xC000017C on the held name and fires the notify, so
  *     it settles without a fault (also a committed HKCR case);
  *     every watch commits at about the same time at startup, so a large fleet of
- *     watches launches its verifications together (probe lane cap, refusals
- *     defer without demoting coverage); a registry open that hangs pins one slot
- *     of the SHARED 16-slot probe lane (File has a separate verification lane),
- *     and 16 such opens stall every arm and re-arm until they return; a write in
+ *     watches launches its verifications together (verification lane cap, refusals
+ *     defer without demoting coverage); a registry open that hangs in a
+ *     verification pins one of the kRegVerifyLaneCap (4) slots of the verification
+ *     lane, never a slot of the 16-slot probe lane, so four such opens stall every
+ *     later verification but no arm, re-arm or retry of another watch; a hung open
+ *     in an arm, a re-arm or a retry still pins a probe-lane slot, and 16 such opens
+ *     stall every arm and re-arm until they return; a verification that a fire
+ *     converted into the re-arm AFTER it launched keeps its verification-lane slot,
+ *     and that one watch's re-arm waits for it; a write in
  *     the renamed (ghost) tree during the Faulted window can still deliver one
  *     Fired for the registered key (an accepted residual, adjudicated LOW, see
  *     #7877 item 34 and the governance ledger row REG-03; pre-existing emission): it
@@ -172,9 +179,12 @@
  *     can write failure-audit events. The detection bound when enabled is one
  *     interval plus a sweep wake plus the probe's own latency, plus the admission
  *     backoff (50 ms doubling to kRegAdmissionBackoffCap, 30 s) on each launch the
- *     probe lane refused: a refused verification launch increments admission_attempts
- *     and only a commit resets it, so with more than 16 watches verifying together
- *     the bound is NOT the configured interval. The interval is a sampling period,
+ *     verification lane refused: a refused verification launch increments
+ *     verify_admission_attempts (not admission_attempts, so it never lengthens the
+ *     backoff of a re-arm or retry of the same watch), which a resolved verification, a
+ *     fire's conversion of the verification and a commit reset, so with more than
+ *     kRegVerifyLaneCap (4) watches verifying together the bound is NOT the configured
+ *     interval. The interval is a sampling period,
  *     not a measured value; the test control
  *     RegistryMechanismTestControls::path_verify_interval overrides it, and the
  *     smallest operator value is kRegistryPathVerifyFloor (spark_mechanism.hpp).
@@ -305,6 +315,10 @@ constexpr std::chrono::milliseconds kRegAdmissionBackoffCap{30'000};
 constexpr std::chrono::milliseconds kRegBackendRetryBase{30'000};
 constexpr std::chrono::milliseconds kRegBackendRetryCap{300'000};
 constexpr std::size_t kProbeLaneCap = 16; ///< concurrent detached probe workers
+/// Concurrent detached VERIFICATION workers (periodic path checks only): their own lane, so a
+/// registry open that hangs in a verification pins one of these slots and never a slot an
+/// establishment, a re-arm or a retry needs (spark_file.cpp's kVerifyLaneCap, same value).
+constexpr std::size_t kRegVerifyLaneCap = 4;
 constexpr std::size_t kDrainLaneCap = 8;  ///< concurrent detached drain workers
 /// Retirements (drains launched or backlogged, not yet completed) past which
 /// watch() refuses new watches - the same bound spark_file.cpp places on its
@@ -1041,6 +1055,13 @@ struct RegWatch {
     Clock::time_point next_retry_at{};
     unsigned backend_attempts{0};
     unsigned admission_attempts{0};
+    /// The admission schedule of a VERIFICATION launch (`verify_probe`), apart from
+    /// `admission_attempts` so a refused verification never ratchets the backoff of the
+    /// arm, re-arm or retry the same watch needs next (a fire converts a verification into
+    /// one). Written by defer_admission_locked only while `verify_probe` is set; reset at
+    /// every verification that reaches finish_verify_locked, at the two fire conversions
+    /// and at every commit. Under mu_.
+    unsigned verify_admission_attempts{0};
     bool grace_counted{false};
     bool needs_resync{false};
     std::uint64_t resync_epoch{0};
@@ -1164,6 +1185,13 @@ struct SweepWork {
         std::optional<ProbeJob> job;
         DetachedLaunch status{DetachedLaunch::LaunchFailed};
         std::optional<DetachedCall<ProbeResult>> call;
+        /// The lane this launch goes to, recorded at staging from RegWatch::verify_probe as
+        /// explicit data and never recovered later from mutable watch state: a periodic path
+        /// verification (true: verify_lane_, counted in verify_launched_) or an establishment,
+        /// re-arm or retry (false: probe_lane_). The LAST member, with a default member
+        /// initialiser, because ProbeLaunch is positionally brace-initialised at its one
+        /// staging site (sweep_locked's Deferred case).
+        bool verify{false};
     };
     struct Action {
         enum class Kind : std::uint8_t { Fault, Emit } kind{Kind::Emit};
@@ -1256,8 +1284,11 @@ class WindowsRegistryMechanism final : public ISparkMechanism {
 public:
     /// `f3_counter` (may be null) is the agent-lifetime orphan-exit counter every
     /// detached worker this mechanism launches is admitted against (#2012/#3840
-    /// PR-B1, F3). Both lanes are constructed here, once - SparkDetachedLane is
-    /// non-movable - and keep their identity across start()/stop().
+    /// PR-B1, F3). All three lanes (probe, verification, drain) are constructed here, once
+    /// - SparkDetachedLane is non-movable - and keep their identity across start()/stop().
+    /// `drain_lane_` takes the std::move of `f3_counter`, so it is initialised LAST (member
+    /// initialisers run in declaration order, and verify_lane_ is declared before it): a lane
+    /// initialised after the move would copy a moved-from pointer and never be counted.
     ///
     /// `path_verify` seeds the periodic path verification interval (zero = OFF, the
     /// default every factory passes unless the operator opted in). Stored in the body,
@@ -1265,6 +1296,7 @@ public:
     WindowsRegistryMechanism(std::shared_ptr<std::atomic<std::size_t>> f3_counter,
                              std::chrono::milliseconds path_verify)
         : probe_lane_(f3_counter, kProbeLaneCap),
+          verify_lane_(f3_counter, kRegVerifyLaneCap),
           drain_lane_(std::move(f3_counter), kDrainLaneCap) {
         path_verify_ms_.store(path_verify.count(), std::memory_order_relaxed);
     }
@@ -1697,6 +1729,11 @@ public:
             emit_bookkeeping_hook_.reset();
         if (c.probe_lane_cap)
             probe_lane_.set_cap_for_test(c.probe_lane_cap);
+        if (c.verify_lane_cap)
+            verify_lane_.set_cap_for_test(c.verify_lane_cap);
+        // Assigned on every control call (sticky until a later call clears it), like
+        // verify_fail_duplicate_ below: the lane then answers every launch LaunchFailed.
+        verify_lane_.set_fail_launch_for_test(c.verify_lane_fail_launch);
         if (c.drain_lane_cap) {
             drain_lane_.set_cap_for_test(c.drain_lane_cap);
             drain_lane_cap_.store(c.drain_lane_cap, std::memory_order_relaxed);
@@ -1740,6 +1777,7 @@ public:
         d.resync_retries = resync_retries_.load(std::memory_order_relaxed);
         d.established_failed = established_failed_.load(std::memory_order_relaxed);
         d.probe_workers_active = probe_lane_.active_workers();
+        d.verify_workers_active = verify_lane_.active_workers();
         d.drain_workers_active = drain_lane_.active_workers();
         std::lock_guard lk(mu_);
         d.live_watches = watches_.size();
@@ -1749,6 +1787,7 @@ public:
         d.fault_failed = fault_failed_.load(std::memory_order_relaxed);
         d.sweep_pass_failed = sweep_pass_failed_.load(std::memory_order_relaxed);
         d.verify_launched = verify_launched_.load(std::memory_order_relaxed);
+        d.verify_admission_rejected = verify_admission_rejected_.load(std::memory_order_relaxed);
         d.verify_lost = verify_lost_.load(std::memory_order_relaxed);
         d.verify_undecided = verify_undecided_.load(std::memory_order_relaxed);
         d.verify_name_lost = verify_name_lost_.load(std::memory_order_relaxed);
@@ -1785,6 +1824,36 @@ public:
         if (it == watches_.end())
             return std::nullopt;
         return it->second->committed_name;
+    }
+
+    /// Test observer: a copy of the per-watch admission scalars of `key`'s watch (see
+    /// registry_watch_admission_for_test), taken under mu_ on the caller's thread.
+    [[nodiscard]] std::optional<RegistryWatchAdmission>
+    watch_admission_for_test(const std::string& key) const {
+        std::lock_guard lk(mu_);
+        const auto it = watches_.find(key);
+        if (it == watches_.end())
+            return std::nullopt;
+        const RegWatch& w = *it->second;
+        RegistryWatchAdmission a;
+        switch (w.probe) {
+        case ProbeState::Idle:
+            a.probe = RegistryWatchAdmission::Probe::Idle;
+            break;
+        case ProbeState::Deferred:
+            a.probe = RegistryWatchAdmission::Probe::Deferred;
+            break;
+        case ProbeState::Pending:
+            a.probe = RegistryWatchAdmission::Probe::Pending;
+            break;
+        }
+        a.verify_probe = w.verify_probe;
+        a.armed = w.armed;
+        a.admission_attempts = w.admission_attempts;
+        a.verify_admission_attempts = w.verify_admission_attempts;
+        a.next_retry_in =
+            std::chrono::duration_cast<std::chrono::milliseconds>(w.next_retry_at - Clock::now());
+        return a;
     }
 
     // Called from the TP_WAIT callback (reg_on_wait_cb) with `w` guaranteed live.
@@ -1866,8 +1935,25 @@ public:
                     // the re-arm. It was staged with grace_counted = true and an old
                     // accepted_at; restart the ordinary re-arm grace from this fire.
                     // Scalar writes only (this is a TP_WAIT callback).
-                    w.accepted_at = Clock::now();
+                    const auto now = Clock::now();
+                    w.accepted_at = now;
                     w.grace_counted = false;
+                    if (w.probe == ProbeState::Deferred) {
+                        // The verification has NOT launched (a Deferred probe has no job
+                        // and no held duplicate yet), so it is converted outright: it is
+                        // now the re-arm, which the sweeper's Deferred case launches next
+                        // pass as an ordinary one (the confirming read runs, the
+                        // probe lane is used, verify_launched is not counted) at once,
+                        // instead of at a verification backoff deadline stored before the
+                        // fire. The refusals it took as a verification no longer apply.
+                        w.verify_probe = false;
+                        w.verify_admission_attempts = 0;
+                        w.next_retry_at = now;
+                    }
+                    // A Pending verification is unchanged: its job really is running (or
+                    // is staged for this pass, where refuse_launch_locked converts it if
+                    // the launch is refused) and resolve_probe_locked commits its result
+                    // as the re-arm.
                 }
                 nudge_locked();
             }
@@ -1993,18 +2079,32 @@ private:
         return std::min(d, cap);
     }
 
-    /// Admission refused (lane cap / launch failure): keep the obligation, retry
-    /// on the admission schedule. Never counts as a backend attempt. Under mu_.
-    void defer_admission_locked(RegWatch& w, DetachedLaunch status) {
-        if (status == DetachedLaunch::Rejected)
+    /// Count one refused launch: a VERIFICATION's refusal (either status) in
+    /// `verify_admission_rejected_` ONLY, an arm's, re-arm's or retry's in the lane-cap and
+    /// launch-failure counters as before, so those two count ordinary refusals and nothing
+    /// else. Atomic increments only.
+    void count_admission_refusal(bool verification, DetachedLaunch status) noexcept {
+        if (verification)
+            verify_admission_rejected_.fetch_add(1, std::memory_order_relaxed);
+        else if (status == DetachedLaunch::Rejected)
             probe_admission_rejected_.fetch_add(1, std::memory_order_relaxed);
         else
             probe_launch_failed_.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    /// Admission refused (lane cap / launch failure): keep the obligation, retry
+    /// on the admission schedule. Never counts as a backend attempt. A refused
+    /// VERIFICATION (`w.verify_probe`) is counted apart (count_admission_refusal) and backs
+    /// off on its own schedule (`verify_admission_attempts`), leaving `admission_attempts`
+    /// untouched. Under mu_.
+    void defer_admission_locked(RegWatch& w, DetachedLaunch status) {
+        count_admission_refusal(w.verify_probe, status);
         w.probe = ProbeState::Deferred;
         w.call.reset(); // nothing published (a launched call is never handed here)
-        ++w.admission_attempts;
-        w.next_retry_at = Clock::now() + doubled(admission_seed(), w.admission_attempts,
-                                                 kRegAdmissionBackoffCap);
+        unsigned& attempts = w.verify_probe ? w.verify_admission_attempts : w.admission_attempts;
+        ++attempts;
+        w.next_retry_at =
+            Clock::now() + doubled(admission_seed(), attempts, kRegAdmissionBackoffCap);
         // No coverage established on this path, in every calling context
         // (watch_incarnation's admission-refused branch, on_fire's job-throw
         // catch and re-arm-launch-refused branch, reconcile_probe_launches_
@@ -2213,6 +2313,7 @@ private:
         w.armed = true;
         w.backend_attempts = 0;
         w.admission_attempts = 0;
+        w.verify_admission_attempts = 0;
         w.grace_counted = false;
         w.last_verify_at = Clock::now(); // the commit just opened the path: counts as verified
         // The one positive coverage site: Target mode has live OS-level
@@ -2451,6 +2552,10 @@ private:
     /// new refusal below a working shelter, is still staged: it is a blind sample).
     void finish_verify_locked(RegWatch& w, DetachedResult<ProbeResult>& r, SweepWork& work,
                               StrikeGate gate, bool name_undecided, bool path_undecided) {
+        // This verification has launched and answered: the admission refusals it took before
+        // launching (verify_admission_attempts) end here, whichever way the strike gate below
+        // goes, so the next verification starts its backoff from the seed.
+        w.verify_admission_attempts = 0;
         // A watch whose commit recorded NO name has nothing to compare the held name with: the
         // primary compare is disabled and a readable held name takes the decided branch below
         // without a word. Say so here too (the commit-time warn is counter-only when the
@@ -3156,7 +3261,7 @@ private:
                                   /*confirm_commit=*/path_verify_interval().count() > 0 &&
                                       !w.verify_probe,
                                   /*is_verification=*/w.verify_probe},
-                         DetachedLaunch::LaunchFailed, std::nullopt});
+                         DetachedLaunch::LaunchFailed, std::nullopt, /*verify=*/w.verify_probe});
                     // The duplicate for the name compare, taken only AFTER the push_back
                     // above (its string copies are the only throw sites in this block): a
                     // throw before the duplicate exists leaves nothing to close, and
@@ -3220,7 +3325,10 @@ private:
     void run_off_lock(SweepWork& work) {
         const bool had_probe_launches = !work.probe_launches.empty();
         for (auto& pl : work.probe_launches) {
-            auto lr = probe_lane_.launch(std::move(*pl.job));
+            // A periodic path verification goes to its own lane (staged as data, `pl.verify`):
+            // a hung verification open pins one of kRegVerifyLaneCap slots, never one of the
+            // probe lane's.
+            auto lr = (pl.verify ? verify_lane_ : probe_lane_).launch(std::move(*pl.job));
             pl.job.reset();
             pl.status = lr.status;
             pl.call = std::move(lr.call);
@@ -3355,6 +3463,27 @@ private:
         return w.active && w.faulted_reported == a.faulted && w.faulted_now == a.faulted;
     }
 
+    /// A staged launch of a watch's Pending probe was refused or never made (the two refused
+    /// branches of reconcile_probe_launches_locked): the refusal is counted first, in either
+    /// case. If the probe is a VERIFICATION and `armed` is already clear, the notification
+    /// fired inside run_off_lock's window (after the sweeper published Pending, before this
+    /// reconcile), so the verification is now the watch's re-arm: it becomes an ordinary
+    /// re-arm and is retried at once (retry_rearm_now_locked: Deferred, next_retry_at = now,
+    /// grace restarted unless already counted) rather than waiting out a verification
+    /// backoff that only delays the re-arm of a watch that is already deaf. Otherwise the
+    /// ordinary deferral (defer_admission_locked, on the verification schedule for a
+    /// verification of a still-armed watch). Scalar and atomic writes only, noexcept. Under mu_.
+    void refuse_launch_locked(RegWatch& w, DetachedLaunch status) noexcept {
+        if (w.verify_probe && !w.armed) {
+            count_admission_refusal(/*verification=*/true, status);
+            w.verify_probe = false;
+            w.verify_admission_attempts = 0;
+            retry_rearm_now_locked(w);
+            return;
+        }
+        defer_admission_locked(w, status);
+    }
+
     /// Resolve every staged probe launch, under mu_. Shared by the normal-pass
     /// path (publish_locked, where run_off_lock() ran its launch loop to
     /// completion so every entry's `pl.job` is already reset) and the
@@ -3391,7 +3520,7 @@ private:
                 auto it = watches_.find(pl.key);
                 if (it != watches_.end() && it->second->probe == ProbeState::Pending &&
                     it->second->probe_gen == pl.gen && !it->second->call)
-                    defer_admission_locked(*it->second, DetachedLaunch::LaunchFailed);
+                    refuse_launch_locked(*it->second, DetachedLaunch::LaunchFailed);
                 // A verification job's duplicate of the held handle must not be closed
                 // here, under mu_: hand it to the pass's off-lock disposal (#7877 item 31,
                 // R1). old_keys is reserved to the pass cap and a visited watch stages at
@@ -3416,12 +3545,16 @@ private:
                 probe_launched_.fetch_add(1, std::memory_order_relaxed);
                 // A periodic path verification (staged by the sweeper with
                 // verify_probe set) actually left the building: the count a test uses to
-                // prove "opens per key". An ordinary retry probe shares this path.
-                if (w->verify_probe)
+                // prove "opens per key". Counted from what was staged (`pl.verify`, the lane
+                // it launched on), not from the live watch: a verification a fire converted
+                // into the re-arm while it was DEFERRED relaunches as an ordinary re-arm
+                // (on_fire clears verify_probe) and is not counted, while one converted
+                // after it launched (it is still a verification job) is.
+                if (pl.verify)
                     verify_launched_.fetch_add(1, std::memory_order_relaxed);
                 w->call = std::move(pl.call);
             } else {
-                defer_admission_locked(*w, pl.status);
+                refuse_launch_locked(*w, pl.status);
             }
         }
         work.probe_launches.clear();
@@ -3824,6 +3957,8 @@ private:
     std::shared_ptr<const std::function<void()>> sweep_hook_; ///< test seam (sre6-1 coverage)
     std::shared_ptr<const std::function<void()>> emit_bookkeeping_hook_; ///< test seam (PR #4225 review)
     SparkDetachedLane probe_lane_;
+    /// Periodic path verifications only. DECLARED BEFORE drain_lane_ (see the constructor).
+    SparkDetachedLane verify_lane_;
     SparkDetachedLane drain_lane_;
 
     /// BOOT-TIME (#4685): CreateThreadpool failed at start() - every watch() is
@@ -3858,6 +3993,7 @@ private:
     std::atomic<std::uint64_t> fault_failed_{0};     ///< a fault() submit threw (sweeper path)
     std::atomic<std::uint64_t> sweep_pass_failed_{0}; ///< sweeper passes that threw (sg-7/sre6-1)
     std::atomic<std::uint64_t> verify_launched_{0};  ///< verification probes actually launched
+    std::atomic<std::uint64_t> verify_admission_rejected_{0}; ///< verification launches refused (lane cap or launch failure)
     std::atomic<std::uint64_t> verify_lost_{0};      ///< path verifications that found the path lost
     std::atomic<std::uint64_t> verify_undecided_{0}; ///< path verifications that could not decide
     // #7877 item 31, R1 (test-only): name verdicts (moved, re-pointed, hive unloaded), a name
@@ -3944,6 +4080,14 @@ std::optional<std::wstring> registry_committed_name_for_test(const ISparkMechani
     return real->committed_name_for_test(spark_key);
 }
 
+std::optional<RegistryWatchAdmission>
+registry_watch_admission_for_test(const ISparkMechanism& mech, const std::string& spark_key) {
+    const auto* real = dynamic_cast<const WindowsRegistryMechanism*>(&mech);
+    if (!real)
+        return std::nullopt;
+    return real->watch_admission_for_test(spark_key);
+}
+
 } // namespace yuzu::agent
 
 #else // ── Non-Windows: registry-change spark is Windows-only ─────────────────
@@ -3971,6 +4115,11 @@ registry_debug_counters_for_test(const ISparkMechanism&) {
 
 std::optional<std::wstring> registry_committed_name_for_test(const ISparkMechanism&,
                                                              const std::string&) {
+    return std::nullopt;
+}
+
+std::optional<RegistryWatchAdmission>
+registry_watch_admission_for_test(const ISparkMechanism&, const std::string&) {
     return std::nullopt;
 }
 
