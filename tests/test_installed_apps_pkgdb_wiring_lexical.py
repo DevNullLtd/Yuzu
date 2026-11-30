@@ -40,6 +40,9 @@ ROOT = Path(__file__).resolve().parent.parent
 SRC = ROOT / "agents" / "plugins" / "installed_apps" / "src"
 PLUGIN_CPP = SRC / "installed_apps_plugin.cpp"
 SHELL_HPP = SRC / "installed_apps_pkgdb_read.hpp"
+# The readers moved to agent-core so a second plugin can share them; the old-tool-literal rule
+# (invariant 1) holds for them as much as for the plugin, so the gate reads this header too.
+READER_HPP = ROOT / "agents" / "core" / "include" / "yuzu" / "agent" / "pkgdb_read.hpp"
 TAG = "test_installed_apps_pkgdb_wiring_lexical"
 HINT = (
     " (this gate pins that the installed_apps Linux actions read the dpkg and rpm databases"
@@ -99,14 +102,16 @@ HEAD_INIT = r"yuzu::Result<void>\s+init\(\s*yuzu::PluginContext&[^)]*\)\s*overri
 HEAD_SHUTDOWN = r"void\s+shutdown\(\s*yuzu::PluginContext&[^)]*\)\s*noexcept\s*override\s*\{"
 
 
-def problems(plugin_src, shell_src):
+def problems(plugin_src, shell_src, reader_src):
     """One message per violated invariant, in invariant order; [] when clean."""
     plugin = code_of(plugin_src)
     shell = code_of(shell_src)
+    reader = code_of(reader_src)
     out = []
 
-    # 1. No literal names the old executables, in the plugin or in the shell header.
-    for name, code in (("installed_apps_plugin.cpp", plugin), ("installed_apps_pkgdb_read.hpp", shell)):
+    # 1. No literal names the old executables, in the plugin, the shell header or the moved readers.
+    for name, code in (("installed_apps_plugin.cpp", plugin), ("installed_apps_pkgdb_read.hpp", shell),
+                       ("pkgdb_read.hpp", reader)):
         for lit in literals(code):
             if OLD_TOOL.search(lit):
                 out.append(f'{name}: the string literal "{lit}" names a dpkg-query or rpm executable')
@@ -214,8 +219,12 @@ MUTATIONS = [
     ("plugin", r'(probe_tool_path\(\{)("/usr/bin/pacman")', r'\g<1>"/usr/bin/yum", \g<2>', 0,
      ["other than pacman or apk"]),
     # 5. an rpm executable literal in the shell header
-    ("shell", r"(constexpr std::string_view kSource = \"dpkg_status\";)",
+    ("shell", r"(using namespace yuzu::agent::pkgdb;)",
      r'\g<1> constexpr const char* kOld = "/usr/bin/rpm";', 0, ["installed_apps_pkgdb_read.hpp", "/usr/bin/rpm"]),
+    # 6. a dpkg-query executable literal in the moved readers (agents/core, pkgdb_read.hpp)
+    ("reader", r"(constexpr std::string_view kSource = \"dpkg_status\";)",
+     r'\g<1> constexpr const char* kOld = "/usr/bin/dpkg-query";', 0,
+     ["pkgdb_read.hpp", "/usr/bin/dpkg-query"]),
     # 7. the guard removed from the wrapper
     ("plugin", r"    PkgDbCallGuard guard; // counts the wait", "    // counts the wait", 0,
      ["exactly one PkgDbCallGuard"]),
@@ -256,9 +265,10 @@ class InstalledAppsPkgdbWiringLexical(unittest.TestCase):
     def setUp(self):
         self.plugin = PLUGIN_CPP.read_text(encoding="utf-8")
         self.shell = SHELL_HPP.read_text(encoding="utf-8")
+        self.reader = READER_HPP.read_text(encoding="utf-8")
 
     def test_source_is_clean(self):
-        p = problems(self.plugin, self.shell)
+        p = problems(self.plugin, self.shell, self.reader)
         for m in p:
             print(f"\n::error::{TAG}: {m}{HINT}", file=sys.stderr)
         self.assertEqual(p, [])
@@ -266,11 +276,11 @@ class InstalledAppsPkgdbWiringLexical(unittest.TestCase):
     def test_mutations_are_caught(self):
         for i, (target, pat, repl, flags, expected) in enumerate(MUTATIONS, 1):
             with self.subTest(mutation=i, pattern=pat):
-                src = self.plugin if target == "plugin" else self.shell
-                mutated, n = re.subn(pat, repl, src, count=1, flags=flags)
+                srcs = {"plugin": self.plugin, "shell": self.shell, "reader": self.reader}
+                mutated, n = re.subn(pat, repl, srcs[target], count=1, flags=flags)
                 self.assertEqual(n, 1, "mutation changed nothing (stale pattern)")
-                p = (problems(mutated, self.shell) if target == "plugin"
-                     else problems(self.plugin, mutated))
+                srcs[target] = mutated
+                p = problems(srcs["plugin"], srcs["shell"], srcs["reader"])
                 self.assertTrue(p, "mutation was NOT detected by the gate")
                 for want in expected:
                     self.assertTrue(any(want in m for m in p),
