@@ -22,6 +22,7 @@
 #include <helper_budget.hpp>
 #include <ioc_examined.hpp>
 #include <windows_updates_parsers.hpp>
+#include <optional>
 #include <stdexcept>
 #ifndef _WIN32
 #include <image_hash_cache.hpp>
@@ -33,6 +34,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -309,6 +311,46 @@ TEST_CASE("local_path: a path on or under a network mount is refused; siblings a
     CHECK(lp::posix_refusal("", mounts) == lp::Refusal::none);
 }
 #endif
+
+TEST_CASE("local_path: posix_spelling is the absolute spelling for a name test, with `..` kept or folded",
+          "[shared][local_path]") {
+    // Absolute: `//` and `.` collapse; `..` stays as written, or folds away textually.
+    CHECK(lp::posix_spelling("/proc//77/./cwd/", "/w", false) == "/proc/77/cwd");
+    CHECK(lp::posix_spelling("//proc/77/cwd", "/w", false) == "/proc/77/cwd");
+    CHECK(lp::posix_spelling("/proc/77/cwd/../x", "/w", false) == "/proc/77/cwd/../x");
+    CHECK(lp::posix_spelling("/proc/77/cwd/../x", "/w", true) == "/proc/77/x");
+    CHECK(lp::posix_spelling("/tmp/../proc/77/cwd", "/w", true) == "/proc/77/cwd");
+    // `..` never climbs above the root.
+    CHECK(lp::posix_spelling("/../../etc", "/w", true) == "/etc");
+    CHECK(lp::posix_spelling("/", "/w", true) == "/");
+    // Relative: joined to the working directory; none usable means no spelling.
+    CHECK(lp::posix_spelling("a/../b", "/w", false) == "/w/a/../b");
+    CHECK(lp::posix_spelling("../b", "/w/x", true) == "/w/b");
+    CHECK(lp::posix_spelling("x", "", true).empty());
+    CHECK(lp::posix_spelling("x", "rel", true).empty());
+    CHECK(lp::posix_spelling("/x", "", true) == "/x");
+}
+
+TEST_CASE("local_path: posix_spelling_matches judges the kept and the folded spelling, and says when it cannot",
+          "[shared][local_path]") {
+    const auto names_cwd = [](std::string_view s) { return s.starts_with("/proc/77/cwd"); };
+    constexpr auto hit = std::optional<bool>{true};
+    constexpr auto miss = std::optional<bool>{false};
+    // Only the `..`-kept spelling names it: the folded one is /proc/77/x.
+    CHECK(lp::posix_spelling_matches("/proc/77/cwd/../x", "/w", names_cwd) == hit);
+    // Only the `..`-folded spelling names it: the kept one starts /tmp.
+    CHECK(lp::posix_spelling_matches("/tmp/../proc/77/cwd", "/w", names_cwd) == hit);
+    // A relative path is read against the working directory.
+    CHECK(lp::posix_spelling_matches("cwd", "/proc/77", names_cwd) == hit);
+    // Neither spelling names it.
+    CHECK(lp::posix_spelling_matches("/etc/passwd", "/w", names_cwd) == miss);
+    CHECK(lp::posix_spelling_matches("/proc/78/exe", "/w", names_cwd) == miss);
+    // No spelling can be made: the answer is "no value" even for a test that matches everything.
+    const auto anything = [](std::string_view) { return true; };
+    CHECK_FALSE(lp::posix_spelling_matches("x", "", anything).has_value());
+    CHECK_FALSE(lp::posix_spelling_matches("x", "rel", anything).has_value());
+    CHECK(lp::posix_spelling_matches("/x", "", anything) == hit);
+}
 
 TEST_CASE("local_path: a network root filesystem refuses everything", "[shared][local_path]") {
     CHECK(lp::posix_under_mount("/anything/at/all", {"/"}));
@@ -1301,6 +1343,46 @@ TEST_CASE("ioc plugin: a complete run says so, and a /proc file is never hashed"
     CHECK(r2.rc == 0);
     CHECK(contains(r2.captured, "coverage|/proc/kmsg|not_examined|pseudo_filesystem"));
     CHECK(contains(r2.captured, "coverage|*|partial|0 of 1 file path(s) examined"));
+}
+
+// A kernel link under /proc answers as its target once the judge has resolved it, so the resolved-path
+// test never sees it. The plugin judges the caller's spelling first, and a symlink elsewhere to the link
+// is refused by the openat2 probe (Linux 5.6, not refused by seccomp). The target is the test's own
+// process (its link is always readable, and ioc refuses a link whatever pid it names): no process is
+// started. Where there is no procfs the cases below still pin the spelling.
+TEST_CASE("ioc plugin: a /proc link is never examined, spelled or reached through a symlink",
+          "[shared][local_path][ioc]") {
+    auto plugin = load_or_fail("ioc");
+    yuzu::test::TempDir tmp{"yuzu_test_iocproc_"};
+    REQUIRE(fs::create_directory(tmp.path));
+    const std::string pid = std::to_string(::getpid());
+    const std::string literal = "/proc/" + pid + "/cwd";
+    const std::string dotted = "/tmp/../proc/" + pid + "/root";
+    const auto via = tmp.path / "via";
+    std::error_code lec;
+    fs::create_symlink(literal, via, lec);
+    REQUIRE_FALSE(lec);
+    const std::string want = yuzu::shared::sha256_hex("hello world");
+    yuzu::agent::LocalDispatcher dispatcher;
+    for (const std::string& p : {literal, dotted, via.string()}) {
+        INFO(p);
+        if (p == via.string()) {
+            // The symlink route needs openat2 (Linux 5.6, not refused by seccomp). The spelled rows
+            // above have run. Skip only when the probe answers false with ENOSYS or EPERM on the very
+            // link the symlink points at, so a probe that breaks any other way still fails this row.
+            errno = 0;
+            const bool crosses = lp::crosses_procfs_magic_link(literal);
+            const int probe_errno = errno;
+            if (!crosses && (probe_errno == ENOSYS || probe_errno == EPERM))
+                SKIP("openat2 is unavailable on this host (ENOSYS or EPERM): the symlink route has no probe");
+        }
+        std::vector<YuzuParam> params{{"file_hashes", want.c_str()}, {"file_paths", p.c_str()}};
+        const auto r = dispatcher.run(plugin.descriptor, "check", params);
+        CHECK(r.rc == 0);
+        CHECK(contains(r.captured, "coverage|" + p + "|not_examined|pseudo_filesystem"));
+        CHECK(contains(r.captured, "coverage|*|partial|0 of 1 file path(s) examined"));
+        CHECK_FALSE(contains(r.captured, "file|" + p + "|true"));
+    }
 }
 
 TEST_CASE("ioc plugin: an absent file is a definitive answer and does not make a clean run partial",

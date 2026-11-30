@@ -62,8 +62,9 @@ wiring around them, per OS class below:
 
   BrokerUnits        the shipped socket, template service and snapshot script are exactly the
                      reviewed directive sets, agree with the plugin's socket path and with what the
-                     deb and rpm packaging install, the script reads nothing, and the agent unit's
-                     NoNewPrivileges and single capability are untouched. The service unit
+                     deb and rpm packaging install, the script reads nothing, and the agent unit
+                     keeps NoNewPrivileges, exactly its two capabilities and its system call
+                     block (ADR-3009). The service unit
                      deliberately has no NoNewPrivileges (with SELinux enforcing, the exec of nft
                      under it was a denied nnp_transition and nft ran in the script's domain), and
                      the gate says so by name.
@@ -1240,14 +1241,19 @@ def broker_problems(sources):
                       ("a file write", r"(?<![<>&0-9])>{1,2}\s*[^&\s/][^\s]*|>\s*/(?!dev/null)")):
         if re.search(pat, code):
             out.append(f"yuzu-fw-snapshot.sh has {what}: for the tables the kernel lists, the legacy save reads load no module, take no lock and write no file")
-    # the agent unit is untouched where it matters
+    # the agent unit keeps what it is reviewed with: the two capabilities and the system call block are one grant
     agent = sources["agent"]
     agent_code = "\n".join(code_lines(agent))
     caps = [l for l in agent_code.splitlines() if re.match(r"\s*(Ambient|Capability|Secure)\w*=", l)
             or re.match(r"\s*(AmbientCapabilities|CapabilityBoundingSet)=", l)]
-    if sorted(caps) != ["AmbientCapabilities=CAP_DAC_READ_SEARCH", "CapabilityBoundingSet=CAP_DAC_READ_SEARCH"]:
+    if sorted(caps) != ["AmbientCapabilities=CAP_DAC_READ_SEARCH CAP_SYS_PTRACE",
+                        "CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_SYS_PTRACE"]:
         out.append(f"the agent unit's capability lines are {caps}: exactly AmbientCapabilities and "
-                   "CapabilityBoundingSet=CAP_DAC_READ_SEARCH are allowed")
+                   "CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_SYS_PTRACE are allowed (ADR-3009)")
+    calls = [l for l in agent_code.splitlines() if re.match(r"\s*SystemCall\w*=", l)]
+    if calls != ["SystemCallFilter=~ptrace process_vm_writev pidfd_getfd", "SystemCallErrorNumber=EPERM"]:
+        out.append(f"the agent unit's SystemCall lines are {calls}: exactly SystemCallFilter=~ptrace "
+                   "process_vm_writev pidfd_getfd then SystemCallErrorNumber=EPERM are allowed (ADR-3009)")
     if not re.search(r"^NoNewPrivileges=true$", agent_code, re.M):
         out.append("the agent unit no longer has NoNewPrivileges=true")
     unit = parse_unit(agent).get("Unit", {})
@@ -1316,10 +1322,18 @@ BROKER_MUTATIONS = [
     (_set("script", "host_snapshot\n", "echo x > /run/xtables.lock\nhost_snapshot\n"), "a lock file"),
     (_set("script", "host_snapshot\n", "echo x > /tmp/out\nhost_snapshot\n"), "a file write"),
     (_set("service", "ReadOnlyPaths=/run", "ReadWritePaths=-/run/xtables.lock"), "ReadOnlyPaths"),
-    (_set("agent", "CapabilityBoundingSet=CAP_DAC_READ_SEARCH", "CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_NET_ADMIN"),
-     "capability lines"),
-    (_set("agent", "AmbientCapabilities=CAP_DAC_READ_SEARCH", "AmbientCapabilities=CAP_DAC_READ_SEARCH CAP_NET_ADMIN"),
-     "capability lines"),
+    (_set("agent", "\nCapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_SYS_PTRACE",
+          "\nCapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_SYS_PTRACE CAP_NET_ADMIN"), "capability lines"),
+    (_set("agent", "\nAmbientCapabilities=CAP_DAC_READ_SEARCH CAP_SYS_PTRACE",
+          "\nAmbientCapabilities=CAP_DAC_READ_SEARCH CAP_SYS_PTRACE CAP_NET_ADMIN"), "capability lines"),
+    (_set("agent", "\nCapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_SYS_PTRACE",
+          "\nCapabilityBoundingSet=CAP_DAC_READ_SEARCH"), "capability lines"),
+    (_set("agent", "\nAmbientCapabilities=CAP_DAC_READ_SEARCH CAP_SYS_PTRACE",
+          "\nAmbientCapabilities=CAP_DAC_READ_SEARCH"), "capability lines"),
+    (_set("agent", "\nSystemCallFilter=~ptrace process_vm_writev pidfd_getfd\n", "\n"), "SystemCall lines"),
+    (_set("agent", "\nSystemCallFilter=~ptrace process_vm_writev pidfd_getfd\n",
+          "\nSystemCallFilter=~ptrace process_vm_writev\n"), "SystemCall lines"),
+    (_set("agent", "\nSystemCallErrorNumber=EPERM\n", "\nSystemCallErrorNumber=ENOSYS\n"), "SystemCall lines"),
     (_set("agent", "NoNewPrivileges=true", "NoNewPrivileges=false"), "NoNewPrivileges"),
     (_set("agent", "Wants=yuzu-fw-snapshot.socket\n", ""), "Wants="),
     (_set("agent", "After=yuzu-fw-snapshot.socket\n", ""), "After="),
@@ -1361,8 +1375,12 @@ class BrokerUnits(unittest.TestCase):
 
     # What `systemd-analyze verify` prints about a directive systemd does not know or cannot parse. The bare
     # `Invalid` is safe to keep because findings() looks only at the lines that name the unit under test.
+    # `is not known` is systemd 259's line for a system call name its libseccomp does not know
+    # (`<unit file>:99: System call <name> is not known, ignoring.`): the unit still starts without that name,
+    # so a host that drops one of the three blocked calls fails here by the unit's name. Other systemd
+    # versions' wording was not measured.
     VERIFY_BAD = re.compile(r"Unknown (?:key|section|lvalue)|Failed to parse|Invalid argument|Unknown assignment|"
-                            r"Invalid|unsupported|not a valid")
+                            r"Invalid|unsupported|not a valid|is not known")
 
     @classmethod
     def findings(cls, output, path):
@@ -1380,10 +1398,13 @@ class BrokerUnits(unittest.TestCase):
             f"{path}:12: Unknown key name 'Bogus' in section 'Service', ignoring.",
             f"{path.name}: Failed to parse the thing",
             "other.socket: Invalid argument",
+            f"{path}:99: System call pr131a_no_such_call is not known, ignoring.",
+            "/usr/lib/systemd/system/other.service:3: System call other_call is not known, ignoring.",
         ])
         self.assertEqual(self.findings(output, path),
                          [f"{path}:12: Unknown key name 'Bogus' in section 'Service', ignoring.",
-                          f"{path.name}: Failed to parse the thing"])
+                          f"{path.name}: Failed to parse the thing",
+                          f"{path}:99: System call pr131a_no_such_call is not known, ignoring."])
         self.assertEqual(self.findings("other.service:1: Invalid\n", path), [])
 
     @unittest.skipUnless(shutil.which("systemd-analyze"), "systemd-analyze is not installed")
