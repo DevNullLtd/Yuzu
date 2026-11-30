@@ -3,6 +3,7 @@
 
 #include "content_etag.hpp" // content_etag: strong ETag of the OpenAPI document forms
 #include "dispatch_target_shape.hpp" // kBroadcastScope (#2500)
+#include "access_review_grant_owner.hpp" // kPopulationBusyMessage (the budget refusal)
 #include "access_review_model.hpp" // Periodic Access Reviews (SOC 2 CC6.2) — pure read-model
 #include "query_int_parse.hpp" // strict_stoi/strict_stoll (#4644)
 #include "access_review_store.hpp" // Periodic Access Reviews — campaign persistence
@@ -1230,11 +1231,11 @@ const std::string& openapi_spec() {
       "MgmtGroupUpdatedResponse": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"type": "object", "required": ["updated"], "properties": {"updated": {"type": "boolean"}}}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}},
       "MgmtGroupDeletedResponse": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"type": "object", "required": ["deleted"], "properties": {"deleted": {"type": "boolean"}}}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}},
       "MgmtGroupMemberAddedResponse": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"type": "object", "required": ["added"], "properties": {"added": {"type": "boolean"}}}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}},
-      "MgmtGroupMemberRemovedResponse": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"type": "object", "required": ["removed"], "properties": {"removed": {"type": "boolean", "description": "Always true; removing an agent that is not a member is not an error."}}}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}},
+      "MgmtGroupMemberRemovedResponse": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"type": "object", "required": ["removed"], "properties": {"removed": {"type": "boolean", "description": "True when a static member row was removed, false when none matched (an absent member or group, or a dynamic member, which this call never removes); either is a 200, not an error."}}}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}},
       "MgmtGroupRoleAssignment": {"type": "object", "required": ["group_id", "principal_type", "principal_id", "role_name"], "properties": {"group_id": {"type": "string"}, "principal_type": {"type": "string", "description": "user, group or engine."}, "principal_id": {"type": "string"}, "role_name": {"type": "string"}}},
       "MgmtGroupRoleListResponse": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"type": "array", "items": {"$ref": "#/components/schemas/MgmtGroupRoleAssignment"}}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}},
       "MgmtGroupRoleAssignedResponse": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"type": "object", "required": ["assigned"], "properties": {"assigned": {"type": "boolean"}}}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}},
-      "MgmtGroupRoleUnassignedResponse": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"type": "object", "required": ["unassigned"], "properties": {"unassigned": {"type": "boolean", "description": "Always true; unassigning a role that is not held is not an error."}}}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}},
+      "MgmtGroupRoleUnassignedResponse": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"type": "object", "required": ["unassigned", "removed"], "properties": {"unassigned": {"type": "boolean", "description": "Always true; unassigning a role that is not held is not an error."}, "removed": {"type": "boolean", "description": "True when a grant row was removed, false when none matched (the call changed nothing)."}}}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}},
 )json"
         R"json(
       "MgmtGroupAgentCountPreviewResponse": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"type": "object", "required": ["agent_count", "unindexed_filter_keys"], "properties": {"agent_count": {"type": "integer", "description": "Visible agents matching the filters; 0 when no filter is supplied."}, "unindexed_filter_keys": {"type": "array", "items": {"type": "string"}, "description": "Mangled column keys of filters whose value exceeds the ingest bound, so the count can be 0 or an undercount; empty when none."}}}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}},
@@ -1297,13 +1298,13 @@ const std::string& openapi_spec() {
       "RbacRole": {"type": "object", "properties": {"name": {"type": "string"}, "description": {"type": "string"}, "is_system": {"type": "boolean"}, "created_at": {"type": "integer", "format": "int64"}}, "required": ["name", "description", "is_system", "created_at"]},
       "RbacPermission": {"type": "object", "properties": {"securable_type": {"type": "string"}, "operation": {"type": "string"}, "effect": {"type": "string", "enum": ["allow", "deny"]}}, "required": ["securable_type", "operation", "effect"]},
       "RbacRoleAssignment": {"type": "object", "properties": {"principal_type": {"type": "string", "description": "user, group or engine, as recorded on the grant row."}, "principal_id": {"type": "string"}, "role_name": {"type": "string"}}, "required": ["principal_type", "principal_id", "role_name"]},
-      "AccessReviewExportRow": {"type": "object", "properties": {"principal_type": {"type": "string", "description": "user, group or engine."}, "principal_id": {"type": "string"}, "display_name": {"type": "string", "description": "Equals principal_id for an orphaned grant."}, "owner_or_email": {"type": "string", "description": "Empty when not resolvable."}, "roles": {"type": "array", "items": {"type": "string"}, "description": "Direct role grants only."}, "effective_permission_count": {"type": "integer"}, "last_activity_ms": {"type": "integer", "format": "int64", "description": "Epoch ms; 0 when unknown or not applicable."}, "last_activity_kind": {"type": "string", "enum": ["last_used", "n/a"]}, "classification": {"type": "string", "description": "Engine principals: internal or external; otherwise empty."}, "lifecycle_state": {"type": "string", "description": "active, disabled, revoked, unknown, or empty for a group."}, "source": {"type": "string", "description": "local, scim, idp, engine or orphan."}}, "required": ["principal_type", "principal_id", "display_name", "owner_or_email", "roles", "effective_permission_count", "last_activity_ms", "last_activity_kind", "classification", "lifecycle_state", "source"]},
-      "AccessReviewCampaign": {"type": "object", "properties": {"campaign_id": {"type": "string"}, "title": {"type": "string"}, "status": {"type": "string", "enum": ["open", "closed"]}, "created_by": {"type": "string"}, "created_at_ms": {"type": "integer", "format": "int64", "description": "Database clock (epoch ms) at the start of the transaction that opened the campaign."}, "closed_by": {"type": "string", "description": "Empty while open."}, "closed_at_ms": {"type": "integer", "format": "int64", "description": "0 while open. Database clock (epoch ms) at the start of the transaction that closed the campaign. A decision that overlapped the close can carry a later decided_at_ms; order decisions by seq, not by these stamps."}, "rbac_enforcement": {"type": "string", "enum": ["enabled", "disabled", "degraded", ""], "description": "RBAC state frozen at open; empty for a campaign opened before this field existed."}}, "required": ["campaign_id", "title", "status", "created_by", "created_at_ms", "closed_by", "closed_at_ms", "rbac_enforcement"]},
-      "AccessReviewGrantSnapshot": {"type": "object", "properties": {"display_name": {"type": "string"}, "owner_or_email": {"type": "string"}, "scope_group_name": {"type": "string", "description": "The management group's name when the campaign opened; empty for a fleet-wide grant, or when the name was unavailable. Absent from a snapshot frozen before this key existed, which reads as empty. The scope itself is the attestation's scope field, never this key."}, "effective_permission_count": {"type": "integer"}, "last_activity_ms": {"type": "integer", "format": "int64"}, "last_activity_kind": {"type": "string", "enum": ["last_used", "n/a"]}, "classification": {"type": "string"}, "lifecycle_state": {"type": "string"}, "source": {"type": "string"}}},
+      "AccessReviewExportRow": {"type": "object", "properties": {"principal_type": {"type": "string", "description": "user, group or engine."}, "principal_id": {"type": "string"}, "scope": {"type": "string", "enum": ["fleet", "management_group"], "description": "fleet for a role granted fleet-wide, management_group for a role granted on a management group. One row per principal per scope."}, "scope_group_id": {"type": "string", "description": "The management group's id; empty for a fleet-wide row."}, "scope_group_name": {"type": "string", "description": "The group's name; empty for a fleet-wide row, or when the name is unavailable."}, "display_name": {"type": "string", "description": "Equals principal_id for an orphaned grant."}, "owner_or_email": {"type": "string", "description": "Empty when not resolvable."}, "roles": {"type": "array", "items": {"type": "string"}, "description": "Direct role grants only."}, "effective_permission_count": {"type": "integer"}, "last_activity_ms": {"type": "integer", "format": "int64", "description": "Epoch ms; 0 when unknown or not applicable."}, "last_activity_kind": {"type": "string", "enum": ["last_used", "n/a"]}, "classification": {"type": "string", "description": "Engine principals: internal or external; otherwise empty."}, "lifecycle_state": {"type": "string", "description": "active, disabled, revoked, unknown, or empty for a group."}, "source": {"type": "string", "description": "local, scim, idp, engine or orphan."}}, "required": ["principal_type", "principal_id", "scope", "scope_group_id", "scope_group_name", "display_name", "owner_or_email", "roles", "effective_permission_count", "last_activity_ms", "last_activity_kind", "classification", "lifecycle_state", "source"]},
+      "AccessReviewCampaign": {"type": "object", "properties": {"campaign_id": {"type": "string"}, "title": {"type": "string"}, "status": {"type": "string", "enum": ["open", "closed"]}, "created_by": {"type": "string"}, "created_at_ms": {"type": "integer", "format": "int64", "description": "Database clock (epoch ms) at the start of the transaction that opened the campaign."}, "closed_by": {"type": "string", "description": "Empty while open."}, "closed_at_ms": {"type": "integer", "format": "int64", "description": "0 while open. Database clock (epoch ms) at the start of the transaction that closed the campaign. A decision that overlapped the close can carry a later decided_at_ms; order decisions by seq, not by these stamps."}, "rbac_enforcement": {"type": "string", "enum": ["enabled", "disabled", "degraded"], "description": "RBAC state frozen at open."}}, "required": ["campaign_id", "title", "status", "created_by", "created_at_ms", "closed_by", "closed_at_ms", "rbac_enforcement"]},
+      "AccessReviewGrantSnapshot": {"type": "object", "properties": {"display_name": {"type": "string"}, "owner_or_email": {"type": "string"}, "scope_group_name": {"type": "string", "description": "The management group's name when the campaign opened; empty for a fleet-wide grant, or when the name was unavailable. The scope itself is the attestation's scope field, never this key."}, "effective_permission_count": {"type": "integer"}, "last_activity_ms": {"type": "integer", "format": "int64"}, "last_activity_kind": {"type": "string", "enum": ["last_used", "n/a"]}, "classification": {"type": "string"}, "lifecycle_state": {"type": "string"}, "source": {"type": "string"}}},
 )json"
         R"json(
       "AccessReviewAttestation": {"type": "object", "properties": {"principal_type": {"type": "string"}, "principal_id": {"type": "string"}, "role_name": {"type": "string"}, "scope": {"type": "string", "enum": ["fleet", "management_group"], "description": "Where the grant is held. Part of the grant's identity: send it back with scope_group_id when recording a decision."}, "scope_group_id": {"type": "string", "description": "The management group's id; empty for a fleet-wide grant."}, "scope_group_name": {"type": "string", "description": "The group's name when the campaign opened; empty for a fleet-wide grant or when unavailable."}, "decision": {"type": "string", "enum": ["pending", "attested", "flagged_revoke"]}, "reviewer": {"type": "string", "description": "Empty until decided."}, "decided_at_ms": {"type": "integer", "format": "int64", "description": "0 until decided."}, "justification": {"type": "string", "description": "Empty until decided."}, "grant_snapshot": {"allOf": [{"$ref": "#/components/schemas/AccessReviewGrantSnapshot"}], "nullable": true, "description": "Grant state frozen at campaign open; null when none was stored."}, "decision_seq": {"type": "integer", "format": "int32", "description": "Decisions recorded for this grant; 0 exactly while it is pending. Compare it before retrying a decision whose answer was lost."}, "history": {"type": "array", "items": {"$ref": "#/components/schemas/AccessReviewAttestationHistoryEntry"}, "description": "The latest decisions recorded for this grant (at most 100; decision_seq counts all of them), oldest first; empty while it is pending."}}, "required": ["principal_type", "principal_id", "role_name", "scope", "scope_group_id", "scope_group_name", "decision", "reviewer", "decided_at_ms", "justification", "grant_snapshot", "decision_seq", "history"]},
-      "AccessReviewAttestationHistoryEntry": {"type": "object", "properties": {"seq": {"type": "integer", "format": "int32", "description": "1 for the first decision on the grant, then 2, 3 and so on. Order is by seq, never by time."}, "decision": {"type": "string", "enum": ["attested", "flagged_revoke"]}, "previous_decision": {"type": "string", "enum": ["", "pending", "attested", "flagged_revoke"], "description": "The decision this one replaced. Empty means not recorded: the decision predates the history table."}, "reviewer": {"type": "string"}, "justification": {"type": "string", "description": "Full text for the grant's latest entry. For an earlier entry, at most its first 64 characters; the full text stays in the database."}, "justification_truncated": {"type": "boolean", "description": "True when this earlier entry's stored justification was longer than 64 characters and was cut. Always false for the latest entry."}, "decided_at_ms": {"type": "integer", "format": "int64", "description": "Database clock (epoch ms) at the start of the transaction that recorded the decision. Order within a grant is by seq, never by time. A decision that overlapped a close can carry a stamp later than the campaign's closed_at_ms; that is not a post-close decision."}}, "required": ["seq", "decision", "previous_decision", "reviewer", "justification", "justification_truncated", "decided_at_ms"]},
+      "AccessReviewAttestationHistoryEntry": {"type": "object", "properties": {"seq": {"type": "integer", "format": "int32", "description": "1 for the first decision on the grant, then 2, 3 and so on. Order is by seq, never by time."}, "decision": {"type": "string", "enum": ["attested", "flagged_revoke"]}, "previous_decision": {"type": "string", "enum": ["pending", "attested", "flagged_revoke"], "description": "The decision this one replaced; pending for a grant's first decision."}, "reviewer": {"type": "string"}, "justification": {"type": "string", "description": "Full text for the grant's latest entry. For an earlier entry, at most its first 64 characters; the full text stays in the database."}, "justification_truncated": {"type": "boolean", "description": "True when this earlier entry's stored justification was longer than 64 characters and was cut. Always false for the latest entry."}, "decided_at_ms": {"type": "integer", "format": "int64", "description": "Database clock (epoch ms) at the start of the transaction that recorded the decision. Order within a grant is by seq, never by time. A decision that overlapped a close can carry a stamp later than the campaign's closed_at_ms; that is not a post-close decision."}}, "required": ["seq", "decision", "previous_decision", "reviewer", "justification", "justification_truncated", "decided_at_ms"]},
       "AccessReviewCampaignDetail": {"type": "object", "properties": {"campaign": {"$ref": "#/components/schemas/AccessReviewCampaign"}, "attestations": {"type": "array", "items": {"$ref": "#/components/schemas/AccessReviewAttestation"}}, "pending_count": {"type": "integer", "description": "Attestations still in the pending state."}}, "required": ["campaign", "attestations", "pending_count"]},
       "BundleDispatchAccepted": {"type": "object", "properties": {"data": {"type": "object", "properties": {"bundle_id": {"type": "string", "description": "Id to poll at GET /bundles/{id}; also the dispatch correlation id."}, "agent_id": {"type": "string", "description": "The single target device."}, "expected": {"type": "integer", "description": "Number of steps dispatched, one per request step."}}, "required": ["bundle_id", "agent_id", "expected"]}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}, "required": ["data", "meta"]},
       "BundleCollation": {"type": "object", "properties": {"data": {"type": "object", "properties": {"complete": {"type": "boolean", "description": "True once no step is still pending. Terminal, not success."}, "received": {"type": "integer", "description": "Steps that have a response of any status."}, "succeeded": {"type": "integer", "description": "Steps whose response status is SUCCESS (1)."}, "expected": {"type": "integer", "description": "Total steps in the bundle."}, "steps": {"type": "array", "items": {"type": "object", "properties": {"plugin": {"type": "string"}, "action": {"type": "string"}, "state": {"type": "string", "enum": ["pending", "responded", "dispatch_failed"]}, "status": {"type": "integer", "description": "CommandResponse status enum: 0 RUNNING, 1 SUCCESS, 2 FAILURE, 3 TIMEOUT, 4 REJECTED. Meaningful only when state is responded; 0 otherwise."}, "output": {"type": "string", "description": "Raw plugin output; invalid UTF-8 bytes are replaced with U+FFFD."}}, "required": ["plugin", "action", "state", "status", "output"]}}}, "required": ["complete", "received", "succeeded", "expected", "steps"]}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}, "required": ["data", "meta"]},
@@ -1563,11 +1564,11 @@ const std::string& openapi_spec() {
         // Group guides (2 of 30). Own segment (MSVC C2026 16,380-byte cap).
         R"json(
     {"name": "Access Reviews", "description": "Export who holds which role, then open, attest and close review campaigns that freeze that grant list as access review audit evidence.", "x-yuzu-guide": {
-      "overview": ["An access review checks that every role grant in the fleet is still appropriate. The export shows the grants as they are right now and saves nothing. A campaign freezes that list so reviewers can attest to each grant or flag it for revocation, and the result is kept as evidence.", "The grant list covers user, group and engine principals. There is one row per principal that holds at least one grant, and each row shows direct role grants only. A user's group-derived access shows on the group's row. A grant whose principal is missing from every roster, such as a deleted user, still appears as an orphan row.", "Reads and decisions are fleet-wide. They are not narrowed by management group, because a reviewer needs to see the complete grant population every time."],
-      "how_it_works": [{"title": "Export", "text": "The export reads the current grant population and saves nothing. It is stamped with whether RBAC enforcement is enabled, disabled or degraded at that moment."}, {"title": "Open", "text": "Opening a campaign freezes one row per principal and role pair, each marked pending and carrying the scope its grant is held at (scope, scope_group_id and scope_group_name; every grant is fleet-wide in this build). Grants created afterwards are out of scope, and grants revoked afterwards stay reviewable."}, {"title": "Attest", "text": "A reviewer records attested or flagged_revoke against one frozen grant, named by principal_type, principal_id, role_name and scope (copy scope and scope_group_id from the campaign row; scope is always required), with an optional justification. The reviewer must differ from the subject of the grant: a user grant that names the reviewer, an engine principal the reviewer owns now or owned when the campaign opened, and a group the reviewer belongs to are refused. A later decision for the same grant becomes the current one and the earlier decision is kept in the history. A grant never returns to pending."}, {"title": "Close", "text": "Closing a campaign stamps who closed it and when. Rows still pending stay pending, so an incomplete review is visible in the evidence. A closed campaign accepts no more decisions."}],
-      "tables": [{"title": "What each grant row shows", "caption": "These fields appear on every export row and are captured into the frozen snapshot when a campaign opens.", "columns": ["Field", "Meaning"], "rows": [["principal_type", "user, group or engine."], ["roles", "Direct role grants only."], ["effective_permission_count", "Distinct allow permissions that those direct roles grant."], ["source", "local, scim, idp, engine or orphan. Orphan means the grant has no matching roster row."], ["lifecycle_state", "User rows show active or disabled. Engine rows show active or revoked. Orphan rows show unknown. Group rows are empty."], ["classification", "Engine rows show internal or external. Other rows are empty."], ["last_activity_kind", "last_used or n/a, with last_activity_ms as the time (0 when unknown)."]]}, {"title": "Decision values on a frozen grant", "columns": ["Decision", "How it is set"], "rows": [["pending", "Set for every grant when the campaign opens. A caller cannot set it again."], ["attested", "A reviewer confirms the grant is still appropriate."], ["flagged_revoke", "A reviewer says the grant should be revoked. This records evidence only and changes no role."]]}],
+      "overview": ["An access review checks that every role grant in the fleet is still appropriate. The export shows the grants as they are right now and saves nothing. A campaign freezes that list so reviewers can attest to each grant or flag it for revocation, and the result is kept as evidence.", "The grant list covers user, group and engine principals. The list covers role grants held fleet-wide and role grants held through a management group, with one row per principal per scope (scope, scope_group_id and scope_group_name), and each row shows direct role grants only. A group (an IdP or RBAC group) that holds a grant is one row and its members are not listed. A grant whose principal is missing from every roster, such as a deleted user, still appears as an orphan row.", "Reads and decisions are fleet-wide. They are not filtered by management group: a management-group grant is listed with its group, not hidden by it, because a reviewer needs to see the complete grant population every time."],
+      "how_it_works": [{"title": "Export", "text": "The export reads the current grant population and saves nothing. It is stamped with whether RBAC enforcement is enabled, disabled or degraded at that moment."}, {"title": "Open", "text": "Opening a campaign freezes one grant per principal, scope and role, each marked pending and carrying the scope its grant is held at (scope, scope_group_id and scope_group_name; a fleet-wide grant reads fleet, a management-group grant reads management_group with the group id). Grants created afterwards are out of scope, and grants revoked afterwards stay reviewable."}, {"title": "Attest", "text": "A reviewer records attested or flagged_revoke against one frozen grant, named by principal_type, principal_id, role_name and scope (copy scope and scope_group_id from the campaign row; scope is always required), with an optional justification. The reviewer must differ from the subject of the grant: a user grant that names the reviewer, an engine principal the reviewer owns now or owned when the campaign opened, and a group the reviewer belongs to are refused. A later decision for the same grant becomes the current one and the earlier decision is kept in the history. A grant never returns to pending."}, {"title": "Close", "text": "Closing a campaign stamps who closed it and when. Rows still pending stay pending, so an incomplete review is visible in the evidence. A closed campaign accepts no more decisions."}],
+      "tables": [{"title": "What each grant row shows", "caption": "These fields appear on every export row and are captured into the frozen snapshot when a campaign opens.", "columns": ["Field", "Meaning"], "rows": [["principal_type", "user, group or engine."], ["scope", "fleet for a role granted fleet-wide, management_group for a role granted on a management group. One row per principal per scope."], ["scope_group_id", "The management group's id; empty for a fleet-wide row."], ["scope_group_name", "The group's name; empty for a fleet-wide row, or when the name is unavailable."], ["roles", "Direct role grants only."], ["effective_permission_count", "Distinct allow permissions that those direct roles grant."], ["source", "local, scim, idp, engine or orphan. Orphan means the grant has no matching roster row."], ["lifecycle_state", "User rows show active or disabled. Engine rows show active or revoked. Orphan rows show unknown. Group rows are empty."], ["classification", "Engine rows show internal or external. Other rows are empty."], ["last_activity_kind", "last_used or n/a, with last_activity_ms as the time (0 when unknown)."]]}, {"title": "Decision values on a frozen grant", "columns": ["Decision", "How it is set"], "rows": [["pending", "Set for every grant when the campaign opens. A caller cannot set it again."], ["attested", "A reviewer confirms the grant is still appropriate."], ["flagged_revoke", "A reviewer says the grant should be revoked. This records evidence only and changes no role."]]}],
       "access": {"permissions": ["AccessReview:Read, gates the export, the campaign list and the single campaign view.", "AccessReview:Attest, gates opening a campaign, recording a decision and closing a campaign."], "audit": ["access_review.exported, written when the export succeeds. A row that fails to save does not stop the response, which then carries Sec-Audit-Failed: true.", "access_review.campaign_opened, written when a campaign opens. A failed open also writes a failure row. A success row that fails to save sets Sec-Audit-Failed: true and the response proceeds.", "access_review.attested and access_review.flagged, one verb per decision value, with the same failure row and set-and-proceed behaviour.", "access_review.closed, with the same failure row and set-and-proceed behaviour.", "access_review.list and access_review.get, written on each read. A row that fails to save is dropped silently, with no header.", "csrf.denied, written as denied when a cookie session calls open, attest or close without an Origin or Referer that names this site."], "notes": ["The AccessReview securable is seeded to the Administrator and Reviewer roles only. Reviewer holds both Read and Attest.", "With RBAC off, AccessReview:Read is limited to administrators. A live RBAC grant is never overridden by this limit.", "Engine principal sessions are refused with 403 on every route here: the evidence is meant to be signed by an operator. API token callers and supervised MCP tokens can still record a decision as the owning user, with no fresh MFA proof. The decision row stores only the reviewer name. The audit row records the credential class by how it was presented (agent for any token, human for a browser session); on MCP the tool name is on the companion mcp.record_attestation row. There is no separate auth-source field.", "These routes are deliberately not narrowed by management group, so a caller holding the permission sees the whole fleet's grants.", "Open, attest and close also run from the dashboard with a session cookie. A cookie session must send an Origin or Referer header that names this site, or the call is refused with 403 before anything is read or changed. API token callers are exempt.", "Open and attest need a Content-Type of application/json and are refused with 415 otherwise. A refused call writes a denied row under the verb of that call, with detail content_type_not_json.", "A service-scoped API token is refused with 403 on every route here, because no permission is on the service-scope allow-list."]},
-      "good_to_know": [{"label": "Paging", "text": "The export returns every row in one response. Its pagination block reports total as the row count and a fixed page_size of 50 that is not applied. The campaign list returns the newest 500 campaigns and has no pagination block."}, {"label": "CSV export", "text": "With format=csv the same endpoint returns text/csv as an attachment. The first line is a comment of the form # rbac_enforcement=<state>, followed by the header row and the data rows, with CRLF line endings."}, {"label": "Fails loudly", "text": "If any store the export reads from cannot be read, the call returns 503 with a retry hint. It never returns a partial or empty list that could pass as no grants."}, {"label": "Flag is not revoke", "text": "A flagged_revoke decision changes no role and no engine principal. Acting on a flag is a separate call, made after the evidence is read."}, {"label": "Frozen enforcement stamp", "text": "A campaign records the RBAC enforcement state at the moment it opens and never re-derives it. Campaigns opened before that field existed show an empty string. A degraded reading at open time stays on the campaign."}, {"label": "Retention", "text": "Campaigns are never pruned. A closed campaign is the evidence, so it is kept indefinitely."}, {"label": "Decision history", "text": "Each attestation row shows its current decision, a decision_seq and the latest decisions recorded for the grant (at most 100), oldest first; an earlier entry shows at most the first 64 characters of its justification and the full text stays in the database. If the connection drops before a decision is acknowledged, read the campaign, find the row with the same principal, role and scope, and compare its decision_seq before retrying. A retry after an unacknowledged commit appends an identical decision at the next seq, which is kept and visible (match your own entry on reviewer, justification and decided_at_ms; an earlier entry shows at most its first 64 characters). An empty previous_decision means the decision predates the history table. The dashboard Access page shows the history; the Settings campaign view shows the latest decision only."}, {"label": "Not found cases", "text": "Recording a decision returns 404 for an unknown campaign, for a grant that was not frozen into it, or for a campaign that is already closed. Closing a campaign that is already closed or unknown also returns 404."}, {"label": "Snapshot shape", "text": "grant_snapshot on each attestation row is the JSON captured when the campaign opened, returned as an object, or null when empty."}, {"label": "MCP twins", "text": "The MCP tools export_access_review, list_access_reviews, open_access_review, get_access_review, record_attestation and close_access_review reach the same operations. The CSV format is REST only."}],
+      "good_to_know": [{"label": "Paging", "text": "The export returns every row in one response. Its pagination block reports total as the row count and a fixed page_size of 50 that is not applied. The campaign list returns the newest 500 campaigns and has no pagination block."}, {"label": "CSV export", "text": "With format=csv the same endpoint returns text/csv as an attachment. The first line is a comment of the form # rbac_enforcement=<state>, followed by the header row and the data rows, with CRLF line endings."}, {"label": "Fails loudly", "text": "If any store the export reads from cannot be read, the call returns 503 with a retry hint. It never returns a partial or empty list that could pass as no grants."}, {"label": "Flag is not revoke", "text": "A flagged_revoke decision changes no role and no engine principal. Acting on a flag is a separate call, made after the evidence is read."}, {"label": "Frozen enforcement stamp", "text": "A campaign records the RBAC enforcement state at the moment it opens and never re-derives it. Campaigns opened before that field existed show an empty string. A degraded reading at open time stays on the campaign."}, {"label": "Retention", "text": "Campaigns are never pruned. A closed campaign is the evidence, so it is kept indefinitely."}, {"label": "Decision history", "text": "Each attestation row shows its current decision, a decision_seq and the latest decisions recorded for the grant (at most 100), oldest first; an earlier entry shows at most the first 64 characters of its justification and the full text stays in the database. If the connection drops before a decision is acknowledged, read the campaign, find the row with the same principal, role and scope, and compare its decision_seq before retrying. A retry after an unacknowledged commit appends an identical decision at the next seq, which is kept and visible (match your own entry on reviewer, justification and decided_at_ms; an earlier entry shows at most its first 64 characters). The dashboard Access page shows the history; the Settings campaign view shows the latest decision only."}, {"label": "Not found cases", "text": "Recording a decision returns 404 for an unknown campaign, for a grant that was not frozen into it, or for a campaign that is already closed. Closing a campaign that is already closed or unknown also returns 404."}, {"label": "Snapshot shape", "text": "grant_snapshot on each attestation row is the JSON captured when the campaign opened, returned as an object, or null when empty."}, {"label": "MCP twins", "text": "The MCP tools export_access_review, list_access_reviews, open_access_review, get_access_review, record_attestation and close_access_review reach the same operations. The CSV format is REST only."}],
       "docs": ["docs/user-manual/rbac.md", "docs/user-manual/audit-log.md"]
     }},
 )json"
@@ -1811,7 +1812,7 @@ const std::string& openapi_spec() {
       "overview": ["A management group is a named set of devices. Groups form a tree under one built-in root group called All Devices. Operators use them to organise the fleet, and to give a person or team a role over the devices in one branch only.", "Group membership and group roles feed the device confinement that other API groups apply. A role held on a group reaches the agents in that group and in the groups below it. This group of calls manages the groups, their members and the roles delegated on them.", "The group routes check global grants on the ManagementGroup securable. The roles routes add one group-scoped path, ITServiceOwner of that group, described under access."],
       "how_it_works": [{"title": "Root group", "text": "At start the server creates the root group All Devices (id 000000000000) if it is missing. Every agent is added to it when it registers, directly or through a gateway."}, {"title": "Build the tree", "text": "Create groups with an optional parent id. Add agents to a group one at a time. Group names must be unique across the whole tree."}, {"title": "Delegate roles", "text": "Assign Operator or Viewer to a user or a group principal on a management group. No other role can be delegated here."}, {"title": "Scope applies", "text": "When RBAC enforcement is on, a role held on a group is resolved to the agents in that group and the groups below it. Other API groups then confine their device reads and actions to that set."}],
       "tables": [{"title": "Kinds of group", "caption": "How members arrive and what the calls in this group can change.", "columns": ["Kind", "How members arrive", "What these calls can do"], "rows": [["Root (All Devices)", "Every agent is added on registration.", "Rename or describe it. Delete is refused with 403 and a new parent is refused with 400."], ["Static group", "You add agents one at a time.", "Add and remove members."], ["Dynamic group", "Entries marked source dynamic, written only by the server.", "Remove member never deletes a dynamic entry."], ["Service group", "Created by the server when a service tag is written, named Service: followed by the tag value.", "Same as a dynamic group. Members are filled from agents holding the tag when it is created."]]}],
-      "access": {"permissions": ["ManagementGroup:Read, gates list groups and get one group with its members. A global grant check.", "ManagementGroup:Write, gates create, update, add member, remove member and the agent count preview.", "ManagementGroup:Delete, gates delete group.", "ManagementGroup:Read plus either UserManagement:Read or ITServiceOwner of that group, gates list roles. The role list shows who holds which role, so it is treated as authorization topology.", "ManagementGroup:Write or ITServiceOwner of that group, gates assign role and unassign role."], "audit": ["management_group.create, written twice per call. An attempted row is stored before the group is created, then a success row (target_id is the new group id) or a failure row (detail is a token, a space and the group name the attempted row carries, the token being name_conflict, store_error or validation_refused; read the first space-delimited word as the token). If the attempted row cannot be stored the call answers 503 with Sec-Audit-Failed and creates nothing. The session and the permission are checked again after the attempted row, and a request that no longer passes writes a failure row (detail session_revoked or permission_revoked, then a space and the group name). A request refused before any write (permission, body, an empty name, a name or parent id over 256 bytes or holding a control character, an unknown parent, depth) writes no management_group row. A fault of the group store, including a failed read of the parent group, answers 503 with a retry hint. If only the outcome row cannot be stored the 201 stands and carries Sec-Audit-Failed.", "management_group.update, written after a group is updated.", "management_group.delete, written after a group is deleted.", "management_group.add_member, written twice per call once the request is valid and the group exists. An attempted row (detail is the agent id) is stored before the member is added, then a success row whose detail is the agent id, a space and agent_known=1, agent_known=0 or agent_known=unreadable (read the last space-delimited token) or a failure row (detail is a token, a space and the agent id the attempted row carries, the token being store_error, group_not_found, session_revoked or permission_revoked; read the first space-delimited word as the token). If the attempted row cannot be stored the call answers 503 with Sec-Audit-Failed and adds nothing; if only the outcome row cannot be stored the 201 stands and carries Sec-Audit-Failed. A control byte or invalid UTF-8 in agent_id is written as denied (detail invalid_agent_id) with no attempted row.", "management_group.remove_member, written twice per call in the same order: an attempted row, then a success row (detail is the agent id) or a failure row (detail is a token, a space and the agent id, the token being store_error, session_revoked or permission_revoked), with the same Sec-Audit-Failed behaviour and the same denied row for an invalid agent_id.", "management_group.assign_role, written after a role is assigned. A control byte or invalid UTF-8 in the role name, principal_id or principal_type is written as denied (detail invalid_role_name, invalid_principal_id or invalid_principal_type) and a store fault as failure (detail store_error).", "management_group.unassign_role, written after a role is unassigned, with the same denied and failure rows. The update, delete, assign role and unassign role success rows are written only after the store reports success, and the audit write result is not checked there, so a failed audit write does not fail those requests. A group id that names no group answers 404 on assign role and writes no row. On add member it answers 404 and writes no attempted row, a group id over 256 bytes is a 404 too, and a group deleted after that check writes a failure row (detail group_not_found, a space and the agent id). A failed read of the group before the attempted row answers 503 and writes no management_group row. Remove member does not check that the group or the member exists: removing from an absent group, or an absent member, answers 200 and writes attempted and success rows for a change that did nothing. Reads are not audited."], "notes": ["The ITServiceOwner path on the roles routes is not offered to a service-scoped API token. Such a token is judged by the global permission check only.", "Only Operator and Viewer can be delegated. Any other role name returns 403.", "MCP tools exist for list, get, create, update, add member, list roles, assign role and the agent count preview. Delete, remove member and unassign role are REST only."]},
+      "access": {"permissions": ["ManagementGroup:Read, gates list groups and get one group with its members. A global grant check.", "ManagementGroup:Write, gates create, update, add member, remove member and the agent count preview.", "ManagementGroup:Delete, gates delete group.", "ManagementGroup:Read plus either UserManagement:Read or ITServiceOwner of that group, gates list roles. The role list shows who holds which role, so it is treated as authorization topology.", "ManagementGroup:Write or ITServiceOwner of that group, gates assign role and unassign role."], "audit": ["management_group.create, written twice per call. An attempted row is stored before the group is created, then a success row (target_id is the new group id) or a failure row (detail is a token, a space and the group name the attempted row carries, the token being name_conflict, store_error or validation_refused; read the first space-delimited word as the token). If the attempted row cannot be stored the call answers 503 with Sec-Audit-Failed and creates nothing. The session and the permission are checked again after the attempted row, and a request that no longer passes writes a failure row (detail session_revoked or permission_revoked, then a space and the group name). A request refused before any write (permission, body, an empty name, a name or parent id over 256 bytes or holding a control character, an unknown parent, depth) writes no management_group row. A fault of the group store, including a failed read of the parent group, answers 503 with a retry hint. If only the outcome row cannot be stored the 201 stands and carries Sec-Audit-Failed.", "management_group.update, written after a group is updated.", "management_group.delete, written after a group is deleted.", "management_group.add_member, written twice per call once the request is valid and the group exists. An attempted row (detail is the agent id) is stored before the member is added, then a success row whose detail is the agent id, a space and agent_known=1, agent_known=0 or agent_known=unreadable (read the last space-delimited token) or a failure row (detail is a token, a space and the agent id the attempted row carries, the token being store_error, group_not_found, session_revoked or permission_revoked; read the first space-delimited word as the token). If the attempted row cannot be stored the call answers 503 with Sec-Audit-Failed and adds nothing; if only the outcome row cannot be stored the 201 stands and carries Sec-Audit-Failed. A control byte or invalid UTF-8 in agent_id is written as denied (detail invalid_agent_id) with no attempted row.", "management_group.remove_member, written twice per call in the same order: an attempted row, then a success row (detail is the agent id, a space and removed=true or removed=false; filter on result=success first, because an agent id is caller text, then read the last space-delimited token) or a failure row (detail is a token, a space and the agent id, the token being store_error, session_revoked or permission_revoked), with the same Sec-Audit-Failed behaviour and the same denied row for an invalid agent_id.", "management_group.assign_role, audit-first like add member: an attempted row (detail principal_id:role_name) is stored before the assignment and a row that cannot be stored refuses it with 503 and Sec-Audit-Failed (MCP: a retryable internal error); the session and the permission are decided again after it; the outcome row is a success, or a failure with a fixed token (store_error, group_not_found, validation_refused, session_revoked, permission_revoked), a space and the key; read the first space-delimited word as the token. A control byte or invalid UTF-8 in the role name, principal_id or principal_type is written as denied (detail invalid_role_name, invalid_principal_id or invalid_principal_type) with no attempted row.", "management_group.unassign_role, audit-first like assign role: an attempted row (detail principal_id:role_name, each value cut at 1024 bytes) is stored before the removal and a row that cannot be stored refuses it with 503 and Sec-Audit-Failed; the session and the permission are decided again after it; the outcome row is a success whose detail ends '; removed=true' or '; removed=false' (read the last occurrence) or a failure with a fixed token (store_error, session_revoked, permission_revoked), a space and the key. The update and delete success rows are written only after the store reports success, and the audit write result is not checked there, so a failed audit write does not fail those requests. A group id that names no group answers 404 on assign role and writes no row. On add member it answers 404 and writes no attempted row, a group id over 256 bytes is a 404 too, and a group deleted after that check writes a failure row (detail group_not_found, a space and the agent id). A failed read of the group before the attempted row answers 503 and writes no management_group row. Remove member does not check that the group or the member exists: removing from an absent group, an absent member or a dynamic member answers 200 and writes attempted and success rows, with removed=false in the response and in the success detail, for a change that did nothing. Reads are not audited."], "notes": ["The ITServiceOwner path on the roles routes is not offered to a service-scoped API token. Such a token is judged by the global permission check only.", "Only Operator and Viewer can be delegated. Any other role name returns 403.", "MCP tools exist for list, get, create, update, add member, list roles, assign role and the agent count preview. Delete, remove member and unassign role are REST only."]},
       "good_to_know": [{"label": "Paging", "text": "The list returns every group in one response. The pagination block reports start 0, page size 50 and a total equal to the rows returned, whatever the size of the tree."}, {"label": "Dynamic groups", "text": "A dynamic group stores its scope expression, but the only server code that fills dynamic members is the service tag helper. A dynamic group you create through the API gets no members from its expression, so add static members or expect it to stay empty."}, {"label": "Write outcomes", "text": "Add member, remove member, assign role and unassign role answer success only after the store accepted the write. A control byte or invalid UTF-8 in an id is a 400, as is an agent id over 256 bytes (that one writes no row), a group id naming no group on add member or assign role is a 404, and a store fault is a 503 with a retry hint. Removing an agent that was not a member, or unassigning a role that was not held, is not an error and still returns 200."}, {"label": "Delete cascades", "text": "Deleting a group also deletes the groups below it, their memberships and their role assignments. The agents themselves are not deleted."}, {"label": "Depth and cycles", "text": "A group may sit at most five levels below the root. Create is refused beyond that, and re-parenting is refused one level earlier. Moving a group under one of its own descendants is refused. Update changes only the fields you send."}, {"label": "Fail-closed read", "text": "Get one group reads the group row and its member list separately. If either read fails the call returns 503 with a retry hint, never a 404 or an empty member list."}, {"label": "RBAC off", "text": "While RBAC enforcement is off, device visibility falls back to every enrolled agent and group roles do not narrow it. Assign group roles before you turn enforcement on."}, {"label": "Ids and bodies", "text": "The server generates group ids as 12 lowercase hex characters, and the routes match only lowercase hex ids. Unassign role names the grant in its JSON body, not in the URL."}, {"label": "Count preview", "text": "The agent count preview needs ManagementGroup:Write, as creating a group does. Filters are repeated query parameters, and an empty filter set returns a count of 0 without reading the store. The response also lists unindexed_filter_keys, the filters whose value is longer than 2048 bytes as stored. Such a value is not indexed, so for those filters agent_count can be 0 or an undercount. If the response store is degraded it returns 503 with a retry hint."}],
       "docs": ["docs/user-manual/management-groups.md"]
     }},
@@ -2087,8 +2088,8 @@ const std::string& openapi_spec() {
     },
     "/management-groups/{id}/roles": {
       "get": {"operationId": "getManagementGroupsByIdRoles", "summary": "List roles assigned to a management group", "tags": ["Management Groups"], "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}], "responses": {"200": {"description": "List of role assignments", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/MgmtGroupRoleListResponse"}}}}}},
-      "post": {"operationId": "postManagementGroupsByIdRoles", "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["principal_id", "role_name"], "properties": {"principal_type": {"type": "string", "default": "user"}, "principal_id": {"type": "string"}, "role_name": {"type": "string", "enum": ["Operator", "Viewer"], "description": "Only these two roles can be delegated; any other value is a 403."}}}}}}, "summary": "Assign a role on a management group", "tags": ["Management Groups"], "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}], "responses": {"201": {"description": "Role assigned", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/MgmtGroupRoleAssignedResponse"}}}}, "400": {"description": "Invalid JSON, a body that is not an object, a field of the wrong type, a missing field, a control byte or invalid UTF-8 in a field, or the store refuses the assignment as invalid"}, "404": {"description": "No management group has that id; nothing is written and no audit row is added"}, "503": {"description": "Store fault: nothing was assigned (retryable; envelope includes retry_after_ms)"}}},
-      "delete": {"operationId": "deleteManagementGroupsByIdRoles", "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "description": "The body, not the URL, names the grant to remove.", "properties": {"principal_type": {"type": "string", "default": "user"}, "principal_id": {"type": "string"}, "role_name": {"type": "string"}}}}}}, "summary": "Unassign a role from a management group", "tags": ["Management Groups"], "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}], "responses": {"200": {"description": "Role unassigned", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/MgmtGroupRoleUnassignedResponse"}}}}, "400": {"description": "Invalid JSON, or a control byte or invalid UTF-8 in a field"}, "503": {"description": "Store fault: nothing was unassigned (retryable; envelope includes retry_after_ms)"}}}
+      "post": {"operationId": "postManagementGroupsByIdRoles", "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["principal_id", "role_name"], "properties": {"principal_type": {"type": "string", "default": "user"}, "principal_id": {"type": "string"}, "role_name": {"type": "string", "enum": ["Operator", "Viewer"], "description": "Only these two roles can be delegated; any other value is a 403."}}}}}}, "summary": "Assign a role on a management group", "tags": ["Management Groups"], "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}], "responses": {"201": {"description": "Role assigned", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/MgmtGroupRoleAssignedResponse"}}}}, "400": {"description": "Invalid JSON, a body that is not an object, a field of the wrong type, a missing field, a control byte or invalid UTF-8 in a field, a principal_id, principal_type or role_name empty or longer than 1024 bytes, or the store refuses the assignment as invalid (the engine principal; a validation_refused failure row follows the attempted row)"}, "404": {"description": "No management group has that id when the request is checked, or the id in the path is over 256 bytes (after the permission check): nothing is written and no audit row is added (a group deleted after the attempted audit row is stored writes a group_not_found failure row and answers 404 too)"}, "401": {"description": "The session was lost after the attempted audit row was stored; nothing was assigned and a failure row records session_revoked"}, "403": {"description": "Not permitted, a role other than Operator or Viewer, or the permission was lost after the attempted audit row was stored (a failure row records permission_revoked)"}, "503": {"description": "The attempted audit row could not be stored (Sec-Audit-Failed: true; nothing was assigned), or a store fault (nothing was assigned; retryable; envelope includes retry_after_ms)"}}},
+      "delete": {"operationId": "deleteManagementGroupsByIdRoles", "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "description": "The body, not the URL, names the grant to remove.", "properties": {"principal_type": {"type": "string", "default": "user"}, "principal_id": {"type": "string"}, "role_name": {"type": "string"}}}}}}, "summary": "Unassign a role from a management group", "tags": ["Management Groups"], "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}], "responses": {"200": {"description": "Role unassigned", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/MgmtGroupRoleUnassignedResponse"}}}}, "400": {"description": "Invalid JSON, a body that is not an object, a field that is not a string, or a control byte or invalid UTF-8 in a field"}, "401": {"description": "The session was lost after the attempted audit row was stored; nothing was removed and a failure row records session_revoked"}, "403": {"description": "Not permitted, or the permission was lost after the attempted audit row was stored (a failure row records permission_revoked)"}, "404": {"description": "The group id in the path is over 256 bytes; nothing is written and no audit row is added. A group that does not exist within that bound is the idempotent call: 200 with removed false"}, "503": {"description": "The attempted audit row could not be stored (Sec-Audit-Failed: true; nothing was removed), or a store fault (nothing was removed; retryable; envelope includes retry_after_ms)"}}}
     },
     "/management-groups/agent-count-preview": {
       "get": {"operationId": "getManagementGroupsAgentCountPreview", "summary": "Preview the agent count a would-be management group would match", "tags": ["Management Groups"], "description": "MCP twin: preview_management_group_agent_count. REST/MCP twin of the dashboard's /fragments/create-group-form live scoped count; this route and the MCP twin return the same result; the dashboard fragment computes its own equivalent count, except that for an over-bound filter it hides the count and shows a static sentence. Used before POST /api/v1/management-groups to preview how many currently-visible agents would match. Requires ManagementGroup:Write, matching the fragment's permission check exactly (only an operator who could create the group may preview it), not ManagementGroup:Read, even though this route performs no mutation. filters are supplied as repeated query params using the SAME mangling the fragment applies to a column name (lowercase, spaces/dashes -> underscore, e.g. Local Addr -> local_addr) but WITHOUT the fragment's f_ key prefix (supply local_addr, not f_local_addr); an empty filter set returns a genuine 0 (no scoped count to report), never a store read. Scope is the set of agents visible to the caller under Response:Read, with an elevated session getting the JIT full-fleet view. The response also carries unindexed_filter_keys (always present; empty when none): the mangled keys of any filter whose value is longer than 2048 bytes as ingest stores it (a NUL or invalid UTF-8 byte counts as 3), in a stable order (sorted by key) without duplicates. Such a value is not indexed in newly stored responses, so when this list is non-empty agent_count can be 0 or an undercount. Forensics-tier rows (those written by a plugin with an action on the Forensics securable) are counted only for a caller who also holds Forensics:Read: a global grant (there is no management-group-scoped read tier for these rows, so a grant scoped to a management group does not admit them), and with RBAC off Forensics:Read is administrator-only. For any other caller those rows are absent from the count, with no marker, so a low or zero count does NOT prove that no matching data exists. If the caller's Forensics authority cannot be determined the route answers a retryable 503 (retry_after_ms) instead of a partial count.", "parameters": [{"name": "command_id", "in": "query", "schema": {"type": "string"}, "description": "The response set's instruction/command id to count against"}, {"name": "plugin", "in": "query", "schema": {"type": "string"}, "description": "Plugin name whose response columns the filter keys are matched against"}], "responses": {"200": {"description": "{data: {agent_count, unindexed_filter_keys}, meta}", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/MgmtGroupAgentCountPreviewResponse"}}}}, "401": {"description": "Not authenticated"}, "403": {"description": "Caller lacks ManagementGroup:Write"}, "503": {"description": "Response store degraded (preview unavailable), or the caller's Forensics authority could not be determined (retryable); envelope includes retry_after_ms."}}}
@@ -2212,7 +2213,7 @@ const std::string& openapi_spec() {
       "post": {"operationId": "postRbacCheck", "summary": "Check if current user has a permission", "tags": ["RBAC"], "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "properties": {"securable_type": {"type": "string"}, "operation": {"type": "string"}}}}}}, "responses": {"200": {"description": "Permission check result", "content": {"application/json": {"schema": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"type": "object", "properties": {"allowed": {"type": "boolean"}}, "required": ["allowed"]}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}}}}}}}
     },
     "/rbac/roles/assignments": {
-      "get": {"operationId": "getRbacRolesAssignments", "summary": "Fleet-wide RBAC role assignments (who holds what)", "tags": ["RBAC"], "description": "Requires AccessReview:Read (a dedicated securable, NOT UserManagement:Read like the plain role catalog above). This is the complete grant table with no per-device or management-group confinement, the same sensitivity class as GET /api/v1/access-reviews/export. Every (principal_type, principal_id, role_name) grant row on record, across all three principal types, in one bulk read; no pagination. Self-audited as rbac.assignments.list.", "responses": {"200": {"description": "data[].{principal_type, principal_id, role_name}", "content": {"application/json": {"schema": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"type": "array", "items": {"$ref": "#/components/schemas/RbacRoleAssignment"}}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}}}}}, "403": {"description": "Requires AccessReview:Read"}, "503": {"description": "RBAC store unavailable, or a genuine read failure"}}}
+      "get": {"operationId": "getRbacRolesAssignments", "summary": "Fleet-wide RBAC role assignments (who holds what)", "tags": ["RBAC"], "description": "Requires AccessReview:Read (a dedicated securable, NOT UserManagement:Read like the plain role catalog above). This lists the FLEET-WIDE role grants only (the RBAC principal-role table) with no per-device or management-group confinement, the same sensitivity class as GET /api/v1/access-reviews/export. It does NOT list roles held through a management group: for the complete grant population, fleet-wide and per management group, use GET /api/v1/access-reviews/export. Every fleet-wide (principal_type, principal_id, role_name) grant row on record, across all three principal types, in one bulk read; no pagination. Self-audited as rbac.assignments.list.", "responses": {"200": {"description": "data[].{principal_type, principal_id, role_name}", "content": {"application/json": {"schema": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"type": "array", "items": {"$ref": "#/components/schemas/RbacRoleAssignment"}}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}}}}}, "403": {"description": "Requires AccessReview:Read"}, "503": {"description": "RBAC store unavailable, or a genuine read failure"}}}
     },
 )json"
         R"json(
@@ -2806,14 +2807,14 @@ const std::string& openapi_spec() {
         // Access Reviews (SOC 2 CC6.2) paths.
         R"json(,
     "/access-reviews/export": {
-      "get": {"operationId": "getAccessReviewsExport", "summary": "Stateless cross-principal grant export", "tags": ["Access Reviews"], "description": "Requires AccessReview:Read. Every user/group/engine-principal's DIRECT role grants right now, with effective_permission_count, last activity, classification, lifecycle_state, and provenance (source). Deliberately gated on a GLOBAL AccessReview:Read (a dedicated securable seeded to Administrator + the Reviewer role, NOT AuditLog:Read), so the export is never narrowed to a caller's visible devices or management groups: a partial slice would be useless as fleet-wide audit evidence. Self-audited as access_review.exported.", "parameters": [{"name": "format", "in": "query", "schema": {"type": "string", "enum": ["json", "csv"], "default": "json"}}], "responses": {"200": {"description": "JSON: data[].{principal_type, principal_id, display_name, owner_or_email, roles[], effective_permission_count, last_activity_ms, last_activity_kind, classification, lifecycle_state, source}, rbac_enforcement (enabled|disabled|degraded — whether RBAC actually governs this grant population right now; degraded means the read couldn't confirm state, so gates deny defensively, NOT that an admin turned RBAC off). CSV: same row fields, Content-Disposition: attachment, PLUS an unconditional leading metadata line `# rbac_enforcement=<enabled|disabled|degraded>` before the header row (present even for a zero-row population) — this is the retained offline evidence artifact, so the stamp travels with the file itself, not only the JSON sibling response.", "headers": {"Sec-Audit-Failed": {"schema": {"type": "string", "enum": ["true"]}, "description": "Present when the export succeeded but its own audit row failed to persist."}}, "content": {"application/json": {"schema": {"type": "object", "required": ["data", "pagination", "meta", "rbac_enforcement"], "properties": {"data": {"type": "array", "items": {"$ref": "#/components/schemas/AccessReviewExportRow"}}, "meta": {"$ref": "#/components/schemas/ApiMeta"}, "pagination": {"$ref": "#/components/schemas/ApiPagination"}, "rbac_enforcement": {"type": "string", "enum": ["enabled", "disabled", "degraded"], "description": "Whether RBAC governs this grant population now; degraded means the read could not confirm state."}}}}, "text/csv": {"schema": {"type": "string", "description": "format=csv: header row then one row per record"}}}}, "400": {"description": "format not json|csv"}, "403": {"description": "Requires AccessReview:Read"}, "503": {"description": "A read across users/groups/engine-principals/tokens failed — never a silent partial export"}}}
+      "get": {"operationId": "getAccessReviewsExport", "summary": "Stateless cross-principal grant export", "tags": ["Access Reviews"], "description": "Requires AccessReview:Read. Every DIRECT role grant right now, held fleet-wide or through a management group, one row per principal per scope (an IdP or RBAC group that holds a grant is one row, its members are not listed), with scope, scope_group_id, scope_group_name, effective_permission_count, last activity, classification, lifecycle_state, and provenance (source). If the grant read fails the route answers 503 with retry_after_ms, never a partial or fleet-only list; the same 503 is returned when three access-review builds are already in flight on the server (retryable, never queued). Deliberately gated on a GLOBAL AccessReview:Read (a dedicated securable seeded to Administrator + the Reviewer role, NOT AuditLog:Read), so the export is never narrowed to a caller's visible devices or management groups: a partial slice would be useless as fleet-wide audit evidence (a management-group grant is listed with its group, not filtered by it). Self-audited as access_review.exported.", "parameters": [{"name": "format", "in": "query", "schema": {"type": "string", "enum": ["json", "csv"], "default": "json"}}], "responses": {"200": {"description": "JSON: data[].{principal_type, principal_id, scope (fleet|management_group), scope_group_id, scope_group_name, display_name, owner_or_email, roles[], effective_permission_count, last_activity_ms, last_activity_kind, classification, lifecycle_state, source}, rbac_enforcement (enabled|disabled|degraded — whether RBAC actually governs this grant population right now; degraded means the read couldn't confirm state, so gates deny defensively, NOT that an admin turned RBAC off). CSV: same row fields, with scope, scope_group_id and scope_group_name as columns 3 to 5 right after principal_id (parse by header name), Content-Disposition: attachment, PLUS an unconditional leading metadata line `# rbac_enforcement=<enabled|disabled|degraded>` before the header row (present even for a zero-row population) — this is the retained offline evidence artifact, so the stamp travels with the file itself, not only the JSON sibling response.", "headers": {"Sec-Audit-Failed": {"schema": {"type": "string", "enum": ["true"]}, "description": "Present when the export succeeded but its own audit row failed to persist."}}, "content": {"application/json": {"schema": {"type": "object", "required": ["data", "pagination", "meta", "rbac_enforcement"], "properties": {"data": {"type": "array", "items": {"$ref": "#/components/schemas/AccessReviewExportRow"}}, "meta": {"$ref": "#/components/schemas/ApiMeta"}, "pagination": {"$ref": "#/components/schemas/ApiPagination"}, "rbac_enforcement": {"type": "string", "enum": ["enabled", "disabled", "degraded"], "description": "Whether RBAC governs this grant population now; degraded means the read could not confirm state."}}}}, "text/csv": {"schema": {"type": "string", "description": "format=csv: header row then one row per record"}}}}, "400": {"description": "format not json|csv"}, "403": {"description": "Requires AccessReview:Read"}, "503": {"description": "A read across users/groups/engine-principals/tokens failed, or three access-review builds are already in flight on this server (retryable, never queued, never a silent partial export)"}}}
     },
     "/access-reviews": {
-      "get": {"operationId": "getAccessReviews", "summary": "List every review campaign", "tags": ["Access Reviews"], "description": "Requires AccessReview:Read. Every campaign's metadata (NOT its attestations — use GET /access-reviews/{id} for those), newest-first, capped at the most recent 500. Campaign metadata only, with no decided or pending counts: read a campaign with GET /api/v1/access-reviews/{id} (pending_count and the attestation rows) to see how complete it is. Self-audited as access_review.list.", "responses": {"200": {"description": "{data:[{campaign_id, title, status, created_by, created_at_ms, closed_by, closed_at_ms, rbac_enforcement}], meta}. rbac_enforcement (enabled|disabled|degraded) is the fleet's RBAC state AT OPEN, frozen with the rest of the campaign; \"\" for a campaign opened before this field existed.", "content": {"application/json": {"schema": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"type": "array", "items": {"$ref": "#/components/schemas/AccessReviewCampaign"}}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}}}}}, "403": {"description": "Requires AccessReview:Read"}, "503": {"description": "Access-review store unavailable, or a genuine read failure"}}},
-      "post": {"operationId": "postAccessReviews", "summary": "Open a review campaign — freeze the current grant population", "tags": ["Access Reviews"], "description": "Requires AccessReview:Attest. Expands the same cross-principal export into one reviewable row per (principal, role) grant and freezes it into a new campaign — a grant created after this call returns is out of scope for THIS campaign; a grant revoked afterward stays reviewable (frozen, not re-derived). The fleet's current RBAC enforcement state (enabled|disabled|degraded) is stamped onto the campaign at this same moment — see GET /access-reviews/{id}. Self-audited as access_review.campaign_opened.", "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["title"], "properties": {"title": {"type": "string", "minLength": 1, "maxLength": 256, "description": "At most 256 bytes and no NUL byte."}}}}}}, "responses": {"201": {"description": "Created; {campaign_id, grant_count}", "headers": {"Sec-Audit-Failed": {"schema": {"type": "string", "enum": ["true"]}, "description": "Present when the operation succeeded but its own audit row was not saved."}}, "content": {"application/json": {"schema": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"type": "object", "properties": {"campaign_id": {"type": "string"}, "grant_count": {"type": "integer", "format": "int64", "description": "Number of (principal, role) grants frozen."}}, "required": ["campaign_id", "grant_count"]}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}}}}}, "400": {"description": "Bad JSON, a missing title, or a title over 256 bytes or holding a NUL byte"}, "403": {"description": "Requires AccessReview:Attest, or a cookie session whose Origin/Referer does not name this site (audited csrf.denied; token callers exempt)"}, "415": {"description": "Content-Type is not application/json"}, "503": {"description": "Access-review store unavailable, or the grant-population read failed"}}}
+      "get": {"operationId": "getAccessReviews", "summary": "List every review campaign", "tags": ["Access Reviews"], "description": "Requires AccessReview:Read. Every campaign's metadata (NOT its attestations — use GET /access-reviews/{id} for those), newest-first, capped at the most recent 500. Campaign metadata only, with no decided or pending counts: read a campaign with GET /api/v1/access-reviews/{id} (pending_count and the attestation rows) to see how complete it is. Self-audited as access_review.list.", "responses": {"200": {"description": "{data:[{campaign_id, title, status, created_by, created_at_ms, closed_by, closed_at_ms, rbac_enforcement}], meta}. rbac_enforcement (enabled|disabled|degraded) is the fleet's RBAC state AT OPEN, frozen with the rest of the campaign.", "content": {"application/json": {"schema": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"type": "array", "items": {"$ref": "#/components/schemas/AccessReviewCampaign"}}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}}}}}, "403": {"description": "Requires AccessReview:Read"}, "503": {"description": "Access-review store unavailable, or a genuine read failure"}}},
+      "post": {"operationId": "postAccessReviews", "summary": "Open a review campaign — freeze the current grant population", "tags": ["Access Reviews"], "description": "Requires AccessReview:Attest. Expands the same cross-principal export into one reviewable grant per (principal, scope, role), management-group role grants included, and freezes it into a new campaign — a grant created after this call returns is out of scope for THIS campaign; a grant revoked afterward stays reviewable (frozen, not re-derived). The fleet's current RBAC enforcement state (enabled|disabled|degraded) is stamped onto the campaign at this same moment — see GET /access-reviews/{id}. Self-audited as access_review.campaign_opened.", "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["title"], "properties": {"title": {"type": "string", "minLength": 1, "maxLength": 256, "description": "At most 256 bytes and no NUL byte."}}}}}}, "responses": {"201": {"description": "Created; {campaign_id, grant_count}", "headers": {"Sec-Audit-Failed": {"schema": {"type": "string", "enum": ["true"]}, "description": "Present when the operation succeeded but its own audit row was not saved."}}, "content": {"application/json": {"schema": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"type": "object", "properties": {"campaign_id": {"type": "string"}, "grant_count": {"type": "integer", "format": "int64", "description": "Number of (principal, scope, role) grants frozen."}}, "required": ["campaign_id", "grant_count"]}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}}}}}, "400": {"description": "Bad JSON, a missing title, a title over 256 bytes or holding a NUL byte, or a grant in the population that could never be attested (an empty, over-long or NUL-bearing principal_type, principal_id or role_name, naming the first such grant, or an over-long scope_group_id), naming the first such grant and, when there are several, how many in all; no campaign is created"}, "403": {"description": "Requires AccessReview:Attest, or a cookie session whose Origin/Referer does not name this site (audited csrf.denied; token callers exempt)"}, "415": {"description": "Content-Type is not application/json"}, "503": {"description": "Access-review store unavailable, the grant-population read failed, or three access-review builds are already in flight on this server (retryable, never queued, never a shortened list)"}}}
     },
     "/access-reviews/{id}": {
-      "get": {"operationId": "getAccessReviewsById", "summary": "Full evidentiary state of one review campaign", "tags": ["Access Reviews"], "description": "Requires AccessReview:Read. Campaign metadata plus every frozen attestation row (pending/attested/flagged_revoke) plus pending_count. Each attestation row carries its scope (scope, scope_group_id, scope_group_name), its current decision, a decision_seq and the history of decisions for that grant, oldest first; a later decision does not erase the earlier one. The response grows with every re-recorded decision, up to 100 decisions per grant; a history lists at most the latest 100, so decision_seq greater than the number of history entries means earlier ones are not shown. Only the latest history entry carries its whole justification; an earlier entry carries at most its first 64 characters, with justification_truncated true when text was cut (the full text stays in the database). Self-audited as access_review.get.", "parameters": [{"name": "id", "in": "path", "required": true, "description": "Campaign id as returned by POST /access-reviews", "schema": {"type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[A-Za-z0-9_-]{1,64}$"}}], "responses": {"200": {"description": "{campaign:{campaign_id, title, status, created_by, created_at_ms, closed_by, closed_at_ms, rbac_enforcement}, attestations[].{principal_type, principal_id, role_name, scope, scope_group_id, scope_group_name, decision, reviewer, decided_at_ms, justification, grant_snapshot, decision_seq, history[].{seq, decision, previous_decision, reviewer, justification, justification_truncated, decided_at_ms}}, pending_count}. campaign.rbac_enforcement (enabled|disabled|degraded) is the fleet's RBAC state frozen AT OPEN; \"\" for a campaign opened before this field existed.", "content": {"application/json": {"schema": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"$ref": "#/components/schemas/AccessReviewCampaignDetail"}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}}}}}, "400": {"description": "Malformed campaign id"}, "403": {"description": "Requires AccessReview:Read"}, "404": {"description": "No campaign with that id"}, "503": {"description": "Access-review store unavailable, or a genuine read failure"}}}
+      "get": {"operationId": "getAccessReviewsById", "summary": "Full evidentiary state of one review campaign", "tags": ["Access Reviews"], "description": "Requires AccessReview:Read. Campaign metadata plus every frozen attestation row (pending/attested/flagged_revoke) plus pending_count. Each attestation row carries its scope (scope, scope_group_id, scope_group_name), its current decision, a decision_seq and the history of decisions for that grant, oldest first; a later decision does not erase the earlier one. The response grows with every re-recorded decision, up to 100 decisions per grant; a history lists at most the latest 100, so decision_seq greater than the number of history entries means earlier ones are not shown. Only the latest history entry carries its whole justification; an earlier entry carries at most its first 64 characters, with justification_truncated true when text was cut (the full text stays in the database). Self-audited as access_review.get.", "parameters": [{"name": "id", "in": "path", "required": true, "description": "Campaign id as returned by POST /access-reviews", "schema": {"type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[A-Za-z0-9_-]{1,64}$"}}], "responses": {"200": {"description": "{campaign:{campaign_id, title, status, created_by, created_at_ms, closed_by, closed_at_ms, rbac_enforcement}, attestations[].{principal_type, principal_id, role_name, scope, scope_group_id, scope_group_name, decision, reviewer, decided_at_ms, justification, grant_snapshot, decision_seq, history[].{seq, decision, previous_decision, reviewer, justification, justification_truncated, decided_at_ms}}, pending_count}. campaign.rbac_enforcement (enabled|disabled|degraded) is the fleet's RBAC state frozen AT OPEN.", "content": {"application/json": {"schema": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"$ref": "#/components/schemas/AccessReviewCampaignDetail"}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}}}}}, "400": {"description": "Malformed campaign id"}, "403": {"description": "Requires AccessReview:Read"}, "404": {"description": "No campaign with that id"}, "503": {"description": "Access-review store unavailable, or a genuine read failure"}}}
 )json"
         R"json(
     },
@@ -4159,6 +4160,9 @@ void RestApiV1::register_routes(
     // values here — same as every other dependency in this function — so the
     // route lambdas below capture plain values, not `this`.
     EnginePrincipalStore* eps = engine_principal_store_;
+    // #6969 - the grant owner both access-review population builders read through (null =
+    // unwired: the export and the campaign open answer 503, never a fleet-only list).
+    const AccessReviewGrantOwner* access_review_grants = access_review_grant_owner_;
     UserExistsFn user_exists_fn = user_exists_fn_;
     // #4990 - the Forensics plugin set feeding every ResponseStore read's tier filter (null =
     // unwired, e.g. a test harness); snapshotted like the members above.
@@ -5289,6 +5293,65 @@ void RestApiV1::register_routes(
         return true;
     };
 
+    // The role writes (assign and unassign) are audit-first on the same terms as the member
+    // writes above (ADR-0033 section 9, "no audit row, no mutation"): every check that needs no
+    // row, then the `attempted` row (503 + Sec-Audit-Failed when it cannot be stored), then the
+    // session and the permission decided AGAIN, then the change, then the outcome row. The
+    // permission is the one the route started with: fleet-wide ManagementGroup:Write, or
+    // ITServiceOwner of THIS group (the shared `group_owner_admits` predicate). Failure rows
+    // carry a fixed token and the `principal_id:role_name` key the `attempted` row carries.
+    //
+    // The re-check is never wider than the first decision. `admitted_fleet_wide` says the first
+    // gate admitted the caller through the fleet-wide permission, which is then asked again; a
+    // caller admitted only as ITServiceOwner of this group is not asked for the fleet-wide
+    // permission a second time (that would write a second `auth.*` denied row for nothing). The
+    // owner arm admits only a role the owner may delegate (Operator, Viewer), so a caller whose
+    // fleet-wide grant is lost in the window cannot finish removing a role it may not touch.
+    // `role_name` is the raw value (the audit key may carry the `~` cut marker).
+    const auto mgmt_role_recheck = [auth_fn, perm_fn, mgmt_store](
+                                       const httplib::Request& req, httplib::Response& res,
+                                       const char* action, const std::string& group_id,
+                                       const std::string& key, const AuditFn& bound_audit,
+                                       const std::string& original_username,
+                                       bool admitted_fleet_wide, const std::string& role_name) {
+        if (!mgmt_store) { // callers refuse a null store first; the precondition is explicit
+            // Past the `attempted` row every path writes an outcome row, this one included.
+            (void)detail::emit_behavioral_audit(bound_audit, req, res, action, "failure",
+                                                "ManagementGroup", group_id,
+                                                mgmt_group_failure_detail("store_error", key));
+            res.status = 503;
+            res.set_content(detail::a4_error(res, "service unavailable"), "application/json");
+            return false;
+        }
+        const auto fresh = auth_fn(req, res);
+        if (!fresh || fresh->username != original_username) {
+            (void)detail::emit_behavioral_audit(bound_audit, req, res, action, "failure",
+                                                "ManagementGroup", group_id,
+                                                mgmt_group_failure_detail("session_revoked", key));
+            if (res.status < 400) { // auth_fn writes its own 401; cover one that did not
+                res.status = 401;
+                res.set_content(detail::a4_error(res, "authentication required"),
+                                "application/json");
+            }
+            return false;
+        }
+        httplib::Response probe; // throwaway: the fleet-wide arm, never sent
+        const bool role_delegable = role_name == "Operator" || role_name == "Viewer";
+        const bool allowed =
+            (admitted_fleet_wide && perm_fn(req, probe, "ManagementGroup", "Write")) ||
+            (role_delegable &&
+             group_owner_admits(*mgmt_store, group_id, *fresh, RbacAdminSurface::kRest));
+        if (!allowed) {
+            (void)detail::emit_behavioral_audit(
+                bound_audit, req, res, action, "failure", "ManagementGroup", group_id,
+                mgmt_group_failure_detail("permission_revoked", key));
+            res.status = 403;
+            res.set_content(detail::a4_error(res, "forbidden"), "application/json");
+            return false;
+        }
+        return true;
+    };
+
     // Members
     sink.Post(R"(/api/v1/management-groups/([a-f0-9]+)/members)",
               [auth_fn, perm_fn, audit_fn, mgmt_store, mgmt_write_failed, mgmt_text_ok,
@@ -5457,7 +5520,8 @@ void RestApiV1::register_routes(
             if (!mgmt_member_recheck(req, res, "management_group.remove_member", group_id,
                                      agent_id, bound_audit, session->username))
                 return;
-            if (auto removed = mgmt_store->remove_member(group_id, agent_id); !removed) {
+            const auto removed = mgmt_store->remove_member(group_id, agent_id);
+            if (!removed) {
                 spdlog::warn("management_group.remove_member store failure: {}",
                              ::yuzu::log_key_token(removed.error()));
                 (void)detail::emit_behavioral_audit(bound_audit, req, res,
@@ -5468,10 +5532,15 @@ void RestApiV1::register_routes(
                 mgmt_write_failed(res);
                 return;
             }
+            // removed=<bool> tells an actual removal from an idempotent no-op in the audit log
+            // alone; it follows the agent id after a space, as the add_member row's agent_known
+            // token does.
+            const std::string success_detail =
+                agent_id + " removed=" + (*removed ? "true" : "false");
             (void)detail::emit_behavioral_audit(bound_audit, req, res,
                                                 "management_group.remove_member", "success",
-                                                "ManagementGroup", group_id, agent_id);
-            res.set_content(ok_json(JObj().add("removed", true).str()), "application/json");
+                                                "ManagementGroup", group_id, success_detail);
+            res.set_content(ok_json(JObj().add("removed", *removed).str()), "application/json");
         });
 
     // ── Management Group Roles (/api/v1/management-groups/:id/roles) ────
@@ -5542,8 +5611,9 @@ void RestApiV1::register_routes(
 
     sink.Post(R"(/api/v1/management-groups/([a-f0-9]+)/roles)",
               [auth_fn, perm_fn, audit_fn, mgmt_store, rbac_store, mgmt_write_failed, mgmt_text_ok,
-               mgmt_group_confirmed_absent, mgmt_group_not_found,
-               mgmt_error_is_store_fault](const httplib::Request& req, httplib::Response& res) {
+               mgmt_group_confirmed_absent, mgmt_group_not_found, mgmt_error_is_store_fault,
+               mgmt_role_recheck, audit_as_session = audit_as_session_fn_](
+                  const httplib::Request& req, httplib::Response& res) {
                   auto session = auth_fn(req, res);
                   if (!session)
                       return;
@@ -5602,6 +5672,7 @@ void RestApiV1::register_routes(
                   // flip's default-deny instead of an unfiltered role check.
                   httplib::Response probe; // throwaway: the fleet-wide arm, never sent
                   bool authorized = perm_fn(req, probe, "ManagementGroup", "Write");
+                  const bool fleet_wide = authorized; // asked again at the re-check
                   // The ITServiceOwner-of-this-group fallback is decided by the one
                   // shared predicate — same reasoning as the GET handler above.
                   if (!authorized)
@@ -5610,6 +5681,13 @@ void RestApiV1::register_routes(
                   if (!authorized) {
                       res.status = 403;
                       res.set_content(detail::a4_error(res, "forbidden"), "application/json");
+                      return;
+                  }
+
+                  // A group id longer than any group's names no group: 404 with no row, as on the
+                  // member routes, so no row below carries an unbounded target.
+                  if (group_id.size() > kMgmtGroupIdMaxBytes) {
+                      mgmt_group_not_found(res);
                       return;
                   }
 
@@ -5658,6 +5736,43 @@ void RestApiV1::register_routes(
                       return;
                   }
 
+                  // The store's one-to-1024-byte rule (mgmt_group_limits.hpp) is applied here too,
+                  // before any row, so the `attempted` row below never carries an unbounded value;
+                  // the store refuses the same values with the same fixed text.
+                  if (!mgmt_group_role_fields_ok(principal_type, principal_id, role_name)) {
+                      res.status = 400;
+                      res.set_content(
+                          detail::a4_error(res, std::string(kMgmtGroupRoleFieldsInvalidText)),
+                          "application/json");
+                      return;
+                  }
+
+                  // A well-formed id naming no group is a 404 BEFORE any row is written (a refusal
+                  // burns no `attempted` row); an unreadable group is a store fault, never "absent".
+                  const auto exists = mgmt_store->get_group_checked(group_id);
+                  if (!exists) {
+                      spdlog::warn("management_group.assign_role group read failure: {}",
+                                   ::yuzu::log_key_token(exists.error()));
+                      mgmt_write_failed(res);
+                      return;
+                  }
+                  if (!exists->has_value()) {
+                      mgmt_group_not_found(res);
+                      return;
+                  }
+
+                  // Audit-first (see mgmt_role_recheck): the `attempted` row, named for the
+                  // session this route resolved, before anything is changed.
+                  const std::string key = principal_id + ":" + role_name;
+                  const AuditFn bound_audit =
+                      audit_as_session ? audit_as(audit_as_session, *session) : audit_fn;
+                  if (!detail::audit_attempted(bound_audit, req, res, "management_group.assign_role",
+                                               "ManagementGroup", group_id, key))
+                      return;
+                  if (!mgmt_role_recheck(req, res, "management_group.assign_role", group_id, key,
+                                         bound_audit, session->username, fleet_wide, role_name))
+                      return;
+
                   GroupRoleAssignment assignment;
                   assignment.group_id = group_id;
                   assignment.principal_type = principal_type;
@@ -5667,33 +5782,50 @@ void RestApiV1::register_routes(
                   auto result = mgmt_store->assign_role(assignment);
                   if (!result) {
                       if (mgmt_error_is_store_fault(result.error())) {
-                          // A well-formed id naming no group fails the role foreign key:
-                          // 404 with no failure row; any other store fault is a 503.
+                          // The group vanished between the check above and the insert (the
+                          // role foreign key failed): 404, and a `failure` row so the
+                          // `attempted` row is never left without an outcome.
                           if (mgmt_group_confirmed_absent(mgmt_store, group_id)) {
+                              (void)detail::emit_behavioral_audit(
+                                  bound_audit, req, res, "management_group.assign_role", "failure",
+                                  "ManagementGroup", group_id,
+                                  mgmt_group_failure_detail("group_not_found", key));
                               mgmt_group_not_found(res);
                               return;
                           }
                           spdlog::warn("management_group.assign_role store failure: {}",
-                                       result.error());
-                          audit_fn(req, "management_group.assign_role", "failure",
-                                   "ManagementGroup", group_id, "store_error");
+                                       ::yuzu::log_key_token(result.error()));
+                          (void)detail::emit_behavioral_audit(
+                              bound_audit, req, res, "management_group.assign_role", "failure",
+                              "ManagementGroup", group_id,
+                              mgmt_group_failure_detail("store_error", key));
                           mgmt_write_failed(res);
                           return;
                       }
+                      // The store's own refusal (a principal type it does not offer, the engine
+                      // principal): a client error with its fixed text and a `failure` row.
+                      (void)detail::emit_behavioral_audit(
+                          bound_audit, req, res, "management_group.assign_role", "failure",
+                          "ManagementGroup", group_id,
+                          mgmt_group_failure_detail("validation_refused", key));
                       res.status = 400;
                       res.set_content(detail::a4_error(res, result.error()), "application/json");
                       return;
                   }
-                  audit_fn(req, "management_group.assign_role", "success", "ManagementGroup",
-                           group_id, principal_id + ":" + role_name);
+                  // The role is assigned: a lost outcome row keeps the 201 and marks the response
+                  // `Sec-Audit-Failed` (the `attempted` row stands as "started, outcome unknown").
+                  (void)detail::emit_behavioral_audit(bound_audit, req, res,
+                                                      "management_group.assign_role", "success",
+                                                      "ManagementGroup", group_id, key);
                   res.status = 201;
                   res.set_content(ok_json(JObj().add("assigned", true).str()), "application/json");
               });
 
     sink.Delete(
         R"(/api/v1/management-groups/([a-f0-9]+)/roles)",
-        [auth_fn, perm_fn, audit_fn, mgmt_store, rbac_store, mgmt_write_failed,
-         mgmt_text_ok](const httplib::Request& req, httplib::Response& res) {
+        [auth_fn, perm_fn, audit_fn, mgmt_store, rbac_store, mgmt_write_failed, mgmt_text_ok,
+         mgmt_role_recheck, audit_as_session = audit_as_session_fn_](const httplib::Request& req,
+                                                                     httplib::Response& res) {
             auto session = auth_fn(req, res);
             if (!session)
                 return;
@@ -5704,10 +5836,33 @@ void RestApiV1::register_routes(
             }
 
             auto group_id = req.matches[1].str();
+            // A group id longer than any group's can name no group: 404 with no row, as on the
+            // member routes, so the `attempted` row below never carries an unbounded target.
+            if (group_id.size() > kMgmtGroupIdMaxBytes) {
+                res.status = 404;
+                res.set_content(detail::a4_error(res, "group not found"), "application/json");
+                return;
+            }
             auto body = nlohmann::json::parse(req.body, nullptr, false);
             if (body.is_discarded()) {
                 res.status = 400;
                 res.set_content(detail::a4_error(res, "invalid JSON"), "application/json");
+                return;
+            }
+
+            // The body must be an object whose three fields, when present, are strings: checked
+            // here, before the accessors below can throw (a bare 500). Not defaulted either: a
+            // numeric principal_type must not read as "user".
+            const auto is_string_or_absent = [&body](const char* key) {
+                return !body.contains(key) || body[key].is_string();
+            };
+            if (!body.is_object() || !is_string_or_absent("principal_type") ||
+                !is_string_or_absent("principal_id") || !is_string_or_absent("role_name")) {
+                res.status = 400;
+                res.set_content(detail::a4_error(res, "the body must be a JSON object whose "
+                                                      "principal_type, principal_id and role_name "
+                                                      "are strings"),
+                                "application/json");
                 return;
             }
 
@@ -5759,19 +5914,55 @@ void RestApiV1::register_routes(
                 return;
             }
 
-            if (auto unassigned =
-                    mgmt_store->unassign_role(group_id, principal_type, principal_id, role_name);
-                !unassigned) {
+            // Bounded: this route has no length cap (a row over the assign cap, written some other
+            // way, must stay removable), so the audit detail is cut here rather than carrying a
+            // multi-MiB body into the audit store. Each value is cut at the cap of its own field.
+            // The values passed `mgmt_text_ok` (valid UTF-8), so backing the cut up over
+            // continuation bytes ends it on a character boundary.
+            const auto cut = [](const std::string& v, std::size_t cap) {
+                if (v.size() <= cap)
+                    return v;
+                std::size_t n = cap;
+                while (n > 0 && (static_cast<unsigned char>(v[n]) & 0xC0) == 0x80)
+                    --n;
+                return v.substr(0, n) + "~";
+            };
+            const std::string key = cut(principal_id, kMgmtGroupPrincipalIdMaxBytes) + ":" +
+                                    cut(role_name, kMgmtGroupRoleNameMaxBytes);
+
+            // Audit-first (see mgmt_role_recheck): the `attempted` row, named for the session
+            // this route resolved, before anything is removed.
+            const AuditFn bound_audit =
+                audit_as_session ? audit_as(audit_as_session, *session) : audit_fn;
+            if (!detail::audit_attempted(bound_audit, req, res, "management_group.unassign_role",
+                                         "ManagementGroup", group_id, key))
+                return;
+            if (!mgmt_role_recheck(req, res, "management_group.unassign_role", group_id, key,
+                                   bound_audit, session->username, fleet_wide, role_name))
+                return;
+
+            const auto unassigned =
+                mgmt_store->unassign_role(group_id, principal_type, principal_id, role_name);
+            if (!unassigned) {
                 spdlog::warn("management_group.unassign_role store failure: {}",
-                             unassigned.error());
-                audit_fn(req, "management_group.unassign_role", "failure", "ManagementGroup",
-                         group_id, "store_error");
+                             ::yuzu::log_key_token(unassigned.error()));
+                (void)detail::emit_behavioral_audit(
+                    bound_audit, req, res, "management_group.unassign_role", "failure",
+                    "ManagementGroup", group_id, mgmt_group_failure_detail("store_error", key));
                 mgmt_write_failed(res);
                 return;
             }
-            audit_fn(req, "management_group.unassign_role", "success", "ManagementGroup", group_id,
-                     principal_id + ":" + role_name);
-            res.set_content(ok_json(JObj().add("unassigned", true).str()), "application/json");
+            // removed=<bool> tells an actual removal from an idempotent no-op in the audit log
+            // alone. A lost outcome row keeps the 200 and marks the response `Sec-Audit-Failed`
+            // (the `attempted` row stands as "started, outcome unknown").
+            (void)detail::emit_behavioral_audit(
+                bound_audit, req, res, "management_group.unassign_role", "success",
+                "ManagementGroup", group_id,
+                key + "; removed=" + (*unassigned ? "true" : "false"));
+            // `unassigned` stays true (the call is idempotent); `removed` says whether a row went.
+            res.set_content(
+                ok_json(JObj().add("unassigned", true).add("removed", *unassigned).str()),
+                "application/json");
         });
 
     // GET /api/v1/management-groups/agent-count-preview (#4033, #2146 Batch
@@ -8945,14 +9136,15 @@ void RestApiV1::register_routes(
 
     // GET /api/v1/rbac/roles/assignments — fleet-wide "who currently holds
     // which RBAC role", every (principal_type, principal_id, role_name) grant
-    // row on record. Reuses RbacStore::list_all_principal_roles_checked() —
-    // the SAME bulk read build_access_review() (access_review_model.cpp)
-    // already uses as the UP-1 spine for the SOC 2 CC6.2 grant-table export
-    // — rather than a second query. Gated on the SAME dedicated
+    // row on the FLEET-WIDE table. Reads RbacStore::list_all_principal_roles_checked()
+    // only: it does NOT include roles held through a management group. The SOC 2
+    // CC6.2 export (build_access_review, through AccessReviewGrantOwner) is the
+    // complete population, fleet-wide and per management group; this route is
+    // not. Gated on the SAME dedicated
     // `AccessReview:Read` securable that store method was built for, NOT the
     // broader `UserManagement:Read` the plain /rbac/roles catalog route
-    // above uses: this is the complete, ungated grant table (every
-    // principal's role, no management-group confinement), the same
+    // above uses: this is the complete fleet-wide grant table (every
+    // principal's fleet-wide role, no management-group confinement), the same
     // sensitivity class as the access-review export — a second read surface
     // over identical data needs the identical bar. `AccessReview:Read` is
     // already in the RBAC-off authorization-topology floor
@@ -11339,21 +11531,23 @@ void RestApiV1::register_routes(
     // export, ?format=json|csv (default json).
     //
     // #2225 chokepoint note: this is a FLEET-WIDE read of per-*principal*
-    // authorization evidence (every user/group/engine-principal's direct role
-    // grants), gated on the dedicated `AccessReview:Read` securable — seeded
-    // to Administrator + the Reviewer role only — NOT the ADR-0017
-    // `authorize_list_read` admit-then-filter chokepoint every new
-    // per-*agent* list read must use. A management-group-confinement filter
-    // would make this export USELESS as CC6.2 evidence: a reviewer certifying
-    // the fleet must see the ENTIRE grant population, not one operator's
-    // confined slice of it. It remains a global/unconfined evidence read by
-    // design — the dedicated narrow securable now correctly scopes it so
-    // AuditLog:Read holders like Operator/PlatformEngineer can no longer pull
-    // the grant graph.
+    // authorization evidence (every direct role grant, held fleet-wide or on a
+    // management group, one row per principal per scope), gated on the dedicated
+    // `AccessReview:Read` securable — seeded to Administrator + the Reviewer role
+    // only — NOT the ADR-0017 `authorize_list_read` admit-then-filter chokepoint
+    // every new per-*agent* list read must use. The export has no boundary to
+    // FILTER by: a group-scoped grant has a group DIMENSION and is listed with
+    // it, never narrowed by it, and a management-group-confinement filter would
+    // make this export USELESS as CC6.2 evidence: a reviewer certifying the
+    // fleet must see the ENTIRE grant population, not one operator's confined
+    // slice of it. It remains a global/unconfined evidence read by design — the
+    // dedicated narrow securable now correctly scopes it so AuditLog:Read
+    // holders like Operator/PlatformEngineer can no longer pull the grant graph.
     sink.Get(
         "/api/v1/access-reviews/export",
         [perm_fn, auth_fn, audit_fn, auth_db, rbac_store, eps, token_store, directory_sync,
-         metrics_registry](const httplib::Request& req, httplib::Response& res) {
+         access_review_grants, metrics_registry](const httplib::Request& req,
+                                                 httplib::Response& res) {
             if (!perm_fn(req, res, "AccessReview", "Read"))
                 return;
             auto session = auth_fn(req, res);
@@ -11377,8 +11571,13 @@ void RestApiV1::register_routes(
             // regardless of outcome — a slow/failing build_access_review is exactly
             // the signal an on-call needs, not just the happy path.
             const auto build_start = std::chrono::steady_clock::now();
-            auto rows_res = build_access_review(auth_db, rbac_store, eps, token_store, directory_sync);
-            if (metrics_registry) {
+            auto rows_res = build_access_review(auth_db, rbac_store, eps, token_store, directory_sync,
+                                          access_review_grants);
+            // A budget refusal builds nothing and takes about a millisecond: it is not a build
+            // latency and would skew the histogram this series exists to show.
+            const bool refused_busy =
+                !rows_res && rows_res.error() == AccessReviewGrantOwner::kPopulationBusyMessage;
+            if (metrics_registry && !refused_busy) {
                 const std::chrono::duration<double> elapsed =
                     std::chrono::steady_clock::now() - build_start;
                 metrics_registry->histogram("yuzu_access_review_export_duration_seconds")
@@ -11416,7 +11615,9 @@ void RestApiV1::register_routes(
                 audit_emitted =
                     audit_fn(req, "access_review.exported", "success", "AccessReview", "",
                             "format=" + format + " rows=" + std::to_string(rows.size()) +
-                                " rbac_enforcement=" + rbac_enforcement);
+                                " rbac_enforcement=" + rbac_enforcement +
+                                " group_scoped_rows=" +
+                                std::to_string(count_group_scoped_rows(rows)));
             } catch (const std::exception& ex) {
                 spdlog::warn("access_review.exported audit emission threw: {}", ex.what());
             }
@@ -11446,6 +11647,9 @@ void RestApiV1::register_routes(
                 arr.add(JObj()
                             .add("principal_type", r.principal_type)
                             .add("principal_id", r.principal_id)
+                            .add("scope", std::string(scope_kind(r.scope_group_id)))
+                            .add("scope_group_id", r.scope_group_id)
+                            .add("scope_group_name", r.scope_group_name)
                             .add("display_name", r.display_name)
                             .add("owner_or_email", r.owner_or_email)
                             .raw("roles", roles.str())
@@ -11571,7 +11775,7 @@ void RestApiV1::register_routes(
     sink.Post(
         "/api/v1/access-reviews",
         [perm_fn, auth_fn, audit_fn, access_review_store, auth_db, rbac_store, eps, token_store,
-         directory_sync, metrics_registry,
+         directory_sync, access_review_grants, metrics_registry,
          ar_refuse_browser_write](const httplib::Request& req, httplib::Response& res) {
             if (!perm_fn(req, res, "AccessReview", "Attest"))
                 return;
@@ -11616,7 +11820,8 @@ void RestApiV1::register_routes(
                 return;
             }
 
-            auto rows_res = build_access_review(auth_db, rbac_store, eps, token_store, directory_sync);
+            auto rows_res = build_access_review(auth_db, rbac_store, eps, token_store, directory_sync,
+                                          access_review_grants);
             if (!rows_res) {
                 res.status = 503;
                 res.set_content(detail::a4_error(res, rows_res.error(),
@@ -11663,7 +11868,9 @@ void RestApiV1::register_routes(
                 open_audit_emitted =
                     audit_fn(req, "access_review.campaign_opened", "success", "AccessReview",
                             *open_res, "grants=" + std::to_string(frozen.size()) +
-                                           " rbac_enforcement=" + rbac_enforcement);
+                                           " rbac_enforcement=" + rbac_enforcement +
+                                           " group_scoped_grants=" +
+                                           std::to_string(count_group_scoped_grants(frozen)));
             } catch (const std::exception& ex) {
                 spdlog::warn("access_review.campaign_opened audit emission threw: {}", ex.what());
             }
@@ -11737,8 +11944,10 @@ void RestApiV1::register_routes(
                 // store's only writer (the POST /api/v1/access-reviews handler
                 // above) always freezes it as a JObj().str() JSON object, so it is
                 // always valid JSON here — never caller-supplied text.
-                // Oldest first. previous_decision "" means "not recorded" (a decision
-                // backfilled from before the history table), never "pending".
+                // Oldest first. previous_decision "" means "not recorded", never "pending".
+                // The served enum deliberately omits "": a fresh database never stores it (the
+                // store writes pending|attested|flagged_revoke); only a database the deployment
+                // contract excludes can hold a backfilled one, and it is passed through, not remapped.
                 JArr history;
                 for (const auto& h : a.history)
                     history.add(JObj()

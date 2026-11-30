@@ -119,6 +119,7 @@ class AppUsageStore; // wave 7 PR7.2 app-usage projection (get_agent_app_usage)
 // engine-principal lifecycle tools (ADR-1005 item 2b). Forward-declared
 // (pointer-only here); the .cpp includes engine_principal_store.hpp.
 class EnginePrincipalStore;
+class AccessReviewGrantOwner; // #6969, borrowed (access-review grant population)
 // Periodic Access Reviews (SOC 2 CC6.2) — the campaign store plus the
 // optional read-model enrichment dep. Forward-declared (pointer-only in
 // build_handler/register_routes); the .cpp includes access_review_store.hpp /
@@ -486,6 +487,14 @@ public:
     /// wiring is a follow-up task (server.cpp is out of scope for this PR).
     void set_engine_principal_store(EnginePrincipalStore* store) {
         engine_principal_store_ = store;
+    }
+    /// #6969 - the cross-store grant owner `export_access_review` and `open_access_review` read
+    /// the grant population through (fleet-wide AND management-group role grants, one
+    /// statement). Borrowed; must outlive this object; set BEFORE the first request (same
+    /// contract as `set_engine_principal_store`). Unset (nullptr) = both tools answer
+    /// `kInternalError` with a retry hint, never a fleet-grants-only list.
+    void set_access_review_grant_owner(const AccessReviewGrantOwner* owner) {
+        access_review_grant_owner_ = owner;
     }
     /// The SAME `ApiTokenStore` instance server.cpp wires everywhere else —
     /// not an engine-only store. Used here for `create_token`(engine
@@ -1466,6 +1475,7 @@ private:
     // BOTH to the same store. Follow-up: unify onto the member. Nullable;
     // every tool checks before use and answers a clean "unavailable" error.
     EnginePrincipalStore* engine_principal_store_{nullptr};
+    const AccessReviewGrantOwner* access_review_grant_owner_{nullptr}; // #6969, borrowed
     ApiTokenStore* engine_credential_store_{nullptr};
     OwnerExistsFn owner_exists_fn_;
     // #3685 — see ClassifyFn's doc comment above: unset means

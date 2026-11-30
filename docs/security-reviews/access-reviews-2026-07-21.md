@@ -171,7 +171,9 @@ oversight, for three reasons:
    engine principal), not facts scoped to a device or management group. The
    ADR-0017 gate exists specifically to stop a confined operator from seeing
    agents outside their groups; a role grant has no analogous "which
-   management group is this grant in" dimension.
+   management group is this grant in" dimension. *(Amended by the addendum
+   of 2026-11-27 (#6969): a management-group role grant does have a group
+   dimension; it is listed with it and is not filtered by it.)*
 2. **A confinement-filtered slice would be worthless as evidence.** Even a
    contrived per-operator filter (e.g. "only show grants for principals who
    touch my devices") would produce a partial certification — and a partial
@@ -433,7 +435,9 @@ reference.
   real completeness gap the original roster-walk design had: a grant
   belonging to a principal outside every roster was previously invisible
   to the export — a false negative in exactly the evidence this feature
-  exists to produce. ✅
+  exists to produce. ✅ *(The grant read is now
+  `AccessReviewGrantOwner::read_all_checked()` over both grant tables; see
+  the update of 2026-11-27 (#6969) below.)*
 - **CSV formula-injection neutralization (hardening round, CWE-1236).**
   `to_csv` prefixes any field whose first byte is `=`/`+`/`-`/`@`/tab/CR
   with a literal `'` before the RFC-4180 quoting pass. Several exported
@@ -468,7 +472,8 @@ reference.
   flattened onto the user's row; it is visible on the group's own row. A
   future "resolved effective access" column is a candidate follow-up but
   would need a new reverse group-membership bulk accessor `RbacStore` does
-  not currently expose.
+  not currently expose. *(Since the addendum of 2026-11-27 (#6969) "direct
+  grants" means direct at fleet scope and at management-group scope.)*
 - **`source="scim"` is forward-compat, not yet populated** by any SCIM
   write path — reserved so the field does not need a schema/API change once
   SCIM-provisioned-user provenance is threaded through.
@@ -721,8 +726,7 @@ copy of the file can account for the difference.
 ## Addendum (2026-11-26, #6969): a grant is keyed by its scope
 
 This addendum records what the #6969 attestation-scope change alters in the statements above. It adds the
-scope to the identity of a grant; it does not change which grants are listed (the campaign population is
-unchanged, see below).
+scope to the identity of a grant; the change in which grants are listed is the update of 2026-11-27 below.
 
 - **Identity.** A grant is `(campaign_id, principal_type, principal_id, role_name, scope_group_id)`.
   `scope_group_id` is `""` for a fleet-wide grant and the management group's id otherwise. A fleet-wide and a
@@ -750,4 +754,71 @@ unchanged, see below).
   role are not yet in a campaign. Clause (3) of the routed concern (grant-table-driven completeness) is
   therefore met for the fleet-wide table only, and #6969 stays open until the group-role grants join the
   population. The gate, flag != revoke, append-only history with no prune, and reviewer != subject are
-  unchanged and apply per scoped grant.
+  unchanged and apply per scoped grant. *(The population statement in this
+  bullet is superseded by the addendum of 2026-11-27 (#6969) below.)*
+
+## Update (#6969, 2026-11-27): the population includes management-group role grants
+
+This update supersedes the statements above that give the population as the fleet-wide grant table alone (the #2225 reason 1, the direct-grants bullet, the completeness bullet that names `list_all_principal_roles_checked()`, and the "What did not change" bullet of the 2026-11-26 addendum) and leaves their text in place. It changes which grants are
+listed; the gate, flag != revoke, append-only history with no prune, and reviewer != subject are unchanged.
+
+- **"#2225 global gate", reason 1.** Reason 1 said a role grant has no management-group dimension. A role
+  assigned on a management group (`management_group_store.management_group_roles`) does. The export is the
+  complete population by design, so such a grant is listed WITH its group (`scope`, `scope_group_id`,
+  `scope_group_name`) and is not filtered BY it. The gate stays global and dedicated (`AccessReview:Read`,
+  `AccessReview:Attest`), never `authorize_list_read` and never `AuditLog:*`: a confined slice is still
+  worthless as evidence, which is reason 2.
+- **User rows show direct grants only.** A user row now lists the user's direct grants at fleet scope and, as
+  its own row, at management-group scope (one row per `(principal_type, principal_id, scope)`). Access a
+  person holds through membership of an IdP or RBAC group is still not flattened onto the person's row: a
+  group that holds a grant is one row, its members are not listed.
+- **"What did not change" in the 2026-11-26 addendum.** The population no longer comes from
+  `RbacStore::list_all_principal_roles_checked()` alone. It comes from `AccessReviewGrantOwner::read_all_checked()`,
+  which reads `rbac_store.principal_roles` and `management_group_store.management_group_roles` (joined to
+  `management_groups` for the name) in one statement on one snapshot, so a grant moved between the two scopes
+  by a concurrent writer is listed exactly once. The guarantee covers the grant spine only: the role-permission
+  memo and the roster reads are separate statements, so they can be a moment older and change display metadata,
+  never whether a grant appears. Clause (3) of the routed concern (grant-table-driven completeness) is now met
+  for both tables.
+- **Failure.** A missing grant owner, a pool-acquire timeout (2 seconds) or a failed query is an error:
+  the export and open answer `503` (REST) or an internal error with a retry hint (MCP), and the two pages show
+  their unavailable state. It is counted by `yuzu_access_review_grant_read_degrade_total{reason}`. It is never a
+  fleet-only or partial list.
+- **Memory bound.** At most three populations are built at once (`access_review_inflight.hpp`); a fourth request is
+  refused with the same `503` or internal error, counted as `concurrency_budget`, and builds nothing. Measured on
+  2026-11-28 on one test server with 1.02 million grant rows (20,000 principals with 50 groups each): a single JSON
+  export, in a process that had already served a smaller run, peaked at about 2.9 GB resident, eight concurrent exports peaked at 12.2 GB without the bound
+  (14.9 GB process high-water over the whole test run), and with the bound (three served, five refused) the sampled
+  resident peak was 6.2 GB and the process high-water 9.0 GB. The export
+  stays unpaginated and complete, so the bound is on how many exist at once, never on how many rows one holds. Three in
+  flight is not a hard memory cap: the response body the HTTP layer holds after the handler returns, and memory the
+  process keeps after a burst, are outside it. One principal can hold all three slots (the work stays within its own
+  privilege and every completed build is attributable), and the Access and Settings pages share the budget with the export.
+- **Row semantics.** `effective_permission_count` is per row (the distinct allow permissions of that row's
+  roles). A group row's permissions apply to that group's devices and its descendant groups' devices; the
+  export is assignment evidence, not a historical device-reach record, because it freezes neither the hierarchy
+  nor the membership. A group's id is not a permanent group incarnation (an id can be reused after delete and
+  create), so a frozen group grant is identified by its id AND the name frozen in `grant_snapshot` at open AND
+  the campaign's open time; nothing dereferences the live group after open.
+- **Audit.** `access_review.exported` gains `group_scoped_rows=<m>` (export rows at management-group scope) and
+  `access_review.campaign_opened` gains `group_scoped_grants=<m>` (frozen grants at management-group scope),
+  always present and appended after the earlier tokens. The units differ (rows against grants), hence two names.
+
+**Disclosed limits (#6969).**
+
+- **A role with no permission entry.** `management_group_roles.role_name` has no foreign key, so a group role
+  row can name a role that was deleted. The model's permission memo has no entry for it, so a row whose only
+  roles are such roles freezes `effective_permission_count` 0.
+- **A group name is operator-chosen text.** A group named like the orphan rendering ("name unavailable (X)")
+  reads the same as an orphan in the Scope column. The group id is in the cell's tooltip and in the CSV
+  `scope_group_id` column.
+- **One malformed grant row blocks opening a campaign.** A grant row whose principal type is outside `user`,
+  `group` and `engine` cannot be frozen (the attestation tables check the type), so opening a campaign
+  fails until the row is corrected. The export lists the row, so it can be found there.
+- **A grant whose ids are empty or too long blocks opening a campaign.** A role or principal id that is empty or
+  longer than 1024 bytes cannot be attested, so `open_campaign` refuses the whole open with `400` (the attest text,
+  with the first such grant: its position among the frozen grants, its fields and scope each cut to 64 bytes, and, when there are several, how many in all) instead of freezing a grant that would
+  stay pending for good. This holds for a fleet-wide grant as well. The grant is never dropped or shortened; the
+  export lists it, so it can be found there. The group role assignment write bounds the three fields at 1024
+  bytes where it is written (a delegated `ManagementGroup:Write` holder could otherwise have made every open fail),
+  so the remaining sources are dormant: no route creates a role (`RbacStore::create_role` has no production caller) and an engine principal id (unbounded on MCP, a slug of 128 bytes on REST) cannot hold a built-in (system) role, and the only role it could hold is a custom one that no route can create, so it never reaches the grant table. A grant that still holds one, through a bypassed write, is found in the export and a group role is removed with `DELETE /api/v1/management-groups/{id}/roles`.

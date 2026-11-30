@@ -270,3 +270,59 @@ TEST_CASE("reviews authz: RBAC on; Read without Attest is admitted and the quiet
     CHECK(r.audit_actions ==
           std::vector<std::string>{"access_review.list", "access_review.get", "access_review.exported"});
 }
+
+// #6969 B13 (D14): the export now lists management-group role grants, so the question is who can
+// read them. A principal whose ONLY AccessReview grant is held on a management group (no
+// fleet-wide grant) must be refused by the GLOBAL gates on all three fragments, with RBAC on:
+// a group-scoped role never satisfies a global securable, and a group is targeting, not an authz
+// exemption. The role is assigned through ManagementGroupStore, the production authoring path.
+TEST_CASE("reviews authz: RBAC on; AccessReview held only on a management group is refused by the "
+          "global gates (#6969 B13)",
+          "[pg][access-reviews][authz][6969]") {
+    YUZU_REQUIRE_PG_DB_TPL(db_, reviews_page_tpl);
+    Rig r{db_.dsn()};
+    r.rbac.set_rbac_enabled(true);
+    REQUIRE(r.rbac.create_role({.name = "GroupReviewer", .description = "review perms, group scope"})
+                .has_value());
+    REQUIRE(r.rbac.set_permission({"GroupReviewer", "AccessReview", "Read", "allow"}).has_value());
+    REQUIRE(r.rbac.set_permission({"GroupReviewer", "AccessReview", "Attest", "allow"}).has_value());
+    ManagementGroup g;
+    g.id = "grp-reviewers";
+    g.name = "Reviewer Group";
+    g.created_by = "test";
+    auto gid = r.mgmt_bundle->create_group(g);
+    REQUIRE(gid.has_value());
+    REQUIRE(r.mgmt_bundle->assign_role({*gid, "user", "bob", "GroupReviewer"}).has_value());
+    const auto cookie = r.session("bob", auth::Role::user);
+    for (const std::string& p : {std::string(kCampaigns), r.campaign_path(), std::string(kGrants)}) {
+        INFO(p);
+        const auto res = r.get(p, cookie);
+        REQUIRE(res);
+        CHECK(res->status == 403);
+    }
+    CHECK(r.reads == 0);
+}
+
+// B13 positive control: the SAME role with the SAME permissions, held fleet-wide, is admitted on
+// all three fragments. Without it the refusal above could be a mis-built persona (wrong role,
+// missing permission) instead of the scope rule.
+TEST_CASE("reviews authz: RBAC on; the same AccessReview role held fleet-wide is admitted "
+          "(#6969 B13 positive control)",
+          "[pg][access-reviews][authz][6969]") {
+    YUZU_REQUIRE_PG_DB_TPL(db_, reviews_page_tpl);
+    Rig r{db_.dsn()};
+    r.rbac.set_rbac_enabled(true);
+    REQUIRE(r.rbac.create_role({.name = "GroupReviewer", .description = "review perms, fleet scope"})
+                .has_value());
+    REQUIRE(r.rbac.set_permission({"GroupReviewer", "AccessReview", "Read", "allow"}).has_value());
+    REQUIRE(r.rbac.set_permission({"GroupReviewer", "AccessReview", "Attest", "allow"}).has_value());
+    REQUIRE(r.rbac.assign_role({"user", "bob", "GroupReviewer"}).has_value());
+    const auto cookie = r.session("bob", auth::Role::user);
+    for (const std::string& p : {std::string(kCampaigns), r.campaign_path(), std::string(kGrants)}) {
+        INFO(p);
+        const auto res = r.get(p, cookie);
+        REQUIRE(res);
+        CHECK(res->status == 200);
+    }
+    CHECK(r.denied_rows() == 0);
+}

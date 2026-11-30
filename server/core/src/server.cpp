@@ -294,6 +294,7 @@
 #include "preflight_run_store.hpp"
 #include "vuln_finding_store.hpp"
 #include "access_review_store.hpp" // Periodic Access Reviews (SOC 2 CC6.2) — campaign persistence
+#include "access_review_grant_owner.hpp" // #6969: fleet + management-group grant spine, one statement
 #include "clock_drift_monitor.hpp" // HA WS-1/1a — backward wall-clock drift detector (ADR-2002 §4)
 #include "session_store.hpp"       // HA WS-1/1a — durable operator sessions (ADR-2002 §4)
 #include "preflight_runner.hpp"
@@ -1073,6 +1074,14 @@ public:
         for (auto decision : {"attested", "flagged_revoke"}) {
             metrics_.counter("yuzu_access_review_attestations_total", {{"decision", decision}});
         }
+        // Failed reads of the grant population (the AccessReviewGrantOwner read behind the export,
+        // the campaign open and both grants tables), and requests refused past the in-flight
+        // budget. Pre-seeded at zero by the owner's constructor.
+        metrics_.describe("yuzu_access_review_grant_read_degrade_total",
+                          "Failed or refused reads of the access-review grant population "
+                          "(fleet-wide and management-group role grants), by reason "
+                          "(pool_acquire_timeout|query_error|concurrency_budget)",
+                          "counter");
         // Attestations refused by the reviewer-differs-from-the-subject rule, on BOTH surfaces
         // (counted inside the shared gate in access_review_attest_gate.hpp, so the MCP twin is
         // counted here, unlike the four counters above). `surface` and `reason` are closed sets,
@@ -8260,6 +8269,15 @@ public:
                     {"management_groups", "management_group_members", "management_group_roles"});
             }
         }
+        // #6969: the access-review grant owner reads rbac_store.principal_roles and
+        // management_group_store.management_group_roles in ONE statement, so both stores must be
+        // open on this one pool. Borrows the pool like every store; counts its faults on
+        // metrics_. A null owner fails the export, the campaign open and the pages closed.
+        if (pg_pool_ && rbac_store_ && mgmt_group_store_ && mgmt_group_store_->is_open() &&
+            !startup_failed_) {
+            access_review_grant_owner_ =
+                std::make_unique<AccessReviewGrantOwner>(*pg_pool_, &metrics_);
+        }
         if (mgmt_group_store_ && mgmt_group_store_->is_open() && !startup_failed_) {
             // #1453 — make device visibility honor the RBAC-disabled posture.
             // When RBAC is globally off there are no per-user
@@ -12905,9 +12923,11 @@ public:
             gateway_service_->set_gateway_route_store(nullptr);
         gateway_route_store_.reset();
         // AccessReviewStore borrows pg_pool_ — drop before the pool. No background
-        // thread borrows it (only rest_api_v1_/mcp_server_ hold a raw pointer, and
-        // every HTTP/MCP handler thread is already quiesced by the drain above);
+        // thread borrows it (the REST, MCP and Settings route modules and the Access
+        // page's grants_fn hold a raw pointer to the grant owner, and every HTTP/MCP
+        // handler thread is already quiesced by the drain above);
         // keep the ADR-0012 teardown discipline so a future consumer can't UAF.
+        access_review_grant_owner_.reset(); // #6969: borrows pg_pool_, drop before the pool
         access_review_store_.reset();
         // ApiTokenStore borrows pg_pool_ — drop before the pool. No background
         // thread borrows it (only auth_routes_/settings_routes_/rest_api_v1_
@@ -19100,15 +19120,21 @@ private:
                 },
                 .grants_fn = [this]()
                     -> std::expected<yuzu::server::access_reviews::GrantsView, std::string> {
-                    // The same read as GET /api/v1/access-reviews/export (the grant TABLE,
-                    // never a roster walk, so orphan grants are kept).
+                    // The same read as GET /api/v1/access-reviews/export (the grant TABLES,
+                    // fleet and management-group scope in one statement, never a roster walk,
+                    // so orphan grants are kept).
                     auto rows = build_access_review(auth_mgr_.auth_db_ptr(), rbac_store_.get(),
                                                     engine_principal_store_.get(),
-                                                    api_token_store_.get(), directory_sync_.get());
+                                                    api_token_store_.get(), directory_sync_.get(),
+                                                    access_review_grant_owner_.get());
                     if (!rows)
                         return std::unexpected(rows.error());
+                    // Copy the slot BEFORE the rows move: the view outlives `rows`, and the move
+                    // below slices only the vector part, never the lease.
+                    auto lease = rows->lease();
                     return yuzu::server::access_reviews::GrantsView{
-                        std::move(*rows), access_review_rbac_enforcement(rbac_store_.get())};
+                        std::move(*rows), access_review_rbac_enforcement(rbac_store_.get()),
+                        std::move(lease)};
                 },
             });
 
@@ -19798,6 +19824,8 @@ private:
         if (engine_principal_store_) {
             settings_routes_->set_engine_principal_store(engine_principal_store_.get());
         }
+        // #6969: the Access Reviews grants fragment reads through the owner; null = "unavailable".
+        settings_routes_->set_access_review_grant_owner(access_review_grant_owner_.get());
         // Access-review (CC6.2) Settings fragment deps — nullable, same
         // deferred-wiring posture as set_engine_principal_store above: an
         // unwired store leaves the fragment rendering an "unavailable" notice
@@ -24864,6 +24892,9 @@ private:
             rest_api_v1_->set_engine_principal_store(engine_principal_store_.get());
             rest_api_v1_->set_user_exists_fn(engine_owner_exists_fn);
         }
+        // #6969: the access-review export and open read through the owner (captured at
+        // registration, so before register_routes); null = both answer 503.
+        rest_api_v1_->set_access_review_grant_owner(access_review_grant_owner_.get());
         // #4981 PR-2 — see scope_evaluate_fn's own comment above. MUST run
         // BEFORE register_routes(), same timing contract as the two setters
         // immediately above.
@@ -26087,6 +26118,9 @@ private:
                     }
                     return out;
                 });
+            // #6969: export_access_review / open_access_review read through the owner; null = both
+            // tools answer kInternalError with a retry hint.
+            mcp_server_->set_access_review_grant_owner(access_review_grant_owner_.get());
             if (engine_principal_store_) {
                 mcp_server_->set_engine_principal_store(engine_principal_store_.get());
                 mcp_server_->set_engine_credential_store(api_token_store_.get());
@@ -26932,6 +26966,9 @@ private:
     // during shutdown. Do not reorder these two.
     std::unique_ptr<RbacStore> rbac_store_;
     std::unique_ptr<ManagementGroupStore> mgmt_group_store_;
+    // #6969: reads the RBAC and management-group grant tables in one statement; declared AFTER
+    // both stores (it borrows only `pg_pool_`, but is meaningful only while both are open).
+    std::unique_ptr<AccessReviewGrantOwner> access_review_grant_owner_;
     // F5 (Hermes pass-2 MEDIUM M3): engine_principal_store_ MUST be declared
     // BEFORE api_token_store_ — order is load-bearing, same pattern as the
     // rbac_store_/mgmt_group_store_ note above. api_token_store_'s

@@ -1326,7 +1326,9 @@ Remove an agent from a management group.
 }
 ```
 
-**Errors:** `400` if `agent_id` is over 256 bytes (`agent_id must be at most 256 bytes`; no audit row), and `400` if it contains a NUL or other control byte, or is not valid UTF-8 (audited `management_group.remove_member`, `result=denied`, `detail=invalid_agent_id`); a member whose stored id already carries a control byte therefore cannot be removed through this route (see the upgrade note in `upgrading.md`). `404` if the group id in the path is over 256 bytes (no row). There is no check that the group or the member exists: removing an absent member, or from a group that does not exist, answers `200` and writes the `attempted` and `success` rows for a change that did nothing. `503` if the store could not apply the removal (audited `result=failure`, `detail=store_error <agent_id>`). `503` with `Sec-Audit-Failed: true` if the `attempted` audit row that is written before the removal cannot be stored: nothing is removed. `removed: true` and the success audit row are only produced after the store reports the removal. If only the outcome row cannot be stored the `200` stands and the response carries `Sec-Audit-Failed: true`. The session and the permission are checked again after the `attempted` row.
+`removed` is `true` when a static member row was removed and `false` when none matched: an absent member, an absent group or a dynamic member (the snapshot of a `Service:` group, which this call never removes; the root group's enrolment rows are static, so this call removes one and the agent rejoins at its next registration). Either is a `200`, not an error, so a mistyped `agent_id` can be told from a removal. The success audit row records the same as `removed=true` or `removed=false` after the agent id; read it from a `result=success` row only, because the agent id is caller text that may hold spaces (see `audit-log.md`).
+
+**Errors:** `400` if `agent_id` is over 256 bytes (`agent_id must be at most 256 bytes`; no audit row), and `400` if it contains a NUL or other control byte, or is not valid UTF-8 (audited `management_group.remove_member`, `result=denied`, `detail=invalid_agent_id`); a member whose stored id already carries a control byte therefore cannot be removed through this route (see the upgrade note in `upgrading.md`). `404` if the group id in the path is over 256 bytes (no row). There is no check that the group or the member exists: removing an absent member, or from a group that does not exist, answers `200` and writes the `attempted` and `success` rows for a change that did nothing. `503` if the store could not apply the removal (audited `result=failure`, `detail=store_error <agent_id>`). `503` with `Sec-Audit-Failed: true` if the `attempted` audit row that is written before the removal cannot be stored: nothing is removed. The success response and the success audit row are produced only after the store has answered. If only the outcome row cannot be stored the `200` stands and the response carries `Sec-Audit-Failed: true`. The session and the permission are checked again after the `attempted` row.
 
 ---
 
@@ -1411,7 +1413,7 @@ Assign a role to a principal within this management group. Only the `Operator` a
 }
 ```
 
-**Other errors:** `400` if `role_name`, `principal_id` or `principal_type` contains a NUL or other control byte (audited `management_group.assign_role`, `result=denied`, `detail=invalid_role_name`, `invalid_principal_id` or `invalid_principal_type`), or if any of the three is not valid UTF-8; `400` (no audit row) if `principal_type` is anything other than `user` or `group` (`engine` is refused by the store with its own `400`, since engine principals cannot hold scoped role assignments); once the body is a JSON object whose `principal_type`, `principal_id` and `role_name`, where present, are strings, with `principal_id` and `role_name` present (`400`, no row, otherwise), the permission check comes first, so a caller without rights on the group gets `403` and no `management_group.*` audit row whatever the field values hold (the permission check writes its own `auth.*` denied row); `404` if the group does not exist (no audit row, no retry hint); `503` if the store could not apply the assignment (audited `result=failure`, `detail=store_error`, with a retry hint). `assigned: true` and the success audit row are only produced after the store reports the assignment.
+**Other errors:** `400` if `role_name`, `principal_id` or `principal_type` contains a NUL or other control byte (audited `management_group.assign_role`, `result=denied`, `detail=invalid_role_name`, `invalid_principal_id` or `invalid_principal_type`), or if any of the three is not valid UTF-8; `400` (no audit row) if `principal_id` is longer than 1024 bytes (`principal_type, principal_id and role_name must be 1-1024 bytes`; the access review freezes and attests this row by exactly those fields, so a longer one could never be reviewed; an empty `principal_id` or `role_name`, a `role_name` other than Operator or Viewer, and a bad `principal_type` are answered earlier by their own refusals); `400` (no audit row) if `principal_type` is anything other than `user` or `group` (`engine` is refused by the store with its own `400`, since engine principals cannot hold scoped role assignments); once the body is a JSON object whose `principal_type`, `principal_id` and `role_name`, where present, are strings, with `principal_id` and `role_name` present (`400`, no row, otherwise), the permission check comes first, so a caller without rights on the group gets `403` and no `management_group.*` audit row whatever the field values hold (the permission check writes its own `auth.*` denied row); `404` (no audit row, after the permission check) if the group id in the path is over 256 bytes; `404` if the group does not exist when the request is checked (no audit row, no retry hint; a group deleted after the `attempted` row is stored writes a `group_not_found` failure row and answers `404` too); `503` if the store could not apply the assignment (audited `result=failure`, `detail=store_error <principal_id>:<role_name>`, with a retry hint). **Audit-first (#6969, ADR-0033 section 9):** a `management_group.assign_role` `result=attempted` row is stored before the assignment, and `503` with `Sec-Audit-Failed: true` answers (nothing assigned) when it cannot be stored; the session and the permission are decided again after it (`401` / `403`, `result=failure`, `session_revoked` / `permission_revoked`); the engine-principal refusal is a `400` with its own fixed message and a `validation_refused` failure row; a lost outcome row keeps the `201` and sets `Sec-Audit-Failed: true`. The rows and their details are in `audit-log.md`.
 
 ---
 
@@ -1435,12 +1437,14 @@ Remove a role assignment from this management group.
 
 ```json
 {
-  "data": { "unassigned": true },
+  "data": { "unassigned": true, "removed": true },
   "meta": { "api_version": "v1" }
 }
 ```
 
-**Errors:** `400` if `role_name`, `principal_id` or `principal_type` contains a NUL or other control byte, or is not valid UTF-8 (audited `management_group.unassign_role`, `result=denied`, `detail=invalid_role_name`, `invalid_principal_id` or `invalid_principal_type`); a grant whose stored `principal_id` or `role_name` already carries a control byte therefore cannot be removed through this route (see the upgrade note in `upgrading.md`). `503` if the store could not apply the removal (audited `result=failure`, `detail=store_error`). `unassigned: true` and the success audit row are only produced after the store reports the removal.
+`unassigned` is always `true` on success: the call is idempotent, and removing a grant that is not held is not an error. `removed` is `true` when a grant row was removed and `false` when none matched, so a mistyped `principal_id` or `role_name` can be told from a removal; the audit row records the same as `removed=true` or `removed=false`.
+
+**Errors:** `400` if the body is not a JSON object whose `principal_type`, `principal_id` and `role_name` are strings (no audit row); `400` if `role_name`, `principal_id` or `principal_type` contains a NUL or other control byte, or is not valid UTF-8 (audited `management_group.unassign_role`, `result=denied`, `detail=invalid_role_name`, `invalid_principal_id` or `invalid_principal_type`); a grant whose stored `principal_id` or `role_name` already carries a control byte therefore cannot be removed through this route (see the upgrade note in `upgrading.md`). `404` (no audit row; answered before the permission check and the body checks) if the group id in the path is over 256 bytes; a group that does not exist within that bound is the idempotent call (`200`, `removed:false`, with its two rows), so a row that names a deleted group stays removable; `503` if the store could not apply the removal (audited `result=failure`, `detail=store_error <principal_id>:<role_name>`). **Audit-first (#6969, ADR-0033 section 9):** a `management_group.unassign_role` `result=attempted` row is stored before the removal, and `503` with `Sec-Audit-Failed: true` answers (nothing removed) when it cannot be stored; the session and the permission are decided again after it (`401` / `403`, `result=failure`, `session_revoked` / `permission_revoked`); a lost outcome row keeps the `200` and sets `Sec-Audit-Failed: true`. The success response and the success audit row are produced only after the store has answered; a store-fault `503` writes the failure row and no success row. The rows and their details are in `audit-log.md`.
 
 ---
 
@@ -3730,12 +3734,14 @@ Check whether the current user has a specific permission.
 #### `GET /api/v1/rbac/roles/assignments`
 
 Fleet-wide "who currently holds which RBAC role": every
-`(principal_type, principal_id, role_name)` grant row on record, across all
-three principal types (user/group/engine), in one bulk read. This reuses the
-same `RbacStore::list_all_principal_roles_checked()` bulk read the SOC 2
-CC6.2 access-review export (`GET /api/v1/access-reviews/export`) is built on
-— it is the complete, ungated grant table, not a management-group-confined
-slice.
+`(principal_type, principal_id, role_name)` grant row held fleet-wide, across
+all three principal types (user/group/engine), in one bulk read of
+`RbacStore::list_all_principal_roles_checked()`. It is the complete, ungated
+fleet-wide grant table, not a management-group-confined slice. It lists
+**fleet-wide grants only**: a role granted on a management group does not
+appear here. For the complete grant population, management-group role grants
+included, use the access-review export (`GET /api/v1/access-reviews/export`),
+which lists one row per principal per scope.
 
 **Permission:** `AccessReview:Read` — the SAME dedicated securable the
 access-review export uses, deliberately **not** `UserManagement:Read` like
@@ -3753,7 +3759,7 @@ reach this class of surface without full Administrator authority).
 No pagination: `list_all_principal_roles_checked()` is a single bulk read
 with no limit/offset, and the response carries no `pagination` block at all
 (matching `GET /api/v1/access-reviews`, the route this one mirrors) — a
-`data` array of the complete grant table plus `meta` only.
+`data` array of the complete fleet-wide grant table plus `meta` only.
 
 Self-audited as `rbac.assignments.list`.
 
@@ -5042,8 +5048,8 @@ row fails to persist, the response carries a `Sec-Audit-Failed: true` header
 
 ### Access Reviews
 
-Periodic access reviews (SOC 2 **CC6.2**) — a fleet-wide export of every
-principal's current role grants, plus a durable attestation-campaign
+Periodic access reviews (SOC 2 **CC6.2**) — an export of every
+current direct role grant, held fleet-wide or on a management group, plus a durable attestation-campaign
 workflow so a reviewer (manager/security) can sign off on each grant or
 flag it for revocation. Covers all three RBAC principal types: **user**,
 **group**, and **engine**.
@@ -5086,7 +5092,8 @@ shorthand names `data` and `meta` itself it is shown as written). The JSON expor
 `rbac_enforcement` beside them; the CSV export (`?format=csv`) is not wrapped.
 
 **Grant-table-driven completeness.** The export and every campaign freeze
-are driven by the grant table, not a roster walk — a principal with **zero**
+are driven by the grant tables (fleet-wide and management-group role grants,
+read together in one statement), not a roster walk — a principal with **zero**
 role grants produces no row (the export answers "who currently has access",
 not "who exists"), while a grant belonging to a principal that matches
 nothing in any roster (a since-deleted user, a stale IdP row, an OIDC/SSO
@@ -5098,10 +5105,28 @@ rationale and the non-atomic cross-substrate read caveat.
 
 #### `GET /api/v1/access-reviews/export`
 
-Stateless cross-principal grant export — every user/group/engine-principal's
-**direct** role grants right now (user rows do not include group-inherited
-access; that access appears on the group's own row). `?format=json|csv`
-(default `json`).
+Stateless cross-principal grant export — every **direct** role grant right
+now, held fleet-wide or on a management group (user rows do not include
+group-inherited access; that access appears on the group's own row).
+`?format=json|csv` (default `json`).
+
+**One row per principal per scope.** A principal that holds roles fleet-wide
+and on a management group has two rows, each with its own `roles` and
+`effective_permission_count`. `effective_permission_count` is the number of
+distinct allow permissions of **that row's** roles. A group row's permissions
+apply to that group's devices and to the devices of its descendant groups, and
+only while RBAC enforcement is on: with it off, device visibility falls back to
+every enrolled agent and group roles do not narrow it. The
+export is assignment evidence at the moment it is pulled, not a historical
+record of which devices a grant reached: it does not freeze the group
+hierarchy or membership. An IdP or RBAC group that holds a grant appears as
+**one** row; its members are not listed. `GET /api/v1/rbac/roles/assignments`
+lists fleet-wide grants only, so use this export for the complete population.
+
+A management group's id is not a permanent identity for one group: an id can
+be reused after the group is deleted and a group created again with it.
+Identify a frozen group grant by its id, its frozen name and the campaign's
+open time.
 
 **Permission:** `AccessReview:Read`.
 
@@ -5114,10 +5139,14 @@ The export is itself audited as `access_review.exported`.
 | `format` | string | No | `json` or `csv` (default `json`) |
 
 **Responses:** `200` — JSON: `data[]` of `{principal_type, principal_id,
-display_name, owner_or_email, roles[], effective_permission_count,
-last_activity_ms, last_activity_kind, classification, lifecycle_state,
-source}`, plus a top-level `rbac_enforcement` field (`"enabled"` |
-`"disabled"` | `"degraded"` — see below). CSV: the same row fields with a
+scope, scope_group_id, scope_group_name, display_name, owner_or_email,
+roles[], effective_permission_count, last_activity_ms, last_activity_kind,
+classification, lifecycle_state, source}`, plus a top-level
+`rbac_enforcement` field (`"enabled"` | `"disabled"` | `"degraded"` — see
+below). `scope` is `"fleet"` or `"management_group"`; `scope_group_id` is `""`
+for a fleet-wide row; `scope_group_name` is `""` for a fleet-wide row, or when
+the group's name is blank or unavailable. `pagination.total` is the number of
+rows. CSV: the same row fields with a
 `Content-Disposition: attachment` header, **plus an unconditional leading
 metadata line** — `# rbac_enforcement=<enabled|disabled|degraded>` — before
 the header row. This line is present even when the grant population is
@@ -5125,11 +5154,32 @@ empty, so "no grants" is never ambiguous with "the stamp was omitted"; a
 consumer treating the CSV as strict single-header tabular data skips this
 first line before the real header. The CSV is the retained, offline
 evidence artifact an auditor pulls for a hand-off — the stamp travels with
-the file itself, not only this route's JSON form. `400` if `format`
+the file itself, not only this route's JSON form. The CSV header is
+`principal_type,principal_id,scope,scope_group_id,scope_group_name,display_name,owner_or_email,roles,effective_permission_count,last_activity_ms,last_activity_kind,classification,lifecycle_state,source`:
+the three scope columns come right after `principal_id`, so parse the file by
+header name, not by position. An illustrative file:
+
+```
+# rbac_enforcement=enabled
+principal_type,principal_id,scope,scope_group_id,scope_group_name,display_name,owner_or_email,roles,effective_permission_count,last_activity_ms,last_activity_kind,classification,lifecycle_state,source
+user,alice,fleet,,,Alice Example,alice@example.com,Administrator,42,0,n/a,,active,local
+user,alice,management_group,grp-emea,EMEA,Alice Example,alice@example.com,Operator,17,0,n/a,,active,local
+```
+
+`400` if `format`
 is not `json`/`csv`. `403` without `AccessReview:Read` (or an engine-classed
-caller — see the note above). `503` —
-**fail-loud**: a read across users, groups, engine-principals, or tokens
-failed. This endpoint never returns a silent partial export — an empty 200
+caller — see the note above). `503` with
+`retry_after_ms` 5000 —
+**fail-loud**: a read across the grants, users, groups, engine-principals, or
+tokens failed, or the grant reader is not wired (the grant read waits at most
+2 seconds for a database connection), or three access-review builds are already
+in flight on this server process (an export, a campaign open, or an Access or
+Settings page load): the message is `too many access reviews are being built at once; retry shortly`, nothing is queued, and no shortened
+list is returned. A refused REST export writes no audit row; the counter
+`yuzu_access_review_grant_read_degrade_total{reason="concurrency_budget"}` is its
+only record. The export is one complete, unpaginated response whose size grows with the number of grants
+(about 356 MB for JSON at 1.02 million grants on one test server). This endpoint never returns a silent
+partial export, and never a list of fleet-wide grants alone — an empty 200
 always means "no grants", never "the read partially failed". If the
 export's own audit row fails to persist, the response carries a
 `Sec-Audit-Failed: true` header (the export still returns).
@@ -5206,8 +5256,7 @@ was completed: read a campaign with `GET /api/v1/access-reviews/{id}` to see
 created_at_ms, closed_by, closed_at_ms, rbac_enforcement}], meta}`.
 `rbac_enforcement` (`"enabled"` | `"disabled"` | `"degraded"` — see
 `GET .../export` above) is the fleet's RBAC state **at open**, frozen with
-the rest of the campaign; `""` for a campaign opened before this field
-existed. `403` without
+the rest of the campaign. `403` without
 `AccessReview:Read` (or an engine-classed caller). `503` — the access-review
 store is unavailable, or a genuine read failure.
 
@@ -5216,8 +5265,10 @@ Audited as `access_review.list`.
 #### `POST /api/v1/access-reviews`
 
 Open a review campaign — freeze the **current** cross-principal grant
-population (the same rows `GET .../export` returns, expanded to one row per
-`(principal, role)` grant) into a new, durable campaign. A grant created
+population (the same rows `GET .../export` returns, management-group role
+grants included, expanded to one grant per `(principal, scope, role)`) into a
+new, durable campaign. `grant_count` in the response counts those frozen
+grants. A grant created
 after this call returns is out of scope for **this** campaign (review it in
 the next one); a grant revoked afterward stays reviewable — the frozen row
 is not re-derived from live state. This freeze-at-open property is what
@@ -5241,15 +5292,23 @@ below.
 
 **Responses:** `201` — `{campaign_id, grant_count}`. `400` — invalid JSON,
 or `title` missing, empty, longer than 256 bytes or containing a NUL byte (neither an over-long nor a
-NUL-bearing title writes an audit row). `403` without `AccessReview:Attest` (or an
+NUL-bearing title writes an audit row), or a grant in the population that could never be attested (an
+empty, over-long or NUL-bearing `principal_type`, `principal_id` or `role_name`, with the message `bad_request: principal_type,
+principal_id and role_name must be 1-1024 bytes without NUL`; or an over-long `scope_group_id`, with `bad_request: scope_group_id must be at most 256 bytes without NUL`), each followed by the first such grant (its position among the frozen grants, one per principal, scope and role and not an export row, and its fields and scope, each cut to 64 bytes, with the lengths of the id and role) and, when there are several, how many in all. No campaign is created and a
+`failure` `access_review.campaign_opened` row is written. Find the grant in `GET /api/v1/access-reviews/export`; a group role is removed with `DELETE /api/v1/management-groups/{id}/roles` (`ManagementGroup:Write`, or ITServiceOwner of that group for an Operator or Viewer row), taking the group id from the export's `scope_group_id`. `403` without `AccessReview:Attest` (or an
 engine-classed caller), or for a browser (session-cookie) request that
 carries no `Origin`/`Referer` naming this site (audited as `csrf.denied`;
 API-token callers are exempt). `415` — `Content-Type` is not
 `application/json`. `503` — the access-review store is unavailable, or
-the grant-population read failed.
+the grant-population read failed (a failed read of the group-scoped grants is a
+`503` with `retry_after_ms` 5000, never a campaign that froze fleet-wide grants
+alone), or three access-review builds are already in flight on this server
+process (the message is `too many access reviews are being built at once; retry shortly`; no campaign is created).
 
 Audited as `access_review.campaign_opened` (`detail` carries
-`grants=<N> rbac_enforcement=<value>` on success).
+`grants=<N> rbac_enforcement=<value> group_scoped_grants=<m>` on success;
+`<m>` is the number of frozen grants at management-group scope, `0` when
+there are none).
 
 #### `GET /api/v1/access-reviews/{id}`
 
@@ -5299,23 +5358,23 @@ reaches this check (see "Refusals that come before this gate" above).
 
 Each attestation row also carries the scope of its grant, always as three
 fields: `scope` (`"fleet"` or `"management_group"`), `scope_group_id` and
-`scope_group_name`. A fleet-wide grant reads `"fleet"`, `""`, `""`. In this
-build every frozen grant is fleet-wide, because the campaign population is
-unchanged; the fields are present so a client can echo them back to
-`POST .../attestations` (below), where they are required. The scope is part of the
-identity of a grant: the same principal and role at two scopes would be two rows.
+`scope_group_name`. A fleet-wide grant reads `"fleet"`, `""`, `""`. A campaign
+freezes group-scoped grants as well as fleet-wide ones, so a row can carry a
+management group. Echo `scope` and `scope_group_id` exactly as the row shows them
+to `POST .../attestations` (below), where they are required. The scope is part of the
+identity of a grant: the same principal and role at two scopes are two rows, and a
+decision on one does not cover the other.
 
 `decision_seq` is the number of decisions recorded for the grant: `0` exactly
 while it is `pending`, then `1`, `2` and so on. `history[]` lists the grant's
 decisions in `seq` order, oldest first (at most the latest 100), and is empty
 while the grant is pending. Each entry has `seq` (1 for the first decision on the grant; order is by
 `seq`, never by time), `decision`, `previous_decision` (the decision it replaced:
-`pending` for the first one; an empty string means *not recorded*, for a decision
-that predates the history table, and never means pending), `reviewer`,
+`pending` for the first one), `reviewer`,
 `justification`, `justification_truncated` and `decided_at_ms` (authored by the
 database clock, the write transaction's `now()` in epoch milliseconds; it is the transaction START time, so it can precede the
 commit by the lock wait, and a decision queued behind a lock can carry an earlier stamp than the one it follows, so order one
-grant's decisions by `seq`). `created_at_ms` and `closed_at_ms` are authored the same way. A decision stamp later than the campaign's `closed_at_ms` is not a post-close decision: both stamps are the transaction START time, so an attest that begins after a close has begun can take its `FOR SHARE` lock on the campaign row and commit first while the close waits, and that decision then carries a `decided_at_ms` later than `closed_at_ms`. `decision_seq` and commit order, not the stamps, order decisions against each other and against the close. This holds for rows written by this build; rows imported or restored from an earlier build, and legacy rows that predate the history table, keep the replica-clock stamps they were written with. Audit rows are still stamped from the server replica's own system clock (epoch seconds), so comparing a `decided_at_ms` with the audit row's timestamp can differ by the clock skew between the application host and the PostgreSQL host. The grant's own `decision`, `reviewer`,
+grant's decisions by `seq`). `created_at_ms` and `closed_at_ms` are authored the same way. A decision stamp later than the campaign's `closed_at_ms` is not a post-close decision: both stamps are the transaction START time, so an attest that begins after a close has begun can take its `FOR SHARE` lock on the campaign row and commit first while the close waits, and that decision then carries a `decided_at_ms` later than `closed_at_ms`. `decision_seq` and commit order, not the stamps, order decisions against each other and against the close. Audit rows are still stamped from the server replica's own system clock (epoch seconds), so comparing a `decided_at_ms` with the audit row's timestamp can differ by the clock skew between the application host and the PostgreSQL host. The grant's own `decision`, `reviewer`,
 `justification` and `decided_at_ms` are the latest entry. Only the latest entry
 carries its whole `justification`. Every earlier entry carries at most the first
 64 characters of the text it was recorded with (counted in characters, so on a
@@ -5414,6 +5473,15 @@ the flag (unassigning the role, revoking the engine principal, etc.) is a
 separate, explicit operator action performed after reading this evidence.
 flag ≠ revoke.
 
+The access review itself revokes nothing at either scope. A fleet-wide role is removed with
+`DELETE /api/v1/rbac/roles/{name}/assignments/{principal_id}`. A role granted on a
+management group is removed with `DELETE /api/v1/management-groups/{id}/roles` (body
+`principal_type`, `principal_id`, `role_name`), which needs the global
+`ManagementGroup:Write` permission or `ITServiceOwner` on that group (an `ITServiceOwner`
+of the group can remove only `Operator` and `Viewer` assignments; removing an
+`ITServiceOwner` assignment needs the global permission). The seeded `Reviewer` role holds
+neither.
+
 **Responses:** `200` with `{recorded: true, decision_seq, previous_decision}`:
 `decision_seq` is this decision's position in the grant's history (`1` for the
 first) and `previous_decision` is the decision it replaced (`pending` for the
@@ -5429,7 +5497,7 @@ decision. `400`, one cause each:
   change: a request that omits `scope` is refused (see "Breaking: an access-review attestation must name the
   scope of the grant" in `docs/user-manual/upgrading.md`). It is refused before the gate, like the other
   grant-field refusals below, and writes no audit row. The message is one of three, and each ends
-  `reload the page so it sends the scope (a page opened before this field existed sends none); API callers must send scope`.
+  with the action: send `scope` (and `scope_group_id`) as listed on the grant's row in the campaign.
   The first is `scope is required and must be "fleet" or "management_group"` (a missing, non-string or unknown
   `scope`), the second is `scope_group_id must be absent or empty when scope is "fleet"`, and the third is
   `scope_group_id is required when scope is "management_group" and must be a nonempty string of at most 256 bytes without NUL`.
@@ -5439,9 +5507,10 @@ decision. `400`, one cause each:
   message is `principal_type, principal_id and role_name must be 1-1024 bytes without NUL`. It is decided
   before any lookup, so it holds for all three principal types, and it writes no audit row (the schema
   `maxLength` values are discovery metadata; the handler enforces the limit). The limit bounds the
-  audit rows and no known creation path produces a longer id, but a frozen grant whose `principal_id` or
-  `role_name` exceeds 1024 bytes cannot be attested: it stays `pending` and is reported as an incomplete
-  review when the campaign closes.
+  audit rows. The group role assignment routes refuse a longer or empty field where it is written, and a
+  grant that still has one (a role created with a longer name, an engine principal id) makes
+  `POST /api/v1/access-reviews` refuse the open (`400`, the same text with a pointer to the first such
+  grant), so a campaign never holds a grant that cannot be attested.
 - `justification` is present and not a string (a number, boolean, array or object; `null` counts as
   absent). It is refused before the gate and writes no audit row: an entry cannot be corrected once
   recorded, so a note is never read as empty and dropped.
@@ -5560,13 +5629,11 @@ wrapper row and no `access_review.*` row. Each value is passed through the
 audit token filter, which folds spaces and a few separators, so two grants whose ids
 fold to the same text cannot be told apart in a row, a success row included. A
 success row also carries `seq`, which numbers the decisions of one grant: with the
-campaign id and the grant it identifies one history entry. Rows written before this
-build keep the earlier shape (`target_id=<campaign_id>:<principal_type>:<principal_id>:<role_name>`),
-so an archive holds both:
+campaign id and the grant it identifies one history entry:
 
 | Outcome | `result` | `detail` (then the grant, as above) |
 |---|---|---|
-| Recorded | `success` | `decision=<d> previous=<pending\|attested\|flagged_revoke\|-> seq=<n> sod=pass` (`-` for a previous decision that was not recorded) |
+| Recorded | `success` | `decision=<d> previous=<pending\|attested\|flagged_revoke> seq=<n> sod=pass` |
 | Reviewer is the user subject | `denied` | `sod_self_subject` |
 | Reviewer owns the engine now, or owned it when the campaign opened | `denied` | `sod_engine_owner` (covers the live-owner and the frozen-owner refusal; the two cannot be told apart in the audit row) |
 | Reviewer is a group member | `denied` | `sod_group_member` |
@@ -5635,9 +5702,9 @@ Audited as `access_review.closed`.
 
 | Action | Description |
 |---|---|
-| `access_review.exported` | Cross-principal grant export pulled via `GET /api/v1/access-reviews/export`. `target_type=AccessReview`, `detail=format=<json\|csv\|view> rows=<N> rbac_enforcement=<value>` (`view` is the dashboard's Current grants panel, `GET /fragments/access/reviews/grants`). `result=success`. |
+| `access_review.exported` | Cross-principal grant export pulled via `GET /api/v1/access-reviews/export`, the MCP `export_access_review` tool the dashboard's Current grants panel (`GET /fragments/access/reviews/grants`) or the Settings Access reviews grants table (`GET /fragments/settings/access-reviews`, `format=view`, with ` surface=settings` appended to the `detail`). `target_type=AccessReview`, `detail=format=<json\|csv\|view> rows=<N> rbac_enforcement=<value> group_scoped_rows=<m>`, where `<m>` is the number of export rows at management-group scope; the MCP tool's `detail` has no `format=` token (`rows=<N> rbac_enforcement=<value> group_scoped_rows=<m>`). `result=success`. |
 | `access_review.list` | Campaign list pulled via `GET /api/v1/access-reviews` or the dashboard fragment `GET /fragments/access/reviews/campaigns`. `target_type=AccessReview`. `result=success`. |
-| `access_review.campaign_opened` | Review campaign opened via `POST /api/v1/access-reviews`. `target_id=<campaign_id>`, `detail=grants=<N> rbac_enforcement=<value>` on success. `result` ∈ {`success`, `failure`}. |
+| `access_review.campaign_opened` | Review campaign opened via `POST /api/v1/access-reviews`. `target_id=<campaign_id>`, `detail=grants=<N> rbac_enforcement=<value> group_scoped_grants=<m>` on success (`<m>` is the number of frozen grants at management-group scope). `result` ∈ {`success`, `failure`}. |
 | `access_review.attested` | Reviewer recorded `decision=attested` via `POST /api/v1/access-reviews/{id}/attestations` (or MCP `record_attestation`). `target_id=<campaign_id>` alone; the grant is in `detail` (see the attestations route for the `detail` shapes). `result` ∈ {`success`, `failure`, `denied`}: `denied` when the reviewer is the subject of the grant (`sod_self_subject`, `sod_engine_owner`, `sod_group_member`), `failure` when the lookup behind that check was unavailable (`sod_check_unavailable store=engine\|rbac`) or the store failed. |
 | `access_review.flagged` | Reviewer recorded `decision=flagged_revoke` via the same endpoint. Same target/result shape as `access_review.attested` — a separate verb so flagged grants are separately countable/alertable. **Evidence only — does not revoke.** |
 | `access_review.closed` | Campaign closed via `POST /api/v1/access-reviews/{id}/close`. `target_id=<campaign_id>`. `result` ∈ {`success`, `failure`}. |
@@ -5650,7 +5717,10 @@ engine session refused by an MCP twin writes only the `mcp.<tool>` wrapper row a
 `access_review.*` row.
 The Settings Access reviews fragments (`GET /fragments/settings/access-reviews` and its
 `/campaign` view) write the same denied rows, under `access_review.list` and
-`access_review.get`, with an empty `target_id`.
+`access_review.get`, with an empty `target_id`; a successful view of the grants table also writes one
+`access_review.exported` success row (once per Settings page load: nothing reloads the table after an open,
+decision or close), and a campaign view there writes one `access_review.get` success row with the campaign
+as `target_id`.
 `access_review.campaign_opened` and `access_review.attested` also record
 `result=denied`, `detail=content_type_not_json` (empty `target_id`) when a
 request is refused with `415`.
@@ -13961,10 +14031,10 @@ One campaign's frozen grants (undecided first, capped at 1000 rows with a banner
 
 **`GET /fragments/access/reviews/grants`**
 
-The live grant population, requested only by the **Show current grants** button. Same gate, read and audit row as `GET /api/v1/access-reviews/export` (MCP `export_access_review`).
+The live grant population, requested only by the **Show current grants** button. Same gate, read and audit row as `GET /api/v1/access-reviews/export` (MCP `export_access_review`). One row per principal per scope; the Scope column reads "Fleet-wide", "Group: <name>" (the group id as its tooltip) or "Group: name unavailable (<id>)". When the grant read fails the panel shows its unavailable state, never a list of fleet-wide grants alone.
 
 - **Response (403):** The gate's own response; an engine-class session is refused exactly as the REST route refuses it (A4 body, `access_review.exported` denied with detail `engine_session_denied`).
-- **Audit:** `access_review.exported`, `detail=format=view rows=<N> rbac_enforcement=<value>`.
+- **Audit:** `access_review.exported`, `detail=format=view rows=<N> rbac_enforcement=<value> group_scoped_rows=<m>`.
 
 Denied-access rows: the campaign list loads itself, so a refused browser session writes none for it; the campaign and grants fragments are requested by a click (or by the `?campaign=<id>` link for the campaign), so a refused caller writes the ordinary permission-denied row. A refused API or MCP token writes one on every fragment.
 
