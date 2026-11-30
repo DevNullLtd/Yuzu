@@ -1401,15 +1401,16 @@ groups:
             them. The quarantine reconciler runs only on the current leader
             server and re-drives a stored quarantine once that server's
             management address reaches a live node (it may not be able to
-            while the address is unreachable); re-issue a lost release by
-            hand. Most often the node behind `--gateway-command-addr` is down
+            while the address is unreachable), and also re-drives a pending
+            release after a status read; if the device still shows contained
+            once the address is healthy, re-issue the release by hand. Most often the node behind `--gateway-command-addr` is down
             or silently dropping traffic, or the one name in front of the
             gateway nodes resolves to a dead node (HA WS-13 slice 13.7, #7062;
             the keepalive finds a silent node in about 40 s per attempt). Check the
             management address, then the gateway nodes behind it (for
             cluster_id="unknown" the pool is configured but unusable: check the
             server's gateway flags and certificates first; a connection flood
-            on :50063 also counts here, see the gateway.md flood bullet). On the device
+            on :50063 also counts here, see "Connection ceilings and the unauthenticated ports" in gateway.md). On the device
             page only "Confirmed on device at the last status read" is evidence
             that a quarantine applied. See docs/user-manual/gateway.md
             "Management address" and ADR-2002 §7f (f).
