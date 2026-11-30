@@ -108,8 +108,9 @@ worker. Where a path is not covered, the entry says so.
 - **Release point:** the handler dies with the connection, which closes inside `read_rpm_sqlite`. It is not
   cleared explicitly; closing the connection is the clearing.
 - **Transfer:** never.
-- **Failure cleanup:** the handler is `noexcept` and only runs `check_time()`. A non-zero return interrupts the
-  query (`timeout`).
+- **Failure cleanup:** the handler is `noexcept` and only runs `check_time()`, which is itself `noexcept`: an
+  `expired` closure that throws is caught inside it. A non-zero return interrupts the query, and the failure then
+  carries the budget's own cause: `timeout` when the deadline passed, `unreadable` when the closure threw.
 
 ### sqlite blob view (`sqlite3_column_blob`) and the header string views
 - **Site:** the step loop in `read_rpm_sqlite` (the `sqlite3_column_blob` read); `RpmHeader::text`
@@ -139,7 +140,9 @@ worker. Where a path is not covered, the entry says so.
 - **Release point:** end of the reader's scope.
 - **Transfer:** readers take it by `PkgDbBudget&`. The ndb/bdb callback captures it by reference,
   the sqlite loop passes it to `collect_header`; it is never copied.
-- **Failure cleanup:** a refused charge returns a `PkgDbCause`. No partial result is published.
+- **Failure cleanup:** a refused charge returns a `PkgDbCause`. No partial result is published. A throwing
+  `expired` closure is caught in `check_time()`, which records it in `expired_threw` and answers `unreadable` from
+  then on; nothing propagates to a caller or to sqlite.
 - **Not covered / limitation:** the `expired` closure captures `&stop` and `deadline`. `stop` is a member of the
   worker closure (next entry), so it is valid for the worker's whole life.
 
@@ -208,7 +211,7 @@ worker. Where a path is not covered, the entry says so.
 
 `read_package_files` runs on the caller's thread (it has no bounded wrapper in this change; the consumer binds
 it under ADR-3008) and reuses every handle above for its status read, its rpm walk and its updates listing. It
-queries both databases: dpkg when a stanza is installed, then the rpm database always (three failed directory
+queries both databases: dpkg when a stanza is in a state that has files on disk, then the rpm database always (three failed directory
 opens on a host with none). What it adds is below. Every handle is created and closed inside the one call.
 
 #### dpkg info directory (`var/lib/dpkg/info`)
@@ -313,12 +316,32 @@ opens on a host with none). What it adds is below. Every handle is created and c
 - **Owner type:** `std::vector<PackageInstance>`, each holding its ecosystem tag, owning `std::string` version,
   arch and state, and a `std::vector<std::string>` of paths (the database's raw bytes, not validated as UTF-8).
 - **Bound:** at most `max_instances` (64) instances across both databases and `max_files` (100,000) paths per
-  instance. Kept text is under `Limits::file_list_max_kept_bytes` (32 MiB), in total per database read, in
-  either ecosystem: each path is charged its length plus `sizeof(std::string)` before it is copied. The rpm read
-  of this function passes `read_rpm_host` a `Limits` copy carrying that figure as `rpm_max_kept_bytes`;
-  `read_host_packages` keeps 8 MiB.
+  instance. Kept text is under ONE allowance of `Limits::file_list_max_kept_bytes` (32 MiB) for the whole
+  answer, across both databases: each path is charged its length plus `sizeof(std::string)` before it is copied.
+  `dpkg_package_files` spends from it and hands the remainder back (`kept_left`); the rpm read passes
+  `read_rpm_host` a `Limits` copy carrying that remainder as `rpm_max_kept_bytes`; `read_host_packages` keeps
+  8 MiB.
 - **Release point / transfer:** moved to the caller; no consumer is wired in this change.
 - **Failure cleanup:** any failure, in either database, returns no instances and `database_found` clear.
+
+## macOS installer receipt parse (`parse_receipt_plist`, `yuzu/agent/macos_receipt_plist.hpp`)
+
+A pure parse of one receipt's bytes on the caller's thread: no file, thread or handle. The installed-applications
+plugin reads the file and passes the bytes in. Every CoreFoundation object lives inside the one call, and the
+returned `ReceiptInfo` holds only owning `std::string`s.
+
+| Resource | Owner | Acquired | Released | Borrowed lifetime and transfer | Failure path |
+|---|---|---|---|---|---|
+| `CFDataRef data` (a copy of the input bytes) | `ScopedCFRef<CFDataRef>` local | `CFDataCreate` (Create rule) | function exit | lent to `CFPropertyListCreateWithData` for that call; never stored | null: return `nullopt` |
+| `CFPropertyListRef root` | `ScopedCFRef<CFPropertyListRef>` local | `CFPropertyListCreateWithData` (Create rule) | function exit | every borrowed value below is owned by it and used only while it lives | null or not a dictionary: return `nullopt`; the owner releases a non-null wrong type |
+| `CFErrorRef error` | `ScopedCFRef<CFErrorRef>` local, adopted from `raw_error` on the next statement | `CFPropertyListCreateWithData`'s out-parameter (Create rule) | function exit | never read and never leaves the function | owns a null when no error was set |
+| `version_val` (`PackageVersion`) | borrowed from `root` (Get rule) | `CFDictionaryGetValue` | not released | type-checked, then copied into a 512-byte local buffer | absent, wrong type or too long: return `nullopt` |
+| `date_val` (`InstallDate`) | borrowed from `root` (Get rule) | `CFDictionaryGetValue` | not released | type-checked, then converted to a string by value | absent or wrong type: return `nullopt` |
+| `PackageIdentifier` value | borrowed from `root` (Get rule), `v` in `optional_string` | `CFDictionaryGetValue` | not released | type-checked, then copied into an owning `std::string` of at most 1,024 bytes | absent, wrong type or too long: the field stays empty |
+| `InstallPrefixPath` value | borrowed from `root` (Get rule), `v` in `optional_string` | `CFDictionaryGetValue` | not released | as above | as above |
+
+`dict` is `root` seen as a `CFDictionaryRef` after the type check; it is not a second reference. The `CFSTR` keys are
+constants that are never released.
 
 ## Test code
 
