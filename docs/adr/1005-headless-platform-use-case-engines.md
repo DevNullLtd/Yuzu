@@ -2537,6 +2537,14 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
        note (no `truncated` flag). The `capture_sources` `enabled` value is the
        configured state, not proof that rows are being captured (Linux and
        macOS answer a source enabled with zero rows).
+     - **Accepted residual (slow-read retry load).** A caller that ignores the
+       120000 ms `retry_after_ms` hint on a slow kind can queue a new command on
+       the device while the earlier one is still running: an orphaned device
+       command is never cancelled and there is no per-device throttle, and
+       `process_tree` sends two commands per attempt. The per-caller cap (2 in
+       flight) and the server-wide cap (4) bound the rate but not the device
+       backlog. Dave Rae accepted this on 2026-11-30; a follow-up issue for a
+       per-device throttle and cancel-on-orphan is to be filed at push time.
      - Wire reference: `docs/user-manual/mcp.md` (row 246) and
        `docs/user-manual/rest-api.md`; audit rows:
        `docs/user-manual/audit-log.md`; per-kind tables and limits:
