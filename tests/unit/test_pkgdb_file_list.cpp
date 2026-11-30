@@ -150,6 +150,18 @@ void append_rows_of(const fs::path& db_path, const fs::path& other) {
     REQUIRE(sqlite3_exec(db.get(), sql.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK);
 }
 
+// EDITED copy of a real rpmdb.sqlite: its own header rows, doubled `times` times.
+void double_rows(const fs::path& db_path, int times) {
+    sqlite3* raw = nullptr;
+    const int rc = sqlite3_open(db_path.string().c_str(), &raw);
+    SqliteDb db{raw, &sqlite3_close};
+    REQUIRE(rc == SQLITE_OK);
+    REQUIRE(sqlite3_exec(db.get(), "PRAGMA journal_mode=DELETE", nullptr, nullptr, nullptr) == SQLITE_OK);
+    for (int i = 0; i < times; ++i)
+        REQUIRE(sqlite3_exec(db.get(), "INSERT INTO Packages(blob) SELECT blob FROM Packages", nullptr,
+                             nullptr, nullptr) == SQLITE_OK);
+}
+
 // HAND-BUILT rpm header blob (no magic) holding the given STRING tags in order: il, dl, the 16-byte index
 // entries, then the data. The committed captures hold no header without a NAME.
 std::vector<std::uint8_t> string_header(const std::vector<std::pair<std::uint32_t, std::string>>& tags) {
@@ -1119,8 +1131,7 @@ TEST_CASE("file list: a deadline callback that throws is an unreadable failure a
     // a C callback, so a throw that escaped it would end the process.
     Root root;
     install(root, kRpm[0]);
-    for (int i = 0; i < 3; ++i)
-        append_rows_of(root.at("var/lib/rpm/rpmdb.sqlite"), fixture("alma9", "rpmdb.sqlite"));
+    double_rows(root.at("var/lib/rpm/rpmdb.sqlite"), 7); // 4 real rows become 512
     root.put_text("var/lib/dpkg/status", make_stanza("toolbox", "amd64"));
     root.put_text("var/lib/dpkg/info/toolbox.list", "/.\n/usr/bin/toolbox\n");
 
