@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+"""Behavioural check of the Instructions executions-drawer live-update script (#3844).
+
+test_instruction_extras_ui.cpp pins the script's text; this runs it. The functions from
+`execCssEsc` to `toggleExecDetail` are cut out of server/core/src/instruction_ui.cpp and
+executed under node against a fake DOM, fake timers, a fake EventSource and a recording
+htmx, then asserts what an operator would see: one final re-read after the run completes
+(also with a refresh already pending), one after the server refuses or ends the stream,
+none while the browser is reconnecting, and none once the drawer is closed.
+
+Skips cleanly when `node` is not on PATH. Stdlib only.
+"""
+import pathlib
+import shutil
+import subprocess
+import sys
+import tempfile
+
+SRC = pathlib.Path(__file__).resolve().parents[1] / "server/core/src/instruction_ui.cpp"
+FIRST = "function execCssEsc("
+AFTER = "/* Tear down all sources on browser navigation away"
+
+DRIVER = r"""
+const js = require('fs').readFileSync(0, 'utf8');
+let timers = new Map(), nextTimer = 0, sources = [], reads = [];
+globalThis.setTimeout = f => { timers.set(++nextTimer, f); return nextTimer; };
+globalThis.clearTimeout = id => { timers.delete(id); };
+const runTimers = () => { const due = [...timers]; timers = new Map(); due.forEach(([, f]) => f()); };
+globalThis.window = globalThis;
+globalThis.CSS = { escape: s => String(s) };
+globalThis.htmx = { ajax: (method, url, opts) => reads.push({ method, url, opts }) };
+globalThis.EventSource = class {
+  constructor(url) { this.url = url; this.readyState = 1; this.L = {}; this.onerror = null; sources.push(this); }
+  addEventListener(n, f) { (this.L[n] = this.L[n] || []).push(f); }
+  close() { this.readyState = 2; this.closed = true; }
+  emit(n, d) { if (!this.closed) (this.L[n] || []).forEach(f => f({ data: JSON.stringify(d || {}) })); }
+  fail(state) { if (!this.closed) { this.readyState = state; if (this.onerror) this.onerror(); } }
+};
+const classes = (...c) => { const s = new Set(c); return {
+  add: x => s.add(x), remove: x => s.delete(x), contains: x => s.has(x),
+  toggle: x => { if (s.has(x)) s.delete(x); else s.add(x); } }; };
+let content, detail, row;
+globalThis.document = { querySelectorAll: () => [] };
+globalThis.execEventSources = new Map();
+(0, eval)(js);
+
+const fails = [];
+const ok = (c, m) => { if (!c) fails.push(m); };
+function open() {
+  timers = new Map(); sources = []; reads = [];
+  execEventSources.clear(); execDrawerRefreshTimers.clear();
+  content = { name: 'content' };
+  detail = { classList: classes('exec-detail'), querySelector: () => content, querySelectorAll: () => [] };
+  row = { classList: classes('exec-row'), nextElementSibling: detail,
+    getAttribute: k => ({ 'data-execution-id': 'e1', 'data-execution-status': 'running' })[k] };
+  toggleExecDetail(row);
+  runTimers(); // the deferred start of live updates
+  ok(sources.length === 1 && sources[0].url === '/sse/executions/e1', 'opening starts one stream');
+  return sources[0];
+}
+function expect(n, what) {
+  runTimers(); runTimers();
+  ok(reads.length === n, what + ': expected ' + n + ' read(s), got ' + reads.length);
+  if (n && reads.length) {
+    ok(reads[0].method === 'GET' && reads[0].url === '/fragments/executions/e1/detail', what + ': url');
+    ok(reads[0].opts.target === content && reads[0].opts.swap === 'innerHTML', what + ': target');
+  }
+}
+let es = open(); es.emit('execution-completed'); ok(es.closed, 'completion closes the stream');
+expect(1, 'run completes');
+es = open(); es.emit('agent-transition', { agent_id: 'a', status: 'success' }); es.emit('execution-completed');
+expect(1, 'completion with a refresh already pending');
+es = open(); es.emit('execution-completed'); toggleExecDetail(row);
+expect(0, 'drawer closed before the final read');
+es = open(); es.fail(2); ok(es.closed && execEventSources.size === 0, 'a refused stream is dropped');
+expect(1, 'stream refused');
+es = open(); es.emit('agent-transition', { agent_id: 'a', status: 'success' }); es.fail(2);
+expect(1, 'stream ended with a refresh pending');
+es = open(); es.fail(2); toggleExecDetail(row);
+expect(0, 'drawer closed after a refused stream');
+es = open(); es.fail(0); ok(!es.closed && execEventSources.size === 1, 'reconnecting keeps the stream');
+expect(0, 'browser reconnecting');
+es = open(); toggleExecDetail(row); ok(es.closed, 'closing the drawer closes the stream');
+expect(0, 'drawer closed while running');
+
+if (fails.length) { console.log(fails.join('\n')); process.exit(1); }
+console.log('executions drawer behaviour ok');
+"""
+
+
+def main() -> int:
+    node = shutil.which("node")
+    if node is None:
+        print("SKIP: node not on PATH")
+        return 77
+    text = SRC.read_text(encoding="utf-8")
+    a = text.index(FIRST)
+    js = text[a:text.index(AFTER, a)]
+    if ')HTM"' in js:
+        print("the drawer script now spans two string literals: update the cut in this test")
+        return 1
+    # DRIVER goes to node as a file, not `node -e <source>`: a command line has a length limit
+    # on Windows (#6386). The prefix keeps the name inside the Defender exclusion.
+    with tempfile.TemporaryDirectory(prefix="yuzu_test_drawer_") as tmp:
+        driver = pathlib.Path(tmp) / "driver.js"
+        with open(driver, "w", encoding="utf-8", newline="\n") as f:
+            f.write(DRIVER)
+        r = subprocess.run([node, str(driver)], input=js, capture_output=True, encoding="utf-8",
+                           timeout=30)
+    sys.stdout.write(r.stdout + r.stderr)
+    return r.returncode
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1060,8 +1060,11 @@ TEST_CASE("REST POST cancel/rerun: a throwing effect is a 500 with NO retry hint
             CHECK(err["message"].get<std::string>().find("retry") == std::string::npos);
             CHECK(err.value("remediation", std::string{}).find("retry") == std::string::npos);
             // #3844: a rerun never changes the original, so only its children show a record.
-            CHECK((err.value("remediation", std::string{}).find("/children") !=
-                   std::string::npos) == (std::string(verb) == "rerun"));
+            const auto advice = err.value("remediation", std::string{});
+            CHECK((advice.find("/children") != std::string::npos) ==
+                  (std::string(verb) == "rerun"));
+            if (std::string(verb) == "cancel")
+                CHECK(advice.find("read the execution") != std::string::npos);
             CHECK(res->body.find("PQerror") == std::string::npos);
             REQUIRE(h.audit_rows.size() == 2);
             CHECK(h.audit_rows[0].result == "attempted");
@@ -1176,6 +1179,8 @@ TEST_CASE("REST POST cancel: 409 for an already-finished execution, 503 for a st
         CHECK(body_of(*res)["error"]
                   .value("remediation", std::string{})
                   .find("read the execution") != std::string::npos);
+        CHECK(body_of(*res)["error"]["message"].get<std::string>().find(
+                  "could not be confirmed") != std::string::npos);
         REQUIRE(h.audit_rows.size() == 2);
         CHECK(h.audit_rows[1].result == "failure");
     }
@@ -1260,6 +1265,8 @@ TEST_CASE("REST POST rerun: failed_only is a boolean; nothing is dispatched to a
         CHECK(body_of(*res)["error"]
                   .value("remediation", std::string{})
                   .find("/children") != std::string::npos);
+        CHECK(body_of(*res)["error"]["message"].get<std::string>().find(
+                  "could not be confirmed") != std::string::npos);
     }
     SECTION("an UNREADABLE original is a 503 (never a 404) with a failure row") {
         RestHarness h;

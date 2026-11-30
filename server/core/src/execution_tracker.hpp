@@ -1362,7 +1362,7 @@ private:
     /// the writer will not publish: the xid is remembered for `publish_unconfirmed_commits`.
     bool with_outbox_txn(const std::function<bool(pg_conn*, std::string& outbox_xid)>& body);
     /// For remembered xids that have settled (committed or rolled back): publishes their
-    /// finish events, with the run's stored counts, and any device's own final result the
+    /// completion events, without run counts, and any device's own final result the
     /// database still stores for an unfinished run, then forgets those xids.
     std::expected<int, std::string> publish_unconfirmed_commits(pg_conn* conn);
     /// Counts one event published by the poll.

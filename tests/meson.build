@@ -3990,6 +3990,16 @@ test('shell bell script behaviour',
   timeout: 60,
 )
 
+# Instructions executions drawer: runs the live-update functions cut from
+# server/core/src/instruction_ui.cpp under node against a fake DOM, timers, EventSource and htmx
+# (#3844: the final re-read after completion or a closed stream); skips (77) without node.
+test('executions drawer script behaviour',
+  _python3_test,
+  args: [files('test_exec_drawer_behaviour.py')],
+  suite: ['server', 'docs'],
+  timeout: 60,
+)
+
 # Tokens page Rotate dialogs: runs the real server/core/static/yuzu-tokens-actions.js under node
 # against a fake DOM and a recording YuzuDialog, and asserts the overlap periods each dialog lists
 # (finite life, never-expires "0", the principal detail's server clock); skips (77) without node.

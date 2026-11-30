@@ -405,6 +405,37 @@ TEST_CASE("openapi_spec_json(): GET /hardware-ci and DELETE /sle/agents state th
     CHECK(r500.find("retry_after_ms is 60000") != std::string::npos);
 }
 
+// #3844: that a write reported failed may be stored, where to check, and that the live stream
+// is not ordered are stated in the spec itself, not only in the manual.
+TEST_CASE("openapi_spec_json(): execution cancel, rerun and events state the unconfirmed write and "
+          "the delivery limits",
+          "[openapi]") {
+    json spec = json::parse(yuzu::server::openapi_spec_json(), nullptr, /*allow_exceptions=*/false);
+    REQUIRE_FALSE(spec.is_discarded());
+    const auto response = [&spec](const char* path, const char* code) {
+        return spec["paths"][path]["post"]["responses"][code]["description"].get<std::string>();
+    };
+    const auto has = [](const std::string& text, const char* part) {
+        return text.find(part) != std::string::npos;
+    };
+
+    const std::string cancel = response("/executions/{id}/cancel", "503");
+    CHECK(has(cancel, "is stored if only the database commit acknowledgement was lost"));
+    CHECK(has(cancel, "read the execution before retrying"));
+    CHECK(has(cancel, "error.remediation names this check"));
+
+    const std::string rerun = response("/executions/{id}/rerun", "503");
+    CHECK(has(rerun, "stored if only the database commit acknowledgement was lost"));
+    CHECK(has(rerun, "list GET /api/v1/executions/{id}/children on the original before retrying"));
+    CHECK(has(rerun, "error.remediation names this check"));
+    CHECK(has(response("/executions/{id}/rerun", "500"),
+              "list GET /api/v1/executions/{id}/children on the original before another request"));
+
+    const std::string events = spec["paths"]["/events"]["get"]["description"].get<std::string>();
+    CHECK(has(events, "neither exactly once nor guaranteed to be in order"));
+    CHECK(has(events, "including after execution-completed"));
+}
+
 TEST_CASE("openapi_spec_json(): POST /guaranteed-state/push documents emit_verdicts in the request "
           "and both flags in the 202 body",
           "[openapi][5718]") {

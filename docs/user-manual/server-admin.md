@@ -553,7 +553,8 @@ by a dispatch that failed its own cleanup) is cancelled.
 before this build started will usually auto-cancel within roughly 15–30 minutes of the first
 post-upgrade tick that reaches them, each writing a new `execution.cancel` audit row with
 `principal="system"` on a best-effort basis (if the audit store is unavailable, that pass's
-cancellations go unaudited — see `yuzu_server_audit_emit_failed_total`) — the first system-sourced
+cancellations go unaudited — see `yuzu_server_audit_emit_failed_total`; they also go unaudited,
+uncounted there, if the pass's commit acknowledgement is lost, see [audit-log.md](audit-log.md)) — the first system-sourced
 row that action has ever carried; a SIEM rule or dashboard filter keyed only on human/session
 principals for `execution.cancel` will not see these. The 15–30 minute figure assumes a normal-sized
 backlog: if the pre-existing stranded population is unusually large, the sweep caps itself at 500

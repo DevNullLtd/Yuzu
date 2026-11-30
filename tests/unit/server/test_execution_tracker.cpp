@@ -3461,8 +3461,8 @@ TEST_CASE("ExecutionTracker: #3844 a device result is not published late once th
     CHECK(snap[0].event_type == "execution-completed");
 }
 
-TEST_CASE("ExecutionTracker: #3844 a late finish event carries the counts stored when it "
-          "is sent",
+TEST_CASE("ExecutionTracker: #3844 a late finish is the completion event alone, without "
+          "run counts",
           "[pg][execution_tracker][outbox]") {
     yuzu::test::ExecutionTrackerPg tracker_bundle;
     ExecutionTracker& tracker = *tracker_bundle;
@@ -3480,7 +3480,7 @@ TEST_CASE("ExecutionTracker: #3844 a late finish event carries the counts stored
     tracker.report_commits_as_failed_for_test(1);
     tracker.refresh_counts(*id); // finishes the run with 1 success, 0 failures
 
-    // Extra replies after the finish move the counts, to four values that all differ.
+    // Extra replies after the finish move the counts, so the stored completion is stale.
     int next_agent = 2;
     for (const char* status : {"failure", "failure", "success", "failure"}) {
         AgentExecStatus extra = as;
@@ -3493,21 +3493,17 @@ TEST_CASE("ExecutionTracker: #3844 a late finish event carries the counts stored
     const auto before = bus.snapshot(*id).size();
     auto got = tracker.poll_event_outbox_once();
     REQUIRE(got.has_value());
-    CHECK(*got == 2); // the terminal progress and the completion
+    CHECK(*got == 1); // the completion; the terminal progress is counts and is not sent
     const auto snap = bus.snapshot(*id);
-    REQUIRE(snap.size() == before + 2);
-
-    const auto progress = nlohmann::json::parse(snap[before].data);
-    CHECK(snap[before].event_type == "execution-progress");
-    CHECK(progress.at("agents_targeted") == 1);
-    CHECK(progress.at("agents_responded") == 5);
-    CHECK(progress.at("agents_success") == 2);
-    CHECK(progress.at("agents_failure") == 3);
-    const auto completed = nlohmann::json::parse(snap[before + 1].data);
-    CHECK(snap[before + 1].event_type == "execution-completed");
-    CHECK(completed.at("agents_success") == 2);
-    CHECK(completed.at("agents_failure") == 3);
-    CHECK_FALSE(completed.contains("agents_responded")); // no field is added
+    REQUIRE(snap.size() == before + 1);
+    CHECK(snap[before].event_type == "execution-completed");
+    const auto completed = nlohmann::json::parse(snap[before].data);
+    CHECK(completed.at("status") == "succeeded");
+    for (const char* count :
+         {"agents_targeted", "agents_responded", "agents_success", "agents_failure"}) {
+        INFO(count);
+        CHECK_FALSE(completed.contains(count));
+    }
 }
 
 namespace {
@@ -6647,11 +6643,10 @@ TEST_CASE("ExecutionTracker: #3844 a deadline sweep whose commit was reported fa
     CHECK(swept->failed_runs == 1);
     CHECK(bus.snapshot(id).empty());
 
-    poll_until(t, bus, id, 2);
+    poll_until(t, bus, id, 1);
     auto snap = bus.snapshot(id);
-    REQUIRE(snap.size() == 2);
-    CHECK(snap[0].event_type == "execution-progress");
-    CHECK(snap[1].event_type == "execution-completed");
+    REQUIRE(snap.size() == 1);
+    CHECK(snap[0].event_type == "execution-completed");
 }
 
 TEST_CASE("ExecutionTracker sweep: a recent running signal keeps a target pending",

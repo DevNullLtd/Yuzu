@@ -655,10 +655,13 @@ than letting them go silent.
   then hide the rows for good. Every appending transaction runs through
   `with_outbox_txn`, which remembers the transaction id in that case. Once the
   id has settled the poll publishes, from the rows stored under it:
-  - the **terminal** rows (terminal-flagged `execution-progress` and
-    `execution-completed`), with every run count they carry replaced by the
-    count stored at the time of sending, because a device answer after the
-    finish can move the counts (the final status does not change);
+  - the **`execution-completed`** row, with every run count removed from it. A
+    finished run's status does not change, but a device answer after the finish
+    can move the counts, and a count sent late could arrive after a newer one.
+    The terminal-flagged `execution-progress` row of the same commit carries the
+    counts, so it is not sent. A subscriber reads the run for them; the MCP
+    stream bridge's final result on this path has no `agents_success` or
+    `agents_failure`.
   - a device's OWN final **`agent-transition`**, only while `agent_exec_status`
     still stores that status, exit code, completion time, plugin result status
     and error text (or the reduced form of the stored text), and the run is
@@ -668,12 +671,11 @@ than letting them go silent.
     publish would recreate a collected bus channel that nothing collects. A
     subscriber learns of the finish from the finish event and should read the
     run, as the dashboard's Instructions drawer does 500 ms after
-    `execution-completed`.
+    `execution-completed`, or after the server refuses or ends its stream.
   Nothing else is re-sent (progress and `running` updates): this publish is
-  late and a subscriber applies what arrives last. The stored counts and the
-  device result are read just before the publish, so a recount that commits and
-  publishes in between can still be overtaken, and the run can finish in
-  between. The memory is per process and bounded (1024 ids, oldest forgotten
+  late and a subscriber applies what arrives last. The device result is checked
+  just before the publish, so the run can finish in between and the result then
+  arrives after the completion. The memory is per process and bounded (1024 ids, oldest forgotten
   with an error log), so a restart forgets it, and rows past the 24 h retention
   are forgotten without a message.
 - **Failover and restore (#3844).** The poll also reads the WAL timeline. If it
@@ -778,7 +780,7 @@ This closes the case a principal holding global `Execution:Execute` but only sco
 
 Clock guard, outage hold and caps: [clock-guarded-retention.md](clock-guarded-retention.md).
 
-**Confined callers** receive coverage counted over their visible agents only, with `population` and `deadline_at` null; event payloads carry no coverage data. `overlay_server_outcomes` adds the sweep's `timed_out` and `unknown` targets to the confined counts of the REST list, detail and summary routes (legacy and v1), the dashboard, and MCP `list_executions`, `get_execution_status` and `summarize_working_set`. The v1 detail read and `get_execution_status` then take a recorded run's confined counts from coverage, with `agents_responded` including both made-up gateway outcomes. The `include=agents` rows and KPI (REST v1 and MCP, confined or not) apply the same overlay, so a given-up target is listed as `timed_out` or `unknown`; never-reached targets are not listed.
+**Confined callers** receive coverage counted over their visible agents only, with `population` and `deadline_at` null; event payloads carry no coverage data. `overlay_server_outcomes` adds the sweep's `timed_out` and `unknown` targets to the confined counts of the REST list, detail and summary routes (legacy and v1), the dashboard, and MCP `list_executions`, `get_execution_status` and `summarize_working_set`. The v1 detail read and `get_execution_status` then take a recorded run's confined counts from coverage, with `agents_responded` including both made-up gateway outcomes. The `include=agents` rows and KPI (REST v1 and MCP, confined or not) apply the same overlay, so a given-up target is listed as `timed_out` or `unknown`; never-reached targets are not listed. The Instructions drawer applies it to its summary strip, device grid and table, confined or not: such a target counts as failed and shows no exit code or duration.
 
 ## HA WS-2a — durable event outbox (ADR-2002 §5)
 

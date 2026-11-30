@@ -1288,6 +1288,49 @@ TEST_CASE("executions page detail: a confined devices slot hides the dispatched 
           std::string::npos);
 }
 
+TEST_CASE("executions drawer: a device the server gave up on is counted and listed as failed "
+          "(#3844)",
+          "[pg][workflow][executions][detail][confinement]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    ExecHarness h(pool);
+    h.make_def("def-G", "G def");
+    const auto eid = h.make_exec("def-G", "completed", 3, 1, 0, 1735689600, "carol");
+    h.agent_status(eid, "agent-in", "success");
+    REQUIRE(h.tracker->record_dispatch_targets(
+        eid,
+        {{"agent-in", yuzu::server::TargetDisposition::Contacted},
+         {"agent-silent", yuzu::server::TargetDisposition::Contacted},
+         {"agent-out", yuzu::server::TargetDisposition::Contacted}},
+        /*connected_only=*/false));
+    // What the deadline sweep stores for a silent device: an outcome, and no agent row.
+    exec_sql(db.dsn(), "UPDATE execution_tracker.execution_target SET outcome = 'timed_out' "
+                       "WHERE agent_id IN ('agent-silent', 'agent-out')");
+
+    const auto failed_kpi = [](int n) {
+        return "exec-kpi-value--err\">" + std::to_string(n) + "</div>";
+    };
+    auto all = h.sink.Get("/fragments/executions/" + eid + "/detail");
+    REQUIRE(all);
+    REQUIRE(all->status == 200);
+    CHECK(all->body.find(failed_kpi(2)) != std::string::npos);
+    CHECK(occurrences(all->body, "status-failed\">timed_out</span>") == 2);
+    CHECK(occurrences(all->body, "<td class=\"per-agent-exit-code\">—</td>") == 2);
+    CHECK(occurrences(all->body, "agent-cell agent-cell--failed") == 2);
+
+    // Confined: only the in-scope silent device is added, and the total counts what is shown.
+    h.fleet_read_scope = yuzu::server::authz::VisibleSet{
+        std::unordered_set<std::string>{"agent-in", "agent-silent"}};
+    auto scoped = h.sink.Get("/fragments/executions/" + eid + "/detail");
+    REQUIRE(scoped);
+    REQUIRE(scoped->status == 200);
+    CHECK(scoped->body.find(failed_kpi(1)) != std::string::npos);
+    CHECK(scoped->body.find("exec-kpi-value\">2</div><div class=\"exec-kpi-label\">Total</div>") !=
+          std::string::npos);
+    CHECK(occurrences(scoped->body, "status-failed\">timed_out</span>") == 1);
+    CHECK(scoped->body.find("agent-out") == std::string::npos);
+}
+
 TEST_CASE("executions page detail: the responses list is scope-filtered before the total and "
           "capped at 50 rows",
           "[pg][workflow][executions][detail][page][devices][confinement]") {

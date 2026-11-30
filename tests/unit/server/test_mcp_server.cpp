@@ -54043,8 +54043,12 @@ TEST_CASE("MCP cancel_execution / record_execution_rerun: an unconfirmed or thro
             ts.start("operator");
             auto res = exec_tool_call(ts, tool, R"({"execution_id":"exec-1"})");
             REQUIRE(res);
-            const auto data = nlohmann::json::parse(res->body)["error"]["data"];
-            const auto advice = data["remediation"].get<std::string>();
+            const auto body = nlohmann::json::parse(res->body);
+            const auto advice = body["error"]["data"].value("remediation", std::string{});
+            if (!threw) {
+                CHECK(body["error"]["message"].get<std::string>().find("could not be confirmed") !=
+                      std::string::npos);
+            }
             // A rerun never changes the original, so only its children show a stored record.
             const bool rerun = tool == "record_execution_rerun";
             CHECK((advice.find("get_execution_children") != std::string::npos) == rerun);

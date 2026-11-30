@@ -534,7 +534,7 @@ ExecMutationMcpError exec_mutation_mcp_error(ExecutionMutation what,
     case S::kStoreFailed:
         // Not confirmed: the write is stored if only the COMMIT acknowledgement was lost.
         return {kInternalError,
-                cancel ? "cancel failed; execution store degraded"
+                cancel ? "cancel could not be confirmed; execution store degraded"
                        : "rerun record could not be confirmed; execution store degraded",
                 cancel ? "once the server reports ready, call get_execution_status before "
                          "retrying: the cancel may have been stored"

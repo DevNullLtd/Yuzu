@@ -361,8 +361,8 @@ target above and the target stands. The live bus `id` is still a per-channel cou
 `event_id`. Cross-replica delivery is a ~2s poll over a Postgres commit-settle horizon
 (`w_xid < pg_snapshot_xmin(...)`); there is no `LISTEN`. A bare `event_id` resume is **not** safe: a
 lower id can commit after a higher one. The poll also publishes some of a process's own events from a
-transaction whose COMMIT was reported failed (remembered in memory only): the **finish** events, with the
-run's stored counts, and a device's own final result while it still stands and the run is unfinished. It moves
+transaction whose COMMIT was reported failed (remembered in memory only): the **completion** event, without
+run counts, and a device's own final result while it still stands and the run is unfinished. It moves
 its cursor back over rows created since 300 s before its last good pass when the WAL timeline changes or
 `xmin` goes below the cursor (this redelivers other processes' rows only). Not covered: that transaction's
 other events, more than 1024 outstanding such transactions, a same-timeline rewind that `xmin` has already

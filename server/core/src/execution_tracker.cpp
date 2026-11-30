@@ -4282,23 +4282,19 @@ std::expected<bool, std::string> late_result_is_current(PGconn* conn,
     return stored == error_detail || sanitize_forensics_error_detail(stored) == error_detail;
 }
 
-/// #3844: `data` (a LATE finish payload) with every run count it carries replaced by the value
-/// in columns `first_column`.. of `row`, in the order of `kCounts`. A payload that carries no
-/// count (cancel, reap) or cannot be read is returned as written.
-std::string with_stored_counts(std::string data, PGresult* res, int row, int first_column) {
-    static constexpr std::array<const char*, 4> kCounts{"agents_targeted", "agents_responded",
-                                                        "agents_success", "agents_failure"};
+/// #3844: `data` (a LATE completion payload) without the run counts it carries. A device
+/// answer after the finish can move them, and any count sent late can arrive after a newer
+/// one. A payload that carries no count (cancel, reap) or cannot be read is returned as
+/// written.
+std::string without_run_counts(std::string data) {
     auto payload = nlohmann::json::parse(data, nullptr, false);
     if (!payload.is_object())
         return data;
-    bool replaced = false;
-    for (std::size_t i = 0; i < kCounts.size(); ++i) {
-        if (!payload.contains(kCounts[i]))
-            continue;
-        payload[kCounts[i]] = to_i64(col(res, row, first_column + static_cast<int>(i)));
-        replaced = true;
-    }
-    if (!replaced)
+    std::size_t removed = 0;
+    for (const char* name :
+         {"agents_targeted", "agents_responded", "agents_success", "agents_failure"})
+        removed += payload.erase(name);
+    if (removed == 0)
         return data;
     return payload.dump();
 }
@@ -4360,8 +4356,9 @@ std::string with_stored_counts(std::string data, PGresult* res, int row, int fir
 // that was NOT published at append time is from a transaction whose COMMIT was
 // reported failed but landed: with_outbox_txn remembers its xid and
 // publish_unconfirmed_commits delivers, once that xid is below xmin and whether
-// or not the horizon has passed it, its finish events and any device's own final
-// result that still stands on an unfinished run. Nothing else of it is re-sent.
+// or not the horizon has passed it, its completion event (without run counts) and any
+// device's own final result that still stands on an unfinished run. Nothing else of it
+// is re-sent.
 //
 // FAILOVER / RESTORE. xmin only rises on ONE primary history. A promotion starts a
 // new WAL timeline, and if it was lossy (or the data was restored) transaction ids
@@ -4407,24 +4404,24 @@ std::expected<int, std::string> ExecutionTracker::publish_unconfirmed_commits(PG
     //
     // WHAT IS SENT, AND WHY NOT EVERYTHING. This publish is LATE: newer events of the same run
     // may already be on the bus, and a subscriber applies what arrives last. So:
-    //   - FINISH events (`is_terminal`) are sent, with the run's counts as stored NOW: a device
-    //     answer after the finish can have moved them. A finished run's status does not change.
+    //   - the run's `execution-completed` event is sent, WITHOUT its run counts: a finished
+    //     run's status does not change, but a device answer after the finish can move the
+    //     counts, and a count sent now could arrive after a newer one. The terminal-flagged
+    //     `execution-progress` of the same commit carries the counts, so it is not sent.
     //   - a DEVICE'S OWN FINAL RESULT ("agent-transition") is sent only while the database
     //     still stores it (see late_result_is_current) and the run is unfinished. After a
     //     finish it is skipped: a non-terminal publish would recreate a collected bus channel
     //     that nothing collects. A made-up delivery failure is never sent late.
     //   - progress and 'running' updates are not re-sent.
-    // The checks are reads made before the publish. A stored device result is never replaced,
-    // but a recount that commits and publishes in between can still be overtaken, and the run
-    // can finish in between. The row filters stay in ON: a settled xid with no matching row
-    // must still come back, or it is never forgotten.
+    // The device-result check is a read made before the publish. A stored device result is
+    // never replaced, but the run can finish in between. The row filters stay in ON: a settled
+    // xid with no matching row must still come back, or it is never forgotten.
     pg::PgResult res = pg::exec_params(
         conn,
         "WITH settled AS (SELECT u.x FROM unnest($1::text[]::xid8[]) AS u(x) "
         "  WHERE u.x < pg_snapshot_xmin(pg_current_snapshot()) ORDER BY u.x LIMIT $3::int) "
         "SELECT s.x::text, e.execution_id, e.event_type, e.data, e.is_terminal, "
-        "  r.status IN ('succeeded','completed','cancelled'), "
-        "  r.agents_targeted, r.agents_responded, r.agents_success, r.agents_failure "
+        "  r.status IN ('succeeded','completed','cancelled') "
         "FROM settled s LEFT JOIN execution_tracker.event_outbox e "
         "  ON e.w_xid = s.x AND e.origin_replica = $2 "
         "  AND (e.is_terminal OR e.event_type = 'agent-transition') "
@@ -4453,8 +4450,9 @@ std::expected<int, std::string> ExecutionTracker::publish_unconfirmed_commits(PG
                      col_str(res.get(), i, 3), std::string_view(col(res.get(), i, 4)) == "t"};
         const bool has_run = !PQgetisnull(res.get(), i, 5);
         if (ev.terminal) {
-            if (has_run)
-                ev.data = with_stored_counts(std::move(ev.data), res.get(), i, 6);
+            if (ev.type != "execution-completed")
+                continue;
+            ev.data = without_run_counts(std::move(ev.data));
         } else {
             if (!has_run || std::string_view(col(res.get(), i, 5)) == "t")
                 continue;

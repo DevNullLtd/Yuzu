@@ -1246,9 +1246,12 @@ Limit of that mitigation, noted 2026-11-30 (#3844), after the acceptance above: 
 describes a crash or kill. If instead only the database's commit acknowledgement is lost, the
 sweep's change is stored, no `execution.deadline_sweep` audit row is written for it and the
 changed-run line is not logged. The server log has a `sweep not confirmed` warning naming the
-execution, and the per-device `execution_target` rows keep the outcome and the time. A related
-gap affects an operator cancel and the stuck-execution reaper (`docs/user-manual/audit-log.md`).
-The 2026-11-27 acceptance does not mention this case, and no acceptance of it is recorded.
+execution (a save that rolled back logs the same warning). For a device the change expired, its
+`execution_target` row keeps the outcome and the time; a change that only finished the run is
+recorded on the `executions` row. A related gap affects an operator cancel or rerun, a
+scheduled-delivery cancel and the stuck-execution reaper (`docs/user-manual/audit-log.md`).
+The 2026-11-27 acceptance does not mention this case, and no acceptance of it is recorded. It
+was deferred from the #3844 change and is tracked in #9080.
 
 ---
 

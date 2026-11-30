@@ -776,9 +776,12 @@ function execStartLiveUpdates(drawerEl, execId) {
   es.addEventListener('heartbeat', function() {});
   es.onerror = function() {
     /* CONNECTING (0) is the auto-reconnect path — let it work. CLOSED (2)
-       means the server hung up permanently (410 Gone or auth lapsed);
-       drop the source. */
-    if (es.readyState === 2 /* CLOSED */) execStopLiveUpdates(execId);
+       means the server refused or ended the stream (410 for a finished run,
+       a stream limit, lapsed auth). Drop the source, then re-read the run
+       once: it may have finished while nothing was listening (#3844). */
+    if (es.readyState !== 2 /* CLOSED */) return;
+    execStopLiveUpdates(execId);
+    execScheduleDrawerRefresh(drawerEl, execId);
   };
 }
 
