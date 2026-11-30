@@ -9499,7 +9499,6 @@ TEST_CASE("#4045 E39: engine stop() runs the Stop pass, apply_rules runs a Force
     f.engine->stop();
     CHECK(writes.load() == 1); // stop(): Stop (RED if it used Forced: 3)
     writes.store(0);
-    writes.store(0);
     f.engine->stop(); // what ~GuardianEngine does after an explicit stop()
     CHECK(writes.load() == 1);
     writes.store(0);
@@ -9691,6 +9690,9 @@ TEST_CASE("#4045 E44: a clean stop() stages a capture whose staging failed, so t
     }
     SECTION("a second staging failure at stop is counted, not thrown, and the next stop() stages "
             "and saves the capture") {
+        auto* persister = f.engine->baseline_persister_for_test();
+        REQUIRE(persister != nullptr);
+        FakeClock4045 clock{*persister};          // frozen: the second stop() cannot be late
         rt->fail_next_stage_baseline_for_test(2); // the arm-time stage and the stop-time one
         f.apply(make_file_hash_rule("r1", target.string()));
         REQUIRE(yuzu::test::spin_until([&] { return rt->staged_baseline_drops() == 1; }));
@@ -10777,15 +10779,14 @@ TEST_CASE("#5604 stop(): under real SQLITE_BUSY every KV stage is cut at the sto
     // A second connection holds the write lock for the whole stop(): every KV write inside
     // stop() (the loss-ledger write and the Stop pass's baseline write) really waits on a
     // locked database and fails with SQLITE_BUSY.
-    sqlite3* holder = nullptr;
-    REQUIRE(sqlite3_open(f.db_.path.string().c_str(), &holder) == SQLITE_OK);
-    yuzu::test::ScopeExit close_holder{[&] { sqlite3_close(holder); }};
-    REQUIRE(sqlite3_exec(holder, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) == SQLITE_OK);
+    ScopedTestSqlite3 holder;
+    REQUIRE(sqlite3_open(f.db_.path.string().c_str(), &holder.raw) == SQLITE_OK);
+    REQUIRE(sqlite3_exec(holder.raw, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) == SQLITE_OK);
 
     const auto t0 = Clock::now();
     f.engine->stop();
     const auto t1 = Clock::now();
-    sqlite3_exec(holder, "ROLLBACK", nullptr, nullptr, nullptr);
+    sqlite3_exec(holder.raw, "ROLLBACK", nullptr, nullptr, nullptr);
 
     const auto ms = [](Clock::time_point a, Clock::time_point b) {
         return std::chrono::duration<double, std::milli>(b - a).count();
@@ -10946,12 +10947,11 @@ TEST_CASE("#5604 A1: a worker baseline write cut by stop()'s lowered budget does
         expect_stall_skip = true;
     }
 
-    sqlite3* holder = nullptr;
-    REQUIRE(sqlite3_open(f.db_.path.string().c_str(), &holder) == SQLITE_OK);
-    yuzu::test::ScopeExit close_holder{[&] { sqlite3_close(holder); }};
-    REQUIRE(sqlite3_exec(holder, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) == SQLITE_OK);
+    ScopedTestSqlite3 holder;
+    REQUIRE(sqlite3_open(f.db_.path.string().c_str(), &holder.raw) == SQLITE_OK);
+    REQUIRE(sqlite3_exec(holder.raw, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) == SQLITE_OK);
     const auto release_holder = [&] {
-        sqlite3_exec(holder, "ROLLBACK", nullptr, nullptr, nullptr);
+        sqlite3_exec(holder.raw, "ROLLBACK", nullptr, nullptr, nullptr);
     };
 
     std::atomic<bool> in_pass{false};
@@ -11052,6 +11052,7 @@ TEST_CASE("#5604 stop(): a lifecycle-journal record that real SQLITE_BUSY keeps 
     REQUIRE(yuzu::test::spin_until([&] { return f.engine->spark_armed_rule_count() == 1; }));
     REQUIRE(yuzu::test::spin_until([&] { return !rt->snapshot_pending().records.empty(); }));
     f.engine->drain_worker_for_test()->stop();
+    FakeClock4045 clock{*persister}; // frozen: the second stop() cannot be late
     HookGuard4045 hooks{*f.engine};
     f.kv->set_busy_timeout(2000ms);
     f.engine->set_stop_busy_timeout_for_test(100ms);
@@ -11063,10 +11064,9 @@ TEST_CASE("#5604 stop(): a lifecycle-journal record that real SQLITE_BUSY keeps 
     Clock::time_point pass_start{};
     persister->set_post_snapshot_hook_for_test([&] { pass_start = Clock::now(); });
 
-    sqlite3* holder = nullptr;
-    REQUIRE(sqlite3_open(f.db_.path.string().c_str(), &holder) == SQLITE_OK);
-    yuzu::test::ScopeExit close_holder{[&] { sqlite3_close(holder); }};
-    REQUIRE(sqlite3_exec(holder, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) == SQLITE_OK);
+    ScopedTestSqlite3 holder;
+    REQUIRE(sqlite3_open(f.db_.path.string().c_str(), &holder.raw) == SQLITE_OK);
+    REQUIRE(sqlite3_exec(holder.raw, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) == SQLITE_OK);
 
     const auto t0 = Clock::now();
     f.engine->stop();
@@ -11100,7 +11100,7 @@ TEST_CASE("#5604 stop(): a lifecycle-journal record that real SQLITE_BUSY keeps 
     CHECK(rt->staged_baseline_count_for_test() == 1);
     // Released first, so the second stop() does not wait on the lock again. Its Stop pass saves
     // the capture the first one could not (#5641).
-    sqlite3_exec(holder, "ROLLBACK", nullptr, nullptr, nullptr);
+    REQUIRE(sqlite3_exec(holder.raw, "ROLLBACK", nullptr, nullptr, nullptr) == SQLITE_OK);
     f.engine->stop();
     CHECK(f.engine->journal_stop_pending_logs_for_test() == 1);
     CHECK(rt->staged_baseline_count_for_test() == 0);
@@ -11132,7 +11132,6 @@ TEST_CASE("#5641 stop(): a later stop() retries the Stop pass: it saves what an 
     REQUIRE(persister != nullptr);
     REQUIRE(rt != nullptr);
     FakeClock4045 clock{*persister};
-    HookGuard4045 hooks{*f.engine};
     f.engine->set_stop_busy_timeout_for_test(100ms); // scaled from 1 s: the lock is real
     stage_n_4045(*rt, 1, "5604b");
 
@@ -11143,6 +11142,7 @@ TEST_CASE("#5641 stop(): a later stop() retries the Stop pass: it saves what an 
     bool late_first_stop = false;
     bool retry_late = false;
     std::atomic<bool> first_stop_running{true};
+    HookGuard4045 hooks{*f.engine}; // after the locals the stage hook captures
     f.engine->set_stop_stage_hook_for_test([&](const char* stage) {
         if (!first_stop_running.load())
             return;
@@ -11161,10 +11161,9 @@ TEST_CASE("#5641 stop(): a later stop() retries the Stop pass: it saves what an 
         late_first_stop = false;
     }
 
-    sqlite3* holder = nullptr;
-    REQUIRE(sqlite3_open(f.db_.path.string().c_str(), &holder) == SQLITE_OK);
-    yuzu::test::ScopeExit close_holder{[&] { sqlite3_close(holder); }};
-    REQUIRE(sqlite3_exec(holder, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) == SQLITE_OK);
+    ScopedTestSqlite3 holder;
+    REQUIRE(sqlite3_open(f.db_.path.string().c_str(), &holder.raw) == SQLITE_OK);
+    REQUIRE(sqlite3_exec(holder.raw, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) == SQLITE_OK);
 
     f.engine->stop();
     first_stop_running.store(false);
@@ -11181,7 +11180,7 @@ TEST_CASE("#5641 stop(): a later stop() retries the Stop pass: it saves what an 
     CHECK_FALSE(baseline_record_4045(*f.kv, "r0").has_value());
 
     // The store heals, and the second stop() (ScopeExit / destructor) runs.
-    REQUIRE(sqlite3_exec(holder, "ROLLBACK", nullptr, nullptr, nullptr) == SQLITE_OK);
+    REQUIRE(sqlite3_exec(holder.raw, "ROLLBACK", nullptr, nullptr, nullptr) == SQLITE_OK);
     const auto failures = persister->persist_failures();
     if (retry_late) // the first call left the clock 1 s past its mark: this reaches 18 s
         clock.advance(yuzu::agent::kBaselineStopLatestStart.count() - 1'000);
@@ -11240,6 +11239,47 @@ TEST_CASE("#5641 stop(): on a store that stays locked each stop() makes one more
         CHECK(f.engine->baseline_stop_incomplete_logs_for_test() == 1);
     }
     REQUIRE(sqlite3_exec(holder.raw, "ROLLBACK", nullptr, nullptr, nullptr) == SQLITE_OK);
+}
+
+TEST_CASE("#5641 stop(): an early Stop pass's own slow failed write makes later late stop() "
+          "calls skip as stalled",
+          "[spark][guardian][baseline][reconcile]") {
+    // The only slow-store evidence here is the Stop pass's own failed write: the clock moves in
+    // the write hook and by the jump below, so no stop stage is ever slow.
+    using Skip = GuardianBaselinePersister::StopSkip;
+    SparkReconcileFixture f{3'600'000, std::nullopt, SparkType::File};
+    f.engine->drain_worker_for_test()->stop();
+    auto* persister = f.engine->baseline_persister_for_test();
+    auto* rt = f.engine->spark_runtime_for_test();
+    REQUIRE(persister != nullptr);
+    REQUIRE(rt != nullptr);
+    FakeClock4045 clock{*persister};
+    std::atomic<int> writes{0};
+    HookGuard4045 hooks{*f.engine};
+    persister->set_post_write_hook_for_test([&] {
+        ++writes;
+        clock.advance(1'000); // the failed write "took" 1 s, over the 750 ms trouble threshold
+    });
+    fail_baseline_writes_4045(f.db_.path);
+    stage_n_4045(*rt, 1, "5641n8");
+
+    f.engine->stop();
+    f.engine->stop(); // still early: 1 s after the first call's mark
+    CHECK(writes.load() == 2);
+
+    clock.advance(yuzu::agent::kBaselineStopLatestStart.count());
+    heal_baseline_writes_4045(f.db_.path); // a pass that ran now would save the capture
+    f.engine->stop();
+    f.engine->stop();
+
+    CHECK(writes.load() == 2);
+    CHECK(persister->stop_skip_logs_for_test(Skip::Stalled) == 1);
+    CHECK(persister->stop_skip_logs_for_test(Skip::LateStart) == 0);
+    CHECK_FALSE(persister->stop_store_trouble_for_test());
+    CHECK(f.engine->baseline_stop_incomplete_logs_for_test() == 1);
+    CHECK(persister->persist_failures() == 2);
+    CHECK(rt->staged_baseline_count_for_test() == 1);
+    CHECK_FALSE(baseline_record_4045(*f.kv, "r0").has_value());
 }
 
 TEST_CASE("#5641 stop(): captures a Stop pass left over its wall budget are written by later "
@@ -11406,7 +11446,8 @@ TEST_CASE("#5641 stop(): a staged capture whose record is already on file is ref
           "[spark][guardian][baseline][reconcile]") {
     // A capture can be saved and still staged (the erase can throw after the write), and a later
     // stop() pass then meets it. There is no seam for that throw, so this stages the same rule
-    // and path again after a save. The hash differs, so a rewrite would show in the record.
+    // and path again after the first stop() saved them. The hash differs, so a rewrite would show
+    // in the record.
     SparkReconcileFixture f{3'600'000, std::nullopt, SparkType::File};
     f.engine->drain_worker_for_test()->stop();
     auto* persister = f.engine->baseline_persister_for_test();
@@ -11415,7 +11456,9 @@ TEST_CASE("#5641 stop(): a staged capture whose record is already on file is ref
     REQUIRE(rt != nullptr);
     const std::string path = "/yuzu_test_4045_5641n7/0";
     rt->stage_baseline_for_test("r0", path, std::string(64, 'a'));
-    REQUIRE(persist_now_4045(*f.engine).written == 1);
+    f.engine->stop();
+    REQUIRE(baseline_record_4045(*f.kv, "r0").has_value());
+    REQUIRE(rt->staged_baseline_count_for_test() == 0);
     const auto refusals = persister->persist_refusals();
     rt->stage_baseline_for_test("r0", path, std::string(64, 'b'));
 

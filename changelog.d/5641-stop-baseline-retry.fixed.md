@@ -6,6 +6,6 @@
   rule that skips a late flush on a slow store. A capture already saved and cleared is not tried
   again. The six shutdown summary messages about unsaved captures are logged once each; four now say
   the captures are still unpersisted, and the two skip messages say captures not already saved are
-  lost. Per-write errors can still repeat. On a store that stays locked, each later call took about
-  one second longer (debug builds on Linux, Windows and macOS). No effect while Spark detection is
-  off, which is the shipped configuration.
+  lost. Per-write errors can still repeat. While captures are still waiting on a store that stays
+  locked, each later call takes about one second longer (measured on a Linux debug build). No effect
+  while Spark detection is off, which is the shipped configuration.

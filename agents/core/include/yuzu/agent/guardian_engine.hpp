@@ -335,8 +335,8 @@ public:
     /// with no KV store to write it to (defence in depth: production cannot reach it, because
     /// an engine without a store arms no rule, so nothing is staged). A stop-time shortfall
     /// that is not a failed write (a stop flush ran out of wall budget, which a later stop()
-    /// call continues, or was skipped because it started late AND this stop had shown a slow
-    /// store) is logged, NOT counted here. A capture that could not be staged again at stop IS
+    /// call may make up, or was skipped because it started late AND there was evidence of a
+    /// slow store) is logged, NOT counted here. A capture that could not be staged again at stop IS
     /// counted (per failed attempt, like any staging failure) and logged, but the count dies
     /// with the exiting process, so the log line is the evidence; the same holds for a flush cut
     /// short by a firewalled throw (counted in the persister's firewalled-exception count, and
@@ -422,22 +422,23 @@ public:
     /// pass re-wrote the same capture and the guard refused it). Lock-free.
     [[nodiscard]] std::uint64_t baseline_persist_refusals() const;
     /// How many times stop() logged that its final Spark baseline flush was incomplete (the
-    /// ERROR line docs/user-manual/metrics.md names), 0 or 1. stop() reads it as the once-only
-    /// latch for that line; tests read it to count the line. No other production caller.
+    /// ERROR line docs/user-manual/metrics.md names), 0 or 1. The counter is that line's
+    /// once-only latch (stop() reads the member itself); tests read it here to count the line.
+    /// No production caller.
     [[nodiscard]] std::uint64_t baseline_stop_incomplete_logs_for_test() const noexcept {
         return baseline_stop_incomplete_logs_.load(std::memory_order_relaxed);
     }
     /// How many times stop() logged that committed captures could not be staged again at stop
-    /// (the ERROR line docs/user-manual/metrics.md names), 0 or 1. stop() reads it as the
-    /// once-only latch for that line; tests read it to count the line. No other production
-    /// caller.
+    /// (the ERROR line docs/user-manual/metrics.md names), 0 or 1. The counter is that line's
+    /// once-only latch (stop() reads the member itself); tests read it here to count the line.
+    /// No production caller.
     [[nodiscard]] std::uint64_t baseline_stop_unstaged_logs_for_test() const noexcept {
         return baseline_stop_unstaged_logs_.load(std::memory_order_relaxed);
     }
     /// How many times stop() logged that its Stop pass threw, or that its staging sweep threw
-    /// (the firewalled catches docs/user-manual/metrics.md names), each 0 or 1. stop() reads
-    /// each as the once-only latch for its line; tests read them to count the lines. No other
-    /// production caller.
+    /// (the firewalled catches docs/user-manual/metrics.md names), each 0 or 1. Each counter is
+    /// its line's once-only latch (stop() reads the members themselves); tests read them here to
+    /// count the lines. No production caller.
     [[nodiscard]] std::uint64_t baseline_stop_flush_threw_logs_for_test() const noexcept {
         return baseline_stop_flush_threw_logs_.load(std::memory_order_relaxed);
     }
@@ -445,8 +446,8 @@ public:
         return baseline_stop_sweep_threw_logs_.load(std::memory_order_relaxed);
     }
     /// How many times stop() logged that lifecycle-journal records were still unpersisted after
-    /// its final journal flush (0 or 1). stop() reads it as the once-only latch for that line;
-    /// tests read it to count the line. No other production caller.
+    /// its final journal flush (0 or 1). The counter is that line's once-only latch (stop()
+    /// reads the member itself); tests read it here to count the line. No production caller.
     [[nodiscard]] std::uint64_t journal_stop_pending_logs_for_test() const noexcept {
         return journal_stop_pending_logs_.load(std::memory_order_relaxed);
     }
@@ -1288,7 +1289,7 @@ private:
     /// Called ONLY from apply_rules (before any teardown/re-arm, so the new generation's seed
     /// read observes the prior capture; `at_stop` false, Trigger::Forced) and stop() (on every
     /// call, after the worker join; `at_stop` true: the staging sweep, then Trigger::Stop with
-    /// its tighter budget, skipped only when it starts late AND this stop has shown a slow
+    /// its tighter budget, skipped only when it starts late AND there is evidence of a slow
     /// store; each stop-time loss line is logged at most once); the third persister caller is
     /// the drain worker (Trigger::Worker). NOT from journal_maintenance_tick: it runs only on a
     /// live connection and could not cover a pre-network boot re-arm.
@@ -1698,8 +1699,8 @@ private:
     std::shared_ptr<GuardianBaselinePersister> baseline_persister_; ///< #4045; borrows kv_
     /// The "final flush incomplete" ERROR line of stop(), see
     /// baseline_stop_incomplete_logs_for_test(). This counter and the three below are each the
-    /// once-only latch for one line (mtx_-guarded), so each reads 0 or 1. Atomic because tests
-    /// read them from other threads.
+    /// once-only latch for one line (mtx_-guarded), so each reads 0 or 1. Atomic so a test may
+    /// read them without mtx_.
     std::atomic<std::uint64_t> baseline_stop_incomplete_logs_{0};
     /// The "could not be staged at stop" ERROR line, see baseline_stop_unstaged_logs_for_test().
     std::atomic<std::uint64_t> baseline_stop_unstaged_logs_{0};

@@ -66,7 +66,7 @@ members.
 | `stop_skip_stalled_logs_`, `stop_skip_late_logs_` (`atomic<uint64_t>`) (#5641: role changed) | Persister; once-only latch for its skip line, read and written under `persist_mu_`, and test observation (atomic only for that unlocked read) | `fetch_add` after the log call | Never | Relaxed; the log call and the increment share one try/catch(...), so a log call that throws leaves the latch open |
 | `snap` and `done` vectors, `std::span<const CapturedBaseline>` over `snap` | Pass-local, so allocated again by each `stop()` call whose pass is not skipped (#5641); the span is consumed synchronously by `erase_staged_baselines_if_unchanged` and never stored | `persist_staged` | Scope end | Both are allocated before the first write; a throw there loses nothing and widens the worker backoff. The erase takes a lock and can throw after a write: the saved entries then stay staged, and a later pass is refused by the overwrite guard only if it can read a valid record |
 | `should_stop` (`const std::function<bool()>&`) | Borrowed for one call, worker thread only | Call-expression temporary | End of the full-expression | n/a |
-| `clock_`, `post_snapshot_hook_`, `post_write_hook_` (`std::function`) | Persister members, TEST-ONLY; the setters take `persist_mu_`; `begin_stop()` and `stop_stage_begin()/end()` read `clock_` unlocked, which is safe only because tests set it before threads start | Test setters | Member | Restored by `HookGuard4045` / `FakeClock4045` on every exit |
+| `clock_`, `post_snapshot_hook_`, `post_write_hook_` (`std::function`) | Persister members, TEST-ONLY; the setters take `persist_mu_`; `begin_stop()` and `stop_stage_begin()/end()` read `clock_` unlocked, which is safe only because tests set it before threads start | Test setters | Member | Test hooks are cleared by `HookGuard4045` and a `FakeClock4045` clock is restored on every exit. A clock a test sets directly owns all the state it reads; the #5641 destructor case's is stateless and is never restored (it is destroyed with the persister) |
 | `kKvStoreBusyTimeout`, `kBaselinePassBudget`, `kBaselineStopBudget`, `kBaselineShutdownGrace`, `kBaselineStopLatestStart`, `kBaselineStopTroubleSlack` (250 ms since #5604; 500 ms before), `kBaselineStopTroubleThreshold` (the stop busy budget minus the slack, 750 ms since #5604; 4.5 s before) | `inline constexpr` values (no resource) | Compile time | n/a | A `static_assert` in `agent.cpp` ties `kBaselineShutdownGrace` to `kShutdownDeadlineGrace`; E46, E51 and E53 pin the values; a `static_assert` keeps the threshold between 0 and the stop busy budget; `kBaselineStopLatestStart` is 18 s since #5604 (15 s before), pinned by a `static_assert` and E46 |
 | `baseline_stop_flush_done_` (`bool`): REMOVED by #5641 | n/a | n/a | n/a | Every `stop()` call now runs the sweep and the pass; the six loss lines are latched on their own counters instead |
 | `boot_rearm_walk_` (`bool`, #5605) | Engine, guarded by `mtx_` (start_local and apply_rules both hold it) | `start_local`, set after `boot_walk_clear.fn` is assigned | Cleared by the function-scoped `GuardianRollback` guard when `start_local` returns, on every path | `apply_rules` therefore never sees it set; a rule seeded outside the boot walk is never counted |
@@ -123,9 +123,9 @@ Engine: `baseline_persister_for_test`, `baseline_stop_incomplete_logs_for_test`,
 `fail_next_inherit_copy_for_test`, `unstaged_sweep_stopping_for_test`. Drain worker:
 `stop_requested_for_test`. KvStore (#5604): `busy_timeout_for_test`, `busy_handler_for_test`,
 `busy_retry_sleep_for_test`. Engine (#5604): `set_stop_busy_timeout_for_test`,
-`journal_stop_pending_logs_for_test`. Test threads (E45, E50, E52, E53, E54, E57, `#5604 A1`)
-are `std::thread`s under `Join4045` plus `ScopeExit` unpark guards declared after the join
-guards, so a failing `REQUIRE` releases a parked hook before the join.
+`journal_stop_pending_logs_for_test`. Test threads (E45, E50, E52, E53, E54, E57, `#5604 A1`,
+the #5641 concurrent-`stop()` case) are `std::thread`s under `Join4045` plus `ScopeExit` unpark guards
+declared after the join guards, so a failing `REQUIRE` releases a parked hook before the join.
 
 Sanitizer coverage: ThreadSanitizer and AddressSanitizer plus UBSan runs of the `#4045*` and
 `[spark][guardian]` suites were run by the governance reviewers at the end of each fix round (the

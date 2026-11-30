@@ -43,25 +43,27 @@
  * would abandon a healthy store's remaining captures; the 1 s wall does end it, with captures
  * left, once roughly 2,000 to 3,000 are staged, since a healthy write costs about a third of a
  * millisecond), and SKIPS its pass in ONE case: it would start kBaselineStopLatestStart (18 s)
- * or more after begin_stop() AND this stop has shown the store to be slow. Its first write
- * always runs, and one write against a BUSY store costs a busy budget (GuardianEngine::stop()
- * lowers it to kKvStoreStopBusyTimeout, #5604), which would end past the 20 s grace. The
- * evidence is either an earlier stage of this same stop() that ran SLOW, at least
- * kBaselineStopTroubleThreshold (750 ms: the stop busy budget less a measurement slack;
- * note_stop_store_trouble()), or a persist pass of this persister (the worker's, typically)
- * whose failed write took that long and ENDED at or after begin_stop(): a BUSY store burns a
- * whole busy budget per write. A stall that ended before the mark spent none of this stop's
- * deadline, so it is not evidence. A stage that failed fast is not evidence either (a BUSY
- * store cannot fail fast, so it shows up as a slow stage), and neither is a fast failure of a
- * write (a dropped table, a read-only file). A slow failure alone does NOT skip a pass that
- * starts early: a Stop pass costs at most its 1 s wall plus one write, which fits the grace
- * from any start before kBaselineStopLatestStart, and the store may have healed since the
- * failure (#5604; before the lateness gate such a stall discarded the capture of a healed
- * store). A late start with no slow evidence (an apply_rules that held the engine mutex for
- * 18 s on a healthy store) runs: a healthy pass takes well under a millisecond per capture,
- * but it may use its whole 1 s wall plus one write, so a start in the last second of the grace
- * can run into the watchdog (a design decision: the alternative is to forfeit captures on a
- * healthy store). A skip touches nothing in the store; the persister logs it with its own line.
+ * or more after the first begin_stop() AND there is evidence that the store is slow. Its first
+ * write always runs, and one write against a BUSY store costs a busy budget
+ * (GuardianEngine::stop() lowers it to kKvStoreStopBusyTimeout, #5604), which would end past the
+ * 20 s grace. The evidence is either an earlier stage of any GuardianEngine::stop() call so far
+ * that ran SLOW, at least kBaselineStopTroubleThreshold (750 ms: the stop busy budget less a
+ * measurement slack; note_stop_store_trouble(); sticky), or the last persist pass of this
+ * persister that recorded a result (the worker's, an apply_rules Forced pass still running at the
+ * mark, or an earlier Stop pass) having a failed write that took that long and ENDED at or after
+ * begin_stop(): a BUSY store burns a whole busy budget per write. A stall that ended before the
+ * mark spent none of the time counted from the mark, so it is not evidence. A stage that failed
+ * fast is not evidence either (a BUSY store cannot fail fast, so it shows up as a slow stage),
+ * and neither is a fast failure of a write (a dropped table, a read-only file). A slow failure
+ * alone does NOT skip a pass that starts early: a Stop pass costs at most its 1 s wall plus one
+ * write, which fits the grace from any start before kBaselineStopLatestStart, and the store may
+ * have healed since the failure (#5604; before the lateness gate such a stall discarded the
+ * capture of a healed store). A late start with no slow evidence (an apply_rules that held the
+ * engine mutex for 18 s on a healthy store) runs: a healthy pass takes well under a millisecond
+ * per capture, but it may use its whole 1 s wall plus one write, so a start in the last second of
+ * the grace can run into the watchdog (a design decision: the alternative is to forfeit captures
+ * on a healthy store). A skip touches nothing in the store; the persister logs it with its own
+ * line.
  *
  * YIELDING: apply_rules takes the seed fence once per baseline-on-arm rule, so a worker pass
  * that kept the lock for its whole budget would make each of those fences wait. A Worker pass
@@ -193,12 +195,13 @@ struct GuardianBaselinePassBudget {
 inline constexpr GuardianBaselinePassBudget kBaselinePassBudget{64, 3,
                                                                 std::chrono::milliseconds{2000}};
 
-/// stop()'s final flush. stop() shares ONE 20 s deadline (agent.cpp's kShutdownDeadlineGrace)
-/// with the worker join, the legacy-sink loss-ledger write and two journal flushes, each of
-/// which can spend a busy budget on a locked store. stop() lowers that budget from 5 s to
-/// kKvStoreStopBusyTimeout (1 s) first (#5604), so this pass gets ONE failure and 1 s of wall
-/// between tuples, and is skipped only when it could not start in time AND this stop has shown
-/// the store to be slow (see BOUNDED PASSES and kBaselineStopLatestStart). It has NO tuple cap:
+/// The budget of one Stop pass; every stop() call runs one (#5641). On the external stop path
+/// stop() shares ONE 20 s deadline (agent.cpp's kShutdownDeadlineGrace) with the worker join,
+/// the legacy-sink loss-ledger write and two journal flushes, each of which can spend a busy
+/// budget on a locked store. stop() lowers that budget from 5 s to kKvStoreStopBusyTimeout
+/// (1 s) first (#5604), so the pass gets ONE failure and 1 s of wall between tuples, and is
+/// skipped only when it could not start in time AND there is evidence that the store is slow
+/// (see BOUNDED PASSES and kBaselineStopLatestStart). It has NO tuple cap:
 /// a healthy store persists a staged capture in well under a millisecond, and a cap would
 /// abandon the rest at a few dozen captures. The 1 s wall is the limit instead: above roughly
 /// 2,000 to 3,000 staged captures the pass ends on it with the remainder left for a later stop
@@ -211,8 +214,9 @@ inline constexpr GuardianBaselinePassBudget kBaselineStopBudget{
 /// ShutdownDeadlineGuard hard-exits the process (exit code 4) with no log line.
 inline constexpr std::chrono::milliseconds kBaselineShutdownGrace{20'000};
 
-/// A Stop pass that has not STARTED this long after GuardianEngine::stop() began, AND whose
-/// stop() has shown the store to be slow, is skipped (logged). Slow evidence is either a store
+/// A Stop pass that has not STARTED this long after the first GuardianEngine::stop() call
+/// began, AND for which there is evidence that the store is slow, is skipped (logged). Slow
+/// evidence is either a store
 /// stage that ran at least kBaselineStopTroubleThreshold, 750 ms (note_stop_store_trouble()),
 /// or a persist pass of this persister whose failed write took that long and ended at or after
 /// the mark; a fast failure is not evidence. The wall budget is checked only BETWEEN tuples, so
@@ -311,12 +315,12 @@ public:
         /// failure: not a failure (no backoff), and the worker should run again at once.
         bool budget_exhausted{false};
         /// A Stop pass skipped because it could not start inside kBaselineStopLatestStart of
-        /// the begin_stop() mark AND a persist pass during this stop had failed slowly (see
-        /// begin_stop()): the shutdown deadline is nearly spent.
+        /// the begin_stop() mark AND the slow-store evidence was a persist pass's slow failed
+        /// write (see begin_stop()).
         bool skipped_after_stall{false};
         /// A Stop pass skipped because it could not start inside kBaselineStopLatestStart of
         /// the begin_stop() mark AND an earlier stop stage had run slow (see there), with no
-        /// slow persist pass: the shutdown deadline is nearly spent.
+        /// slow persist-pass evidence.
         bool skipped_late_start{false};
         /// A Worker pass that ended early, or never started, to let a waiter or an in-flight
         /// apply_rules go first (see YIELDING): not a failure, no backoff, nothing lost. The
@@ -350,10 +354,11 @@ public:
     /// Only the FIRST call counts (a later stop() must not move the mark): the Stop pass of
     /// every later stop() call is judged from it (#5641).
     /// A Stop pass skips only when it could not start within kBaselineStopLatestStart of the
-    /// mark AND this stop has shown the store to be slow: a stop stage that ran slow
-    /// (note_stop_store_trouble), or a persist pass whose failed write took at least
-    /// kBaselineStopTroubleThreshold and ended at or after this mark (a stall that ended before
-    /// the mark spent none of this stop's deadline, so it is no evidence). A stall alone does not
+    /// mark AND there is evidence that the store is slow: a stop stage of any stop() call so far
+    /// that ran slow (note_stop_store_trouble, sticky), or the last persist pass that recorded a
+    /// result having a failed write that took at least kBaselineStopTroubleThreshold and ended
+    /// at or after this mark (a stall that ended before the mark spent none of the time counted
+    /// from it, so it is no evidence). A stall alone does not
     /// skip an early pass. A Stop pass with no begin_stop() never skips. Lock-free, so it
     /// cannot wait behind a pass.
     void begin_stop() noexcept;
@@ -381,7 +386,7 @@ public:
         if (now() - began >= kBaselineStopTroubleThreshold)
             note_stop_store_trouble();
     }
-    /// TEST-ONLY: whether store trouble has been recorded for this stop.
+    /// TEST-ONLY: whether store trouble has been recorded for this shutdown.
     [[nodiscard]] bool stop_store_trouble_for_test() const noexcept {
         return stop_store_trouble_.load(std::memory_order_acquire);
     }
@@ -395,8 +400,8 @@ public:
     /// erase after its write threw.
     [[nodiscard]] static std::string stop_skip_log_line(StopSkip why);
     /// The exact ERROR line GuardianEngine::stop() logs, at most once, when a Stop pass ran but
-    /// left captures behind (a failed write or the wall budget); a later stop() call tries them
-    /// again. The figures are those of the pass that logged it. Pure and static, like
+    /// left captures behind (a failed write or the wall budget); a later stop() call's pass may
+    /// reach them. The figures are those of the pass that logged it. Pure and static, like
     /// stop_skip_log_line.
     [[nodiscard]] static std::string stop_incomplete_log_line(std::size_t failed,
                                                               bool budget_exhausted);
@@ -418,9 +423,9 @@ public:
     [[nodiscard]] bool stop_begun_for_test() const noexcept {
         return stop_state_.load(std::memory_order_acquire) == 2;
     }
-    /// Stop-skip ERROR lines emitted for `why`, 0 or 1: the counter is the once-only latch for
-    /// that line; tests read it to count the line (the log has no cross-image capture). No other
-    /// production caller.
+    /// Stop-skip ERROR lines emitted for `why`, 0 or 1. The counter is the once-only latch for
+    /// that line (persist_staged reads the member itself); tests read it here to count the line
+    /// (the log has no cross-image capture). No production caller.
     [[nodiscard]] std::uint64_t stop_skip_logs_for_test(StopSkip why) const noexcept {
         return (why == StopSkip::Stalled ? stop_skip_stalled_logs_ : stop_skip_late_logs_)
             .load(std::memory_order_relaxed);
@@ -663,8 +668,8 @@ private:
     std::atomic<Clock::rep> stop_began_rep_{0};
     /// Set by note_stop_store_trouble (release), read by the Stop pass (acquire).
     std::atomic<bool> stop_store_trouble_{false};
-    /// Once-only latches of the two skip lines, read and written under persist_mu_; atomic
-    /// because stop_skip_logs_for_test reads them without it.
+    /// Once-only latches of the two skip lines, read and written under persist_mu_. Atomic so a
+    /// test may read them without it.
     std::atomic<std::uint64_t> stop_skip_stalled_logs_{0};
     std::atomic<std::uint64_t> stop_skip_late_logs_{0};
     std::atomic<std::uint64_t> backoff_deferrals_{0}; ///< TEST-ONLY, see its accessor

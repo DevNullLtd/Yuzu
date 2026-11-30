@@ -3011,11 +3011,14 @@ Guardian ladder must check these.
   that loss has no log line; before #5604, 21.0 s and 20.11 s were reproduced for these
   two shapes on the earlier 15 s / 4.5 s constants); every `stop()` call runs the staging
   sweep and a Stop pass (since #5641), which gives what an earlier call did not save another
-  chance, not a guarantee, but a pass skipped as late is skipped again by every later call; a
-  later pass is limited by the same between-tuple budget and SQLite busy budget as the first,
-  and its writes are refused once 18 s have passed since the first stop call began on a store
-  that had shown itself slow; the sweep, lock waits, logging, slow successful writes and a
-  stalled disk are not bounded, and the destructor's call is not under a watchdog. A
+  chance, not a guarantee, but a pass skipped as late is skipped again by every later call;
+  lateness is judged only when a pass starts: a later pass that would start 18 s or more after
+  the first call's mark, on a shutdown that has shown a slow store, is skipped whole, and one
+  that starts earlier runs to its own budget (the same between-tuple budget and SQLite busy
+  budget as the first); the sweep, lock waits, logging, slow successful writes and a stalled
+  disk are not bounded, and the destructor's call arms no shutdown deadline of its own (under a
+  Windows service, the 20 s wait for `service_main`, `kServiceMainDrainGrace`, counted from the
+  SCM dispatcher's return, can still hard-exit the process). A
   supervisor's own stop timeout is
   implicit and may be shorter than the 20 s (Docker agent services stop at 10 s, so exit code
   4 never appears there). A slow SUCCESSFUL baseline write is not a failure and is

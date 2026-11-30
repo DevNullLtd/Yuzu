@@ -760,15 +760,17 @@ GuardianBaselinePersister::persist_staged(GuardianSparkRuntime& rt, Trigger trig
     if (yield_to_apply()) // an apply_rules began while this pass waited for the lock
         return deferred();
     if (trigger == Trigger::Stop && stop_state_.load(std::memory_order_acquire) == 2) {
-        // One reason to leave the store alone, about THIS stop's share of the shared shutdown
-        // deadline (kBaselineShutdownGrace): the pass could not start within
-        // kBaselineStopLatestStart of the begin_stop() mark AND there is evidence from THIS stop
-        // that the store is slow. Its first write always runs and may cost a whole stop busy
-        // budget, which would then end past the grace. Two kinds of evidence count: an earlier
-        // stop stage that ran at least kBaselineStopTroubleThreshold, 750 ms
-        // (note_stop_store_trouble), or a persist pass of this persister whose failed write
-        // took at least that long and ended at or after the mark (`stalled_`; a stall that ended
-        // before the mark spent none of this stop's deadline). Neither elapsed time alone nor a
+        // One reason to leave the store alone, about the time since the begin_stop() mark (taken
+        // by the first stop() call; every later call's pass is judged from it): this pass would
+        // start kBaselineStopLatestStart or more after the mark AND there is evidence that the
+        // store is slow. Its first write always runs and may cost a whole stop busy budget,
+        // which would then end past kBaselineShutdownGrace counted from the mark. Two kinds of
+        // evidence count: a stop stage of any stop() call so far that ran at least
+        // kBaselineStopTroubleThreshold, 750 ms (note_stop_store_trouble, sticky), or the last
+        // persist pass that recorded a result had a failed write that took at least that long
+        // and ended at or after the mark (`stalled_`: a later pass that attempts a write
+        // overwrites it and one that finds nothing staged clears it; a stall that ended before
+        // the mark spent none of the time counted from it). Neither elapsed time alone nor a
         // FAST failure is evidence of a slow store (an apply_rules can hold the engine mutex that
         // long on a healthy one, and a store that fails fast fails this pass fast too), so a late
         // start with no slow evidence runs. A slow failure with an EARLY start does not skip: a
@@ -1313,7 +1315,7 @@ void GuardianEngine::stop() {
     // deadline (agent.cpp kShutdownDeadlineGrace) started ticking when AgentImpl::stop() armed
     // it, and an apply_rules in flight can hold mtx_ for a long time (one synchronous KV write
     // per rule). A slow persist failure that ends while stop() is still queued for the lock has
-    // spent this stop's deadline just as much as one after it. begin_stop() is lock-free and
+    // spent this shutdown's deadline just as much as one after it. begin_stop() is lock-free and
     // reads the persister through the same atomic pointer the heartbeat getters use, so it
     // cannot itself wait behind anything. First call wins, so a later stop() does not move the
     // mark: every later call's Stop pass is judged from this first mark, whichever caller took
@@ -1457,21 +1459,22 @@ void GuardianEngine::stop() {
     // unstaged captures are staged (a stop withdraws no rule, so nothing else would; one that
     // cannot be staged again is logged, its count would die with the process), then a
     // Stop-trigger pass: no tuple cap, ONE failure and 1 s of wall between tuples (so at most
-    // that plus one in-flight write). A capture still unpersisted afterwards is tried again by
-    // each later stop() call under the same rule, and is lost to this process (next boot
-    // recaptures) if none of them saves it: the engine logs it and the persister counts each
-    // failed pass. A pass is SKIPPED, with its own line (logged once per reason), only when BOTH
-    // hold:
+    // that plus one in-flight write). Each later stop() call runs another pass under the same
+    // rule, which MAY reach a capture still unpersisted (one failure or 1 s of wall ends a
+    // pass, so a later call need not try every capture). A capture that no pass saves is lost to
+    // this process (next boot recaptures): the engine logs the shortfall and the persister
+    // counts each failed pass. A pass is SKIPPED, with its own line (logged once per reason),
+    // only when BOTH hold:
     //  (1) it would start at or after kBaselineStopLatestStart (18 s) past the begin_stop() mark
-    //      taken at the top of this function, and
-    //  (2) this shutdown (any stop() call so far) has shown the store to be slow: an earlier stage
-    //      ran at least 750 ms (the two journal flushes and the loss-ledger write feed
-    //      note_stop_store_trouble();
-    //      the worker join does not, it is a thread join and not a store stage), or a persist
-    //      pass's failed write took at least that long and ended at or after the mark. The
-    //      pass's first write always runs, and on a BUSY store one write costs a whole 1 s stop
-    //      busy budget. A fast failure of a stage is not evidence (a BUSY store cannot fail
-    //      fast).
+    //      taken at the top of the first stop() call, and
+    //  (2) there is evidence that the store is slow, of either kind. A stage of any stop() call
+    //      so far ran at least 750 ms (sticky: the two journal flushes and the loss-ledger write
+    //      feed note_stop_store_trouble(); the worker join does not, it is a thread join and not
+    //      a store stage). Or the last persist pass that recorded a result (it attempted a
+    //      write, or found nothing staged) had a failed write that took at least that long and
+    //      ended at or after the mark (a later pass overwrites this one). The pass's first write
+    //      always runs, and on a BUSY store one write costs a whole 1 s stop busy budget. A fast
+    //      failure of a stage is not evidence (a BUSY store cannot fail fast).
     // A late start with no slow evidence (an apply_rules that held mtx_ for 18 s on a healthy
     // store) runs: a healthy pass takes well under a millisecond per capture, but it may use
     // its whole 1 s wall plus one write, so a start in the last second of the grace can run
@@ -1486,11 +1489,12 @@ void GuardianEngine::stop() {
     // only under a store that is already failing, where each flusher has its own breaker and the
     // sum is the same whichever order they run in.
     //
-    // THE SHARED DEADLINE. Every stage of this function shares ONE 20 s deadline,
-    // kShutdownDeadlineGrace (agent.cpp), which AgentImpl::stop() arms BEFORE it calls this
-    // function. It also covers what AgentImpl::stop() runs after this function (the DEX
-    // observer, the Spark engine and the updater stops); run()'s exit teardown (plugin
-    // shutdown, thread_pool_.reset()) is under a second, independent 20 s guard of its own.
+    // THE SHARED DEADLINE. On the external stop path (AgentImpl::stop()) every stage of this
+    // function shares ONE 20 s deadline, kShutdownDeadlineGrace (agent.cpp), which
+    // AgentImpl::stop() arms BEFORE it calls this function. It also covers what
+    // AgentImpl::stop() runs after this function (the DEX observer, the Spark engine and the
+    // updater stops). run()'s exit teardown (its own call of this function, plugin shutdown,
+    // thread_pool_.reset()) is under a second, independent 20 s guard of its own.
     // When the guard expires hard_exit(4) ends the process: later teardown steps are cut, a
     // Windows service is restarted by the SCM, and neither hard_exit nor ShutdownDeadlineGuard
     // writes any log line, so exit code 4 is the only evidence.
@@ -1600,15 +1604,19 @@ void GuardianEngine::stop() {
     // pass is what persists the capture.
     //
     // LATER stop() CALLS (#5641). run()'s exit teardown and the destructor call stop() again,
-    // and every call runs the sweep and the Stop pass: what an earlier pass failed to write,
-    // left over its wall, or could not stage is tried again. A pass skipped as late is skipped
-    // again by every later call (the mark is fixed and the slow-store evidence is not cleared).
-    // A later stop pass is limited by the same between-tuple budget and SQLite busy budget as
-    // the first, and its writes are refused once 18 s have passed since the first stop call
-    // began on a store that had shown itself slow; the sweep, lock waits, logging, slow
-    // successful writes and a stalled disk are not bounded, and the destructor's call is not
-    // under a watchdog. Measured on Linux, debug build, 3 staged captures on a store held
-    // locked through three stop() calls, 3 runs: 2.0 / 2.0 / 2.0 s per call, against 2.0 /
+    // and every call runs the sweep and the Stop pass. The sweep tries every committed but
+    // unstaged capture again; the pass is another attempt at what is staged, and may reach what
+    // an earlier pass failed to write or left over its wall. A pass skipped as late is skipped
+    // again by every later call (the mark is fixed and a skipped pass leaves the slow-store
+    // evidence as it is). Lateness is judged only when a pass starts: a later pass that would
+    // start 18 s or more after the first call's mark, on a shutdown that has shown a slow
+    // store, is skipped whole; one that starts earlier runs to its own budget (the same
+    // between-tuple budget and SQLite busy budget as the first). The sweep, lock waits,
+    // logging, slow successful writes and a stalled disk are not bounded. The destructor's call
+    // arms no shutdown deadline of its own; under a Windows service, run_service()'s 20 s wait
+    // for service_main (kServiceMainDrainGrace, counted from the SCM dispatcher's return) can
+    // still hard-exit the process. Measured on Linux, debug build, 3 staged captures on a store
+    // held locked through three stop() calls, 3 runs: 2.0 / 2.0 / 2.0 s per call, against 2.0 /
     // 1.0 / 1.0 s when only the first call ran the pass. Pinned by "#5641 stop(): a later
     // stop() retries the Stop pass ...".
     persist_staged_baselines_locked(/*at_stop=*/true);
