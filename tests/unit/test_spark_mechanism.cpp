@@ -20108,10 +20108,20 @@ TEST_CASE("File spark (real mechanism): a shelter invalidated by its sentinel is
             REQUIRE_FALSE(ec);
             rig.engine.disarm(rig.sub);
             rig.engine.stop();
-            std::filesystem::rename(rig.tree.base, rig.tree.root / "base_renamed", ec);
-            CHECK_FALSE(ec); // no handle left anywhere below (or on a moved) `base`
-            std::filesystem::rename(rig.tree.root / "p_old", rig.tree.root / "p_old2", ec);
-            CHECK_FALSE(ec);
+            // The leak oracle. A handle held on a directory does NOT refuse that directory's own
+            // rename (the handle follows it; rig probe P2), so renaming `base` itself proves
+            // nothing. Windows refuses the rename of any ANCESTOR of a held directory, so the
+            // rename of the private root, the parent of `base` and of `p_old`, fails (error 5)
+            // while a handle is still held on either. Not covered: a handle leaked on `root`
+            // itself (its own rename is allowed; its parent is the shared temp directory).
+            auto moved = rig.tree.root;
+            moved += "_moved";
+            std::filesystem::rename(rig.tree.root, moved, ec);
+            CHECK_FALSE(ec); // no handle left on `base` or on the moved-aside `p_old`
+            if (!ec) {
+                std::filesystem::rename(moved, rig.tree.root, ec);
+                CHECK_FALSE(ec);
+            }
         }
         (void)tree_ptr;
     }
@@ -20170,12 +20180,17 @@ TEST_CASE("File spark (real mechanism): a shelter invalidation the retiring gate
         REQUIRE(eventually(
             [&] { return rig.d().sentinel_gate_deferred >= d0.sentinel_gate_deferred + 2; },
             kDeafBound));
+        // The hold is said once, on the shelter, and not again for as long as it lasts.
+        // Mutation M47: no latched warning -> the counter stays 0; an unlatched one -> it
+        // counts every restamp (dozens).
+        CHECK(rig.d().sentinel_shelter_gate_warned == 1);
         const auto p0 = rig.d().sweep_passes;
         std::this_thread::sleep_for(1500ms);
         const auto passes = rig.d().sweep_passes - p0;
         INFO("sweep passes in 1500 ms with a shelter invalidation held by the gate: " << passes);
         // Mutation M35: a gated due item not restamped -> a zero timeout every pass, thousands.
         CHECK(passes <= 200);
+        CHECK(rig.d().sentinel_shelter_gate_warned == 1);
         CHECK(rig.d().sentinel_shelter_invalidations == d0.sentinel_shelter_invalidations);
         CHECK(rig.d().live_ancestors == 1); // the debt is kept, the shelter untouched
         // The gate opens: the invalidation runs.
@@ -20540,6 +20555,65 @@ TEST_CASE("File spark (real mechanism): another refusal of the extended read dow
     CHECK(rig.d().sentinel_extended_downgraded == 1); // once per slot, not per record
 }
 
+TEST_CASE("File spark (real mechanism): a check that stays in flight for three floors is reported "
+          "once, on the member that is hung (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    // UP-4. The starved-debt warning needs NO check outstanding, so the member whose own check is
+    // hung never said so. The confirming check after the arm is parked; three floors (900 ms)
+    // later the member warns, once for the episode, and the decided Same that follows ends it.
+    auto gate = std::make_shared<F2Gate>();
+    F2GateRelease release_at_exit{gate};
+    gate->park.store(true, std::memory_order_release);
+    auto ctl = f2_controls();
+    ctl.verify_hook = f2_gate_hook(gate);
+    F2Rig rig("hung_check", std::move(ctl));
+    REQUIRE(eventually([&] { return gate->parked.load() >= 1; }, kDeafBound));
+    // Mutation M48: no warning for an outstanding check -> this stays 0.
+    CHECK(eventually([&] { return rig.d().sentinel_verify_hung_warned == 1; }, kDeafBound));
+    std::this_thread::sleep_for(1500ms); // five more floors: still one for the episode
+    CHECK(rig.d().sentinel_verify_hung_warned == 1);
+    CHECK(rig.d().sentinel_debt_starved == 0); // not the starved-debt episode: a check IS running
+    gate->release();
+    CHECK(eventually([&] { return rig.d().sentinel_verify_same == 1; }, kDeafBound));
+    CHECK(rig.d().sentinel_verify_hung_warned == 1);
+    CHECK(rig.d().pass_failed == 0);
+}
+
+TEST_CASE("File spark (real mechanism): records for a member that is already owed a check do not "
+          "each run a sweep pass (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    // PF-1(a), SG-4. The first record makes the debt owed and moves the wake, so it runs a pass.
+    // A member already owed, with its check held a floor away, gets nothing new from a further
+    // record: the completion goes back to the wait. Anyone with create or rename rights in the
+    // parent can send those records, so a pass per record is a cost they control.
+    auto ctl = f2_controls();
+    ctl.sentinel_floor = 30'000ms; // the owed check stays far out of the case
+    F2Rig rig("owed_records", std::move(ctl));
+    rig.settle();
+    const auto d0 = rig.d();
+    f2_round_trip(rig.tree.watched); // the first records: the debt becomes owed
+    REQUIRE(eventually(
+        [&] { return rig.d().sentinel_records_matched >= d0.sentinel_records_matched + 2; },
+        kDeafBound));
+    REQUIRE(eventually([&] { return rig.d().sentinel_debt_created > d0.sentinel_debt_created; },
+                       kDeafBound));
+    std::this_thread::sleep_for(300ms); // let the pass that served the first records finish
+    const auto d1 = rig.d();
+    for (int i = 0; i < 20; ++i)
+        f2_round_trip(rig.tree.watched); // many more records for a member that is already owed
+    REQUIRE(eventually(
+        [&] { return rig.d().sentinel_records_matched >= d1.sentinel_records_matched + 40; },
+        kDeafBound));
+    std::this_thread::sleep_for(300ms);
+    const auto d2 = rig.d();
+    INFO("sweep passes for the further records: " << (d2.sweep_passes - d1.sweep_passes));
+    // Mutation M49: every matching record returns changed -> a pass per completion (a dozen or
+    // more); the bound leaves room for the one wake the maintenance deadline may still owe.
+    CHECK(d2.sweep_passes - d1.sweep_passes <= 4);
+    CHECK(d2.sentinel_verify_launched == d0.sentinel_verify_launched); // held by the floor
+    CHECK(d2.pass_failed == 0);
+}
+
 TEST_CASE("File spark (real mechanism): a failed ancestor re-arm plus a failing re-probe faults "
           "the watch inside the bound and recovers (#5719 item 5)",
           "[spark][mechanism][windows][5719]") {
@@ -20551,9 +20625,14 @@ TEST_CASE("File spark (real mechanism): a failed ancestor re-arm plus a failing 
     // the existing "dead ancestor strips shelter" case), so the failing
     // re-probe is what makes this scenario a deaf one.
     DeafWatchTree tree("ancestor_rearm");
-    const auto missing_file = tree.root / "absent_dir" / "file.txt";
+    // The shelter is one private level below the tree's root: a shelter directly under the shared
+    // temp directory would have that directory as its parent, and the parent watch would take
+    // another job's churn there as a legitimate overflow (the isolation rule at ScratchDir).
+    const auto shelter = tree.root / "shelter";
+    std::filesystem::create_directories(shelter);
+    const auto missing_file = shelter / "absent_dir" / "file.txt";
     auto an = std::make_shared<AncestorRearmState>();
-    an->root_w = tree.root.wstring();
+    an->root_w = shelter.wstring();
     Collector got;
     SparkEngine engine;
     auto mech = make_file_mechanism();
@@ -20594,7 +20673,7 @@ TEST_CASE("File spark (real mechanism): a failed ancestor re-arm plus a failing 
 
     an->fail_rearm.store(true, std::memory_order_release);
     an->fail_probes.store(true, std::memory_order_release);
-    { std::ofstream(tree.root / "unrelated.txt") << "x"; } // a real completion on the ancestor
+    { std::ofstream(shelter / "unrelated.txt") << "x"; } // a real completion on the ancestor
     REQUIRE(eventually([&] { return an->rearm_hits.load(std::memory_order_acquire) >= 1; },
                        kDeafBound)); // the forced re-arm failure really ran
 

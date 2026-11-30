@@ -65,8 +65,10 @@ inline constexpr std::size_t kSentinelRetiringCap = 64;
 inline constexpr std::size_t kSentinelArmConcurrency = 4;
 /// Sentinel-driven shelter invalidations allowed in one sweep pass.
 inline constexpr std::size_t kShelterInvalidatePerPass = 8;
-/// Floors a due debt may stay unlaunched before it is counted as starved (observation only).
-inline constexpr std::size_t kSentinelDebtStarvedFloors = 3;
+/// Floors a due debt may stay unlaunched, or a check may stay in flight, before it is counted as
+/// starved (observation only). Signed on purpose: it multiplies a floor and is compared with a
+/// signed time difference, and an unsigned factor would turn that comparison unsigned.
+inline constexpr std::int64_t kSentinelDebtStarvedFloors = 3;
 
 /// The longest leaf name, in UTF-16 units, the completion handler folds on its stack.
 inline constexpr std::size_t kMaxLeafUnits = 255;

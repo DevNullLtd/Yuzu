@@ -27,6 +27,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -133,7 +134,9 @@ TEST_CASE(
     CHECK(kSentinelRetiringCap == 64u);
     CHECK(kSentinelArmConcurrency == 4u);
     CHECK(kShelterInvalidatePerPass == 8u);
-    CHECK(kSentinelDebtStarvedFloors == 3u);
+    CHECK(kSentinelDebtStarvedFloors == 3);
+    static_assert(std::is_signed_v<decltype(kSentinelDebtStarvedFloors)>,
+                  "a floor count compared with a signed time difference must be signed");
     CHECK(kMaxLeafUnits == 255u);
 }
 
