@@ -18,7 +18,7 @@
  * the rights over win_ntfs_enum.cpp. The name grammar and the non-Windows answer are held by unit
  * tests; the sharing mode of the opens is pinned by neither.
  *   - The volume argument must pass ntfs::valid_volume_name ("C:" or "Volume{guid}") or the answer
- *     is win_error 87 with no call.
+ *     is win_error 87 with no call. 87 is not reserved to that refusal (see OTHER VOLUMES).
  *   - read_ntfs_volume and read_usn_enum_page open the volume device GENERIC_READ with full
  *     sharing and use it for FSCTL_GET_NTFS_VOLUME_DATA, FSCTL_QUERY_USN_JOURNAL,
  *     IOCTL_STORAGE_QUERY_PROPERTY and FSCTL_ENUM_USN_DATA only. They never read file data from
@@ -57,8 +57,23 @@ namespace yuzu::agent::win {
 
 /// Per call. The names call stops taking new ids at three quarters of it (see FileNames).
 inline constexpr std::chrono::milliseconds kNtfsVolumeDeadline{5000};
-inline constexpr std::chrono::milliseconds kUsnEnumDeadline{5000};
 inline constexpr std::chrono::milliseconds kFileNamesDeadline{5000};
+
+/// One enumeration page. Its control call passes every unused MFT record slot until the buffer
+/// fills or the MFT ends, so its time grows with that gap, not with the buffer. Measured on one
+/// Windows 11 build 26100 host (NVMe; C: MFT 3,924,033,536 bytes = 3,832,064 slots):
+///   - the page from FRN 937,825 to 3,832,064 (2,894,239 slots, 6,292 records, 560,360 bytes) ran
+///     past a 5000 ms deadline twice under load (cut off, so its worst is not known) and took
+///     1171.7 ms, then 797 to 818 ms, with no deadline;
+///   - a 960,000-slot gap on a just-attached VHDX took 1231.9, 1305.0 and 1385.5 ms cold and about
+///     300 ms warm.
+/// NOT BOUNDED: at the cold VHDX rate, about 1.3 to 1.4 ms per 1,000 slots, 4x the time (ADR-3008
+/// D6) fits this constant up to a gap of about 10 million slots on this device class. The cut-off
+/// C: samples were slower (over 1.7 ms per 1,000 slots), so under load it fits less. A larger gap
+/// or a slower device can end a healthy page TimedOut, which is an incomplete walk and never its
+/// end. One page passes at most mft_valid_bytes / bytes_per_file_record slots (NtfsVolume); a
+/// caller that must cover more passes a longer deadline.
+inline constexpr std::chrono::milliseconds kUsnEnumDeadline{60000};
 
 /// The most ids one read_file_names_by_id call takes. More is refused with win_error 87.
 inline constexpr std::size_t kMaxFileNameIds = 1024;
@@ -74,6 +89,19 @@ struct NtfsFileId {
 /// Whether a device pays a seek penalty. `unknown` is a device that did not answer or was not asked
 /// (a volume that is not NTFS returns before the storage queries), never `none` (solid state).
 enum class SeekPenalty { unknown, none, incurs };
+
+/// OTHER VOLUMES, measured on one Windows 11 build 26100 host. Each figure is win_error, the names
+/// call's being the whole call's:
+///
+///   volume                                  read_ntfs_volume   read_usn_enum_page   names by id
+///   FAT32, exFAT                            0 (ntfs false)     1                    1
+///   partition with no filesystem (RAW)      87                 87                   1005
+///   BitLocker-locked (password protector)   87                 87                   0x80310000
+///   ReFS                                    not measured       not measured         not measured
+///
+/// So 87 is not reserved to a refused volume name: a caller that must tell the two apart checks the
+/// name itself (ntfs::valid_volume_name). Only ntfs false WITH win_error 0 means "not NTFS"; with
+/// win_error set, ntfs false says nothing about the filesystem.
 
 /// The facts of one volume. win_error is 0 when every fact was read, else the first failing
 /// control call's code. A volume that is not NTFS (ntfs false, win_error 0), a journal that is
@@ -115,8 +143,10 @@ struct UsnEnumPage {
 struct FileNameEntry {
     /// 0 resolved; else the id's own code, or the unattempted code. 87 is the code this call gives
     /// an id whose high half is non-zero (no open made), and it is NOT reserved to that refusal: an
-    /// attempted id keeps whatever its open or query answered. A per-id 87 is therefore read
-    /// against the id the caller passed (a non-zero `hi` is the refusal), never by its value alone.
+    /// attempted id keeps whatever its open or query answered, and an id the volume does not hold
+    /// answers 87 too (measured with an id taken from another volume). A per-id 87 is therefore
+    /// read against the id the caller passed (a non-zero `hi` is the refusal), never by its value
+    /// alone.
     /// When the whole call failed (FileNames::win_error set, processed 0) every entry carries the
     /// call's code and no id was attempted, 87 included for a refused volume name or id count, so a
     /// per-id 87 is read against FileNames::win_error first and only then against the id's `hi`.
@@ -127,7 +157,9 @@ struct FileNameEntry {
                                       ///< read buffer held, a link whose parent directory's open
                                       ///< was refused or whose path could not be read, or the
                                       ///< time budget ended between two links
-    std::vector<std::u16string> paths; ///< one per hard link, volume-relative UTF-16
+    std::vector<std::u16string> paths; ///< one per hard link, volume-relative UTF-16. The root
+                                       ///< directory's one link names itself as its parent, so
+                                       ///< the root's own id answers the one path "\"
 };
 
 /// The names of a batch of files.

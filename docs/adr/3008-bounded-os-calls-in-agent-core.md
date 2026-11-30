@@ -143,7 +143,7 @@ covers the wait for the slot and the call together.
 | `read_adapters` | `win_adapter_list.hpp` | `kAdapterListDeadline` | 5000 ms | `g_adapter_slot` | the adapter list |
 | `read_join_info` | `win_join_info.hpp` | `kJoinInfoDeadline` | 5000 ms | `g_join_slot` | one call |
 | `read_ntfs_volume` | `win_ntfs_enum.hpp` | `kNtfsVolumeDeadline` | 5000 ms | `g_volume_slot` | the volume open and the four control calls of one volume's facts |
-| `read_usn_enum_page` | `win_ntfs_enum.hpp` | `kUsnEnumDeadline` | 5000 ms | `g_usn_slot` | one `FSCTL_GET_NTFS_VOLUME_DATA` call for the serial and one `FSCTL_ENUM_USN_DATA` call into a 1 MiB buffer |
+| `read_usn_enum_page` | `win_ntfs_enum.hpp` | `kUsnEnumDeadline` | 60000 ms | `g_usn_slot` | one `FSCTL_GET_NTFS_VOLUME_DATA` call for the serial and one `FSCTL_ENUM_USN_DATA` call into a 1 MiB buffer; one such page spanning 2,894,239 MFT record slots, with 6,292 records, ran past 5000 ms twice (the figures are at the constant in the header) |
 | `read_file_names_by_id` | `win_ntfs_enum.hpp` | `kFileNamesDeadline` | 5000 ms | `g_names_slot` | up to 1,024 ids and all their names, and the volume serial; the first id is always attempted, then the worker stops taking ids at three quarters of it and answers each remaining id as unattempted (1460, or 234 past the 8 MiB result cap) |
 | `read_hklm_values` | `win_registry_read.hpp` | `kRegistryReadDeadline` | 5000 ms | `g_registry_slot` | one request |
 | `read_smb_sessions` | `win_session_enum.hpp` | `kSmbSessionsDeadline` | 5000 ms | `g_smb_slot` | all pages at one level |
@@ -153,6 +153,10 @@ covers the wait for the slot and the call together.
 
 `yuzu::agent::read_device_load` (`agents/core/src/device_load_read.hpp`, `kDeviceLoadDeadline` 1000 ms,
 `g_load_slot`) bounds one device load reading on every OS.
+
+The time of `read_usn_enum_page` grows with the unused records one call passes, not with its buffer,
+so its constant covers a limited gap only: the header states how large, and a caller that must cover
+more passes a longer deadline.
 
 ### D7. Not covered; stays in #3925
 

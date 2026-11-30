@@ -491,13 +491,18 @@ namespace {
 
 using yuzu::shared::ntfs::FileLink;
 
-/// Parent 5 is the volume root, 7 is "\dir", every other id is a directory whose path could not
-/// be read.
+/// The volume root's id as NTFS reports it: record 5, sequence number 5.
+constexpr std::uint64_t kRootId = 0x0005'0000'0000'0005ULL;
+/// A file whose record is none of the parents below.
+constexpr std::uint64_t kLinkedId = 42;
+
+/// Parent 5 (or kRootId) is the volume root, 7 is "\dir", every other id is a directory whose path
+/// could not be read.
 const std::u16string& parent_of(std::uint64_t id) {
     static const std::u16string root = u"\\";
     static const std::u16string dir = u"\\dir";
     static const std::u16string unreadable;
-    return id == 5 ? root : id == 7 ? dir : unreadable;
+    return id == 5 || id == kRootId ? root : id == 7 ? dir : unreadable;
 }
 
 } // namespace
@@ -506,7 +511,7 @@ TEST_CASE("link paths: the root and a deeper parent each join with one separator
           "[bounded_os_call][agent]") {
     FileNameEntry entry;
     const std::vector<FileLink> links{{5, u"a.txt"}, {7, u"b.txt"}};
-    win::detail::append_link_paths(links, [] { return false; }, parent_of, entry);
+    win::detail::append_link_paths(links, kLinkedId, [] { return false; }, parent_of, entry);
     CHECK_FALSE(entry.truncated);
     REQUIRE(entry.paths.size() == 2);
     CHECK(entry.paths[0] == u"\\a.txt");
@@ -519,7 +524,8 @@ TEST_CASE("link paths: the budget spent after k links leaves k paths and truncat
     const std::vector<FileLink> links{{7, u"1"}, {7, u"2"}, {7, u"3"}, {7, u"4"}};
     std::size_t asked = 0;
     // Asked before each link after the first: false before the second, true before the third.
-    win::detail::append_link_paths(links, [&asked] { return asked++ >= 1; }, parent_of, entry);
+    win::detail::append_link_paths(links, kLinkedId, [&asked] { return asked++ >= 1; }, parent_of,
+                                   entry);
     CHECK(entry.truncated);
     REQUIRE(entry.paths.size() == 2);
     CHECK(entry.paths[0] == u"\\dir\\1");
@@ -531,7 +537,7 @@ TEST_CASE("link paths: a spent budget still resolves the first link and asks not
           "[bounded_os_call][agent]") {
     const std::vector<FileLink> many{{7, u"1"}, {7, u"2"}, {7, u"3"}};
     FileNameEntry spent;
-    win::detail::append_link_paths(many, [] { return true; }, parent_of, spent);
+    win::detail::append_link_paths(many, kLinkedId, [] { return true; }, parent_of, spent);
     CHECK(spent.truncated);
     REQUIRE(spent.paths.size() == 1);
     CHECK(spent.paths[0] == u"\\dir\\1");
@@ -539,7 +545,8 @@ TEST_CASE("link paths: a spent budget still resolves the first link and asks not
     const std::vector<FileLink> one{{7, u"1"}};
     std::size_t asked = 0;
     FileNameEntry alone;
-    win::detail::append_link_paths(one, [&asked] { return ++asked > 0; }, parent_of, alone);
+    win::detail::append_link_paths(one, kLinkedId, [&asked] { return ++asked > 0; }, parent_of,
+                                   alone);
     CHECK_FALSE(alone.truncated);
     CHECK(alone.paths.size() == 1);
     CHECK(asked == 0);
@@ -549,10 +556,41 @@ TEST_CASE("link paths: a parent whose path could not be read drops its link and 
           "[bounded_os_call][agent]") {
     FileNameEntry entry;
     const std::vector<FileLink> links{{99, u"lost"}, {7, u"kept"}};
-    win::detail::append_link_paths(links, [] { return false; }, parent_of, entry);
+    win::detail::append_link_paths(links, kLinkedId, [] { return false; }, parent_of, entry);
     CHECK(entry.truncated);
     REQUIRE(entry.paths.size() == 1);
     CHECK(entry.paths[0] == u"\\dir\\kept");
+}
+
+TEST_CASE("link paths: the root directory's self link answers the parent path alone",
+          "[bounded_os_call][agent]") {
+    // The root's one link names the root itself as its parent, with the name ".". A caller may pass
+    // the file's own id without its sequence number.
+    const std::vector<FileLink> self{{kRootId, u"."}};
+    for (const std::uint64_t own : {kRootId, std::uint64_t{5}}) {
+        INFO("own id: " << own);
+        FileNameEntry entry;
+        win::detail::append_link_paths(self, own, [] { return false; }, parent_of, entry);
+        CHECK_FALSE(entry.truncated);
+        REQUIRE(entry.paths.size() == 1);
+        CHECK(entry.paths[0] == u"\\");
+    }
+    // A self link whose parent path could not be read is dropped like any other.
+    FileNameEntry lost;
+    win::detail::append_link_paths({{99, u"."}}, 99, [] { return false; }, parent_of, lost);
+    CHECK(lost.truncated);
+    CHECK(lost.paths.empty());
+}
+
+TEST_CASE("link paths: another file named \".\" joins as parent, separator and name",
+          "[bounded_os_call][agent]") {
+    // The self link is told by its ids, never by its name, so such a file does not read as its
+    // parent directory.
+    FileNameEntry entry;
+    win::detail::append_link_paths({{7, u"."}}, kLinkedId, [] { return false; }, parent_of, entry);
+    CHECK_FALSE(entry.truncated);
+    REQUIRE(entry.paths.size() == 1);
+    CHECK(entry.paths[0] == u"\\dir\\.");
 }
 
 // ---- this OS's answer ----------------------------------------------------------------------
@@ -799,6 +837,22 @@ TEST_CASE("read_file_names_by_id names a directory in the volume root with a lea
     CHECK(r.entries[0].win_error == 0);
     CHECK_FALSE(r.entries[0].truncated);
     CHECK(paths_of(r.entries[0]).contains(u"\\" + top.u16string()));
+}
+
+TEST_CASE("read_file_names_by_id answers the root directory's own id with one separator",
+          "[bounded_os_call][agent]") {
+    const std::string drive = temp_ntfs_drive();
+    if (drive.empty())
+        SKIP(kNotLetteredNtfs);
+    const auto r = win::read_file_names_by_id(drive, {file_id_of(drive + "\\")},
+                                              win::kFileNamesDeadline);
+    REQUIRE(r.status == BoundedStatus::Completed);
+    CHECK(r.win_error == 0);
+    REQUIRE(r.entries.size() == 1);
+    CHECK(r.entries[0].win_error == 0);
+    CHECK_FALSE(r.entries[0].truncated);
+    REQUIRE(r.entries[0].paths.size() == 1);
+    CHECK(r.entries[0].paths[0] == u"\\");
 }
 
 TEST_CASE("read_file_names_by_id answers an id with a high half 87 and the ids beside it in order",

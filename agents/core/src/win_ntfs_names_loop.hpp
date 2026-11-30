@@ -83,16 +83,23 @@ FileNames resolve_names(const std::vector<NtfsFileId>& ids, StopFn stop_now, Res
     return out;
 }
 
-/// Appends to `entry.paths` one path per link: the path of the link's parent directory, from
-/// `parent_path_of(parent_id)` (empty when it could not be read), then a separator unless the
-/// parent already ends in one, then the name. A link whose parent path is empty is dropped and
-/// sets `entry.truncated`: a path is never guessed. Before each link after the first it asks
-/// stop_now(); once true the remaining links are dropped and `entry.truncated` is set, so one file
-/// with many links cannot run past the budget. The first link is always resolved, the same rule as
-/// resolve_names.
+/// The record number of an NTFS file id: its low 48 bits. The high 16 are the sequence number,
+/// which a caller may pass as 0.
+inline constexpr std::uint64_t kNtfsRecordNumberMask = 0x0000FFFFFFFFFFFFULL;
+
+/// Appends to `entry.paths` one path per link of the file `own_id`: the path of the link's parent
+/// directory, from `parent_path_of(parent_id)` (empty when it could not be read), then a separator
+/// unless the parent already ends in one, then the name. A link whose parent has the file's own
+/// record number is the root directory's self link: its path is the parent path alone. That is
+/// keyed on the ids, never on the self link's name ".", so another file given that name does not
+/// read as its parent. A link whose parent path is empty is dropped and sets `entry.truncated`: a
+/// path is never guessed. Before each link after the first it asks stop_now(); once true the
+/// remaining links are dropped and `entry.truncated` is set, so one file with many links cannot
+/// run past the budget. The first link is always resolved, the same rule as resolve_names.
 template <typename StopFn, typename ParentFn>
-void append_link_paths(const std::vector<yuzu::shared::ntfs::FileLink>& links, StopFn stop_now,
-                       ParentFn parent_path_of, FileNameEntry& entry) {
+void append_link_paths(const std::vector<yuzu::shared::ntfs::FileLink>& links,
+                       std::uint64_t own_id, StopFn stop_now, ParentFn parent_path_of,
+                       FileNameEntry& entry) {
     for (std::size_t i = 0; i < links.size(); ++i) {
         if (i != 0 && stop_now()) {
             entry.truncated = true;
@@ -103,8 +110,11 @@ void append_link_paths(const std::vector<yuzu::shared::ntfs::FileLink>& links, S
             entry.truncated = true;
             continue;
         }
-        entry.paths.push_back(dir.back() == u'\\' ? dir + links[i].name
-                                                    : dir + u'\\' + links[i].name);
+        if (((links[i].parent_id ^ own_id) & kNtfsRecordNumberMask) == 0)
+            entry.paths.push_back(dir);
+        else
+            entry.paths.push_back(dir.back() == u'\\' ? dir + links[i].name
+                                                      : dir + u'\\' + links[i].name);
     }
 }
 

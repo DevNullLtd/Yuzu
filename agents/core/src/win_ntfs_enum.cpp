@@ -29,9 +29,12 @@
 // it lowers I/O priority, so under disk contention a healthy call would run past a deadline sized
 // at 4x the healthy normal-priority time (ADR-3008 D6); pacing between calls is the caller's.
 //
-// MEASURED ON NVMe ONLY. The 5000 ms deadlines are NVMe figures until a real host re-measures
-// them at 4x the worst healthy time (ADR-3008 D6). Not measured: HDD, SATA, USB, an MFT above
-// 3.65 GB, a journal that wraps between two pages, a SYSTEM caller.
+// MEASURED ON NVMe ONLY, one Windows 11 build 26100 host. The two 5000 ms deadlines are over 4x
+// the worst time seen there (ADR-3008 D6): 1.32 ms for the volume facts and, warm, 115.8 ms for
+// 1,024 names. One enumeration page spanning 2,894,239 MFT record slots, few of them in use, ran
+// past 5000 ms twice under load, so kUsnEnumDeadline is 60000 ms: the header has the figures and
+// what stays unbounded. Not measured: HDD, SATA, USB, a gap above 2.9 million slots, ReFS, a cache
+// cold for the whole MFT, a journal that wraps between two pages.
 
 #include <yuzu/agent/win_ntfs_enum.hpp>
 
@@ -397,7 +400,7 @@ FileNameEntry resolve_one(const NtApi& nt, HANDLE hint, const NtfsFileId& id,
     }
     out.truncated = links->truncated || st == kStatusBufferOverflow;
     detail::append_link_paths(
-        links->links, stop_now,
+        links->links, id.lo, stop_now,
         [&](std::uint64_t parent_id) -> const std::u16string& {
             auto dir = parents.find(parent_id);
             if (dir == parents.end())
@@ -461,7 +464,7 @@ FileNames read_names_raw(const std::string&, const std::vector<NtfsFileId>& ids,
 
 #endif
 
-/// The answer for an argument the grammar refuses: Completed, win_error 87, no call.
+/// The answer for a refused argument: Completed, win_error 87, no call (87 is not reserved to it).
 template <typename Result> Result refused() {
     Result out;
     out.status = BoundedStatus::Completed;
