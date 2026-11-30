@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Static lexical gate over the two Windows callers of the positive owner test,
 `EchoDbOwnerProbe::owner_accepted()`: agents/core/src/kv_store.cpp and
-agents/shared/win_owner_only_db_dacl.hpp.
+agents/shared/win_owner_only_db_dacl.hpp, and over the volume check of the probe itself,
+agents/shared/win_echo_db_owner_probe.hpp.
 
 The probe has a Windows unit case of its own (tests/unit/test_kv_store.cpp), but no unit seam makes
 the owner read fail at either caller, and `!foreign_owner(...)` is also true when the owner could not
@@ -14,7 +15,7 @@ agent's own, without having read an owner. This gate pins:
   2. win_owner_only_db_dacl.hpp: `if (is_main && why.empty() && probe.owner_accepted(h.get()))
      main_ours = true;` exactly once, and `main_ours = true;` exactly twice (the other one is for a
      main file the pass has just created).
-  3. Neither file negates a `foreign_owner(` call.
+  3. Neither of the two caller files negates a `foreign_owner(` call.
   4. kv_store.cpp: `if (!new_file_reads_as_ours(db, dacl)) {` exactly once, ahead of the call of
      move_refused_store_aside().
   5. kv_store.cpp: unexamined_main_refusal() is called exactly three times.
@@ -24,6 +25,9 @@ agent's own, without having read an owner. This gate pins:
      `secured.main_access_denied` and fails the open with that refusal.
   8. win_owner_only_db_dacl.hpp: in secure_db_files(), `if (!main_ours)` exactly once, ahead of
      `delete_planted_file(file)`.
+  9. win_echo_db_owner_probe.hpp: in foreign_owner(), the volume check (the handle's flags
+     answered and lack FILE_PERSISTENT_ACLS: ERROR_NOT_SUPPORTED, no owner test) exactly once,
+     ahead of `GetSecurityInfo(`. No unit case can mount such a volume.
 
 `//` comments are stripped and whitespace is collapsed before matching, so line wrapping and comment
 text cannot satisfy or break a check. Lexical only: code disabled by `#if 0` or wrapped in `/* */`
@@ -45,6 +49,7 @@ ROOT = Path(__file__).resolve().parent.parent
 SOURCES = {
     "kv_store.cpp": ROOT / "agents" / "core" / "src" / "kv_store.cpp",
     "win_owner_only_db_dacl.hpp": ROOT / "agents" / "shared" / "win_owner_only_db_dacl.hpp",
+    "win_echo_db_owner_probe.hpp": ROOT / "agents" / "shared" / "win_echo_db_owner_probe.hpp",
 }
 TAG = "test_kv_store_owner_test_wiring_lexical"
 
@@ -62,6 +67,10 @@ END_PASS = ("const auto secured = secure_kv_db_files(db_path, dacl); if (secured
             "if (secured.main_access_denied) "
             "return std::unexpected(KvStoreError{unexamined_main_refusal(db_path)});")
 SIDECAR_GUARD = "if (!main_ours)"
+VOLUME_CHECK = ("if (::GetVolumeInformationByHandleW(file, nullptr, 0, nullptr, nullptr, "
+                "&volume_flags, nullptr, 0) && (volume_flags & FILE_PERSISTENT_ACLS) == 0) { "
+                "if (read_error != nullptr) *read_error = ERROR_NOT_SUPPORTED; "
+                "return std::nullopt; }")
 
 MOVE_PROBLEM = "new_file_reads_as_ours() must have exactly one `return`"
 MAIN_PROBLEM = "must set `main_ours` from probe.owner_accepted()"
@@ -71,6 +80,7 @@ CALLS_PROBLEM = "must call unexamined_main_refusal() exactly three times"
 SECOND_PROBLEM = "must test main_access_denied right after the second pass"
 END_PROBLEM = "must test main_access_denied in the end-of-open pass"
 SIDECAR_PROBLEM = "must test main_ours ahead of delete_planted_file()"
+VOLUME_PROBLEM = "must test FILE_PERSISTENT_ACLS ahead of GetSecurityInfo() in foreign_owner()"
 
 
 def normalise(src):
@@ -129,6 +139,11 @@ def problems(sources):
             not 0 <= shared.find(SIDECAR_GUARD) < shared.find("delete_planted_file(file)"):
         out.append(f"win_owner_only_db_dacl.hpp {SIDECAR_PROBLEM}: `{SIDECAR_GUARD}` exactly once "
                    "in secure_db_files()")
+    foreign = function_of(normalise(sources["win_echo_db_owner_probe.hpp"]),
+                          "std::optional<std::string> foreign_owner(")
+    if foreign.count(VOLUME_CHECK) != 1 or \
+            not 0 <= foreign.find(VOLUME_CHECK) < foreign.find("GetSecurityInfo("):
+        out.append(f"win_echo_db_owner_probe.hpp {VOLUME_PROBLEM}: `{VOLUME_CHECK}`")
     return out
 
 
@@ -160,6 +175,9 @@ MUTATIONS = [
     # The pass's guard ahead of its delete removed.
     ("win_owner_only_db_dacl.hpp", r"(?s)if \(!main_ours\) \{.*?return result;\s*\}", "",
      [SIDECAR_PROBLEM]),
+    # The probe's volume check never taken: such a volume's owner is read and judged again.
+    ("win_echo_db_owner_probe.hpp", r"\(volume_flags & FILE_PERSISTENT_ACLS\) == 0", "false",
+     [VOLUME_PROBLEM]),
 ]
 
 

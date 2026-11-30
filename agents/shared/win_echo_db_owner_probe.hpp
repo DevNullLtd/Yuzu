@@ -76,11 +76,23 @@ public:
     [[nodiscard]] PSID user_sid() const noexcept { return user_sid_; }
 
     // Why `file` (an open handle with READ_CONTROL) is owned by a foreign account, else nullopt.
-    // `read_error`, when given, receives the owner read's result (ERROR_SUCCESS on success) so the
-    // caller can log a failed read: that case returns nullopt, because a filesystem without ACLs
-    // (FAT/exFAT) has no owner to compare.
+    // On a volume whose file-system flags lack FILE_PERSISTENT_ACLS the owner is not read and no
+    // owner test applies: such a volume can still answer an owner read with success and an
+    // account that is not an accepted one (measured on Windows, FAT32 and exFAT: S-1-1-0). When
+    // the flags cannot be queried, the owner is read.
+    // `read_error`, when given, receives the owner read's result (ERROR_SUCCESS on success), or
+    // ERROR_NOT_SUPPORTED on such a volume, so the caller can log that no owner was read: both a
+    // failed read and such a volume return nullopt.
     [[nodiscard]] std::optional<std::string> foreign_owner(HANDLE file,
                                                            DWORD* read_error = nullptr) const {
+        DWORD volume_flags = 0;
+        if (::GetVolumeInformationByHandleW(file, nullptr, 0, nullptr, nullptr, &volume_flags,
+                                            nullptr, 0) &&
+            (volume_flags & FILE_PERSISTENT_ACLS) == 0) {
+            if (read_error != nullptr)
+                *read_error = ERROR_NOT_SUPPORTED;
+            return std::nullopt;
+        }
         PSID owner = nullptr;
         PSECURITY_DESCRIPTOR sd = nullptr;
         const DWORD rc = ::GetSecurityInfo(file, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION,
