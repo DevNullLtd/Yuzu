@@ -848,6 +848,18 @@ def _alarm(signum, frame):
     raise Deadline()
 
 
+class _DropAuthOnRedirectAway(urllib.request.HTTPRedirectHandler):
+    """Follow a redirect, but send the registry bearer token only to the scheme and host it was issued for."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None:
+            a, b = urllib.parse.urlsplit(newurl), urllib.parse.urlsplit(req.full_url)
+            if (a.scheme, a.netloc) != (b.scheme, b.netloc):
+                new.remove_header("Authorization")
+        return new
+
+
 def cmd_resolve_digest(ref, timeout=30, deadline=RESOLVE_DEADLINE):
     if not 1 <= deadline <= 3600:
         print(f"resolve-digest: deadline {deadline} is outside 1..3600 seconds", file=sys.stderr)
@@ -872,11 +884,12 @@ def _resolve_digest(ref, timeout):
     host, repo, tag = m.groups()
     url = f"https://{host}/v2/{repo}/manifests/{tag}"
     headers = {"Accept": MANIFEST_ACCEPT}
+    opener = urllib.request.build_opener(_DropAuthOnRedirectAway)
     try:
         for attempt in (1, 2):
             req = urllib.request.Request(url, headers=headers, method="GET")
             try:
-                with urllib.request.urlopen(req, timeout=timeout) as r:
+                with opener.open(req, timeout=timeout) as r:
                     body = r.read(4 * 1024 * 1024 + 1)
                     digest = r.headers.get("Docker-Content-Digest", "")
                 break
@@ -1387,13 +1400,17 @@ def cmd_grype_components(path, names):
         print(f"grype components: cannot read {e}", file=sys.stderr)
         return 1
     # A component counts only as grype's own binary identification of it
-    # (purl pkg:generic/<name>@<version>, as grype 0.121.3 reports the
+    # (purl pkg:generic/<name>@<version>, qualifiers aside, as grype 0.121.3 reports the
     # gateway's beam.smp), so an OS package of the same name cannot stand in.
     found = {}
     for comp in comps:
         if not isinstance(comp, dict):
             continue
         name, ver, purl = comp.get("name"), comp.get("version"), comp.get("purl")
+        # A purl may carry qualifiers or a subpath after the version
+        # (`?arch=x86_64`, `#sub`); they do not make the component another one.
+        if isinstance(purl, str):
+            purl = purl.split("?", 1)[0].split("#", 1)[0]
         if isinstance(name, str) and isinstance(ver, str) and ver and isinstance(purl, str) \
                 and purl == f"pkg:generic/{name}@{ver}":
             found.setdefault(name, []).append(ver)
@@ -1411,8 +1428,8 @@ def cmd_grype_components(path, names):
         else:
             print(f"component_{n}={vers[0] if len(vers) == 1 else ','.join(vers)}")
     if wrong:
-        print(f"grype catalogued {', '.join(wrong)}: a version grype misread, or an image whose runtime is not "
-              f"the one the gate's table pins", file=sys.stderr)
+        print(f"grype catalogued {', '.join(wrong)}: a version grype misread, a second copy of the runtime at "
+              f"another version, or an image whose runtime is not the one the gate's table pins", file=sys.stderr)
     if missing:
         print(f"grype did not catalogue {', '.join(missing)} (as pkg:generic, with a version) in the image, so it "
               f"could not "

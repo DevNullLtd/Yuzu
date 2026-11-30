@@ -186,6 +186,9 @@ GRYPE_STUB = textwrap.dedent(
                             "tmpdir": os.environ.get("TMPDIR", "")}) + "\\n")
     mode = os.environ.get("STUB_GRYPE_MODE", "clean")
     if args == ["--version"]:
+        if mode == "version-error":
+            sys.stderr.write("env: 'timeout\\x1b[31m': No such file or directory\\n")
+            sys.exit(127)
         print("grype " + ("0.120.0" if mode == "wrong-version" else "0.121.3"))
         sys.exit(0)
     cache = os.environ.get("GRYPE_DB_CACHE_DIR", "")
@@ -271,6 +274,8 @@ GRYPE_STUB = textwrap.dedent(
         comps = []
     if mode == "two-erlangs":  # the pinned runtime and an older copy of it
         comps.append({"name": "erlang", "version": "27.3.4", "purl": "pkg:generic/erlang@27.3.4"})
+    if mode == "qualified-erlang":  # a second copy whose purl carries qualifiers
+        comps.append({"name": "erlang", "version": "27.3.4", "purl": "pkg:generic/erlang@27.3.4?arch=x86_64"})
     if mode == "erlang-misread":  # grype reads the ERTS version instead of OTP's
         comps = [{"name": "erlang", "version": "16.4.0.7", "purl": "pkg:generic/erlang@16.4.0.7"}]
     if mode == "os-erlang":  # an OS package of the same name is not the runtime
@@ -1351,6 +1356,10 @@ class GateBehaviour(unittest.TestCase):
         r = self.run_gate("yuzu-gateway=img:1", grype_mode="two-erlangs")
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("erlang 27.3.4, 28.5.0.8 (expected 28.5.0.8)", r.stdout + r.stderr)
+        # The same, when that copy's purl carries qualifiers.
+        r = self.run_gate("yuzu-gateway=img:1", grype_mode="qualified-erlang")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("erlang 27.3.4, 28.5.0.8 (expected 28.5.0.8)", r.stdout + r.stderr)
         # An image with no required component is not held to it.
         r = self.run_gate("yuzu-server=img:1", grype_mode="no-erlang")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -1469,6 +1478,15 @@ class GateBehaviour(unittest.TestCase):
         r = self.run_gate("a=img:1", "b=img:2", env_extra={"STUB_DOCKER_NO_STALE_ARCHIVE": "1"})
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(len([c for c in self.dcalls() if c.startswith("save ")]), 2, self.dcalls())
+
+    def test_a_failing_grype_version_probe_shows_its_cause_without_control_characters(self):
+        r = self.run_gate("img:1", grype_mode="version-error")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("is not grype 0.121.3 (env: 'timeout", r.stderr)
+        self.assertIn("No such file or directory", r.stderr)
+        self.assertNotIn("\x1b", r.stderr)
+        r = self.run_gate("img:1", grype_mode="wrong-version")
+        self.assertIn("(it printed no error)", r.stderr)
 
     def test_a_trivy_failure_still_runs_grype_for_the_record(self):
         rep = self.tmp / "rep"
@@ -2341,6 +2359,35 @@ class PublishNeedsBothScanners(unittest.TestCase):
 
 
 @unittest.skipUnless(have_bash(), "uses the gate's checker the same way the gate does")
+class ResolveDigestRedirect(unittest.TestCase):
+    """The registry bearer token is sent only to the scheme and host it was issued for."""
+
+    @classmethod
+    def setUpClass(cls):
+        import importlib.util
+        path = Path(__file__).resolve().parent.parent / "scripts" / "ci" / "image-vuln-gate-checks.py"
+        spec = importlib.util.spec_from_file_location("image_vuln_gate_checks_redirect", path)
+        cls.mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.mod)
+
+    def redirect(self, location):
+        import urllib.request
+        req = urllib.request.Request("https://ghcr.io/v2/o/i/manifests/1", headers={"Authorization": "Bearer t"})
+        return self.mod._DropAuthOnRedirectAway().redirect_request(req, None, 307, "Redirect", {}, location)
+
+    def test_cross_host_and_downgrade_redirects_drop_the_token(self):
+        for loc in ("https://pkg-containers.githubusercontent.com/blob", "http://ghcr.io/v2/other"):
+            self.assertFalse(self.redirect(loc).has_header("Authorization"), loc)
+
+    def test_same_origin_redirect_keeps_the_token(self):
+        self.assertEqual(self.redirect("https://ghcr.io/v2/other").get_header("Authorization"), "Bearer t")
+
+    def test_resolve_digest_uses_the_handler(self):
+        src = (Path(__file__).resolve().parent.parent / "scripts" / "ci" / "image-vuln-gate-checks.py").read_text()
+        self.assertIn("build_opener(_DropAuthOnRedirectAway)", src)
+        self.assertIn("opener.open(req, timeout=timeout)", src)
+
+
 class Checks(unittest.TestCase):
     """image-vuln-gate-checks.py subcommands, called directly."""
 

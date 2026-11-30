@@ -721,7 +721,11 @@ run_grype() {
         GRYPE_CHECK_FOR_APP_UPDATE=false "$GRYPE" "$@"
 }
 run_grype "$RESOLVE_DEADLINE" --version > "$WORK/grype-version" 2>"$WORK/grype-version.err" || true
-grep -qx "grype ${GRYPE_VERSION}" "$WORK/grype-version" || die "$GRYPE is not grype ${GRYPE_VERSION} ($(head -c 300 "$WORK/grype-version.err" | tr '\n' ' '))"
+if ! grep -qx "grype ${GRYPE_VERSION}" "$WORK/grype-version"; then
+    gcause="$(head -c 300 "$WORK/grype-version.err" | tr -c '[:print:]' ' ')"
+    [[ "$gcause" =~ [^[:space:]] ]] || gcause="it printed no error"
+    die "$GRYPE is not grype ${GRYPE_VERSION} (${gcause})"
+fi
 
 # The DB and layer cache: always a fresh, empty directory of this run.
 CACHE="$WORK/cache"
