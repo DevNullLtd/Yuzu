@@ -1250,14 +1250,18 @@ static const ToolDef kTools[] = {
      "engine-role-disallow branch is unreachable at this call site). "
      "Idempotent — assigning a grant that already exists is a no-op. Approval-gated (supervised "
      "MCP tier maker-checker) as ManagementGroup:Write. Additive: extends the grant set, "
-     "overwrites nothing.",
+     "overwrites nothing. Audit-first: an `attempted` audit row is stored before the role is "
+     "assigned; if it cannot be stored the call is refused with a retryable internal error and "
+     "nothing is assigned (at the supervised tier the approval ticket is already spent, so a "
+     "retry needs a new approval as well as a working audit log). audit_persisted:false in a "
+     "success means only the closing outcome row was lost.",
      R"j({"type":"object","properties":{)j"
      R"j("group_id":{"type":"string","minLength":1,"maxLength":256,"description":"Management group id"},)j"
      R"j("principal_type":{"type":"string","enum":["user","group","engine"],"default":"user"},)j"
      R"j("principal_id":{"type":"string","minLength":1,"maxLength":256},)j"
      R"j("role_name":{"type":"string","enum":["Operator","Viewer"],"description":"Only Operator and Viewer can be delegated"})j"
      R"j(},"required":["group_id","principal_id","role_name"]})j",
-     R"j({"type":"object","properties":{"assigned":{"type":"boolean"}},"required":["assigned"]})j"},
+     R"j({"type":"object","properties":{"assigned":{"type":"boolean"},"audit_persisted":{"type":"boolean","description":"Present (false) only when the closing success row could not be stored; the role was assigned."}},"required":["assigned"]})j"},
 
     {"get_execution_status",
      "Check status of a running or completed command execution. While status is "
@@ -4185,33 +4189,51 @@ static const ToolDef kTools[] = {
     // ?format=csv export path has no MCP twin — a worker that wants CSV
     // evidence uses the REST endpoint directly.
     {"export_access_review",
-     "Stateless cross-principal grant export (SOC 2 CC6.2) — every user/group/engine-"
-     "principal's DIRECT role grants right now, with effective_permission_count, last "
-     "activity, classification, lifecycle_state, and provenance. Mirrors GET "
+     "Stateless cross-principal grant export (SOC 2 CC6.2) — every DIRECT role grant right "
+     "now, fleet-wide AND on a management group, one row per principal per scope (an IdP or "
+     "RBAC group's members are not listed), with scope, scope_group_id, scope_group_name, "
+     "effective_permission_count, last activity, classification, lifecycle_state, and "
+     "provenance. Mirrors GET "
      "/api/v1/access-reviews/export exactly, JSON ONLY (the REST twin's ?format=csv has no "
      "MCP equivalent — use the REST endpoint directly for a CSV download). Deliberately "
      "gated on a GLOBAL AccessReview:Read (a dedicated securable seeded to Administrator + "
      "the Reviewer role, NOT AuditLog:Read), not a management-group-confined read — a scoped "
-     "slice would be useless as fleet-wide CC6.2 evidence. rbac_enforcement "
+     "slice would be useless as fleet-wide CC6.2 evidence; a group-scoped grant is listed "
+     "with its group, not filtered by it. For fleet-wide grants only use "
+     "list_rbac_role_assignments. An empty rows array means the grant tables hold no grants; "
+     "a failed read is an internal error with a retry hint, never a partial list. The "
+     "same retryable error (about 5 seconds) is returned when three access-review builds are "
+     "already running on the server: nothing is queued, so wait and call again. The "
+     "grant list is one database snapshot; permission counts and display metadata are read "
+     "separately. To review the grants, call open_access_review next. rbac_enforcement "
      "(enabled|disabled|degraded) stamps whether RBAC actually governs this grant population "
      "right now — degraded means the read could not confirm state, so gates deny "
      "defensively, NOT that an admin turned RBAC off. Self-audited as "
      "access_review.exported; if that audit write fails the export still stands and the "
      "result carries audit_persisted:false. Requires AccessReview:Read.",
      R"({"type":"object","properties":{}})",
-     R"j({"type":"object","properties":{"count":{"type":"integer"},"rows":{"type":"array","items":{"type":"object","properties":{"principal_type":{"type":"string"},"principal_id":{"type":"string"},"display_name":{"type":"string"},"owner_or_email":{"type":"string"},"roles":{"type":"array","items":{"type":"string"}},"effective_permission_count":{"type":"integer"},"last_activity_ms":{"type":"integer"},"last_activity_kind":{"type":"string"},"classification":{"type":"string"},"lifecycle_state":{"type":"string"},"source":{"type":"string"}}}},"rbac_enforcement":{"type":"string","enum":["enabled","disabled","degraded"]},"audit_persisted":{"type":"boolean","description":"Present (false) only when the audit write for this read itself failed"}},"required":["count","rows","rbac_enforcement"]})j"},
+     R"j({"type":"object","properties":{"count":{"type":"integer"},"rows":{"type":"array","items":{"type":"object","properties":{"principal_type":{"type":"string"},"principal_id":{"type":"string"},"scope":{"type":"string","enum":["fleet","management_group"]},"scope_group_id":{"type":"string"},"scope_group_name":{"type":"string"},"display_name":{"type":"string"},"owner_or_email":{"type":"string"},"roles":{"type":"array","items":{"type":"string"}},"effective_permission_count":{"type":"integer"},"last_activity_ms":{"type":"integer"},"last_activity_kind":{"type":"string"},"classification":{"type":"string"},"lifecycle_state":{"type":"string"},"source":{"type":"string"}},"required":["principal_type","principal_id","scope","scope_group_id","scope_group_name"]}},"rbac_enforcement":{"type":"string","enum":["enabled","disabled","degraded"]},"audit_persisted":{"type":"boolean","description":"Present (false) only when the audit write for this read itself failed"}},"required":["count","rows","rbac_enforcement"]})j"},
 
     {"open_access_review",
      "Open a review campaign — freeze the CURRENT cross-principal grant population "
-     "(export_access_review expanded to one row per (principal, role) grant) into a new, "
-     "durable campaign for reviewer attestation. A grant created after this call returns is "
+     "(export_access_review expanded to one grant per (principal, scope, role), management-"
+     "group role grants included) into a new, "
+     "durable campaign for reviewer attestation; then call get_access_review and "
+     "record_attestation (which requires scope and, for a management group, "
+     "scope_group_id, copied from the campaign row). A grant created after this call returns is "
      "out of scope for THIS campaign (review it in the next one); a grant revoked afterward "
      "stays reviewable (frozen, not re-derived from live state). The fleet's current RBAC "
      "enforcement state (enabled|disabled|degraded) is stamped onto the campaign at this same "
      "moment — see get_access_review. Mirrors POST "
      "/api/v1/access-reviews. Self-audited as access_review.campaign_opened. If the audit "
      "row cannot be saved the campaign is still open and the result carries "
-     "audit_persisted:false. This records "
+     "audit_persisted:false. If the grant read fails, or three access-review builds are already "
+     "running on the server, it returns a retryable internal error and creates no campaign: call "
+     "again after about 5 seconds. If a grant in the population could never be attested (an "
+     "empty, over-long or NUL-bearing principal_type, principal_id or role_name, or an over-long "
+     "scope_group_id) it returns invalid-params naming the first such grant and, when there are "
+     "several, how many in all, creates no campaign and is not retryable: find that grant in "
+     "export_access_review and correct it (a group role is removed over REST only). This records "
      "evidence and does not itself change any access grant — destructiveHint:false. "
      "Requires AccessReview:Attest.",
      R"j({"type":"object","properties":{)j"
@@ -4282,8 +4304,8 @@ static const ToolDef kTools[] = {
      "carries its current decision, a decision_seq (0 while pending) and history, the latest "
      "decisions recorded for that grant (at most 100) oldest first as {seq, decision, "
      "previous_decision, reviewer, justification, justification_truncated, decided_at_ms}; "
-     "previous_decision \"\" means not recorded (the decision predates the history), never "
-     "pending. The response grows with every re-recorded decision, up to 100 decisions per "
+     "previous_decision is the decision that entry replaced (pending for a grant's first). "
+     "The response grows with every re-recorded decision, up to 100 decisions per "
      "grant; a history lists at most the latest 100, so decision_seq greater than the number "
      "of history entries means earlier ones are not shown. Only the latest history entry "
      "carries its whole justification; an earlier entry carries at most its first 64 "
@@ -4294,25 +4316,25 @@ static const ToolDef kTools[] = {
      "group's name when the campaign opened, \"\" when unavailable. Pass scope and scope_group_id "
      "to record_attestation exactly as listed here. "
      "campaign.rbac_enforcement (enabled|disabled|degraded) is the fleet's RBAC state frozen "
-     "AT OPEN (empty string for a campaign opened before this field existed). Mirrors GET "
+     "AT OPEN. Mirrors GET "
      "/api/v1/access-reviews/{id}. Self-audited as access_review.get. Requires "
      "AccessReview:Read.",
      R"j({"type":"object","properties":{)j"
      R"j("campaign_id":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_-]{1,64}$","description":"Campaign id as returned by open_access_review: 1 to 64 characters from A-Z, a-z, 0-9, underscore and hyphen"})j"
      R"j(},"required":["campaign_id"]})j",
-     R"j({"type":"object","properties":{"campaign":{"type":"object","properties":{"campaign_id":{"type":"string"},"title":{"type":"string"},"status":{"type":"string","enum":["open","closed"]},"created_by":{"type":"string"},"created_at_ms":{"type":"integer","description":"Database clock, epoch ms, at the start of the transaction that opened the campaign"},"closed_by":{"type":"string"},"closed_at_ms":{"type":"integer","description":"0 while open; otherwise the database clock, epoch ms, at the start of the closing transaction. A decision that overlapped the close can carry a later decided_at_ms: order decisions by seq"},"rbac_enforcement":{"type":"string","enum":["","enabled","disabled","degraded"]}}},"attestations":{"type":"array","items":{"type":"object","properties":{"principal_type":{"type":"string","enum":["user","group","engine"]},"principal_id":{"type":"string"},"role_name":{"type":"string"},"scope":{"type":"string","enum":["fleet","management_group"]},"scope_group_id":{"type":"string"},"scope_group_name":{"type":"string"},"decision":{"type":"string","enum":["pending","attested","flagged_revoke"]},"reviewer":{"type":"string"},"decided_at_ms":{"type":"integer"},"justification":{"type":"string"},"grant_snapshot":{"type":["object","null"]},"decision_seq":{"type":"integer"},"history":{"type":"array","items":{"type":"object","properties":{"seq":{"type":"integer"},"decision":{"type":"string","enum":["attested","flagged_revoke"]},"previous_decision":{"type":"string","enum":["","pending","attested","flagged_revoke"]},"reviewer":{"type":"string"},"justification":{"type":"string"},"justification_truncated":{"type":"boolean"},"decided_at_ms":{"type":"integer"}},"required":["seq","decision","previous_decision","reviewer","justification","justification_truncated","decided_at_ms"]}}},"required":["principal_type","principal_id","role_name","scope","scope_group_id","scope_group_name","decision","reviewer","decided_at_ms","justification","grant_snapshot","decision_seq","history"]}},"pending_count":{"type":"integer"}},"required":["campaign","attestations","pending_count"]})j"},
+     R"j({"type":"object","properties":{"campaign":{"type":"object","properties":{"campaign_id":{"type":"string"},"title":{"type":"string"},"status":{"type":"string","enum":["open","closed"]},"created_by":{"type":"string"},"created_at_ms":{"type":"integer","description":"Database clock, epoch ms, at the start of the transaction that opened the campaign"},"closed_by":{"type":"string"},"closed_at_ms":{"type":"integer","description":"0 while open; otherwise the database clock, epoch ms, at the start of the closing transaction. A decision that overlapped the close can carry a later decided_at_ms: order decisions by seq"},"rbac_enforcement":{"type":"string","enum":["enabled","disabled","degraded"]}}},"attestations":{"type":"array","items":{"type":"object","properties":{"principal_type":{"type":"string","enum":["user","group","engine"]},"principal_id":{"type":"string"},"role_name":{"type":"string"},"scope":{"type":"string","enum":["fleet","management_group"]},"scope_group_id":{"type":"string"},"scope_group_name":{"type":"string"},"decision":{"type":"string","enum":["pending","attested","flagged_revoke"]},"reviewer":{"type":"string"},"decided_at_ms":{"type":"integer"},"justification":{"type":"string"},"grant_snapshot":{"type":["object","null"]},"decision_seq":{"type":"integer"},"history":{"type":"array","items":{"type":"object","properties":{"seq":{"type":"integer"},"decision":{"type":"string","enum":["attested","flagged_revoke"]},"previous_decision":{"type":"string","enum":["pending","attested","flagged_revoke"]},"reviewer":{"type":"string"},"justification":{"type":"string"},"justification_truncated":{"type":"boolean"},"decided_at_ms":{"type":"integer"}},"required":["seq","decision","previous_decision","reviewer","justification","justification_truncated","decided_at_ms"]}}},"required":["principal_type","principal_id","role_name","scope","scope_group_id","scope_group_name","decision","reviewer","decided_at_ms","justification","grant_snapshot","decision_seq","history"]}},"pending_count":{"type":"integer"}},"required":["campaign","attestations","pending_count"]})j"},
 
     {"list_access_reviews",
      "List every review campaign's metadata (NOT its attestations — use get_access_review "
      "for those), newest-first, capped at the most recent 500. Metadata only, with no "
      "decided or pending counts: use get_access_review (pending_count and the attestation rows) "
      "to see how complete a campaign is. Each campaign's rbac_enforcement "
-     "(enabled|disabled|degraded) is the fleet's RBAC state frozen AT OPEN (empty string for "
-     "a campaign opened before this field existed). Mirrors GET /api/v1/access-reviews. "
+     "(enabled|disabled|degraded) is the fleet's RBAC state frozen AT OPEN. Mirrors GET "
+     "/api/v1/access-reviews. "
      "Self-audited as access_review.list; if that audit write fails the list still stands and "
      "the result carries audit_persisted:false. Requires AccessReview:Read.",
      R"({"type":"object","properties":{}})",
-     R"j({"type":"object","properties":{"count":{"type":"integer"},"campaigns":{"type":"array","items":{"type":"object","properties":{"campaign_id":{"type":"string"},"title":{"type":"string"},"status":{"type":"string","enum":["open","closed"]},"created_by":{"type":"string"},"created_at_ms":{"type":"integer","description":"Database clock, epoch ms, at the start of the transaction that opened the campaign"},"closed_by":{"type":"string"},"closed_at_ms":{"type":"integer","description":"0 while open; otherwise the database clock, epoch ms, at the start of the closing transaction. A decision that overlapped the close can carry a later decided_at_ms: order decisions by seq"},"rbac_enforcement":{"type":"string","enum":["","enabled","disabled","degraded"]}}}},"audit_persisted":{"type":"boolean","description":"Present (false) only when the audit write for this read itself failed"}},"required":["count","campaigns"]})j"},
+     R"j({"type":"object","properties":{"count":{"type":"integer"},"campaigns":{"type":"array","items":{"type":"object","properties":{"campaign_id":{"type":"string"},"title":{"type":"string"},"status":{"type":"string","enum":["open","closed"]},"created_by":{"type":"string"},"created_at_ms":{"type":"integer","description":"Database clock, epoch ms, at the start of the transaction that opened the campaign"},"closed_by":{"type":"string"},"closed_at_ms":{"type":"integer","description":"0 while open; otherwise the database clock, epoch ms, at the start of the closing transaction. A decision that overlapped the close can carry a later decided_at_ms: order decisions by seq"},"rbac_enforcement":{"type":"string","enum":["enabled","disabled","degraded"]}}}},"audit_persisted":{"type":"boolean","description":"Present (false) only when the audit write for this read itself failed"}},"required":["count","campaigns"]})j"},
 
     {"close_access_review",
      "Close an open review campaign. Does NOT require every attestation to be decided "
@@ -4943,10 +4965,11 @@ static const ToolDef kTools[] = {
      R"j({"type":"object","properties":{"cancelled":{"const":true},"audit_persisted":{"type":"boolean","description":"Present (false) only when the audit write for this action itself failed"}},"required":["cancelled"]})j"},
 
     // Fleet-wide RBAC role assignment listing — MCP twin of GET
-    // /api/v1/rbac/roles/assignments, reusing the SAME
-    // RbacStore::list_all_principal_roles_checked() bulk read
-    // build_access_review() (access_review_model.cpp) already uses for the
-    // SOC 2 CC6.2 grant-table export. Gated on the SAME dedicated
+    // /api/v1/rbac/roles/assignments, reading the FLEET-WIDE table only
+    // (RbacStore::list_all_principal_roles_checked()): roles held through a
+    // management group are NOT listed here. The SOC 2 CC6.2 export
+    // (export_access_review, through AccessReviewGrantOwner) is the complete
+    // population. Gated on the SAME dedicated
     // AccessReview:Read securable that store method was built for (not
     // Security:Write like assign_rbac_role/unassign_rbac_role above, which
     // mint/revoke standing authority — a stronger decision than reading the
@@ -4954,10 +4977,12 @@ static const ToolDef kTools[] = {
     // governance note above (KEK rotation tools) — minimizes rebase conflict
     // with any concurrent PR inserting tools earlier in this array.
     {"list_rbac_role_assignments",
-     "List every current RBAC role assignment fleet-wide: every "
-     "(principal_type, principal_id, role_name) grant row on record, across "
-     "all three principal types (user/group/engine), in one bulk read — the "
-     "grant table itself, not a per-roster-member derivation. Read-only. "
+     "List the FLEET-WIDE RBAC role assignments: every "
+     "(principal_type, principal_id, role_name) grant row on the RBAC principal-role "
+     "table, across all three principal types (user/group/engine), in one bulk read — "
+     "the grant table itself, not a per-roster-member derivation. It does NOT list "
+     "roles held through a management group: for the complete grant population "
+     "(fleet-wide and per management group) call export_access_review. Read-only. "
      "Mirrors GET /api/v1/rbac/roles/assignments. Self-audited as "
      "rbac.assignments.list. Requires AccessReview:Read.",
      R"({"type":"object","properties":{}})",
@@ -7955,7 +7980,8 @@ int mcp_error_for_store_msg(const std::string& msg) {
 // population, or an already-closed campaign: client input, not a server
 // fault, so it maps to kInvalidParams like the REST twin's 404. The
 // "bad_request: " prefix (campaign_id shape, an embedded NUL, an oversized
-// justification or scope_group_id) is client input the store refused before touching the pool,
+// justification or scope_group_id, and, at open_campaign, a grant whose principal_type,
+// principal_id or role_name is empty, over-long or NUL-bearing) is client input the store refused before touching the pool,
 // so it is kInvalidParams too, like the REST twin's 400. The "forbidden: "
 // prefix (the reviewer is the subject of the grant) is kPermissionDenied, like
 // the REST twin's 403. Any other message is a genuine read/write failure ->
@@ -16573,6 +16599,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 }
                 httplib::Response probe; // throwaway: the fleet-wide arm, never sent
                 bool authorized = perm_fn(req, probe, "ManagementGroup", "Write");
+                const bool fleet_wide = authorized; // asked again at the re-check
                 if (!authorized)
                     authorized = group_owner_admits(*mgmt_store, group_id, *session,
                                                     RbacAdminSurface::kMcp);
@@ -16623,6 +16650,91 @@ McpServer::HandlerFn McpServer::build_handler(
                     return;
                 }
 
+                // The REST twin's two refusals before any row (its own wording), so a value that
+                // can never be stored burns no `attempted` row: a principal type outside the
+                // closed set (a fixed text, never an echo of the value) and the store's
+                // one-to-1024-byte rule. "engine" is let through so the store gives its own
+                // refusal. On this surface the length rule is defence in depth: the tool schema
+                // and the earlier field checks already bound every field, so no call reaches it.
+                if (principal_type != "user" && principal_type != "group" &&
+                    principal_type != "engine") {
+                    res.set_content(a4_error(kInvalidParams,
+                                             "principal_type must be user, group or engine"),
+                                    "application/json");
+                    return;
+                }
+                if (!mgmt_group_role_fields_ok(principal_type, principal_id, role_name)) {
+                    res.set_content(a4_error(kInvalidParams,
+                                             std::string(kMgmtGroupRoleFieldsInvalidText)),
+                                    "application/json");
+                    return;
+                }
+
+                // Audit-first (ADR-0033 section 9, "no audit row, no mutation"), the twin of
+                // POST /api/v1/management-groups/{id}/roles and of add_management_group_member.
+                // A group that does not exist is answered before any row is written: a refusal
+                // burns no `attempted` row. An unreadable group is a store fault, not "absent".
+                const auto exists = mgmt_store->get_group_checked(group_id);
+                if (!exists) {
+                    spdlog::warn("assign_management_group_role group read failure: {}",
+                                 ::yuzu::log_key_token(exists.error()));
+                    mcp_audit("failure", "store_error");
+                    res.set_content(a4_error(kInternalError, "management group store unavailable",
+                                             "retry shortly",
+                                             /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs),
+                                    "application/json");
+                    return;
+                }
+                if (!exists->has_value()) {
+                    mcp_audit("denied", "group not found");
+                    res.set_content(a4_error(kInvalidParams, "group not found"),
+                                    "application/json");
+                    return;
+                }
+
+                const std::string key = principal_id + ":" + role_name;
+                if (!mcp_audit_attempted_or_refuse("management_group.assign_role", group_id, key,
+                                                   "audit unavailable; role not assigned"))
+                    return;
+                // The attempted row can wait on the audit pool: authenticate and authorise
+                // again, so a credential revoked or a grant removed meanwhile adds nothing. The
+                // permission is the one the call started with (fleet-wide Write, or
+                // ITServiceOwner of this group).
+                // A request that carries two credentials of one user resolves the other one once
+                // the first is revoked: the user name still matches, so the MCP tier is compared
+                // too (the tier gate at the top of this tool was decided on the first credential,
+                // and the owner arm below has no tier rule of its own).
+                const auto fresh = auth_fn(req, res);
+                if (!fresh || fresh->username != session->username ||
+                    fresh->mcp_tier != session->mcp_tier ||
+                    // Defence in depth: once the two tiers are equal this repeats the first gate.
+                    !tier_allows(fresh->mcp_tier, "ManagementGroup", "Write")) {
+                    (void)mg_audit_bound("management_group.assign_role", "failure", group_id,
+                                         mgmt_group_failure_detail("session_revoked", key));
+                    if (res.status < 400) { // auth_fn writes its own 401; cover one that did not
+                        res.status = 401;
+                        res.set_content(a4_error(kPermissionDenied, "authentication required",
+                                                 "authenticate again and retry the call"),
+                                        "application/json");
+                    }
+                    return;
+                }
+                {
+                    httplib::Response again; // throwaway: the fleet-wide arm, never sent
+                    // Never wider than the first decision: the fleet-wide permission is asked
+                    // again only when it admitted the call, as on the REST twin.
+                    const bool still_allowed =
+                        (fleet_wide && perm_fn(req, again, "ManagementGroup", "Write")) ||
+                        group_owner_admits(*mgmt_store, group_id, *fresh, RbacAdminSurface::kMcp);
+                    if (!still_allowed) {
+                        (void)mg_audit_bound("management_group.assign_role", "failure", group_id,
+                                             mgmt_group_failure_detail("permission_revoked", key));
+                        res.set_content(a4_error(kPermissionDenied, "forbidden"),
+                                        "application/json");
+                        return;
+                    }
+                }
+
                 GroupRoleAssignment assignment;
                 assignment.group_id = group_id;
                 assignment.principal_type = principal_type;
@@ -16633,9 +16745,12 @@ McpServer::HandlerFn McpServer::build_handler(
                 if (!result) {
                     const auto info = classify_mgmt_group_error(result.error());
                     const bool store_fault = info.retry_after_ms > 0;
-                    // A well-formed id naming no group fails the role foreign key: not
-                    // found (the sibling tools' answer), no failure row, no retry hint.
+                    // The group vanished between the check above and the insert (the role
+                    // foreign key failed): not found and no retry hint, plus a `failure` row with
+                    // a fixed token so the `attempted` row is never left without an outcome.
                     if (store_fault && mgmt_group_confirmed_absent(*mgmt_store, group_id)) {
+                        (void)mg_audit_bound("management_group.assign_role", "failure", group_id,
+                                             mgmt_group_failure_detail("group_not_found", key));
                         mcp_audit("denied", "group not found");
                         res.set_content(a4_error(kInvalidParams, "group not found"),
                                         "application/json");
@@ -16643,13 +16758,14 @@ McpServer::HandlerFn McpServer::build_handler(
                     }
                     if (store_fault)
                         spdlog::warn("assign_management_group_role store failure: {}",
-                                     result.error());
-                    // A store fault is audited with a fixed detail and answered with a fixed
-                    // message; a store validation message (no libpq text) is passed through.
-                    const std::string fault_detail = store_fault ? "store_error" : result.error();
-                    const bool audit_ok =
-                        audit_fn(req, "management_group.assign_role", "failure", "ManagementGroup",
-                                 group_id, fault_detail);
+                                     ::yuzu::log_key_token(result.error()));
+                    // A store fault and a store validation refusal (the engine principal) both
+                    // get a fixed token on the row; the caller sees the fault text or, for a
+                    // validation refusal, the store's own message (no libpq text).
+                    const std::string token = store_fault ? "store_error" : "validation_refused";
+                    const bool audit_ok = mg_audit_bound("management_group.assign_role", "failure",
+                                                         group_id,
+                                                         mgmt_group_failure_detail(token, key));
                     res.set_content(
                         a4_error(info.code,
                                  store_fault ? std::string("management group store unavailable")
@@ -16657,12 +16773,11 @@ McpServer::HandlerFn McpServer::build_handler(
                                  store_fault ? "retry shortly" : "",
                                  /*retry_after_ms=*/info.retry_after_ms, {}, audit_ok),
                         "application/json");
-                    mcp_audit("failure", fault_detail);
+                    mcp_audit("failure", token);
                     return;
                 }
                 const bool audit_ok =
-                    audit_fn(req, "management_group.assign_role", "success", "ManagementGroup",
-                             group_id, principal_id + ":" + role_name);
+                    mg_audit_bound("management_group.assign_role", "success", group_id, key);
                 JObj payload;
                 payload.add("assigned", true);
                 if (!audit_ok)
@@ -34671,7 +34786,8 @@ McpServer::HandlerFn McpServer::build_handler(
                 if (deny_if_engine_session())
                     return;
                 auto rows_res = build_access_review(auth_db, rbac_store, engine_principal_store_,
-                                                    engine_credential_store_, directory_sync);
+                                                    engine_credential_store_, directory_sync,
+                                                    access_review_grant_owner_);
                 if (!rows_res) {
                     // FAIL LOUD — never a silent partial/empty result. An empty
                     // response on a CC6.2 evidence export reads as "nothing to
@@ -34695,6 +34811,9 @@ McpServer::HandlerFn McpServer::build_handler(
                     arr.add(JObj()
                                 .add("principal_type", r.principal_type)
                                 .add("principal_id", r.principal_id)
+                                .add("scope", std::string(scope_kind(r.scope_group_id)))
+                                .add("scope_group_id", r.scope_group_id)
+                                .add("scope_group_name", r.scope_group_name)
                                 .add("display_name", r.display_name)
                                 .add("owner_or_email", r.owner_or_email)
                                 .raw("roles", roles.str())
@@ -34712,7 +34831,9 @@ McpServer::HandlerFn McpServer::build_handler(
                 const bool audit_ok = audit_fn(req, "access_review.exported", "success",
                                                "AccessReview", "",
                                                "rows=" + std::to_string(rows.size()) +
-                                                   " rbac_enforcement=" + rbac_enforcement);
+                                                   " rbac_enforcement=" + rbac_enforcement +
+                                                   " group_scoped_rows=" +
+                                                   std::to_string(count_group_scoped_rows(rows)));
                 JObj payload;
                 payload.add("count", static_cast<int64_t>(rows.size()))
                     .raw("rows", arr.str())
@@ -34762,7 +34883,8 @@ McpServer::HandlerFn McpServer::build_handler(
                     return;
                 }
                 auto rows_res = build_access_review(auth_db, rbac_store, engine_principal_store_,
-                                                    engine_credential_store_, directory_sync);
+                                                    engine_credential_store_, directory_sync,
+                                                    access_review_grant_owner_);
                 if (!rows_res) {
                     mcp_audit("failure", rows_res.error());
                     (void)audit_fn(req, "access_review.campaign_opened", "failure", "AccessReview",
@@ -34805,7 +34927,9 @@ McpServer::HandlerFn McpServer::build_handler(
                 const bool audit_ok =
                     audit_fn(req, "access_review.campaign_opened", "success", "AccessReview",
                             *open_res, "grants=" + std::to_string(frozen.size()) +
-                                           " rbac_enforcement=" + rbac_enforcement);
+                                           " rbac_enforcement=" + rbac_enforcement +
+                                           " group_scoped_grants=" +
+                                           std::to_string(count_group_scoped_grants(frozen)));
                 JObj payload;
                 payload.add("campaign_id", *open_res)
                     .add("grant_count", static_cast<int64_t>(frozen.size()));
@@ -35062,7 +35186,9 @@ McpServer::HandlerFn McpServer::build_handler(
                     // grant_snapshot is raw-embedded, not escaped: this store's only
                     // writer (open_access_review/POST /api/v1/access-reviews) always
                     // freezes it as a JObj().str() JSON object.
-                    // Oldest first; previous_decision "" is "not recorded", never "pending".
+                    // Oldest first; previous_decision "" is "not recorded", never "pending". The
+                    // served enum omits "" on purpose (see the REST twin): a fresh database never
+                    // stores it, and an excluded database's value is passed through, not remapped.
                     JArr history;
                     for (const auto& h : a.history)
                         history.add(JObj()

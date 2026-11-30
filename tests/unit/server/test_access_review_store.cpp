@@ -2537,6 +2537,120 @@ TEST_CASE("schema v4: a wrong scope is not_found; an over-long or NUL scope is b
     CHECK(view->attestations[0].history.empty());
 }
 
+TEST_CASE("open_campaign refuses a grant whose principal, role or type could never be attested, "
+          "and writes nothing",
+          "[access_review][store][pg][6969]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, access_review_store_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    AccessReviewStore store{pool};
+    REQUIRE(store.is_open());
+
+    // Each of these freezes today and then answers 400 at every attest, so the campaign could never
+    // reach pending_count 0. They are refused at the open, with the same text the attest endpoints
+    // use, and the whole open fails (a grant is never dropped or shortened).
+    const std::string at_cap(yuzu::server::kPrincipalIdMaxLen, 'x');
+    const std::string over(yuzu::server::kPrincipalIdMaxLen + 1, 'x');
+    const std::string nul("a\0b", 3);
+    struct Bad {
+        const char* what;
+        GrantRef grant;
+    };
+    const std::vector<Bad> bad = {
+        {"empty principal_id", GrantRef{"user", "", "Viewer", "{}", ""}},
+        {"empty role_name", GrantRef{"user", "bob", "", "{}", ""}},
+        {"empty principal_type", GrantRef{"", "bob", "Viewer", "{}", ""}},
+        {"over-long principal_id", GrantRef{"user", over, "Viewer", "{}", ""}},
+        {"over-long role_name", GrantRef{"user", "bob", over, "{}", ""}},
+        {"NUL in principal_id", GrantRef{"user", nul, "Viewer", "{}", ""}},
+        {"NUL in role_name", GrantRef{"user", "bob", nul, "{}", ""}},
+        {"over-long principal_type", GrantRef{over, "bob", "Viewer", "{}", ""}},
+    };
+    const auto before = store.list_campaigns();
+    REQUIRE(before.has_value());
+    for (const auto& b : bad) {
+        INFO(b.what);
+        // One good grant beside the bad one: the open still fails whole.
+        auto r = store.open_campaign("Unattestable", "admin",
+                                     {GrantRef{"user", "alice", "Viewer", "{}", ""}, b.grant},
+                                     "enabled");
+        REQUIRE_FALSE(r.has_value());
+        // The fixed text leads (every surface classifies and pins it by prefix), then the first
+        // offending grant is named: its position, and each field cut to 64 bytes.
+        const std::string head =
+            "bad_request: " + std::string(yuzu::server::kGrantFieldInvalidMessage);
+        CHECK(r.error().starts_with(head + " (grant 2 of 2: principal_type "));
+        CHECK(r.error().size() < 500); // a 1025-byte id is not echoed whole
+        CHECK(r.error().find(std::string(65, 'x')) == std::string::npos);
+        CHECK(r.error().find('\0') == std::string::npos);
+        CHECK(r.error().find("such grants") == std::string::npos); // one offender: no count
+    }
+    {
+        // A key-field offender first and a bad scope later: the lead is the first one's cause.
+        const std::string long_scope(yuzu::server::kScopeGroupIdMaxLen + 1, 's');
+        auto r = store.open_campaign("Order", "admin",
+                                     {GrantRef{"user", "", "Viewer", "{}", ""},
+                                      GrantRef{"user", "b", "Viewer", "{}", long_scope}},
+                                     "enabled");
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error().starts_with("bad_request: " +
+                                    std::string(yuzu::server::kGrantFieldInvalidMessage) +
+                                    " (grant 1 of 2: "));
+        CHECK(r.error().ends_with("; 2 such grants in all"));
+    }
+    {
+        // The pointer shows what to look for, and is neutralised: an id holding a separator,
+        // an '=' or a newline cannot forge a field or a log line.
+        auto r = store.open_campaign(
+            "Named", "admin",
+            {GrantRef{"user", "alice", "Viewer", "{}", ""},
+             GrantRef{"user", "evil id=1\nx", std::string(1025, 'r'), "{}", ""}},
+            "enabled");
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error().find("principal_id evil_id_1_x (11 bytes)") != std::string::npos);
+        CHECK(r.error().find("role_name " + std::string(64, 'r') + " (1025 bytes)") !=
+              std::string::npos);
+        CHECK(r.error().find('\n') == std::string::npos);
+        // A fleet-wide grant says so in the pointer.
+        CHECK(r.error().find(", scope fleet)") != std::string::npos);
+    }
+    {
+        // Several bad grants (a bad scope first, an empty id, a good one, an over-long role): the
+        // first is named, the lead text is the cause of THAT one (the scope text), and all are
+        // counted, so the operator is not walked through them one retry at a time.
+        const std::string long_scope(yuzu::server::kScopeGroupIdMaxLen + 1, 's');
+        auto r = store.open_campaign("Many", "admin",
+                                     {GrantRef{"user", "a", "Viewer", "{}", long_scope},
+                                      GrantRef{"user", "", "Viewer", "{}", ""},
+                                      GrantRef{"user", "ok", "Viewer", "{}", ""},
+                                      GrantRef{"user", "b", over, "{}", ""}},
+                                     "enabled");
+        REQUIRE_FALSE(r.has_value());
+        const std::string head =
+            "bad_request: " + std::string(yuzu::server::kScopeGroupIdInvalidMessage);
+        CHECK(r.error().starts_with(head + " (grant 1 of 4: principal_type user, principal_id a "
+                                           "(1 bytes), role_name Viewer (6 bytes), scope_group_id " +
+                                    std::string(64, 's') + " (257 bytes))"));
+        CHECK(r.error().ends_with("; 3 such grants in all"));
+    }
+    const auto after = store.list_campaigns();
+    REQUIRE(after.has_value());
+    CHECK(after->size() == before->size());
+
+    // The cap itself is attestable: a grant at 1024 bytes freezes and attests.
+    auto ok = store.open_campaign("At cap", "admin",
+                                  {GrantRef{"user", at_cap, "Viewer", "{}", ""}}, "enabled");
+    REQUIRE(ok.has_value());
+    CHECK(store.record_attestation(*ok, "user", at_cap, "Viewer", "", "attested", "carol", "")
+              .has_value());
+    // Likewise a role name at the cap (a principal type is one of user, group and engine, so it
+    // has no cap case to freeze).
+    auto ok2 = store.open_campaign("At cap role", "admin",
+                                   {GrantRef{"user", "bob", at_cap, "{}", ""}}, "enabled");
+    REQUIRE(ok2.has_value());
+    CHECK(store.record_attestation(*ok2, "user", "bob", at_cap, "", "attested", "carol", "")
+              .has_value());
+}
+
 TEST_CASE("schema v4: the reviewer-differs-from-subject rule holds on a group row, in the store "
           "and in the database",
           "[access_review][store][pg][6969]") {

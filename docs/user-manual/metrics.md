@@ -1631,7 +1631,8 @@ Periodic access reviews (SOC 2 CC6.2, `docs/auth-architecture.md` "Periodic
 access reviews") shipped with zero metrics; the hardening round added four
 bounded-label series wired at the REST handlers (`rest_api_v1.cpp`) only —
 the MCP twins are not double-counted. A fifth series,
-`yuzu_access_review_attestation_refused_total`, covers both surfaces (see below).
+`yuzu_access_review_attestation_refused_total`, covers both surfaces, and a sixth,
+`yuzu_access_review_grant_read_degrade_total`, counts failed grant-population reads (see below).
 
 ```
 # HELP yuzu_access_review_export_total Access review evidence exports (GET /api/v1/access-reviews/export), by format
@@ -1660,7 +1661,8 @@ yuzu_access_review_attestations_total{decision="flagged_revoke"} 0
 - **`yuzu_access_review_export_duration_seconds`** — histogram (default
   bucket ladder, see "Histogram buckets" below), the wall-clock time of the
   cross-principal grant-population read (`build_access_review`) behind the
-  export, timed regardless of success/failure outcome — a slow/failing read
+  export, timed regardless of success/failure outcome (except a refusal past the in-flight
+  budget, which builds nothing and is not a build latency) — a slow/failing read
   is exactly what an operator debugging a `503` needs latency evidence for.
 - **`yuzu_access_review_campaigns_opened_total`** — counter, no labels.
   Increments once per successful `POST /api/v1/access-reviews` — the rate
@@ -1706,7 +1708,54 @@ whether or not the refusal's audit row could be saved. It is operational, not
 (`access_review.attested` / `access_review.flagged` with `result=denied`, or
 `result=failure` for `check_unavailable`) is the evidence.
 
-None of the four carries `event="security"` — a review export or an
+```
+# HELP yuzu_access_review_grant_read_degrade_total Failed or refused reads of the access-review grant population (fleet-wide and management-group role grants), by reason (pool_acquire_timeout|query_error|concurrency_budget)
+# TYPE yuzu_access_review_grant_read_degrade_total counter
+yuzu_access_review_grant_read_degrade_total{reason="pool_acquire_timeout"} 0
+yuzu_access_review_grant_read_degrade_total{reason="query_error"} 0
+yuzu_access_review_grant_read_degrade_total{reason="concurrency_budget"} 0
+```
+
+`yuzu_access_review_grant_read_degrade_total{reason}` counts failed or refused reads of the grant population behind the
+access-review export, a campaign open and the Settings and Access page grants tables (#6969). `reason` is
+`pool_acquire_timeout` (no database connection was free within 2 seconds), `query_error` (the statement that reads the
+fleet-wide and the management-group role grants together did not return its rows, or returned a management-group
+role row with an empty group id) or `concurrency_budget` (three populations were already being built on this server
+process, so this request was refused before it read anything; see the in-flight budget below). The read is counted by the grant
+reader itself, so a failure is counted once whichever surface made the call, and each failure is a `503` (REST), an
+internal error with a retry hint (MCP) or the page's "unavailable" state, never a partial or fleet-wide-only list.
+All three reasons are present at `0` from server start, so a flat `0` means no failed or refused read. A sum over `reason` is failures plus load-shed refusals; use the `reason` label to tell them apart. A null (unwired) grant
+reader is not a read: it fails the call but does not move the counter, and it arises in test builds only (boot
+refuses otherwise). The series is operational, not `event="security"`, and has no alert rule: the grant read is
+not part of `yuzu_server_rbac_read_degrade_total`, so that alert does not see it, and `query_error` has no other
+signal, but the export and the campaign open answer `503` to the caller, so a failure is visible to an interactive
+caller where it happens. An unattended job that is refused sees it only through its own exit status and this counter. A refused REST export or campaign open writes no audit row, so for REST this counter is the
+only record of a refusal; an MCP refusal also writes the tool's `access_review.exported` or
+`access_review.campaign_opened` failure row.
+
+The in-flight budget (#6969): at most three access-review populations exist at once on each server process, not
+across the fleet. A population is every grant row, fleet-wide and per management group, with the rows built from it and,
+for the export and the campaign open, the response or the frozen rows built from those, so its memory grows with the
+number of grants. Measured on one test server at 1.02 million grant rows (20,000 principals with 50 groups each; your
+figures will differ): a single JSON export, in a process that had already served a smaller run, peaked at about 2.9 GB resident; the sampled
+resident peak with three exports served and the rest refused was about 6.2 GB, the process high-water mark over the whole
+test run was about 9.0 GB, and resident memory stayed near 5 GB after the burst. A fourth concurrent export, campaign open, MCP twin or Access or Settings page load
+is refused, never queued and never given a shortened list: it answers `503` with `retry_after_ms` 5000 (REST), an internal
+error with a retry hint (MCP) or the page's "unavailable" state, with the message
+`too many access reviews are being built at once; retry shortly`, and counts `reason="concurrency_budget"`. Retry after a few seconds. A sustained rate means
+more callers than the budget serves at your grant count, which is the signal to export less often or to stagger campaign
+opens. The slot is held until the response has been built. The response body the HTTP layer holds after the handler
+returns, and memory the process keeps after a burst, are outside the bound, so three in flight is not a hard cap on
+process memory and the process does not give it all back after a burst. Plan server memory from your own measurement of
+one export, not from the count of three. A slot is held for the whole build, which at that size was about 30 to 40 seconds,
+so a retry after five seconds may need several attempts; the hold is shorter at smaller grant counts (not measured). The
+refusal is load-shedding on this one process: do not let a load balancer retry it on another replica or count it as a
+failed health check. One principal can take all three slots by repeating requests; the work stays within that
+principal's own privilege and every completed build is attributable. The counter is the only record of a refused REST request, so
+watch it for unattended callers, for example `increase(yuzu_access_review_grant_read_degrade_total{reason="concurrency_budget"}[1h])`.
+If refusals continue while no export, campaign open or page load is running, restart the server and report it.
+
+None of the four older series carries `event="security"` — a review export or an
 attestation decision is expected, privileged, self-audited operator
 activity (own audit rows: `access_review.exported`, `.campaign_opened`,
 `.attested`/`.flagged`), not an anomaly signal. Bounded-label series

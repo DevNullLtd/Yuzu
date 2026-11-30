@@ -94,7 +94,7 @@
       title: 'Open review campaign',
       fields: [{ name: 'title', label: 'Campaign title', required: true, maxlength: 256,
                  placeholder: 'e.g. Q3 2026 access review' }],
-      note: 'Freezes every current grant (one row per principal and role) for attestation. ' +
+      note: 'Freezes every current grant (one row per principal, scope and role) for attestation. ' +
             'Closed campaigns are kept permanently.',
       submitLabel: 'Open review campaign',
       submit: function (v) {
