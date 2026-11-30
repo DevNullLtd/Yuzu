@@ -525,3 +525,185 @@ TEST_CASE("governor: extreme and negative spans are clamped, never overflowed", 
         CHECK(c.t < g.deadline());
     }
 }
+
+// ---- the device load check ----
+
+namespace {
+
+/// A load reader over the fake clock: busy (processor) or quiet, taking `takes` of clock per reading.
+struct FakeLoad {
+    FakeClock& c;
+    bool busy{true};
+    milliseconds takes{0};
+    std::vector<fs::Clock::time_point> at; // when each reading started
+    fs::LoadReader reader() {
+        return [this] {
+            at.push_back(c.t);
+            c.t += takes;
+            return yuzu::shared::DeviceLoadReading{
+                busy ? 100.0 : 0.0, 0.0, 0.0, {yuzu::shared::PowerSource::no_battery, -1}};
+        };
+    }
+};
+
+} // namespace
+
+TEST_CASE("governor: with no tracker, or one with no reader, pace() reads the clock as it always has",
+          "[file_search][governor]") {
+    for (const bool with_tracker : {false, true}) {
+        INFO("tracker " << with_tracker);
+        FakeClock c;
+        int reads = 0;
+        fs::GovernorEnv env = c.env();
+        env.now = [&] {
+            ++reads;
+            return c.t;
+        };
+        fs::LoadTracker silent({}, {}, fs::kLoadAll);
+        fs::SliceGovernor g({}, env, with_tracker ? &silent : nullptr);
+        CHECK(reads == 1);
+        c.work(milliseconds{3'000}); // past the load interval
+        reads = 0;
+        g.pace();
+        CHECK(reads == 2); // one read, and one after the nap
+        c.work(milliseconds{10});
+        reads = 0;
+        g.pace();
+        CHECK(reads == 1);
+        CHECK(c.sleeps == std::vector<milliseconds>{milliseconds{3'000}});
+        CHECK_FALSE(g.yield_due());
+    }
+}
+
+TEST_CASE("governor: one load reading per interval, never at or after the deadline", "[file_search][governor]") {
+    FakeClock c;
+    const auto start = c.t;
+    const fs::GovernorLimits l;
+    FakeLoad load{c, false};
+    fs::LoadTracker tracker(l.load, load.reader(), 0);
+    fs::SliceGovernor g(l, c.env(), &tracker);
+    while (c.t < g.deadline()) {
+        c.work(milliseconds{10});
+        g.pace();
+    }
+    REQUIRE(load.at.size() >= 3);
+    CHECK(load.at.front() >= start + l.load.interval);
+    for (std::size_t i = 1; i < load.at.size(); ++i)
+        CHECK(load.at[i] - load.at[i - 1] >= l.load.interval);
+    CHECK(load.at.back() < g.deadline());
+    const std::size_t taken = load.at.size();
+    c.t = g.deadline();
+    g.pace();
+    c.work(milliseconds{5'000});
+    g.pace();
+    CHECK(load.at.size() == taken);
+}
+
+TEST_CASE("governor: the nap is computed from the time after a load reading", "[file_search][governor]") {
+    SECTION("a slow reading near the end leaves at least 1 ms of slice") {
+        FakeClock c;
+        FakeLoad load{c, false, milliseconds{500}};
+        fs::LoadTracker tracker({}, load.reader(), 0);
+        fs::SliceGovernor g({}, c.env(), &tracker);
+        c.work(milliseconds{9'000});
+        g.pace();
+        CHECK(c.sleeps == std::vector<milliseconds>{milliseconds{499}});
+        CHECK(c.t == g.deadline() - milliseconds{1});
+    }
+    SECTION("a reading that carries the clock past the deadline is followed by no sleep") {
+        FakeClock c;
+        FakeLoad load{c, true, milliseconds{2'000}};
+        fs::LoadTracker tracker({}, load.reader(), 0);
+        fs::SliceGovernor g({}, c.env(), &tracker);
+        c.work(milliseconds{9'000});
+        g.pace();
+        CHECK(load.at.size() == 1);
+        CHECK(c.sleeps.empty());
+    }
+}
+
+TEST_CASE("governor: while busy each nap adds the busy pause, never over half of what is left",
+          "[file_search][governor]") {
+    SECTION("added to the duty nap") {
+        FakeClock c;
+        FakeLoad load{c};
+        fs::LoadTracker tracker({}, load.reader(), fs::kLoadCpu); // busy at the last judgement
+        fs::SliceGovernor g({}, c.env(), &tracker);
+        c.work(milliseconds{50});
+        g.pace();
+        CHECK(c.sleeps == std::vector<milliseconds>{milliseconds{1'050}});
+    }
+    SECTION("in place of a shorter back-off, and cut near the deadline") {
+        FakeClock c;
+        FakeLoad load{c};
+        const fs::GovernorLimits l = backoff_only();
+        fs::LoadTracker tracker(l.load, load.reader(), fs::kLoadCpu);
+        fs::SliceGovernor g(l, c.env(), &tracker);
+        c.work(milliseconds{50});
+        g.note_listing(milliseconds{300}); // a back-off of one quantum, shorter than the busy pause
+        g.pace();
+        c.t = g.deadline() - milliseconds{100};
+        g.pace();
+        CHECK(c.sleeps == std::vector<milliseconds>{milliseconds{1'000}, milliseconds{49}});
+    }
+    SECTION("over a whole busy slice no nap passes half of what is left or reaches the deadline") {
+        FakeClock c;
+        FakeLoad load{c};
+        fs::LoadTracker tracker({}, load.reader(), fs::kLoadCpu);
+        fs::SliceGovernor g({}, c.env(), &tracker);
+        while (c.t + milliseconds{60} < g.deadline()) {
+            c.work(milliseconds{60});
+            const auto left = std::chrono::duration_cast<milliseconds>(g.deadline() - c.t);
+            const std::size_t slept = c.sleeps.size();
+            g.pace();
+            CHECK(c.t < g.deadline());
+            if (c.sleeps.size() != slept)
+                CHECK(c.sleeps.back() <= milliseconds{60} + left / 2); // the duty nap, then at most half
+        }
+        REQUIRE_FALSE(c.sleeps.empty());
+    }
+}
+
+TEST_CASE("governor: a clear reading returns pace() to the plain duty cycle", "[file_search][governor]") {
+    FakeClock c;
+    FakeLoad load{c, false};
+    fs::LoadTracker tracker({}, load.reader(), fs::kLoadCpu);
+    fs::SliceGovernor g({}, c.env(), &tracker);
+    c.work(milliseconds{50});
+    g.pace(); // still latched
+    c.work(milliseconds{2'000});
+    g.pace(); // the reading here is quiet
+    c.work(milliseconds{60});
+    g.pace();
+    CHECK(c.sleeps == std::vector<milliseconds>{milliseconds{1'050}, milliseconds{2'000}, milliseconds{60}});
+}
+
+TEST_CASE("governor: yield is due on the third busy reading in a row, not before", "[file_search][governor]") {
+    FakeClock c;
+    fs::GovernorLimits l = backoff_only();
+    l.slice = milliseconds{20'000};
+    FakeLoad load{c};
+    fs::LoadTracker tracker(l.load, load.reader(), 0);
+    fs::SliceGovernor g(l, c.env(), &tracker);
+    for (int reading = 1; reading <= 3; ++reading) {
+        CHECK_FALSE(g.yield_due());
+        c.work(milliseconds{2'000});
+        g.pace();
+        REQUIRE(load.at.size() == static_cast<std::size_t>(reading));
+    }
+    CHECK(g.yield_due());
+    CHECK_FALSE(fs::SliceGovernor(l, c.env()).yield_due());
+}
+
+TEST_CASE("governor: valid() refuses load durations that do not fit the slice", "[file_search][governor]") {
+    for (const auto field : {&fs::LoadLimits::interval, &fs::LoadLimits::busy_pause, &fs::LoadLimits::precheck_window}) {
+        fs::GovernorLimits l;
+        l.load.*field = l.slice;
+        CHECK(fs::valid(l));
+        l.load.*field = l.slice + milliseconds{1};
+        CHECK_FALSE(fs::valid(l));
+    }
+    fs::GovernorLimits l;
+    l.load.yield_after = 0; // the load limits' own rule applies too
+    CHECK_FALSE(fs::valid(l));
+}

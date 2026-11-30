@@ -212,10 +212,13 @@ constexpr std::size_t kProbeLaneCap = 16; ///< concurrent detached discovery-pro
 /// SAMPLED check: a rename is noticed up to one interval late (at up to a few hundred
 /// watched directories; beyond that the lag grows with the directory count,
 /// docs/spark-flip-gate.md, cost item), and a rename away
-/// and back between two samples is not noticed at all (nothing was lost). Not a
-/// measured value; the test control FileMechanismTestControls::
-/// path_verify_interval overrides it.
-constexpr std::chrono::milliseconds kFilePathVerifyInterval{5'000};
+/// and back between two samples is not noticed at all (nothing was lost). This is
+/// the DEFAULT (kFilePathVerifyDefault, spark_mechanism.hpp), not a measured value.
+/// The operator sets it at boot with --spark-file-path-verify-interval (#7877 item
+/// 48) and 0 turns the whole check OFF: verify_scheduled() is the one gate. The test
+/// control FileMechanismTestControls::path_verify_interval can still raise it from off
+/// to a positive value but never switches it off (zero there means "leave unchanged").
+constexpr std::chrono::milliseconds kFilePathVerifyInterval = kFilePathVerifyDefault;
 /// Concurrent detached verification workers. A separate lane from the discovery
 /// probes so a verification can neither consume a probe slot nor be counted as
 /// a probe; the same F3 counter covers both.
@@ -852,8 +855,17 @@ public:
     /// discovery-probe machinery below.
     static constexpr std::size_t kRetiringCap = 256;
 
-    explicit WindowsFileMechanism(std::shared_ptr<std::atomic<std::size_t>> f3_counter)
-        : probe_lane_(f3_counter, kProbeLaneCap), verify_lane_(std::move(f3_counter), kVerifyLaneCap) {}
+    /// `path_verify` is the periodic identity-verification interval; zero is OFF (no
+    /// verification is ever scheduled, see verify_scheduled), a negative value is the
+    /// default. Stored before start() creates the worker, so the worker's first read
+    /// sees it.
+    WindowsFileMechanism(std::shared_ptr<std::atomic<std::size_t>> f3_counter,
+                         std::chrono::milliseconds path_verify)
+        : probe_lane_(f3_counter, kProbeLaneCap), verify_lane_(std::move(f3_counter), kVerifyLaneCap) {
+        path_verify_ms_.store(path_verify.count() < 0 ? kFilePathVerifyDefault.count()
+                                                      : path_verify.count(),
+                              std::memory_order_relaxed);
+    }
 
     ~WindowsFileMechanism() override { stop(); }
 
@@ -1462,6 +1474,8 @@ public:
         d.verify_same = verify_same_.load(std::memory_order_relaxed);
         d.verify_lost = verify_lost_.load(std::memory_order_relaxed);
         d.verify_unverifiable = verify_unverifiable_.load(std::memory_order_relaxed);
+        d.verify_launched = verify_launched_.load(std::memory_order_relaxed);
+        d.path_verify_ms = path_verify_ms_.load(std::memory_order_relaxed);
         d.verify_refused = verify_refused_.load(std::memory_order_relaxed);
         d.verify_launch_failed = verify_launch_failed_.load(std::memory_order_relaxed);
         d.path_lost_stuck = path_lost_stuck_.load(std::memory_order_relaxed);
@@ -1773,7 +1787,8 @@ private:
     // OLD name, the watch stays Healthy, and a change at the watched PATH is never
     // seen. Nothing completes, so the completion path cannot notice. The owner
     // therefore re-opens the path on a detached worker every
-    // path_verify_interval() and compares identities. One detached thread per
+    // path_verify_interval() (OFF when that is zero, #7877 item 48: no verification
+    // of any kind is then scheduled) and compares identities. One detached thread per
     // verification per interval, per watched directory: steady state is
     // O(watched directories), not O(rules).
     //
@@ -1828,6 +1843,16 @@ private:
     /// identity is known. Under mu_.
     [[nodiscard]] static bool verify_eligible(const DirWatch& w) noexcept {
         return w.handle && w.io_pending && !w.removing && w.dir_id.valid;
+    }
+
+    /// The periodic schedule applies to `w`: verification is switched on (interval > 0,
+    /// #7877 item 48) and the watch is verifiable. The ONLY gate for the due test and the
+    /// wake clause in the sweep; zero is OFF, so neither launches a verification, counts
+    /// it starved, nor wakes the worker for it. Deliberately NOT folded into
+    /// verify_eligible: that one guards harvest and publish and is pure watch state.
+    /// Under mu_ (reads the atomic interval, relaxed).
+    [[nodiscard]] bool verify_scheduled(const DirWatch& w) const noexcept {
+        return path_verify_ms_.load(std::memory_order_relaxed) > 0 && verify_eligible(w);
     }
 
     /// The path named by `w` no longer names the directory `w.handle` is open on
@@ -2964,7 +2989,7 @@ private:
                     stage_resync_emit_locked(w, work);
                     resync_retries_.fetch_add(1, std::memory_order_relaxed);
                 }
-                if (w.probe == ProbeState::Idle && !w.verify_call && verify_eligible(w) &&
+                if (w.probe == ProbeState::Idle && !w.verify_call && verify_scheduled(w) &&
                     now - w.last_verify_at >= path_verify_interval()) {
                     // Due. The wait is anchored to the first pass it was due and unlaunched
                     // (not to wall age since the last verify), so a clock jump never
@@ -3061,11 +3086,19 @@ private:
                     any = true;
                     continue;
                 }
-                if (verify_eligible(w)) {
+                if (verify_scheduled(w)) {
                     // An idle healthy watch otherwise waits INFINITE: this is the
                     // wake that lets the verification run at all. A finished
                     // verify is polled on the sweep cadence (its worker posts
                     // nothing to the IOCP).
+                    // Gated on the interval being non-zero (#7877 item 48): at zero
+                    // the due time below is always <= now, which would be a zero
+                    // timeout (a hot sweep spin), so with verification off this
+                    // clause adds no deadline and does not set `any`; an idle watch
+                    // then waits INFINITE like any other. Zero is only reachable at
+                    // construction (the test control never switches it off), so no
+                    // verification can be in flight here at zero. A future runtime
+                    // switch to off MUST keep polling an outstanding verify_call here.
                     // A watch already due while every lane slot is taken waits on a slot,
                     // not on the clock: a zero timeout here would spin the sweep. (Due
                     // with a free slot but more due than slots keeps the zero timeout:
@@ -3179,6 +3212,11 @@ private:
                             Clock::now() - path_verify_interval() + admission_seed();
                     continue;
                 }
+                // The launch started a worker. Counted here, before the publish-or-stale
+                // decision below, so a launched-but-stale verification is counted too: a
+                // test of "verification off" asserts this stays 0 (it cannot rely on the
+                // verify hook alone, because the launch returns before the worker runs).
+                verify_launched_.fetch_add(1, std::memory_order_relaxed);
                 if (vw && vw->verify_gen == pl.gen && !vw->verify_call && verify_eligible(*vw) &&
                     !vw->path_lost)
                     vw->verify_call = std::move(pl.call);
@@ -4155,6 +4193,7 @@ private:
     std::atomic<std::uint64_t> verify_same_{0};         ///< #5719 item 5 verification outcomes
     std::atomic<std::uint64_t> verify_lost_{0};
     std::atomic<std::uint64_t> verify_unverifiable_{0};
+    std::atomic<std::uint64_t> verify_launched_{0};      ///< verify launches that started a worker
     std::atomic<std::uint64_t> verify_refused_{0};       ///< verify launch refused by a full lane
     std::atomic<std::uint64_t> verify_launch_failed_{0}; ///< verify launch failed (thread creation)
     std::atomic<std::uint64_t> path_lost_stuck_{0};      ///< lost paths whose drain exceeded the deadline
@@ -4214,12 +4253,14 @@ private:
 } // namespace
 
 std::unique_ptr<ISparkMechanism> make_file_mechanism() {
-    return std::make_unique<WindowsFileMechanism>(nullptr); // no shared F3 counter (tests)
+    // no shared F3 counter (tests); the default interval, NEVER zero (zero is off).
+    return std::make_unique<WindowsFileMechanism>(nullptr, kFilePathVerifyDefault);
 }
 
 std::unique_ptr<ISparkMechanism>
-make_file_mechanism(std::shared_ptr<std::atomic<std::size_t>> f3_counter) {
-    return std::make_unique<WindowsFileMechanism>(std::move(f3_counter));
+make_file_mechanism(std::shared_ptr<std::atomic<std::size_t>> f3_counter,
+                    std::chrono::milliseconds path_verify) {
+    return std::make_unique<WindowsFileMechanism>(std::move(f3_counter), path_verify);
 }
 
 bool set_file_retire_fault_hook_for_test(ISparkMechanism& mech, std::function<void()> hook) {
@@ -4256,8 +4297,9 @@ std::unique_ptr<ISparkMechanism> make_file_mechanism() {
 }
 
 std::unique_ptr<ISparkMechanism>
-make_file_mechanism(std::shared_ptr<std::atomic<std::size_t>> /*f3_counter*/) {
-    return nullptr; // same platform contract as the zero-argument form
+make_file_mechanism(std::shared_ptr<std::atomic<std::size_t>> /*f3_counter*/,
+                    std::chrono::milliseconds /*path_verify*/) {
+    return nullptr; // same platform contract as the zero-argument form; interval ignored
 }
 
 bool set_file_retire_fault_hook_for_test(ISparkMechanism&, std::function<void()>) {
