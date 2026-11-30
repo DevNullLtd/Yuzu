@@ -53,13 +53,19 @@ public:
 
     void testRunStarting(Catch::TestRunInfo const& /*info*/) override {
         const char* dsn = yuzu::test::pg_admin_dsn_env();
-        if (dsn != nullptr)
+        if (dsn != nullptr) {
             yuzu::test::sweep_stale_test_databases(dsn);
+            // Per-test databases are dropped in the background from here
+            // until testRunEnded drains it (PgDeferredDropper).
+            yuzu::test::PgDeferredDropper::enable();
+        }
     }
 
     void testRunEnded(Catch::TestRunStats const& /*stats*/) override {
         // The shared cleanup primitive drains every persistent pool BEFORE it
-        // drops any clone. All libpq work runs here, while TLS is alive.
+        // drops any clone. All libpq work runs here, while TLS is alive. The
+        // deferred per-test drops finish first.
+        yuzu::test::PgDeferredDropper::drain();
         yuzu::test::SharedPgDbRegistry::cleanup_all_shared();
         yuzu::test::PgTestTemplate::drop_all_built();
     }
@@ -407,6 +413,28 @@ TEST_CASE("SharedPgDbRegistry drains the pool before dropping its shared clone",
     CHECK_FALSE(state->pool.has_value());
     CHECK_FALSE(database_exists(admin, db_name));
     yuzu::test::PgTestTemplate::drop_built(key);
+}
+
+TEST_CASE("PgDeferredDropper: a per-test database is gone once deferred drops are flushed",
+          "[pg][template]") {
+    if (yuzu::test::pg_admin_dsn_env() == nullptr) {
+        SKIP("YUZU_TEST_POSTGRES_DSN not set - Postgres test skipped");
+    }
+    const std::string admin = yuzu::test::pg_admin_dsn_env();
+    // Holds with deferral on (the listener enabled it at testRunStarting) and
+    // off (YUZU_TEST_PG_DEFERRED_DROP=0: the destructor drops synchronously
+    // and flush() returns at once). A destructor that neither drops nor
+    // hands the drop over leaves the database behind and fails here.
+    std::string name;
+    {
+        yuzu::test::PostgresTestDb db;
+        INFO("fixture error: " << db.error());
+        REQUIRE(db.available());
+        name = db.db_name();
+        CHECK(database_exists(admin, name));
+    }
+    yuzu::test::PgDeferredDropper::flush();
+    CHECK_FALSE(database_exists(admin, name));
 }
 
 TEST_CASE("sweep_stale_test_databases: end-to-end against a live instance", "[pg][template]") {

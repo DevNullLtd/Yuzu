@@ -49,6 +49,8 @@
 
 #if defined(YUZU_TEST_ENABLE_PG)
 #include <chrono>
+#include <condition_variable>
+#include <deque>
 #include <expected>
 #include <format>
 #include <functional>
@@ -616,6 +618,214 @@ private:
     }
 };
 
+/// ── Deferred drops for per-test databases ────────────────────────────────
+///
+/// A [pg] run creates and drops thousands of per-test databases. Each DROP
+/// DATABASE waits on a ProcSignalBarrier that every backend on the instance
+/// must absorb, so under a concurrent suite one drop costs ~30-37 ms against
+/// ~7.5 ms on an idle server (measured 2026-11-30, Linux pg half) — and
+/// ~/PostgresTestDb ran it synchronously on the test thread. This hands the
+/// drop to one background thread per test process instead, so the next test
+/// starts while the previous database is still being dropped.
+///
+/// Bounds and lifecycle:
+///  - At most kMaxPending databases (queued plus in flight) per process; a
+///    destructor that would exceed it WAITS for the worker. Unbounded
+///    deferral is not an option: ~14.5k live databases exhaust a 64 MB
+///    /dev/shm container (PG18 keeps per-database stats in shared memory).
+///  - Off until enable() — called from the testRunStarting listener in
+///    test_pg_template_cleanup.cpp — and off again after drain(), called
+///    from testRunEnded before the shared clones and templates are dropped,
+///    while libpq/OpenSSL are alive. While off, PostgresTestDb drops
+///    synchronously exactly as before, so a binary or run without the
+///    listener never defers a drop it would not drain.
+///  - YUZU_TEST_PG_DEFERRED_DROP=0 keeps it off (A/B measurement knob).
+///  - The state is a deliberately leaked heap object: no static destructor
+///    ever joins the worker (OpenSSL atexit ordering; a forked child that
+///    exits would join a thread it does not have). An abnormal exit before
+///    testRunEnded leaks at most kMaxPending databases, which the stale
+///    sweep at the next run's start reclaims, like any other abnormal exit.
+class PgDeferredDropper {
+public:
+    static constexpr std::size_t kMaxPending = 16;
+
+    /// Start the worker. Idempotent; a no-op once drained, when the knob is
+    /// "0", or when the thread cannot be started (drops stay synchronous).
+    static void enable() noexcept {
+        const char* knob = std::getenv("YUZU_TEST_PG_DEFERRED_DROP");
+        if (knob != nullptr && std::string_view(knob) == "0")
+            return;
+        State& st = state();
+        const std::lock_guard<std::mutex> lock(st.mu);
+        if (st.phase != Phase::Off)
+            return;
+        try {
+            st.worker = std::thread([&st] { run(st); });
+            st.phase = Phase::On;
+        } catch (...) {
+            std::fputs("PgDeferredDropper: worker failed to start; drops stay synchronous\n",
+                       stderr);
+        }
+    }
+
+    /// Take ownership of dropping `db_name`. Returns false — and the caller
+    /// must drop synchronously — when deferral is off or the hand-off fails.
+    static bool enqueue(const std::string& admin_dsn, const std::string& db_name) noexcept {
+        State& st = state();
+        try {
+            std::unique_lock<std::mutex> lock(st.mu);
+            st.space.wait(lock, [&st] {
+                return st.phase != Phase::On || st.queue.size() + st.in_flight < kMaxPending;
+            });
+            if (st.phase != Phase::On)
+                return false;
+            st.queue.push_back({admin_dsn, db_name});
+        } catch (...) {
+            return false;
+        }
+        st.work.notify_one();
+        return true;
+    }
+
+    /// Block until every drop handed over so far has finished. Test seam for
+    /// asserting a database is really gone; returns at once while off.
+    static void flush() noexcept {
+        State& st = state();
+        try {
+            std::unique_lock<std::mutex> lock(st.mu);
+            st.space.wait(lock, [&st] { return st.queue.empty() && st.in_flight == 0; });
+        } catch (...) {}
+    }
+
+    /// Drop everything pending, stop the worker, and drop synchronously from
+    /// now on. Idempotent. Emits one summary line when anything was deferred.
+    static void drain() noexcept {
+        State& st = state();
+        {
+            const std::lock_guard<std::mutex> lock(st.mu);
+            if (st.phase != Phase::On) {
+                st.phase = Phase::Drained;
+                return;
+            }
+            st.phase = Phase::Draining;
+        }
+        st.work.notify_all();
+        st.space.notify_all(); // a waiting enqueue falls back to a synchronous drop
+        if (st.worker.joinable())
+            st.worker.join();
+        std::size_t dropped = 0;
+        std::size_t failed = 0;
+        {
+            const std::lock_guard<std::mutex> lock(st.mu);
+            st.phase = Phase::Drained;
+            dropped = st.dropped;
+            failed = st.failed;
+        }
+        if (dropped + failed > 0) {
+            try {
+                std::fputs(std::format("PgDeferredDropper: drained; dropped {} deferred test "
+                                       "database(s), {} failed\n",
+                                       dropped, failed)
+                               .c_str(),
+                           stderr);
+            } catch (...) {}
+        }
+    }
+
+private:
+    enum class Phase { Off, On, Draining, Drained };
+    struct Item {
+        std::string admin_dsn;
+        std::string db_name;
+    };
+    struct State {
+        std::mutex mu;
+        std::condition_variable work;  ///< worker waits: item queued or draining
+        std::condition_variable space; ///< enqueue waits: below kMaxPending or off
+        std::deque<Item> queue;
+        std::size_t in_flight{0};
+        std::size_t dropped{0};
+        std::size_t failed{0};
+        Phase phase{Phase::Off};
+        std::thread worker;
+    };
+    static State& state() {
+        static State* st = new State(); // leaked on purpose — see the class comment
+        return *st;
+    }
+
+    static void log_failure(const std::string& db_name, const char* what,
+                            const char* detail) noexcept {
+        try {
+            std::fputs(std::format("PgDeferredDropper: {} — leaked {}{}{} (next sweep reclaims "
+                                   "it)\n",
+                                   what, db_name, detail != nullptr ? ": " : "",
+                                   detail != nullptr ? detail : "")
+                           .c_str(),
+                       stderr);
+        } catch (...) {
+            std::fputs("PgDeferredDropper: drop failed — leaked a yuzu_test_* database\n", stderr);
+        }
+    }
+
+    /// One admin connection, reused across drops (a fresh PQconnectdb per drop
+    /// is a backend fork each). Reconnects once per item when it has gone bad.
+    static bool drop_one(yuzu::server::pg::PgConn& conn, std::string& conn_dsn,
+                         const Item& item) noexcept {
+        try {
+            for (int attempt = 0; attempt < 2; ++attempt) {
+                if (!conn || conn_dsn != item.admin_dsn || PQstatus(conn.get()) != CONNECTION_OK) {
+                    conn = yuzu::server::pg::PgConn{PQconnectdb(item.admin_dsn.c_str())};
+                    conn_dsn = item.admin_dsn;
+                    if (PQstatus(conn.get()) != CONNECTION_OK) {
+                        log_failure(item.db_name, "admin connect failed",
+                                    PQerrorMessage(conn.get()));
+                        conn.reset();
+                        return false;
+                    }
+                }
+                const std::string drop =
+                    "DROP DATABASE IF EXISTS \"" + item.db_name + "\" WITH (FORCE)";
+                yuzu::server::pg::PgResult res{PQexec(conn.get(), drop.c_str())};
+                if (res.ok())
+                    return true;
+                if (PQstatus(conn.get()) == CONNECTION_OK) { // a real refusal, not a lost link
+                    log_failure(item.db_name, "DROP DATABASE failed", PQerrorMessage(conn.get()));
+                    return false;
+                }
+            }
+            log_failure(item.db_name, "admin connection lost twice", nullptr);
+            return false;
+        } catch (...) {
+            log_failure(item.db_name, "drop threw", nullptr);
+            return false;
+        }
+    }
+
+    static void run(State& st) noexcept {
+        yuzu::server::pg::PgConn conn;
+        std::string conn_dsn;
+        std::unique_lock<std::mutex> lock(st.mu);
+        for (;;) {
+            st.work.wait(lock, [&st] { return !st.queue.empty() || st.phase != Phase::On; });
+            if (st.queue.empty())
+                break; // draining and nothing left
+            Item item = std::move(st.queue.front());
+            st.queue.pop_front();
+            ++st.in_flight;
+            lock.unlock();
+            const bool ok = drop_one(conn, conn_dsn, item);
+            lock.lock();
+            --st.in_flight;
+            ++(ok ? st.dropped : st.failed);
+            // notify_all: an enqueue waiting for room and a flush() waiting for
+            // empty share this condition variable; notify_one could wake the
+            // wrong one and strand the other.
+            st.space.notify_all();
+        }
+    }
+};
+
 class PgTestTemplate;
 
 /// RAII fixture for an ephemeral, uniquely-named Postgres database.
@@ -646,6 +856,11 @@ public:
         if (detached_)
             return;
         if (db_name_.empty() || admin_dsn_.empty())
+            return;
+        // Normally the background worker drops it (PgDeferredDropper); this
+        // synchronous path runs only while deferral is off (before the
+        // listener's testRunStarting, after its testRunEnded, or the knob).
+        if (PgDeferredDropper::enqueue(admin_dsn_, db_name_))
             return;
         yuzu::server::pg::PgConn conn{PQconnectdb(admin_dsn_.c_str())};
         if (PQstatus(conn.get()) != CONNECTION_OK) {
