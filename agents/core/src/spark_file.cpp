@@ -971,9 +971,11 @@ struct DirWatch {
     Clock::time_point sentinel_retry_at{}; ///< next timed re-arm; epoch = none scheduled
     unsigned sentinel_attempts{0};       ///< failed arms in a row (seeds the doubling retry)
     bool sentinel_warned{false};         ///< the unarmed episode was already logged
-    unsigned extended_strikes{0};        ///< consecutive resource-class refusals of the first
+    unsigned extended_strikes{0};        ///< consecutive retried resource-class refusals of the first
                                          ///< extended read (fsn::kSentinelExtendedTransientStrikes);
-                                         ///< zeroed on arm and by attach_sentinel_locked's refuse()
+                                         ///< a Target only (a shelter is never retried). Zeroed on arm
+                                         ///< and by attach_sentinel_locked's refuse(), except a retried
+                                         ///< resource-class refusal, which restores prior+1 after it
     /// Reconciliation debt (see spark_file_sentinel.hpp): owed from a record naming this
     /// directory, an overflow, a dead sentinel read or an arm, until a DECIDED identity check
     /// covers it. Plain scalars on the watch, so it survives loss, drain, retry and commit.
@@ -2568,8 +2570,9 @@ private:
     }
 
     /// A slot armed in the plain record layout because the extended read was refused with a
-    /// non-transient error `err`, or with a resource-class one three times running
-    /// (kSentinelExtendedTransientStrikes): it matches by NAME only, for the life of the slot, and a
+    /// non-transient error `err`, with a resource-class one on a shelter (never retried), or
+    /// with a resource-class one on a watched directory after three retried refusals, on the
+    /// fourth (kSentinelExtendedTransientStrikes): it matches by NAME only, for the life of the slot, and a
     /// rename of a member through its 8.3 short name is reported under the alias alone (rig
     /// probe P3), so it is not seen on this slot. One counted, logged line per slot, because a
     /// slot is armed once. The log call is caught. Under mu_.
@@ -2969,12 +2972,19 @@ private:
                             first_err = ::GetLastError();
                     }
                     if (!queued && !hooked && sp->extended) {
-                        if (fsn::extended_refusal_is_retried(first_err, w.extended_strikes)) {
+                        if (kind == fsn::MemberKind::Target &&
+                            fsn::extended_refusal_is_retried(first_err, w.extended_strikes)) {
                             // A resource-class refusal (memory, quota, system resources) says
                             // nothing about the filesystem, only about this moment. A plain slot
                             // is for the life of the slot and cannot see an alias rename (UP-8),
                             // so this is an ordinary failed arm: the member stays unarmed with
                             // the error and the timed retry asks for the extended read again.
+                            // TARGETS ONLY: that timed re-arm is a watched directory's. A shelter
+                            // has none of its own (only the slow re-confirmation while a dependent
+                            // is idle, about every 300 s), and its strikes live on the shared
+                            // shelter, burned by each dependent's commit with no schedule between
+                            // attempts; so a shelter takes the downgrade below at once, as it did
+                            // before this retry existed (UP-G8C-1, UP-G8C-2).
                             sentinel_extended_transient_.fetch_add(1, std::memory_order_relaxed);
                             err = first_err;
                             strikes_after = w.extended_strikes + 1;
