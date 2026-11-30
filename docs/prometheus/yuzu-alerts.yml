@@ -1389,7 +1389,7 @@ groups:
         labels:
           severity: warning
         annotations:
-          summary: "Commands to gateway-connected agents are not being delivered ({{ $value }} in 10m, cluster {{ $labels.cluster_id }})"
+          summary: "Commands to gateway-connected agents are not being delivered ({{ $value }} in 10m, cluster {{ $labels.cluster_id }}, server {{ $labels.instance }})"
           description: >-
             SendCommand to the gateway management plane failed UNAVAILABLE on
             every one of its 3 attempts, or the forwarding pool is configured
@@ -1398,13 +1398,18 @@ groups:
             retried by the outbox: its execution row ends
             `gateway_unavailable`, a missed scheduled occurrence does not run
             again, and a protective command (quarantine, release) is among
-            them (the quarantine reconciler re-drives a stored quarantine
-            once the address reaches a live node; it may not be able to while
-            the address is unreachable). Most often the node behind `--gateway-command-addr` is down
+            them. The quarantine reconciler runs only on the current leader
+            server and re-drives a stored quarantine once that server's
+            management address reaches a live node (it may not be able to
+            while the address is unreachable); re-issue a lost release by
+            hand. Most often the node behind `--gateway-command-addr` is down
             or silently dropping traffic, or the one name in front of the
             gateway nodes resolves to a dead node (HA WS-13 slice 13.7, #7062;
             the keepalive finds a silent node in about 40 s per attempt). Check the
-            management address, then the gateway nodes behind it. On the device
+            management address, then the gateway nodes behind it (for
+            cluster_id="unknown" the pool is configured but unusable: check the
+            server's gateway flags and certificates first; a connection flood
+            on :50063 also counts here, see the gateway.md flood bullet). On the device
             page only "Confirmed on device at the last status read" is evidence
             that a quarantine applied. See docs/user-manual/gateway.md
             "Management address" and ADR-2002 §7f (f).
