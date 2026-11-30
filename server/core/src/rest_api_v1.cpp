@@ -20557,7 +20557,7 @@ void RestApiV1::register_routes(
             // failure (503), never an unhandled 500.
             // Usage-class read (processes) stays separately auditable from machine-
             // health (uptime) via the per-kind audit_action.
-            // A two-command kind (process_tree) names BOTH pairs, always: the row records what the
+            // A two-command kind, process_tree, names BOTH pairs, always: the row records what the
             // call was entitled to attempt, even when the second is later skipped or refused (the
             // device OS that decides that is read only after the re-decision below).
             const std::string pairs =

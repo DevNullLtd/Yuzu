@@ -22943,7 +22943,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 // Audit-on-open, FAIL CLOSED: the call is usage-class behavioural data, so a
                 // `requested` row that is known to have been lost sends nothing. An unwired
                 // audit sink (audit off) is not a persistence failure and proceeds.
-                // A two-command kind (process_tree) names BOTH pairs, always: the row records what the
+                // A two-command kind, process_tree, names BOTH pairs, always: the row records what the
                 // call was entitled to attempt (the device OS that decides whether the second is sent
                 // is read only after the re-decision below).
                 if (!domain_row("requested",
