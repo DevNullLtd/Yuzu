@@ -671,7 +671,9 @@ inline constexpr std::size_t kRearmRetryCount = static_cast<std::size_t>(RearmRe
 /// read would succeed would otherwise leave the member unarmed for good: no protection at
 /// interval 0, and a parent open on every retry. After this many, the slot is armed in the plain
 /// layout with its one warning, the same outcome as any other refusal. The count is per member,
-/// reset when the member arms or is refused for a different reason (spark_file.cpp).
+/// reset when the member arms and by a refusal that goes through the attach path's refuse()
+/// (spark_file.cpp); it is NOT reset by the callers of set_sentinel_unarmed_locked that do not
+/// go through refuse() (a failed re-arm job, a stale or an orphan unarmed).
 inline constexpr unsigned kSentinelExtendedTransientStrikes = 3;
 
 /// Whether this refusal of the first extended read is retried as an ordinary failed arm (true)

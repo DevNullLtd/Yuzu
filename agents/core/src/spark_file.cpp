@@ -972,7 +972,8 @@ struct DirWatch {
     unsigned sentinel_attempts{0};       ///< failed arms in a row (seeds the doubling retry)
     bool sentinel_warned{false};         ///< the unarmed episode was already logged
     unsigned extended_strikes{0};        ///< consecutive resource-class refusals of the first
-                                         ///< extended read (fsn::kSentinelExtendedTransientStrikes)
+                                         ///< extended read (fsn::kSentinelExtendedTransientStrikes);
+                                         ///< zeroed on arm and by attach_sentinel_locked's refuse()
     /// Reconciliation debt (see spark_file_sentinel.hpp): owed from a record naming this
     /// directory, an overflow, a dead sentinel read or an arm, until a DECIDED identity check
     /// covers it. Plain scalars on the watch, so it survives loss, drain, retry and commit.
@@ -2567,7 +2568,8 @@ private:
     }
 
     /// A slot armed in the plain record layout because the extended read was refused with a
-    /// non-transient error `err`: it matches by NAME only, for the life of the slot, and a
+    /// non-transient error `err`, or with a resource-class one three times running
+    /// (kSentinelExtendedTransientStrikes): it matches by NAME only, for the life of the slot, and a
     /// rename of a member through its 8.3 short name is reported under the alias alone (rig
     /// probe P3), so it is not seen on this slot. One counted, logged line per slot, because a
     /// slot is armed once. The log call is caught. Under mu_.
@@ -2861,7 +2863,10 @@ private:
             }
         };
         const auto refuse = [&](fsn::UnarmedReason reason, DWORD err) noexcept {
-            w.extended_strikes = 0; // "consecutive": a refusal for another reason ends the run
+            // "consecutive": a refusal through this path for another reason ends the run. The
+            // other set_sentinel_unarmed_locked callers (a failed re-arm job, a stale or an
+            // orphan unarmed) do not touch the count; only an arm or this lambda zeroes it.
+            w.extended_strikes = 0;
             detach_sentinel_locked(w, kind);
             discard_parent();
             set_sentinel_unarmed_locked(w, reason, err, now, kind);

@@ -936,7 +936,8 @@ struct FileMechanismDebugCounters {
                                                        ///< after the extended read was refused; each
                                                        ///< logs one warning naming an alias rename
     std::uint64_t sentinel_extended_transient{0};      ///< extended reads refused with a resource-class
-                                                       ///< error: the arm failed (retried), no downgrade
+                                                       ///< error: the arm failed (retried); no downgrade
+                                                       ///< until the strike bound (3 refusals)
     std::uint64_t sentinel_verify_hung_warned{0};      ///< check workers in flight for more than three
                                                        ///< floors, once per member per episode
     std::uint64_t sentinel_shelter_gate_warned{0};     ///< shelters whose sentinel-driven invalidation
