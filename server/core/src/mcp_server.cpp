@@ -2814,71 +2814,77 @@ static const ToolDef kTools[] = {
     // LIVE read. Legacy dispatch branch (the registry lane does not dispatch). The row classifies
     // with the route's FIRST gate (GuaranteedState:Read); the handler enforces both scoped pairs.
     {"get_device_live",
-     "Read ONE device's live state from the agent right now: kind 'uptime' (the uptime as "
-     "display text and seconds) or 'processes' (running processes with pid, name, executable "
-     "path and SHA-256). Take agent_id from list_agents; for many devices use "
-     "execute_instruction, never a loop of this tool. "
-     "THIS IS NOT A PASSIVE READ. Every call DISPATCHES a command to the device ('processes' "
-     "hashes every running executable on the endpoint and COSTS DEVICE CPU, so do not poll it), "
-     "writes audit rows, and the result is stored in the server's response store for the "
-     "retention period (90 days by default). Treat each call as an action: never retry one "
-     "that returned no retry_after_ms. "
-     "SYNCHRONOUS: the call blocks until the device answers (about 20 seconds at most when the "
-     "store is quick, never past the 25 second deadline plus one interval and one read) "
-     "and holds one server request slot meanwhile (at most 2 per principal, 4 server-wide; over "
-     "that it answers a retryable cap error and sends nothing). The answer is given only after "
-     "the device has finished: partial output without a final row is never returned, except "
-     "that an answer already over the size cap is cut and flagged truncated at once. A chunk "
-     "the server failed to store cannot be detected, so the surviving rows may be returned as "
-     "a complete answer. "
-     "Needs BOTH "
-     "GuaranteedState:Read and Execution:Execute, each scoped to this device; a 'readonly' "
-     "token and a 'supervised' token are refused (a live probe has no approval ticket), and "
-     "so is every call while the server runs in read-only mode. "
-     "Behavioural data: process paths can contain user names, so the output is personal data "
-     "and the caller is responsible for handling it as such. On every OS a processes row can "
-     "carry an empty sha256 and path (protected or kernel processes, network, device or "
-     "non-fixed images) or a hash_unavailable:<cause> marker in the sha256 field; a Linux "
-     "unprivileged agent additionally cannot read other users' images, and Linux kernel "
-     "threads have no executable link even for a privileged agent. "
-     "Audit: the 'requested' row (device.live.uptime or device.live.processes) is written "
-     "before anything is sent and is FAIL CLOSED while the audit store is on: if it cannot be "
-     "stored nothing is sent. With audit switched off the call proceeds. A success row "
-     "that is lost afterwards is flagged on the answer as audit_persisted false. A refusal "
-     "for argument shape, tier, permission, a cap or shutdown writes no such row. "
-     "Output is bounded: at most 1000 process rows and 1 MiB of device output, with "
-     "'truncated' set when either cut applies; count 0 with truncated true means the size "
-     "cap cut everything (the first row alone exceeds it) and a retry returns the same. "
-     "Rows left after a cut are the start of what was read (already the newest stored "
-     "output when the store read left the oldest out), so they may not be a prefix of the full answer. "
-     "Errors: most errors carry a 'reason' (a cap, a permission or session withdrawn after "
-     "the request was audited, an unreadable gate, a dispatch denial token such as "
-     "forbidden or approval_required, an offline or withheld device, a poll outcome, or "
-     "exception); an audit store fault (audit_failed), a missing server dependency "
-     "(not_configured), an argument or kind refusal, a tier, approval-gate or read-only "
-     "refusal, and a render fault (render_failed) carry none. ONLY an error that carries "
-     "retry_after_ms is "
-     "worth retrying (a device timeout, a response store read fault, a cap, an audit store "
-     "fault, an offline device (no_agents_reached), or a store that could not be read: "
-     "gate_unreadable, containment_unreadable, route_unreadable, os_gate_unreadable). A device "
-     "that began to answer but did not finish (incomplete) is retryable with a longer wait (25000 ms; "
-     "120000 ms for processes, whose first run may still be hashing). Never retry "
-     "quarantined, plugin_not_found, kill_switched_os, device_failed, device_error (which "
-     "includes a device that returned nothing usable), a dispatch denial token or "
-     "permission_revoked. shutting_down means the server is stopping: retry later or against "
-     "another replica. Mirrors POST /api/v1/dex/devices/{id}/live.",
+     "Read ONE device's live state from the agent right now; kind picks one of 11 reads (see its "
+     "schema; the other 11 dashboard kinds are not served). agent_id comes from list_agents; for many devices use execute_instruction, not a loop of this "
+     "tool. THIS IS NOT A PASSIVE READ. Every call DISPATCHES a command to the device ('processes' "
+     "hashes every running executable on the endpoint and COSTS DEVICE CPU: do not poll it), writes "
+     "audit rows, and the result is stored in the response store for the retention period (90 days by "
+     "default). SYNCHRONOUS: "
+     "blocks until the device answers (about 20 seconds, never past the 25 second deadline plus one "
+     "interval and one read) and holds one request slot (at most 2 per principal, 4 server-wide; over "
+     "that it answers a retryable cap error and sends nothing). The answer is given only after the "
+     "device has finished: partial output without a final row is never returned, except that an answer "
+     "already over the size cap is cut and flagged truncated at once. A chunk the server failed to "
+     "store cannot be detected, so surviving rows may read as complete. Needs "
+     "GuaranteedState:Read and Execution:Execute, each scoped to this device, and a global "
+     "Inventory:Read, decided by the dispatch chokepoint (a dispatch denial token otherwise); "
+     "'readonly' and 'supervised' tokens and server read-only mode are refused. Behavioural "
+     "data: process paths can contain user names; treat output as personal data. A processes row "
+     "can carry an empty sha256 and path (protected, kernel, network, device or non-fixed images) or a "
+     "hash_unavailable:<cause> marker; an unprivileged Linux agent cannot read other users' images, "
+     "and Linux kernel threads have no executable link even for a privileged agent. Every answer has "
+     "'notes' (at most 16 of 256 bytes; notes_omitted counts the rest): device lines that are not data "
+     "rows (an error line, a battery not present, an OS placeholder). "
+     "'result_status' grades the plugin's answer (undeclared, ok, constrained, unavailable, "
+     "permission_denied, least to most severe): with empty rows, constrained, unavailable or "
+     "permission_denied means the read failed, not that nothing is there. No data row is count 0 for hw_drivers, battery, "
+     "thermal, smart and volumes (device_error if no line at all), device_error for the rest. Audit: "
+     "the 'requested' row (device.live.<kind>) is written before anything is sent and is FAIL "
+     "CLOSED while the audit store is on: if it cannot be stored nothing is sent. With audit off it "
+     "proceeds. A success row lost afterwards is flagged as audit_persisted false. A refusal for "
+     "argument shape, tier, permission, a cap or shutdown writes no such row. Output is bounded: 1 MiB "
+     "of device output and a per-kind row cap (the output schema's maxItems), with 'truncated' set "
+     "by either cut or by over 20000 non-data lines; truncated true with count 0 means no data row survived the cut and a "
+     "retry returns the same. Rows left after a cut are the start of what was read (already the newest "
+     "stored output when the store read left the oldest out), so they may not be a prefix of the full "
+     "answer. Errors: most carry a 'reason' (a cap, a permission or session withdrawn after the audit "
+     "row, an unreadable gate, a dispatch denial token, an offline or withheld device, a poll outcome, "
+     "or exception); audit_failed, not_configured, an argument or kind refusal, a tier, approval-gate "
+     "or read-only refusal and render_failed carry none. ONLY an error that carries retry_after_ms is "
+     "worth retrying (a device timeout, a store fault, a cap, an offline device (no_agents_reached), "
+     "or an unreadable gate or route read: gate_unreadable, "
+     "containment_unreadable, route_unreadable, os_gate_unreadable). A device that began to answer but "
+     "did not finish (incomplete) is retryable with a longer wait (25000 ms; 120000 ms for every kind "
+     "but uptime and disk). Never retry quarantined, plugin_not_found, "
+     "kill_switched_os, no_targets, device_failed, device_error (also a device that returned nothing usable), "
+     "a dispatch denial token or permission_revoked. shutting_down: the server is stopping, retry "
+     "later or elsewhere. Mirrors POST /api/v1/dex/devices/{id}/live.",
      R"j({"type":"object","properties":{)j"
      R"j("agent_id":{"type":"string","minLength":1,"maxLength":256,"description":"Exact agent/device id (never __all__)"},)j"
-     R"j("kind":{"type":"string","enum":["uptime","processes"],"description":"uptime: uptime display text and seconds. processes: running processes with pid, name, path and SHA-256 (hashes executables on the device)"})j"
+     R"j("kind":{"type":"string","enum":["uptime","processes","disk","hw_disks","hw_memory","hw_processors","hw_drivers","battery","thermal","smart","volumes"],"description":"uptime: uptime display text and seconds. processes: running processes with pid, name, path and SHA-256 (hashes executables on the device). disk: total and free bytes of the root volume. hw_disks, hw_memory, hw_processors, hw_drivers, battery, thermal, smart, volumes: hardware and power rows"})j"
      R"j(},"required":["agent_id","kind"],"additionalProperties":false})j",
      R"j({"type":"object","properties":{"agent_id":{"type":"string"},)j"
-     R"j("kind":{"type":"string","enum":["uptime","processes"]},)j"
+     R"j("kind":{"type":"string","enum":["uptime","processes","disk","hw_disks","hw_memory","hw_processors","hw_drivers","battery","thermal","smart","volumes"]},)j"
+     R"j("result_status":{"type":"string","enum":["undeclared","ok","constrained","unavailable","permission_denied"],"description":"The plugin's own typed status for its answer, the worst over the rows read, least to most severe in enum order. Not an outcome: constrained, unavailable or permission_denied with empty rows means the read failed or covered part, not an empty device."},)j"
      R"j("uptime_display":{"type":"string"},"uptime_seconds":{"type":"integer"},)j"
      R"j("processes":{"type":"array","maxItems":1000,"items":{"type":"object","properties":{)j"
      R"j("pid":{"type":"integer"},"name":{"type":"string"},"sha256":{"type":"string"},"path":{"type":"string"}},)j"
      R"j("required":["pid","name","sha256","path"]}},)j"
+     R"j("filesystems":{"type":"array","maxItems":16,"items":{"type":"object","properties":{)j"
+     R"j("path":{"type":"string"},"total_bytes":{"type":"integer"},"free_bytes":{"type":"integer"},"percent_used":{"type":"integer"}},)j"
+     R"j("required":["path","total_bytes","free_bytes","percent_used"]}},)j"
+     R"j("columns":{"type":"array","maxItems":8,"items":{"type":"string"}},)j"
+     R"j("rows":{"type":"array","maxItems":1000,"items":{"type":"array","maxItems":8,"items":{"type":"string"}}},)j"
+     R"j("raw_rows":{"type":"array","maxItems":1000,"items":{"type":"string"}},)j"
+     R"j("notes":{"type":"array","maxItems":16,"items":{"type":"string","maxLength":256}},"notes_omitted":{"type":"integer"},)j"
      R"j("count":{"type":"integer"},"truncated":{"type":"boolean"},)j"
-     R"j("audit_persisted":{"type":"boolean"}},"required":["agent_id","kind","count","truncated"]})j"},
+     R"j("audit_persisted":{"type":"boolean"}},"required":["agent_id","kind","result_status","count","truncated"],)j"
+     R"j("allOf":[{"if":{"properties":{"kind":{"enum":["hw_disks","hw_memory","hw_processors","thermal","volumes"]}},"required":["kind"]},)j"
+     R"j("then":{"properties":{"rows":{"maxItems":256},"raw_rows":{"maxItems":256}}}},)j"
+     R"j({"if":{"properties":{"kind":{"const":"smart"}},"required":["kind"]},)j"
+     R"j("then":{"properties":{"rows":{"maxItems":128},"raw_rows":{"maxItems":128}}}},)j"
+     R"j({"if":{"properties":{"kind":{"const":"battery"}},"required":["kind"]},)j"
+     R"j("then":{"properties":{"rows":{"maxItems":64},"raw_rows":{"maxItems":64}}}}]})j"},
 
     {"compare_app_perf_versions",
      "Before/after app performance for an upgrade (the /auto VERIFY evidence): did "
@@ -7153,7 +7159,7 @@ static const std::unordered_map<std::string, ToolAnnotation> kToolAnnotation = {
     // and NOT idempotent (each call is another device command and another stored result).
     // openWorldHint stays false like execute_instruction: the target is a managed device, not an
     // administrator-registered outside host.
-    {"get_device_live", {ToolEffect::Additive, false, "Probe one device's live uptime or processes"}},
+    {"get_device_live", {ToolEffect::Additive, false, "Probe one device's live state (uptime, processes, disk, hardware)"}},
     {"get_dex_app", {ToolEffect::ReadOnly, true, "Get DEX app blast radius"}},
     {"list_dex_apps", {ToolEffect::ReadOnly, true, "List DEX app stability"}},
     {"get_dex_catalogue", {ToolEffect::ReadOnly, true, "Get DEX signal catalogue"}},
@@ -22631,7 +22637,7 @@ McpServer::HandlerFn McpServer::build_handler(
             }
 
             // ── get_device_live (#2146, api-parity PR B): the MCP twin of POST
-            // /api/v1/dex/devices/{id}/live, one device's LIVE uptime or process list. ──────────
+            // /api/v1/dex/devices/{id}/live, one device's LIVE read of any of the eleven kinds of the kind table. ──────────
             //
             // Registry row: the Read pair GuaranteedState:Read (the route's first gate), so the
             // generic C8 gate classifies it; THIS branch enforces. It decides both scoped pairs
@@ -22676,8 +22682,8 @@ McpServer::HandlerFn McpServer::build_handler(
 
                 // The metric label `kind` is read ahead of every refusal, as the REST route labels
                 // it at entry: a refused call is still counted under the kind it asked for. The
-                // value is never trusted (`kind_label` collapses anything but the two served kinds
-                // to `unknown`) and it is validated again, strictly, below.
+                // value is never trusted (`kind_label` maps it to one of the 22 kind names or `unknown`
+                // and never returns the text itself) and it is validated again, strictly, below.
                 if (args.is_object()) {
                     if (const auto early = args.find("kind"); early != args.end() && early->is_string())
                         kind = early->get<std::string>();
@@ -22737,7 +22743,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 }
                 const auto kind_it = args.find("kind");
                 if (kind_it == args.end() || !kind_it->is_string()) {
-                    refuse_input("kind is required and must be a string (uptime or processes)");
+                    refuse_input("kind is required and must be a string (" + live::rest_kind_list(" or ") + ")");
                     return;
                 }
                 kind = kind_it->get<std::string>();
@@ -22784,11 +22790,11 @@ McpServer::HandlerFn McpServer::build_handler(
                     return;
                 }
                 // The kind is resolved through the REST kind table, so the two surfaces serve the
-                // same pair of kinds and the dashboard-only kinds are not reachable here.
+                // same kinds and the dashboard-only kinds are not reachable here.
                 const auto lk = live::resolve_rest_kind(kind);
                 if (!lk) {
                     outcome = live::LiveOutcome::kBadKind;
-                    res.set_content(a4_error(kInvalidParams, "kind must be uptime or processes", {}, -1, cid), // retry-hint-exempt: a permanent refusal of this input, not a store fault
+                    res.set_content(a4_error(kInvalidParams, "kind must be " + live::rest_kind_list(" or "), {}, -1, cid), // retry-hint-exempt: a permanent refusal of this input, not a store fault
                                     "application/json");
                     return;
                 }
@@ -23054,7 +23060,8 @@ McpServer::HandlerFn McpServer::build_handler(
                     outcome = polled.outcome;
                     switch (polled.outcome) {
                     case live::LiveOutcome::kOk: {
-                        const auto rendered = live::live_result_json(kind, polled.output, 1000);
+                        const auto rendered = live::live_result_json(kind, polled.output, lk->mcp_max_rows,
+                                                                     polled.result_status);
                         if (!rendered) { // retry-hint-exempt: unreachable, the kind was resolved to a rest_v1 kind above
                             outcome = live::LiveOutcome::kInternal;
                             const bool row_ok = domain_row("failure", "reason=render_failed");
@@ -23129,7 +23136,7 @@ McpServer::HandlerFn McpServer::build_handler(
                     case live::LiveOutcome::kStoreDegraded:
                         // Every read of the response store degraded: the device may well have
                         // answered, so this is retryable and is not the device's timeout. A
-                        // processes read may still be hashing, so its hint is the run budget.
+                        // slow kind may still be running, so its hint is the slow price.
                         res.set_content(
                             a4_error(kInternalError, "response store read degraded", "retry shortly",
                                      mcp::live_read_store_degraded_retry_ms(kind), cid, true,
@@ -23153,7 +23160,7 @@ McpServer::HandlerFn McpServer::build_handler(
                         // Output arrived and no terminal row followed (the partial output was
                         // discarded): retryable, but NOT as soon as a quick kind's timeout. The
                         // device was working, so its first run may still be hashing; the hint is the
-                        // poll's own wall deadline (the plugin's 120 s budget for processes), so a
+                        // poll's own wall deadline (the slow-kind price for a kind the table flags slow), so a
                         // retry does not land inside it.
                         res.set_content(
                             a4_error(kInternalError, std::string(polled.detail),

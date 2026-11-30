@@ -1317,7 +1317,8 @@ after Trivy:
   the reason grype runs, the image fails unless grype itself identified `erlang` (purl
   `pkg:generic/erlang@<version>`, not an OS package of that name) at exactly the OTP version the
   image's Dockerfile pins (`grype did not catalogue erlang`, or `erlang <version> (expected ...)`
-  for a version grype misread). Both images were checked to show `erlang 28.5.0.8` on 2026-11-20.
+  for a version grype misread, or any other catalogued copy of `erlang` at a different version).
+  Both images were checked to show `erlang 28.5.0.8` on 2026-11-20.
   The table is `GRYPE_REQUIRED_COMPONENTS` in the script; `tests/test_image_vuln_gate.py` fails when
   its versions differ from the OTP that `Dockerfile.gateway` and `Dockerfile.gateway.chisel` pin, so
   a builder bump updates the table in the same change (and runs the real gate, "grype" below).
@@ -1798,8 +1799,8 @@ shape, statement, expiry and approval rules; only the scope differs, because gry
 package rather than a path or a purl: `package_name` and `package_version` are both required
 (exactly as grype reports them, the NAME and INSTALLED columns of its table), `package_type` is
 optional, and none may hold whitespace or a glob character, so an entry never hides a
-vulnerability in every package or in every version of one. grype reads the package NAME as an
-anchored regular expression (checked with grype 0.121.3: `er+lang`, `erl[a]ng` and `erlang|zzz`
+vulnerability in every package or in every version of one. grype compares the package NAME by equality, and as an
+anchored regular expression when it holds regular-expression syntax (checked with grype 0.121.3: `er+lang`, `erl[a]ng` and `erlang|zzz`
 each suppressed package `erlang`), so a name may also hold no regular-expression character: no
 `+`, brackets, `|`, `\`, `^`, `$`, `*`, `?`, parentheses or braces (`.` is read literally). A
 package whose name needs one, such as `libstdc++`, cannot be accepted: its finding fails the gate
@@ -2703,12 +2704,12 @@ label still fails loud.
 cannot write `HKLM`) fails instead. The flag is honoured by `test_registry_win_internals.cpp` and, for the Spark
 Registry `[7877]` cases (the HKCR pair, the link case, the deny-ACE cases, the deep-name case, the log-capture cases and the
 root-key case), by `test_spark_mechanism.cpp` through its `skip_or_fail_registry` helper; a leg whose token cannot write
-`HKLM\SOFTWARE\Classes`, create a registry link or set a DACL therefore FAILS those cases rather than skipping them. The one exception is the Echo bam live case (#6898): a runner account can be refused
+`HKLM\SOFTWARE\Classes`, create a registry link or set a DACL therefore FAILS those cases rather than skipping them. There are three exceptions. The first is the Echo bam live case (#6898): a runner account can be refused
 (error 5) creating its scratch keys under `HKLM\SYSTEM\CurrentControlSet\Services\bam` (measured on one test host as an elevated non-SYSTEM
 user: a key directly under `bam` was allowed, `bam\State\UserSettings` was refused; LOCAL SYSTEM could write both on that host; the Windows CI leg's own account is not LOCAL SYSTEM and was refused at `bam\State\UserSettings` in CI run 43294719354, #7637), and then
 the case SKIPs even with the flag set. The exclusion is proven live only where the account may write (e.g. a LOCAL SYSTEM
 host), so while the Windows runner's account stays refused CI does not run it (#7637; the missing test of the skip
-decision is #7638). Any other failure of that case still fails the job, including a refusal to open `bam\State` for reading, which has not been measured (#7637). The job-level
+decision is #7638). Any other failure of that case still fails the job, including a refusal to open `bam\State` for reading, which has not been measured (#7637). The other two are deliberate bare SKIPs in the Spark Registry `[7877]` cases (`test_spark_mechanism.cpp`, header of the `[7877]` helpers): `skip_hkcr_case_under_local_system` (a LocalSystem token has no per-user class view) and `skip_unless_root_serial_host`, which skips cases N15 and N15m unless `YUZU_REGISTRY_ROOT_SERIAL=1` is set. No workflow sets that variable (it is a property of a host that runs one job at a time), so N15 and N15m never run in CI, and N14's exact-count half is gated by `root_serial_host()` (a query, not a skip: the rest of N14 runs in CI): the exact-count proof of the predefined-root guards is rig-only, and CI covers the guards through N15c (a bounded count) and `tests/test_registry_root_guard_lexical.py`. The job-level
 `YUZU_TEST_REGISTRY_SCOPE` (`<run id>-<attempt>-<build type>`) puts every scratch key under
 `YuzuTest-<scope>-`, so two test phases sharing a box through the 2-slot gate judge only their own keys. The script
 scans only the direct children named `YuzuTest-*` of `HKLM\SOFTWARE`, its `Wow6432Node`, `HKCU\Software` and (for the
@@ -3858,13 +3859,15 @@ triggers. A `priority:` on `gateway eunit` is a separate, later axis (Push 2b be
   half" table.
 - Per-entry times: `gh run view --repo DevNullLtd/Yuzu --job <id> --log`, then
   take the lines matching `[0-9]+/[0-9]+ .* - yuzu:` up to the first `Ok:` line
-  (that is the first invocation, 105 entries today; the second prints `N/8`).
+  (that is the first invocation, 105 entries when this was measured, before agent shard D
+  (#8852) and the Registry guard lexical gate (#7877 R2, suite `agent`) added two; the second
+  prints `N/8`).
   Do not filter by step name (some logs show `UNKNOWN STEP`). The time is the
   last column, except on SKIP lines, which end in `exit status 77`. The counts are
   the `Ok:`, `Fail:` and `Skipped:` lines: Ok 100, Fail 0, Skipped 5 for the first
   invocation and Ok 8 for the second.
 - Timeouts are not in the log: read `timeout:` in `tests/meson.build`. The ones
-  that matter: agent shard C 480 s (shards A and B 240 s), `blocked log sink
+  that matter: agent shard C 480 s (shards A, B and D 240 s), `blocked log sink
   SIGTERM harness` 300 s, echo 180 s (`echo unit tests`; `echo fold sizing` and `echo v10 migration` are 300 s), `gateway eunit` and `gateway ct` 600 s. (Shard
   C was 240 s until #7135, a deliberate, temporary raise: see the sizing comment in
   `tests/meson.build`, and #7177 for the split that brings C back down. Echo was 90 s
@@ -3873,7 +3876,7 @@ triggers. A `priority:` on `gateway eunit` is a separate, later axis (Push 2b be
   192 s and 72 s 80% thresholds for them in the decision rule are against those old
   values; the current marks are 384 s for shard C and 144 s for echo, so while the
   raise stands neither warns as early as it did. Shards A and B are unchanged at
-  240 s and a 192 s mark.)
+  240 s and a 192 s mark, and shard D (#8852) has the same 240 s and 192 s mark.)
 - Not usable: the step summaries are not exposed by the jobs API, the meson-logs
   artifact uploads only on failure, and the runner telemetry database does not
   carry these entries (the junit import runs once at job end and reads the last
@@ -3890,9 +3893,10 @@ applied to this step (now the non-pg half, timed as above): (a) the `Test (non-p
 more (about 40 s); (b) no entry of 5 s or more at np=2 takes more than 1.5x the
 mean of its two np=2 times (shorter entries have no stable ratio); (c) no entry
 reaches 80% of its own meson timeout (480 s for `gateway eunit` and `gateway ct`,
-240 s for the harness, 192 s for agent shards A and B, 192 s for shard C before #7135
+240 s for the harness, 192 s for agent shards A, B and D, 192 s for shard C before #7135
 and 384 s now, 72 s for echo before #7135 and 144 s now); and the entry
-count (105) and skip count (5) are unchanged. Revert at once on any of: a spark or
+count (105 when this rule was written; agent shard D, #8852, and the Registry guard lexical gate, #7877 R2, add two to the first invocation, so
+compare with a contemporaneous baseline, not the literal) and skip count (5) are unchanged. Revert at once on any of: a spark or
 guardian case failing (a `spin_until` that never resolves, an
 `ArmOutcomeKind`/`ReceiptStatus` mismatch), even if a manual re-run is green
 (`tests/known-flaky.json` is empty, so flake-retry retries nothing); the
@@ -5143,9 +5147,9 @@ one file is one PG-instance event, not a test bug.
 ## Agent unit-test shards (#5073)
 
 The agent suite's single `agent unit tests` entry (one serial Catch2 process,
-240 s budget) is three entries over the same `yuzu_agent_tests` binary:
-`agent unit tests shard A`, `shard B`, `shard C`, each `suite: ['agent',
-'agent-shard']`, one positional tag spec, a per-shard `timeout:` (A and B 240 s;
+240 s budget) is four entries over the same `yuzu_agent_tests` binary:
+`agent unit tests shard A`, `shard B`, `shard C`, `shard D`, each `suite: ['agent',
+'agent-shard']`, one positional tag spec, a per-shard `timeout:` (A, B and D 240 s;
 C 480 s, raised from the old single entry's 240 s by #7135 as a deliberate,
 temporary exception to the 50% budget rule in `docs/testing/unit-test-conventions.md`,
 to come back down with the split tracked as #7177). #7135 measured shard C at
@@ -5159,13 +5163,22 @@ also take
 `--allow-running-no-tests`. That flag is what stops the zero-match shard C from
 failing when `meson test --suite agent --test-args '[tag]'` appends a second
 positional spec. It does not make that a targeted run: Catch2 binds the extra
-spec to the LAST comma-separated OR term only, so it is exact only for shard C,
-it widens shards A and B, and a mistyped tag is no longer loud. Run the binary
+spec to the LAST comma-separated OR term only, so it is exact only for the
+comma-free shards C and D, it widens shards A and B, and a mistyped tag is no longer loud. Run the binary
 directly for a targeted run (`build-*/tests/yuzu_agent_tests '[tag]'`, see
 `docs/build-guide.md` "Direct binary invocation"). Repro (2026-10-01, Linux
 `build-linux/tests/yuzu_agent_tests`, `<shard spec> '[nonexistent_zzz]'
 --list-tests --allow-running-no-tests`): shard A lists 319 cases, B 437, C 0 (B's count changed in
-the 2026-10-04 re-balance; A's did not).
+the 2026-10-04 re-balance; A's did not; D did not exist yet).
+Shard D (#8852) is the dedicated `[7877]` shard: the Spark Registry verification cases
+(#7877 items 31 to 33: rename-plus-recreate, the undecided-check strike gate and the
+walk-level cases), 84 of them at the last rig run (91 once the File cases merged from dev joined, not yet measured), mostly Windows-only but compiled on every
+platform, so D is non-empty on Linux and macOS and the checker's `matched ZERO cases` guard
+holds there. They took about 105 s of case time on the Windows rig, 44% of D's 240 s, against 189 s
+for shard A with them in (140 s standalone before R2's cases; 80% of A's limit, past
+`flake-retry.py`'s 192 s mark in one of five standalone samples). With `[7877]` out, A is
+about 98 s over 987 cases. All figures are one rig, standalone or 3-wide, author-reported, not a CI
+run; the CI figure is the #8852 acceptance criterion and is not yet measured.
 Every CI leg selects the shards by `--suite agent` (ci.yml Linux step and Windows step,
 nightly.yml windows-asan) or runs `meson test` unfiltered (macOS, nightly and
 sanitizer legs); none selects the old entry name. `agent tsan-heavy checkpoints`
@@ -5175,7 +5188,9 @@ walks the host's real Program Files three times (`scan`, `native` and `sweep`, 4
 
 Partition rule and measured balance live in the comment above the entries in
 `tests/meson.build`: a case runs in the lowest-numbered shard holding any of its
-tags, shard C is the AND-NOT complement so new tests land there, and every
+tags (except shard D, which is carved first: every other shard carries `~[7877]`, so
+a `[7877]` case runs in D whatever other tags it has), shard C is the AND-NOT
+complement so new tests land there, and every
 inclusion term ends `~[.]~[tsan-heavy]~[flaky-4086]` because an inclusion term
 does not drop hidden cases by itself. `'agent shard partition invariant'`
 (`suite: ['agent', 'agent-checks']`, defined outside `if build_server`) runs

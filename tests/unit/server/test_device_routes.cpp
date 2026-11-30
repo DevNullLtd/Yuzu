@@ -816,14 +816,16 @@ TEST_CASE("device live: physical-hardware generic-table kinds dispatch + render"
         CHECK(r->body.find("<td>0</td><td>Model\\</td><td>931</td><td>SSD</td><td>NVMe</td>") !=
               std::string::npos);
     }
-    SECTION("volumes (another plugin) keeps the raw split: a mount point ending in a backslash "
-            "does not swallow the separator (#7040 carve-out)") {
+    SECTION("volumes splits on an unescaped pipe: the disk_actions writer escapes a pipe and folds a "
+            "backslash, so a Windows mount point arrives as `C:/` and a pipe stays in its cell") {
         LiveHarness h;
-        h.fake_rows = {{"a-1", 1, "volume|C:\\|C:\\|NTFS|100|-", ""}};
+        h.fake_rows = {{"a-1", 1, "volume|C:/|C:/|NTFS|100|-\nvolume|Back\\|up|/mnt/a|disk1|apfs|5|-", ""}};
         auto r = h.sink.Get("/fragments/device/live/result?command_id=disk_actions-test"
                             "&agent_id=a-1&kind=volumes&n=1");
         REQUIRE(r);
-        CHECK(r->body.find("<td>C:\\</td><td>C:\\</td><td>NTFS</td><td>100</td>") !=
+        CHECK(r->body.find("<td>C:/</td><td>C:/</td><td>NTFS</td><td>100</td>") !=
+              std::string::npos);
+        CHECK(r->body.find("<td>Back|up</td><td>/mnt/a</td><td>disk1</td><td>apfs</td><td>5</td>") !=
               std::string::npos);
     }
     SECTION("thermal dispatches power_health/thermal, audited, polls power_health-<id>") {
@@ -1264,8 +1266,10 @@ TEST_CASE("device live result: every kind renders byte-identically (golden hashe
          "thermal|ok|zone0|45.5\nthermal|no_zones\n", "", "", 12547511890097125445ULL},
         {"smart", "smart", "disk_actions",
          "smart|/dev/sda|Model X|sata|ssd|PASSED|3|97|ok\n", "", "", 8890680075107580598ULL},
+        // The volume row is written as disk_actions writes it (safe_output_field folds a backslash to
+        // `/`); the hash was re-pinned when the kind started splitting on an unescaped pipe.
         {"volumes", "volumes", "disk_actions",
-         "volume|C:|C:\\|\\\\?\\Vol|NTFS|1000000|\n", "", "", 15657576891079029550ULL},
+         "volume|C:|C:/|//?/Vol|NTFS|1000000|\n", "", "", 7305030705989273850ULL},
         {"adapters", "adapters", "network_config",
          "adapter|eth0|aa:bb:cc:dd:ee:ff|1000|up\n", "", "", 4018180594806629998ULL},
         {"wifi", "wifi", "wifi", "connected|Home<Net>|80|WPA2|aa:bb|6\n", "", "", 11256949046592304492ULL},

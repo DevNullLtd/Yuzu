@@ -3354,8 +3354,10 @@ public:
         // the fleet sum is not implementable server-side (it needs per-agent deltas and
         // a server-owned counter, #2083) — so their alert templates ship COMMENTED OUT
         // until rung 2 (see the spark preamble in docs/prometheus/yuzu-alerts.yml). The
-        // exception is yuzu_fleet_spark_failed: a STATE gauge recomputed and cleared
-        // every sweep, live-actionable at rung 1 — its `> 0 for: 30m` rule ships ACTIVE.
+        // exceptions are STATE gauges recomputed and cleared every sweep, live-actionable
+        // at rung 1, whose rules ship ACTIVE: yuzu_fleet_spark_failed (`> 0 for: 30m`), and
+        // yuzu_fleet_spark_mechanisms read against yuzu_fleet_spark_reporting (#2084, the
+        // Windows File and Registry mechanism alerts).
         metrics_.describe("yuzu_fleet_spark_reporting",
                           "Agents (per `os`) whose latest heartbeat reported the SparkEngine "
                           "running (spark_running=1) - the denominator for all spark telemetry",
@@ -3370,10 +3372,12 @@ public:
                           "`disabled` on purpose: this is a fault, not a choice - ALERT on it. "
                           "Absent = no agent of that os reported a failure this cycle", "gauge");
         metrics_.describe("yuzu_fleet_spark_mechanisms",
-                          "Agents (per {`os`,`mechanism`}) whose spark capability includes that "
-                          "event-driven mechanism (file / registry / service). An OS with agents "
-                          "reporting but no {mechanism} series does not support it (e.g. no file "
-                          "on linux)", "gauge");
+                          "Agents (per {`os`,`mechanism`}) whose heartbeat lists that event-driven "
+                          "mechanism (file / registry / service) as registered and not inert. No "
+                          "series while the OS has agents in yuzu_fleet_spark_reporting means none "
+                          "of them lists it: unsupported on that OS or build (e.g. no file on "
+                          "linux), failed to register, failed at start, or (File worker / Registry "
+                          "sweeper) degraded at runtime", "gauge");
         metrics_.describe("yuzu_fleet_spark_armed_faulted",
                           "Fleet sum (per `os`) of armed spark watches a mechanism reported deaf "
                           "(a live gauge, not cumulative). > 0 means detection is silently down "
