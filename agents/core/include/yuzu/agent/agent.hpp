@@ -115,7 +115,7 @@ struct Config {
     // not enabled in production. 0 switches off the periodic check only; the parent-directory
     // watch (#7877 F2) has no setting, opens each watched directory's parent at any interval
     // including 0 (Security-log audit cost unmeasured), and only --spark-disable removes it;
-    // where the parent watch is not armed (more causes than a non-NTFS volume or a parent the
+    // where the parent watch is not armed (more causes than a network share or a parent the
     // agent may not list) nothing but the periodic check (which needs a directory file id) applies, and a shelter
     // has only a 300 s re-confirmation. The setting is per agent and covers every File watch on it. Each
     // check re-opens every idle watched directory by path, and on a directory with an auditing
