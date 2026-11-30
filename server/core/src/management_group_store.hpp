@@ -148,7 +148,10 @@ public:
     // ── Membership ───────────────────────────────────────────────────────
     std::expected<void, std::string> add_member(const std::string& group_id,
                                                 const std::string& agent_id);
-    std::expected<void, std::string> remove_member(const std::string& group_id,
+    /// Idempotent: an absent member is a success. The value is true when a static member row was
+    /// removed and false when none matched (an absent member or group, or a dynamic member, which
+    /// this call never removes).
+    std::expected<bool, std::string> remove_member(const std::string& group_id,
                                                    const std::string& agent_id);
     /// Decommission erasure (#6352, `AgentDecommissionStores::management_group_memberships`):
     /// removes the agent from EVERY group in one statement, whatever the `source` (static or

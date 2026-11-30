@@ -1251,6 +1251,22 @@ TEST_CASE("management-group mutations: a caller without ManagementGroup:Write ge
         CHECK(h.mgmt_bundle->get_group_roles(gid).size() == 1);
     }
 
+    SECTION("unassign role: a body that is not an object of strings is 400 before the permission "
+            "check, with no row") {
+        // The shape check runs after the session is resolved and before the permission check, as
+        // the POST body check does: pinned here so the order cannot drift unnoticed.
+        for (const char* body :
+             {R"([])", R"({"principal_id":1,"role_name":"Viewer"})"}) {
+            INFO(body);
+            auto res = h.sink.dispatch("DELETE", "/api/v1/management-groups/" + gid + "/roles",
+                                       body, "application/json");
+            REQUIRE(res);
+            CHECK(res->status == 400);
+            CHECK(h.audits.empty());
+        }
+        CHECK(h.mgmt_bundle->get_group_roles(gid).size() == 1);
+    }
+
     SECTION("add member: an agent id with a control byte") {
         auto res = h.sink.Post("/api/v1/management-groups/" + gid + "/members",
                                R"({"agent_id":"a\u0000b"})");

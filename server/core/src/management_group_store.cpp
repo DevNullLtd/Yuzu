@@ -525,7 +525,7 @@ std::expected<void, std::string> ManagementGroupStore::add_member(const std::str
     return {};
 }
 
-std::expected<void, std::string> ManagementGroupStore::remove_member(const std::string& group_id,
+std::expected<bool, std::string> ManagementGroupStore::remove_member(const std::string& group_id,
                                                                      const std::string& agent_id) {
     if (!open_)
         return std::unexpected("database not open");
@@ -539,7 +539,9 @@ std::expected<void, std::string> ManagementGroupStore::remove_member(const std::
         std::vector<std::string>{group_id, agent_id});
     if (r.status() != PGRES_COMMAND_OK)
         return std::unexpected(std::string("remove_member failed: ") + PQerrorMessage(lease.get()));
-    return {};
+    // true only when a static member row was deleted: an absent member, an absent group and a
+    // dynamic member (never removed by this call) all match nothing and answer false.
+    return std::string_view(PQcmdTuples(r.get())) != "0";
 }
 
 bool ManagementGroupStore::delete_agent(std::string_view agent_id,

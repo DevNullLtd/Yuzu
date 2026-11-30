@@ -332,7 +332,13 @@ TEST_CASE("ManagementGroupStore: static membership", "[pg][management_group][mem
     REQUIRE(groups->size() == 1);
     CHECK((*groups)[0] == *group_id);
 
-    store.remove_member(*group_id, "agent-001");
+    // An absent member is a success that removed nothing; the held one is then removed.
+    auto absent = store.remove_member(*group_id, "agent-absent");
+    REQUIRE(absent.has_value());
+    CHECK_FALSE(*absent);
+    auto removed = store.remove_member(*group_id, "agent-001");
+    REQUIRE(removed.has_value());
+    CHECK(*removed);
     auto members2 = store.get_members(*group_id);
     CHECK(members2.size() == 1);
 }

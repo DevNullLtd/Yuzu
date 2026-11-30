@@ -4173,8 +4173,8 @@ static const ToolDef kTools[] = {
      "running on the server, it returns a retryable internal error and creates no campaign: call "
      "again after about 5 seconds. If a grant in the population could never be attested (an "
      "empty, over-long or NUL-bearing principal_type, principal_id or role_name, or an over-long "
-     "scope_group_id) it returns invalid-params naming the first such grant and how many there "
-     "are, creates no campaign and is not retryable: find that grant in export_access_review and "
+     "scope_group_id) it returns invalid-params naming the first such grant and, when there are "
+     "several, how many in all, creates no campaign and is not retryable: find that grant in export_access_review and "
      "correct it (a group role is removed over REST only). This records "
      "evidence and does not itself change any access grant — destructiveHint:false. "
      "Requires AccessReview:Attest.",
