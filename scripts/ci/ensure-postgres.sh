@@ -201,6 +201,8 @@ if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
   if command -v flock >/dev/null 2>&1; then
     # Lock name embeds the (possibly per-agent) container name, so agents
     # managing their own containers never serialize on each other (#2094).
+    # Big Tam's host maintenance timer (outside this repo) reads this same
+    # path to skip a container a job is managing: renaming it ends that skip.
     exec 9>"/tmp/${CONTAINER}.lock"
     if ! flock -w 120 9; then
       echo "::error::ensure-postgres: timed out waiting for /tmp/${CONTAINER}.lock — another runner may be stuck managing ${CONTAINER}" >&2
@@ -208,7 +210,7 @@ if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
     fi
     LOCK_HELD=1
   else
-    echo "::warning::ensure-postgres: flock not available; shared docker container lifecycle is not serialized" >&2
+    echo "::warning::ensure-postgres: flock not available; shared docker container lifecycle is not serialized, and the per-job restart is skipped" >&2
   fi
   # Digest-drift guard: the container is persistent (--restart
   # unless-stopped), so a PG_IMAGE pin bump would otherwise never reach
@@ -239,15 +241,35 @@ if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
   # the sweep then exits 1 at the end and its next run sweeps again. The
   # restart runs only while we hold the per-container lock, which also makes
   # the timer skip this container. A failed restart only warns; the start/run
-  # block below brings the container up either way.
-  # YUZU_CI_PG_RESTART_PER_JOB=0 (runner or job env) turns this off.
-  if [[ -n "$AGENT_IDX" && "$LOCK_HELD" == "1" && "${YUZU_CI_PG_RESTART_PER_JOB:-1}" != "0" \
+  # block below brings the container up either way. The docker CLI waits
+  # without a limit even with -t 30 (that only bounds SIGTERM -> SIGKILL inside
+  # the daemon), so the call runs under `timeout 90`, and with fd 9 closed so a
+  # docker child that outlives this script cannot keep holding the lock.
+  # Knob: the repository variable YUZU_CI_PG_RESTART_PER_JOB, which the
+  # workflows pass in as YUZU_CI_PG_RESTART_PER_JOB_VAR (a separate name, so an
+  # unset repository variable, which arrives as "", cannot mask the runner-env
+  # value), else YUZU_CI_PG_RESTART_PER_JOB in the runner environment. "0"
+  # turns the restart off; unset, empty or "1" leaves it on; any other value
+  # warns and leaves it on.
+  RESTART_KNOB="${YUZU_CI_PG_RESTART_PER_JOB_VAR:-${YUZU_CI_PG_RESTART_PER_JOB:-}}"
+  if [[ -n "$RESTART_KNOB" && "$RESTART_KNOB" != "0" && "$RESTART_KNOB" != "1" ]]; then
+    echo "::warning::ensure-postgres: YUZU_CI_PG_RESTART_PER_JOB='${RESTART_KNOB//[^A-Za-z0-9_]/?}' is not '0' or '1'; only the exact value 0 turns the per-job restart off, so it stays on" >&2
+  fi
+  if [[ -n "$AGENT_IDX" && "$LOCK_HELD" == "1" && "$RESTART_KNOB" != "0" \
         && "$(docker inspect -f '{{.State.Running}}' "$CONTAINER" 2>/dev/null || true)" == "true" ]]; then
     UP_SINCE="$(docker inspect -f '{{.State.StartedAt}}' "$CONTAINER" 2>/dev/null || true)"
-    if docker restart -t 30 "$CONTAINER" >/dev/null 2>&1; then
-      echo "ensure-postgres: restarted ${CONTAINER} (up since ${UP_SINCE:-unknown}) to reset DROP DATABASE aging" >&2
+    # Connections still open here were left by an earlier job (a cancelled
+    # job's orphan, for instance); the restart ends them, so log the count.
+    CLIENTS="$(timeout 10 docker exec "$CONTAINER" psql -U yuzu -d yuzu_test -Atc \
+      "SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'client backend' AND pid <> pg_backend_pid()" \
+      9>&- 2>/dev/null || true)"
+    if RESTART_ERR="$(timeout 90 docker restart -t 30 "$CONTAINER" 9>&- 2>&1 >/dev/null)"; then
+      echo "ensure-postgres: restarted ${CONTAINER} (up since ${UP_SINCE:-unknown}, ${CLIENTS:-unknown} leftover client connection(s)) to reset DROP DATABASE aging" >&2
     else
-      echo "::warning::ensure-postgres: restart of ${CONTAINER} (up since ${UP_SINCE:-unknown}) failed; continuing without it, so DROP DATABASE may be slow. The start step below brings the container up if it is down." >&2
+      RESTART_RC=$?
+      RESTART_ERR="$(printf '%s\n' "$RESTART_ERR" | tail -n 1)"
+      if [[ "$RESTART_RC" == "124" ]]; then RESTART_ERR="timed out after 90 s"; fi
+      echo "::warning::ensure-postgres: restart of ${CONTAINER} (up since ${UP_SINCE:-unknown}) failed (${RESTART_ERR:-exit ${RESTART_RC}}); continuing without it, so DROP DATABASE may be slow. The start step below brings the container up if it is down." >&2
     fi
   fi
   if [[ "$(docker inspect -f '{{.State.Running}}' "$CONTAINER" 2>/dev/null || true)" != "true" ]]; then
@@ -275,6 +297,9 @@ if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
     sleep 2
   done
   echo "::error::ensure-postgres: ${CONTAINER} container did not become ready in 120s — failing the job (SOFT_EXIT=1 since #1320 PR 1)" >&2
+  # The container's own log usually names the cause (a full disk, a failed
+  # recovery); show its tail so the job log does not need a box login.
+  timeout 10 docker logs --tail 20 "$CONTAINER" >&2 2>&1 9>&- || true
   exit "$SOFT_EXIT"
 fi
 

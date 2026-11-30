@@ -243,6 +243,13 @@ jobs:
       # step as ci.yml's linux job. Required since #1320 PR 1 (SOFT_EXIT=1):
       # a missing Postgres fails the job here, before the test step.
       - name: Ensure Postgres (server tests)
+        # The script bounds its per-job container restart itself; this bounds
+        # the rest (docker inspect/start/run and the image pull have no limit).
+        timeout-minutes: 10
+        env:
+          # Kill switch for the per-job restart: repository variable
+          # YUZU_CI_PG_RESTART_PER_JOB=0 (docs/ci-architecture.md).
+          YUZU_CI_PG_RESTART_PER_JOB_VAR: ${{ vars.YUZU_CI_PG_RESTART_PER_JOB }}
         run: bash scripts/ci/ensure-postgres.sh
 
       - name: Test
@@ -429,6 +436,13 @@ jobs:
       # Postgres for server tests (ADR-0006 decision 8, #1318) — same
       # idempotent docker-container step as ci.yml's linux job.
       - name: Ensure Postgres (server tests)
+        # The script bounds its per-job container restart itself; this bounds
+        # the rest (docker inspect/start/run and the image pull have no limit).
+        timeout-minutes: 10
+        env:
+          # Kill switch for the per-job restart: repository variable
+          # YUZU_CI_PG_RESTART_PER_JOB=0 (docs/ci-architecture.md).
+          YUZU_CI_PG_RESTART_PER_JOB_VAR: ${{ vars.YUZU_CI_PG_RESTART_PER_JOB }}
         run: bash scripts/ci/ensure-postgres.sh
 
       - name: Test
@@ -894,6 +908,13 @@ jobs:
       # Postgres for server tests (ADR-0006 decision 8, #1318) — same
       # idempotent docker-container step as ci.yml's linux job.
       - name: Ensure Postgres (server tests)
+        # The script bounds its per-job container restart itself; this bounds
+        # the rest (docker inspect/start/run and the image pull have no limit).
+        timeout-minutes: 10
+        env:
+          # Kill switch for the per-job restart: repository variable
+          # YUZU_CI_PG_RESTART_PER_JOB=0 (docs/ci-architecture.md).
+          YUZU_CI_PG_RESTART_PER_JOB_VAR: ${{ vars.YUZU_CI_PG_RESTART_PER_JOB }}
         run: bash scripts/ci/ensure-postgres.sh
 
       - name: Test
