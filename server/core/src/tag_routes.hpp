@@ -9,10 +9,8 @@
 /// (`require_permission`/`require_auth`/`require_scoped_permission` ->
 /// `deps.perm_fn`/`deps.auth_fn`/`deps.scoped_perm_fn`), the member access
 /// (`tag_store_.` -> `deps.store->`), the audit call (`audit_log(...)` ->
-/// `deps.audit_fn(...)`), and the two `ServerImpl`-member side-effect calls
-/// (`ensure_service_management_group(...)` ->
-/// `deps.ensure_service_management_group_fn(...)`,
-/// `push_asset_tags_to_agent(...)` -> `deps.push_asset_tags_to_agent_fn(...)`).
+/// `deps.audit_fn(...)`), and the one `ServerImpl`-member side-effect call
+/// (`push_asset_tags_to_agent(...)` -> `deps.push_asset_tags_to_agent_fn(...)`).
 ///
 /// NEW DEPS FIELD — `deny_service_scoped_tag_mutation_fn`. Wraps
 /// `AuthRoutes::deny_service_scoped_service_tag_mutation` (#3289) — a

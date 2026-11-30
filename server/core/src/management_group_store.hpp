@@ -166,9 +166,9 @@ public:
     ///
     /// POINT-IN-TIME, not a tombstone. `true` means a DELETE committed, not that no membership
     /// exists afterwards: `add_member` and `refresh_dynamic_membership` are `INSERT ... ON CONFLICT
-    /// DO NOTHING` with no agent-existence check, so an operator add, or a dynamic or `Service:` group
-    /// created later (the tags decommission leaves in place feed `ensure_service_management_group`),
-    /// can insert the id again after this statement has committed, with no race needed.
+    /// DO NOTHING` with no agent-existence check, so an operator add (or a later refresh of a dynamic
+    /// group, which no production code calls today) can insert the id again after this statement has
+    /// committed, with no race needed.
     ///
     /// The statement is `DELETE ... WHERE agent_id = $1 RETURNING group_id` (no `source` filter). When
     /// `removed_group_ids` is non-null it is cleared and, when the copy succeeds, filled, on success only, with the ids of the
