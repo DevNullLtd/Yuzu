@@ -767,10 +767,11 @@ function execStartLiveUpdates(drawerEl, execId) {
     try { execApplyProgress(drawerEl, execId, JSON.parse(ev.data)); } catch (err) {}
   });
   es.addEventListener('execution-completed', function() {
-    /* Final refresh so the terminal state's responses + KPI duration
-       percentiles render correctly, then stop the EventSource. */
-    execScheduleDrawerRefresh(drawerEl, execId);
+    /* Stop the EventSource, then schedule the final refresh so the terminal
+       state's responses + KPI duration percentiles render. This order
+       matters: execStopLiveUpdates clears any pending refresh timer (#3844). */
     execStopLiveUpdates(execId);
+    execScheduleDrawerRefresh(drawerEl, execId);
   });
   es.addEventListener('heartbeat', function() {});
   es.onerror = function() {

@@ -1242,6 +1242,14 @@ server log when its change commits, failed audit writes are retried and logged, 
 leaves only those rows. Accepted by fjarvis (maintainer; not the change's author) on 2026-11-27 on pull
 request #8914. Follow-up: #8916.
 
+Limit of that mitigation, noted 2026-11-30 (#3844), after the acceptance above: the entry
+describes a crash or kill. If instead only the database's commit acknowledgement is lost, the
+sweep's change is stored, no `execution.deadline_sweep` audit row is written for it and the
+changed-run line is not logged. The server log has a `sweep not confirmed` warning naming the
+execution, and the per-device `execution_target` rows keep the outcome and the time. A related
+gap affects an operator cancel and the stuck-execution reaper (`docs/user-manual/audit-log.md`).
+The 2026-11-27 acceptance does not mention this case, and no acceptance of it is recorded.
+
 ---
 
 ## 3.7 Workstream G — Customer Assurance Package (Enterprise Sales Enablement)

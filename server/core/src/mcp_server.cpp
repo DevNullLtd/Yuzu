@@ -532,10 +532,16 @@ ExecMutationMcpError exec_mutation_mcp_error(ExecutionMutation what,
     case S::kAlreadyFinished:
         return {kInvalidParams, "execution already finished (nothing was changed)", {}, -1};
     case S::kStoreFailed:
+        // Not confirmed: the write is stored if only the COMMIT acknowledgement was lost.
         return {kInternalError,
                 cancel ? "cancel failed; execution store degraded"
-                       : "rerun record could not be created; execution store degraded",
-                "retry once the server reports ready", mcp::kMcpStoreFaultRetryMs};
+                       : "rerun record could not be confirmed; execution store degraded",
+                cancel ? "once the server reports ready, call get_execution_status before "
+                         "retrying: the cancel may have been stored"
+                       : "once the server reports ready, call get_execution_children on the "
+                         "original before retrying: a record may have been stored, and another "
+                         "call creates a second one",
+                mcp::kMcpStoreFaultRetryMs};
     case S::kEffectThrew:
         // The effect threw: whether it landed is unknown, so no retry hint on the wire and none
         // in the prose (a blind retry could repeat a write that already happened).
@@ -544,8 +550,10 @@ ExecMutationMcpError exec_mutation_mcp_error(ExecutionMutation what,
                          "cancelled"
                        : "rerun failed unexpectedly; a rerun record may or may not have been "
                          "created",
-                "read the execution to see its current state before issuing another call", -1,
-                /*envelope=*/true};
+                cancel ? "read the execution to see its current state before issuing another call"
+                       : "call get_execution_children on the original to see whether a record was "
+                         "created before issuing another call",
+                -1, /*envelope=*/true};
     case S::kDone:
         break;
     }

@@ -185,7 +185,9 @@ struct ResponseDeadlineSweepOutcome {
     int64_t unknown_targets{0};
     std::vector<Run> runs; ///< runs this pass changed, in the order swept
     std::vector<std::string> execution_ids; ///< the ids of `runs`
-    int64_t failed_runs{0};                 ///< runs whose transaction failed and rolled back
+    /// Runs whose transaction was reported failed: rolled back, or stored with only the
+    /// commit acknowledgement lost (#3844).
+    int64_t failed_runs{0};
     bool held{false}; ///< expiry held back after missed passes, a restart or a clock change
     bool skipped{false};       ///< another replica held the sweep lock
     bool clock_anomaly{false}; ///< declined on an implausible database clock reading

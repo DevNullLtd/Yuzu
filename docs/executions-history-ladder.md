@@ -667,8 +667,8 @@ than letting them go silent.
     result is never replaced. After a finish it is not sent: a non-terminal
     publish would recreate a collected bus channel that nothing collects. A
     subscriber learns of the finish from the finish event and should read the
-    run (the dashboard's Instructions drawer cancels its own final re-read
-    today, an open defect).
+    run, as the dashboard's Instructions drawer does 500 ms after
+    `execution-completed`.
   Nothing else is re-sent (progress and `running` updates): this publish is
   late and a subscriber applies what arrives last. The stored counts and the
   device result are read just before the publish, so a recount that commits and
@@ -774,7 +774,7 @@ This closes the case a principal holding global `Execution:Execute` but only sco
 - **Repair and overdue finish.** A recorded run with `agents_targeted = 0`, no send outstanding, contacted targets and none open takes the count from its targets. A running run past its deadline with no contacted target open, still unfinished by the ordinary rules, is force-finished `completed` (`overdue_clause`): one window past the deadline if no send is outstanding and its saved list has a contacted target; otherwise only 24 h after dispatch and only if it reached somebody (`agents_targeted > 0` or an agent status row). A run that reached nobody is left to the stuck-execution reaper.
 - A run with a pending outbox row is skipped. The sweep writes no `agent_exec_status` row and releases no concurrency claim. A late answer is stored on the agent row and counted as `late`; the run's result does not change.
 - **A re-drive whose list was not saved.** The outbox delivery loop stores `targets_incomplete` (`mark_targets_incomplete`) before it marks such an occurrence sent; while that write fails the occurrence stays `pending`. It covers an attempt that could neither announce itself nor save its list, provided that write succeeds on the same attempt. **Known limit:** the failure is not remembered across re-drives. If the announcement, the list save and this write all fail on one attempt (or the process stops after a failed announcement, before the attempt's outcome is handled) and a later attempt saves cleanly, the run can read `succeeded` without devices that only the failed attempt reached (#8918).
-- Each changed run gets one `execution.deadline_sweep` audit row after the pass returns. The rows are queued in memory (`sweep_audit_queue.hpp`): a failed write stops that check's writing and the rows are retried on later checks; after a failed write every waiting row is logged once; past 1,000 the oldest are dropped, counted and logged; rows still queued at shutdown are logged; a crash loses the queued rows. The sweep logs each run it changes as soon as the change commits (`execution_id`, counts, finish), so a lost audit row normally still has that line; a crash between the commit and the log write loses both.
+- Each changed run gets one `execution.deadline_sweep` audit row after the pass returns. The rows are queued in memory (`sweep_audit_queue.hpp`): a failed write stops that check's writing and the rows are retried on later checks; after a failed write every waiting row is logged once; past 1,000 the oldest are dropped, counted and logged; rows still queued at shutdown are logged; a crash loses the queued rows. The sweep logs each run it changes as soon as the change commits (`execution_id`, counts, finish), so a lost audit row normally still has that line; a crash between the commit and the log write loses both. If only the commit acknowledgement is lost, neither is written for that change: the log has the `sweep not confirmed` warning naming the execution (#3844).
 
 Clock guard, outage hold and caps: [clock-guarded-retention.md](clock-guarded-retention.md).
 

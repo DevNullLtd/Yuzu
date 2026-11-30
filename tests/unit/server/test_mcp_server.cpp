@@ -54023,6 +54023,39 @@ TEST_CASE("MCP cancel_execution / record_execution_rerun: each publishes its leg
     }
 }
 
+TEST_CASE("MCP cancel_execution / record_execution_rerun: an unconfirmed or thrown write sends the "
+          "caller to check before another call (#3844)",
+          "[mcp][execution][2146]") {
+    using Tracker = yuzu::server::ExecutionTracker;
+    for (const std::string tool : {"cancel_execution", "record_execution_rerun"}) {
+        for (const bool threw : {false, true}) {
+            INFO(tool << " threw=" << threw);
+            McpExecFake fs;
+            fs.exec = mcp_exec("alice", 1);
+            if (threw) {
+                fs.effect_throws = 1;
+            } else {
+                fs.cancel_outcome = Tracker::MarkCancelledOutcome::kFailed;
+                fs.rerun_result = std::unexpected(Tracker::RerunError::kWriteFailed);
+            }
+            McpTestServer ts;
+            ts.execution_mutation_ports_for_test = fs.ports();
+            ts.start("operator");
+            auto res = exec_tool_call(ts, tool, R"({"execution_id":"exec-1"})");
+            REQUIRE(res);
+            const auto data = nlohmann::json::parse(res->body)["error"]["data"];
+            const auto advice = data["remediation"].get<std::string>();
+            // A rerun never changes the original, so only its children show a stored record.
+            const bool rerun = tool == "record_execution_rerun";
+            CHECK((advice.find("get_execution_children") != std::string::npos) == rerun);
+            if (!rerun) {
+                CHECK(advice.find(threw ? "read the execution" : "get_execution_status") !=
+                      std::string::npos);
+            }
+        }
+    }
+}
+
 TEST_CASE("MCP cancel_execution: at the SUPERVISED tier it needs no approval ticket (tracker-only, "
           "owner ruling 2026-10-30); record_execution_rerun still does",
           "[mcp][execution][mutation][approval][2146]") {
@@ -54426,13 +54459,17 @@ TEST_CASE("MCP cancel_execution / record_execution_rerun: a throwing effect is -
                                   !body["error"]["data"]["retry_after_ms"].is_null();
             CHECK_FALSE(has_hint);
             // The A4 data object is sent (not a bare error_response): `retry_after_ms` is present
-            // and null, and the remediation tells the agent to read the execution first.
+            // and null, and the remediation says what to check first: the execution for a
+            // cancel, the original's children for a rerun, which never changes it (#3844).
             REQUIRE(body["error"].contains("data"));
             REQUIRE(body["error"]["data"].contains("retry_after_ms"));
             CHECK(body["error"]["data"]["retry_after_ms"].is_null());
             REQUIRE(body["error"]["data"]["remediation"].is_string());
             const auto remediation = body["error"]["data"]["remediation"].get<std::string>();
-            CHECK(remediation.find("read the execution") != std::string::npos);
+            const std::string check_first = std::string(tool) == "cancel_execution"
+                                                ? "read the execution"
+                                                : "get_execution_children";
+            CHECK(remediation.find(check_first) != std::string::npos);
             CHECK(remediation.find("retry") == std::string::npos);
             // The wire key is `retry_after_ms`, so the prose is checked field by field.
             CHECK(body["error"]["message"].get<std::string>().find("retry") == std::string::npos);

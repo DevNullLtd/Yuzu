@@ -8369,7 +8369,7 @@ the change was applied, the success response carries `Sec-Audit-Failed: true`.
 
 `409`: the execution already finished (`succeeded`, `completed` or `cancelled`); nothing changed.
 `503` (with `retry_after_ms`): the tracker or audit store is degraded. Usually nothing changed, but if only the database's commit acknowledgement was lost the change was stored, so check before retrying: for a cancel, read the execution; for a rerun, list `GET /api/v1/executions/{id}/children`, where a stored new record appears (the original execution does not change, and a blind retry creates a second record). A `503` without `retry_after_ms` means the credential resolves to no principal and retrying with it will not help. The same two `503` forms apply to rerun.
-`500` (no `retry_after_ms`): the change itself threw, so whether the cancel landed is unknown; a `failure` row is written. Read the execution before issuing another request. The same `500` applies to rerun.
+`500` (no `retry_after_ms`): the change itself threw, so whether it landed is unknown; a `failure` row is written. Check before issuing another request: for a cancel, read the execution; for a rerun, list `GET /api/v1/executions/{id}/children`, where a stored new record appears (the original execution does not change, and another request creates a second record). The same `500` applies to rerun.
 
 **`POST /api/v1/executions/{id}/rerun`** takes an optional JSON object with one field,
 `failed_only` (boolean, default `false`; an empty body means `false`). `failed_only: true` sizes the

@@ -1059,6 +1059,9 @@ TEST_CASE("REST POST cancel/rerun: a throwing effect is a 500 with NO retry hint
             // No retry wording anywhere in the body, and no exception text.
             CHECK(err["message"].get<std::string>().find("retry") == std::string::npos);
             CHECK(err.value("remediation", std::string{}).find("retry") == std::string::npos);
+            // #3844: a rerun never changes the original, so only its children show a record.
+            CHECK((err.value("remediation", std::string{}).find("/children") !=
+                   std::string::npos) == (std::string(verb) == "rerun"));
             CHECK(res->body.find("PQerror") == std::string::npos);
             REQUIRE(h.audit_rows.size() == 2);
             CHECK(h.audit_rows[0].result == "attempted");
@@ -1169,6 +1172,10 @@ TEST_CASE("REST POST cancel: 409 for an already-finished execution, 503 for a st
         REQUIRE(res);
         CHECK(res->status == 503);
         CHECK(body_of(*res)["error"]["retry_after_ms"] == 5000);
+        // #3844: the write is not confirmed, so the caller reads before retrying.
+        CHECK(body_of(*res)["error"]
+                  .value("remediation", std::string{})
+                  .find("read the execution") != std::string::npos);
         REQUIRE(h.audit_rows.size() == 2);
         CHECK(h.audit_rows[1].result == "failure");
     }
@@ -1249,6 +1256,10 @@ TEST_CASE("REST POST rerun: failed_only is a boolean; nothing is dispatched to a
         REQUIRE(res);
         CHECK(res->status == 503);
         CHECK(body_of(*res)["error"]["retry_after_ms"] == 5000);
+        // #3844: a record may have been stored; only the original's children show it.
+        CHECK(body_of(*res)["error"]
+                  .value("remediation", std::string{})
+                  .find("/children") != std::string::npos);
     }
     SECTION("an UNREADABLE original is a 503 (never a 404) with a failure row") {
         RestHarness h;
