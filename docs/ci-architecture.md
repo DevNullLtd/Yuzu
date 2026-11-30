@@ -5178,9 +5178,9 @@ for shard A with them in (140 s standalone before R2's cases; 80% of A's limit, 
 about 98 s over 987 cases. All figures are one rig, standalone or 3-wide, author-reported, not a CI
 run; the CI figure is the #8852 acceptance criterion and is not yet measured.
 Shard E (#7877 F2) is the dedicated `[f2sentinel]` shard for the File parent-directory watch,
-created before the Windows cases that will fill it: about 40 Windows cases with floors of
-300 ms to 2 s each would take shard D past the 50% budget rule, so they carry `[f2sentinel]`
-and not `[7877]`. E holds the cross-platform pure cases of
+created together with the Windows cases that fill it: the Windows parent-watch cases have
+floors of 300 ms to 2 s each and would take shard D past the 50% budget rule, so they carry
+`[f2sentinel]` and not `[7877]`. E holds the cross-platform pure cases of
 `tests/unit/test_spark_file_sentinel.cpp`, which compile on every platform, so E is non-empty
 on Linux and macOS and the checker's `matched ZERO cases` guard holds, and on Windows the
 parent-watch mechanism cases of `test_spark_mechanism.cpp`: 71 cases in 59 s standalone on

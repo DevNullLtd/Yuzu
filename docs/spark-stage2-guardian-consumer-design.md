@@ -92,9 +92,7 @@ history:
     **#4676 is NOT resolved by this change** (it is partly addressed: File, local NTFS, sampled);
     still open there: filesystems that give no file id (reported on one FAT32 volume, author-reported,
     to go undetected), SMB and ReFS (untested), an ancestor shelter whose own parent is renamed,
-    a rename away and back between two samples (the last two are addressed, where the parent
-    directory can be watched on local NTFS, by the File parent watch of #7877 F2; a shelter whose
-    parent cannot be watched is only re-confirmed about every 300 s), and, for the Registry twin (#7836), a rename followed by a re-creation of the path before the next sample (detected from #7877 item 31 R1 when the opt-in check is on and the held name is readable; residuals in docs/spark-flip-gate.md). The
+    a rename away and back between two samples, and, for the Registry twin (#7836), a rename followed by a re-creation of the path before the next sample (detected from #7877 item 31 R1 when the opt-in check is on and the held name is readable; residuals in docs/spark-flip-gate.md). The
     statement below that a rename of the PARENT is refused while the handle is open rests on the
     2026-09-21 probe (three runs); the File code comment that a handle follows its directory when
     "an ancestor" is renamed is NOT backed by any run and has been reworded.
@@ -114,6 +112,22 @@ history:
     (#8987). A third ruling: the untuned alert threshold, window and hold and
     the missing Service, Linux and macOS alerts go to one ordinary, non-blocking follow-up issue
     (#8988).
+  - 2026-11-30 - #7877 F2, R5.7 (c) and #4676 (Windows only; the File mechanism is not enabled
+    in production, `prefer_spark_` is false) - the File mechanism also watches the parent of each
+    watched directory, and of an ancestor shelter while the watched directory does not exist: one
+    shared directory-name-only read per distinct parent, whose records owe the named directory an
+    identity check, spaced at least 5 s apart per directory. This addresses two of the #4676
+    residuals listed in the 2026-11-14 entry (an ancestor shelter whose own parent is renamed, and
+    a rename away and back between two samples) where the parent watch is armed. It is not armed
+    where the agent may not list the parent, on a network share, for a volume root, where there is
+    no usable file id, and for other causes; a watched directory there rests on the periodic check,
+    which does not run at interval 0, and a shelter there has only a re-confirmation about every
+    300 s. The parent watch has no setting, opens each watched directory's parent at any interval
+    including 0 (Security-log audit cost not measured), and only `--spark-disable` removes it.
+    Not covered: a junction or mount point retargeted, non-NTFS and remote filesystems, files over
+    `max_bytes`, drift made and undone before evaluation. Not measured: end-to-end latency, SMB,
+    ReFS, FAT32, RDP or logoff, a standard user, a UAC-filtered token, the service identities, the
+    kernel cost of the parent watches, repeat runs. **#4676 is NOT closed by this change.**
 ---
 
 # Spark Stage 2 — Guardian as the first SparkEngine consumer
