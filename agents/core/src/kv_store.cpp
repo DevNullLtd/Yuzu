@@ -400,10 +400,11 @@ KvSecured secure_or_recover_kv_db_files(const std::filesystem::path& db,
     const std::string refusal =
         secured.refusal
             ? *secured.refusal
-            : std::format("kv_store.db at {} {}, and was not opened: grant the agent account full "
-                          "control on kv_store.db, kv_store.db-wal, kv_store.db-shm and "
-                          "kv_store.db-journal, or move the four files aside, then restart the "
-                          "agent",
+            : std::format("kv_store.db at {} {}, and was not opened: check the files first, as "
+                          "the upgrading guide describes, then set the owner of kv_store.db, "
+                          "kv_store.db-wal, kv_store.db-shm and kv_store.db-journal to the "
+                          "Administrators group and grant the agent account full control on them, "
+                          "or move the four files aside, then restart the agent",
                           name, why);
     if (!new_file_reads_as_ours(db, dacl)) {
         return {refusal + "; it cannot be moved aside safely: a file created beside it just now "

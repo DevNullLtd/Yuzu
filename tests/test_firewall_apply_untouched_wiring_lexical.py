@@ -11,22 +11,28 @@ second one inside the `if`, a stored restore image and a disabled-rules list tha
 leave `wrote` unset while the leg writes the firewall: a failed firewall write would then be
 reported untouched and its rollback skipped. This gate pins:
 
-  1. `r.untouched = !r.ok && !wrote;` exactly once (the wrapper, WinLeg::apply).
+  1. The wrapper, WinLeg::apply, as one sequence, exactly once and with nothing between its
+     statements: `bool wrote = false;`, the apply_steps() call that is passed `wrote`,
+     `r.untouched = !r.ok && !wrote;`, `return r;`.
   2. `wrote = true;` exactly twice.
-  3. In apply_steps(), the first directly before `if (!pc.storage_set(prior_key,` and before any
+  3. In apply_steps(), the first as the statement that follows the label
+     `case fq::PriorStore::store:`, directly before `if (!pc.storage_set(prior_key,` and before any
      other `pc.storage_set(`.
-  4. In apply_steps(), the second directly before
+  4. In apply_steps(), the second directly after a statement that ends in `;` (so not the body of a
+     braceless `if` and not the first statement of a block) and directly before
      `if (merged.grew && !pc.storage_set(list_key,`, so outside that `if`.
 
 Robustness: `//` comments are stripped and whitespace is collapsed before matching, so line
 wrapping, re-indentation and comment text mentioning a token cannot satisfy or break a check.
-Patterns anchor on distinctive tokens, never line numbers.
+Patterns pin whole statements and what stands against them, never line numbers.
 
-Lexical only: it cannot see a relocation that keeps the tokens but changes control flow
-(review-enforced), nor a write that goes through neither stored key. The self-test applies in-memory
-mutations (the first assignment deleted, the second moved inside the `if`, the wrapper line
-deleted) and requires problems() to be non-empty on each; a mutation whose pattern no longer
-matches fails loudly (stale pattern) rather than passing vacuously.
+Lexical only: it still cannot see a block opened further back that encloses the second assignment
+behind another statement, a `wrote = false;` inside apply_steps(), or any other change of control
+flow that leaves these sequences as they are (review-enforced), nor a write that goes through
+neither stored key. The self-test applies in-memory mutations (the assignments deleted, moved or
+made conditional, `wrote` reset after the call, the wrapper line deleted or overridden) and requires
+problems() to be non-empty on each; a mutation whose pattern no longer matches fails loudly (stale
+pattern) rather than passing vacuously.
 
 Usage: python3 tests/test_firewall_apply_untouched_wiring_lexical.py
 """
@@ -44,10 +50,12 @@ HINT = (
 )
 
 # Patterns on normalised text.
-WRAPPER = r"\br\.untouched = !r\.ok && !wrote;"
+WRAPPER = (r"\bbool wrote = false; auto r = apply_steps\([^;]*, wrote ?\); "
+           r"r\.untouched = !r\.ok && !wrote; return r;")
 SET_FLAG = r"\bwrote = true;"
-BEFORE_IMAGE = r"\bwrote = true; if \( ?!pc\.storage_set\( ?prior_key,"
-BEFORE_LIST = r"\bwrote = true; if \( ?merged\.grew && !pc\.storage_set\( ?list_key,"
+BEFORE_IMAGE = (r"\bcase fq::PriorStore::store: wrote = true; "
+                r"if \( ?!pc\.storage_set\( ?prior_key,")
+BEFORE_LIST = r"(?<=; )wrote = true; if \( ?merged\.grew && !pc\.storage_set\( ?list_key,"
 
 
 def normalise(src):
@@ -61,8 +69,9 @@ def problems(plugin_src):
     cpp = normalise(plugin_src)
 
     if len(re.findall(WRAPPER, cpp)) != 1:
-        out.append("firewall_plugin.cpp must have `r.untouched = !r.ok && !wrote;` exactly once "
-                   "(without it no failed apply is reported untouched)")
+        out.append("firewall_plugin.cpp must have the wrapper `bool wrote = false; auto r = "
+                   "apply_steps(..., wrote); r.untouched = !r.ok && !wrote; return r;` exactly once "
+                   "(anything else can report a failed apply untouched after a write, or never)")
     if len(re.findall(SET_FLAG, cpp)) != 2:
         out.append("firewall_plugin.cpp must set `wrote = true;` exactly twice (before the stored "
                    "restore image, and before the disabled-rules list and the firewall writes)")
@@ -82,11 +91,12 @@ def problems(plugin_src):
     image = re.search(BEFORE_IMAGE, text)
     first_set = re.search(r"pc\.storage_set\(", text)
     if not image or not first_set or not image.start() < first_set.start() < image.end():
-        out.append("apply_steps() no longer sets `wrote = true;` directly before "
+        out.append("apply_steps() no longer sets `wrote = true;` unconditionally after "
+                   "`case fq::PriorStore::store:` and directly before "
                    "`if (!pc.storage_set(prior_key,`, ahead of every other pc.storage_set( (a "
                    "failed first storage write would be reported untouched)")
     if not re.search(BEFORE_LIST, text):
-        out.append("apply_steps() no longer sets `wrote = true;` directly before "
+        out.append("apply_steps() no longer sets `wrote = true;` unconditionally, directly before "
                    "`if (merged.grew && !pc.storage_set(list_key,`, outside that `if` (with a "
                    "stored image and a list that did not grow, a failed firewall write would be "
                    "reported untouched and its rollback skipped)")
@@ -108,11 +118,43 @@ def _delete_wrapper_line(raw):
     return re.subn(r"\n[ \t]*r\.untouched = !r\.ok && !wrote;", "", raw, count=1)
 
 
+def _make_second_conditional(raw):
+    return re.subn(r"wrote = true;(?=\s*if \(merged\.grew && !pc\.storage_set\(list_key,)",
+                   "if (merged.grew) wrote = true;", raw, count=1)
+
+
+def _brace_an_if_around_second(raw):
+    return re.subn(r"(wrote = true;\s*if \(merged\.grew && !pc\.storage_set\(list_key,[^;]*;)",
+                   r"if (merged.grew) { \1 }", raw, count=1)
+
+
+def _make_first_conditional(raw):
+    return re.subn(r"wrote = true;(?=\s*if \(!pc\.storage_set\(prior_key,)",
+                   "if (image_exists) wrote = true;", raw, count=1)
+
+
+def _reset_after_apply_steps(raw):
+    return re.subn(r"(auto r = apply_steps\([^;]*;)", r"\1 wrote = false;", raw, count=1)
+
+
+def _override_untouched(raw):
+    return re.subn(r"(r\.untouched = !r\.ok && !wrote;)", r"\1 r.untouched = !r.ok;", raw, count=1)
+
+
+WRAPPER_PROBLEM = "r.untouched = !r.ok && !wrote; return r;` exactly once"
+FIRST_PROBLEM = "directly before `if (!pc.storage_set(prior_key,`"
+SECOND_PROBLEM = "outside that `if`"
+
 # Each row removes one invariant: (mutator, expected substring of a problem message).
 MUTATIONS = [
-    (_delete_first_assignment, "directly before `if (!pc.storage_set(prior_key,`"),
-    (_move_second_inside_the_if, "outside that `if`"),
-    (_delete_wrapper_line, "`r.untouched = !r.ok && !wrote;` exactly once"),
+    (_delete_first_assignment, FIRST_PROBLEM),
+    (_move_second_inside_the_if, SECOND_PROBLEM),
+    (_delete_wrapper_line, WRAPPER_PROBLEM),
+    (_make_second_conditional, SECOND_PROBLEM),
+    (_brace_an_if_around_second, SECOND_PROBLEM),
+    (_make_first_conditional, FIRST_PROBLEM),
+    (_reset_after_apply_steps, WRAPPER_PROBLEM),
+    (_override_untouched, WRAPPER_PROBLEM),
 ]
 
 

@@ -4984,6 +4984,17 @@ test('agent kv_store heartbeat tags wiring lexical gate',
   timeout: 30,
 )
 
+# The positive owner test's two Windows callers (the probe file KvStore creates before a move, and
+# the shared permissions pass): no unit seam reaches either, so this pins both statements and
+# refuses a negated foreign_owner( call in either file. Carries its own in-memory mutation
+# self-test. No build required.
+test('agent kv_store owner test wiring lexical gate',
+  _python3_test,
+  args: [files('test_kv_store_owner_test_wiring_lexical.py')],
+  suite: 'agent',
+  timeout: 30,
+)
+
 # Guardian empty-rule_id sender refusal: the helper sits on two private AgentImpl send paths with
 # no gRPC seam (#1492); this pins that both still call it before the Write, return the
 # disposed-by-design outcome, tokenise the logged id and keep T_wire honest. Carries its own
