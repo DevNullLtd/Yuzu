@@ -647,6 +647,12 @@ struct FileProbeJob {
             }
             DirHandle h;
             if (open_dir(anc, h, err)) {
+                // The shelter's identity, from the exact handle that is returned (#7877 F2):
+                // what lets the owner tell a shelter that was REPLACED at the same path from
+                // the one it already holds. Diagnostic-free: an unusable identity only means
+                // the old path-string rule applies for this shelter.
+                DWORD id_err = 0;
+                r.id = read_dir_identity(h.get(), id_err);
                 r.handle = std::move(h);
                 r.resolved_dir = anc;
                 r.mode = WatchMode::Ancestor;
@@ -3094,7 +3100,20 @@ private:
         // always clear a dependent's ancestor_key on teardown, so a stale key
         // surviving a real slot recreation is not reachable here — plain
         // string identity is sufficient.
-        const bool same_shelter = (w.ancestor_key == akey);
+        bool same_shelter = (w.ancestor_key == akey);
+        // The identity guard (#7877 F2). A shelter slot is found by its PATH, but its handle
+        // follows the directory through a rename: after the shelter is renamed away and another
+        // directory is created at its path, the slot at this key watches the WRONG directory,
+        // and the path alone would say "same shelter" and discard the fresh handle. When the
+        // slot's identity and the fresh handle's identity are both known and DIFFER, the slot is
+        // stale: invalidate it (every dependent re-probes) and build a fresh slot from the
+        // handle in hand. When either identity is unknown the path-string rule stands.
+        if (auto stale = ancestors_.find(akey);
+            stale != ancestors_.end() && stale->second && !stale->second->removing &&
+            stale->second->dir_id.valid && res.id.valid && !stale->second->dir_id.same_as(res.id)) {
+            invalidate_ancestor_locked(*stale->second); // clears w.ancestor_key too, if it pointed here
+            same_shelter = false;
+        }
         if (w.ancestor_key != akey)
             release_ancestor_locked(w);
         if (w.ancestor_key == akey) {
@@ -3236,6 +3255,7 @@ private:
             slot = std::make_unique<DirWatch>();
             slot->dir = res.resolved_dir;
             slot->map_key = akey;
+            slot->dir_id = res.id; // scalars: the identity this shelter's handle was opened on
         } catch (...) {
             ancestors_.erase(akey); // nothing armed yet — safe to discard whole
             return fail("ancestor bookkeeping allocation failed", 0);
@@ -3488,15 +3508,15 @@ private:
         auto ait = ancestors_.find(dead_key);
         if (ait != ancestors_.end() && ait->second.get() == &anc) {
             if (anc.handle && anc.io_pending) {
-                // Defensive: every current call site already has io_pending
-                // == false by the time this runs (the completion that
-                // triggered invalidation WAS the outstanding read, or a
-                // failed reissue never queued one) — this branch exists so a
-                // FUTURE caller that invalidates a still-armed ancestor
-                // doesn't UAF the kernel-owned buf/ov, not because it fires
-                // today.
+                // A shelter torn down while its read is still live. Reached since
+                // #7877 F2: the identity guard in attach_ancestor_locked (and the
+                // sentinel-driven invalidation) invalidate a shelter that is still
+                // armed. The read is cancelled and the slot is kept alive in
+                // retiring_ until its completion drains, so the kernel never
+                // writes into freed buf/ov.
                 anc.removing = true;
                 ::CancelIoEx(anc.handle.get(), &anc.ov);
+                sentinel_shelter_live_teardowns_.fetch_add(1, std::memory_order_relaxed);
                 try {
                     push_retiring(ait->second);
                 } catch (...) {

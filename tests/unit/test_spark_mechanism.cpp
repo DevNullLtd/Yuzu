@@ -19885,6 +19885,81 @@ TEST_CASE("File spark (real mechanism): a rename made through the directory's sh
     engine.stop();
 }
 
+TEST_CASE("File spark (real mechanism): a shelter replaced at the same path is not mistaken for "
+          "the one already held (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    // base/p is the shelter A; base/p/watched (the target's directory X) does not exist yet.
+    // The parent watch is forced off: this case is the identity guard on the shelter slot alone.
+    F2Tree tree("shelter_identity");
+    std::error_code ec;
+    std::filesystem::remove_all(tree.watched, ec);
+    REQUIRE_FALSE(ec);
+    Collector got;
+    SparkEngine engine;
+    auto mech = make_file_mechanism(nullptr, 0ms);
+    ISparkMechanism* raw = mech.get();
+    REQUIRE(engine.register_mechanism(SparkType::File, std::move(mech)).has_value());
+    auto ctl = f2_controls();
+    ctl.parent_sentinel_off = true;
+    REQUIRE(set_file_test_controls_for_test(*raw, std::move(ctl)));
+    auto c = engine.register_consumer("c", got.handler());
+    REQUIRE(c.has_value());
+    const auto spec = file_spec(tree.file.string());
+    const std::string key = spark_key(spec);
+    auto sub = engine.arm(*c, spec);
+    REQUIRE(sub.has_value());
+    engine.start();
+    REQUIRE(eventually([&] { return f2_counters(*raw).live_ancestors == 1; }, kDeafBound));
+    REQUIRE(deaf_coverage(engine, *sub) == SparkCoverage::None);
+    // Let the one owed shelter confirmation land, so nothing else is about to re-probe.
+    std::uint64_t last = f2_counters(*raw).probe_launched;
+    REQUIRE(eventually(
+        [&] {
+            std::this_thread::sleep_for(200ms);
+            const auto now = f2_counters(*raw).probe_launched;
+            const bool same = now == last;
+            last = now;
+            return same;
+        },
+        kDeafBound));
+
+    // Replace the shelter at its path: the held handle follows the OLD directory.
+    const auto p_old = tree.base / "p_old";
+    std::filesystem::rename(tree.p, p_old, ec);
+    REQUIRE_FALSE(ec);
+    std::filesystem::create_directory(tree.p, ec);
+    REQUIRE_FALSE(ec);
+    // A change inside the MOVED directory makes the stale slot fire and re-probe its
+    // dependent. The probe walks the ORIGINAL path and lands on the new directory at the same
+    // path string.
+    const auto teardowns = f2_counters(*raw).sentinel_shelter_live_teardowns;
+    std::filesystem::create_directory(p_old / "poke", ec);
+    REQUIRE_FALSE(ec);
+    // Mutation M20: the identity guard removed -> the fresh handle is discarded as a duplicate
+    // and the slot stays on the old directory: no teardown, and nothing below ever arrives.
+    REQUIRE(eventually(
+        [&] { return f2_counters(*raw).sentinel_shelter_live_teardowns == teardowns + 1; },
+        kDeafBound));
+    REQUIRE(eventually(
+        [&] {
+            const auto d = f2_counters(*raw);
+            return d.live_ancestors == 1 && d.retiring == 0;
+        },
+        kDeafBound));
+    // The target appears under the NEW directory: the fresh slot hears it.
+    std::filesystem::create_directories(tree.watched, ec);
+    REQUIRE_FALSE(ec);
+    { std::ofstream(tree.file) << "appeared"; }
+    CHECK(eventually(
+        [&] { return deaf_coverage(engine, *sub) == SparkCoverage::Notification; }, kDeafBound));
+    CHECK(eventually([&] { return count_kind(got, key, SparkEventKind::Fired) >= 1; }, kDeafBound));
+    CHECK(f2_counters(*raw).pass_failed == 0);
+    engine.disarm(*sub);
+    engine.stop();
+    std::filesystem::rename(tree.base, tree.root / "base_renamed", ec);
+    CHECK_FALSE(ec); // the torn-down slot's handle on the old directory is closed too
+}
+
 TEST_CASE("File spark (real mechanism): a failed ancestor re-arm plus a failing re-probe faults "
           "the watch inside the bound and recovers (#5719 item 5)",
           "[spark][mechanism][windows][5719]") {
