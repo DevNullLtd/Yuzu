@@ -4,9 +4,9 @@
 // outside the file, and an answer inside the adapter's own bounds. The header readers have their own fuzz
 // targets; this one covers what the adapter adds.
 //
-// The whole input is the file, so a capture is a seed. As in binary_version_read.cpp, the Source has the
-// file's size, a read is exact (short only at the end) or nullopt (the deadline passed), and the production
-// call keeps the default limits and ReadBudget.
+// The whole input is the file, so a capture is a seed. As in agents/core/src/binary_version_read.cpp, the
+// Source has the file's size, a read is exact (short only at the end) or nullopt (the deadline passed), and
+// the production call keeps the default limits and ReadBudget.
 //
 // Registered in tests/fuzz/meson.build AND .clusterfuzzlite/build.sh - keep the two in sync when
 // adding sources.

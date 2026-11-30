@@ -19,7 +19,8 @@
  *   Mach-O  version = the LC_ID_DYLIB current_version of the first slice that parsed, else its
  *           LC_SOURCE_VERSION; no product.
  *   ELF     version = the dotted-numeric tail of DT_SONAME after ".so." (libssl.so.3 gives 3); no product.
- *           An ELF executable declares none.
+ *           An ELF with no numeric SONAME tail (every ordinary executable) declares none; e_type is not
+ *           consulted, so any ELF that carries such a SONAME declares its tail.
  */
 #pragma once
 
