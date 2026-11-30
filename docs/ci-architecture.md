@@ -4773,29 +4773,35 @@ Resolution order inside the script:
    per container name.
 
    **Restart per job (2026-11-30).** A per-agent container that is already
-   running is restarted (`docker restart -t 30`) at the start of every job,
-   under the same lock. `DROP DATABASE ... WITH (FORCE)` waits on
-   `IPC:ProcSignalBarrier`, and that wait grows with the postmaster's age and
-   churn. Big Tam's host maintenance timer (outside this repo; it restarts each
-   container at 01:00 and 13:00 UTC) logged 185 restarts in November 2026.
-   Median DROP time was 30 ms at 6-14 h of uptime, 58 ms at 14-30 h and 85 ms
-   at 30-60 h, against 3.4 ms right after a restart. The timer skips a container
-   that is busy for its whole window (34 skipped windows that month), so a
-   busy agent aged for days. Back-to-back local runs showed the aging builds up
-   per job. Three CI-sized server-pg runs on one container, with no restart
-   between them, took 486 s, 537 s and 528 s. A restart takes about a second (0.4 s locally). Why it is safe:
-   an agent runs one job at a time, so no other job's tests use its container,
-   and a connection still open is left over from an earlier job. Two things do
+   running is restarted (`docker restart -t 30`) at every job's `Ensure
+   Postgres (server tests)` step, while the script holds the per-container
+   lock; without `flock` it is not restarted. `DROP DATABASE ... WITH (FORCE)`
+   waits on `IPC:ProcSignalBarrier`, and that wait grows with the
+   postmaster's age and churn. Big Tam's host maintenance timer (outside this
+   repo; it restarts each container at 01:00 and 13:00 UTC) logged 185
+   restarts in November 2026. Median DROP time was 30 ms at 6-14 h of uptime,
+   58 ms at 14-30 h and 85 ms at 30-60 h, against 3.4 ms right after a
+   restart. The timer skips a container that is busy for its whole window (34
+   skipped windows that month), so a busy agent could age past the measured
+   60 h range. Three back-to-back CI-sized server-pg runs on one container,
+   with no restart between them, took 486 s, 537 s and 528 s: the later runs
+   were about 9% slower than the first. That sample is small, so it is a
+   pointer rather than proof. A restart takes about a second (0.4 s locally).
+
+   *Why it is safe.* An agent runs one job at a time, so no other job's tests
+   use its container, and any connection still open was left by an earlier
+   job. Nothing in the job connects before the Ensure step. Two things do
    exec into every container: the weekly `sweep-test-databases.sh` and the
-   footprint probe below. A restart that races either one fails that one read,
-   and the sweep reports it by exiting 1 at the end. A failed restart is a
-   `::warning`, never a failure; the start/run step that follows brings the
-   container up either way. Single-agent boxes (the shared
-   `yuzu-ci-postgres`) are not restarted. Turn it off with
-   `YUZU_CI_PG_RESTART_PER_JOB=0` in the runner or job environment. Revert by
-   removing the block in `ensure-postgres.sh`; no container needs recreating.
-   The step log line `restarted yuzu-ci-postgres-<n> (up since ...)` gives the
-   uptime the job would otherwise have inherited.
+   footprint probe below. A restart that races either one fails that one
+   read, and the sweep reports it by exiting 1 at the end. A failed restart is
+   a `::warning`, never a failure; the start/run step that follows brings the
+   container up either way, and fails the job with a named `::error` if it
+   cannot. Single-agent boxes (the shared `yuzu-ci-postgres`) are not
+   restarted. Turn it off with `YUZU_CI_PG_RESTART_PER_JOB=0` (exactly `0`)
+   in the runner or job environment. Revert by removing the block in
+   `ensure-postgres.sh`; no container needs recreating. The step log line
+   `restarted yuzu-ci-postgres-<n> (up since ...)` gives the uptime the job
+   would otherwise have inherited.
 
    **Footprint probe and the tmpfs PGDATA experiment (2026-10-21).** The
    Linux full-pg job ends with a `Postgres container footprint (tmpfs sizing
