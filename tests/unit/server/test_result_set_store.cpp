@@ -1441,11 +1441,13 @@ TEST_CASE("ResultSetStore: a store opened without the re-stamp triggers in force
     {
         ResultSetStore degraded{pool};
         REQUIRE(degraded.is_open());
+        CHECK_FALSE(degraded.membership_cache_enabled());
         CHECK_FALSE(cached(degraded));
     }
     exec_sql(db.dsn(), repair);
     ResultSetStore repaired{pool};
     REQUIRE(repaired.is_open());
+    CHECK(repaired.membership_cache_enabled());
     CHECK(cached(repaired));
 }
 

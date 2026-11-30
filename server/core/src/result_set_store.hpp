@@ -348,6 +348,10 @@ public:
     ResultSetStore& operator=(const ResultSetStore&) = delete;
 
     [[nodiscard]] bool is_open() const noexcept { return open_; }
+    /// Fixed when the store opens. Readers still validate each cached generation on use.
+    [[nodiscard]] bool membership_cache_enabled() const noexcept {
+        return member_cache_enforced_ && member_cache_budget_ > 0;
+    }
 
     // ── Create ───────────────────────────────────────────────────────────────
     /// Synchronous create: members are known now; lands `materialized`.

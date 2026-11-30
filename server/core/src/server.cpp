@@ -8343,6 +8343,8 @@ public:
                 legacy_sqlite_probe::warn_if_legacy_rows(cfg_.db_dir() / "result_sets.db",
                                                          "ResultSetStore",
                                                          {"result_sets", "result_set_members"});
+                metrics_.gauge("yuzu_result_set_membership_cache_enabled")
+                    .set(result_set_store_->membership_cache_enabled() ? 1.0 : 0.0);
                 spdlog::info("ResultSetStore initialized (schema result_set_store)");
             }
         }

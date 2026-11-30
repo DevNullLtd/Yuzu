@@ -917,7 +917,7 @@ void ResultSetStore::forget_members(const std::string& id) {
 void ResultSetStore::retain_members(const std::string& id,
                                     CachedMembership snapshot,
                                     std::size_t bytes) {
-    if (!member_cache_enforced_ || bytes > member_cache_budget_)
+    if (!membership_cache_enabled() || bytes > member_cache_budget_)
         return;
     // Evicted and replaced entries are moved here and destroyed after the mutex is released.
     std::list<MemberCacheEntry> dropped;
