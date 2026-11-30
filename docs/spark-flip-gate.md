@@ -1304,16 +1304,20 @@ flip, with a red-first test each:
     the remaining cases below (the known cases; the same eight are listed in the user
     manual and design s24): (1) a crash came before the capture landed (the crash
     window, which includes captures an `apply_rules` pass left for the worker); (2) a
-    stop lost waiting captures, in one of five ways: its single allowed write failed (a
+    shutdown lost waiting captures (it usually makes two or three stop calls, and the limits here
+    are per call: what one call fails to write, leaves over its wall, is cut short on or cannot
+    stage is lost only if no later call saves it, while a flush skipped as late stays skipped),
+    in one of five ways: its single allowed write failed (a
     failing local KV store; error-logged and added to
     `yuzu.guardian_baseline_persist_failures`, a count that dies with the exiting process,
-    and not tried again), or its one second of wall between writes ran out before every capture was
+    and can be tried again only by the later stop calls of the same shutdown), or its one second of wall
+    between writes ran out before every capture was
     written (a slow store, or more than roughly 2,000 to 3,000 waiting captures on a
     healthy one; logged, not counted), or the flush was skipped because it could not
-    start within 18 s of the start of that stop after that stop had shown a slow store: an
+    start within 18 s of the start of the first stop call, on a shutdown with slow-store evidence at that point: an
     earlier shutdown step that ran slow, taking at least 750 ms (the 1 s stop busy budget
-    minus a 250 ms measurement slack), or a persist pass whose failed write took that
-    long and ended during that stop (a step that failed quickly is not such a sign, and a
+    minus a 250 ms measurement slack), or the latest persist pass that recorded a result (it attempted a write, or found nothing staged), if its failed write took that
+    long and ended during that shutdown (a step that failed quickly is not such a sign, and a
     slow failure with an earlier start does not skip; logged, not counted), or an allocation
     or lock failure cut the flush, or the staging of captures the agent could not note,
     short (logged; any count dies with the process), or the 20 s shutdown watchdog ended
@@ -1323,10 +1327,10 @@ flip, with a red-first test each:
     merely failing during normal operation is NOT lost to a re-arm, because the new arm
     inherits the waiting capture from memory; (3) an allocation failure while staging a
     capture: the baseline stays live (a later change is still drift against it) and
-    staging is retried at every later evaluation, at a re-push, at a withdrawal and once
-    more at shutdown before the final flush, so this is a window only until a retry
-    succeeds; a crash or hard kill in it loses the capture (case 1), a shutdown whose own
-    retry also fails loses it (logged), and a re-push in it (a delta push, which retries
+    staging is retried at every later evaluation, at a re-push, at a withdrawal and again
+    at each stop call of a shutdown before that call's flush, so this is a window only until a retry
+    succeeds; a crash or hard kill in it loses the capture (case 1), a shutdown in which no
+    stop call stages and saves it loses it (logged), and a re-push in it (a delta push, which retries
     twice, or a full_sync, which used to withdraw every rule first and retry once; since #4415
     it withdraws only the rules the push omits, and a rule it keeps and rebuilds goes through
     the same attach path as a delta push) recaptures
@@ -1661,7 +1665,11 @@ flip, with a red-first test each:
     losses (operator decision, 2026-10-12): (1) an identical re-push no longer re-emits
     `guard.compliant` for a skipped rule, so it no longer repairs a lost recovery event by
     accident, and server-state loss (a Postgres restore, an outbox drop) no longer self-heals by
-    re-push; an explicit census resync mechanism is a flip precondition, tracked in #5718 (since
+    re-push; an explicit census resync mechanism is a flip precondition, and its mechanism is
+    the operator push flag `emit_verdicts` (#5718: `GuaranteedStatePush` field 4, set only by the
+    REST and MCP push twins; an Armed skip marks a healthy, unchanged, committed rule and its
+    next evaluation pass sends one fresh stamped `guard.compliant` or `drift.detected`; see
+    precondition (d) for what it does not cover) (since
     #5674 PR1 the census write is in the event transaction under a savepoint, and since #5690
     PR2a-1 a Redelivered event repairs a census write that failed (the event is stored with
     pending evidence), though it still does not repair a row the re-push loss left stale; and `guard.errored` is now a census state, #5667
@@ -1821,7 +1829,53 @@ flip, with a red-first test each:
     to measure (the File, Registry and Service factories return nothing there). Not done: a
     run on a quiet box, and the real Linux Service mechanism above R=400 (D-Bus match-rule
     limit); (d) an explicit census resync mechanism for
-    server-state loss (loss (1); #5718); (e) a per-mechanism deaf-watch test (watched directory
+    server-state loss (loss (1)): implemented by #5718 as the operator push flag `emit_verdicts`
+    (REST `POST /api/v1/guaranteed-state/push`, MCP `push_guardian_rules`; inactive in production
+    while `prefer_spark` is off; runbook: "Resyncing the compliance census" in
+    `docs/user-manual/guaranteed-state.md`). Residuals, each stated plainly: there is no agent-side
+    counter or heartbeat tag for a forced verdict, and the only agent-side evidence is the log line
+    `Guardian: census resync requested (marked=N, ...)`; the server has no feedback channel, so a
+    flagged push to an agent that is unreachable at push time is never resynced, and one to an
+    agent on the legacy path looks the same as a success; nothing lists the agents that were
+    missed; on the legacy path the flag is ignored, and on legacy Linux the systemd Service guard re-emits
+    drift but never `guard.compliant`, so a compliant Linux Service rule cannot be resynced there
+    (legacy File and Registry guards do not arm off Windows; legacy compliant re-emission on Windows
+    is a code-read claim, not measured); a full outbox defers a forced verdict to the rule's normal
+    convergence pass after one priority-lane attempt per request; the cost is about one event per
+    marked rule per in-scope agent per resync, an estimate and not a measurement. Status:
+    implemented, not rig-verified in committed evidence. A one-off local rig run of the flag was
+    performed on 2026-11-24 in a private network namespace with `prefer_spark` flipped locally and
+    never committed; its transcript is not committed evidence, this document does not rely on it,
+    and no CI leg exercises the flag end to end. Residuals added by the #5718 governance round:
+    (i) a verdict lost on the server is lost for good: agents send compliance verdicts through an
+    in-memory outbox with no acknowledgement from the server, the forced-verdict request clears
+    when the verdict is accepted into that local outbox, and an ingest that times out on the
+    server's 500 ms database-pool wait, or a census projection that fails, is never re-sent
+    (the verify step, a per-rule `updated_at` check, finds it; no alert reliably fires on it, and `YuzuGuardianIngestErrors`, which needs `increase(...[15m]) > 0` held for 15 minutes, is marginal for a short burst);
+    (ii) the push fan-out is unpaced: one request loop dispatches to every in-scope agent with no
+    delay, the agent answers a protective `__guard__` command at once so no stagger can be asked
+    of it, and each agent's events are stored one database transaction per event on its own
+    stream thread against a shared pool of 16 by default; the runbook gives batch advice
+    (about 1,000 agents per push, an estimate) in place of a mechanism; (iii) one push can be
+    delivered up to 3 times to a gateway-connected agent (the server's gateway forward retries
+    with the same command id and the agent does not duplicate-check Guardian commands), and each
+    delivery can re-send up to a burst, although deliveries that overlap an in-flight pass on the
+    agent coalesce; (iv) every dispatched target uses one dispatch position, so a very large
+    push can end waiting scheduled-run retries; (v) the priority sweep evaluates every key that
+    owes a first or a forced verdict one after another on the priority thread, with no per-sweep
+    cap, before it runs the subscription revalidation and the disarm and arm redrives, so the
+    sum of those reads delays those backstops; and the per-key firewall that sweep has (a key
+    whose pass throws is counted and skipped) does not exist in the per-type convergence sweep
+    (`ConvergenceScheduler::sweep_lane`), where a throw abandons the keys behind it until the
+    next sweep. Both are dormant while `prefer_spark` is false. Owner status of (i) to (v): the owner (Dave) accepted the seven findings the run ledger records against them (sec-4, sec-5, sre-1, UP-1, csf-1, UP-4, UP-104) on 2026-11-26 as documented limits of the Spark flag path, and chose this register, not an issue, as their tracker. Revisit trigger: each of (i) to (v) must be settled (fixed, or accepted again on fresh evidence) before `prefer_spark` is first switched on for any agent, that is, at the flip decision recorded in the Sign-off row; owner until then: Dave. No alert and no sweep-duration or sweep-backlog signal exists for (v): the nearest signal, `yuzu_fleet_guardian_sweep_exceptions`, counts throws (the priority sweep counts each throwing key), not time spent or keys waiting, so a long priority sweep delaying the revalidation and redrive backstops is visible nowhere. Follow-ups, not yet done: a pacing design for
+    the fan-out, a heartbeat tag reporting how many agents are capable of honouring the flag
+    (`agents_capable`), and a signal for a store-wide KV fault at boot (the unreadable-at-boot
+    count covers only a failed read of one rule's record in a walk that listed the rules).
+    Done in this change: on the two operator push routes (REST push and MCP
+    `push_guardian_rules`), a push that passes the scope and store checks writes an `attempted`
+    audit row immediately before its first send, and a push refused for a bad scope or a
+    degraded store writes only a `denied` row; Baseline deploy and delete still write only their
+    outcome rows, and an `attempted` row for them is a follow-up. Precondition (e) is a per-mechanism deaf-watch test (watched directory
     deleted and recreated, stale handle) proving each shipped mechanism calls `fault()` (loss (6);
     #5719); (e) is tracked in #5719, and its tests are #5719 item 5 (not every mechanism is covered: the Windows Service mechanism is uncovered; status below); (b) is implemented by #5719 PR-A (inactive in production; observed only on rig-flipped agents, see precondition (b)).
     **(e) status, #5719 item 5 (per-mechanism deaf-watch cases, one File-mechanism fix and its fault paths, and one Registry-mechanism fix; (e) stays OPEN, and not every mechanism is covered).**
@@ -3574,7 +3628,7 @@ since they're hardening ON TOP OF an already-correct #2818 fix, not a defect in 
   exists to catch. (2) `revalidate_subscriptions()`'s own tick has no liveness/repair
   telemetry - no counter/log distinguishes "ticked, found nothing" from "ticked, repaired
   N" from "didn't tick" (the nearest signal, `ConvergenceScheduler`'s shared
-  `sweep_exceptions_`, is shared across five call sites and can't attribute a throw to
+  `sweep_exceptions_`, is shared across six call sites (the priority sweep counts each throwing key separately, #5718) and can't attribute a throw to
   this sweep specifically). (3) an errored rule has no age/duration gauge, breaking house
   convention (`GuardianJournalAgeStats`'s AGE-gauge pattern, flip item 6/#2364, is the
   established shape for "a single stuck instance is the fleet signal" and has no
@@ -3584,7 +3638,7 @@ since they're hardening ON TOP OF an already-correct #2818 fix, not a defect in 
   rule. A further gap, pre-flip and tracked in #5674 (sre-1): a census upsert failure was
   only a warn-level log line with no counter. Closed by #5674 PR1: it is now logged at error
   and counted on `yuzu_server_guardian_census_proj_failures_total`; no alert rule ships for the
-  counter yet (tracked in #5718).
+  counter yet (tracked in #8951).
 - **Dormant-claim verifiability (compliance-officer Gate 6), PRE-PR-5 GATING, cross-PR scope** -
   every "dormant while `prefer_spark_=false`" disposition in this row (and elsewhere in
   this doc) rests on a code-reading assertion, not an auditor-checkable per-deployment
@@ -3641,16 +3695,18 @@ since they're hardening ON TOP OF an already-correct #2818 fix, not a defect in 
   `kBaselineStopLatestStart` is now 18 s (grace less the Stop pass's 1 s wall and one 1 s
   busy budget; it has no slack, and the retry-sleep overshoot lands on top), and
   `kBaselineStopTroubleThreshold` is 750 ms (the stop budget less a 250 ms measurement slack).
-  The Stop pass is skipped only when it would start at or after 18 s AND this stop has shown
-  a slow store: an earlier stage (the two journal flushes, the loss-ledger write; not the
-  worker join, which is a thread join) that took at least the threshold, or a persist
-  pass whose failed write took at least the threshold and ended at or after the stop mark.
+  The Stop pass is skipped only when it would start at or after 18 s from the start of the first
+  stop call AND this shutdown has shown
+  a slow store: an earlier stage of any stop call so far (the two journal flushes, the loss-ledger write; not the
+  worker join, which is a thread join) that took at least the threshold, or the
+  latest persist pass that recorded a result, if its failed write took at least the threshold and ended
+  at or after the first call's stop mark.
   A slow failed worker write alone does not skip an early Stop pass (it used to: that
   discarded the capture of a store that had healed after the worker's write was cut; the
   regression test is `#5604 A1`, which fails against the code without the lateness gate).
   A `static_assert` requires seven stop budgets to fit in half the grace (a margin rule, not
   a derived bound; it does not count callers queued on `KvStore::mu_` behind the lowering).
-  **Target (AC1)**: at most seven stop budgets (7 s): six enumerated waits plus one budget
+  **Target (AC1)**, per stop call: at most seven stop budgets (7 s): six enumerated waits plus one budget
   of allowance for sleep overshoot and a queued caller. The six are journal flush 1, the
   loss-ledger write, journal flush 2, the Stop pass (its wall is checked only from the
   second tuple on, so it can make two writes, a slow success followed by a failing one,
@@ -3720,7 +3776,7 @@ since they're hardening ON TOP OF an already-correct #2818 fix, not a defect in 
   **Trade-off (journal-record loss is an F14 precondition, accepted below)**: an external
   process that holds the kv store locked for 1 to 5 s at the shutdown instant now fails the
   stop-time writes that a 5 s budget would have survived.
-  The cost is one recapture of the affected baselines at the next boot (a file that drifted
+  The cost is one recapture at the next boot of each affected baseline that no stop call saves (a file that drifted
   between a lost capture and that boot is accepted as the baseline), a stale (never
   corrupt) loss ledger, and, with `prefer_spark_` true, **lifecycle-journal audit records
   still pending after the last stop-time flush**: they are held only in memory and are
@@ -3743,8 +3799,23 @@ since they're hardening ON TOP OF an already-correct #2818 fix, not a defect in 
   `file-hash-equals` rule with no authored hash, whose seed read found NO persisted record (an
   Absent read). It does NOT see:
 
-  - (a) a Malformed record, a boot read error or a fingerprint mismatch (a retarget), all of
-    which also re-baseline;
+  - (a) a fingerprint mismatch (a retarget), which also re-baselines. A Malformed record and a
+    boot read error are no longer in this list: each is counted, once per rule per boot and
+    disjointly from the Absent count and from each other, a Malformed record by the tag
+    `yuzu.guardian_baseline_malformed_at_boot` (gauge
+    `yuzu_fleet_guardian_baseline_malformed_at_boot`, #8019) and a read error on a rule's
+    baseline record, for a rule whose row the same walk had read, by the tag
+    `yuzu.guardian_baseline_unreadable_at_boot` (gauge
+    `yuzu_fleet_guardian_baseline_unreadable_at_boot`, #5718). Both are boot walk only,
+    per-boot counts that are not retained, and monitor-only. The unreadable tag does NOT count a
+    store-wide fault (the walk lists the cached rules through a call that returns an empty list
+    on an error, so it sees no rules and runs no lookup; follow-up, to be filed) or a read
+    error on a later push re-arm. The read-error case is exercised
+    by dropping the `kv_store` table through a second connection inside the re-arm fault hook
+    (after the rule row is read, before the seed read) and recreating it in the seed-read hook.
+    The persist-side "write anyway" on a read error of the pre-write re-check is still
+    unsignalled; its decision is recorded in `docs/user-manual/guaranteed-state.md`
+    ("The write-side re-check read error is not signalled");
   - (b) a retarget whose new capture was never written before a crash (the old record still
     reads Ok);
   - (c) a capture that was never staged while an older record under that rule id exists (for
@@ -3784,10 +3855,17 @@ since they're hardening ON TOP OF an already-correct #2818 fix, not a defect in 
   unbounded by this change. A stop
   queued behind an `apply_rules` is not cut by the lowering for a Forced drain (up to two
   failures of 1 s: its 2 s wall ends it) or a hung `watch()` (pre-existing). The stage
-  evidence is still sampled. The Stop pass runs once per engine: a second `stop()` call
-  (`run()`'s exit teardown, the destructor) returns before it, so a store that heals between
-  the two calls does not get back a capture the first call skipped or failed (pre-existing
-  from #4045; pinned by a test, not changed here; tracked as #5641).
+  evidence is still sampled. Every `stop()` call runs the staging sweep and a Stop pass
+  (changed by #5641; before it only the first call did). A later call is another chance, not a
+  guarantee, for what an earlier one failed to write, did not reach before its wall ran out, or
+  could not stage. A pass skipped as late is skipped again by every later call. Lateness is
+  judged only when a pass starts: a later pass that would start 18 s or more after the first
+  call's mark, on a shutdown with slow-store evidence at that point, is skipped whole, and one that starts
+  earlier runs to its own budget (the same between-tuple budget and SQLite busy budget as the
+  first). The sweep, lock waits, logging, slow successful writes and a stalled disk are not
+  bounded, and the destructor's call arms no shutdown deadline of its own (under a Windows
+  service, the 20 s wait for `service_main`, `kServiceMainDrainGrace`, counted from the SCM
+  dispatcher's return, can still hard-exit the process).
   Supervisor stop timeouts are implicit and may be shorter than the 20 s grace (Docker
   agent services stop at 10 s, so exit code 4 never appears there; tracked as #5643). A remaining-deadline
   wall threaded through every stage was considered and not done.
@@ -4256,7 +4334,7 @@ at engine level. That run is a flip-gate line, not a merge gate for #3972.
 
 **#4685** (Guardian: Unsupported rules not re-reconciled after a File/Registry episode, #4658)
 - Detection signal: none dedicated. The fleet query and the agent log below are hints, not proof,
-  and no alert ships (last bullet).
+  and no alert ships on this condition (last bullet).
   - Fleet (aggregate: the gauges are server-side sums and cannot name a host). The query below
     returns a series while `yuzu_fleet_spark_unsupported` for the mechanism is above zero and
     that mechanism's `yuzu_fleet_spark_mechanisms` series equals `yuzu_fleet_spark_reporting`
@@ -4288,15 +4366,30 @@ at engine level. That run is a flip-gate line, not a merge gate for #3972.
     `spark_registry: sweeper failing persistently` and
     `spark_registry: sweeper pass recovered after N failure(s)`), shows a rule was classified
     during the episode; it does not show the rule is still unsupported afterwards. Two limits:
-    an empty search proves nothing because the agent log is not flushed per line (#4608), and
+    an empty search proves nothing because the agent does not flush its log file after every line
+    (#4608; made precise 2026-11-29, #2084: it sets `flush_on(warn)`, so a line at warn or above
+    is flushed once the log writer thread has written it, while an info line is not flushed to a
+    log file on its own, and the asynchronous hand-off discards the oldest queued line when its
+    queue is full, `agents/core/src/log_handoff.cpp`), and
     the Guardian line and the `recovered` lines are logged at info level, so `--log-level warn`
     hides them (the `failing persistently` lines are error level).
-  - Alerts. None ships: `docs/prometheus/yuzu-alerts.yml` deliberately has no
-    `YuzuSparkUnsupported` rule and none on `yuzu_fleet_spark_mechanisms`. The per-mechanism
-    alert is tracked in #2084 and must ship before the flip. An alert on the query above also
-    wants the `for:` hold `docs/user-manual/metrics.md` gives for the mechanism series (at least
-    two heartbeats, 60 s at the default 30 s heartbeat; a paging alert at least 10 minutes,
-    tuned on fleet data).
+  - Alerts. None ships on the query above: `docs/prometheus/yuzu-alerts.yml` deliberately has no
+    `YuzuSparkUnsupported` rule. The per-mechanism alert that #2084 tracked as a flip
+    precondition has shipped for Windows File and Registry (`YuzuSparkFileMechanismInert` and
+    `YuzuSparkRegistryMechanismInert`, severity warning). Those two read the mechanism
+    shortfall, not this stuck `unsupported` state. Owner ruling (Dave, 2026-11-28, conditional
+    on a live firing, run the same day: it succeeded for the File alert, and the Registry alert
+    reached pending only; what it covered is in `docs/user-manual/guaranteed-state.md`): their
+    warning severity, and leaving out #2084's
+    "while `yuzu_fleet_spark_unsupported` is above zero" condition, are accepted as satisfying
+    that precondition. The ruling covers that alert precondition only. The alerts are not tuned
+    on fleet data and cover neither Service nor another operating system. Owner ruling (Dave,
+    2026-11-29): the liveness remainder of #2084, a dead or wedged Spark worker that is not
+    reported (#8985), still blocks the flip; it must be resolved or
+    explicitly accepted before the flip.
+    An alert on the query above also wants the `for:` hold `docs/user-manual/metrics.md` gives
+    for the mechanism series (at least two heartbeats, 60 s at the default 30 s heartbeat; a
+    paging alert at least 10 minutes, tuned on fleet data).
 - Operator action: none today (see the compensating control). Once Spark is live the gap does
   not announce itself: an Unsupported placement returns `ReconcileOutcome::Inert`, which by
   design does not hold `policy_generation` (`guardian_engine.cpp`, `apply_rules()`), so the
@@ -4350,13 +4443,15 @@ at engine level. That run is a flip-gate line, not a merge gate for #3972.
   accurate description). `boot_inert` stays agent-local only - it is never serialised onto the
   wire or into the heartbeat, so the fleet-level query and the promtool fixtures in this entry's
   Detection signal bullet remain accurate as a description of the REMAINING (boot-inert-only)
-  case, and the per-mechanism alert this entry's Detection signal bullet says is missing (tracked
-  in #2084) is still missing - this fix adds no new telemetry. Registry parity for every test.
+  case, and the per-mechanism alert this entry's Detection signal bullet once recorded as
+  missing has since shipped for Windows File and Registry (#2084, see that bullet) - the #4685 fix itself adds
+  no new telemetry. Registry parity for every test.
 - Owner: fixed ahead of PR-5 by the author of the #4685 fix series, not deferred to the PR-5 (F14
   flip) author as this entry originally assumed.
 - Milestone: #4685 itself - fixed and merged via PR #5021.
 - Revisit trigger: fired, and resolved. Criterion-10 sign-off and the F14 flip are no longer
-  blocked by this entry, now that PR #5021 has merged. What changed: the pre-fix "capability set
+  blocked by this entry, now that PR #5021 has merged (note added 2026-11-29, #2084: the separate
+  #2084 liveness blocker recorded above, under this entry's "Alerts" item, still applies). What changed: the pre-fix "capability set
   keys off the UNION `inert`" defect (Detection signal/Operator action/Compensating control above)
   is fixed by the additive `boot_inert` split described in the paragraph above - a runtime-degraded
   episode no longer strands a rule `Unsupported` with nothing to re-reconcile it on recovery. The
@@ -4370,13 +4465,21 @@ Registry while holding `mu_`; found by #4658's governance run)
 - Detection signal: none dedicated, before or after the fix. Before: a stalled sink on the
   Registry sweeper showed only as `arm()`/`disarm()` latency on the registry type (the
   `SparkEngine` per-type lock queued behind the mechanism's `mu_`), with `stats()` still live, so
-  `yuzu.spark_mechs` and every counter read healthy. After: the stall is confined to the sweeper's
-  own loop; a re-arm or establishment report it owes waits for the sink, `stop()`'s join waits for
-  it, and nothing else does. No alert ships and the fleet series cannot see a sink stall on either
-  mechanism; the agent log itself is what is stalled.
+  `yuzu.spark_mechs` and every counter read healthy. After (corrected 2026-11-29, #2084; this
+  sentence said the sweeper's own loop and `stop()`'s join waited for the sink): since #4666
+  PR-2 the agent logs through an asynchronous hand-off (`agents/core/src/log_handoff.cpp`,
+  `overrun_oldest`), so a blocked sink does not by itself hold up the File worker's or Registry
+  sweeper's loop, or `stop()`'s join of that thread. It holds up the log writer thread: lines
+  arrive late and, once the queue is full, the oldest are discarded. No alert ships and the fleet
+  series cannot see a sink stall on either mechanism; the agent log itself is what is stalled.
+  Read from the code, not measured on these two mechanisms. The same correction applies to the
+  "shared worker-loop stall" wording in the Revisit trigger bullet below.
 - Operator action: none specific to Yuzu. Find and clear the sink stall (a reader-less stderr
-  pipe under journald/Docker, a full or hung log volume, a stuck rotation); a restart is bounded
-  by the 20 s `ShutdownDeadlineGuard` ending in `hard_exit(4)` if the sink is still blocked.
+  pipe under journald/Docker, a full or hung log volume, a stuck rotation). Corrected
+  2026-11-29 (#2084; this bullet said a restart was bounded by the 20 s `ShutdownDeadlineGuard`
+  ending in `hard_exit(4)`): if a sink is still blocked at shutdown, the log teardown gives up
+  after 2 s (`kLogTeardownGrace`) and the process exits with code 5 (`kLogTeardownExitCode`,
+  `agents/core/src/log_handoff.hpp`). The 20 s guard is not what bounds this path.
 - Compensating control: `prefer_spark_` is false in production, so no rule is armed through
   Spark and the Registry sweeper serves no watches; its failure branch needs a pass to throw
   (allocation failure) with something due, which an observe-only engine with no watches never
@@ -4602,6 +4705,15 @@ at that point, or no later than the PR-5 merge if that comes first, they must be
 emission moved behind a bounded non-blocking hand-off; left unrecorded they ship into the flip as
 permanent unconditional log volume. The retirement and the hand-off are tracked in #4666.
 
+**Note (2026-11-29, #2084): the paragraph below is kept as written on 2026-09-20; its
+present-tense statements that these lines are written synchronously, and that a blocked log sink
+stalls the thread writing one, are superseded.** The agent's lines now go through the
+asynchronous log hand-off (#4666 PR-2, `agents/core/src/log_handoff.cpp`, `overrun_oldest`) and
+`T_server` through its own asynchronous logger (#4666 PR-4,
+`server/core/src/guardian_ingest.cpp`). A blocked agent log sink now stalls log delivery and the
+log teardown (2 s, exit code 5), not the writing thread. The status updates of 2026-09-25,
+2026-09-28 and 2026-10-03 that follow the paragraph record the change.
+
 **NEW precondition for the F14 flip (added 2026-09-20, #4606 Gate 8 adjudication): synchronous
 benchmark log writes on the detection and delivery threads must be gone or non-blocking before
 `prefer_spark` goes true.** The lines are written synchronously: `T_detect` on the Spark consumer
@@ -4755,19 +4867,27 @@ driver.
 not re-reconciled on recovery) is now SATISFIED - fixed and merged via PR #5021
 (the additive `boot_inert` field, `guardian_engine.cpp`'s capability filter narrowed to
 `!boot_inert`); see its section 5 entry, now closed. The
-per-mechanism fleet alert tracked in #2084 must ship before the flip as well; it is an episode
-detector, not a stuck-state detector (its `for:` hold means it does not see an episode shorter than
-the hold, and short episodes are the ones that leave rules stuck), and this entry tracks no alert
+per-mechanism fleet alert tracked in #2084 was a precondition as well: it has shipped for Windows
+File and Registry and, by owner ruling (Dave, 2026-11-28), satisfies that alert precondition only
+(terms in the section 5 #4685 entry). Owner ruling (Dave, 2026-11-29): the liveness remainder of
+#2084, a dead or wedged Spark worker that is not reported (#8985), remains a
+precondition for the flip: resolved or explicitly accepted before it. The shipped alert
+is an episode detector, not a stuck-state detector
+(its `for:` hold means it normally does not see an episode shorter than the hold, and short
+episodes are the ones that leave rules stuck), and this entry tracks no alert
 on the section 5 query. #4704 (a blocked log sink stalled the Registry sweeper WHILE IT HELD
 `mu_`, so `arm()`/`disarm()` on that mechanism stalled with it; File's equivalent lines were
 already off-lock) is FIXED (PR #5004, merged `063885c9e`): both mechanisms now write their pass-outcome
-lines off-lock, see the section 5 entry. What remains is the shared, disclosed limit that a
-stalled sink stalls the worker's own loop, bounded only on shutdown (R5.7 (g)(4)) - plus the
+lines off-lock, see the section 5 entry. What remains is the shared, disclosed limit of R5.7
+(g)(4), corrected 2026-11-29 (#2084; this sentence said a stalled sink stalls the worker's own
+loop, bounded only on shutdown, and that #4666's async log hand-off was still to be wired in):
+#4666 PR-2 has wired that hand-off in as the process's default logger, so a blocked sink stalls
+log delivery and the log teardown (2 s, exit code 5), not the worker's loop - plus the
 residual per-key warn sites named in #4999 (Registry) and #5002 (File, untracked mirror,
 filed post-#4704), both currently gated by the same `prefer_spark_=false` compensating
-control and likely superseded once #4666's async log hand-off is wired in as the process's
-default logger (its own PR-2 is already a blocking F14 precondition here for unrelated
-reasons).**
+control. With the hand-off in place those lines cost formatting and a queue push under the
+lock, not sink I/O; both issues were still open on 2026-11-29, and whether their per-site
+change is still wanted is to be re-checked on them.**
 
 Two fault-injection scenarios designed at that governance run are not yet run. Their tracking,
 stated precisely: the slow or blocked log sink with Spark live (the drain worker once
@@ -4782,6 +4902,15 @@ parked inside the sink on one of its own pass-outcome lines, is pinned by #4704'
 (`[spark][mechanism][windows][logofflock]`, `tests/unit/test_spark_mechanism.cpp`), which prove a
 `mu_` taker completes while the sweeper is parked. The related findings stay ledgered under
 `4606-up1` through `4606-up6`, `4606-sre-no-removal-plan` and the Gate 8 findings `4606-g8-*`.
+
+**Note (2026-11-29, #2084) on the paragraph above.** The sink stall it refers to was that of a
+synchronous write; since #4666 PR-2 a blocked sink does not by itself stall the writing thread
+(read from the code; not measured here for the legacy path or for the File and Registry
+mechanism workers). On the first scenario: a #4666 comment dated 2026-09-28 reports that the
+rig scenario was run and passed (Linux, Service rules only, with a local `prefer_spark` patch).
+The results document that comment names is not on `dev`, so this note records the report and
+does not verify it. #4666 was closed on 2026-10-27. No gate item is marked met by
+this note.
 
 1. **P3 - enforce cutover** (now includes #2233 item 8 as a prerequisite, ruled 2026-09-02 per
    §3 row 8). Runs

@@ -58,8 +58,11 @@ metadata:
     request and is off until enabled. A pid that has been reused since an earlier inspect, or a
     process that changed during the read, is refused rather than guessed. The first row is a
     status row stating whether the read was complete. On Linux the read is made through
-    /proc, so on a host that mounts /proc with hidepid 2 or above another account's process
-    reads as no_such_process_or_hidden. On macOS only sched is read, and of it only the nice
+    /proc, and on a host that mounts /proc with hidepid 2 or above a pid that is not found reads
+    as no_such_process_or_hidden, because a missing process and a hidden one cannot be told apart
+    there. The packaged agent holds CAP_SYS_PTRACE and reads other accounts' processes on such a
+    host; an agent without it (a container, a dev launch or an opted-out unit) gets that answer
+    for another account's live process. On macOS only sched is read, and of it only the nice
     value through libproc (a completed read answers CONSTRAINED: sched:nice_only, or
     sched:malformed for a nice value outside -20 to 20); the other five facets always answer
     unsupported (not_exposed_by_libproc or no_os_equivalent). The nice_only and unsupported

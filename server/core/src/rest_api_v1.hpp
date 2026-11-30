@@ -22,6 +22,7 @@
 #include "dex_score_policy_writer.hpp" // DexScorePolicyWriteDeps: PUT/DELETE /dex/score-policy
 #include "dex_perf_api.hpp" // ADR-0031 WS-A4: the public in-process DEX app-perf-over-time API seam
 #include "device_api.hpp" // ADR-0031 WS-A4 wave 2: the public in-process DEVICE API seam
+#include "guardian_push_intent.hpp" // #5718: PushIntentFn -- GuardianPushFn's fourth parameter
 #include "guardian_api.hpp" // ADR-0031 WS-A4 (ninth family): the public in-process Guardian-read API seam
 #include "network_perf_model.hpp"
 #include "event_emit.hpp"     // EmitEventFn: the httplib adapter half (execution_mutation.hpp takes only the request-free hook)
@@ -111,12 +112,11 @@ namespace yuzu::server {
 
 namespace detail {
 // --- /api/v1/dex/devices/{id}/live tuning (TEST SEAM, not a request knob) ---
-// The synchronous live-read handler bounds its blast radius with an in-flight cap
-// (UP-1/2/3: keeps httplib workers free for the dashboard, SSE and health probes)
-// and a bounded poll. These default to production values; unit tests lower them to
-// exercise the 429 (cap) and 504 (timeout) branches without real concurrency or a
-// ~20s wall. Process-global by design — the cap is a whole-server budget.
-std::atomic<int>& live_max_inflight();     // default 4 (strictly below the worker pool)
+// The synchronous live-read handler bounds its blast radius with a bounded poll. The poll
+// budget defaults to its production value; unit tests lower it to exercise the 504 (timeout)
+// branch without a ~20s wall. The concurrency cap is not a seam: it is the `kLiveRead` surface of
+// the shared held-open `StreamBudget` (per principal `kPerPrincipalLiveRead`, across principals
+// `kLiveReadSurfaceCap`), so a test exercises it by passing a budget of its own.
 std::atomic<int>& live_poll_max_polls();   // default 40
 std::atomic<int>& live_poll_interval_ms(); // default 500
 // DELETE /api/v1/quarantine/{agent_id}: how many times (one per live_poll_interval_ms) the handler
@@ -344,7 +344,18 @@ public:
     /// in-scope agents, build the GuaranteedStatePush from the store, and deliver via
     /// the agent dispatch path. Returns the number of agents pushed to, or -1 on an
     /// invalid scope expression. Injected from server.cpp where the registry/scope live.
-    using GuardianPushFn = std::function<int(const std::string& scope, bool full_sync)>;
+    /// `emit_verdicts` (#5718) is the per-push census-resync flag: it asks each agent for a
+    /// fresh verdict from every healthy, unchanged rule. It rides GuaranteedStatePush field 4
+    /// and is never persisted.
+    ///
+    /// `on_intent` (#5718, G8-CO-B): called ONCE by the fan-out with the resolved target list,
+    /// after every read the push depends on and before the first send; the route writes its
+    /// `attempted` audit row from it (guardian_push_intent.hpp). It returning false (the row
+    /// could not be stored; the route has already answered 503) makes the fan-out send nothing
+    /// and return `guardian::kPushAuditRefused` (-3). An empty `on_intent` is skipped.
+    using GuardianPushFn = std::function<int(const std::string& scope, bool full_sync,
+                                             bool emit_verdicts,
+                                             const guardian::PushIntentFn& on_intent)>;
     // ADR-0031 WS-A4 (fifth family): the former `DexFleetFn` register_routes
     // param is RETIRED. The DEX read handlers now route through the `DexApi`
     // seam, which obtains the fleet denominator via its OWN FleetFn (wired into
@@ -892,6 +903,14 @@ public:
         const std::string& target_type, const std::string& target_id, const std::string& detail)>;
     void set_audit_as_session_fn(AuditAsSessionFn fn) { audit_as_session_fn_ = std::move(fn); }
 
+    /// True while the server is draining or stopping (`ServerImpl::draining_` or
+    /// `stop_requested_`, the same predicate MCP's `set_draining_fn` reads). The per-device live
+    /// read and the quarantine release-confirm wait refuse a NEW wait while it holds: a live read
+    /// holds an HTTP worker for up to the poll budget, and the shutdown drain waits only for the
+    /// reads it counted. Unset (tests, a deployment with no drain) = never draining. MUST be
+    /// called BEFORE `register_routes()` (captured by value).
+    void set_draining_fn(std::function<bool()> fn) { draining_fn_ = std::move(fn); }
+
     /// The score policy writer behind GET/PUT/DELETE /api/v1/dex/score-policy: the observed
     /// store read, the store conditional writes and the provider (`audit` is bound per request
     /// by the handler). Unset = the three routes answer 503 "runtime config store
@@ -904,6 +923,7 @@ public:
 private:
     std::optional<DexScorePolicyWriteDeps> dex_score_policy_writer_;
     AuditAsSessionFn audit_as_session_fn_;
+    std::function<bool()> draining_fn_; // see set_draining_fn
     EnginePrincipalStore* engine_principal_store_{nullptr};
     UserExistsFn user_exists_fn_;
     const ForensicsPluginSet* forensics_plugins_{nullptr}; // #4990 - see set_forensics_plugin_set

@@ -15,6 +15,8 @@
 /// must not be described as such. Matching is segment-boundary, never a bare prefix; for a
 /// not-yet-existing leaf it is ASCII-case-insensitive on Windows and macOS.
 
+#include <local_path_policy.hpp> // yuzu::shared::local_path::posix_spelling_matches (pure)
+
 #include <cstddef>
 #include <string>
 #include <string_view>
@@ -142,6 +144,9 @@ struct Set {
 /// guard. A path whose canonical form is `/proc/<digits>/<name>` (or `/proc/<digits>/task/<tid>/<name>`)
 /// is refused when `<digits>` is `own_pid` (the agent: its environ carried the enrolment token) for
 /// EVERY name under it, and for any other pid when `<name>` is one of the secret-bearing files below.
+/// The list also names entries the kernel serves only after a ptrace access check (`stat`, `io`,
+/// `personality`, `wchan`, `pagemap`): the CAP_SYS_PTRACE grant would otherwise open them for other
+/// accounts (ADR-3009).
 /// `/proc/self` and `/proc/thread-self` are symlinks, so a canonicalised path already names the pid;
 /// the literal spellings are refused as well for a caller that passes a non-canonical string.
 /// Pure; non-Linux callers never pass a /proc path (it simply does not match there).
@@ -170,11 +175,29 @@ struct Set {
         tail = tail.substr(s2 + 1);
     }
     const auto first = tail.substr(0, tail.find('/'));
-    for (std::string_view name : {"environ", "mem", "maps", "smaps", "smaps_rollup", "cmdline", "fd",
-                                  "fdinfo", "auxv", "stack", "syscall", "mountinfo", "cwd", "root", "exe"})
+    for (std::string_view name :
+         {"environ", "mem", "maps", "smaps", "smaps_rollup", "numa_maps", "map_files", "cmdline",
+          "fd", "fdinfo", "auxv", "stack", "syscall", "mountinfo", "cwd", "root", "exe", "stat", "io",
+          "personality", "wchan", "pagemap"})
         if (first == name)
             return true;
     return false;
+}
+
+/// `is_proc_secret_path` on the CALLER'S spelling, judged before any resolution. Once resolved, a kernel
+/// link (`/proc/<pid>/exe`, `cwd`, `root`, `fd/<n>`) answers as its target and the canonical path no
+/// longer names /proc, so a test of the canonical path alone never sees it. `raw` is made absolute
+/// against `cwd` (the caller's working directory) and judged twice: with `..` kept (`/proc/77/cwd/..`
+/// still names `cwd`) and with `..` folded (`/tmp/../proc/77/cwd`). `//` and `.` collapse in both.
+/// A relative `raw` with no usable `cwd` cannot be judged and is refused. Pure.
+[[nodiscard]] inline bool is_proc_secret_spelling(std::string_view raw, std::string_view cwd,
+                                                  long own_pid) {
+    namespace lp = yuzu::shared::local_path;
+    if (raw.empty())
+        return false;
+    const auto spells_secret = lp::posix_spelling_matches(
+        raw, cwd, [own_pid](std::string_view s) { return is_proc_secret_path(s, own_pid); });
+    return !spells_secret || *spells_secret;
 }
 
 /// POSIX (macOS in particular): `/dev/fd/N`, `/dev/stdin`, `/dev/stdout`, `/dev/stderr` name the

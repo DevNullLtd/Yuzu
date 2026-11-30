@@ -19,6 +19,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <yuzu/agent/plugin_loader.hpp>
+#include "plugin_pin.hpp"
 #include <yuzu/plugin.h>
 #include <yuzu/plugin.hpp>
 
@@ -112,6 +113,7 @@ std::optional<LoadedPlugin> load_plugin() {
     auto loaded = yuzu::agent::PluginHandle::load(path);
     if (!loaded)
         return std::nullopt;
+    yuzu::test::pin_loaded_plugin(*loaded); // #7872: bounded helpers can outlive dlclose
     const auto* d = loaded->descriptor();
     if (!d)
         return std::nullopt;

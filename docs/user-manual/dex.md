@@ -687,12 +687,23 @@ does (agentic-first parity):
 - **`GET /api/v1/dex/devices/{id}/observations/{event_id}`**, one observation's
   detail (scoped, audited fail-closed as `dex.observation.view`; an unknown or
   foreign event id is a 404).
-- **`POST /api/v1/dex/devices/{id}/live?kind=uptime|processes`**, the "Get live
+- **`POST /api/v1/dex/devices/{id}/live?kind=<kind>`** (`kind` is one of `uptime`, `processes`, `disk`, `hw_disks`, `hw_memory`, `hw_processors`, `hw_drivers`, `battery`, `thermal`, `smart` or `volumes`), the "Get live
   info" read: it dispatches a read-only instruction to the device and waits up to
-  about 20 seconds for the result (hence POST, not GET). Needs scoped `Read` and
-  `Execute`, audited before dispatch (`device.live.uptime` or
-  `device.live.processes`), and answers 429, 502, 503 or 504 when the device
-  cannot answer in time.
+  about 20 seconds when the store answers quickly (never longer than the 25 second poll deadline plus one 0.5 second interval and one store read) for the result (hence POST, not GET). Needs scoped `Read` and
+  `Execute`, plus a third, global grant: `Inventory:Read` for the dispatched pair (a custom role
+  without it gets a `403` `dispatch denied: reason=forbidden`; see the REST reference), audited before dispatch (the kind's own
+  `device.live.<kind>` verb), and answers 409, 422, 403, 429, 502, 503 or 504
+  when the device cannot answer (see the REST reference). It answers only after
+  the device has finished: partial output without a final row is never
+  returned, except an answer already over the size cap, which the MCP tool cuts
+  and flags `truncated` at once (REST refuses it). A chunk the server failed to
+  store cannot be detected, so a complete-looking list can have a hole. The reply is stored in the
+  response store for `response_retention_days` (90 by default), and process paths
+  can contain user names, so treat it as personal data. The MCP tool
+  `get_device_live` is its twin and shares its limit of 2 reads per caller and
+  4 in all; the tool is labelled as an action, not a passive read (not read-only,
+  not idempotent), because every call dispatches a command to the device, writes
+  audit rows and stores the result.
 
 The signal endpoints take a `window` of `24h`/`7d`/`30d`/`all` (and the
 catalogue rollup + per-signal drill-down additionally take the optional `os`

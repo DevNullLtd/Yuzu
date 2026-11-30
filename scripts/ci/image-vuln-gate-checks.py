@@ -225,16 +225,18 @@ ENTRY_KEYS = ("id", "paths", "purls", "statement", "expired_at", "approved_by",
 LIST_KEYS = ("paths", "purls")
 GRYPE_ENTRY_KEYS = ("id", "package_name", "package_version", "package_type", "statement", "expired_at",
                     "approved_by", "approved_on", "approval_ref")
-# grype 0.121.3 matches an ignore rule's package version and type by equality,
-# but its package NAME as an anchored regular expression: checked 2026-11-20
-# against a real match, `er+lang`, `erl[a]ng`, `erlang|zzz`, `e\wlang` and
-# `^erlang$` all suppressed package `erlang`, `erlang++` (an invalid pattern)
-# suppressed nothing, while `e.lang`, `rlang` and `erlan` did not match (`.` is
-# read literally). So a name may hold only characters grype reads literally:
-# no `+`, brackets, `|`, `\`, `^`, `$`, `*`, `?`, parentheses or braces. A
-# package whose name needs one (libstdc++) cannot be accepted here; its finding
-# fails the gate until it is fixed. No field may hold whitespace either, so an
-# entry cannot be read as wider than one package version.
+# grype 0.121.3 (grype/match/ignore.go) compares an ignore rule's package
+# version and type by equality. It compares the package NAME by equality too,
+# unless the name holds a character it reads as regular-expression syntax (a
+# plain `.` is not one), when it matches the name as an anchored regular
+# expression: checked 2026-11-20 against a real match, `er+lang`, `erl[a]ng`,
+# `erlang|zzz`, `e\wlang` and `^erlang$` all suppressed package `erlang`,
+# `erlang++` (an invalid pattern) suppressed nothing, while `e.lang`, `rlang`
+# and `erlan` did not match. So a name may hold only characters grype reads
+# literally: no `+`, brackets, `|`, `\`, `^`, `$`, `*`, `?`, parentheses or
+# braces. A package whose name needs one (libstdc++) cannot be accepted here;
+# its finding fails the gate until it is fixed. No field may hold whitespace
+# either, so an entry cannot be read as wider than one package version.
 GRYPE_PACKAGE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,213}$")
 GRYPE_PACKAGE_VERSION = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+:~-]{0,127}$")
 GRYPE_PACKAGE_TYPE = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
@@ -591,7 +593,7 @@ def grype_scope_errors(tag, e, errors):
             errors.append(f"{tag}: no `{k}` ({what}; never a bare id: an entry is one package version)")
         elif not rx.match(v):
             errors.append(f"{tag}: {k} {v!r} must be {what}, with no whitespace, glob or regular-expression "
-                          f"character (grype reads a package name as a regular expression)")
+                          f"character (grype reads a name holding such a character as a regular expression)")
     t = e.get("package_type")
     if t is not None and not GRYPE_PACKAGE_TYPE.match(t):
         errors.append(f"{tag}: package_type {t!r} must be a grype package type (lower-case, e.g. apk, binary)")
@@ -1394,16 +1396,20 @@ def cmd_grype_components(path, names):
         name, ver, purl = comp.get("name"), comp.get("version"), comp.get("purl")
         if isinstance(name, str) and isinstance(ver, str) and ver and isinstance(purl, str) \
                 and purl == f"pkg:generic/{name}@{ver}":
-            found.setdefault(name, ver)
+            found.setdefault(name, []).append(ver)
     missing, wrong = [], []
     for spec in names:
         n, _, want = spec.partition("=")
-        if n not in found:
+        vers = sorted(set(found.get(n, ())))
+        if not vers:
             missing.append(n)
-        elif want and found[n] != want:
-            wrong.append(f"{n} {found[n]} (expected {want})")
+        elif want and vers != [want]:
+            # Every catalogued copy must be the pinned one: a second, older
+            # runtime in the image is matched by the gate scan but would
+            # otherwise pass this coverage check on the first one found.
+            wrong.append(f"{n} {', '.join(vers)} (expected {want})")
         else:
-            print(f"component_{n}={found[n]}")
+            print(f"component_{n}={vers[0] if len(vers) == 1 else ','.join(vers)}")
     if wrong:
         print(f"grype catalogued {', '.join(wrong)}: a version grype misread, or an image whose runtime is not "
               f"the one the gate's table pins", file=sys.stderr)
@@ -1412,6 +1418,37 @@ def cmd_grype_components(path, names):
               f"could not "
               f"match its vulnerabilities", file=sys.stderr)
     return 1 if missing or wrong else 0
+
+
+_OS_DB_CATALOGERS = frozenset({"dpkg-db-cataloger", "apk-db-cataloger", "rpm-db-cataloger"})
+
+
+def cmd_grype_os_packages(path):
+    """Count the components grype read from an OS package database in its CycloneDX.
+
+A component counts when syft's `syft:package:foundBy` property names an OS package-database
+cataloger. A purl prefix is not enough: syft also emits `pkg:deb/` components from ELF
+`.note.package` sections (`elf-binary-package-cataloger`), which stay present when the database
+is no longer read."""
+    try:
+        d = _load_json_object(path, "grype CycloneDX output")
+        if d.get("bomFormat") != "CycloneDX":
+            raise ValueError(f"{path} is not CycloneDX output (no bomFormat)")
+        # CycloneDX omits the key when there are no components: that is a count of 0.
+        comps = d.get("components", [])
+        if not isinstance(comps, list):
+            raise ValueError(f"{path}: components is not a list")
+    except (OSError, ValueError, RecursionError) as e:
+        print(f"grype os packages: cannot read {e}", file=sys.stderr)
+        return 1
+    def from_db(c):
+        props = c.get("properties") if isinstance(c, dict) else None
+        return isinstance(props, list) and any(
+            isinstance(p, dict) and p.get("name") == "syft:package:foundBy"
+            and p.get("value") in _OS_DB_CATALOGERS for p in props)
+    n = sum(1 for c in comps if from_db(c))
+    print(f"os_packages={n}")
+    return 0
 
 
 def cmd_grype_report(path):
@@ -1503,6 +1540,8 @@ def main(argv):
                 return cmd_grype_db_providers(pos[0], pos[1:], f.get("--waivers"))
         elif len(argv) >= 3 and argv[0] == "grype-components":
             return cmd_grype_components(argv[1], argv[2:])
+        elif len(argv) == 2 and argv[0] == "grype-os-packages":
+            return cmd_grype_os_packages(argv[1])
         elif len(argv) == 2 and argv[0] == "grype-report":
             return cmd_grype_report(argv[1])
         elif argv and argv[0] == "db-age":
