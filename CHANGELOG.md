@@ -14,7 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > `Changelog fragments` CI check). Entries below predate the fragment
 > convention and will be promoted normally at the next release.
 
-## [0.16.0] - 2026-11-27
+## [0.16.0] - 2026-11-30
 
 ### Added
 
@@ -1021,6 +1021,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The Guardian heartbeat reconcile now delivers to an agent whose session on this replica cannot deliver (HA WS-5, #5685).** A replica that holds a session for an agent but has no delivery path of its own (a session adopted from a gateway replay before its CONNECTED reaches that replica) used to count the push as `undelivered` on `yuzu_server_system_reserved_push_total` and nothing else, leaving the agent unreconciled. It now reads the agent's route once and queues the push for the cluster that owns it, only when the route is routable and names this replica's session. A degraded route read sends nothing and is an `ABORTED` reconcile counted `result="degraded"`. `yuzu_server_guardian_reconciles_total` gains `sent_remote` and `undelivered` (both new series), and a remote push's audit row ends `via the route directory`. The server is still one supported replica; two replicas can each push one agent (convergent, per-replica budget and claim), and an agent with no session on a replica still reports `no_session` until the gateway's replay lands there.
 
 - **Real software titles stop minting empty, wrong-edition or split keys.** The title normaliser reads an edition word as an edition only after a title word (`Home` is a title, `Pro Display Calibrator` has no `pro` edition), drops `edition` after an architecture or edition word (`7-Zip 26.04 (x64 edition)` is `7-zip`), drops a bare `-` separator, and keeps the name of a Homebrew `name@version` (`openssl@3` is `openssl`, version `3`). The vendor normaliser strips only a trailing run of legal-suffix words and never the last word (`macOS Software Signing`, `Software AG` and `Software` keep their names; `L.L.C.` is a suffix). Two follow-on changes: a curated alias whose vendor is only a legal-form word (`inc`) is now accepted instead of refused with a `400`, and a lifecycle import row whose product name is the single edition word (`pkg:generic/enterprise`) now stores a rule. The seed alias pack is `2026.11.2`, gains rows for `python3.14` and `postgresql-18`, and re-keys two seed rows (`Microsoft .NET Runtime - 8.0.1 (x64)` and the Homebrew `openssl@3`); a server with a stored pack keeps its old keys until the pack is replaced. See [Upgrading](docs/user-manual/upgrading.md). Single-year Visual C++ Redistributable titles and compound legal forms such as `GmbH & Co. KG` are unchanged (#8450, #8451); the Office `Plus` and locale residue is not fixed (#8449).
+
+- **A Windows agent build no longer fails at random while copying plugin DLLs (#8926).** The build step that gathers the plugin DLLs into `plugins\` could run while some plugins were still being linked, and failed with `[WinError 32] The process cannot access the file because it is being used by another process` on those DLLs. It now waits until every plugin has linked. A plugin added to the build must append its library to `yuzu_plugin_libs` in its `meson.build`; a lint (`tests/test_deploy_dlls_plugin_depends_lint.py`) fails if one does not.
+
+- **An agent stopped during startup no longer races its own startup.** A `SIGTERM` or
+  service stop arriving in the first moments after the agent daemon launched could run
+  Guardian and DEX-observer shutdown concurrently with their own initialisation (#2181).
+  A stop that arrives before startup has published those components now skips them, and
+  the agent's own exit path stops them as it shuts down, so such a stop still exits
+  cleanly.
+
+- **A process image over the 512 MiB hash cap now reads `hash_unavailable:too_large`, not an empty hash.** On Linux, `procfetch` (`sha1`) and `processes` (`list_hashed` and `list_tree`, `sha256`), and on macOS `procfetch`, left the hash field empty for an oversize image, where it could not be told from an unreadable image or one with no resolved path. The row now names the cause, and the image is still refused rather than hashed as a truncated prefix. The `processes` plugin on Windows and macOS is unchanged (an oversize image there is still an empty hash).
 
 ### Security
 

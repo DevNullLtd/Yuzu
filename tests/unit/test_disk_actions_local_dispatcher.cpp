@@ -615,6 +615,26 @@ TEST_CASE("disk_actions: wear above 100% is reported as read, spare is clamped",
     CHECK(worn == "smart|d|m|nvme|ssd|warning|101|7|-");
 }
 
+TEST_CASE("disk_actions: the Windows bus value and seek penalty map to the row vocabulary",
+          "[disk_actions][format]") {
+    using namespace yuzu::disk_actions;
+    // STORAGE_BUS_TYPE values; disk_actions_win.cpp static_asserts the SDK names against them.
+    CHECK(bus_from_storage_type(17) == Bus::Nvme);
+    CHECK(bus_from_storage_type(11) == Bus::Sata);
+    CHECK(bus_from_storage_type(3) == Bus::Sata);
+    CHECK(bus_from_storage_type(7) == Bus::Usb);
+    CHECK(bus_from_storage_type(10) == Bus::Sas);
+    CHECK(bus_from_storage_type(14) == Bus::Virtual);
+    CHECK(bus_from_storage_type(15) == Bus::Virtual);
+    CHECK(bus_from_storage_type(0) == Bus::Unknown);
+    CHECK(bus_from_storage_type(1) == Bus::Unknown);  // SCSI: not in this vocabulary
+    CHECK(bus_from_storage_type(16) == Bus::Unknown); // Storage Spaces: likewise
+
+    CHECK(media_from_seek_penalty(true) == Media::Hdd);
+    CHECK(media_from_seek_penalty(false) == Media::Ssd);
+    CHECK(media_from_seek_penalty(std::nullopt) == Media::Unknown);
+}
+
 TEST_CASE("disk_actions: untrusted fields cannot forge a column separator",
           "[disk_actions][format]") {
     using namespace yuzu::disk_actions;

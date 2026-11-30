@@ -22,6 +22,7 @@
 #include "dex_score_policy_writer.hpp" // DexScorePolicyWriteDeps: PUT/DELETE /dex/score-policy
 #include "dex_perf_api.hpp" // ADR-0031 WS-A4: the public in-process DEX app-perf-over-time API seam
 #include "device_api.hpp" // ADR-0031 WS-A4 wave 2: the public in-process DEVICE API seam
+#include "guardian_push_intent.hpp" // #5718: PushIntentFn -- GuardianPushFn's fourth parameter
 #include "guardian_api.hpp" // ADR-0031 WS-A4 (ninth family): the public in-process Guardian-read API seam
 #include "network_perf_model.hpp"
 #include "event_emit.hpp"     // EmitEventFn: the httplib adapter half (execution_mutation.hpp takes only the request-free hook)
@@ -344,7 +345,18 @@ public:
     /// in-scope agents, build the GuaranteedStatePush from the store, and deliver via
     /// the agent dispatch path. Returns the number of agents pushed to, or -1 on an
     /// invalid scope expression. Injected from server.cpp where the registry/scope live.
-    using GuardianPushFn = std::function<int(const std::string& scope, bool full_sync)>;
+    /// `emit_verdicts` (#5718) is the per-push census-resync flag: it asks each agent for a
+    /// fresh verdict from every healthy, unchanged rule. It rides GuaranteedStatePush field 4
+    /// and is never persisted.
+    ///
+    /// `on_intent` (#5718, G8-CO-B): called ONCE by the fan-out with the resolved target list,
+    /// after every read the push depends on and before the first send; the route writes its
+    /// `attempted` audit row from it (guardian_push_intent.hpp). It returning false (the row
+    /// could not be stored; the route has already answered 503) makes the fan-out send nothing
+    /// and return `guardian::kPushAuditRefused` (-3). An empty `on_intent` is skipped.
+    using GuardianPushFn = std::function<int(const std::string& scope, bool full_sync,
+                                             bool emit_verdicts,
+                                             const guardian::PushIntentFn& on_intent)>;
     // ADR-0031 WS-A4 (fifth family): the former `DexFleetFn` register_routes
     // param is RETIRED. The DEX read handlers now route through the `DexApi`
     // seam, which obtains the fleet denominator via its OWN FleetFn (wired into

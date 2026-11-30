@@ -89,6 +89,7 @@
 #include "rest_audit.hpp"            // detail::emit_behavioral_audit (Sec-Audit-Failed, #1647)
 #include "audited_write.hpp"        // detail::audit_attempted (the `attempted` row written before a mutation)
 #include "guardian_generation_raise.hpp" // parse_raise_request / raise_result_json / kRaiseAuditAction
+#include "guardian_push_builder.hpp" // kPushEmitVerdictsNote (the flagged-push 202 note)
 #include "password_policy.hpp"       // #5342 — check_password_policy for the password routes
 #include "credential_change_owner.hpp" // #5342 — CredentialChangeRequest/Outcome (the one-transaction write)
 #include "rotation_sweep_naming.hpp" // kApiTokenConfirmTotalMetric
@@ -722,9 +723,10 @@ static std::string reply_dispatch_denied(httplib::Response& res, const std::stri
     return token;
 }
 
-// The most process rows the REST live read renders. The MCP tool bounds its answer by truncating
-// (it says so); REST has no `truncated` field, so a result with more rows than this is answered
-// as `output_too_large` instead of being silently cut. Generous on purpose: a real host has a few
+// The most data rows (process or generic rows) the REST live read renders. The MCP tool bounds its
+// answer by truncating (it says so); REST has no `truncated` field, so a result with more rows
+// than this, or one the parser's own bound cut (live_result_json `truncated`), is answered as
+// `output_too_large` instead of being silently cut. Generous on purpose: a real host has a few
 // thousand processes, and the bound exists to cap the transient JSON tree (a 4 MiB answer is
 // ~50 000 short rows) before it is built.
 static constexpr std::size_t kLiveRestMaxRows = 20000;
@@ -1165,7 +1167,11 @@ const std::string& openapi_spec() {
       "DexDeviceScore": {"type": "object", "properties": {"agent_id": {"type": "string"}, "window": {"type": "string", "description": "Echo of the window token.", "enum": ["24h", "7d", "30d", "all"]}, "score": {"type": "integer", "description": "Experience score 0-100; -1 when no store is configured."}, "signals": {"type": "array", "items": {"$ref": "#/components/schemas/DexSignalRollupRow"}}}, "required": ["agent_id", "window", "score", "signals"]},
       "DexDeviceHistory": {"type": "object", "properties": {"agent_id": {"type": "string"}, "window": {"type": "string", "description": "Echo of the window token.", "enum": ["24h", "7d", "30d", "all"]}, "crashes": {"type": "integer"}, "hangs": {"type": "integer"}, "signals": {"type": "integer", "description": "All observation rows for the device in the window."}, "distinct_apps": {"type": "integer"}, "last_seen": {"type": "string"}, "history": {"type": "array", "items": {"type": "object", "properties": {"event_id": {"type": "string"}, "observed_at": {"type": "string", "description": "ISO-8601 timestamp."}, "obs_type": {"type": "string"}, "subject": {"type": "string"}, "reason": {"type": "string"}, "symbolic": {"type": "string"}, "component": {"type": "string"}, "metric": {"type": "number", "description": "Numeric payload, for example boot duration in ms; 0 when none."}}, "required": ["event_id", "observed_at", "obs_type", "subject", "reason", "symbolic", "component", "metric"]}}}, "required": ["agent_id", "window", "crashes", "hangs", "signals", "distinct_apps", "last_seen", "history"], "description": "Newest first, capped at 100 rows."},
       "DexObservation": {"type": "object", "properties": {"event_id": {"type": "string"}, "agent_id": {"type": "string"}, "observed_at": {"type": "string", "description": "ISO-8601 timestamp."}, "obs_type": {"type": "string"}, "subject": {"type": "string"}, "reason": {"type": "string"}, "symbolic": {"type": "string"}, "component": {"type": "string"}, "version": {"type": "string", "description": "File version of the crashed or hung application; empty when unknown."}, "metric": {"type": "number", "description": "Numeric payload, for example boot duration in ms; 0 when none."}, "platform": {"type": "string", "description": "windows | linux | macos"}}, "required": ["event_id", "agent_id", "observed_at", "obs_type", "subject", "reason", "symbolic", "component", "version", "metric", "platform"]},
-      "DexLiveResult": {"type": "object", "properties": {"kind": {"type": "string", "enum": ["uptime", "processes"]}, "uptime_display": {"type": "string", "description": "Present only for kind=uptime and only when the device reported it."}, "uptime_seconds": {"type": "integer", "description": "Present only for kind=uptime and only when the device reported a parseable value."}, "processes": {"type": "array", "items": {"type": "object", "properties": {"pid": {"type": "integer", "description": "0 when the device's pid field did not parse."}, "name": {"type": "string"}, "sha256": {"type": "string"}, "path": {"type": "string"}}, "required": ["pid", "name", "sha256", "path"]}, "description": "Present only for kind=processes."}}, "required": ["kind"], "description": "kind=uptime carries uptime_display/uptime_seconds; kind=processes carries processes[]."},
+      "DexLiveResult": {"type": "object", "properties": {"kind": {"type": "string", "enum": ["uptime", "processes", "disk", "hw_disks", "hw_memory", "hw_processors", "hw_drivers", "battery", "thermal", "smart", "volumes"]}, "result_status": {"type": "string", "enum": ["undeclared", "ok", "constrained", "unavailable", "permission_denied"], "description": "Every kind. The typed status the plugin reported for its own answer: the worst over the response rows read, least to most severe in the order of this enum. It is the plugin's grading, not an outcome, so a 200 stays a 200. constrained, unavailable or permission_denied with empty rows means the read failed or covered only part, not that nothing is there. undeclared: no row carried a status."}, "uptime_display": {"type": "string", "description": "Present only for kind=uptime and only when the device reported it."}, "uptime_seconds": {"type": "integer", "description": "Present only for kind=uptime and only when the device reported a parseable value."}, "processes": {"type": "array", "items": {"type": "object", "properties": {"pid": {"type": "integer", "description": "0 when the device's pid field did not parse."}, "name": {"type": "string"}, "sha256": {"type": "string"}, "path": {"type": "string"}}, "required": ["pid", "name", "sha256", "path"]}, "description": "Present only for kind=processes."}, "filesystems": {"type": "array", "items": {"type": "object", "properties": {"path": {"type": "string"}, "total_bytes": {"type": "integer"}, "free_bytes": {"type": "integer"}, "percent_used": {"type": "integer", "description": "0 to 100."}}, "required": ["path", "total_bytes", "free_bytes", "percent_used"]}, "description": "Present only for kind=disk: the platform root volume."}, "columns": {"type": "array", "items": {"type": "string"}, "description": "Present only for hw_disks, hw_memory, hw_processors, hw_drivers, battery, thermal, smart and volumes: the column names of rows[]."}, "rows": {"type": "array", "items": {"type": "array", "items": {"type": "string"}}, "description": "Present only for the kinds that have columns[]: one array of strings per data row, in the order of columns[]. A status row (a placeholder, a battery that is not present, a thermal unavailable) is in notes, not here."}, "raw_rows": {"type": "array", "items": {"type": "string"}, "description": "Present only for the kinds that have columns[]: every device line that does not start with the kind's row prefix, verbatim. Each of them is also in notes (within the notes bounds)."}, "notes": {"type": "array", "maxItems": 16, "items": {"type": "string", "maxLength": 256}, "description": "Every kind. The device lines that are not data rows. Read them with result_status: a failed read that still wrote a status line can answer count 0."}, "notes_omitted": {"type": "integer", "description": "Present only when more than 16 notes existed: how many were left out."}, "count": {"type": "integer", "description": "Data rows returned. Absent for kind=uptime."}}, "required": ["kind", "result_status"], "description": "Which fields are present depends on kind: uptime carries uptime_display and uptime_seconds, processes carries processes[], disk carries filesystems[], and the eight hardware kinds carry columns[], rows[] and raw_rows[]. notes is present on every kind."},
+)json"
+        // Split (docs-lint 15000 byte and MSVC C2026 per-literal caps): the live result schema grew
+        // past the margin this segment had; the segment resumes with the next schema.
+        R"json(
       "DexDeviceAppPerf": {"type": "object", "properties": {"agent_id": {"type": "string"}, "app": {"type": "string", "description": "The app filter applied; empty string when none."}, "rows": {"type": "array", "items": {"type": "object", "properties": {"app_name": {"type": "string"}, "version": {"type": "string", "description": "Canonical four-part version; empty when unknown."}, "day": {"type": "integer", "description": "UTC midnight, Unix seconds."}, "samples": {"type": "integer"}, "instances_max": {"type": "integer"}, "cpu_avg": {"type": "number", "description": "Share-of-machine-capacity percent."}, "cpu_max": {"type": "number", "description": "Share-of-machine-capacity percent."}, "ws_avg_bytes": {"type": "integer"}, "ws_max_bytes": {"type": "integer"}}, "required": ["app_name", "version", "day", "samples", "instances_max", "cpu_avg", "cpu_max", "ws_avg_bytes", "ws_max_bytes"]}}}, "required": ["agent_id", "app", "rows"]},
       "DexPerfStat": {"type": "object", "properties": {"avg": {"type": "number"}, "p50": {"type": "number"}, "p90": {"type": "number"}, "max": {"type": "number"}, "n": {"type": "integer", "description": "Devices contributing."}}, "required": ["avg", "p50", "p90", "max", "n"]},
       "DexPerfFleetNow": {"type": "object", "properties": {"cpu_pct": {"allOf": [{"$ref": "#/components/schemas/DexPerfStat"}], "nullable": true, "description": "Null when no device reported this metric."}, "commit_pct": {"allOf": [{"$ref": "#/components/schemas/DexPerfStat"}], "nullable": true, "description": "Null when no device reported this metric."}, "disk_lat_ms": {"allOf": [{"$ref": "#/components/schemas/DexPerfStat"}], "nullable": true, "description": "Null when no device reported this metric."}, "reporting": {"type": "integer", "description": "Devices contributing at least one metric."}, "windows_online": {"type": "integer"}, "linux_online": {"type": "integer"}, "macos_online": {"type": "integer"}, "reporting_windows": {"type": "integer"}, "reporting_linux": {"type": "integer"}, "reporting_macos": {"type": "integer"}, "perf_capable_online": {"type": "integer", "description": "Online devices whose OS has a perf collector."}}, "required": ["cpu_pct", "commit_pct", "disk_lat_ms", "reporting", "windows_online", "linux_online", "macos_online", "reporting_windows", "reporting_linux", "reporting_macos", "perf_capable_online"]},
@@ -1630,13 +1636,13 @@ const std::string& openapi_spec() {
     {"name": "DEX", "description": "Digital employee experience data (signal rollups, device scores, fleet performance now, retained app performance over time, and a live per-device read) and the customer score policy, which can be read, replaced and reset.", "x-yuzu-guide": {
       "overview": ["DEX stands for digital employee experience. These calls return, as JSON, the same read models the /dex dashboard pages show, so an operator or an agentic worker can ask the questions those pages answer. Apart from the score policy, the group only reads. It reports what agents observed on endpoints and does not author or enforce anything. The score policy is the one thing here that can be written: GET, PUT and DELETE /dex/score-policy read, replace and reset the customer policy that scores devices. Rules and enforcement belong to Guardian.", "Three kinds of data sit behind it. Signal observations (app crashes and hangs, service failures, boot, network and similar problems) are events sent by the agent and read over a time window. Fleet performance is a snapshot built from the latest heartbeat of each reporting device. App performance over time is a retained daily summary per application and version.", "Some of these reads name individual devices, and a device's history shows which applications a person runs. Those calls are audited, and most of them refuse to return data when the audit record cannot be saved. The tables and the access section show which calls they are."],
       "how_it_works": [{"title": "Observe on device", "text": "The DEX observer in the agent daemon watches the operating system for problem signals and sends each one to the server as a Guardian event. Starting the agent with --dex-disable stops this, and the agent then sends no DEX telemetry."}, {"title": "Project on server", "text": "The server stores the event and copies DEX observations (signals that no rule produced) into a read table that these calls query. The copy expires together with the event it came from."}, {"title": "Sample heartbeats", "text": "Each heartbeat carries the device's current CPU and memory commit figures, and on Windows disk latency too. The server aggregates the latest sample of every reporting device when you ask, so performance figures are a snapshot with no history."}, {"title": "Sync app summaries", "text": "When per-application sampling is switched on for a device, the agent sends a daily summary per application and version over the daily sync. The server keeps 31 days per device and 180 days as a fleet aggregate."}, {"title": "Read through API", "text": "The calls read these stores and return aggregates or rows. The device score, the catalogue, the application stability list and the app performance reads answer 503 when the store cannot be read. The score policy calls (GET, PUT and DELETE score-policy) read and write the server's runtime configuration store and answer 503 when it cannot be used. The other signal reads return empty results instead, so see Degraded reads before treating an empty answer as a healthy fleet."}],
-      "tables": [{"title": "What each kind of data is", "caption": "Which calls read which data, and how fresh it is.", "columns": ["Data", "Comes from", "Time range", "Calls"], "rows": [["Signal observations", "Agent DEX observer events", "Window of 24h, 7d, 30d or all (default 7d)", "signals, scope, signals/{obs_type}, catalogue, catalogue/group, health, trends, overview, apps, app, devices/{id}, devices/{id}/history, devices/{id}/observations/{event_id}"], ["Fleet performance now", "Latest heartbeat of each reporting device", "Snapshot at request time, no window", "perf/fleet, perf/cohorts, perf/cohort-diff, perf/devices"], ["App performance over time", "Daily app summaries from the agent", "180 days fleet, 31 days per device, group, tag and compare", "perf/apps, perf/app, perf/group, perf/tag, perf/compare, perf/app/devices, devices/{id}/app-perf"], ["Live device read", "One plugin command sent to the device now", "Stored in the response store for the retention period (default 90 days); uptime or processes only", "devices/{id}/live"], ["Customer score policy", "A document an operator writes through the API, the dashboard Scoring tab or the MCP tools, held in the server's runtime configuration", "The policy in force now, no window", "score-policy (GET, PUT and DELETE)"]]}, {"title": "Calls that name devices", "caption": "The gate each one uses and the audit verb it writes.", "columns": ["Call", "What it names", "Gate", "Audit verb"], "rows": [["signals/{obs_type}", "Most-affected devices", "Global read, service-scoped token refused", "dex.signal.view"], ["app", "Affected devices for one app", "Global read, service-scoped token refused", "dex.app.view"], ["overview", "Top devices", "Global read, service-scoped token refused", "dex.overview.view"], ["perf/devices", "Device list with perf figures", "Global read, service-scoped token refused", "dex.perf.device.view"], ["perf/app/devices", "Devices that ran one app version", "Fleet read narrowed to the caller's visible devices", "dex.app_perf.devices.view"], ["devices/{id}", "One device's score", "Read scoped to that device", "dex.device.view"], ["devices/{id}/history", "One device's signal history", "Read scoped to that device", "dex.device.view"], ["devices/{id}/observations/{event_id}", "One observation", "Read scoped to that device", "dex.observation.view"], ["devices/{id}/app-perf", "One device's app history", "Read scoped to that device", "dex.device.app_perf.view"], ["devices/{id}/live", "Live uptime or processes", "Read and Execute scoped to that device", "device.live.uptime or device.live.processes"], ["perf/compare", "No device rows, a small-cohort aggregate", "Global read, service-scoped token refused", "dex.app_perf.compare"]]}],
-      "access": {"permissions": ["GuaranteedState:Read (global grant), on the aggregate and fleet reads: signals, scope, signals/{obs_type}, perf/fleet, perf/cohorts, perf/cohort-diff, perf/devices, perf/apps, perf/app, perf/group, perf/tag, perf/compare, app, apps, catalogue, catalogue/group, health, trends and overview.", "GuaranteedState:Read (scoped to the device, management-group aware), on devices/{id}, devices/{id}/history, devices/{id}/observations/{event_id}, devices/{id}/app-perf and devices/{id}/live. These routes answer 500 if the scope gate is not configured, and never widen to a global check.", "GuaranteedState:Read through the fleet-read check, on perf/app/devices only. A caller confined to a management group or a service sees only the devices they may see.", "Execution:Execute (scoped to the device), required in addition to Read on devices/{id}/live.",
-      "GuaranteedState:Read (global grant) on GET score-policy. Infrastructure:Write on PUT and DELETE score-policy, and a cookie session must also be same-site. The MCP twins also require GuaranteedState:Read on set and reset, a supervised-tier token for both, and for reset Infrastructure:Delete and an approval ticket."], "audit": ["dex.device.view, written when a device's score or signal history is read. It is written before the read and fails the request closed.", "dex.signal.view, dex.app.view, dex.overview.view, dex.perf.device.view and dex.app_perf.devices.view, written on the fleet calls that list devices. Each fails the request closed. The app version devices call also writes a failure row, best effort, when the store cannot be read.", "dex.observation.view and dex.device.app_perf.view, written on a single observation and on a device's app history. Both fail closed. The observation row is written only after the observation was found.", "device.live.uptime or device.live.processes, written with result requested before the command is sent. If the row cannot be saved the command is not sent.", "dex.app_perf.compare, written on the before and after comparison. This one is set and proceed, so the data is returned and the Sec-Audit-Failed header flags a row that was lost.", "dex.perf.group.view and dex.perf.tag.view, written with result denied when a service-scoped token is refused on those two calls.",
+      "tables": [{"title": "What each kind of data is", "caption": "Which calls read which data, and how fresh it is.", "columns": ["Data", "Comes from", "Time range", "Calls"], "rows": [["Signal observations", "Agent DEX observer events", "Window of 24h, 7d, 30d or all (default 7d)", "signals, scope, signals/{obs_type}, catalogue, catalogue/group, health, trends, overview, apps, app, devices/{id}, devices/{id}/history, devices/{id}/observations/{event_id}"], ["Fleet performance now", "Latest heartbeat of each reporting device", "Snapshot at request time, no window", "perf/fleet, perf/cohorts, perf/cohort-diff, perf/devices"], ["App performance over time", "Daily app summaries from the agent", "180 days fleet, 31 days per device, group, tag and compare", "perf/apps, perf/app, perf/group, perf/tag, perf/compare, perf/app/devices, devices/{id}/app-perf"], ["Live device read", "One plugin command sent to the device now", "Stored in the response store for the retention period (default 90 days); uptime, processes, disk and eight hardware kinds", "devices/{id}/live"], ["Customer score policy", "A document an operator writes through the API, the dashboard Scoring tab or the MCP tools, held in the server's runtime configuration", "The policy in force now, no window", "score-policy (GET, PUT and DELETE)"]]}, {"title": "Calls that name devices", "caption": "The gate each one uses and the audit verb it writes.", "columns": ["Call", "What it names", "Gate", "Audit verb"], "rows": [["signals/{obs_type}", "Most-affected devices", "Global read, service-scoped token refused", "dex.signal.view"], ["app", "Affected devices for one app", "Global read, service-scoped token refused", "dex.app.view"], ["overview", "Top devices", "Global read, service-scoped token refused", "dex.overview.view"], ["perf/devices", "Device list with perf figures", "Global read, service-scoped token refused", "dex.perf.device.view"], ["perf/app/devices", "Devices that ran one app version", "Fleet read narrowed to the caller's visible devices", "dex.app_perf.devices.view"], ["devices/{id}", "One device's score", "Read scoped to that device", "dex.device.view"], ["devices/{id}/history", "One device's signal history", "Read scoped to that device", "dex.device.view"], ["devices/{id}/observations/{event_id}", "One observation", "Read scoped to that device", "dex.observation.view"], ["devices/{id}/app-perf", "One device's app history", "Read scoped to that device", "dex.device.app_perf.view"], ["devices/{id}/live", "Live uptime, processes, disk and hardware kinds", "Read and Execute scoped to that device", "device.live.<kind>"], ["perf/compare", "No device rows, a small-cohort aggregate", "Global read, service-scoped token refused", "dex.app_perf.compare"]]}],
+      "access": {"permissions": ["GuaranteedState:Read (global grant), on the aggregate and fleet reads: signals, scope, signals/{obs_type}, perf/fleet, perf/cohorts, perf/cohort-diff, perf/devices, perf/apps, perf/app, perf/group, perf/tag, perf/compare, app, apps, catalogue, catalogue/group, health, trends and overview.", "GuaranteedState:Read (scoped to the device, management-group aware), on devices/{id}, devices/{id}/history, devices/{id}/observations/{event_id}, devices/{id}/app-perf and devices/{id}/live. These routes answer 500 if the scope gate is not configured, and never widen to a global check.", "GuaranteedState:Read through the fleet-read check, on perf/app/devices only. A caller confined to a management group or a service sees only the devices they may see.", "Execution:Execute (scoped to the device), required in addition to Read on devices/{id}/live, plus a global Inventory:Read for the dispatched pair (checked at dispatch; a group-scoped grant does not satisfy it).",
+      "GuaranteedState:Read (global grant) on GET score-policy. Infrastructure:Write on PUT and DELETE score-policy, and a cookie session must also be same-site. The MCP twins also require GuaranteedState:Read on set and reset, a supervised-tier token for both, and for reset Infrastructure:Delete and an approval ticket."], "audit": ["dex.device.view, written when a device's score or signal history is read. It is written before the read and fails the request closed.", "dex.signal.view, dex.app.view, dex.overview.view, dex.perf.device.view and dex.app_perf.devices.view, written on the fleet calls that list devices. Each fails the request closed. The app version devices call also writes a failure row, best effort, when the store cannot be read.", "dex.observation.view and dex.device.app_perf.view, written on a single observation and on a device's app history. Both fail closed. The observation row is written only after the observation was found.", "device.live.<kind>, one verb for each of the eleven served kinds, written with result requested before the command is sent. If the row cannot be saved the command is not sent.", "dex.app_perf.compare, written on the before and after comparison. This one is set and proceed, so the data is returned and the Sec-Audit-Failed header flags a row that was lost.", "dex.perf.group.view and dex.perf.tag.view, written with result denied when a service-scoped token is refused on those two calls.",
 )json"
         R"json(
       "dex.score_policy.update, dex.score_policy.reset and dex.score_policy.validate, written by PUT, DELETE and PUT with dry_run on score-policy, the Scoring tab and the MCP tools. A real write records an attempted row before it touches the store and fails closed if that row cannot be stored. GET score-policy writes no audit row."], "notes": ["Fail closed means a 503 with the Sec-Audit-Failed: true header and no data. If a deployment runs with audit turned off, the calls are served.", "A management-group-scoped grant alone does not pass the global gate, so a caller with only that grant is refused on the aggregate reads. They can use the per-device reads for devices in their groups, and perf/app/devices.", "A service-scoped API token is refused outright on signals/{obs_type}, app, overview, perf/devices, perf/group, perf/tag, perf/compare and score-policy (GET, PUT and DELETE), and the refusal is audited. The per-device reads confine such a token to its own service.", "On the per-device reads a service-scoped API token is accepted only for a device tagged with its own service, and only while RBAC enforcement is in effect."]},
-      "good_to_know": [{"label": "Time window", "text": "Signal reads take window as 24h, 7d, 30d or all, default 7d. Every call that takes it answers 400 for any other value, including an empty one. signals and signals/{obs_type} also take os (windows, linux or macos, and any other value reads as all). catalogue answers 400 unless os is all, windows, linux or macos, and catalogue/group treats an unrecognised os as all. perf/compare takes window as a whole number of days on each side, default 7, kept between 1 and 31, and answers 400 for anything that is not a number."}, {"label": "Paging that does not page", "text": "signals and scope return a list envelope, but every row comes back in one response. The page size in the envelope is fixed at 50 and the total is the number of rows returned. signals/{obs_type} takes limit (default 50, at most 500, 0 allowed) for its subject and device lists. perf/devices takes limit (default 50, at most 500, must be above 0) and returns that many rows."}, {"label": "Cohort floor", "text": "The cohort floor is one device. The versions list on perf/app has no device floor: it is by application and version only and names no device, and the perf/app/devices drill is floor free too, naming the devices. A cohort or app performance point is suppressed (suppressed true, a device count and no statistics) only when it has no devices, and a cohort of one device shows that device's own figures. This applies to perf/cohorts, perf/cohort-diff and the fleet, group and tag app trends, and the responses still carry suppressed and floor. perf/compare has no floor and is audited. It still returns small_cohort, which cannot be true while the floor is one device."}, {"label": "Snapshot, not history", "text": "perf/fleet, perf/cohorts, perf/cohort-diff and perf/devices describe the latest heartbeat only. Windows devices report CPU, memory commit and disk latency. Linux devices report CPU and memory commit, and omit commit when the kernel is set to always overcommit. macOS devices report none of these. A metric nobody reported is null, so read each figure next to its reporting count."}, {"label": "Sampled, off by default", "text": "Per-application sampling is off by default on a device. When on, only the busiest applications on each device are recorded each day, so the app performance reads show resource-significant applications and are not a census of what is installed. Use the software inventory for that."}, {"label": "Retention differs", "text": "Fleet app trends reach back 180 days. Per-device, group, tag, compare and the version devices drill read 31 days. A version can show in perf/app and return no devices from perf/app/devices."}, {"label": "Version parameters", "text": "perf/app takes an optional version, and an empty one means all versions. perf/app/devices requires the version parameter and matches one exact version, and an empty value selects the unknown-version bucket. Versions are canonicalized before matching, and perf/app/devices echoes the canonical value."}, {"label": "Degraded reads", "text": "devices/{id}, catalogue, apps, perf/apps, perf/app, perf/app/devices, perf/group, perf/tag, perf/compare, devices/{id}/app-perf and score-policy (GET, PUT and DELETE) answer 503 with retry_after_ms when their store cannot be read. apps also answers 503 when the score policy cannot be used or too many stability reads are already running. signals, scope, signals/{obs_type}, catalogue/group, health, trends, overview, app and devices/{id}/history return empty or zero results when the signal store cannot be read, and devices/{id}/observations/{event_id} answers 404, so none of those answers proves a healthy fleet."}, {"label": "Application stability list", "text": "apps takes platform (all, windows, macos or linux, default all) and lists the 100 applications that affected the most devices in the window on that scope, with apps_total and apps_truncated reporting any cut. Each application carries up to 20 versions, the devices online now on that scope as the population (population_basis names it), crash_source_coverage says whether each platform's crash sources are complete (Windows) or partial (Linux, macOS), a stability score with its deductions, and the score policy in force. Share and rate count only affected devices that are online now. The score is withheld (offline_affected) when any affected device is offline."}, {"label": "Audit row meaning", "text": "On most audited calls the success row is written before the read. It records that the request was allowed and the read attempted, and does not prove that data was returned."}, {"label": "Live read", "text": "POST devices/{id}/live takes kind as uptime or processes. The call dispatches a command to the device and waits for it until it answers, for up to about 20 seconds when the store answers quickly (never longer than the 25 second poll deadline plus one 0.5 second interval and one store read), so it holds a request worker. At most 2 live reads per caller and 4 across all callers run at once on this server process, and the next call gets 429. An offline device gives 503 and a silent one 504. A device that began to answer and did not finish gives 504 with reason incomplete, and a server that is shutting down gives 503 with reason shutting_down. A device that answers with nothing usable gives 502, and output over 4 MiB is refused with 502. The result is stored in the response store for the retention period, and process paths can contain user names, so treat the answer as personal data."}, {"label": "MCP twins", "text": "Every read here has an MCP tool that returns the same data, for example get_dex_device_score, get_dex_signal_detail, list_dex_apps and list_dex_perf_devices, and the live read is get_device_live. The three score-policy calls have get_dex_score_policy, set_dex_score_policy and reset_dex_score_policy; set and reset need a supervised-tier token, and reset needs an approval ticket."}],
+      "good_to_know": [{"label": "Time window", "text": "Signal reads take window as 24h, 7d, 30d or all, default 7d. Every call that takes it answers 400 for any other value, including an empty one. signals and signals/{obs_type} also take os (windows, linux or macos, and any other value reads as all). catalogue answers 400 unless os is all, windows, linux or macos, and catalogue/group treats an unrecognised os as all. perf/compare takes window as a whole number of days on each side, default 7, kept between 1 and 31, and answers 400 for anything that is not a number."}, {"label": "Paging that does not page", "text": "signals and scope return a list envelope, but every row comes back in one response. The page size in the envelope is fixed at 50 and the total is the number of rows returned. signals/{obs_type} takes limit (default 50, at most 500, 0 allowed) for its subject and device lists. perf/devices takes limit (default 50, at most 500, must be above 0) and returns that many rows."}, {"label": "Cohort floor", "text": "The cohort floor is one device. The versions list on perf/app has no device floor: it is by application and version only and names no device, and the perf/app/devices drill is floor free too, naming the devices. A cohort or app performance point is suppressed (suppressed true, a device count and no statistics) only when it has no devices, and a cohort of one device shows that device's own figures. This applies to perf/cohorts, perf/cohort-diff and the fleet, group and tag app trends, and the responses still carry suppressed and floor. perf/compare has no floor and is audited. It still returns small_cohort, which cannot be true while the floor is one device."}, {"label": "Snapshot, not history", "text": "perf/fleet, perf/cohorts, perf/cohort-diff and perf/devices describe the latest heartbeat only. Windows devices report CPU, memory commit and disk latency. Linux devices report CPU and memory commit, and omit commit when the kernel is set to always overcommit. macOS devices report none of these. A metric nobody reported is null, so read each figure next to its reporting count."}, {"label": "Sampled, off by default", "text": "Per-application sampling is off by default on a device. When on, only the busiest applications on each device are recorded each day, so the app performance reads show resource-significant applications and are not a census of what is installed. Use the software inventory for that."}, {"label": "Retention differs", "text": "Fleet app trends reach back 180 days. Per-device, group, tag, compare and the version devices drill read 31 days. A version can show in perf/app and return no devices from perf/app/devices."}, {"label": "Version parameters", "text": "perf/app takes an optional version, and an empty one means all versions. perf/app/devices requires the version parameter and matches one exact version, and an empty value selects the unknown-version bucket. Versions are canonicalized before matching, and perf/app/devices echoes the canonical value."}, {"label": "Degraded reads", "text": "devices/{id}, catalogue, apps, perf/apps, perf/app, perf/app/devices, perf/group, perf/tag, perf/compare, devices/{id}/app-perf and score-policy (GET, PUT and DELETE) answer 503 with retry_after_ms when their store cannot be read. apps also answers 503 when the score policy cannot be used or too many stability reads are already running. signals, scope, signals/{obs_type}, catalogue/group, health, trends, overview, app and devices/{id}/history return empty or zero results when the signal store cannot be read, and devices/{id}/observations/{event_id} answers 404, so none of those answers proves a healthy fleet."}, {"label": "Application stability list", "text": "apps takes platform (all, windows, macos or linux, default all) and lists the 100 applications that affected the most devices in the window on that scope, with apps_total and apps_truncated reporting any cut. Each application carries up to 20 versions, the devices online now on that scope as the population (population_basis names it), crash_source_coverage says whether each platform's crash sources are complete (Windows) or partial (Linux, macOS), a stability score with its deductions, and the score policy in force. Share and rate count only affected devices that are online now. The score is withheld (offline_affected) when any affected device is offline."}, {"label": "Audit row meaning", "text": "On most audited calls the success row is written before the read. It records that the request was allowed and the read attempted, and does not prove that data was returned."}, {"label": "Live read", "text": "POST devices/{id}/live takes kind as one of uptime, processes, disk, hw_disks, hw_memory, hw_processors, hw_drivers, battery, thermal, smart, volumes. The call dispatches a command to the device and waits for it until it answers, for up to about 20 seconds when the store answers quickly (never longer than the 25 second poll deadline plus one 0.5 second interval and one store read), so it holds a request worker. At most 2 live reads per caller and 4 across all callers run at once on this server process, and the next call gets 429. An offline device gives 503 and a silent one 504. A device that began to answer and did not finish gives 504 with reason incomplete, and a server that is shutting down gives 503 with reason shutting_down. A device that answers with nothing usable gives 502 (for hw_drivers, battery, thermal, smart and volumes no data row is a 200 with count 0 and the reasons in notes), and output over 4 MiB is refused with 502. The result is stored in the response store for the retention period, and process paths can contain user names, so treat the answer as personal data."}, {"label": "MCP twins", "text": "Every read here has an MCP tool that returns the same data, for example get_dex_device_score, get_dex_signal_detail, list_dex_apps and list_dex_perf_devices, and the live read is get_device_live. The three score-policy calls have get_dex_score_policy, set_dex_score_policy and reset_dex_score_policy; set and reset need a supervised-tier token, and reset needs an approval ticket."}],
       "docs": ["docs/user-manual/dex.md"]
     }},
 )json"
@@ -2494,7 +2500,7 @@ const std::string& openapi_spec() {
 )json"
         R"json(
     "/guaranteed-state/push": {
-      "post": {"operationId": "postGuaranteedStatePush", "summary": "Queue a Guaranteed State rule push to agents", "tags": ["Guaranteed State"], "description": "Requires GuaranteedState:Push. Returns 202 Accepted — agent delivery is asynchronous. The server resolves the scope and delivers each in-scope agent a per-agent filtered rule set (os_target + scope_expr).", "requestBody": {"content": {"application/json": {"schema": {"type": "object", "properties": {"scope": {"type": "string", "description": "Scope DSL selector (empty = all agents)"}, "full_sync": {"type": "boolean", "default": false, "description": "true replaces the agent's rule set; false merges and does not retry a still-unresolved rule the push omits"}}}}}}, "responses": {"202": {"description": "Push queued", "content": {"application/json": {"schema": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"type": "object", "properties": {"queued": {"type": "boolean", "enum": [true]}, "rules": {"type": "integer", "description": "Rule count in the store at push time."}, "agents": {"type": "integer", "description": "Agents the push was delivered to; 0 when dispatch is not wired."}, "scope": {"type": "string", "description": "The scope expression echoed from the request; empty when none was sent."}}, "required": ["queued", "rules", "agents", "scope"]}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}}}}}, "400": {"description": "Invalid JSON body"}, "401": {"description": "MFA step-up required (stale/absent proof) — see meta.challenge_url"}, "403": {"description": "Service-scoped API token — a full_sync push is fleet-wide by nature and cannot be confined to the token's service; the single most severe instance of this confinement-gap class on this branch."}, "503": {"description": "Guaranteed-state rule store degraded or unreachable. The push is refused rather than fanned out empty; retryable (standard error envelope, retry_after_ms)"}}}
+      "post": {"operationId": "postGuaranteedStatePush", "summary": "Queue a Guaranteed State rule push to agents", "tags": ["Guaranteed State"], "description": "Requires GuaranteedState:Push. Returns 202 Accepted — agent delivery is asynchronous. The server resolves the scope and delivers each in-scope agent a per-agent filtered rule set (os_target + scope_expr).", "requestBody": {"content": {"application/json": {"schema": {"type": "object", "properties": {"scope": {"type": "string", "description": "Scope DSL selector (empty = all agents)"}, "full_sync": {"type": "boolean", "default": false, "description": "true replaces the agent's rule set; false merges and does not retry a still-unresolved rule the push omits. Refused with 400 unless acknowledge_empty_rule_set is true when no enabled rule with a structured spec is a member of a deployed Baseline, because the push would then converge every agent in scope to zero guards"}, "emit_verdicts": {"type": "boolean", "default": false, "description": "true asks each agent that receives this push for a fresh verdict from every healthy rule the push would otherwise leave untouched, so a server census row lost with the server's state is written again. Effective only on agents that run the Spark detection path, which no released agent does today; other agents ignore it. It costs about one event per healthy rule per agent, is never sent automatically, and is meant to be sent once rather than in a loop. The server does not pace the burst; send about 1,000 agents per push (an estimate; scope by tag) and watch the ingest signals in the Guaranteed State manual, section Cost and pacing. Read the result with GET /guaranteed-state/rules/{rule_id}/status. A value that is present and not a boolean is refused with 400. Refused with 400 when scope is empty or absent unless acknowledge_fleet_wide is true."}, "acknowledge_fleet_wide": {"type": "boolean", "default": false, "description": "Required to be true to send emit_verdicts true with an empty or absent scope, which asks every agent in the fleet for a verdict burst. Ignored otherwise. A value that is present and not a boolean is refused with 400."}, "acknowledge_empty_rule_set": {"type": "boolean", "default": false, "description": "Required to be true to send a full_sync push when no enabled rule with a structured spec is a member of a deployed Baseline (no rule row, no deployed Baseline, an empty or malformed Baseline snapshot, no member rule, every member disabled, every enabled member one the push drops because its rule_id is outside the allowed characters or length or its rule definition is nested too deeply, or every enabled member without a structured spec, with an unrecognised spark or assertion type, or with a spark and assertion that do not fit, which is sent but arms nothing on an agent), which converges every agent in scope to zero guards. The denied audit row counts rules, effective_rules and members; members above 0 with effective_rules 0 means the deployed rules are sent but arm nothing. Ignored otherwise. A value that is present and not a boolean is refused with 400."}}}}}}, "responses": {"202": {"description": "Push queued", "content": {"application/json": {"schema": {"type": "object", "required": ["data", "meta"], "properties": {"data": {"type": "object", "properties": {"queued": {"type": "boolean", "enum": [true]}, "rules": {"type": "integer", "description": "Rule count in the store at push time."}, "agents": {"type": "integer", "description": "Agents the push was dispatched to, not a delivery receipt and not a count of agents that honoured the request; 0 when nothing was dispatched."}, "scope": {"type": "string", "description": "The scope expression echoed from the request; empty when none was sent."}, "full_sync": {"type": "boolean", "description": "The full_sync value the push used."}, "emit_verdicts": {"type": "boolean", "description": "The emit_verdicts value the push used."}, "push_id": {"type": "string", "description": "Opaque id of this push, also written to its audit rows as push_id=. The attempted row records the intended target set (targets=, a count, and targets_sha256=, a SHA-256 digest of the sorted agent ids; no agent is named) and the closing success row records reached=, the same number as agents. An attempted row with no closing row for the same push_id means the server stopped before the outcome was written: treat every agent in the intended set as possibly reached and send the push again (an agent that already holds the pushed rule set is left in the same state, but a push with emit_verdicts sends a fresh verdict burst every time). Neither the digest nor reached is a delivery receipt."}, "note": {"type": "string", "description": "Present only when emit_verdicts was true: agents counts dispatches, not honoured requests, because an agent that does not run the Spark detection path (every released agent today) ignores emit_verdicts. Verify per rule with the rule-status route."}}, "required": ["queued", "rules", "agents", "scope", "full_sync", "emit_verdicts", "push_id"]}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}}}}}, "400": {"description": "Invalid JSON body, an unparseable scope expression, or a scope that is present and not a string, or a full_sync, emit_verdicts, acknowledge_fleet_wide or acknowledge_empty_rule_set that is present and not a boolean; or emit_verdicts true with an empty scope and no acknowledge_fleet_wide; or full_sync true when no enabled rule with a structured spec with recognised spark and assertion types that fit is a member of a deployed Baseline (the causes are listed on acknowledge_empty_rule_set) and no acknowledge_empty_rule_set. Each refusal writes one denied audit row and sends nothing"}, "401": {"description": "MFA step-up required (stale/absent proof) — see meta.challenge_url"}, "403": {"description": "Service-scoped API token — a full_sync push is fleet-wide by nature and cannot be confined to the token's service; the single most severe instance of this confinement-gap class on this branch."}, "503": {"description": "Refused with nothing dispatched, for one of four causes, retryable (standard error envelope, retry_after_ms 5000) except where stated. Either a store the push depends on is degraded or unreachable (guaranteed-state, Baseline, tag, custom-property or management-group), and the push is refused rather than fanned out empty; or, for a full_sync push, the rule rows or deployed Baseline members the empty-rule-set check reads are unreadable or the Baseline store is closed (retryable), or the Baseline store is not wired (message: Baseline store unavailable; nothing was sent), a boot-time configuration fault that a retry cannot cure, so retry_after_ms is null there; or the push id or the target digest could not be produced (a failed random source or digest provider); or the audit log is unavailable (message: audit log unavailable; the change was not made), the attempted audit row could not be stored, and the response carries the header Sec-Audit-Failed: true"}}}
     })json"
         // Split here (MSVC C2026 16,380-byte cap): keeps the segment above under the
         // 16,000-byte working ceiling. Byte-identical emit, as for the split above.
@@ -2642,7 +2648,7 @@ const std::string& openapi_spec() {
         // Fresh literal split (MSVC C2026 16,380-byte cap; the segment ceiling is 15,000) before the live route.
         R"json(
     "/dex/devices/{id}/live": {
-      "post": {"operationId": "postDexDevicesByIdLive", "summary": "Live device read (uptime / running processes)", "tags": ["DEX"], "description": "Requires GuaranteedState:Read AND Execution:Execute, scoped to the device's management group. POST (not GET) because it DISPATCHES a read-only plugin instruction to the device NOW (a side effect; not cached heartbeat data) and returns the result as JSON — the machine-readable equivalent of the dashboard 'Get live info' panel. kind=uptime returns {kind, uptime_display, uptime_seconds}; kind=processes returns {kind, processes[].pid/name/sha256/path} (the SHA-256 is of each on-disk executable). SYNCHRONOUS: the call blocks until the device responds or the poll gives up (up to about 20 seconds when the store answers quickly, never longer than the 25 second poll deadline plus one 0.5 second interval and one store read). The request is audited per kind (device.live.uptime / device.live.processes) with result=requested BEFORE the command is dispatched; if the audit row cannot persist the request is rejected with 503 + Sec-Audit-Failed: true and NO command is dispatched (audit-on-open, fail-closed). Once the requested row is stored both scoped gates and the caller are decided again: a permission withdrawn in between answers the gate's own 403, writes a failure audit row with detail permission_revoked (or caller_unresolved when the caller no longer resolves; both are audit-detail tokens, not response fields) and dispatches nothing. A dispatch the chokepoint refuses for the caller answers a 403 whose error message is 'dispatch denied: reason=<token>' (500 when the token is unclassified or ambiguous, a server catalogue fault) with a failure audit row dispatch_denied reason=<token>, never a retryable offline 503. Live reads are admitted against the shared held-open budget: at most 2 in flight per caller and 4 across all callers, and never beyond the server-wide held-open cap. Over budget answers 429 with a Retry-After header and retry_after_ms, writes no audit row and dispatches nothing; the error carries a reason of per_principal_stream_cap, surface_stream_cap or global_stream_cap. When the command reaches no device the error carries a reason that says why, and a failure audit row with detail reason=<token> is written: quarantined (409, the device is withheld by quarantine containment), plugin_not_found (422, the device does not report the plugin), kill_switched_os (403, the action is switched off for the device's OS), or, retryable with retry_after_ms, containment_unreadable, route_unreadable, os_gate_unreadable and no_agents_reached (503; the last is an offline device). A slow device returns 504 with retry_after_ms (reason timeout when nothing came back, retry_after_ms 3000, or 120000 for kind processes, whose run can hash for up to 120 seconds; reason incomplete when the device began to answer but never finished, retry_after_ms 25000 for a quick kind (the poll's own wall deadline) or 120000 for kind processes; partial output without a final row is never returned, but a chunk the server failed to store cannot be detected); a response store that could not be read returns 503 with retry_after_ms 2000, or 120000 for kind processes (reason store_degraded); a device that finishes with nothing usable (no process rows, or no uptime fields) or reports an error is 502 (reason device_error); device output over 4 MiB, more than 20000 process rows, or an answer spread over more than 64 stored rows is 502 (reason output_too_large) unless a stored failure or an error| first chunk decides it (reason device_failed or device_error). A server that is shutting down refuses a new read with 503 (reason shutting_down, no retry_after_ms, nothing sent) and abandons one it was waiting on with the same answer (the command may have been sent). If the permission store cannot be read at the second decision the answer is a 503 (the gate's own, or a retryable one with reason gate_unreadable), never a 403 revocation. The result is stored in the response store for the retention period, and process paths can contain user names: handle the answer as personal data. On every OS a processes row can carry an empty sha256 and path (protected or kernel processes, network, device or non-fixed images) or a hash_unavailable:<cause> marker in the sha256 field; an unprivileged Linux agent additionally cannot read other users' images, and Linux kernel threads have no executable link even for a privileged agent. This is the INTERACTIVE, single-device probe — NOT the fleet-scale path. To read many devices at once, dispatch to a scope via the async execution surface and collect by execution_id; do NOT fan a synchronous /live call out across the fleet (the cap will reject it by design).", "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}, {"name": "kind", "in": "query", "required": true, "schema": {"type": "string", "enum": ["uptime", "processes"]}}], "responses": {"200": {"description": "Live result object (data.kind + uptime fields or processes[])", "content": {"application/json": {"schema": {"type": "object", "properties": {"data": {"$ref": "#/components/schemas/DexLiveResult"}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}, "required": ["data", "meta"]}}}}, "400": {"description": "device id (the path id) over 256 bytes or carrying a byte below 0x20 (refused before the permission check; no audit row, counted bad_device_id), or unknown kind"}, "401": {"description": "Not authenticated, or the caller no longer resolves after the requested audit row was written (the resolver's own refusal, or a credential that now resolves to a different principal; audit detail caller_unresolved; nothing dispatched)"}, "403": {"description": "outside the caller's management scope, missing Execute, a scoped gate withdrawn after the requested audit row was written, the dispatch chokepoint refused the pair (message dispatch denied: reason=<token>), or the action is switched off for the device's OS (reason kill_switched_os)"}, "409": {"description": "the device is withheld by quarantine containment (reason quarantined); nothing was sent and retrying alone will not help"}, "422": {"description": "the device does not report the plugin the read needs (reason plugin_not_found), or is no longer one the caller may dispatch to at the moment of the send (reason no_targets); nothing was sent and retrying alone will not help"}, "429": {"description": "too many concurrent live reads: per caller, across callers, or server-wide (reason per_principal_stream_cap, surface_stream_cap or global_stream_cap); retry after the Retry-After header and retry_after_ms; no audit row is written and nothing was dispatched"}, "500": {"description": "scope gate not configured, or a server catalogue fault: the chokepoint reported the server-named pair as unclassified or ambiguous"}, "502": {"description": "the device reported an error or the query failed, finished with nothing usable (reason device_error), or produced more than 4 MiB of output, 20000 process rows or 64 stored rows (reason output_too_large, unless a stored failure or an error| first chunk decides it as device_failed or device_error)"}, "503": {"description": "device offline or live query unavailable; the audit row could not be written (Sec-Audit-Failed: true, nothing dispatched); the response store could not be read (reason store_degraded); the permission store could not be read at the second decision (reason gate_unreadable, with retry_after_ms, except when the gate itself answered 503, whose body is the gate's own); the server is shutting down (reason shutting_down, no retry_after_ms); or a retryable zero-reach cause (target_resolution_failed among them). The error carries a reason (containment_unreadable, route_unreadable, os_gate_unreadable or no_agents_reached) and retry_after_ms when the cause is known"}, "504": {"description": "device did not respond in time (reason timeout), or began to answer and did not finish (reason incomplete); retryable with retry_after_ms"}}}
+      "post": {"operationId": "postDexDevicesByIdLive", "summary": "Live device read (uptime, processes, disk and eight hardware kinds)", "tags": ["DEX"], "description": "Requires GuaranteedState:Read AND Execution:Execute, each scoped to the device's management group, and a global Inventory:Read for the dispatched pair (a custom role without it gets 403 dispatch denied: reason=forbidden). POST (not GET) because it DISPATCHES a read-only plugin instruction to the device NOW (a side effect; not cached heartbeat data) and returns the result as JSON — the machine-readable equivalent of the dashboard 'Get live info' panel. kind=uptime returns {kind, result_status, uptime_display, uptime_seconds, notes}; kind=processes returns {kind, result_status, processes[].pid/name/sha256/path, notes, count} (the SHA-256 is of each on-disk executable); kind=disk returns {kind, result_status, filesystems[].path/total_bytes/free_bytes/percent_used, notes, count} for the platform root volume only; each of hw_disks, hw_memory, hw_processors, hw_drivers, battery, thermal, smart and volumes returns {kind, result_status, columns[], rows[][], raw_rows[], notes, count} with every cell a string. result_status (every kind) is the typed status the plugin reported for its own answer, the worst over the rows read: undeclared, ok, constrained, unavailable or permission_denied, least to most severe; a constrained, unavailable or permission_denied answer with empty rows is a read that failed or covered only part, not an empty device. notes (on every kind; at most 16 entries of 256 bytes, notes_omitted counts the rest) holds the device lines that are not data rows, such as an error line, thermal unavailable, a battery that is not present or a placeholder row for an OS without the read: read it before taking an empty rows to mean nothing is there. For hw_drivers, battery, thermal, smart and volumes an answer with no data row is a 200 with count 0 when the device wrote at least one line, and a 502 device_error when it wrote none; for every other kind no data row is a 502 device_error. SYNCHRONOUS: the call blocks until the device responds or the poll gives up (up to about 20 seconds when the store answers quickly, never longer than the 25 second poll deadline plus one 0.5 second interval and one store read). The request is audited per kind (device.live.<kind>, for example device.live.battery) with result=requested BEFORE the command is dispatched; if the audit row cannot persist the request is rejected with 503 + Sec-Audit-Failed: true and NO command is dispatched (audit-on-open, fail-closed). Once the requested row is stored both scoped gates and the caller are decided again: a permission withdrawn in between answers the gate's own 403, writes a failure audit row with detail permission_revoked (or caller_unresolved when the caller no longer resolves; both are audit-detail tokens, not response fields) and dispatches nothing. A dispatch the chokepoint refuses for the caller answers a 403 whose error message is 'dispatch denied: reason=<token>' (500 when the token is unclassified or ambiguous, a server catalogue fault) with a failure audit row dispatch_denied reason=<token>, never a retryable offline 503. Live reads are admitted against the shared held-open budget: at most 2 in flight per caller and 4 across all callers, and never beyond the server-wide held-open cap. Over budget answers 429 with a Retry-After header and retry_after_ms, writes no audit row and dispatches nothing; the error carries a reason of per_principal_stream_cap, surface_stream_cap or global_stream_cap. When the command reaches no device the error carries a reason that says why, and a failure audit row with detail reason=<token> is written: quarantined (409, the device is withheld by quarantine containment), plugin_not_found (422, the device does not report the plugin), kill_switched_os (403, the action is switched off for the device's OS), or, retryable with retry_after_ms, containment_unreadable, route_unreadable, os_gate_unreadable and no_agents_reached (503; the last is an offline device). A slow device returns 504 with retry_after_ms (reason timeout when nothing came back, retry_after_ms 3000 for uptime and disk, or 120000 for every other kind: processes can hash for up to 120 seconds, and the eight hardware and disk kinds are priced the same as a conservative figure, not a measured budget; reason incomplete when the device began to answer but never finished, retry_after_ms 25000 for uptime and disk (the poll's own wall deadline) or 120000 for every other kind; partial output without a final row is never returned, but a chunk the server failed to store cannot be detected; on Windows the smart and volumes reads have no deadline and can never return, so no hint is fully honest for them); a response store that could not be read returns 503 with retry_after_ms 2000 for uptime and disk, or 120000 for every other kind (reason store_degraded); a device that finishes with nothing usable (no data row for a kind where that is not a normal answer, or no uptime fields) or reports an error is 502 (reason device_error); device output over 4 MiB, more than 20000 data rows, more non-data lines than fit the parser's 20000-line bound (every kind; notes_omitted counts them all), or an answer spread over more than 64 stored rows is 502 (reason output_too_large) unless a stored failure or an error| first chunk decides it (reason device_failed or device_error). A server that is shutting down refuses a new read with 503 (reason shutting_down, no retry_after_ms, nothing sent) and abandons one it was waiting on with the same answer (the command may have been sent). If the permission store cannot be read at the second decision the answer is a 503 (the gate's own, or a retryable one with reason gate_unreadable), never a 403 revocation. The result is stored in the response store for the retention period, and process paths can contain user names: handle the answer as personal data. On every OS a processes row can carry an empty sha256 and path (protected or kernel processes, network, device or non-fixed images) or a hash_unavailable:<cause> marker in the sha256 field; an unprivileged Linux agent additionally cannot read other users' images, and Linux kernel threads have no executable link even for a privileged agent. This is the INTERACTIVE, single-device probe — NOT the fleet-scale path. To read many devices at once, dispatch to a scope via the async execution surface and collect by execution_id; do NOT fan a synchronous /live call out across the fleet (the cap will reject it by design).", "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}, {"name": "kind", "in": "query", "required": true, "schema": {"type": "string", "enum": ["uptime", "processes", "disk", "hw_disks", "hw_memory", "hw_processors", "hw_drivers", "battery", "thermal", "smart", "volumes"]}}], "responses": {"200": {"description": "Live result object (data.kind plus the fields of that kind)", "content": {"application/json": {"schema": {"type": "object", "properties": {"data": {"$ref": "#/components/schemas/DexLiveResult"}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}, "required": ["data", "meta"]}}}}, "400": {"description": "device id (the path id) over 256 bytes or carrying a byte below 0x20 (refused before the permission check; no audit row, counted bad_device_id), or unknown kind"}, "401": {"description": "Not authenticated, or the caller no longer resolves after the requested audit row was written (the resolver's own refusal, or a credential that now resolves to a different principal; audit detail caller_unresolved; nothing dispatched)"}, "403": {"description": "outside the caller's management scope, missing Execute, a scoped gate withdrawn after the requested audit row was written, the dispatch chokepoint refused the pair (message dispatch denied: reason=<token>), or the action is switched off for the device's OS (reason kill_switched_os)"}, "409": {"description": "the device is withheld by quarantine containment (reason quarantined); nothing was sent and retrying alone will not help"}, "422": {"description": "the device does not report the plugin the read needs (reason plugin_not_found), or is no longer one the caller may dispatch to at the moment of the send (reason no_targets); nothing was sent and retrying alone will not help"}, "429": {"description": "too many concurrent live reads: per caller, across callers, or server-wide (reason per_principal_stream_cap, surface_stream_cap or global_stream_cap); retry after the Retry-After header and retry_after_ms; no audit row is written and nothing was dispatched"}, "500": {"description": "scope gate not configured, or a server catalogue fault: the chokepoint reported the server-named pair as unclassified or ambiguous"}, "502": {"description": "the device reported an error or the query failed, finished with nothing usable (reason device_error; for the five kinds where an empty answer is normal, a device that wrote no output line at all), or produced more than 4 MiB of output, 20000 data rows or 64 stored rows (reason output_too_large, unless a stored failure or an error| first chunk decides it as device_failed or device_error)"}, "503": {"description": "device offline or live query unavailable; the audit row could not be written (Sec-Audit-Failed: true, nothing dispatched); the response store could not be read (reason store_degraded); the permission store could not be read at the second decision (reason gate_unreadable, with retry_after_ms, except when the gate itself answered 503, whose body is the gate's own); the server is shutting down (reason shutting_down, no retry_after_ms); or a retryable zero-reach cause. target_resolution_failed is answered the same way, but a read of one named device resolves no target list, so it is not expected here. The error carries a reason (containment_unreadable, route_unreadable, os_gate_unreadable or no_agents_reached) and retry_after_ms when the cause is known"}, "504": {"description": "device did not respond in time (reason timeout), or began to answer and did not finish (reason incomplete); retryable with retry_after_ms"}}}
     },
     )json"
         // Split (MSVC C2026 ~16 KB per-literal cap): the live read's description grew past the
@@ -19259,8 +19265,8 @@ void RestApiV1::register_routes(
     // expansion). PR 2 acks the request and audits the operator action so
     // dashboards and audit-trail tooling can be exercised end-to-end now.
     sink.Post("/api/v1/guaranteed-state/push", [auth_fn, perm_fn, audit_fn, step_up_fn,
-                                                guaranteed_state_store, guardian_push_fn,
-                                                deny_fleet_wide_service_scoped,
+                                                guaranteed_state_store, baseline_store,
+                                                guardian_push_fn, deny_fleet_wide_service_scoped,
                                                 trusted_origins = csrf_trusted_origins_](
                                                     const httplib::Request& req,
                                                     httplib::Response& res) {
@@ -19297,15 +19303,189 @@ void RestApiV1::register_routes(
         if (body.is_discarded() || (!body.is_null() && !body.is_object())) {
             res.status = 400;
             res.set_content(detail::a4_error(res, "invalid JSON"), "application/json");
-            audit_fn(req, "guaranteed_state.push", "denied", "GuaranteedState", "",
-                     "invalid JSON body");
+            (void)detail::emit_behavioral_audit(audit_fn, req, res, "guaranteed_state.push",
+                                                "denied", "GuaranteedState", "",
+                                                "invalid JSON body");
             return;
         }
         if (body.is_null())
             body = nlohmann::json::object();
-        std::string scope = body.value("scope", std::string{""});
-        bool full_sync = body.value("full_sync", false);
-        const auto rule_count = guaranteed_state_store->rule_count();
+        // A present field of the wrong JSON type is a 400 with a denied audit row, never an
+        // exception out of the handler: nlohmann's value() throws type_error on a present,
+        // wrong-typed member (pinned by the [5718] case on this route). scope and full_sync
+        // are checked the same way as the new emit_verdicts, in the order they are read.
+        const auto refuse_field = [&](const char* message, const char* audit_detail) {
+            res.status = 400;
+            res.set_content(detail::a4_error(res, message), "application/json");
+            (void)detail::emit_behavioral_audit(audit_fn, req, res, "guaranteed_state.push",
+                                                "denied", "GuaranteedState", "", audit_detail);
+        };
+        std::string scope;
+        if (const auto it = body.find("scope"); it != body.end()) {
+            if (!it->is_string()) {
+                refuse_field("scope must be a JSON string", "invalid scope type");
+                return;
+            }
+            scope = it->get<std::string>();
+        }
+        bool full_sync = false;
+        if (const auto it = body.find("full_sync"); it != body.end()) {
+            if (!it->is_boolean()) {
+                refuse_field("full_sync must be a JSON boolean", "invalid full_sync");
+                return;
+            }
+            full_sync = it->get<bool>();
+        }
+        // #5718: emit_verdicts asks each agent for a fresh verdict from every healthy,
+        // unchanged rule (a census resync). It is operator-only: set through this route and the
+        // MCP tool push_guardian_rules, and never by a Baseline deploy or delete. It is refused
+        // when present and not a JSON boolean, rather than read as false, so a typo cannot
+        // silently skip the resync.
+        bool emit_verdicts = false;
+        if (const auto it = body.find("emit_verdicts"); it != body.end()) {
+            if (!it->is_boolean()) {
+                refuse_field("emit_verdicts must be a JSON boolean", "invalid emit_verdicts");
+                return;
+            }
+            emit_verdicts = it->get<bool>();
+        }
+        // #5718 (UP-103, UP-10): two acknowledgements for the two pushes that reach furthest.
+        // Present and not a JSON boolean is refused, like the fields above.
+        bool acknowledge_fleet_wide = false;
+        if (const auto it = body.find("acknowledge_fleet_wide"); it != body.end()) {
+            if (!it->is_boolean()) {
+                refuse_field("acknowledge_fleet_wide must be a JSON boolean",
+                             "invalid acknowledge_fleet_wide");
+                return;
+            }
+            acknowledge_fleet_wide = it->get<bool>();
+        }
+        bool acknowledge_empty_rule_set = false;
+        if (const auto it = body.find("acknowledge_empty_rule_set"); it != body.end()) {
+            if (!it->is_boolean()) {
+                refuse_field("acknowledge_empty_rule_set must be a JSON boolean",
+                             "invalid acknowledge_empty_rule_set");
+                return;
+            }
+            acknowledge_empty_rule_set = it->get<bool>();
+        }
+        // UP-103: an empty scope is fleet-wide (guardian::push_scope_is_fleet_wide, the test the
+        // fan-out itself uses), so a census resync with no scope needs the caller to say the
+        // fleet is meant. Decided before the push id is minted: one denied row, nothing sent.
+        // When the acknowledgement is what admits the push, the attempted row records it.
+        bool ack_fleet_wide_used = false;
+        if (emit_verdicts && guardian::push_scope_is_fleet_wide(scope)) {
+            if (!acknowledge_fleet_wide) {
+                res.status = 400;
+                res.set_content(
+                    detail::a4_error(res, guardian::kPushFleetWideVerdictsRefusal,
+                                     {.remediation = "name a scope (for example a tag), or resend "
+                                                     "with acknowledge_fleet_wide: true if the "
+                                                     "whole fleet is intended"}),
+                    "application/json");
+                (void)detail::emit_behavioral_audit(audit_fn, req, res, "guaranteed_state.push", "denied",
+                                                    "GuaranteedState", "",
+                                                    guardian::kPushFleetWideVerdictsDeniedDetail);
+                return;
+            }
+            ack_fleet_wide_used = true;
+        }
+        // UP-10: a full_sync push converges every agent in scope to exactly the rules it sends, so
+        // when no ENABLED rule with a structured spec is a member of a deployed Baseline it
+        // converges them to zero guards. The set is read through
+        // guardian::read_push_effective_set, which uses the same filter_deployed_members as the
+        // fan-out; a degraded read refuses the push (never read as empty, and never waved through,
+        // with or without the acknowledgement). A delta push reads neither the rules nor the
+        // deployed set here.
+        bool ack_empty_rule_set_used = false;
+        std::size_t rule_count = 0;
+        if (full_sync) {
+            if (!baseline_store) {
+                // An unwired Baseline store is a boot-time configuration fault that repeating the
+                // call cannot cure, so the 503 carries no retry advice (retry_after_ms stays null).
+                // The push is still refused, with or without the acknowledgement.
+                spdlog::warn("guaranteed_state.push: Baseline store not wired");
+                res.status = 503;
+                res.set_content(
+                    detail::a4_error(res, "Baseline store unavailable; nothing was sent"),
+                    "application/json");
+                (void)detail::emit_behavioral_audit(audit_fn, req, res, "guaranteed_state.push", "denied",
+                                                    "GuaranteedState", "",
+                                                    guardian::kPushEmptyRuleSetCountsUnreadableDetail);
+                return;
+            }
+            if (!baseline_store->is_open()) {
+                // A closed store is transient from the caller's side (the same fault class as an
+                // unreadable read below), so it answers with the same text and the retry advice.
+                spdlog::warn("guaranteed_state.push: Baseline store not open");
+                res.status = 503;
+                res.set_content(
+                    detail::a4_error(res, "Guardian store degraded; nothing was sent",
+                                     {.retry_after_ms = mcp::kMcpStoreFaultRetryMs}),
+                    "application/json");
+                (void)detail::emit_behavioral_audit(audit_fn, req, res, "guaranteed_state.push", "denied",
+                                                    "GuaranteedState", "",
+                                                    guardian::kPushEmptyRuleSetCountsUnreadableDetail);
+                return;
+            }
+            const auto effective = guardian::read_push_effective_set(
+                [&] { return guaranteed_state_store->list_rules(); },
+                [&] { return baseline_store->deployed_member_rule_ids(); });
+            if (!effective) {
+                using Source = guardian::BundleLoadError::Source;
+                const auto failed = effective.error().source;
+                spdlog::warn("guaranteed_state.push: {} read failed: {}",
+                             failed == Source::rules
+                                 ? "rule"
+                                 : (failed == Source::deployed ? "deployed Baseline member"
+                                                               : "push source"),
+                             ::yuzu::log_key_token(effective.error().detail));
+                res.status = 503;
+                res.set_content(
+                    detail::a4_error(res, "Guardian store degraded; nothing was sent",
+                                     {.retry_after_ms = mcp::kMcpStoreFaultRetryMs}),
+                    "application/json");
+                (void)detail::emit_behavioral_audit(audit_fn, req, res, "guaranteed_state.push", "denied",
+                                                    "GuaranteedState", "",
+                                                    guardian::kPushEmptyRuleSetCountsUnreadableDetail);
+                return;
+            }
+            if (guardian::push_effective_set_is_empty(*effective)) {
+                if (!acknowledge_empty_rule_set) {
+                    spdlog::info("guaranteed_state.push: empty rule set refused; rules={} "
+                                 "effective_rules={} members={}",
+                                 effective->rules, effective->effective_rules, effective->members);
+                    res.status = 400;
+                    res.set_content(
+                        detail::a4_error(
+                            res, guardian::kPushEmptyRuleSetRefusal,
+                            {.remediation =
+                                 "restore or re-deploy the rules, give them a structured spec (a "
+                                 "spark and an assertion, each with a type; both types must be "
+                                 "ones the server publishes, which GET "
+                                 "/api/v1/guaranteed-state/schemas lists, and the assertion must "
+                                 "belong to its spark: registry-change takes "
+                                 "registry-value-equals, file-change takes file-exists or "
+                                 "file-hash-equals, service-status-change takes service-running "
+                                 "or service-stopped), or resend with "
+                                 "acknowledge_empty_rule_set: "
+                                 "true if a push to an empty rule set is intended"}),
+                        "application/json");
+                    (void)detail::emit_behavioral_audit(audit_fn, req, res, "guaranteed_state.push", "denied",
+                                                        "GuaranteedState", "",
+                                                        guardian::push_empty_rule_set_denied_detail(
+                                                            effective->rules,
+                                                            effective->effective_rules,
+                                                            effective->members));
+                    return;
+                }
+                ack_empty_rule_set_used = true;
+            }
+            // The rule total of the checked read the guard just took, not a second unchecked read.
+            rule_count = effective->rules;
+        } else {
+            rule_count = guaranteed_state_store->rule_count();
+        }
         // Sanitize scope before embedding in the audit detail: operators
         // with GuaranteedState:Push can otherwise post a scope containing
         // raw quotes, CR/LF, NULs, or pipes, which appear verbatim in the
@@ -19342,9 +19522,69 @@ void RestApiV1::register_routes(
         // dispatch isn't wired (tests) — degrade to ack-only with agents=0. target_id is
         // left empty: the scope is a fleet-level selector, not an entity id, so it goes
         // in `detail` to preserve the SIEM join semantics.
+        // #5718 (G8-CO-B): one push id per operator push, shared by the attempted row, the
+        // outcome row and the 202 body (guardian_push_intent.hpp states what it does and does not
+        // prove). Minted after the arguments are accepted: a request refused above carries no
+        // id. A failed CSPRNG refuses the push, it never falls back to a weaker id.
+        const auto minted_push_id = guardian::mint_push_id();
+        if (!minted_push_id) {
+            res.status = 503;
+            res.set_content(detail::a4_error(res, "push id unavailable; nothing was sent",
+                                             {.retry_after_ms = 5000}),
+                            "application/json");
+            (void)detail::emit_behavioral_audit(audit_fn, req, res, "guaranteed_state.push",
+                                                "denied", "GuaranteedState", "",
+                                                "push id unavailable");
+            return;
+        }
+        const std::string& push_id = *minted_push_id;
+        const std::string push_id_suffix = " push_id=" + push_id;
+        // When an acknowledgement is what admitted the push, the attempted row says so (a fixed
+        // token, no caller text), so a deliberate fleet-wide census resync or a push to an empty
+        // rule set is distinguishable from an ordinary one in the audit trail.
+        const std::string ack_tokens =
+            std::string(ack_fleet_wide_used ? guardian::kPushAckFleetWideToken : "") +
+            (ack_empty_rule_set_used ? guardian::kPushAckEmptyRuleSetToken : "");
         int pushed = 0;
         if (guardian_push_fn) {
-            pushed = guardian_push_fn(scope, full_sync);
+            // #5718: "no audit row, no mutation", the posture of the sibling policy-generation
+            // raise route below. The fan-out is a fleet-wide dispatch that cannot be taken back,
+            // so the `attempted` row is written first and a failure to store it refuses the push
+            // (503, Sec-Audit-Failed, nothing dispatched). The outcome row below follows it; losing
+            // that one leaves this row standing, which reads as "started, outcome unknown".
+            //
+            // The row is written from inside the fan-out, through `on_intent`, because the target
+            // set is resolved there: the fan-out calls it once with the list it is about to send
+            // to (after every read the push depends on, before the first send), and the row
+            // carries that list's count and digest next to the push id. An answer of -1 or -2 is
+            // decided before that point, so it leaves only the denied row below (nothing was about
+            // to be sent). Arguments refused above write only their denied row too.
+            const auto on_intent = [&](const std::vector<std::string>& targets) -> bool {
+                const auto digest = guardian::push_targets_digest(targets);
+                if (!digest) {
+                    res.status = 503;
+                    res.set_content(
+                        detail::a4_error(res, "target digest unavailable; nothing was sent",
+                                         {.retry_after_ms = 5000}),
+                        "application/json");
+                    (void)detail::emit_behavioral_audit(
+                        audit_fn, req, res, "guaranteed_state.push", "denied", "GuaranteedState",
+                        "", "target digest unavailable" + push_id_suffix);
+                    return false;
+                }
+                return detail::audit_attempted(
+                    audit_fn, req, res, "guaranteed_state.push", "GuaranteedState", "",
+                    "rules=" + std::to_string(rule_count) + " full_sync=" +
+                        (full_sync ? "true" : "false") + " scope=\"" +
+                        sanitize_audit_string(scope) +
+                        "\" emit_verdicts=" + (emit_verdicts ? "true" : "false") + ack_tokens +
+                        push_id_suffix + " targets=" + std::to_string(targets.size()) +
+                        " targets_sha256=" + *digest);
+            };
+            pushed = guardian_push_fn(scope, full_sync, emit_verdicts, on_intent);
+            // The hook refused: it has already written the 503 and nothing was sent.
+            if (pushed == guardian::kPushAuditRefused)
+                return;
             // -2 is the ADR-0038 degraded-store sentinel (distinct from -1's
             // "unparseable scope") — a guaranteed-state read degrade must render
             // 503, never the misleading 400 "invalid scope expression".
@@ -19361,30 +19601,45 @@ void RestApiV1::register_routes(
                                      "or management-group)",
                                      {.retry_after_ms = 5000}),
                     "application/json");
-                audit_fn(req, "guaranteed_state.push", "denied", "GuaranteedState", "",
-                         "store degraded scope=\"" + sanitize_audit_string(scope) + "\"");
+                (void)detail::emit_behavioral_audit(
+                    audit_fn, req, res, "guaranteed_state.push", "denied", "GuaranteedState", "",
+                    "store degraded scope=\"" + sanitize_audit_string(scope) + "\"" +
+                        push_id_suffix);
                 return;
             }
             if (pushed < 0) {
                 res.status = 400;
                 res.set_content(detail::a4_error(res, "invalid scope expression"), "application/json");
-                audit_fn(req, "guaranteed_state.push", "denied", "GuaranteedState", "",
-                         "invalid scope=\"" + sanitize_audit_string(scope) + "\"");
+                (void)detail::emit_behavioral_audit(
+                    audit_fn, req, res, "guaranteed_state.push", "denied", "GuaranteedState", "",
+                    "invalid scope=\"" + sanitize_audit_string(scope) + "\"" + push_id_suffix);
                 return;
             }
         }
+        // `reached` is the same number as `agents` below: the targets the fan-out handed to its
+        // send path (a direct agent's stream write succeeded, or a gateway agent's command was
+        // queued for the gateway forwarder). It is not a count of agents that received or
+        // honoured the push.
         audit_fn(req, "guaranteed_state.push", "success", "GuaranteedState", "",
                  "rules=" + std::to_string(rule_count) + " full_sync=" +
                      (full_sync ? "true" : "false") + " scope=\"" + sanitize_audit_string(scope) +
-                     "\" agents=" + std::to_string(pushed));
+                     "\" agents=" + std::to_string(pushed) +
+                     " emit_verdicts=" + (emit_verdicts ? "true" : "false") + push_id_suffix +
+                     " reached=" + std::to_string(pushed));
         res.status = 202;
-        res.set_content(ok_json(JObj()
-                                    .add("queued", true)
-                                    .add("rules", static_cast<int64_t>(rule_count))
-                                    .add("agents", static_cast<int64_t>(pushed))
-                                    .add("scope", scope)
-                                    .str()),
-                        "application/json");
+        JObj push_result;
+        push_result.add("queued", true)
+            .add("rules", static_cast<int64_t>(rule_count))
+            .add("agents", static_cast<int64_t>(pushed))
+            .add("scope", scope)
+            .add("full_sync", full_sync)
+            .add("emit_verdicts", emit_verdicts)
+            .add("push_id", push_id);
+        // Additive and present only for a flagged push: `agents` counts dispatches, and no
+        // released agent honours the flag (guardian_push_builder.hpp).
+        if (emit_verdicts)
+            push_result.add("note", guardian::kPushEmitVerdictsNote);
+        res.set_content(ok_json(push_result.str()), "application/json");
     });
 
     // POST /policy-generation/raise - raise the fleet-wide Guardian policy generation to a
@@ -20091,8 +20346,8 @@ void RestApiV1::register_routes(
     if (metrics_registry) {
         metrics_registry->describe(
             live::kLiveRequestsMetric,
-            "Per-device live-read requests by surface (rest or mcp), kind (uptime, processes or "
-            "unknown) and outcome (a closed token set: ok, gate_refused, over_budget_principal, "
+            "Per-device live-read requests by surface (rest or mcp), kind (one of the 22 live kind "
+            "names, or unknown) and outcome (a closed token set: ok, gate_refused, over_budget_principal, "
             "over_budget_surface, over_budget_global, shutting_down, incomplete, quarantined, "
             "timeout and so on)",
             "counter");
@@ -20120,7 +20375,7 @@ void RestApiV1::register_routes(
         } catch (...) { // NOLINT(bugprone-empty-catch) observability must not fail the route set
         }
     }
-    // POST /dex/devices/{id}/live?kind=uptime|processes — live device read. Dispatches
+    // POST /dex/devices/{id}/live?kind=<one of the rest_v1 kinds>: live device read. Dispatches
     // a real read-only plugin instruction NOW and returns the result as JSON. The
     // machine-readable equivalent of the dashboard "Get live info" panel, which has
     // NO other REST path (raw plugin actions are not dispatchable via /api/v1, and no
@@ -20149,8 +20404,10 @@ void RestApiV1::register_routes(
             const auto lk = live::resolve_rest_kind(kind);
             // Count every live read by surface, kind and outcome at handler exit (RAII, so every
             // return path is covered without littering each branch). Every label value comes from
-            // live_outcome.hpp's closed vocabulary: `kind` is caller-chosen text and a kind this
-            // route does not serve is recorded as `unknown`, never as itself. The default is
+            // live_outcome.hpp's closed vocabulary: `kind` is caller-chosen text, `kind_label` maps
+            // it to one of the 22 kind names or `unknown` and never returns the text itself (a
+            // kind of the 22 that this route does not serve yet is counted under its own name with
+            // outcome `bad_kind`). The default is
             // `internal` so a path that forgot to set the outcome (an exception) is still counted.
             live::LiveOutcome outcome = live::LiveOutcome::kInternal;
             struct OutcomeRecorder {
@@ -20169,7 +20426,7 @@ void RestApiV1::register_routes(
                     } catch (...) { // NOLINT(bugprone-empty-catch) observability must not fail a request
                     }
                 }
-            } recorder{metrics_registry, live::kind_label(lk ? kind : std::string_view{}), outcome};
+            } recorder{metrics_registry, live::kind_label(kind), outcome};
             // Before the scoped gate and any audit row: the id reaches target_id on both. After the
             // outcome recorder, so the refusal is counted under its 400.
             if (detail::refuse_unsafe_device_id_a4(res, agent_id)) {
@@ -20203,7 +20460,7 @@ void RestApiV1::register_routes(
                 outcome = live::LiveOutcome::kBadKind;
                 res.status = 400;
                 res.set_content(
-                    detail::error_json_a4(400, "unknown kind (expected uptime|processes)", cid),
+                    detail::error_json_a4(400, "unknown kind (expected " + live::rest_kind_list("|") + ")", cid),
                     "application/json");
                 return;
             }
@@ -20310,8 +20567,8 @@ void RestApiV1::register_routes(
             }
             // #7110: the `requested` row is stored, so decide both scoped gates AGAIN and
             // re-derive the caller (the one dispatched): a grant or a JIT elevation withdrawn,
-            // or a visible set shrunk, while the row was being written dispatches nothing. Both
-            // kinds classify `Inventory:Read` with no execute gate, so the chokepoint repeats
+            // or a visible set shrunk, while the row was being written dispatches nothing. Every
+            // served kind classifies `Inventory:Read` with no execute gate, so the chokepoint repeats
             // neither named grant: this is the only place they are re-decided. Each gate has
             // written its own refusal; the row that exists gets its outcome, and because that
             // row is the only evidence the probe was NOT sent, a lost one is flagged on the
@@ -20447,8 +20704,8 @@ void RestApiV1::register_routes(
             case live::LiveOutcome::kOk: {
                 // REST bounds the rows it renders (the ordered tree is built from at most this
                 // many): a result with more is answered as too large, never silently cut.
-                const auto rendered =
-                    live::live_result_json(kind, polled.output, kLiveRestMaxRows);
+                const auto rendered = live::live_result_json(kind, polled.output, kLiveRestMaxRows,
+                                                             polled.result_status);
                 if (!rendered) { // unreachable: the kind was resolved to a rest_v1 kind above
                     outcome = live::LiveOutcome::kInternal;
                     res.status = 500;
@@ -20487,8 +20744,8 @@ void RestApiV1::register_routes(
                 return;
             case live::LiveOutcome::kStoreDegraded:
                 // Every read of the response store degraded: the device may well have answered,
-                // so this is retryable and is not the device's timeout. A processes read may
-                // still be hashing, so its hint is the run budget.
+                // so this is retryable and is not the device's timeout. A slow-kind read may
+                // still be running, so its hint is the slow price.
                 answer(503, "response store read degraded",
                        mcp::live_read_store_degraded_retry_ms(kind), "retry the request");
                 return;
@@ -20503,8 +20760,8 @@ void RestApiV1::register_routes(
             case live::LiveOutcome::kIncomplete:
                 // Output arrived and no terminal row followed: retryable, but NOT as soon as a
                 // quick kind's timeout (the device was working, so its first run may still be
-                // hashing: the hint is the poll's own wall deadline, or the plugin's 120 s budget
-                // for processes). The partial output is discarded, never returned.
+                // running: the hint is the poll's own wall deadline for a quick kind, or the slow
+                // price for a kind the table flags slow). The partial output is discarded, never returned.
                 answer(504, polled.detail, mcp::live_read_incomplete_retry_ms(kind),
                        "retry the request");
                 return;
