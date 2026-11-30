@@ -6875,7 +6875,8 @@ TEST_CASE("Registry mechanism (Windows, direct): a fire, an unwatch and a re-wat
 namespace {
 
 struct ScratchDir {
-    std::filesystem::path dir;
+    std::filesystem::path root; ///< private container, directly under the shared temp directory
+    std::filesystem::path dir;  ///< the watched directory, ONE level below `root`
     std::filesystem::path file;
     // yuzu_test_ prefix (not the original hand-rolled "spark_fileb2_...") so this
     // lands inside the Wee Tam Defender path-exclusion wildcard 'yuzu_*'
@@ -6884,15 +6885,24 @@ struct ScratchDir {
     // yuzu::test::unique_temp_path also adds a monotonic per-process counter on top
     // of process_random_salt() (which alone is constant within one process), so two
     // ScratchDirs sharing a tag can no longer collide either.
+    //
+    // Isolation rule (#7877 F2): no test's watched directory, and no ancestor shelter, may sit
+    // DIRECTLY under a shared directory. The File mechanism watches the PARENT of every
+    // directory it holds, so with `dir` directly under the temp directory that parent would be
+    // the temp directory itself, shared by every concurrent job on the box: another job's
+    // churn there is a legitimate notification overflow, which owes this watch a re-check and
+    // a resync fire, and a case asserting an exact fire or probe count would flake. `root` is
+    // the private level that keeps the parent quiet.
     explicit ScratchDir(const char* tag) {
-        dir = yuzu::test::unique_temp_path("yuzu_test_spark_fileb2_" + std::string(tag) + "_");
+        root = yuzu::test::unique_temp_path("yuzu_test_spark_fileb2_" + std::string(tag) + "_");
+        dir = root / "d";
         std::filesystem::create_directories(dir);
         file = dir / "watched.txt";
         { std::ofstream(file) << "seed"; }
     }
     ~ScratchDir() {
         std::error_code ec;
-        std::filesystem::remove_all(dir, ec);
+        std::filesystem::remove_all(root, ec);
     }
     ScratchDir(const ScratchDir&) = delete;
     ScratchDir& operator=(const ScratchDir&) = delete;
@@ -9107,7 +9117,7 @@ TEST_CASE("File spark (real mechanism): an absent parent dir watches its ancesto
     // declared before the engine so the engine (and its directory handles) is
     // destroyed first.
     yuzu::test::TempDir tmp("yuzu_test_spark_est4340_absent_");
-    const fs::path root = tmp.path;
+    const fs::path root = tmp.path / "r"; // one private level down: see ScratchDir's isolation rule (#7877 F2)
     const fs::path parent = root / "watched";
     const fs::path target = parent / "file.txt";
     fs::create_directories(root); // root exists; `parent` (the target's own dir) does not
@@ -9163,7 +9173,7 @@ TEST_CASE("File spark (real mechanism): an absent parent dir under sibling churn
     constexpr std::uint64_t kLaunchesPerCompletion = 2; // reappearance probe + one owed re-probe
     constexpr std::uint64_t kPaced = static_cast<std::uint64_t>(kPairs) * kEventsPerPair;
     yuzu::test::TempDir tmp("yuzu_test_spark_ch11_absent_");
-    const fs::path root = tmp.path;
+    const fs::path root = tmp.path / "r"; // one private level down: see ScratchDir's isolation rule (#7877 F2)
     const fs::path target = root / "watched" / "file.txt"; // `watched` is never created
     fs::create_directories(root);
 
@@ -14667,10 +14677,12 @@ TEST_CASE("File mechanism (direct): a throw inside create_ancestor_from_probe_lo
     // there would have freed a live OVERLAPPED/buffer out from under the
     // kernel (the #2839 UAF class).
     yuzu::test::TempDir base("yuzu_test_spark_f1anc_");
+    // The shelter, one private level down: see ScratchDir's isolation rule (#7877 F2).
+    const auto shelter = base.path / "r";
     std::error_code ec;
-    std::filesystem::create_directories(base.path, ec);
+    std::filesystem::create_directories(shelter, ec);
     REQUIRE(!ec);
-    const auto absent = base.path / "gone" / "t.txt";
+    const auto absent = shelter / "gone" / "t.txt";
 
     auto mech = make_file_mechanism();
     REQUIRE(mech != nullptr);
@@ -14728,11 +14740,13 @@ TEST_CASE("File mechanism (direct): an ancestor completion consumed then lost mi
     // shelter with no future trigger. Post-fix, dead_pending_invalidate is
     // stamped and swept on the very next (non-noexcept) pass.
     yuzu::test::TempDir base("yuzu_test_spark_f2anc_");
+    // The shelter, one private level down: see ScratchDir's isolation rule (#7877 F2).
+    const auto shelter = base.path / "r";
     std::error_code ec;
-    std::filesystem::create_directories(base.path, ec);
+    std::filesystem::create_directories(shelter, ec);
     REQUIRE(!ec);
-    const auto absent = base.path / "gone" / "t.txt";
-    const std::wstring base_w = base.path.wstring();
+    const auto absent = shelter / "gone" / "t.txt";
+    const std::wstring base_w = shelter.wstring();
 
     auto mech = make_file_mechanism();
     REQUIRE(mech != nullptr);
@@ -14764,7 +14778,7 @@ TEST_CASE("File mechanism (direct): an ancestor completion consumed then lost mi
     std::this_thread::sleep_for(150ms); // let the ancestor's own read settle/arm fully
     completion_throw_armed.store(true, std::memory_order_release);
 
-    { std::ofstream(base.path / "unrelated.txt") << "x"; } // real completion on the
+    { std::ofstream(shelter / "unrelated.txt") << "x"; } // real completion on the
                                                             // ancestor's own read
 
     REQUIRE(eventually(
