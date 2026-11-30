@@ -1,7 +1,7 @@
 /**
  * file_search_state.hpp -- the in-memory state of the on-demand file search: which volumes an abandoned
- * worker is still blocked in, and how many times one cursor has stalled. Pure: STL only; nothing durable
- * lives here, nothing is serialised and no clock is read.
+ * worker is still blocked in, how many times one cursor has stalled, and which device load signals were busy at
+ * the last judgement. Pure: STL only; nothing durable lives here, nothing is serialised and no clock is read.
  *
  * THE AGENT KEEPS NO STATE ACROSS A RESTART. An agent restart forgets both tables: a volume that is still
  * dead costs the next slice one more timeout and one more abandoned worker, and a stall count starts at
@@ -14,6 +14,12 @@
  * the volume is searched again. At most kMaxAbandoned workers are recorded: with that many still blocked
  * every search answers busy until one returns.
  *
+ * BLOCKED VOLUME QUERIES. The Windows shell asks the system about a volume inside a bounded call, and a call
+ * that times out leaves its thread blocked. BlockedQueries records it (the same {key, done flag} record,
+ * keyed by the volume's spelling because the query is made before the volume's identity is known) so the
+ * shell does not ask again while it is blocked: one blocked query per volume spelling at most, and another
+ * volume is unaffected. No cap of its own: one entry per real spelling is the bound.
+ *
  * STALL COUNT. record_slice (file_search_governor.hpp) counts consecutive non-advancing attempts on ONE
  * cursor. The count is held here, per lineage (the cursor's query hash, sequence and generation), so the
  * agent is the holder and a caller needs no counter. The map is bounded; the oldest lineage is evicted,
@@ -22,14 +28,22 @@
  * same query, which reaches the same lineage, never inherits a dead search's verdict. `unstable` is
  * re-derived from the cursor's generation on every slice, so forgetting it loses nothing.
  *
+ * LOAD LATCHES. The signals a slice's load check last judged busy (file_search_load.hpp), so the next slice,
+ * of any search, keeps their clear limits. In memory only and with no age: a restart forgets them, and a slice
+ * whose worker ran with no load check drops them. A slice that starts no worker, or whose worker returned no
+ * result, leaves them unchanged.
+ *
  * THREADS. Nothing here is synchronised: a SearchState is touched only by the pool thread that holds the
- * process-wide slot (file_search_driver.hpp), never by a worker.
+ * process-wide slot (file_search_driver.hpp), never by a worker (the load latches go to the worker and back by
+ * value).
  */
 #pragma once
 
 #include <file_search_cursor.hpp>
 #include <file_search_governor.hpp>
+#include <file_search_load.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -52,8 +66,30 @@ using DoneFlag = std::shared_ptr<std::atomic<bool>>;
 [[nodiscard]] inline DoneFlag make_done_flag() { return std::make_shared<std::atomic<bool>>(false); }
 
 struct Abandoned {
-    std::string volume; // the volume key (Unit::key in file_search_volumes.hpp)
+    std::string volume; // the volume key (Unit::key in file_search_volumes.hpp); a blocked query's volume spelling
     DoneFlag done;      // set by the abandoned worker, and only by it, when it returns
+};
+
+/// Volume queries that timed out and have not returned, one per volume spelling. Touched only by the pool
+/// thread that holds the slice slot; a blocked query thread sets only its own done flag.
+class BlockedQueries {
+public:
+    /// True while a query for `volume` has not returned. Forgets every one that has.
+    [[nodiscard]] bool blocked(const std::string& volume) {
+        std::erase_if(entries_, [](const Abandoned& a) { return a.done->load(std::memory_order_acquire); });
+        return std::ranges::any_of(entries_, [&](const Abandoned& a) { return a.volume == volume; });
+    }
+
+    /// Records a query left blocked in `volume`; nothing when it has already returned or when one is already
+    /// recorded for that volume.
+    void add(std::string volume, DoneFlag done) {
+        if (!done || done->load(std::memory_order_acquire) || blocked(volume))
+            return;
+        entries_.push_back({std::move(volume), std::move(done)});
+    }
+
+private:
+    std::vector<Abandoned> entries_;
 };
 
 /// The cursor a slice resumed from: what its stall count belongs to.
@@ -114,7 +150,11 @@ public:
 
     [[nodiscard]] std::size_t lineage_count() const noexcept { return lineages_.size(); }
 
+    [[nodiscard]] fsr::LoadSignals load_latched() const noexcept { return load_latched_; }
+    void set_load_latched(fsr::LoadSignals latched) noexcept { load_latched_ = latched; }
+
 private:
+    fsr::LoadSignals load_latched_{0};
     std::vector<Abandoned> abandoned_;
     std::vector<std::pair<Lineage, fsr::GovernorState>> lineages_; // oldest first
 };

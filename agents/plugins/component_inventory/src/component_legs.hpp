@@ -2,7 +2,10 @@
  * component_legs.hpp -- what the POSIX leg of the component_inventory plugin walks, and the
  * filesystem it walks it through (component_fs_posix.cpp).
  *
- * POSIX only: the whole body is compiled out on Windows, where the shell answers `planned`.
+ * Everything below `struct Targets` is POSIX only: it is compiled out on Windows, whose leg is
+ * component_legs_win.hpp / component_fs_win.cpp. `struct Targets` sits above the guard because it is
+ * the one shape both legs fill and the portable answer reads (answer_scan / answer_native take any type
+ * with these members); the Windows leg fills roots and roots_network_skipped and leaves the rest alone.
  *
  * The flow the shell runs is  scan_targets()  ->  make_fs_ops(targets)  ->  walk(targets.roots, ...).
  * plan_targets() is the pure part of scan_targets() (no I/O), so the mount-table decisions are unit
@@ -24,32 +27,41 @@
  */
 #pragma once
 
+#include <cstddef>
+#include <string>
+#include <vector>
+
+namespace yuzu::component_inventory {
+
+/// What an OS leg offers the portable answer: the roots to walk and what was kept out. Shared by the
+/// POSIX leg (below) and the Windows leg (component_legs_win.hpp).
+struct Targets {
+    std::vector<std::string> roots;          // absolute, no trailing '/', safe to hand to walk()
+    std::vector<std::string> network_mounts; // mount points strictly below a kept root
+    std::size_t roots_link_skipped{0};       // roots dropped for a link at any component
+    std::size_t roots_network_skipped{0};    // roots dropped for sitting on or under a network mount
+    // The table could not be read, so roots is empty. On Windows, where there is no table, it means the
+    // root list could not be established (a Program Files lookup failed): same answer, nothing walked.
+    bool mount_table_unreadable{false};
+};
+
+} // namespace yuzu::component_inventory
+
 #if !defined(_WIN32)
 
 #include "component_walk.hpp"
 
 #include <network_fstype.hpp>
 
-#include <cstddef>
 #include <functional>
 #include <optional>
-#include <string>
 #include <unordered_set>
-#include <vector>
 
 #include <dirent.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 
 namespace yuzu::component_inventory {
-
-struct Targets {
-    std::vector<std::string> roots;          // absolute, no trailing '/', safe to hand to walk()
-    std::vector<std::string> network_mounts; // mount points strictly below a kept root
-    std::size_t roots_link_skipped{0};       // roots dropped for a link at any component
-    std::size_t roots_network_skipped{0};    // roots dropped for sitting on or under a network mount
-    bool mount_table_unreadable{false};      // the table could not be read: roots is empty
-};
 
 /// The machine roots worth walking on this OS, all inside the machine allowlist of
 /// installed_software_v3.cpp (kMachineRoots), in walk order: cheap roots first, because the walk has
@@ -62,6 +74,38 @@ struct Targets {
 /// /usr/lib and the other trees the package manager owns: those are not roots at all). macOS:
 /// /Applications, /usr/local, /opt/homebrew.
 [[nodiscard]] std::vector<std::string> native_candidate_roots();
+
+/// Test seam and the one listing the python roots need: the names of the directories (and links and
+/// network mounts, which the root checks then count and drop) directly inside `dir`, nothing below
+/// them; nullopt when `dir` could not be listed in full (absent, a link, on a network mount,
+/// unreadable, or cut at the per-directory entry cap, where the names it got are only some of them).
+/// The live one lists through the leg's own no-follow PosixFs and never opens a path under a network
+/// mount; a test passes a fake, so python_candidate_roots stays unit-testable without touching the host.
+using ChildLister = std::function<std::optional<std::vector<std::string>>(const std::string& dir)>;
+
+/// The ChildLister over a directory-listing function (the live one is PosixFs::list; a test passes a
+/// fake): nullopt for a listing that failed or was cut at the per-directory cap.
+[[nodiscard]] ChildLister make_child_lister(const decltype(FsOps::list)& list);
+
+/// The machine roots the `python` action walks, in walk order. A Python install is a directory
+/// `python3` or `python3.<digits>` beside the libraries, and the scan wants the distributions inside it,
+/// so this lists the parent directories named below through `children` (one on Linux, two on macOS;
+/// it does no I/O of its own, only through the injected lister) and keeps those names; nothing else
+/// under them is walked here. Linux: each child of /usr/local/lib named `python3` or
+/// `python3.<digits>`, then /opt. /usr/lib is NOT a root: the interpreter trees under it are owned by
+/// the package manager and their distributions are already package rows, the same principle the
+/// `native` roots state above. macOS: /Library/Frameworks/Python.framework/Versions, then each child
+/// of /opt/homebrew/lib and /usr/local/lib named `python3.<digits>`. A parent the lister could not
+/// list in full is itself kept as a candidate in its children's place, so it takes the checks every
+/// other root takes: counted when on a network mount or behind a link, dropped silently when absent,
+/// left for the walk to report as dir_unreadable when it fails to open for any other reason and as
+/// dir_truncated when it holds more entries than the per-directory cap.
+[[nodiscard]] std::vector<std::string> python_candidate_roots(const ChildLister& children);
+
+/// The machine roots the `node` action walks, in walk order. Linux: /usr/lib/node_modules,
+/// /usr/local/lib/node_modules, /opt. macOS: /opt/homebrew/lib/node_modules,
+/// /usr/local/lib/node_modules, /Applications.
+[[nodiscard]] std::vector<std::string> node_candidate_roots();
 
 /// Directories the `native` walk must not list, by exact path: the macOS Homebrew package trees
 /// (/usr/local/Cellar, /opt/homebrew/Cellar), which held most of a measured host's native libraries
@@ -136,6 +180,16 @@ using MountTableReader = std::function<std::optional<std::vector<std::string>>()
 /// scan_targets for the `native` action: native_candidate_roots() against the same live mount table,
 /// with the same mount-table guard, link refusal and network-mount skip.
 [[nodiscard]] Targets scan_native_targets();
+
+/// scan_targets for the `python` action. The mount table is read first and the one parent listing
+/// python_candidate_roots needs goes through the leg with that table's mounts, so a parent on or under a
+/// network mount is never opened; an unreadable table lists nothing and yields no roots, as for scan.
+/// A parent that fails to list is offered to the root checks as a candidate, so the roots then take the
+/// same link refusal and network-mount skip, counted, as every other action.
+[[nodiscard]] Targets scan_python_targets();
+
+/// scan_targets for the `node` action: node_candidate_roots() against the live mount table.
+[[nodiscard]] Targets scan_node_targets();
 
 /// Types one entry of the directory `dir` (open as `dir_fd`). A path in `network_mounts` is
 /// network_mount decided from the path alone, whatever d_type says: it is never passed to stat. DT_UNKNOWN

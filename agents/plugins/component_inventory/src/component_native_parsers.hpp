@@ -2,8 +2,9 @@
  * component_native_parsers.hpp -- the adapter and the name and version rules behind the `native`
  * action of the component_inventory plugin.
  *
- * PARSING IS NOT DONE HERE. The ELF SONAME and the Mach-O LC_ID_DYLIB come from the shared, bounded,
- * fuzz-tested readers in agents/shared (binary_header_elf.hpp, binary_header_macho.hpp). This header
+ * PARSING IS NOT DONE HERE. The ELF SONAME, the Mach-O LC_ID_DYLIB and the PE fixed file version come
+ * from the shared, bounded, fuzz-tested readers in agents/shared (binary_header_elf.hpp,
+ * binary_header_macho.hpp, binary_header_pe.hpp). This header
  * only (a) turns a ReadAt (the signature of FileView::read_at) into the shared Source, (b) maps the
  * readers' results onto the three outcomes the scan needs, and (c) holds the pure rules that turn a
  * declared name into a row.
@@ -15,10 +16,17 @@
  *                            with what the file name offers, an item-level gap.
  * Mapping: ParseError::not_this_format is not a library; io, truncated, malformed and limit_exceeded
  * are unreadable (a bound violation is never a partial answer), and so is an ELF whose dynamic
- * section the reader flagged dynamic_unreadable. An ELF is a library only when its
- * type is ET_DYN; a Mach-O only through the FIRST slice that has no error and is an MH_DYLIB, and a
- * slice that errored is never read as a value. The ELF magic on 4 to 15 bytes is unreadable (a
- * file-name row); under 4 bytes or another magic is not a library.
+ * section the reader flagged dynamic_unreadable.
+ *
+ * TYPE FIRST. Once a header has stated a type that is not a library's, the answer is not_library,
+ * whatever fails afterwards (a parse error or an exception): an ELF e_type other than ET_DYN, a thin
+ * Mach-O filetype other than MH_DYLIB, a PE whose COFF header does not set IMAGE_FILE_DLL. A
+ * universal Mach-O is a library through the FIRST slice that has no error and is an MH_DYLIB; a slice
+ * with an error counts as unreadable only when its filetype is MH_DYLIB or was never read. The ELF
+ * magic on 4 to 15 bytes is unreadable (a file-name row); under 4 bytes or another magic is not a
+ * library. A PE without the MZ and PE signatures is not a library, a file cut before its COFF header
+ * is unreadable, and a DLL with no version resource, or one whose fixed file version is 0.0.0.0, is
+ * a library that declares no version.
  *
  * CONSUMER OBLIGATIONS of the shared readers, kept here: the caller checks FileView::unchanged()
  * after the parse (scan_native does); the ReadAt it passes is deadline-aware (scan_native wraps it);
@@ -30,6 +38,9 @@
 
 #include <binary_header_elf.hpp>   // yuzu::shared::binary_header::read_elf (agents/shared)
 #include <binary_header_macho.hpp> // yuzu::shared::binary_header::read_macho (agents/shared)
+#include <binary_header_pe.hpp>    // yuzu::shared::binary_header::read_pe_version (agents/shared)
+
+#include "component_java_parsers.hpp" // java_detail::iequals (ASCII case-insensitive equality)
 
 #include <algorithm>
 #include <cstddef>
@@ -78,6 +89,9 @@ namespace native_detail {
                                                                                         std::uint64_t size) {
     namespace bh = yuzu::shared::binary_header;
     using namespace native_detail;
+    std::optional<std::uint16_t> type;
+    // A header that states another type is no library, whatever fails after it.
+    const auto not_shared = [&type] { return type && *type != 3 /* ET_DYN */; };
     try {
         // Under 4 bytes cannot carry the magic. The right magic on 4 to 15 bytes is a library that
         // cannot be parsed (unreadable); the shared reader calls that file not_this_format.
@@ -91,11 +105,11 @@ namespace native_detail {
             return std::unexpected(NativeError::not_library);
         if (size < 16)
             return std::unexpected(NativeError::unreadable);
-        const auto info = bh::read_elf(bh::Source{rd, size});
+        const auto info = bh::read_elf(bh::Source{rd, size}, {}, {}, &type);
+        if (not_shared())
+            return std::unexpected(NativeError::not_library);
         if (!info)
             return from_parse_error(info.error());
-        if (info->type != 3 /* ET_DYN */)
-            return std::unexpected(NativeError::not_library);
         // The reader degrades a dynamic section it could not read to an empty soname plus this
         // flag; that must not read as "declares none".
         if (info->dynamic_unreadable)
@@ -106,7 +120,7 @@ namespace native_detail {
             return std::unexpected(NativeError::unreadable);
         return std::optional<std::string>{printable(info->soname)};
     } catch (...) {
-        return std::unexpected(NativeError::unreadable);
+        return std::unexpected(not_shared() ? NativeError::not_library : NativeError::unreadable);
     }
 }
 
@@ -116,14 +130,20 @@ namespace native_detail {
                                                                                       std::uint64_t size) {
     namespace bh = yuzu::shared::binary_header;
     using namespace native_detail;
+    std::optional<std::uint32_t> thin_type;
+    const auto not_dylib = [&thin_type] { return thin_type && *thin_type != 6 /* MH_DYLIB */; };
     try {
-        const auto info = bh::read_macho(bh::Source{rd, size});
+        const auto info = bh::read_macho(bh::Source{rd, size}, {}, {}, &thin_type);
+        if (not_dylib())
+            return std::unexpected(NativeError::not_library);
         if (!info)
             return from_parse_error(info.error());
         bool slice_error = false;
         for (const auto& s : info->slices) {
             if (s.error) {
-                slice_error = true;
+                // A slice whose header was read as another type is no dylib: not a gap.
+                if (!s.header_read || s.file_type == 6 /* MH_DYLIB */)
+                    slice_error = true;
                 continue;
             }
             if (s.file_type != 6 /* MH_DYLIB */)
@@ -136,7 +156,33 @@ namespace native_detail {
         }
         return std::unexpected(slice_error ? NativeError::unreadable : NativeError::not_library);
     } catch (...) {
-        return std::unexpected(NativeError::unreadable);
+        return std::unexpected(not_dylib() ? NativeError::not_library : NativeError::unreadable);
+    }
+}
+
+/// The fixed file version ("a.b.c.d") of the PE image in `size` bytes read through `rd`, from its
+/// VS_VERSIONINFO resource. A value of nullopt is a PE that declares none: no resource, no fixed block,
+/// or 0.0.0.0. Never throws.
+[[nodiscard]] inline std::expected<std::optional<std::string>, NativeError> native_pe(const ReadAt& rd,
+                                                                                       std::uint64_t size) {
+    namespace bh = yuzu::shared::binary_header;
+    using namespace native_detail;
+    std::optional<std::uint16_t> flags;
+    // A renamed executable is no library even when the rest of the file is damaged.
+    const auto not_dll = [&flags] { return flags && (*flags & bh::kImageFileDll) == 0; };
+    try {
+        const auto info = bh::read_pe_version(bh::Source{rd, size}, {}, {}, &flags);
+        if (not_dll())
+            return std::unexpected(NativeError::not_library);
+        if (!info)
+            return from_parse_error(info.error());
+        const auto& v = info->file_version;
+        if (!info->has_fixed || (v[0] == 0 && v[1] == 0 && v[2] == 0 && v[3] == 0))
+            return std::optional<std::string>{};
+        return std::optional<std::string>{std::to_string(v[0]) + '.' + std::to_string(v[1]) + '.' +
+                                          std::to_string(v[2]) + '.' + std::to_string(v[3])};
+    } catch (...) {
+        return std::unexpected(not_dll() ? NativeError::not_library : NativeError::unreadable);
     }
 }
 
@@ -201,7 +247,9 @@ struct NumericTail {
 } // namespace native_detail
 
 /// Candidates: a Linux shared object is `<stem>.so` or `<stem>.so.<digits and dots>`; a macOS dynamic
-/// library is `<stem>.dylib`. (Extension-less framework binaries are not read: a stated limit.)
+/// library is `<stem>.dylib`; a Windows library is `<stem>.dll`, the extension compared ASCII
+/// case-insensitively (`.DLL` and `.dll` are both candidates; `.dll.mui` is not). (Extension-less
+/// framework binaries are not read: a stated limit.)
 [[nodiscard]] constexpr bool is_linux_native_candidate(std::string_view leaf) noexcept {
     return native_detail::so_suffix_at(leaf) != std::string_view::npos;
 }
@@ -209,13 +257,19 @@ struct NumericTail {
     return leaf.size() > 6 && leaf.ends_with(".dylib");
 }
 
-enum class NativeVersionSource { filename, elf, macho, unreadable };
+/// A Windows library is a name of at least one character before a `.dll` extension.
+[[nodiscard]] constexpr bool is_windows_native_candidate(std::string_view leaf) noexcept {
+    return leaf.size() > 4 && java_detail::iequals(leaf.substr(leaf.size() - 4), ".dll");
+}
+
+enum class NativeVersionSource { filename, elf, macho, pe, unreadable };
 
 [[nodiscard]] constexpr std::string_view to_token(NativeVersionSource s) noexcept {
     switch (s) {
     case NativeVersionSource::filename: return "filename";
     case NativeVersionSource::elf: return "elf";
     case NativeVersionSource::macho: return "macho";
+    case NativeVersionSource::pe: return "pe";
     case NativeVersionSource::unreadable: return "unreadable";
     }
     return "unreadable";
@@ -280,6 +334,20 @@ struct NativeDescription {
     return d;
 }
 
+/// Windows name and version. `version` is the file's fixed file version, when it declares one. The
+/// name is the file name without its extension: the PE format carries no library name of its own.
+[[nodiscard]] inline NativeDescription describe_windows(std::string_view leaf, const std::optional<std::string>& version) {
+    using namespace native_detail;
+    NativeDescription d;
+    const std::string_view stem = is_windows_native_candidate(leaf) ? leaf.substr(0, leaf.size() - 4) : leaf;
+    d.name = printable(stem);
+    if (version) {
+        d.version = *version;
+        d.version_source = NativeVersionSource::pe;
+    }
+    return d;
+}
+
 /// What the scan asks of a file: its description, or nullopt when it is not a shared library (no
 /// row). A library that cannot be read inside the bounds is described by its file name alone, with
 /// version_source unreadable unless the name carries a version.
@@ -297,6 +365,14 @@ struct NativeDescription {
     if (!r && r.error() == NativeError::not_library)
         return std::nullopt;
     return describe_macos(leaf, r ? *r : std::optional<DylibId>{});
+}
+
+[[nodiscard]] inline std::optional<NativeDescription> describe_windows_file(std::string_view leaf, const ReadAt& rd,
+                                                                             std::uint64_t size) {
+    const auto r = native_pe(rd, size);
+    if (!r && r.error() == NativeError::not_library)
+        return std::nullopt;
+    return describe_windows(leaf, r ? *r : std::optional<std::string>{});
 }
 
 } // namespace yuzu::component_inventory

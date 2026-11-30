@@ -42,11 +42,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <filesystem> // /sys/devices/system/cpu/cpu* enumeration for the throttle poll
-#include <fstream>
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <sstream>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -74,19 +72,7 @@ std::int64_t steady_now() {
         .count();
 }
 
-// Read a small /proc pseudo-file whole. /proc/stat, /proc/meminfo and
-// /proc/mounts report size 0 but stream their content; they are a few KiB at most
-// and must be read in one shot (the parsers expect a complete snapshot).
-std::optional<std::string> read_proc_file(const char* path) {
-    std::ifstream f(path);
-    if (!f.is_open())
-        return std::nullopt;
-    std::ostringstream ss;
-    ss << f.rdbuf();
-    if (ss.fail() || f.bad()) // empty / errored read — treat as unreadable (review MEDIUM)
-        return std::nullopt;
-    return ss.str();
-}
+using lnx::read_proc_file; // the shared small-file reader (dex_linux_proc.cpp)
 
 // RAII for a popen() pipe — pclose on every exit path (the macOS poll_oslog
 // pattern). The journalctl command is built from internal constants + the

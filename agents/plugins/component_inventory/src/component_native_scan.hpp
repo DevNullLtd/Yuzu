@@ -1,6 +1,6 @@
 /**
  * component_native_scan.hpp -- the `native` action of the component_inventory plugin: versioned shared
- * libraries (ELF .so on Linux, Mach-O .dylib on macOS) shipped inside applications.
+ * libraries (ELF .so on Linux, Mach-O .dylib on macOS, PE .dll on Windows) shipped inside applications.
  *
  * Portable: no OS header. Like scan() it goes through the FsOps seam, so the unit test drives it over
  * an in-memory tree and a fake clock; the adapter over the shared readers (agents/shared/binary_header_*.hpp) is component_native_parsers.hpp.
@@ -10,10 +10,10 @@
  * the same completeness rule (nothing that hides rows reads as complete). What differs:
  *  - the candidate predicate is the leaf name of a shared library (WalkPolicy::is_candidate);
  *  - the section cap is 5,000 rows (native_limits()), every other bound is the scan's;
- *  - a file whose name matches but whose magic does not is not a library and gives no row; a file
- *    with the right magic that cannot be parsed inside its bounds gives a row with what the file name
- *    offers (version_source `unreadable` unless the name carries a version) and the scan stays
- *    complete: an item-level gap, nothing hidden;
+ *  - a file whose name matches but whose magic does not, or whose header states a type that is not
+ *    a library's, gives no row; any other file with the right magic that cannot be parsed inside
+ *    its bounds gives a row with what the file name offers (version_source `unreadable` unless the
+ *    name carries a version) and the scan stays complete: an item-level gap, nothing hidden;
  *  - a file the walk listed that cannot be opened (a link or non-regular file it was swapped for,
  *    refused, or gone) is a file that changed under the scan: Stop::archive_changed, no row;
  *  - package-owned trees (WalkPolicy::skip_dir) are counted and reported on the status row by the
@@ -54,7 +54,7 @@ inline constexpr std::string_view kNativeAction = "native";
 }
 
 /// Describes the file named `leaf` of `size` bytes read through `rd`, or says it is not a shared
-/// library (nullopt: no row). describe_linux_file / describe_macos_file are the two real ones.
+/// library (nullopt: no row). describe_linux_file / describe_macos_file / describe_windows_file are the three real ones.
 using NativeParse =
     std::function<std::optional<NativeDescription>(std::string_view leaf, const ReadAt& rd, std::uint64_t size)>;
 
@@ -108,7 +108,7 @@ using NativeParse =
             continue;
         }
         if (!desc)
-            continue; // the name matched, the magic did not: not a library
+            continue; // the name matched, the header did not: not a library
 
         row.name = std::move(desc->name);
         row.version = std::move(desc->version);
