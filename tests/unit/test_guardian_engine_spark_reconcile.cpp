@@ -11179,7 +11179,7 @@ TEST_CASE("#5641 stop(): a later stop() retries the Stop pass: it saves what an 
     CHECK(rt->staged_baseline_count_for_test() == 1);
     CHECK_FALSE(baseline_record_4045(*f.kv, "r0").has_value());
 
-    // The store heals, and the second stop() (ScopeExit / destructor) runs.
+    // The store heals, and a second stop() runs (in production: run()'s ScopeExit or the destructor).
     REQUIRE(sqlite3_exec(holder.raw, "ROLLBACK", nullptr, nullptr, nullptr) == SQLITE_OK);
     const auto failures = persister->persist_failures();
     if (retry_late) // the first call left the clock 1 s past its mark: this reaches 18 s

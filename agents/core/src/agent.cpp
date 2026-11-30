@@ -1490,7 +1490,7 @@ public:
             // lifecycle_journal_->request_stop()) is independently idempotent - verified, not
             // a barrier. The Spark baseline Stop pass runs again too: a pass with nothing staged
             // makes no baseline write; one that would start 18 s or more after the first call's
-            // mark, on a shutdown that has shown a slow store, is skipped whole, and one that
+            // mark, on a shutdown with slow-store evidence at that point, is skipped whole, and one that
             // starts earlier runs to its own budget (see GuardianEngine::stop(), #5641). #2233
             // item 3's watchdog above
             // covers the case where the call THIS thread is executing hangs; it is

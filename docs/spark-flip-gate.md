@@ -1314,10 +1314,10 @@ flip, with a red-first test each:
     between writes ran out before every capture was
     written (a slow store, or more than roughly 2,000 to 3,000 waiting captures on a
     healthy one; logged, not counted), or the flush was skipped because it could not
-    start within 18 s of the start of the first stop call, on a shutdown that had shown a slow store: an
+    start within 18 s of the start of the first stop call, on a shutdown with slow-store evidence at that point: an
     earlier shutdown step that ran slow, taking at least 750 ms (the 1 s stop busy budget
-    minus a 250 ms measurement slack), or a persist pass whose failed write took that
-    long and ended during that stop (a step that failed quickly is not such a sign, and a
+    minus a 250 ms measurement slack), or the latest persist pass that attempted a write, if its failed write took that
+    long and ended during that shutdown (a step that failed quickly is not such a sign, and a
     slow failure with an earlier start does not skip; logged, not counted), or an allocation
     or lock failure cut the flush, or the staging of captures the agent could not note,
     short (logged; any count dies with the process), or the 20 s shutdown watchdog ended
@@ -3858,7 +3858,7 @@ since they're hardening ON TOP OF an already-correct #2818 fix, not a defect in 
   guarantee, for what an earlier one failed to write, did not reach before its wall ran out, or
   could not stage. A pass skipped as late is skipped again by every later call. Lateness is
   judged only when a pass starts: a later pass that would start 18 s or more after the first
-  call's mark, on a shutdown that has shown a slow store, is skipped whole, and one that starts
+  call's mark, on a shutdown with slow-store evidence at that point, is skipped whole, and one that starts
   earlier runs to its own budget (the same between-tuple budget and SQLite busy budget as the
   first). The sweep, lock waits, logging, slow successful writes and a stalled disk are not
   bounded, and the destructor's call arms no shutdown deadline of its own (under a Windows

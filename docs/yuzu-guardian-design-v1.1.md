@@ -3013,7 +3013,7 @@ Guardian ladder must check these.
   sweep and a Stop pass (since #5641), which gives what an earlier call did not save another
   chance, not a guarantee, but a pass skipped as late is skipped again by every later call;
   lateness is judged only when a pass starts: a later pass that would start 18 s or more after
-  the first call's mark, on a shutdown that has shown a slow store, is skipped whole, and one
+  the first call's mark, on a shutdown with slow-store evidence at that point, is skipped whole, and one
   that starts earlier runs to its own budget (the same between-tuple budget and SQLite busy
   budget as the first); the sweep, lock waits, logging, slow successful writes and a stalled
   disk are not bounded, and the destructor's call arms no shutdown deadline of its own (under a
