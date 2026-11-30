@@ -1994,6 +1994,19 @@ bool token_or_system_or_admin(const std::string& sid) {
     return sid == token_user_sid() || sid == kSystem || sid == kAdministrators;
 }
 
+// The error of creating a new file in `dir` (ERROR_SUCCESS when it was created; closing the handle
+// then removes it): the premise of the cases that need a directory no file can be added to.
+DWORD new_file_error(const fs::path& dir) {
+    const fs::path file = dir / "premise.bin";
+    HANDLE raw =
+        ::CreateFileW(file.c_str(), GENERIC_WRITE | DELETE,
+                      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, CREATE_NEW,
+                      FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+    const DWORD err = ::GetLastError(); // before anything can overwrite it
+    const yuzu::win::NoReparseHandle owned{raw};
+    return raw == INVALID_HANDLE_VALUE ? err : ERROR_SUCCESS;
+}
+
 } // namespace
 
 TEST_CASE("KvStore (Windows): a fresh store and its sidecars are created owner-only",
@@ -2324,8 +2337,8 @@ TEST_CASE("KvStore (Windows): a sidecar that cannot be moved stops the move of a
     CHECK(listed_size(wal) == std::optional<std::uintmax_t>{16});
 }
 
-TEST_CASE("KvStore (Windows): a directory at the kv_store.db name is never treated as a store to "
-          "move aside",
+TEST_CASE("KvStore (Windows): a directory at the kv_store.db name fails the open with a refusal "
+          "that names it",
           "[kv_store][hardening]") {
     KvAclDir d;
     fs::create_directory(d.db);
@@ -2333,13 +2346,83 @@ TEST_CASE("KvStore (Windows): a directory at the kv_store.db name is never treat
     // pass reports it like a shut-out file.
     REQUIRE(open_error(d.db, READ_CONTROL) == ERROR_ACCESS_DENIED);
 
-    auto refused = KvStore::open(d.db); // SQLite refuses it, as before
+    auto refused = KvStore::open(d.db);
     REQUIRE_FALSE(refused.has_value());
     const std::string& error = refused.error().message;
     CHECK_FALSE(contains(error, "answers access denied"));
     CHECK_FALSE(contains(error, "cannot be moved aside"));
+    CHECK(contains(error, "could not be examined"));
     CHECK(aside_main_names(d.dir.path).empty());
     CHECK(fs::is_directory(d.db));
+}
+
+TEST_CASE("KvStore (Windows): a kv_store.db name that is not a regular file fails the open",
+          "[kv_store][hardening]") {
+    KvAclDir d;
+    ShutOutGuard guard{d.dir.path}; // hands the link back, so the temp directory can be removed
+    const fs::path target = d.dir.path / "target.bin";
+    put_file(target, "");
+    std::error_code link_ec;
+    fs::create_symlink(target, d.db, link_ec);
+    if (link_ec)
+        SKIP("cannot create a file symbolic link here");
+    const std::string target_owner = owner_sid(target);
+    if (!shut_out_link(d.db))
+        SKIP("SeRestorePrivilege unavailable");
+    require_shut_out(d.db);                     // premise: the link itself answers access denied
+    REQUIRE(owner_sid(target) == target_owner); // premise: its target was left alone
+
+    auto refused = KvStore::open(d.db);
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(contains(refused.error().message, "could not be examined"));
+    CHECK(listed_size(target) == std::optional<std::uintmax_t>{0});
+    for (const char* sfx : {"-wal", "-shm", "-journal"})
+        CHECK_FALSE(fs::exists(fs::path{target.string() + sfx}));
+    CHECK(names_starting(d.dir.path, "kv_store.db.planted-").empty());
+}
+
+TEST_CASE("KvStore (Windows): a kv_store.db that cannot be opened to check it leaves its sidecars "
+          "alone",
+          "[kv_store][hardening]") {
+    KvAclDir d;
+    const fs::path wal = d.file("-wal");
+    put_file(wal, std::string(16, 'w'));
+    if (!set_foreign_owner(wal, kOutsider))
+        SKIP("SeRestorePrivilege unavailable");
+    const AddFileDenied no_new_files{d.dir.path};
+    // Premise: kv_store.db is not there, and no new file can be created.
+    REQUIRE_FALSE(fs::exists(d.db));
+    REQUIRE(new_file_error(d.dir.path) == ERROR_ACCESS_DENIED);
+
+    auto refused = KvStore::open(d.db);
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(contains(refused.error().message, "could not be opened to check it"));
+    CHECK(listed_size(wal) == std::optional<std::uintmax_t>{16});
+    CHECK(owner_sid(wal) == kOutsider);
+    CHECK_FALSE(fs::exists(d.db));
+    CHECK(names_starting(d.dir.path, "kv_store.db.planted-").empty());
+}
+
+TEST_CASE("KvStore (Windows): a store that is not the agent's own stays in place where a new file "
+          "cannot be shown to be the agent's own",
+          "[kv_store][hardening]") {
+    KvAclDir d;
+    create_store(d.db);
+    const std::string before = read_file(d.db);
+    if (!set_foreign_owner(d.db, kOutsider))
+        SKIP("SeRestorePrivilege unavailable");
+    const AddFileDenied no_new_files{d.dir.path};
+    REQUIRE(new_file_error(d.dir.path) == ERROR_ACCESS_DENIED); // premise
+
+    auto refused = KvStore::open(d.db);
+    REQUIRE_FALSE(refused.has_value());
+    const std::string& error = refused.error().message;
+    CHECK(contains(error, "does not read as the agent's own"));
+    CHECK(contains(error, "Do not remove it"));
+    CHECK_FALSE(contains(error, "move it aside or remove it"));
+    CHECK(read_file(d.db) == before); // still at its name, its bytes unchanged
+    CHECK(names_starting(d.dir.path, "kv_store.db.planted-").empty());
+    CHECK(names_starting(d.dir.path, "kv_store.db.owner-probe-").empty());
 }
 
 TEST_CASE("KvStore (Windows): a file held open is not moved, nothing is claimed and nothing is "

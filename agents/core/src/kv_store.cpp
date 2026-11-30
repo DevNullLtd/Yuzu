@@ -229,6 +229,14 @@ yuzu::win::SecuredDbFiles secure_kv_db_files(const std::filesystem::path& db,
     return secured;
 }
 
+// The refusal for a kv_store.db name that answered access denied to the pass and is not moved. The
+// open fails with it, so such a name is never handed to SQLite.
+std::string unexamined_main_refusal(const std::filesystem::path& db) {
+    return std::format("kv_store.db at {} could not be examined (error 5), and was not opened: "
+                       "check what is at that name as an administrator, then restart the agent",
+                       yuzu::win::from_wide(db.c_str())); // never path::string()
+}
+
 // A Win32 error as the error_code the quarantine primitive reads: a taken name is file_exists.
 std::error_code win_error_code(DWORD rc) {
     if (rc == ERROR_ALREADY_EXISTS || rc == ERROR_FILE_EXISTS)
@@ -283,6 +291,7 @@ std::error_code rename_no_replace(const std::filesystem::path& from,
     // FileNameLength is bytes, without the terminator.
     const std::wstring& target = dst.native();
     const std::size_t name_bytes = target.size() * sizeof(wchar_t);
+    static_assert(alignof(FILE_RENAME_INFO) <= __STDCPP_DEFAULT_NEW_ALIGNMENT__);
     std::vector<std::byte> buf(offsetof(FILE_RENAME_INFO, FileName) + name_bytes + sizeof(wchar_t));
     auto* info = std::launder(reinterpret_cast<FILE_RENAME_INFO*>(buf.data()));
     info->ReplaceIfExists = FALSE;
@@ -328,10 +337,15 @@ bool new_file_reads_as_ours(const std::filesystem::path& db, yuzu::win::OwnerOnl
     ::QueryPerformanceCounter(&ticks);
     std::filesystem::path scratch = db;
     scratch += std::format(".owner-probe-{}-{}", ::GetCurrentProcessId(), ticks.QuadPart);
-    const yuzu::win::NoReparseHandle file{::CreateFileW(
-        scratch.c_str(), READ_CONTROL | DELETE,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, dacl.sa(), CREATE_NEW,
-        FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr)};
+    HANDLE raw =
+        ::CreateFileW(scratch.c_str(), READ_CONTROL | DELETE,
+                      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, dacl.sa(), CREATE_NEW,
+                      FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+    const DWORD create_err = ::GetLastError();  // read at once, before anything can overwrite it
+    const yuzu::win::NoReparseHandle file{raw}; // owned from this statement on
+    if (raw == INVALID_HANDLE_VALUE)
+        spdlog::warn("KvStore: could not create {} to test the volume (error {})",
+                     yuzu::win::from_wide(scratch.c_str()), create_err);
     return file.get() != INVALID_HANDLE_VALUE && dacl.owner_probe().owner_accepted(file.get());
 }
 
@@ -344,13 +358,17 @@ struct KvSecured {
 // fresh one. Idempotent on every open; at most one move and one retry per open.
 //  - First, before anything can create kv_store.db: a -wal or -journal that a stopped move left
 //    behind (sidecar_left_by_a_move) refuses the open and is named. Nothing is changed.
-//  - A sidecar refusal (beside the agent's own kv_store.db, a sidecar that could be neither removed
-//    nor re-created) is returned as it is: nothing is moved.
+//  - A refusal that is not about a foreign or linked kv_store.db is returned as it is, and nothing
+//    is moved: a main file that could not be opened to check it, a sidecar that could be neither
+//    removed nor re-created beside the agent's own kv_store.db, or a sidecar left in place beside
+//    one that is not established as the agent's own.
 //  - The causes of a move: positive evidence (the main file's owner is none of SYSTEM, the
 //    Administrators group and the agent account, or it has a second hard link), or BOTH opens of
 //    the main file answered access denied (main_access_denied) while a regular file is at the name,
 //    examined without following a link. A sharing violation, a busy database, a failed owner read,
 //    a link, a directory or any SQLite result never moves a file.
+//  - A name that answered access denied to the pass is either moved aside (a regular file, first
+//    pass only) or fails the open: it is never handed to SQLite.
 //  - Nothing is moved unless a file created beside the store just now reads back as the agent's own
 //    (new_file_reads_as_ours).
 //  - The pass judges no sidecar of a store that is moved: it returns at a foreign or linked main
@@ -360,9 +378,10 @@ struct KvSecured {
 //    sidecar, and the open can fail after the move.
 //  - The move then must succeed; otherwise the open fails. kv_store.db is then back at its name,
 //    unless the undo itself could not finish (the warnings say where each file is).
-//  - Between the move and the second pass the kv_store.db name is free; a file another account
-//    creates there in that window is refused by the second pass (never a second move), so the open
-//    fails for this start and the next start moves that file aside.
+//  - Between the move and the second pass the kv_store.db name is free. The second pass judges
+//    whatever is then at the name and never moves it (never a second move): when it refuses, or the
+//    name answers access denied, the open fails for this start. The next start applies these rules
+//    to what it finds there.
 //  - The main file moves by one rename, so a crash leaves it under exactly one name, the live one
 //    or the aside one. A crash after it moved and before a sidecar did leaves that sidecar at its
 //    live name beside no kv_store.db: the next open meets the first rule above and refuses, so
@@ -384,11 +403,11 @@ KvSecured secure_or_recover_kv_db_files(const std::filesystem::path& db,
     }
     auto secured = secure_kv_db_files(db, dacl);
     if (secured.refusal && !secured.main_not_ours)
-        return {std::move(secured.refusal), false}; // a sidecar refusal: never a move
+        return {std::move(secured.refusal), false}; // not a foreign or linked store: never a move
     if (!secured.main_not_ours && !secured.main_access_denied)
         return {};
     if (!secured.main_not_ours && !yuzu::shared::sqlite_quarantine::is_regular_file_no_follow(db))
-        return {}; // a directory, a link or a name that is gone: SQLite reports it as before
+        return {unexamined_main_refusal(db), false}; // not a regular file there: never opened
 
     const std::string name = yuzu::win::from_wide(db.c_str()); // never path::string()
     const std::string why =
@@ -408,20 +427,26 @@ KvSecured secure_or_recover_kv_db_files(const std::filesystem::path& db,
                           "restart the agent",
                           name, why);
     if (!new_file_reads_as_ours(db, dacl)) {
-        return {refusal + "; it cannot be moved aside safely: a file created beside it just now "
-                          "does not read as the agent's own either, or could not be created, so it "
-                          "was left in place (a data directory needs a volume that records who "
-                          "owns each file)",
+        // Nothing here shows that this store is not the agent's own, so this is built without
+        // `refusal`: its remedy must not be offered for this store.
+        return {std::format("kv_store.db at {} {}, and was not opened or moved: a file created "
+                            "beside it just now does not read as the agent's own either, or could "
+                            "not be created, so nothing here shows that this store is not the "
+                            "agent's own. Do not remove it or change its owner: check that the "
+                            "agent can create files in the data directory, and that the directory "
+                            "is on a local volume that records who owns each file",
+                            name, why),
                 false};
     }
 
+    spdlog::warn("KvStore: kv_store.db at {} {}; moving it aside unread", name, why);
     const auto moved =
         kv_quarantine::move_refused_store_aside(db, now_epoch_seconds(), kv_move_ops());
     for (const auto& note : moved.notes)
         spdlog::warn("KvStore: {}", note);
     if (!moved.dest) {
-        return {refusal + "; it cannot be moved aside (the warnings logged just before this say "
-                          "why, and where its files are)",
+        return {refusal + "; kv_store.db cannot be moved aside (the warnings logged just before "
+                          "this say why, and where its files are)",
                 false};
     }
     spdlog::error("KvStore: kv_store.db at {} {}; it was moved aside unread to {} and a fresh "
@@ -434,16 +459,18 @@ KvSecured secure_or_recover_kv_db_files(const std::filesystem::path& db,
                   name, why, yuzu::win::from_wide(moved.dest->c_str()),
                   kv_quarantine::kKeepRefused);
     for (const auto& pruned : moved.pruned)
-        spdlog::info("KvStore: removed old aside store {} (keeping the newest {})",
+        spdlog::warn("KvStore: removed old aside store {} (keeping the newest {})",
                      yuzu::win::from_wide(pruned.c_str()), kv_quarantine::kKeepRefused);
-    // The pass stopped before the sidecars of a foreign or linked main file, so one that passes the
-    // owner and link tests may still carry an inherited ACL: protect it now.
+    // The pass judged no sidecar of the moved store, and a moved sidecar that passes the owner and
+    // link tests may still carry an inherited ACL: protect it now.
     for (const auto& note :
          yuzu::win::secure_quarantined_sidecars(*moved.dest, dacl, "the KV store"))
         spdlog::warn("KvStore: {}", note);
 
     // The fresh protected main file and sidecars. Never a second move, whatever this reports.
     auto again = secure_kv_db_files(db, dacl);
+    if (!again.refusal && again.main_access_denied)
+        again.refusal = unexamined_main_refusal(db);
     return {std::move(again.refusal), true};
 }
 #endif // _WIN32
@@ -622,11 +649,17 @@ std::expected<KvStore, KvStoreError> KvStore::open(const std::filesystem::path& 
 
 #ifdef _WIN32
     // On a fresh (0-page) database SQLite deletes the pre-created -wal and -journal and re-creates
-    // them with the inherited ACL on the first write; this pass closes that window (the same as
-    // echo.db). It never moves the main file: the connection is open on it, and main_access_denied
-    // is ignored here.
-    if (auto secured = secure_kv_db_files(db_path, dacl); secured.refusal)
-        return std::unexpected(KvStoreError{std::move(*secured.refusal)});
+    // them with the inherited ACL on the first write; this pass re-secures them afterwards (the
+    // same as echo.db); the recorded limit of that window is closed only by the directory's own
+    // ACL (#5257). It never moves the main file: the connection is open on it. A main file that
+    // answers access denied fails the open here.
+    {
+        const auto secured = secure_kv_db_files(db_path, dacl);
+        if (secured.refusal)
+            return std::unexpected(KvStoreError{*secured.refusal});
+        if (secured.main_access_denied)
+            return std::unexpected(KvStoreError{unexamined_main_refusal(db_path)});
+    }
 #endif
 
     spdlog::info("KvStore opened: {}", db_path.string());

@@ -150,6 +150,13 @@ public:
      * file, the reason and the remedy in the error, when that file cannot be moved aside (the
      * account may not delete it, or another process holds it open).
      *
+     * A name that answers access denied is moved only when a regular file is there, and only by
+     * the first check: otherwise, and when a later check of the same open gets that answer, the
+     * open fails with a refusal that names it. The open also fails when kv_store.db cannot be
+     * opened to check it for any other reason (nothing beside it is changed), and when a sidecar
+     * that fails the owner or link test is beside a kv_store.db that is not established as the
+     * agent's own (the sidecar is left in place).
+     *
      * Sidecars. Beside the agent's own kv_store.db a planted one is replaced. A sidecar the agent
      * cannot examine is replaced, like any other sidecar that is not the agent's own. An entry
      * that cannot be removed fails the open with a refusal that names it. A kv_store.db that is

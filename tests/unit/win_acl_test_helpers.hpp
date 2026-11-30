@@ -4,14 +4,15 @@
 /// Windows ACL helpers for the unit tests that check a database's protected DACL
 /// (test_echo_store.cpp and test_kv_store.cpp): read a file's DACL and owner, seed an inheritable
 /// BUILTIN\Users ACE on a directory, hand a file to another owner, shut the test's own account out
-/// of a file, and give it back. The body is Windows-only; the header is empty elsewhere.
+/// of a file or of a link itself, give it back, and deny new files in a directory for a scope. The
+/// body is Windows-only; the header is empty elsewhere.
 ///
 /// Two ways to hand a file to another owner, both needing SeRestorePrivilege:
 ///  - `enable_restore_privilege` (echo's existing cases) leaves the privilege ON for the rest of
 ///    the process.
-///  - `set_foreign_owner`, `shut_out` and `hand_back` hold it only for the call. New cases use
-///    these: with the privilege on while agent code runs, DeleteFileW opens with backup intent and
-///    deletes what the agent cannot in production.
+///  - `set_foreign_owner`, `shut_out`, `shut_out_link` and `hand_back` hold it only for the call.
+///    New cases use these: with the privilege on while agent code runs, DeleteFileW opens with
+///    backup intent and deletes what the agent cannot in production.
 ///
 /// The launching shell can leave SeBackupPrivilege and SeRestorePrivilege on when a case starts,
 /// and an earlier `enable_restore_privilege` leaves the latter on. A case that asserts what the
@@ -181,7 +182,7 @@ inline bool enable_restore_privilege() {
 
 // Turns SeBackupPrivilege and SeRestorePrivilege OFF for its scope, then puts the prior state
 // back. For a case that asserts what the agent cannot do. Disabled, never SE_PRIVILEGE_REMOVED:
-// set_foreign_owner, shut_out and hand_back still enable SeRestorePrivilege for their call. A
+// set_foreign_owner, shut_out, shut_out_link and hand_back still enable SeRestorePrivilege. A
 // privilege the token does not hold needs nothing done. It never REQUIREs. Of the premise checks,
 // only the DeleteFileW one in the kv no-delete case would notice a privilege still on.
 class BackupRestoreOff {
@@ -235,6 +236,7 @@ inline void set_owner(const fs::path& p, const std::string& sid_text) {
 inline LocalPtr grant_only_acl(DWORD access_mask, const std::vector<std::string>& sids) {
     std::vector<LocalPtr> converted;
     std::vector<EXPLICIT_ACCESS_W> entries;
+    converted.reserve(sids.size()); // so no emplace_back below can throw and leak a SID
     for (const std::string& text : sids) {
         PSID sid = nullptr;
         if (!::ConvertStringSidToSidW(yuzu::win::to_wide(text).c_str(), &sid))
@@ -348,38 +350,95 @@ inline constexpr const char* kOutsider = "S-1-5-21-1111111111-2222222222-3333333
     return true;
 }
 
-// Gives a file back to the test: under SeRestorePrivilege, opens it with backup semantics (granted
-// READ_CONTROL | WRITE_OWNER | WRITE_DAC whatever the DACL says) and sets the owner to the token
-// user and a protected DACL of one FILE_ALL_ACCESS entry for it, in one call. Never throws: it runs
-// in a destructor. Measured on a Windows host before it was written (the hand-back sequence).
+// Opens `p` ITSELF (backup semantics, no link followed) and in one call, by handle, makes
+// `sid_text` its owner and the one FILE_ALL_ACCESS entry of a protected DACL. By handle because
+// SetNamedSecurityInfoW would act on a link's target. The caller holds SeRestorePrivilege, so the
+// open is granted READ_CONTROL | WRITE_OWNER | WRITE_DAC whatever the DACL says. Measured on a
+// Windows host for a file before it was written (the hand-back sequence).
+[[nodiscard]] inline bool set_sole_owner_by_handle(const fs::path& p, const std::string& sid_text) {
+    PSID sid = nullptr;
+    if (!::ConvertStringSidToSidW(yuzu::win::to_wide(sid_text).c_str(), &sid))
+        return false;
+    const LocalPtr sid_guard{sid, ::LocalFree};
+    const LocalPtr acl = grant_only_acl(FILE_ALL_ACCESS, {sid_text});
+    if (!acl)
+        return false;
+    const yuzu::win::NoReparseHandle file{::CreateFileW(
+        p.c_str(), READ_CONTROL | WRITE_OWNER | WRITE_DAC,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr)};
+    if (file.get() == INVALID_HANDLE_VALUE)
+        return false;
+    return ::SetSecurityInfo(file.get(), SE_FILE_OBJECT,
+                             OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION |
+                                 PROTECTED_DACL_SECURITY_INFORMATION,
+                             sid, nullptr, static_cast<PACL>(acl.get()), nullptr) == ERROR_SUCCESS;
+}
+
+// Gives a file or a link back to the test: owner and sole entry become the token user, holding
+// SeRestorePrivilege only for this call. Never throws: it runs in a destructor.
 [[nodiscard]] inline bool hand_back(const fs::path& p) noexcept {
     try {
         yuzu::win::PrivilegeScope restore{L"SeRestorePrivilege"};
-        if (!restore.ok())
-            return false;
-        const std::string user_text = token_user_sid(); // a failing REQUIRE throws: caught below
-        PSID user = nullptr;
-        if (!::ConvertStringSidToSidW(yuzu::win::to_wide(user_text).c_str(), &user))
-            return false;
-        const LocalPtr user_guard{user, ::LocalFree};
-        const LocalPtr acl = grant_only_acl(FILE_ALL_ACCESS, {user_text});
-        if (!acl)
-            return false;
-        const yuzu::win::NoReparseHandle file{::CreateFileW(
-            p.c_str(), READ_CONTROL | WRITE_OWNER | WRITE_DAC,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr)};
-        if (file.get() == INVALID_HANDLE_VALUE)
-            return false;
-        return ::SetSecurityInfo(file.get(), SE_FILE_OBJECT,
-                                 OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION |
-                                     PROTECTED_DACL_SECURITY_INFORMATION,
-                                 user, nullptr, static_cast<PACL>(acl.get()),
-                                 nullptr) == ERROR_SUCCESS;
+        // A failing REQUIRE in token_user_sid() throws: caught below.
+        return restore.ok() && set_sole_owner_by_handle(p, token_user_sid());
     } catch (...) {
         return false;
     }
 }
+
+// shut_out for a link ITSELF, its target left alone. False when SeRestorePrivilege is not held (the
+// case then SKIPs); any other failure fails the case. Declare a ShutOutGuard so the link is handed
+// back and the temp directory can be removed.
+[[nodiscard]] inline bool shut_out_link(const fs::path& link) {
+    yuzu::win::PrivilegeScope restore{L"SeRestorePrivilege"};
+    if (!restore.ok())
+        return false;
+    REQUIRE(set_sole_owner_by_handle(link, kOutsider));
+    return true;
+}
+
+// Denies the token user FILE_ADD_FILE on `dir` for its scope, so no new file can be created there,
+// then puts the DACL it read back. Not inheritable: on a file the same bit is write access. Declare
+// it AFTER the AclDbDir, so the DACL is back before the temp directory is removed.
+class AddFileDenied {
+public:
+    explicit AddFileDenied(const fs::path& dir) : dir_{dir.wstring()} {
+        PSECURITY_DESCRIPTOR sd = nullptr;
+        REQUIRE(::GetNamedSecurityInfoW(dir_.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                                        nullptr, nullptr, &before_, nullptr, &sd) == ERROR_SUCCESS);
+        sd_.reset(sd);
+        PSID user = nullptr;
+        REQUIRE(::ConvertStringSidToSidW(yuzu::win::to_wide(token_user_sid()).c_str(), &user));
+        const LocalPtr user_guard{user, ::LocalFree};
+        EXPLICIT_ACCESS_W ea{};
+        ea.grfAccessPermissions = FILE_ADD_FILE;
+        ea.grfAccessMode = DENY_ACCESS;
+        ea.grfInheritance = NO_INHERITANCE;
+        ea.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+        ea.Trustee.TrusteeType = TRUSTEE_IS_UNKNOWN;
+        ea.Trustee.ptstrName = reinterpret_cast<LPWSTR>(user);
+        PACL denied = nullptr;
+        REQUIRE(::SetEntriesInAclW(1, &ea, before_, &denied) == ERROR_SUCCESS);
+        const LocalPtr acl_guard{denied, ::LocalFree};
+        REQUIRE(apply(denied) == ERROR_SUCCESS);
+    }
+    AddFileDenied(const AddFileDenied&) = delete;
+    AddFileDenied& operator=(const AddFileDenied&) = delete;
+    ~AddFileDenied() { (void)apply(before_); }
+
+private:
+    DWORD apply(PACL dacl) noexcept {
+        return ::SetNamedSecurityInfoW(dir_.data(), SE_FILE_OBJECT,
+                                       DACL_SECURITY_INFORMATION |
+                                           UNPROTECTED_DACL_SECURITY_INFORMATION,
+                                       nullptr, nullptr, dacl, nullptr);
+    }
+
+    std::wstring dir_;                  // SetNamedSecurityInfoW takes a mutable LPWSTR
+    LocalPtr sd_{nullptr, ::LocalFree}; // before_ points into it
+    PACL before_ = nullptr;
+};
 
 // Gives every file in `dir` back to the test at scope exit, so the temp directory can be removed:
 // std::filesystem's remove opens a file with CreateFileW, which a shut-out file refuses. Declare it

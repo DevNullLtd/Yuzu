@@ -27,15 +27,22 @@
  * is PLANTED: a foreign WAL or journal is replayed into the database, a foreign database is
  * attacker-controlled content, and a hard link shares its target's owner and security descriptor,
  * so re-securing or WAL-initialising it would rewrite the OTHER name's target (the owner test
- * cannot see that). A sidecar is therefore deleted and re-created. A main file that is not ours is
- * reported as `main_not_ours` (a refusal too): echo refuses the open; KvStore moves the file aside
- * unread through kv_store_quarantine.hpp and creates a fresh one. Only POSITIVE evidence refuses a
- * main file; a failed owner read (FAT/exFAT: no ACL), link-count query or DACL apply yields a note
- * and never fails the open. The tests are yuzu::win::EchoDbOwnerProbe's, shared with app_usage.
- * A sidecar the agent cannot examine is replaced, like any other sidecar that is not the agent's
- * own. An entry that cannot be removed fails the open with a refusal that names it. Only beside a
- * main file that is the agent's own. A replaced sidecar that could be looked at and was not empty
- * also gets a note with its size; none of its data is read.
+ * cannot see that). A sidecar is therefore deleted and re-created (see SIDECARS). A main file that
+ * is not ours is reported as `main_not_ours` (a refusal too): echo refuses the open; KvStore moves
+ * the file aside unread through kv_store_quarantine.hpp and creates a fresh one. Only POSITIVE
+ * evidence marks a main file as not ours; a failed owner read (FAT/exFAT: no ACL), link-count query
+ * or DACL apply yields a note and does not by itself fail the open. The tests are
+ * yuzu::win::EchoDbOwnerProbe's, shared with app_usage.
+ *
+ * SIDECARS. A sidecar is removed or replaced only beside a main file that is established as the
+ * agent's own: created by this call, or one with no second hard link found whose owner read back as
+ * accepted. A sidecar the agent cannot examine is replaced there, like any other sidecar that is
+ * not the agent's own. An entry that cannot be removed fails the open with a refusal that names it.
+ * A replaced sidecar that could be looked at and was not empty also gets a note with its size; none
+ * of its data is read. Beside a main file that is not established, nothing is removed or replaced:
+ * a sidecar that fails the owner or link test fails the open and is left in place, and one that
+ * cannot be examined gets a note. A main file that cannot be opened to check it, for any answer but
+ * the double access denied below, fails the open before any sidecar is looked at.
  *
  * ACCESS DENIED. A file that denies us WRITE_DAC (its owner can do that to dodge the checks) is
  * looked at through a READ_CONTROL-only handle and gets the same two tests; if it passes it keeps
@@ -53,7 +60,7 @@
  * link swapped into the entry between the last check and SQLite's own CreateFileW is followed.
  * Recorded limits: outside WAL mode SQLite re-creates -journal per write with the inherited ACL;
  * the pass works on the wide path while both callers hand SQLite path.string() (the ANSI code
- * page, pre-existing at echo_db.cpp and kv_store.cpp, not changed here); on a volume whose files
+ * page, pre-existing at echo_db.cpp and kv_store.cpp (#9027)); on a volume whose files
  * never report an accepted owner (an SMB share) a file a call of this pass creates is not judged by
  * that call but is judged foreign by the next one. Both callers run the pass again at the end of
  * open(), so both refuse such a database from the FIRST open. KvStore moves nothing there: it moves
@@ -255,13 +262,26 @@ struct SecuredDbFiles {
         std::string why;
         std::string remedy;
         if (raw == INVALID_HANDLE_VALUE) {
-            // Both opens of the MAIN file answered access denied: usually the file's own security,
-            // but not only that (see the header banner).
-            if (is_main && look_err == ERROR_ACCESS_DENIED)
+            if (is_main) {
+                // A MAIN file with any other answer was not checked, so it is not established as
+                // the agent's own: the open is refused before any sidecar is looked at.
+                if (look_err != ERROR_ACCESS_DENIED) {
+                    result.refusal = std::format(
+                        "{} at {} could not be opened to check it (error {}{}), and was not "
+                        "opened: nothing beside it was changed; fix the cause, then restart the "
+                        "agent",
+                        db_label, name, open_err,
+                        look_err == ERROR_SUCCESS ? std::string{}
+                                                  : std::format(", then error {}", look_err));
+                    return result;
+                }
+                // Both opens of the MAIN file answered access denied: usually the file's own
+                // security, but not only that (see the header banner).
                 result.main_access_denied = true;
-            // A sidecar the agent cannot examine is replaced, like any other sidecar that is not the
-            // agent's own. An entry that cannot be removed fails the open with a refusal that names
-            // it. Only beside a main file that is the agent's own.
+            }
+            // A sidecar the agent cannot examine is replaced, like any other sidecar that is not
+            // the agent's own. An entry that cannot be removed fails the open with a refusal that
+            // names it. Only beside a main file that is established as the agent's own.
             if (is_main || !main_ours || look_err != ERROR_ACCESS_DENIED) {
                 result.notes.push_back(std::format(
                     "could not open {} to secure it (error {}); it keeps its current ACL", name,
@@ -313,6 +333,14 @@ struct SecuredDbFiles {
                 result.main_not_ours = why;
                 return result;
             }
+            if (!main_ours) {
+                result.refusal = std::format(
+                    "{0} {1}, and {2} could not be established as the agent's own, so it was left "
+                    "in place and {2} was not opened: check the files first, as the upgrading "
+                    "guide describes",
+                    name, why, db_label);
+                return result;
+            }
             const bool examined = h != nullptr;
             // What is about to be discarded, from the handle already open: its size, no data.
             LARGE_INTEGER size{};
@@ -335,7 +363,9 @@ struct SecuredDbFiles {
                     "{} {}; it was removed but could not be re-created (error {}), so {} was not "
                     "opened{}",
                     name, why, ::GetLastError(), db_label,
-                    examined ? "" : ": remove it as an administrator, then restart the agent");
+                    examined ? ""
+                             : ": check what is at that name now, and remove it as an "
+                               "administrator, then restart the agent");
                 return result;
             }
             h.reset(raw);
