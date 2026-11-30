@@ -33,7 +33,8 @@
 #include <aclapi.h> // GetNamedSecurityInfoW, SetNamedSecurityInfoW, SetEntriesInAclW
 #include <sddl.h>   // ConvertSidToStringSidW, ConvertStringSidToSidW
 
-#include <win_profiles.hpp> // yuzu::win::PrivilegeScope
+#include <win_no_reparse_open.hpp> // yuzu::win::NoReparseHandle
+#include <win_profiles.hpp>        // yuzu::win::PrivilegeScope
 #include <win_str.hpp>
 
 #include <catch2/catch_test_macros.hpp>
@@ -181,8 +182,8 @@ inline bool enable_restore_privilege() {
 // Turns SeBackupPrivilege and SeRestorePrivilege OFF for its scope, then puts the prior state
 // back. For a case that asserts what the agent cannot do. Disabled, never SE_PRIVILEGE_REMOVED:
 // set_foreign_owner, shut_out and hand_back still enable SeRestorePrivilege for their call. A
-// privilege the token does not hold needs nothing done. It never REQUIREs: a case's own premise
-// checks fail if a privilege is still on.
+// privilege the token does not hold needs nothing done. It never REQUIREs. Of the premise checks,
+// only the DeleteFileW one in the kv no-delete case would notice a privilege still on.
 class BackupRestoreOff {
 public:
     BackupRestoreOff() noexcept {
@@ -274,6 +275,15 @@ inline void set_read_write_only_dacl(const fs::path& p) {
     set_only_dacl(p, FILE_GENERIC_READ | FILE_GENERIC_WRITE);
 }
 
+// The error a CreateFileW of `p` with `access` answers (ERROR_SUCCESS when it opens), examined
+// without following a link and with all share modes.
+inline DWORD open_error(const fs::path& p, DWORD access) {
+    const yuzu::win::NoReparseHandle h{::CreateFileW(
+        p.c_str(), access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr)};
+    return h.get() == INVALID_HANDLE_VALUE ? ::GetLastError() : ERROR_SUCCESS;
+}
+
 inline std::string read_file(const fs::path& p) {
     std::ifstream in(p, std::ios::binary);
     return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
@@ -355,19 +365,17 @@ inline constexpr const char* kOutsider = "S-1-5-21-1111111111-2222222222-3333333
         const LocalPtr acl = grant_only_acl(FILE_ALL_ACCESS, {user_text});
         if (!acl)
             return false;
-        const HANDLE raw = ::CreateFileW(
+        const yuzu::win::NoReparseHandle file{::CreateFileW(
             p.c_str(), READ_CONTROL | WRITE_OWNER | WRITE_DAC,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-        if (raw == INVALID_HANDLE_VALUE)
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr)};
+        if (file.get() == INVALID_HANDLE_VALUE)
             return false;
-        const bool ok = ::SetSecurityInfo(raw, SE_FILE_OBJECT,
-                                          OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION |
-                                              PROTECTED_DACL_SECURITY_INFORMATION,
-                                          user, nullptr, static_cast<PACL>(acl.get()),
-                                          nullptr) == ERROR_SUCCESS;
-        ::CloseHandle(raw);
-        return ok;
+        return ::SetSecurityInfo(file.get(), SE_FILE_OBJECT,
+                                 OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION |
+                                     PROTECTED_DACL_SECURITY_INFORMATION,
+                                 user, nullptr, static_cast<PACL>(acl.get()),
+                                 nullptr) == ERROR_SUCCESS;
     } catch (...) {
         return false;
     }

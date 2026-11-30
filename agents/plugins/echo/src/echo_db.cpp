@@ -413,10 +413,14 @@ int exec_ddl_batch(sqlite3* db, const char* ddl, char** err_msg) {
 //  - -journal is on the list because SQLite replays a HOT rollback journal found beside the
 //    database BEFORE it looks at the WAL, as the agent: a journal planted by a local user would
 //    otherwise rewrite echo_config (the #559 class).
-//  - A sidecar is deleted and re-created when it is not ours, and a foreign-owned or hard-linked
-//    echo.db REFUSES the open (KvStore moves its store aside instead; echo does not). An echo.db
-//    that denies the agent account all access is not moved either: the shared pass reports it as
-//    `main_access_denied`, echo ignores that, and the open then fails at SQLite.
+//  - A sidecar is deleted and re-created when it is not ours. A sidecar the agent cannot examine
+//    is replaced, like any other sidecar that is not the agent's own. An entry that cannot be
+//    removed fails the open with a refusal that names it.
+//  - A foreign-owned or hard-linked echo.db REFUSES the open. One that answers access denied is
+//    reported by the shared pass as `main_access_denied`: echo ignores that, the pass removes and
+//    creates nothing beside it, and the open then fails at SQLite. EchoDatabase::open moves aside
+//    none of these (KvStore moves its store aside instead). The corrupt-database quarantine and
+//    the tar.db adoption step are separate, and each can move an echo.db.
 //  - RESIDUAL (#1527): both the pass and refuse_linked_db_files judge the directory ENTRY, and
 //    SQLite's Windows VFS ignores SQLITE_OPEN_NOFOLLOW (CreateFileW follows a reparse point), so a
 //    link swapped into the entry between the last check and SQLite's own CreateFileW is followed.
@@ -443,8 +447,9 @@ int exec_ddl_batch(sqlite3* db, const char* ddl, char** err_msg) {
 //    host.
 
 // The shared pass returns notes; this is where Echo logs them, under its own prefix. Returns a
-// refusal message when a planted file must stop the open, else nullopt. `main_not_ours` and
-// `main_access_denied` are deliberately ignored: echo.db is never moved aside.
+// refusal message when a planted file, or a sidecar entry that cannot be removed, must stop the
+// open, else nullopt. `main_not_ours` and `main_access_denied` are deliberately ignored: this
+// open moves neither.
 std::optional<std::string> secure_echo_db_files(const std::filesystem::path& db,
                                                yuzu::win::OwnerOnlyDbDacl& dacl) {
     auto secured = yuzu::win::secure_db_files(db, dacl, "echo.db");

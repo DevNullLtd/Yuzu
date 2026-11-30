@@ -2432,9 +2432,10 @@ TEST_CASE("EchoDatabase (Windows): a foreign-owned echo.db refuses the open",
     CHECK(EchoDatabase::open(d.db).has_value());
 }
 
-// The counterpart of the mode-000 case (#7470): KvStore moves a kv_store.db that denies the agent
-// account all access aside, but echo.db is never moved. The shared pass reports it as
-// `main_access_denied`, echo ignores that, and the open fails at SQLite as before.
+// The counterpart of the mode-000 case (#7470): KvStore moves aside a kv_store.db that denies the
+// agent account all access, but EchoDatabase::open does not move such an echo.db (the
+// corrupt-database quarantine and the tar.db adoption step are separate). The shared pass reports
+// it as `main_access_denied`, echo ignores that, and the open fails at SQLite as before.
 TEST_CASE("EchoDatabase (Windows): an echo.db that denies the agent account all access is not "
           "moved and fails the open as before",
           "[echo][store][lifecycle][hardening]") {
@@ -2445,18 +2446,14 @@ TEST_CASE("EchoDatabase (Windows): an echo.db that denies the agent account all 
     std::error_code size_ec;
     const auto size = fs::file_size(d.db, size_ec);
     REQUIRE_FALSE(size_ec);
+    for (const char* sfx : {"-wal", "-shm"}) { // free, so one found below is the refused open's
+        std::error_code remove_ec;
+        fs::remove(d.file(sfx), remove_ec);
+        REQUIRE_FALSE(fs::exists(d.file(sfx)));
+    }
     if (!shut_out(d.db))
         SKIP("SeRestorePrivilege unavailable");
-    {
-        const HANDLE h = ::CreateFileW(d.db.c_str(), READ_CONTROL,
-                                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                       nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT,
-                                       nullptr);
-        const DWORD err = h == INVALID_HANDLE_VALUE ? ::GetLastError() : ERROR_SUCCESS;
-        if (h != INVALID_HANDLE_VALUE)
-            ::CloseHandle(h);
-        REQUIRE(err == ERROR_ACCESS_DENIED); // premise
-    }
+    REQUIRE(open_error(d.db, READ_CONTROL) == ERROR_ACCESS_DENIED); // premise
 
     // Slow by SQLite's own Windows open retry.
     auto refused = EchoDatabase::open(d.db);
@@ -2464,7 +2461,7 @@ TEST_CASE("EchoDatabase (Windows): an echo.db that denies the agent account all 
     CHECK(refused.error().find("failed to open echo.db") != std::string::npos);
 
     // Still at its name, the same size (read from the listing: a shut-out file refuses an open),
-    // and nothing was moved aside.
+    // nothing was moved aside, and no -wal or -shm was created beside it.
     std::optional<std::uintmax_t> listed;
     bool moved_aside = false;
     for (const auto& e : fs::directory_iterator(d.dir.path)) {
@@ -2473,10 +2470,30 @@ TEST_CASE("EchoDatabase (Windows): an echo.db that denies the agent account all 
             listed = e.file_size();
         if (name.starts_with("echo.db.planted-") || name.starts_with("echo.db.corrupt-"))
             moved_aside = true;
+        CHECK(name != "echo.db-wal");
+        CHECK(name != "echo.db-shm");
     }
     REQUIRE(listed.has_value());
     CHECK(*listed == size);
     CHECK_FALSE(moved_aside);
+}
+
+TEST_CASE("EchoDatabase (Windows): a sidecar the agent cannot examine is replaced",
+          "[echo][store][lifecycle][hardening]") {
+    AclDir d;
+    const BackupRestoreOff privileges_off; // the cases above leave SeRestorePrivilege on
+    ShutOutGuard guard{d.dir.path}; // after AclDir: runs first, gives the files back
+    { REQUIRE(EchoDatabase::open(d.db).has_value()); } // created, then closed
+    const fs::path wal = d.file("-wal");
+    { std::ofstream(wal, std::ios::binary) << "sidecar-bytes"; }
+    if (!shut_out(wal))
+        SKIP("SeRestorePrivilege unavailable");
+    REQUIRE(open_error(wal, READ_CONTROL) == ERROR_ACCESS_DENIED); // premise
+
+    auto reopened = EchoDatabase::open(d.db);
+    REQUIRE(reopened.has_value());
+    REQUIRE(reopened->set_config("acl_probe", "1"));
+    assert_owner_only(wal);
 }
 
 // A hard link shares its target's owner and security descriptor, so the owner test passes it:

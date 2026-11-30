@@ -29,18 +29,24 @@
  * so re-securing or WAL-initialising it would rewrite the OTHER name's target (the owner test
  * cannot see that). A sidecar is therefore deleted and re-created. A main file that is not ours is
  * reported as `main_not_ours` (a refusal too): echo refuses the open; KvStore moves the file aside
- * unread through kv_store_quarantine.hpp and creates a fresh one. Only POSITIVE evidence refuses; a
- * failed owner read (FAT/exFAT: no ACL), link-count query or DACL apply yields a note and never
- * fails the open. The tests are yuzu::win::EchoDbOwnerProbe's, shared with app_usage.
+ * unread through kv_store_quarantine.hpp and creates a fresh one. Only POSITIVE evidence refuses a
+ * main file; a failed owner read (FAT/exFAT: no ACL), link-count query or DACL apply yields a note
+ * and never fails the open. The tests are yuzu::win::EchoDbOwnerProbe's, shared with app_usage.
+ * A sidecar the agent cannot examine is replaced, like any other sidecar that is not the agent's
+ * own. An entry that cannot be removed fails the open with a refusal that names it. Only beside a
+ * main file that is the agent's own. A replaced sidecar that could be looked at and was not empty
+ * also gets a note with its size; none of its data is read.
  *
  * ACCESS DENIED. A file that denies us WRITE_DAC (its owner can do that to dodge the checks) is
  * looked at through a READ_CONTROL-only handle and gets the same two tests; if it passes it keeps
  * its ACL, noted. A MAIN file that both opens answer ERROR_ACCESS_DENIED for sets
- * `main_access_denied`: those opens ask no data and no delete access, so no share mode can refuse
- * them and only the file's own security can, and the owner could then not be read. It is never a
+ * `main_access_denied`, and the owner could then not be read. Those opens ask no data and no delete
+ * access, so no share mode can refuse them. Usually the cause is the file's own security, but a
+ * directory at the name, a file pending delete or a filter driver can answer 5 too. It is never a
  * refusal here; it is a fact the caller may act on. Echo ignores it (its open then fails at SQLite,
- * as before); KvStore moves such a file aside. FILE_FLAG_OPEN_REPARSE_POINT examines a planted
- * symlink as the link, never its target.
+ * as before); KvStore moves a regular file at such a name aside. Beside such a main file the pass
+ * removes nothing and creates nothing (see the rule at the top of the loop).
+ * FILE_FLAG_OPEN_REPARSE_POINT examines a planted symlink as the link, never its target.
  *
  * RESIDUALS (#1527): both this pass and the callers' link checks judge the directory ENTRY, and
  * SQLite's Windows VFS ignores SQLITE_OPEN_NOFOLLOW (CreateFileW follows a reparse point), so a
@@ -48,10 +54,10 @@
  * Recorded limits: outside WAL mode SQLite re-creates -journal per write with the inherited ACL;
  * the pass works on the wide path while both callers hand SQLite path.string() (the ANSI code
  * page, pre-existing at echo_db.cpp and kv_store.cpp, not changed here); on a volume whose files
- * never report an accepted owner (an SMB share) a file this pass creates is not judged by that
- * open but is judged foreign by the next one, so echo refuses its database from the second start
- * and KvStore moves its store aside at every start; a SIDECAR the account is denied all access to
- * yields a note only, and the caller's SQLite open then fails.
+ * never report an accepted owner (an SMB share) a file a call of this pass creates is not judged by
+ * that call but is judged foreign by the next one. Both callers run the pass again at the end of
+ * open(), so both refuse such a database from the FIRST open. KvStore moves nothing there: it moves
+ * a store only after a file it has just created beside it reads back as its own (kv_store.cpp).
  */
 
 #ifdef _WIN32
@@ -187,7 +193,7 @@ inline DWORD delete_planted_file(const std::filesystem::path& file) {
 /// What `secure_db_files` found. `refusal` stops the open. `main_not_ours` (set with `refusal`) is
 /// the bare reason the main file is foreign-owned or hard-linked. `main_access_denied` is true when
 /// both opens of the main file answered ERROR_ACCESS_DENIED (see the banner); it is never a
-/// refusal. `notes` are for the caller to log.
+/// refusal, and the pass then does nothing beside the main file. `notes` are for the caller to log.
 struct SecuredDbFiles {
     std::optional<std::string> refusal;
     std::optional<std::string> main_not_ours;
@@ -209,7 +215,17 @@ struct SecuredDbFiles {
     constexpr DWORD kLookOnly = READ_CONTROL | FILE_READ_ATTRIBUTES; // no WRITE_DAC
     constexpr DWORD kFlags = FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT;
     const yuzu::win::EchoDbOwnerProbe& probe = dacl.owner_probe();
+    // The main file is the agent's own: created by this call, or opened and passed both tests.
+    bool main_ours = false;
     for (const char* suffix : {"", "-wal", "-shm", "-journal"}) {
+        // Beside a main file that is itself closed to the account, nothing is removed and nothing is
+        // created. A caller goes on after such a file (KvStore moves it aside and runs this pass
+        // again on a fresh one), so the rule is stated here: those sidecars belong to a store the
+        // account cannot open, and removing one could destroy another account's uncheckpointed
+        // data. They go with the main file when it is moved.
+        if (result.main_access_denied)
+            break;
+        const bool is_main = suffix[0] == '\0';
         std::filesystem::path file = db;
         file += suffix;
         // from_wide, not path::string(): that narrows through the ANSI code page and would
@@ -235,64 +251,90 @@ struct SecuredDbFiles {
                 can_secure = false;
             }
         }
-        if (raw == INVALID_HANDLE_VALUE) {
-            // Both opens of the MAIN file answered access denied: only the file's own security can
-            // do that to opens that ask no data and no delete access (see the header banner).
-            if (suffix[0] == '\0' && look_err == ERROR_ACCESS_DENIED)
-                result.main_access_denied = true;
-            result.notes.push_back(std::format(
-                "could not open {} to secure it (error {}); it keeps its current ACL", name,
-                open_err));
-            continue;
-        }
-        detail::HandlePtr h{raw, ::CloseHandle};
-        if (!existed)
-            continue; // created just now WITH the protected DACL
-
-        // Positive evidence only: a foreign owner, or a second hard link (which shares the
-        // target's owner and so passes the owner test). A failed owner read or link-count query
-        // is no evidence.
-        DWORD owner_rc = ERROR_SUCCESS;
+        detail::HandlePtr h{nullptr, ::CloseHandle}; // stays empty when there is no handle
         std::string why;
         std::string remedy;
-        if (auto owned_by = probe.foreign_owner(h.get(), &owner_rc)) {
-            why = std::move(*owned_by);
-            remedy = std::format("move it aside or remove it, then restart the agent; if its owner "
-                                 "SID is a former agent account's, set the owner of {0}, {0}-wal, "
-                                 "{0}-shm and {0}-journal to the Administrators group (an "
-                                 "administrator's own account as owner is refused too) and grant "
-                                 "the agent account full access instead",
-                                 db_label);
-        } else if (auto linked = yuzu::win::EchoDbOwnerProbe::extra_links(h.get())) {
-            why = std::move(*linked);
-            remedy = std::format("remove the other links (fsutil hardlink list \"{}\" names "
-                                 "them) or remove it, then restart the agent",
-                                 name);
-        }
-        if (owner_rc != ERROR_SUCCESS) {
-            result.notes.push_back(std::format("could not read the owner of {} (error {}); the "
-                                               "owner test is skipped for it",
-                                               name, owner_rc));
+        if (raw == INVALID_HANDLE_VALUE) {
+            // Both opens of the MAIN file answered access denied: usually the file's own security,
+            // but not only that (see the header banner).
+            if (is_main && look_err == ERROR_ACCESS_DENIED)
+                result.main_access_denied = true;
+            // A sidecar the agent cannot examine is replaced, like any other sidecar that is not the
+            // agent's own. An entry that cannot be removed fails the open with a refusal that names
+            // it. Only beside a main file that is the agent's own.
+            if (is_main || !main_ours || look_err != ERROR_ACCESS_DENIED) {
+                result.notes.push_back(std::format(
+                    "could not open {} to secure it (error {}); it keeps its current ACL", name,
+                    open_err));
+                continue;
+            }
+            why = std::format("could not be examined (error {})", look_err);
+            remedy = "remove it as an administrator, then restart the agent";
+        } else {
+            h.reset(raw);
+            if (!existed) {
+                if (is_main)
+                    main_ours = true;
+                continue; // created just now WITH the protected DACL
+            }
+
+            // Positive evidence only: a foreign owner, or a second hard link (which shares the
+            // target's owner and so passes the owner test). A failed owner read or link-count
+            // query is no evidence.
+            DWORD owner_rc = ERROR_SUCCESS;
+            if (auto owned_by = probe.foreign_owner(h.get(), &owner_rc)) {
+                why = std::move(*owned_by);
+                remedy = std::format(
+                    "move it aside or remove it, then restart the agent; if its owner "
+                    "SID is a former agent account's, set the owner of {0}, {0}-wal, "
+                    "{0}-shm and {0}-journal to the Administrators group (an "
+                    "administrator's own account as owner is refused too) and grant "
+                    "the agent account full access instead",
+                    db_label);
+            } else if (auto linked = yuzu::win::EchoDbOwnerProbe::extra_links(h.get())) {
+                why = std::move(*linked);
+                remedy = std::format("remove the other links (fsutil hardlink list \"{}\" names "
+                                     "them) or remove it, then restart the agent",
+                                     name);
+            }
+            if (owner_rc != ERROR_SUCCESS) {
+                result.notes.push_back(std::format("could not read the owner of {} (error {}); the "
+                                                   "owner test is skipped for it",
+                                                   name, owner_rc));
+            }
+            if (is_main && why.empty() && owner_rc == ERROR_SUCCESS)
+                main_ours = true;
         }
         if (!why.empty()) {
-            if (suffix[0] == '\0') {
+            if (is_main) {
                 result.refusal = std::format("{} at {} {}, and was not opened: {}", db_label, name,
                                              why, remedy);
                 result.main_not_ours = why;
                 return result;
             }
+            const bool examined = h != nullptr;
+            // What is about to be discarded, from the handle already open: its size, no data.
+            LARGE_INTEGER size{};
+            const bool had_data = examined && ::GetFileSizeEx(h.get(), &size) && size.QuadPart > 0;
             h.reset(); // release our handle before deleting; a link loses only OUR name
             if (const DWORD del_err = delete_planted_file(file); del_err != ERROR_SUCCESS) {
                 result.refusal = std::format("{} {}, and could not be removed (error {}): {}",
                                              name, why, del_err, remedy);
                 return result;
             }
+            if (had_data) {
+                result.notes.push_back(std::format("{} was not empty ({} bytes): it was removed "
+                                                   "unread, so nothing in it is replayed",
+                                                   name, size.QuadPart));
+            }
             raw = ::CreateFileW(file.c_str(), kAccess, detail::kShareAll, dacl.sa(), CREATE_NEW,
                                 kFlags, nullptr);
             if (raw == INVALID_HANDLE_VALUE) {
-                result.refusal = std::format("{} {}; it was removed but could not be re-created "
-                                             "(error {}), so {} was not opened",
-                                             name, why, ::GetLastError(), db_label);
+                result.refusal = std::format(
+                    "{} {}; it was removed but could not be re-created (error {}), so {} was not "
+                    "opened{}",
+                    name, why, ::GetLastError(), db_label,
+                    examined ? "" : ": remove it as an administrator, then restart the agent");
                 return result;
             }
             h.reset(raw);
@@ -326,10 +368,13 @@ struct SecuredDbFiles {
 // name, and a local user who predicts the quarantine name (the current epoch second) can squat
 // `<claimed>-wal` ahead of time with a hard link, which shares its target's security descriptor,
 // so applying the DACL to it would rewrite the TARGET's. A name with a foreign owner or a second
-// link is therefore left alone and noted (the live sidecar that could not take that name was
-// removed by the quarantine: the first recorded limit in sqlite_quarantine.hpp, the
-// squatted-sidecar name). A renamed sidecar keeps its DACL, so for it this repeats what it has.
+// link is therefore left alone and noted (for echo, the live sidecar that could not take that name
+// was removed by the quarantine: the first recorded limit in sqlite_quarantine.hpp, the
+// squatted-sidecar name). A renamed sidecar keeps its DACL, so for echo's this repeats what it has.
 // Not secure_db_files itself: its OPEN_ALWAYS would create empty sidecars beside the evidence.
+// KvStore never copies a sidecar (its copy op always fails, and such a sidecar stops its move). For
+// it this pass protects a renamed sidecar of a foreign or linked main file, which secure_db_files
+// never reached.
 // Best effort and noted, the same availability-over-confidentiality posture as the live files.
 /// `store_name` is the store's name in the notes ("Echo", "the KV store").
 [[nodiscard]] inline std::vector<std::string>

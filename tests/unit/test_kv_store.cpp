@@ -22,6 +22,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <functional>
 #include <iterator>
@@ -1751,6 +1752,121 @@ TEST_CASE("KvStore quarantine: a claim that fails changes nothing", "[kv_store][
     CHECK(c.removes == 0);
 }
 
+TEST_CASE("KvStore quarantine: a sidecar that cannot be moved stops the whole move",
+          "[kv_store][quarantine]") {
+    yuzu::test::TempDir dir{"yuzu_test_kvq_"};
+    fs::create_directories(dir.path);
+    const fs::path db = dir.path / "kv_store.db";
+    const fs::path wal{db.string() + "-wal"};
+    const fs::path journal{db.string() + "-journal"};
+    put_file(db, "main");
+    put_file(wal, "wal"); // moves first, so it has to come back
+    put_file(journal, "journal");
+    CountingOps c;
+    // As KvStore's ops: a sidecar that cannot be renamed is never copied.
+    c.ops.copy = [](const fs::path&, const fs::path&, std::error_code& ec) {
+        ec = std::make_error_code(std::errc::operation_not_permitted);
+    };
+    const auto working_move = c.ops.move;
+    const auto refuse = [](std::error_code& ec) {
+        ec = std::make_error_code(std::errc::permission_denied);
+    };
+    const auto check_nothing_moved = [&](const kvq::MovedAside& moved) {
+        CHECK_FALSE(moved.dest.has_value());
+        CHECK(moved.pruned.empty());
+        CHECK(std::ranges::any_of(moved.notes, [](const std::string& n) {
+            return n.find("could not move") != std::string::npos;
+        }));
+        CHECK(slurp_file(db) == "main");
+        CHECK(slurp_file(wal) == "wal");
+        CHECK(slurp_file(journal) == "journal");
+    };
+
+    SECTION("its rename fails") {
+        c.ops.move = [&](const fs::path& f, const fs::path& t, std::error_code& ec) {
+            if (f == journal)
+                refuse(ec);
+            else
+                working_move(f, t, ec);
+        };
+        check_nothing_moved(kvq::move_refused_store_aside(db, 100, c.ops));
+        CHECK(names_starting(dir.path, "kv_store.db.planted-").empty());
+    }
+    SECTION("its aside name is taken") {
+        const fs::path taken = dir.path / "kv_store.db.planted-100-journal";
+        put_file(taken, "taken");
+        check_nothing_moved(kvq::move_refused_store_aside(db, 100, c.ops));
+        CHECK(names_starting(dir.path, "kv_store.db.planted-") ==
+              std::vector<std::string>{"kv_store.db.planted-100-journal"});
+        CHECK(slurp_file(taken) == "taken");
+    }
+    SECTION("the undo cannot finish either") {
+        c.ops.move = [&](const fs::path& f, const fs::path& t, std::error_code& ec) {
+            if (f == journal || t == wal) // the -wal cannot come back
+                refuse(ec);
+            else
+                working_move(f, t, ec);
+        };
+        const auto moved = kvq::move_refused_store_aside(db, 100, c.ops);
+        CHECK_FALSE(moved.dest.has_value());
+        // The aside files stay together, the one that never moved stays at its name, and the next
+        // open names it before anything can remove it.
+        CHECK(slurp_file(dir.path / "kv_store.db.planted-100") == "main");
+        CHECK(slurp_file(dir.path / "kv_store.db.planted-100-wal") == "wal");
+        CHECK(slurp_file(journal) == "journal");
+        CHECK_FALSE(fs::exists(db));
+        CHECK(kvq::sidecar_left_by_a_move(db) == std::optional<fs::path>{journal});
+    }
+}
+
+TEST_CASE("KvStore quarantine: a sidecar a stopped move left behind is found while kv_store.db is "
+          "missing",
+          "[kv_store][quarantine]") {
+    yuzu::test::TempDir dir{"yuzu_test_kvq_"};
+    fs::create_directories(dir.path);
+    const fs::path db = dir.path / "kv_store.db";
+    const fs::path wal{db.string() + "-wal"};
+    const fs::path journal{db.string() + "-journal"};
+    const auto found = [&] { return kvq::sidecar_left_by_a_move(db); };
+
+    put_file(wal, "wal");
+    CHECK_FALSE(found().has_value()); // no aside store here: nothing was ever moved
+    put_file(dir.path / "kv_store.db.planted-100", "aside");
+    CHECK(found() == std::optional<fs::path>{wal});
+    put_file(db, "live");
+    CHECK_FALSE(found().has_value()); // beside a store with content
+    put_file(db, "");
+    CHECK(found() == std::optional<fs::path>{wal}); // an empty kv_store.db is none for a -wal
+    put_file(wal, "");
+    put_file(journal, "journal");
+    CHECK_FALSE(found().has_value()); // not for a -journal: a new store's first write has one
+    fs::remove(db);
+    CHECK(found() == std::optional<fs::path>{journal});
+    put_file(journal, "");
+    CHECK_FALSE(found().has_value()); // empty sidecars hold nothing
+}
+
+TEST_CASE("KvStore quarantine: a sidecar that is a link is never sized through the link",
+          "[kv_store][quarantine]") {
+    yuzu::test::TempDir dir{"yuzu_test_kvq_"};
+    fs::create_directories(dir.path);
+    const fs::path db = dir.path / "kv_store.db";
+    const fs::path target = dir.path / "empty.bin";
+    put_file(db, "main");
+    put_file(target, "");
+    std::error_code link_ec;
+    fs::create_symlink(target, fs::path{db.string() + "-wal"}, link_ec);
+    if (link_ec)
+        SKIP("this host does not allow a symbolic link");
+
+    CountingOps c;
+    const auto moved = kvq::move_refused_store_aside(db, 100, c.ops);
+    REQUIRE(moved.dest.has_value());
+    CHECK(c.removes == 0); // not taken for an empty sidecar because its target is empty
+    CHECK(fs::is_symlink(dir.path / "kv_store.db.planted-100-wal")); // it moved as a link
+    CHECK(fs::exists(target));
+}
+
 TEST_CASE("KvStore: moved_aside_at_open is false for an ordinary open and travels with a move",
           "[kv_store][quarantine]") {
     yuzu::test::TempDir dir{"yuzu_test_kvq_"};
@@ -1794,31 +1910,16 @@ struct KvAclDir : AclDbDir {
     KvAclDir() : AclDbDir{"yuzu_test_kv_acl_", "kv_store.db"} {}
 };
 
-// The error a CreateFileW of `p` with `access` answers (ERROR_SUCCESS when it opens), examined
-// without following a link and with all share modes.
-DWORD open_error(const fs::path& p, DWORD access) {
-    const HANDLE h = ::CreateFileW(p.c_str(), access,
-                                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                                   OPEN_EXISTING,
-                                   FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-    if (h == INVALID_HANDLE_VALUE)
-        return ::GetLastError();
-    ::CloseHandle(h);
-    return ERROR_SUCCESS;
-}
-
 // The hard-link count of `p` (0 when it cannot be read).
 DWORD link_count(const fs::path& p) {
-    const HANDLE h = ::CreateFileW(p.c_str(), FILE_READ_ATTRIBUTES,
-                                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                                   OPEN_EXISTING,
-                                   FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-    if (h == INVALID_HANDLE_VALUE)
+    const yuzu::win::NoReparseHandle h{::CreateFileW(
+        p.c_str(), FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr)};
+    if (h.get() == INVALID_HANDLE_VALUE)
         return 0;
     BY_HANDLE_FILE_INFORMATION info{};
-    const bool ok = ::GetFileInformationByHandle(h, &info) != 0;
-    ::CloseHandle(h);
-    return ok ? info.nNumberOfLinks : 0;
+    return ::GetFileInformationByHandle(h.get(), &info) != 0 ? info.nNumberOfLinks : 0;
 }
 
 // The size of `p` as the directory listing reports it, never by opening the file (a shut-out file
@@ -2115,6 +2216,11 @@ TEST_CASE("KvStore (Windows): without the right to delete in the directory the o
     if (!shut_out(d.db))
         SKIP("SeRestorePrivilege unavailable");
     REQUIRE(shut_out(scratch));
+    for (const char* sfx : {"-wal", "-shm"}) { // free, so one found below is the refused open's
+        std::error_code remove_ec;
+        fs::remove(d.file(sfx), remove_ec);
+        REQUIRE_FALSE(fs::exists(d.file(sfx)));
+    }
     // The directory then allows create and list but not delete-subfolders-and-files.
     set_only_dacl(d.dir.path, FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE);
 
@@ -2137,14 +2243,17 @@ TEST_CASE("KvStore (Windows): without the right to delete in the directory the o
     REQUIRE_FALSE(refused.has_value());
     const std::string& error = refused.error().message;
     CHECK(contains(error, "kv_store.db at "));
-    CHECK(contains(error, "denies the agent account all access"));
+    CHECK(contains(error, "answers access denied (error 5)"));
     CHECK(contains(error, "cannot be moved aside"));
     CHECK(aside_main_names(d.dir.path).empty());
     CHECK(listed_size(d.db) == size); // still at its name, the same size
+    // The refused start created nothing beside the store.
+    CHECK_FALSE(fs::exists(d.file("-wal")));
+    CHECK_FALSE(fs::exists(d.file("-shm")));
 }
 
-TEST_CASE("KvStore (Windows): a planted sidecar that cannot be removed stops the open before an "
-          "access-denied main file is moved",
+TEST_CASE("KvStore (Windows): a sidecar that cannot be moved stops the move of an access-denied "
+          "main file",
           "[kv_store][hardening]") {
     KvAclDir d;
     ShutOutGuard guard{d.dir.path};
@@ -2160,11 +2269,11 @@ TEST_CASE("KvStore (Windows): a planted sidecar that cannot be removed stops the
         SKIP("SeRestorePrivilege unavailable");
     require_shut_out(d.db);
     // Premise: the directory still grants the delete, so the main file WOULD move; only the
-    // sidecar refusal keeps it at its name. (The handle is closed at once.)
+    // sidecar keeps it at its name. (The handle is closed at once.)
     REQUIRE(yuzu::win::open_file_for_delete_no_reparse(d.db.wstring()).status ==
             yuzu::win::NoReparseOpen::ok);
     REQUIRE(set_foreign_owner(wal, kOutsider)); // its DACL still lets the test read it
-    // Held open without FILE_SHARE_DELETE: the planted -wal cannot be removed (error 32).
+    // Held open without FILE_SHARE_DELETE: the -wal cannot be renamed (error 32).
     const yuzu::win::NoReparseHandle holder{
         ::CreateFileW(wal.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                       OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr)};
@@ -2173,10 +2282,12 @@ TEST_CASE("KvStore (Windows): a planted sidecar that cannot be removed stops the
     auto refused = KvStore::open(d.db);
     REQUIRE_FALSE(refused.has_value());
     const std::string& error = refused.error().message;
-    CHECK(contains(error, "kv_store.db-wal"));
-    CHECK(contains(error, "could not be removed (error 32)"));
-    CHECK(aside_main_names(d.dir.path).empty());
+    CHECK(contains(error, "answers access denied (error 5)"));
+    CHECK(contains(error, "cannot be moved aside"));
+    CHECK(names_starting(d.dir.path, "kv_store.db.planted-").empty());
     CHECK(listed_size(d.db) == size); // still at its name, the same size
+    // Beside a closed main file the sidecar is neither removed nor replaced.
+    CHECK(listed_size(wal) == std::optional<std::uintmax_t>{16});
 }
 
 TEST_CASE("KvStore (Windows): a directory at the kv_store.db name is never treated as a store to "
@@ -2191,7 +2302,7 @@ TEST_CASE("KvStore (Windows): a directory at the kv_store.db name is never treat
     auto refused = KvStore::open(d.db); // SQLite refuses it, as before
     REQUIRE_FALSE(refused.has_value());
     const std::string& error = refused.error().message;
-    CHECK_FALSE(contains(error, "denies the agent account all access"));
+    CHECK_FALSE(contains(error, "answers access denied"));
     CHECK_FALSE(contains(error, "cannot be moved aside"));
     CHECK(aside_main_names(d.dir.path).empty());
     CHECK(fs::is_directory(d.db));
@@ -2271,6 +2382,167 @@ TEST_CASE("KvStore (Windows): a read-only kv_store.db that is not ours never lea
         CHECK(asides.empty());
         CHECK(read_file(d.db) == before); // refused: kv_store.db keeps its bytes
     }
+}
+
+TEST_CASE("KvStore (Windows): a planted sidecar that cannot be removed beside a foreign-owned "
+          "kv_store.db",
+          "[kv_store][hardening]") {
+    KvAclDir d;
+    create_store(d.db);
+    const std::string before = read_file(d.db);
+    const fs::path wal = d.file("-wal");
+    // Plants a foreign -wal beside a foreign main file; false without SeRestorePrivilege.
+    const auto plant = [&](const std::string& bytes) {
+        put_file(wal, bytes);
+        return set_foreign_owner(d.db, kUsers) && set_foreign_owner(wal, kUsers);
+    };
+    // Read sharing only: the -wal can be read, and cannot be renamed or deleted.
+    const auto hold = [&] {
+        return yuzu::win::NoReparseHandle{::CreateFileW(wal.c_str(), GENERIC_READ, FILE_SHARE_READ,
+                                                        nullptr, OPEN_EXISTING,
+                                                        FILE_ATTRIBUTE_NORMAL, nullptr)};
+    };
+
+    SECTION("with data: nothing is moved and no copy is made") {
+        if (!plant("planted-wal"))
+            SKIP("SeRestorePrivilege unavailable");
+        const auto holder = hold();
+        REQUIRE(holder.get() != INVALID_HANDLE_VALUE);
+
+        auto refused = KvStore::open(d.db);
+        REQUIRE_FALSE(refused.has_value());
+        CHECK(contains(refused.error().message, "cannot be moved aside"));
+        CHECK(names_starting(d.dir.path, "kv_store.db.planted-").empty()); // no -wal copy either
+        CHECK(read_file(d.db) == before);
+        CHECK(read_file(wal) == "planted-wal");
+    }
+    SECTION("empty: the main file moves and the open fails afterwards") {
+        if (!plant(""))
+            SKIP("SeRestorePrivilege unavailable");
+        const auto holder = hold();
+        REQUIRE(holder.get() != INVALID_HANDLE_VALUE);
+
+        auto refused = KvStore::open(d.db);
+        REQUIRE_FALSE(refused.has_value());
+        CHECK(contains(refused.error().message, "kv_store.db-wal"));
+        CHECK(contains(refused.error().message, "could not be removed (error 32)"));
+        const auto asides = aside_main_names(d.dir.path);
+        REQUIRE(asides.size() == 1);
+        CHECK(read_file(d.dir.path / asides[0]) == before);
+    }
+}
+
+TEST_CASE("KvStore (Windows): a -wal a stopped move left behind fails the open and is kept",
+          "[kv_store][hardening]") {
+    KvAclDir d;
+    put_file(d.dir.path / "kv_store.db.planted-100", "aside");
+    const fs::path wal = d.file("-wal");
+    put_file(wal, "left-behind");
+
+    auto refused = KvStore::open(d.db);
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(contains(refused.error().message, "kv_store.db-wal"));
+    CHECK(contains(refused.error().message, "Nothing was changed"));
+    CHECK(read_file(wal) == "left-behind");
+    CHECK_FALSE(fs::exists(d.db)); // nothing was created
+}
+
+TEST_CASE("KvStore (Windows): a sidecar the agent cannot examine is replaced",
+          "[kv_store][hardening]") {
+    KvAclDir d;
+    ShutOutGuard guard{d.dir.path};
+    create_store(d.db);
+    const fs::path wal = d.file("-wal");
+    put_file(wal, "sidecar-bytes");
+    if (!shut_out(wal))
+        SKIP("SeRestorePrivilege unavailable");
+    require_shut_out(wal);
+    {
+        auto opened = KvStore::open(d.db);
+        REQUIRE(opened.has_value());
+        CHECK_FALSE(opened->moved_aside_at_open()); // the store itself stays
+        CHECK(opened->get("p", "k").value_or("") == "v");
+        REQUIRE(opened->set("p", "k2", "v2"));
+        assert_owner_only(wal);
+    }
+    CHECK(names_starting(d.dir.path, "kv_store.db.planted-").empty());
+}
+
+TEST_CASE("KvStore (Windows): a sidecar entry that cannot be removed fails the open with a refusal "
+          "that names it",
+          "[kv_store][hardening]") {
+    KvAclDir d;
+    create_store(d.db);
+    const auto size = listed_size(d.db);
+    REQUIRE(size.has_value());
+    const fs::path wal = d.file("-wal");
+    REQUIRE(fs::create_directory(wal));
+
+    auto refused = KvStore::open(d.db);
+    REQUIRE_FALSE(refused.has_value());
+    const std::string& error = refused.error().message;
+    CHECK(contains(error, "kv_store.db-wal"));
+    CHECK(contains(error, "could not be removed"));
+    CHECK(contains(error, "remove it as an administrator"));
+    CHECK(fs::is_directory(wal));
+    CHECK(listed_size(d.db) == size);
+    CHECK(names_starting(d.dir.path, "kv_store.db.planted-").empty());
+}
+
+TEST_CASE("KvStore (Windows): a taken aside name is not replaced and the next one is used",
+          "[kv_store][hardening]") {
+    KvAclDir d;
+    if (!volume_has_hard_links(d.dir.path))
+        SKIP("hard links unavailable on this volume");
+    create_store(d.db);
+    fs::create_hard_link(d.db, d.dir.path / "alias.db"); // a cause to move
+    const auto now = std::chrono::duration_cast<std::chrono::seconds>(
+                         std::chrono::system_clock::now().time_since_epoch())
+                         .count();
+    // The names a move in this second or the next takes first.
+    const std::string first = std::format("kv_store.db.planted-{}", now);
+    const std::string second = std::format("kv_store.db.planted-{}", now + 1);
+    put_file(d.dir.path / first, "marker");
+    put_file(d.dir.path / second, "marker");
+
+    REQUIRE(KvStore::open(d.db).has_value());
+
+    auto asides = aside_main_names(d.dir.path);
+    std::erase_if(asides, [&](const std::string& n) { return n == first || n == second; });
+    REQUIRE(asides.size() == 1);
+    if (asides[0] != first + "-1" && asides[0] != second + "-1")
+        SKIP("the move landed after both taken seconds (stalled runner)");
+    CHECK(read_file(d.dir.path / first) == "marker");
+    CHECK(read_file(d.dir.path / second) == "marker");
+}
+
+TEST_CASE("KvStore (Windows): the agent's own store that only withholds the right to change "
+          "permissions is not moved",
+          "[kv_store][hardening]") {
+    KvAclDir d;
+    ShutOutGuard guard{d.dir.path};
+    create_store(d.db);
+    // Read and write only. The OWNER RIGHTS entry (S-1-3-4) replaces what owning a file gives, so
+    // the premise holds whoever the test runs as.
+    set_only_dacl(d.db, FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+                  {kSystem, token_user_sid(), "S-1-3-4"});
+    REQUIRE(open_error(d.db, READ_CONTROL) == ERROR_SUCCESS);
+    REQUIRE(open_error(d.db, WRITE_DAC) == ERROR_ACCESS_DENIED);
+    {
+        yuzu::win::OwnerOnlyDbDacl dacl;
+        REQUIRE(dacl.ok());
+        const auto secured = yuzu::win::secure_db_files(d.db, dacl, "kv_store.db");
+        CHECK_FALSE(secured.refusal.has_value());
+        CHECK_FALSE(secured.main_access_denied);
+    }
+    {
+        auto opened = KvStore::open(d.db);
+        REQUIRE(opened.has_value());
+        CHECK_FALSE(opened->moved_aside_at_open());
+        CHECK(opened->get("p", "k").value_or("") == "v");
+    }
+    CHECK(open_error(d.db, WRITE_DAC) == ERROR_ACCESS_DENIED); // it kept its ACL
+    CHECK(names_starting(d.dir.path, "kv_store.db.planted-").empty());
 }
 
 TEST_CASE("KvStore (Windows): a hard-linked sidecar is replaced and its target left alone",

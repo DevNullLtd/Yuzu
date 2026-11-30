@@ -135,14 +135,26 @@ public:
      *
      * On Windows the four files (kv_store.db, -wal, -shm, -journal) carry the owner-only protected
      * DACL (SYSTEM, Administrators, the agent's account), created or re-applied on every open. A
-     * kv_store.db that is owned by another account, has a second hard link, or denies the agent
-     * account all access is NOT read: it is moved aside to kv_store.db.planted-<epoch>[-n] (error
-     * log; the newest 3 are kept) and the store opens EMPTY. The open fails, with the file, the
-     * reason and the remedy in the error, when that file cannot be moved aside (the account may not
-     * delete it, or another process holds it open). Planted sidecars are replaced; a planted
-     * sidecar that can be neither removed nor re-created fails the open and moves nothing, also
-     * when kv_store.db itself shuts the agent account out. A sharing violation, a busy database or
-     * any other failure never moves a file. Other platforms are unchanged.
+     * kv_store.db that is owned by another account, has a second hard link, or answers access
+     * denied to every open that would show its owner (usually its permissions deny the agent
+     * account; a security product or a pending delete can answer the same) is NOT read: it is
+     * moved aside to kv_store.db.planted-<epoch>[-n] (error log; the newest 3 are kept) and the
+     * store opens EMPTY. It is moved only after a file just created beside it reads back as the
+     * agent's own, so on a volume that cannot say who owns a file nothing is moved. The open
+     * fails, with the file, the reason and the remedy in the error, when that file cannot be moved
+     * aside (the account may not delete it, or another process holds it open).
+     *
+     * Sidecars. Beside the agent's own kv_store.db a planted one is replaced. A sidecar the agent
+     * cannot examine is replaced, like any other sidecar that is not the agent's own. An entry
+     * that cannot be removed fails the open with a refusal that names it. A kv_store.db that is
+     * moved aside takes its sidecars with it, not judged first and never read: one that is not
+     * empty and cannot be moved stops the whole move, and nothing is moved. A move can succeed and
+     * the open still fail afterwards: for a foreign-owned or hard-linked kv_store.db, for example,
+     * beside an empty planted sidecar that cannot be removed. A -wal or -journal that a stopped
+     * move left beside no kv_store.db fails the open and is not removed.
+     *
+     * A sharing violation, a busy database or any other failure never moves a file. Other
+     * platforms are unchanged.
      */
     static std::expected<KvStore, KvStoreError> open(const std::filesystem::path& db_path);
 

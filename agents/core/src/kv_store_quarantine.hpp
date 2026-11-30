@@ -16,9 +16,12 @@
 ///    account has no entry on (kv_store.cpp).
 ///  - `dest` nullopt means the file was NOT moved and the caller must refuse the open; the notes
 ///    say why. The file just moved is never pruned.
+///  - Sidecars go with the main file or nothing moves: one that is not empty and cannot be moved
+///    undoes the move (the primitive's rule for a rename claim, FsOps::claim).
 ///  - Crash semantics: the main file moves by ONE rename, so a crash leaves it under exactly one
-///    name, the live one or the aside one. A crash after it moved and before its sidecars did
-///    leaves sidecars at the live names (kv_store.cpp states what the next open does with them).
+///    name, the live one or the aside one. A crash after it moved and before a sidecar did leaves
+///    that sidecar at its live name; `sidecar_left_by_a_move` finds it before the next open can
+///    remove it.
 
 #include <sqlite_quarantine.hpp>
 
@@ -29,6 +32,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -47,6 +51,50 @@ struct MovedAside {
     std::vector<std::filesystem::path> pruned; ///< old aside files removed to keep the newest few
     std::vector<std::string> notes;            ///< for the caller to log
 };
+
+/// A -wal or -journal that holds data at its live name beside no `db`, in a directory that already
+/// has an aside store; else nullopt. The main file moves first, so a stop between it and a sidecar
+/// leaves that sidecar here, and the next open would lose it: the pass removes one that is not the
+/// agent's own, and SQLite removes one beside a new, empty database. So this is asked BEFORE
+/// anything can create `db`, and the caller refuses the open. An EMPTY `db` counts as none for the
+/// -wal only: the first write of a new store puts its own -journal beside a still empty file. A
+/// directory that cannot be listed reads as having an aside store.
+[[nodiscard]] inline std::optional<std::filesystem::path>
+sidecar_left_by_a_move(const std::filesystem::path& db) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const auto status = fs::symlink_status(db, ec);
+    const bool absent = status.type() == fs::file_type::not_found;
+    if (!absent && !(fs::is_regular_file(status) && fs::file_size(db, ec) == 0 && !ec))
+        return std::nullopt;
+    std::optional<fs::path> left;
+    for (const std::string_view suffix : {std::string_view{"-wal"}, std::string_view{"-journal"}}) {
+        if (!absent && suffix == "-journal")
+            continue;
+        fs::path side = db;
+        side += suffix;
+        std::error_code sec;
+        if (fs::is_regular_file(fs::symlink_status(side, sec)) && fs::file_size(side, sec) > 0 &&
+            !sec) {
+            left = std::move(side);
+            break;
+        }
+    }
+    if (!left)
+        return std::nullopt;
+    // Compared as native strings, so no directory entry's name is ever narrowed (a name the code
+    // page cannot hold would throw).
+    fs::path aside = db.filename();
+    aside += kRefusedSuffix;
+    std::error_code list_ec;
+    const fs::path dir = db.has_parent_path() ? db.parent_path() : fs::path{"."};
+    for (fs::directory_iterator it(dir, list_ec), end; !list_ec && it != end;
+         it.increment(list_ec)) {
+        if (it->path().filename().native().starts_with(aside.native()))
+            return left;
+    }
+    return list_ec ? left : std::nullopt;
+}
 
 /// Move `db` (and its non-empty sidecars) aside and prune the old aside sets.
 [[nodiscard]] inline MovedAside
