@@ -846,6 +846,82 @@ TEST_CASE("File sentinel debt: the gate restamp never returns a time at or befor
     CHECK(gate_restamp(at(0), milliseconds{50}) == at(50));
 }
 
+TEST_CASE("File sentinel debt: a locally caught failure restamps with a doubling backoff",
+          "[spark][mechanism][f2sentinel]") {
+    constexpr milliseconds seed{1'000};
+    constexpr milliseconds cap{30'000};
+    // Mutation M41 (pure half): the due time left where it was -> a failure that is caught
+    // inside a pass that otherwise succeeds is due again at once, a zero-timeout spin.
+    CHECK(failure_restamp(at(0), seed, 1, cap) == at(1'000));
+    CHECK(failure_restamp(at(0), seed, 2, cap) == at(2'000));
+    CHECK(failure_restamp(at(0), seed, 3, cap) == at(4'000));
+    CHECK(failure_restamp(at(0), seed, 5, cap) == at(16'000));
+    // Saturates at the cap, and stays there however many attempts follow (no overflow).
+    CHECK(failure_restamp(at(0), seed, 6, cap) == at(30'000));
+    CHECK(failure_restamp(at(0), seed, 7, cap) == at(30'000));
+    CHECK(failure_restamp(at(0), seed, 64, cap) == at(30'000));
+    CHECK(failure_restamp(at(0), seed, 1'000'000u, cap) == at(30'000));
+    // Monotone in attempts, strictly after now, for ordinary and degenerate inputs.
+    for (const std::int64_t s :
+         {std::int64_t{1'000}, std::int64_t{1}, std::int64_t{0}, std::int64_t{-7}})
+        for (const std::int64_t c : {std::int64_t{30'000}, std::int64_t{0}, std::int64_t{-1}}) {
+            TimePoint prev = at(500);
+            for (unsigned attempts = 0; attempts <= 70; ++attempts) {
+                const TimePoint t =
+                    failure_restamp(at(500), milliseconds{s}, attempts, milliseconds{c});
+                CHECK(t > at(500));
+                CHECK(t >= prev);
+                prev = t;
+            }
+        }
+    // Attempt 0 (a caller that has not counted yet) is treated as the first attempt.
+    CHECK(failure_restamp(at(0), seed, 0, cap) == at(1'000));
+}
+
+TEST_CASE("File sentinel maintenance: a completion may skip the sweep only before the owed "
+          "deadline",
+          "[spark][mechanism][f2sentinel]") {
+    // With nothing owed (no deadline) unrelated noise never costs a sweep.
+    CHECK(maintenance_skip_allowed(at(0), std::nullopt));
+    CHECK(maintenance_skip_allowed(at(1'000'000), std::nullopt));
+    const std::optional<TimePoint> deadline = at(50);
+    CHECK(maintenance_skip_allowed(at(0), deadline));
+    CHECK(maintenance_skip_allowed(at(49), deadline));
+    // Mutation M40 (pure half): the skip always allowed -> completions arriving faster than
+    // one cadence keep the worker out of the sweep for ever and a finished check is never
+    // harvested.
+    CHECK_FALSE(maintenance_skip_allowed(at(50), deadline));
+    CHECK_FALSE(maintenance_skip_allowed(at(51), deadline));
+    // The function takes the STORED deadline and computes none: a stream of calls with a
+    // later and later now cannot extend it. Once refused, it stays refused until a pass that
+    // swept stores a new deadline.
+    bool allowed_after_refusal = false;
+    bool refused = false;
+    for (std::int64_t now = 0; now <= 500; now += 10) {
+        const bool ok = maintenance_skip_allowed(at(now), deadline);
+        CHECK(ok == (now < 50));
+        refused = refused || !ok;
+        allowed_after_refusal = allowed_after_refusal || (refused && ok);
+    }
+    CHECK(refused);
+    CHECK_FALSE(allowed_after_refusal);
+}
+
+TEST_CASE("File sentinel revalidation: only a member still attached to the slot it was staged on",
+          "[spark][mechanism][f2sentinel]") {
+    // Attached at staging and still on the same slot: the parent identity is compared.
+    CHECK(revalidation_applies(true, 7, std::uint64_t{7}));
+    // Mutation M43 (pure half): a detached member revalidated -> with the parent persistently
+    // refused, every floor makes a new stale episode, a new debt and a new fire.
+    CHECK_FALSE(revalidation_applies(true, 7, std::nullopt));      // detached since
+    CHECK_FALSE(revalidation_applies(true, 7, std::uint64_t{8}));  // re-attached elsewhere
+    CHECK_FALSE(revalidation_applies(false, 0, std::nullopt));     // never attached
+    CHECK_FALSE(revalidation_applies(false, 0, std::uint64_t{7})); // attached after staging
+    CHECK_FALSE(revalidation_applies(false, 7, std::uint64_t{7})); // the staging fact rules
+    // Id 0 is a member's "no slot": it never names a slot to compare against.
+    CHECK_FALSE(revalidation_applies(true, 0, std::uint64_t{0}));
+}
+
 // ── Pull-forward of the retry for a lost directory (L3) ──────────────────────────────────────
 
 TEST_CASE("File sentinel pull: a record pulls a far retry forward, once per floor",
@@ -1004,8 +1080,13 @@ TEST_CASE("File sentinel gates: the retiring bound refuses new sentinel arms onl
     CHECK_FALSE(sentinel_arm_admitted(kSentinelRetiringCap + 100));
 }
 
-TEST_CASE("File sentinel gates: a re-arm job is refused while four are outstanding",
+TEST_CASE("File sentinel gates: a re-arm job is refused while four WORKERS are alive, abandoned "
+          "ones included",
           "[spark][mechanism][f2sentinel]") {
+    // The argument is the re-arm lane's physical worker count. An abandoned call's worker is
+    // still alive (parked in its open), so it still counts: the pure function cannot tell,
+    // which is why the caller must pass the lane's count and never a count of attached calls
+    // (the Windows churn case is the pin for that; mutation M42).
     for (std::size_t n = 0; n < kSentinelArmConcurrency; ++n)
         CHECK(rearm_admitted(n));
     CHECK_FALSE(rearm_admitted(kSentinelArmConcurrency));
@@ -1160,33 +1241,45 @@ TEST_CASE("File sentinel members: a record resolves by leaf name or by file id, 
         // Mutation M29 (pure half): the id match removed -> a rename made through a short name
         // resolves no member.
         Hits h;
-        CHECK(idx.for_match(u"watche~1", std::uint64_t{0xA1}, h) == 1);
+        const MatchCount m = idx.for_match(u"watche~1", std::uint64_t{0xA1}, h);
+        CHECK(m.total == 1);
+        // The match came through the id alone: this is what the id-only counter counts, and
+        // what tells a real alias report from a record that also carried the long name.
+        CHECK(m.id_only == 1);
         CHECK(h.has(MemberKind::Target, u"c:\\p\\watched"));
     }
     SECTION("a record matching by name AND by id visits the member once") {
         // Mutation: the two lookups simply concatenated -> the member's debt is bumped twice.
         Hits h;
-        CHECK(idx.for_match(u"watched", std::uint64_t{0xA1}, h) == 1);
+        const MatchCount m = idx.for_match(u"watched", std::uint64_t{0xA1}, h);
+        CHECK(m.total == 1);
+        // A leaf match is not an id-only match, although the id matches too. Mutation: every
+        // id hit counted -> the id-only counter moves on ordinary records and proves nothing.
+        CHECK(m.id_only == 0);
         CHECK(h.v.size() == 1);
     }
     SECTION("a record whose name is one member and whose id is another visits both") {
         // The held object of `other` was moved onto the name `watched`.
         Hits h;
-        CHECK(idx.for_match(u"watched", std::uint64_t{0xB2}, h) == 2);
+        const MatchCount m = idx.for_match(u"watched", std::uint64_t{0xB2}, h);
+        CHECK(m.total == 2);
+        CHECK(m.id_only == 1); // `other`, reached by id only
         CHECK(h.has(MemberKind::Target, u"c:\\p\\watched"));
         CHECK(h.has(MemberKind::Target, u"c:\\p\\other"));
     }
     SECTION("a plain record (no id) matches by name only") {
         Hits h;
-        CHECK(idx.for_match(u"noid", std::nullopt, h) == 1);
+        CHECK(idx.for_match(u"noid", std::nullopt, h).total == 1);
+        CHECK(idx.for_match(u"noid", std::nullopt, h).id_only == 0);
         CHECK(h.has(MemberKind::Shelter, u"c:\\p\\noid"));
         Hits none;
-        CHECK(idx.for_match(u"unrelated", std::nullopt, none) == 0);
+        CHECK(idx.for_match(u"unrelated", std::nullopt, none).total == 0);
     }
     SECTION("an unrelated record matches nobody") {
         // Mutation M9: every record matches -> unrelated children of the parent create debt.
         Hits none;
-        CHECK(idx.for_match(u"sibling", std::uint64_t{0xC3}, none) == 0);
+        CHECK(idx.for_match(u"sibling", std::uint64_t{0xC3}, none).total == 0);
+        CHECK(idx.for_match(u"sibling", std::uint64_t{0xC3}, none).id_only == 0);
         CHECK(none.v.empty());
     }
     SECTION("an overflow reaches every member") {

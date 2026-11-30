@@ -7,7 +7,8 @@
  * the policy constants, the tagged completion key, a bounds-checked walker over a directory
  * change-notification buffer, the reconciliation-debt state machine with its retry pull-forward
  * and flap-run predicate, the check-lane pick order, the admission gates, the unarmed reasons, the
- * attach decision, and the member index and id table of a sentinel slot. It names no OS type,
+ * attach decision, the failure restamp, the maintenance-deadline rule, the parent-revalidation
+ * rule, and the member index and id table of a sentinel slot. It names no OS type,
  * takes no lock and makes no OS call, so it compiles on every platform and is exercised on Linux
  * and macOS by tests/unit/test_spark_file_sentinel.cpp (cases tagged [f2sentinel]). The same shape
  * as spark_registry_verdict.hpp: a header the Windows-only translation unit includes inside
@@ -265,7 +266,11 @@ enum class DebtCause : std::uint8_t {
     Event,    ///< a record naming this member (by leaf or by file id)
     Overflow, ///< the sentinel's buffer overflowed, or a record could not be attributed
     Failed,   ///< the sentinel's read completed in error or could not be reissued
-    Rearm     ///< a standalone re-arm attached a sentinel after a gap with none
+    /// A standalone re-arm attached a sentinel after a gap with none. Noted ONLY when a re-arm
+    /// attaches. Never noted at a stale-slot detach: the Same that found the slot stale has
+    /// already staged whatever fire was owed, and debt at the detach would make a parent that
+    /// stays refused produce a new episode and a new fire every floor.
+    Rearm
 };
 
 [[nodiscard]] constexpr bool owed(const SentinelDebt& d) noexcept {
@@ -484,9 +489,54 @@ struct PickQuota {
     return sentinel_retiring < kSentinelRetiringCap;
 }
 
-/// A standalone re-arm job is refused while this many are outstanding.
-[[nodiscard]] constexpr bool rearm_admitted(std::size_t rearm_outstanding) noexcept {
-    return rearm_outstanding < kSentinelArmConcurrency;
+/// A standalone re-arm job is refused while this many re-arm WORKERS are alive.
+/// `rearm_workers_alive` MUST be the physical worker count of the re-arm lane (its
+/// active_workers()), never a count of attached calls: an abandoned call's worker is still
+/// parked in its open and still holds its slot, so counting attached calls would free the
+/// allowance on an unwatch while the parked opens are all still there.
+[[nodiscard]] constexpr bool rearm_admitted(std::size_t rearm_workers_alive) noexcept {
+    return rearm_workers_alive < kSentinelArmConcurrency;
+}
+
+/// Due time after a sentinel failure that was CAUGHT LOCALLY (the pass itself succeeds, so the
+/// pass-failure backoff never engages): now + min(seed * 2^(attempts - 1), cap), and always
+/// strictly after `now`. The rule: every locally caught sentinel failure restamps its own due
+/// time with this before the wake is computed, keeps its debt, and is counted. `attempts`
+/// counts this failure (0 is read as 1).
+[[nodiscard]] constexpr TimePoint failure_restamp(TimePoint now, Millis seed, unsigned attempts,
+                                                  Millis cap) noexcept {
+    const Millis limit = (std::max)(cap, Millis{1});
+    Millis delay = (std::max)(seed, Millis{1});
+    for (unsigned i = 1; i < attempts && delay < limit; ++i)
+        delay *= 2; // delay < limit here, so this cannot overflow for any cap a clock can hold
+    return now + (std::min)(delay, limit);
+}
+
+// ── Maintenance deadline ─────────────────────────────────────────────────────────────────────
+
+/// Whether a sentinel completion that changed no member may return to the wait without a sweep
+/// pass. `maintenance_due_at` is the ABSOLUTE wake the last pass that swept computed (nullopt
+/// when it had nothing to wake for). The caller stores it only in a pass that swept and never
+/// recomputes it on a skip, so completions arriving faster than one cadence cannot push a
+/// harvest, a retry or an invalidation past the deadline already owed: once `now` reaches it,
+/// the next completion falls through to a full pass.
+[[nodiscard]] constexpr bool
+maintenance_skip_allowed(TimePoint now, std::optional<TimePoint> maintenance_due_at) noexcept {
+    return !maintenance_due_at || now < *maintenance_due_at;
+}
+
+// ── Parent revalidation ──────────────────────────────────────────────────────────────────────
+
+/// Whether the harvest of a sentinel-driven check compares the parent identity the check
+/// brought with the slot's. Only for a member that was attached when the check was staged AND
+/// is still attached to that same slot id. A detached member is never revalidated; on a
+/// mismatch the caller detaches the member once, with an immediate retry for that first
+/// transition only, and creates no debt.
+[[nodiscard]] constexpr bool
+revalidation_applies(bool attached_at_staging, std::uint64_t slot_id_at_staging,
+                     std::optional<std::uint64_t> slot_id_now) noexcept {
+    return attached_at_staging && slot_id_at_staging != 0 && slot_id_now &&
+           *slot_id_now == slot_id_at_staging;
 }
 
 enum class ShelterGate : std::uint8_t {
@@ -649,6 +699,12 @@ struct AttachDecision {
 
 enum class MemberKind : std::uint8_t { Target, Shelter };
 
+/// What one record matched.
+struct MatchCount {
+    std::size_t total{0};   ///< members visited
+    std::size_t id_only{0}; ///< of those, members reached by file id and not by leaf name
+};
+
 template <class Str> class SentinelMemberIndex {
 public:
     using Char = typename Str::value_type;
@@ -734,10 +790,13 @@ public:
     }
 
     /// The members one record names: by leaf, OR by file id when the record carries one. Each
-    /// member is visited once even when both match. Returns the count.
+    /// member is visited once even when both match. Returns how many were visited, and how
+    /// many of those were reached by the id alone (a record that named the member under
+    /// another name, for example a short-name alias).
     template <class Fn>
-    std::size_t for_match(View leaf, std::optional<std::uint64_t> id, Fn&& fn) const noexcept {
-        std::size_t n = for_leaf(leaf, fn);
+    MatchCount for_match(View leaf, std::optional<std::uint64_t> id, Fn&& fn) const noexcept {
+        MatchCount n;
+        n.total = for_leaf(leaf, fn);
         if (!id)
             return n;
         const auto iit = by_id_.find(*id);
@@ -747,7 +806,8 @@ public:
             if (View(e.leaf) == leaf)
                 continue; // already visited through the leaf
             fn(e.kind, View(e.map_key));
-            ++n;
+            ++n.total;
+            ++n.id_only;
         }
         return n;
     }
