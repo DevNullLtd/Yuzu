@@ -678,17 +678,16 @@ than letting them go silent.
   arrives after the completion. The memory is per process and bounded (1024 ids, oldest forgotten
   with an error log), so a restart forgets it, and rows past the 24 h retention
   are forgotten without a message.
-- **Failover and restore (#3844).** The poll also reads the WAL timeline. If it
-  changed, or the database's xmin is below the cursor, the cursor moves back to
-  cover rows created since 300 s before the last good pass, and those written by
-  OTHER server processes are delivered again
-  (`yuzu_exec_outbox_poll_horizon_rewind_total`). Those redelivered rows can
-  include in-progress events, which can then arrive after newer ones. Not
-  covered: a rewind on the SAME timeline whose xmin has already passed the old
-  cursor by the next pass (the §3 residuals of ADR-2002), a new primary whose
-  clock is further behind than that margin, and rows the failover itself
-  destroyed (their paired state writes are destroyed with them). Stop every
-  server before any restore.
+- **Failover and restore (#3844).** If the database's xmin is below the cursor (a
+  lossy promotion or a restore), the cursor moves down to it
+  (`yuzu_exec_outbox_poll_horizon_rewind_total`) and nothing earlier is read
+  again: delivering rows a second time would put older state after newer. Not
+  delivered: other server processes' rows below the moved cursor, rows under
+  reused transaction ids that lie below a cursor xmin has already passed by the
+  next pass (the §3 residuals of ADR-2002), and rows the failover itself
+  destroyed (their paired state writes are destroyed with them). Recovering the
+  first two is left to the durable replay, which is not built. Stop every server
+  before any restore.
 - **The live bus `id` is the per-channel counter, not the durable id
   (HA WS-2a-2 Option A).** The durable global `event_outbox.event_id`
   (a fleet-wide Postgres IDENTITY) is kept in the outbox — it drives the

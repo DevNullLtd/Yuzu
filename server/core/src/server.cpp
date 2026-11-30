@@ -4287,7 +4287,7 @@ public:
         // in-memory bus by the delivery poll — events that ORIGINATED on another
         // process, plus some of this process's own (completion events and device
         // results) after a COMMIT reported failed. A single replica also sees an
-        // earlier process's rows after a restart or a rewind.
+        // earlier process's rows after a restart.
         metrics_.describe("yuzu_exec_outbox_poll_published_total",
                           "Durable event_outbox rows re-published onto this replica's in-memory "
                           "SSE bus by the delivery poll: other server processes' rows, and own "
@@ -4295,9 +4295,8 @@ public:
                           "counter");
         metrics_.counter("yuzu_exec_outbox_poll_published_total");
         metrics_.describe("yuzu_exec_outbox_poll_horizon_rewind_total",
-                          "Times the delivery poll moved its cursor back because the database "
-                          "timeline changed or its transaction horizon went backwards (failover "
-                          "or restore)",
+                          "Times the delivery poll moved its cursor down because the database's "
+                          "transaction horizon went backwards (a lossy failover or restore)",
                           "counter");
         metrics_.counter("yuzu_exec_outbox_poll_horizon_rewind_total");
         // HA WS-4 4.2a governance fold: the reap-decline observability gap.

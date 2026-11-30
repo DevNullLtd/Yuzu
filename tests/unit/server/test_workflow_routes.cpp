@@ -1341,9 +1341,11 @@ TEST_CASE("executions drawer: a device the server gave up on is counted and list
 
     // The extra read fails: the stored rows are still served, with a notice, not a 503.
     h.fleet_read_scope = std::nullopt;
-    exec_sql(db.dsn(), "ALTER TABLE execution_tracker.execution_target RENAME TO target_hidden_3844");
+    exec_sql(db.dsn(),
+             "ALTER TABLE execution_tracker.execution_target RENAME TO target_hidden_3844");
     auto degraded = h.sink.Get("/fragments/executions/" + eid + "/detail");
-    exec_sql(db.dsn(), "ALTER TABLE execution_tracker.target_hidden_3844 RENAME TO execution_target");
+    exec_sql(db.dsn(),
+             "ALTER TABLE execution_tracker.target_hidden_3844 RENAME TO execution_target");
     REQUIRE(degraded);
     CHECK(degraded->status == 200);
     CHECK(degraded->body.find("data-given-up-unread=\"true\"") != std::string::npos);

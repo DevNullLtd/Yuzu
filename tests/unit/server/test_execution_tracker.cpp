@@ -3690,10 +3690,15 @@ TEST_CASE("ExecutionTracker: #3844 a failed poll leaves the cursor where it was"
                                "agent-transition", "f");
     // A cursor moved by the failed pass would now be above the row and lose it.
     wait_until_settled(tracker_bundle.pool(), "exec-during-failure");
-    tracker.set_poll_timeline_for_test("not-a-number");
+    const auto rename = [&](const char* sql) {
+        auto lease = tracker_bundle.pool().acquire();
+        REQUIRE(lease);
+        exec_ok(lease.get(), sql);
+    };
+    rename("ALTER TABLE execution_tracker.event_outbox RENAME COLUMN data TO data_away");
     CHECK_FALSE(tracker.poll_event_outbox_once().has_value());
     CHECK(bus.snapshot("exec-during-failure").empty());
-    tracker.set_poll_timeline_for_test("");
+    rename("ALTER TABLE execution_tracker.event_outbox RENAME COLUMN data_away TO data");
 
     poll_until(tracker, bus, "exec-during-failure", 1);
     CHECK(bus.snapshot("exec-during-failure").size() == 1);
@@ -3966,8 +3971,8 @@ TEST_CASE("ExecutionTracker: #3844 recovering an unconfirmed commit publishes on
     CHECK(bus.snapshot("exec-reused").size() == 1); // by the window only, not the recovery too
 }
 
-TEST_CASE("ExecutionTracker: #3844 a horizon above the database's xmin rewinds "
-          "instead of skipping rows",
+TEST_CASE("ExecutionTracker: #3844 a horizon above the database's xmin moves down and "
+          "reads nothing again",
           "[pg][execution_tracker][outbox]") {
     yuzu::test::ExecutionTrackerPg tracker_bundle;
     ExecutionTracker& tracker = *tracker_bundle;
@@ -3975,185 +3980,34 @@ TEST_CASE("ExecutionTracker: #3844 a horizon above the database's xmin rewinds "
     yuzu::MetricsRegistry metrics;
     tracker.set_event_bus(&bus);
     tracker.set_metrics(&metrics);
-
-    insert_other_replica_event(tracker_bundle.pool(), "exec-regress", "other", "agent-transition",
-                               "r");
-    wait_until_settled(tracker_bundle.pool(), "exec-regress");
-    // As after a restore or lossy promotion: transaction ids below the cursor.
-    tracker.set_poll_horizon_for_test("9000000000000000000");
-
-    auto rewound = tracker.poll_event_outbox_once();
-    REQUIRE(rewound.has_value());
-    CHECK(metrics.counter("yuzu_exec_outbox_poll_horizon_rewind_total").value() == 1.0);
-
-    poll_until(tracker, bus, "exec-regress", 1);
-    CHECK(bus.snapshot("exec-regress").size() == 1);
-    CHECK(metrics.counter("yuzu_exec_outbox_poll_horizon_rewind_total").value() == 1.0);
-}
-
-TEST_CASE("ExecutionTracker: #3844 a changed timeline rewinds over recent rows only",
-          "[pg][execution_tracker][outbox]") {
-    yuzu::test::ExecutionTrackerPg tracker_bundle;
-    ExecutionTracker& tracker = *tracker_bundle;
-    ExecutionEventBus bus;
-    yuzu::MetricsRegistry metrics;
-    tracker.set_event_bus(&bus);
-    tracker.set_metrics(&metrics);
-
-    {
-        auto lease = tracker_bundle.pool().acquire();
-        REQUIRE(lease);
-        exec_ok(lease.get(), (std::string(kForeignInsert) +
-                              "('exec-old', 'agent-transition', 'old', false, "
-                              "extract(epoch FROM now())::bigint - 3600, 'other')")
-                                 .c_str());
-    }
-    {
-        // Outside the margin but near it, with a LOWER xid than the recent rows: a margin
-        // widened to take it in would re-deliver it.
-        auto lease = tracker_bundle.pool().acquire();
-        REQUIRE(lease);
-        exec_ok(lease.get(), (std::string(kForeignInsert) +
-                              "('exec-far', 'agent-transition', 'far', false, "
-                              "extract(epoch FROM now())::bigint - 600, 'other')")
-                                 .c_str());
-    }
-    {
-        // Inside the margin, with a lower xid than 'exec-new': it is re-delivered only if the
-        // margin reaches it.
-        auto lease = tracker_bundle.pool().acquire();
-        REQUIRE(lease);
-        exec_ok(lease.get(), (std::string(kForeignInsert) +
-                              "('exec-mid', 'agent-transition', 'mid', false, "
-                              "extract(epoch FROM now())::bigint - 120, 'other')")
-                                 .c_str());
-    }
-    insert_other_replica_event(tracker_bundle.pool(), "exec-new", "other", "agent-transition",
-                               "new");
-    poll_until(tracker, bus, "exec-mid", 1);
-    poll_until(tracker, bus, "exec-old", 1);
-    poll_until(tracker, bus, "exec-far", 1);
-    poll_until(tracker, bus, "exec-new", 1);
-    REQUIRE(bus.snapshot("exec-old").size() == 1);
-    REQUIRE(bus.snapshot("exec-far").size() == 1);
-    REQUIRE(bus.snapshot("exec-new").size() == 1);
-
-    // The horizon is now past all four rows. A promotion changes the timeline; its reused
-    // transaction ids can lie below the horizon even though xmin is above it.
-    tracker.set_poll_timeline_for_test("999");
-    REQUIRE(tracker.poll_event_outbox_once().has_value());
-    CHECK(metrics.counter("yuzu_exec_outbox_poll_horizon_rewind_total").value() == 1.0);
-
-    poll_until(tracker, bus, "exec-new", 2);
-    CHECK(bus.snapshot("exec-new").size() == 2); // re-delivered: a duplicate, never a gap
-    CHECK(bus.snapshot("exec-mid").size() == 2); // inside the margin
-    CHECK(bus.snapshot("exec-far").size() == 1); // older than the margin
-    CHECK(bus.snapshot("exec-old").size() == 1);
-    CHECK(metrics.counter("yuzu_exec_outbox_poll_horizon_rewind_total").value() == 1.0);
-}
-
-TEST_CASE("ExecutionTracker: #3844 a rewind with no recent rows moves the cursor down "
-          "to the database's xmin",
-          "[pg][execution_tracker][outbox]") {
-    yuzu::test::ExecutionTrackerPg tracker_bundle;
-    ExecutionTracker& tracker = *tracker_bundle;
-    ExecutionEventBus bus;
-    yuzu::MetricsRegistry metrics;
-    tracker.set_event_bus(&bus);
-    tracker.set_metrics(&metrics);
-
-    // An idle server after a restore: nothing recent to rewind to.
-    tracker.set_poll_horizon_for_test("9000000000000000000");
-    REQUIRE(tracker.poll_event_outbox_once().has_value());
-    insert_other_replica_event(tracker_bundle.pool(), "exec-after-idle", "other",
-                               "agent-transition", "i");
-    poll_until(tracker, bus, "exec-after-idle", 1);
-    CHECK(bus.snapshot("exec-after-idle").size() == 1);
-    CHECK(metrics.counter("yuzu_exec_outbox_poll_horizon_rewind_total").value() == 1.0);
-}
-
-TEST_CASE("ExecutionTracker: #3844 a rewind never moves the cursor past undelivered rows",
-          "[pg][execution_tracker][outbox]") {
-    yuzu::test::ExecutionTrackerPg tracker_bundle;
-    ExecutionTracker& tracker = *tracker_bundle;
-    ExecutionEventBus bus;
-    tracker.set_event_bus(&bus);
-
-    // Not yet delivered, and too old for the margin; then a recent row with a higher xid.
-    {
-        auto lease = tracker_bundle.pool().acquire();
-        REQUIRE(lease);
-        exec_ok(lease.get(), (std::string(kForeignInsert) +
-                              "('exec-backlog', 'agent-transition', 'old', false, "
-                              "extract(epoch FROM now())::bigint - 3600, 'other')")
-                                 .c_str());
-    }
-    insert_other_replica_event(tracker_bundle.pool(), "exec-recent", "other", "agent-transition",
-                               "new");
-    wait_until_settled(tracker_bundle.pool(), "exec-recent");
-    tracker.set_poll_timeline_for_test("999");
-    REQUIRE(tracker.poll_event_outbox_once().has_value());
-
-    poll_until(tracker, bus, "exec-recent", 1);
-    CHECK(bus.snapshot("exec-backlog").size() == 1);
-    CHECK(bus.snapshot("exec-recent").size() == 1);
-}
-
-TEST_CASE("ExecutionTracker: #3844 the rewind margin is measured from the last successful "
-          "pass",
-          "[pg][execution_tracker][outbox]") {
-    yuzu::test::ExecutionTrackerPg tracker_bundle;
-    ExecutionTracker& tracker = *tracker_bundle;
-    ExecutionEventBus bus;
-    tracker.set_event_bus(&bus);
-
-    {
-        auto lease = tracker_bundle.pool().acquire();
-        REQUIRE(lease);
-        exec_ok(lease.get(), (std::string(kForeignInsert) +
-                              "('exec-hour-old', 'agent-transition', 'old', false, "
-                              "extract(epoch FROM now())::bigint - 3600, 'other')")
-                                 .c_str());
-    }
-    tracker.set_poll_db_now_for_test(0); // a successful pass must replace this
-    poll_until(tracker, bus, "exec-hour-old", 1);
-    tracker.set_poll_timeline_for_test("999");
-    REQUIRE(tracker.poll_event_outbox_once().has_value());
-    insert_other_replica_event(tracker_bundle.pool(), "exec-marker", "other", "agent-transition",
-                               "m");
-    poll_until(tracker, bus, "exec-marker", 1);
-    CHECK(bus.snapshot("exec-hour-old").size() == 1);
-}
-
-TEST_CASE("ExecutionTracker: #3844 a failed rewind query changes nothing and is retried",
-          "[pg][execution_tracker][outbox]") {
-    yuzu::test::ExecutionTrackerPg tracker_bundle;
-    ExecutionTracker& tracker = *tracker_bundle;
-    ExecutionEventBus bus;
-    yuzu::MetricsRegistry metrics;
-    tracker.set_event_bus(&bus);
-    tracker.set_metrics(&metrics);
-
-    insert_other_replica_event(tracker_bundle.pool(), "exec-retry", "other", "agent-transition",
-                               "r");
-    poll_until(tracker, bus, "exec-retry", 1);
-    const auto rename = [&](const char* sql) {
-        auto lease = tracker_bundle.pool().acquire();
-        REQUIRE(lease);
-        exec_ok(lease.get(), sql);
+    const auto rewinds = [&] {
+        return metrics.counter("yuzu_exec_outbox_poll_horizon_rewind_total").value();
     };
-    // Only the rewind query reads created_at.
-    rename("ALTER TABLE execution_tracker.event_outbox RENAME COLUMN created_at TO created_away");
-    tracker.set_poll_timeline_for_test("999");
-    CHECK_FALSE(tracker.poll_event_outbox_once().has_value());
-    CHECK(metrics.counter("yuzu_exec_outbox_poll_horizon_rewind_total").value() == 0.0);
-    rename("ALTER TABLE execution_tracker.event_outbox RENAME COLUMN created_away TO created_at");
 
-    poll_until(tracker, bus, "exec-retry", 2);
-    CHECK(bus.snapshot("exec-retry").size() == 2);
-    CHECK(metrics.counter("yuzu_exec_outbox_poll_horizon_rewind_total").value() == 1.0);
-    // Both deliveries came through the window, and each was counted by the poll itself.
-    CHECK(metrics.counter("yuzu_exec_outbox_poll_published_total").value() == 2.0);
+    insert_other_replica_event(tracker_bundle.pool(), "exec-seen", "other", "agent-transition",
+                               "s");
+    poll_until(tracker, bus, "exec-seen", 1);
+    REQUIRE(bus.snapshot("exec-seen").size() == 1);
+    CHECK(rewinds() == 0.0);
+    // Settled but not yet delivered when the history changes.
+    insert_other_replica_event(tracker_bundle.pool(), "exec-unread", "other", "agent-transition",
+                               "u");
+    wait_until_settled(tracker_bundle.pool(), "exec-unread");
+    // As after a restore or lossy promotion: the cursor is above the database's xmin.
+    tracker.set_poll_horizon_for_test("9000000000000000000");
+
+    auto moved = tracker.poll_event_outbox_once();
+    REQUIRE(moved.has_value());
+    CHECK(*moved == 0);
+    CHECK(rewinds() == 1.0);
+
+    insert_other_replica_event(tracker_bundle.pool(), "exec-later", "other", "agent-transition",
+                               "l");
+    poll_until(tracker, bus, "exec-later", 1);
+    CHECK(bus.snapshot("exec-later").size() == 1);
+    CHECK(bus.snapshot("exec-seen").size() == 1);  // nothing is delivered a second time
+    CHECK(bus.snapshot("exec-unread").empty());    // and nothing earlier is read again
+    CHECK(rewinds() == 1.0);
 }
 
 TEST_CASE("ExecutionTracker: #3844 two replicas deliver to each other without "

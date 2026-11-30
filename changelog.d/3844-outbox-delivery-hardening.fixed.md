@@ -1,13 +1,13 @@
-- **Fewer live execution updates are lost after a lost commit acknowledgement or a database
-  failover (#3844).** If a database write was reported failed but had committed, the server now
-  publishes a run's `execution-completed` event, without its run counts, and a device's own final
-  result while it still stands and the run is unfinished. The server remembers such writes only
-  until restart, and does not re-send their progress or `running` updates. When the database
-  timeline changes, or its transaction horizon goes backwards, the delivery poll re-reads recent
-  events written by other server processes
-  (`yuzu_exec_outbox_poll_horizon_rewind_total`). Events may arrive twice or late, so
-  confirm a run's state with `GET /api/v1/executions/{id}`. Reconnecting to a different server
-  replica is still not loss-free, and a second replica remains unsupported.
+- **Fewer live execution updates are lost after a lost commit acknowledgement (#3844).** If a
+  database write was reported failed but had committed, the server now publishes a run's
+  `execution-completed` event, without its run counts, and a device's own final result while it
+  still stands and the run is unfinished. The server remembers such writes only until restart, and
+  does not re-send their progress or `running` updates. If the database's transaction horizon goes
+  backwards (a lossy failover or restore), the server logs and counts it
+  (`yuzu_exec_outbox_poll_horizon_rewind_total`) and delivers no earlier event again. Events may
+  arrive twice or late, or be missed, so confirm a run's state with
+  `GET /api/v1/executions/{id}`. Reconnecting to a different server replica is still not
+  loss-free, and a second replica remains unsupported.
 - **An unconfirmed execution cancel or rerun is no longer described as one that changed nothing
   (#3844).** The REST v1 `503` and the MCP error now read "could not be confirmed" and carry
   advice on what to check, and the advice after a thrown rerun points to the original's children.

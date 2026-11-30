@@ -362,12 +362,12 @@ target above and the target stands. The live bus `id` is still a per-channel cou
 (`w_xid < pg_snapshot_xmin(...)`); there is no `LISTEN`. A bare `event_id` resume is **not** safe: a
 lower id can commit after a higher one. The poll also publishes some of a process's own events from a
 transaction whose COMMIT was reported failed (remembered in memory only): the **completion** event, without
-run counts, and a device's own final result while it still stands and the run is unfinished. It moves
-its cursor back over rows created since 300 s before its last good pass when the WAL timeline changes or
-`xmin` goes below the cursor (this redelivers other processes' rows only). Not covered: that transaction's
-other events, more than 1024 outstanding such transactions, a same-timeline rewind that `xmin` has already
-passed, a new primary whose clock is more than 300 s behind, a restart (remembered transactions are lost),
-rows that settled before the first pass when the boot cursor read failed, events past the 24 h retention,
+run counts, and a device's own final result while it still stands and the run is unfinished. When `xmin`
+goes below the cursor (a lossy promotion or restore) the cursor moves down to it and nothing earlier is
+read again. Not covered: that transaction's other events, more than 1024 outstanding such transactions,
+other processes' rows below the moved cursor or under reused ids that `xmin` has already passed (left to
+the durable replay), a restart (remembered transactions are lost), rows that settled before the first pass
+when the boot cursor read failed, events past the 24 h retention,
 and loss-free reconnect to a different replica. Detail: `docs/executions-history-ladder.md`.
 
 ### 6. Background workers — fenced leader + transactional outbox (Q6)

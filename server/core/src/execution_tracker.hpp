@@ -1128,9 +1128,8 @@ public:
     /// to the then all-committed xmin (or on the first pass if that read failed),
     /// skipping earlier history. Each pass reads `w_xid IN [horizon, xmin)`
     /// skip-own, ORDER BY (w_xid, event_id), and advances the horizon to xmin. If
-    /// the database's WAL timeline changed, or its xmin is below the horizon (a
-    /// failover or restore), the pass instead rewinds the horizon over recent rows
-    /// and publishes nothing from the window; the next pass delivers them again.
+    /// the database's xmin is below the horizon (a lossy failover or restore), the
+    /// horizon moves down to it and nothing earlier is read again.
     /// See the DERIVATION at the definition for why the xmin horizon — not a bare
     /// `event_id` cursor nor an `(w_xid,event_id)` keyset — is the loss-free
     /// cursor, and why the batch cap is a compile-time floor.
@@ -1151,15 +1150,8 @@ public:
         std::lock_guard lock(unconfirmed_mu_);
         unconfirmed_xids_.push_back(std::move(xid));
     }
-    /// Test seam: place the poll cursor (xid8 as decimal text). The three poll seams below are
-    /// for the polling thread only.
+    /// Test seam: place the poll cursor (xid8 as decimal text). Polling thread only.
     void set_poll_horizon_for_test(std::string horizon) { poll_horizon_ = std::move(horizon); }
-    /// Test seam: the WAL timeline the poll reads, as text ('' = the real one).
-    void set_poll_timeline_for_test(std::string timeline) {
-        poll_timeline_override_ = std::move(timeline);
-    }
-    /// Test seam: the database time recorded for the last successful pass.
-    void set_poll_db_now_for_test(std::int64_t epoch_s) noexcept { poll_db_now_ = epoch_s; }
 
     /// #4982 Part B — recovers an execution row permanently wedged at
     /// `status='running'`, `agents_targeted=0`: Part 1
@@ -1394,11 +1386,6 @@ private:
     /// initializes it to the boot-time all-committed xmin).
     std::string poll_horizon_;
     bool poll_initialized_{false};
-    /// The WAL timeline (text) and database time (epoch seconds) of the last successful pass:
-    /// a changed timeline triggers a rewind, and the time bounds it.
-    std::string poll_timeline_;
-    std::int64_t poll_db_now_{0};
-    std::string poll_timeline_override_; // test seam
     /// Borrowed — owned by the server. nullptr = no SSE publishing.
     ExecutionEventBus* event_bus_{nullptr};
     const ForensicsPluginSet* forensics_plugins_{nullptr}; // #4990, borrowed

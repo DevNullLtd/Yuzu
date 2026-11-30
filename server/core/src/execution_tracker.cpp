@@ -8,7 +8,6 @@
 #include "pg/pg_migration_runner.hpp"
 #include "pg/pg_pool.hpp"
 #include "pg/pg_raii.hpp"
-#include "pg/pg_timeline.hpp"
 #include "refusal_log_throttle.hpp"
 #include "response_tier_filter.hpp" // ForensicsPluginSet
 #include "secure_random.hpp"
@@ -49,9 +48,7 @@ constexpr std::chrono::milliseconds kWriteTimeout{2000};
 // stops advancing. The largest writer is the stuck-execution reaper (static_assert at its cap).
 // A compile-time constant, never a runtime knob.
 constexpr int kPollBatchCap = 512;
-// How far before the last successful pass a failover/restore rewind reaches, by the rows'
-// database `created_at`. Covers commit lag and clock difference between the two primaries.
-constexpr std::int64_t kPollRewindMarginSecs = 300;
+
 // Transactions with an unconfirmed COMMIT: how many are remembered, and published per pass.
 constexpr std::size_t kMaxUnconfirmedXids = 1024;
 constexpr std::size_t kUnconfirmedXidsPerPass = 16;
@@ -778,14 +775,6 @@ bool append_event_outbox(PGconn* conn, const std::string& execution_id,
     return false;
 }
 
-// The poll's starting point: all-committed xmin, WAL timeline, database time.
-const std::string& poll_anchor_sql() {
-    static const std::string kSql =
-        std::string("SELECT pg_snapshot_xmin(pg_current_snapshot())::text, (") + pg::kTimelineSql +
-        ")::text, extract(epoch FROM now())::bigint";
-    return kSql;
-}
-
 } // namespace
 
 bool ExecutionTracker::with_outbox_txn(
@@ -865,12 +854,11 @@ ExecutionTracker::ExecutionTracker(pg::PgPool& pool) : pool_(pool) {
     // xmin read failure we leave poll_horizon_ empty + poll_initialized_ false;
     // the poll's lazy-init fallback then establishes it (ceding that one window),
     // which is strictly better than refusing to poll.
-    if (pg::PgResult x = pg::exec_params(lease.get(), poll_anchor_sql().c_str(),
-                                         std::vector<std::string>{});
+    if (pg::PgResult x = pg::exec_params(
+            lease.get(), "SELECT pg_snapshot_xmin(pg_current_snapshot())::text",
+            std::vector<std::string>{});
         x.status() == PGRES_TUPLES_OK && PQntuples(x.get()) == 1) {
         poll_horizon_ = col_str(x.get(), 0, 0);
-        poll_timeline_ = col_str(x.get(), 0, 1);
-        poll_db_now_ = to_i64(col(x.get(), 0, 2));
         poll_initialized_ = true;
     } else {
         spdlog::warn("ExecutionTracker: could not read boot poll horizon ({}) — the first "
@@ -4360,17 +4348,14 @@ std::string without_run_counts(std::string data) {
 // device's own final result that still stands on an unfinished run. Nothing else of it
 // is re-sent.
 //
-// FAILOVER / RESTORE. xmin only rises on ONE primary history. A promotion starts a
-// new WAL timeline, and if it was lossy (or the data was restored) transaction ids
-// can be handed out again below the horizon, where the window never looks. So each
-// pass also reads the timeline; if it changed, or xmin is below the horizon, the
-// horizon moves back to the lowest of itself, xmin and the oldest w_xid among rows
-// created since kPollRewindMarginSecs before the last good pass, and this pass
-// publishes nothing from the window. Re-delivery is bounded by that time span and,
-// through skip-own, is of other processes' rows. NOT covered: a rewind on the SAME
-// timeline whose xmin has already passed the old horizon by the next pass, a new
-// primary whose clock is further behind than the margin, and a row destroyed by the
-// failover itself (its paired state write is destroyed with it).
+// FAILOVER / RESTORE. xmin only rises on ONE primary history. After a lossy promotion
+// or a restore it can be below the horizon: the window is then empty, the horizon moves
+// down to xmin (logged and counted), and rows written from there on are delivered.
+// NOTHING is read again (#3844, maintainer decision): re-delivery would put older state
+// after newer. So other processes' rows below the new horizon are not delivered, nor
+// are rows under reused transaction ids that lie below a horizon xmin has already
+// passed by the next pass; recovering them belongs to the durable replay (not built).
+// A row destroyed by the failover itself is gone with its paired state write.
 //
 // OPERATIONAL (head-of-line, architect review): the horizon is the server's
 // GLOBAL all-committed xmin, so one long-running transaction anywhere on that
@@ -4501,13 +4486,12 @@ std::expected<int, std::string> ExecutionTracker::poll_event_outbox_once() {
     // Lazy boot-init, only if the construction-time read failed: this replica then delivers
     // only events that settle AFTER this pass, and the pass itself delivers nothing.
     if (!poll_initialized_) {
-        pg::PgResult x = pg::exec_params(conn, poll_anchor_sql().c_str(), std::vector<std::string>{});
+        pg::PgResult x = pg::exec_params(
+            conn, "SELECT pg_snapshot_xmin(pg_current_snapshot())::text", std::vector<std::string>{});
         if (x.status() != PGRES_TUPLES_OK || PQntuples(x.get()) != 1)
             return std::unexpected(std::string("event_outbox poll init xmin: ") +
                                    PQerrorMessage(conn));
         poll_horizon_ = col_str(x.get(), 0, 0);
-        poll_timeline_ = col_str(x.get(), 0, 1);
-        poll_db_now_ = to_i64(col(x.get(), 0, 2));
         poll_initialized_ = true;
         return 0;
     }
@@ -4516,59 +4500,34 @@ std::expected<int, std::string> ExecutionTracker::poll_event_outbox_once() {
     if (!recovered)
         return recovered;
 
-    // s LEFT JOIN outbox: the settle-horizon xmin (s.x), the timeline and the database time
-    // always come back — even when the window matches no cross-replica rows — so the horizon
-    // can advance to the SAME xmin the filter used. Filter conditions live in ON, not WHERE,
-    // so the null-padded sentinel row survives when there is no match. $4 is the test-only
-    // timeline override ('' = read the real one).
-    static const std::string kPollSql =
-        std::string("WITH s AS (SELECT pg_snapshot_xmin(pg_current_snapshot()) AS x, "
-                    "COALESCE(NULLIF($4, '')::bigint, ") +
-        pg::kTimelineSql +
-        ")::text AS tl, extract(epoch FROM now())::bigint AS ts) "
+    // s LEFT JOIN outbox: the settle-horizon xmin (s.x) always comes back — even when the
+    // window matches no cross-replica rows — so the horizon can advance to the SAME xmin the
+    // filter used. Filter conditions live in ON, not WHERE, so the null-padded sentinel row
+    // survives when there is no match. The last column says xmin is below the horizon.
+    pg::PgResult res = pg::exec_params(
+        conn,
+        "WITH s AS (SELECT pg_snapshot_xmin(pg_current_snapshot()) AS x) "
         "SELECT e.event_id, e.execution_id, e.event_type, e.data, e.is_terminal, "
-        "       e.w_xid::text, s.x::text, s.tl, s.ts, s.x < $1::xid8 "
+        "       e.w_xid::text, s.x::text, s.x < $1::xid8 "
         "FROM s LEFT JOIN execution_tracker.event_outbox e "
         "  ON e.w_xid >= $1::xid8 AND e.w_xid < s.x "
         "     AND ($2 = '' OR e.origin_replica <> $2) "
         "ORDER BY e.w_xid, e.event_id "
-        "LIMIT $3::int";
-    pg::PgResult res = pg::exec_params(
-        conn, kPollSql.c_str(),
-        std::vector<std::string>{poll_horizon_, replica_id_, std::to_string(kPollBatchCap),
-                                 poll_timeline_override_});
+        "LIMIT $3::int",
+        std::vector<std::string>{poll_horizon_, replica_id_, std::to_string(kPollBatchCap)});
     if (res.status() != PGRES_TUPLES_OK || PQntuples(res.get()) == 0)
         return std::unexpected(std::string("event_outbox poll: ") + PQerrorMessage(conn));
 
     // Identical on every row.
     const std::string cur_xmin = col_str(res.get(), 0, 6);
-    const std::string cur_timeline = col_str(res.get(), 0, 7);
-    const std::int64_t cur_db_now = to_i64(col(res.get(), 0, 8));
-    const bool regressed = std::string(col(res.get(), 0, 9)) == "t";
-
-    if (regressed || cur_timeline != poll_timeline_) {
-        // See FAILOVER / RESTORE above. LEAST ignores the NULL of an empty subquery. OFFSET 0
-        // makes the planner find the recent rows by created_at, not walk the whole w_xid index.
-        pg::PgResult back = pg::exec_params(
-            conn,
-            "SELECT LEAST($1::xid8, pg_snapshot_xmin(pg_current_snapshot()), "
-            "  (SELECT r.w_xid FROM (SELECT w_xid FROM execution_tracker.event_outbox "
-            "     WHERE created_at >= $2::bigint OFFSET 0) r ORDER BY r.w_xid LIMIT 1))::text",
-            std::vector<std::string>{poll_horizon_,
-                                     std::to_string(poll_db_now_ - kPollRewindMarginSecs)});
-        if (back.status() != PGRES_TUPLES_OK || PQntuples(back.get()) != 1)
-            return std::unexpected(std::string("event_outbox poll rewind: ") +
-                                   PQerrorMessage(conn));
-        const std::string rewound = col_str(back.get(), 0, 0);
-        spdlog::warn("ExecutionTracker::poll_event_outbox_once: database history changed "
-                     "(timeline {} -> {}, xmin {} against horizon {}); re-reading from {}",
-                     poll_timeline_, cur_timeline, cur_xmin, poll_horizon_, rewound);
+    if (std::string_view(col(res.get(), 0, 7)) == "t") {
+        // See FAILOVER / RESTORE above: the window is empty and the horizon moves to xmin below.
+        spdlog::warn("ExecutionTracker::poll_event_outbox_once: the database's transaction "
+                     "horizon went backwards (xmin {} below cursor {}); moving the cursor down "
+                     "without reading earlier rows again",
+                     cur_xmin, poll_horizon_);
         if (metrics_)
             metrics_->counter("yuzu_exec_outbox_poll_horizon_rewind_total").increment();
-        poll_horizon_ = rewound;
-        poll_timeline_ = cur_timeline;
-        poll_db_now_ = cur_db_now;
-        return recovered;
     }
 
     const int n = PQntuples(res.get());
@@ -4610,7 +4569,6 @@ std::expected<int, std::string> ExecutionTracker::poll_event_outbox_once() {
                           kPollBatchCap, last_wxid);
         poll_horizon_ = last_wxid;
     }
-    poll_db_now_ = cur_db_now;
     return *recovered + published;
 }
 

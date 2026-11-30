@@ -1090,7 +1090,8 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             // guards against by recomputing total_agent_count post-filter.
             html += std::format("<div class=\"exec-kpi\"><div class=\"exec-kpi-value\">{}</div>"
                                 "<div class=\"exec-kpi-label\">Total</div></div>",
-                                gate.scope ? shown.size() : static_cast<std::size_t>(exec.agents_targeted));
+                                gate.scope ? shown.size()
+                                           : static_cast<std::size_t>(exec.agents_targeted));
             html += std::format(
                 "<div class=\"exec-kpi\"><div class=\"exec-kpi-value exec-kpi-value--ok\">{}</div>"
                 "<div class=\"exec-kpi-label\">Succeeded</div></div>",
