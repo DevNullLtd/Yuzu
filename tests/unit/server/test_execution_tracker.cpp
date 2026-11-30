@@ -3258,6 +3258,68 @@ TEST_CASE("ExecutionTracker: #3844 an event committed between construction and t
     CHECK(poll_until(tracker, bus, "exec-boot", 1) == 1);
 }
 
+TEST_CASE("ExecutionTracker: #3844 after a failed boot cursor read the first good poll "
+          "only sets the cursor, and the late send follows",
+          "[pg][execution_tracker][outbox]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::execution_tracker_pg_template);
+    pg::PgPool admin{{.conninfo = db.dsn(), .size = 1}};
+    {
+        // A function of the same name, found ahead of pg_catalog by connections opened from
+        // now on, makes the cursor read fail until it is dropped.
+        auto lease = admin.acquire();
+        REQUIRE(lease);
+        exec_ok(lease.get(), "CREATE SCHEMA shadow");
+        exec_ok(lease.get(), "CREATE FUNCTION shadow.pg_current_snapshot() RETURNS pg_snapshot "
+                             "LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused'; END $$");
+        exec_ok(lease.get(),
+                ("ALTER DATABASE \"" + db.db_name() + "\" SET search_path = shadow, pg_catalog")
+                    .c_str());
+    }
+    pg::PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    ExecutionTracker tracker(pool);
+    REQUIRE(tracker.is_open());
+    ExecutionEventBus bus;
+    tracker.set_event_bus(&bus);
+
+    insert_other_replica_event(admin, "exec-before", "other", "agent-transition", "before");
+    auto id = tracker.create_execution(make_execution());
+    REQUIRE(id.has_value());
+    tracker.report_commits_as_failed_for_test(1);
+    CHECK(tracker.mark_cancelled_checked(*id, "admin") ==
+          ExecutionTracker::MarkCancelledOutcome::kFailed);
+
+    // While the read keeps failing, the pass reports it and sends nothing.
+    auto broken = tracker.poll_event_outbox_once();
+    REQUIRE_FALSE(broken.has_value());
+    CHECK(broken.error().find("poll init xmin") != std::string::npos);
+    CHECK(bus.snapshot(*id).empty());
+
+    {
+        auto lease = admin.acquire();
+        REQUIRE(lease);
+        exec_ok(lease.get(), "DROP FUNCTION shadow.pg_current_snapshot()");
+    }
+    wait_until_settled(admin, "exec-before");
+    wait_until_settled(admin, *id);
+
+    // The first good pass sets the cursor only: no window rows and no late send.
+    auto first = tracker.poll_event_outbox_once();
+    REQUIRE(first.has_value());
+    CHECK(*first == 0);
+    CHECK(bus.snapshot(*id).empty());
+
+    // A later pass sends the remembered completion.
+    CHECK(poll_until(tracker, bus, *id, 1) == 1);
+    const auto snap = bus.snapshot(*id);
+    REQUIRE(snap.size() == 1);
+    CHECK(snap[0].event_type == "execution-completed");
+
+    // A row that settled before the cursor was set is never delivered; a newer one is.
+    insert_other_replica_event(admin, "exec-after", "other", "agent-transition", "after");
+    CHECK(poll_until(tracker, bus, "exec-after", 1) == 1);
+    CHECK(bus.snapshot("exec-before").empty());
+}
+
 TEST_CASE("ExecutionTracker: #3844 a cancel whose commit was reported failed is "
           "still published, once, by the poll",
           "[pg][execution_tracker][outbox]") {
