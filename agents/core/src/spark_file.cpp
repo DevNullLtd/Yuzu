@@ -413,6 +413,11 @@ struct FileProbeJob {
     std::shared_ptr<const std::function<DWORD(std::wstring_view)>> sentinel_open_hook;
     /// Test seam (null in production): runs after this probe's opens, before it returns.
     std::shared_ptr<const std::function<void(std::wstring_view)>> post_open_hook;
+    /// A verification staged for sentinel debt, for a watch attached to a sentinel slot: also
+    /// re-open the PARENT by path and return its identity (parent_id / parent_reason; the
+    /// handle is closed here on the worker), so the owner can tell a slot that is no longer on
+    /// the directory's parent. One more open per sentinel-driven check, none per periodic one.
+    bool verify_parent{false};
 
     /// Whether `p` is on a remote filesystem: a UNC path, or a drive whose type is remote.
     /// A remote parent is not armed (named not covered). Runs on the detached worker:
@@ -544,6 +549,10 @@ struct FileProbeJob {
         r.ok = r.id.valid;
         r.err = r.ok ? 0 : err;
         r.stage = r.ok ? "" : "FileIdInfo(verify)";
+        if (verify_parent) {
+            open_parent(dir, r);
+            r.parent_handle.reset(); // identity and reason stay; the handle closes on this worker
+        }
         return r; // `h` closes here, on this worker, before the result is published
     }
 
@@ -871,6 +880,15 @@ struct DirWatch {
     Clock::time_point sentinel_retry_at{}; ///< next timed re-arm; epoch = none scheduled
     unsigned sentinel_attempts{0};       ///< failed arms in a row (seeds the doubling retry)
     bool sentinel_warned{false};         ///< the unarmed episode was already logged
+    /// Reconciliation debt (see spark_file_sentinel.hpp): owed from a record naming this
+    /// directory, an overflow, a dead sentinel read or an arm, until a DECIDED identity check
+    /// covers it. Plain scalars on the watch, so it survives loss, drain, retry and commit.
+    fsn::SentinelDebt debt;
+    bool verify_is_sentinel{false};      ///< the outstanding check was staged for debt, not periodically
+    bool verify_attached{false};         ///< this watch was a sentinel member when that check was staged
+    std::uint64_t verify_slot_id{0};     ///< ... of this slot
+    Clock::time_point debt_wait_since{}; ///< first pass the debt was due and not launched; {} = none
+    bool debt_starved{false};            ///< that wait passed three floors (counted and warned once)
 };
 
 /// Everything one pass wants to do OUTSIDE mu_: launches, dispatch, and the
@@ -2184,13 +2202,24 @@ private:
     /// retry loop; the next attempt is a full interval away. Caller has verified
     /// eligibility and that no verify call is outstanding, and has pre-reserved
     /// work.probe_launches' capacity like every other staging site. Under mu_.
-    void stage_verify_locked(DirWatch& w, FilePassWork& work, Clock::time_point now) {
+    void stage_verify_locked(DirWatch& w, FilePassWork& work, Clock::time_point now,
+                             bool for_sentinel_debt) {
         w.last_verify_at = now;
+        // The debt's due time is stamped FIRST too, then the snapshot (#7877 F2): a check staged
+        // by EITHER path covers every fact dequeued before this instant. A throw below leaves
+        // the debt owed and due after the admission seed, never at once.
+        fsn::stage_verify(w.debt, now, admission_seed());
+        w.verify_is_sentinel = for_sentinel_debt;
+        w.verify_attached = w.sentinel_id != 0;
+        w.verify_slot_id = w.sentinel_id;
+        w.debt_wait_since = {};
         std::wstring dirkey_copy = w.map_key;
         FileProbeJob job;
         job.dir = w.dir;
         job.verify_only = true;
         job.verify_hook = verify_hook_;
+        job.verify_parent = for_sentinel_debt && w.verify_attached; // revalidate the slot
+        job.sentinel_open_hook = sentinel_open_hook_;
         w.verify_gen = ++gen_;
         work.probe_launches.push_back({std::move(dirkey_copy), w.verify_gen, std::move(job),
                                        DetachedLaunch::LaunchFailed, std::nullopt, true});
@@ -2209,10 +2238,14 @@ private:
             return; // still running
         w.verify_call.reset();
         w.last_verify_at = Clock::now();
+        const bool for_debt = w.verify_is_sentinel;
+        w.verify_is_sentinel = false;
         // A result is only meaningful for the handle it was launched against;
         // every commit resets verify_call, so an engaged handle here is that one.
-        if (!verify_eligible(w) || w.path_lost)
+        if (!verify_eligible(w) || w.path_lost) {
+            fsn::harvest_dropped(w.debt); // the debt stays; the loss route or a commit takes over
             return;
+        }
         enum class Verdict { Same, Lost, Unverifiable } v = Verdict::Unverifiable;
         // What the warn below reports for an undecided result; the worker-threw path has
         // no result to read (`stage` is a string literal either way).
@@ -2229,15 +2262,52 @@ private:
                 v = Verdict::Lost;
         }
         switch (v) {
-        case Verdict::Same:
-            verify_same_.fetch_add(1, std::memory_order_relaxed);
+        case Verdict::Same: {
+            (for_debt ? sentinel_verify_same_ : verify_same_).fetch_add(1, std::memory_order_relaxed);
             w.unverifiable_streak = 0;
-            w.verified_since_commit = true; // a decided Same ends any flap run
+            // The decided check settles every fact its snapshot covered. A Same that covers a
+            // resync-worthy fact (a record, an overflow, a dead read, a re-arm) stages ONE
+            // resync fire through the ordinary machinery: the same directory is back at the
+            // path, and its contents may have changed while the name pointed elsewhere. The
+            // confirming check after an arm alone stages nothing.
+            const fsn::SameOutcome out = fsn::harvest_same(w.debt, sentinel_floor(), !for_debt);
+            if (out.ends_flap_run)
+                w.verified_since_commit = true; // a decided Same ends any flap run
             w.verified_at = w.last_verify_at;
             w.verify_starved = false;
+            w.debt_starved = false;
+            if (out.stage_resync) {
+                w.needs_resync = true;
+                w.resync_epoch = ++resync_epoch_;
+                sentinel_same_resync_.fetch_add(1, std::memory_order_relaxed);
+            }
+            // Slot revalidation: only for a member still attached to the slot it was staged
+            // on. The check re-opened the PARENT by path; if that is not the directory the slot
+            // watches (the parent was renamed and replaced while this directory was moved out
+            // and back), or it could not be opened, the slot is deaf to this directory. Detach
+            // ONCE, with an immediate retry, and create NO debt: the Same above already staged
+            // whatever fire was owed.
+            if (for_debt && r->has_value() &&
+                fsn::revalidation_applies(w.verify_attached, w.verify_slot_id,
+                                          w.sentinel_id != 0
+                                              ? std::optional<std::uint64_t>(w.sentinel_id)
+                                              : std::nullopt)) {
+                const FileProbeResult& res = **r;
+                const ParentSentinel* s = sentinel_by_id_.find(w.sentinel_id);
+                if (s == nullptr || res.parent_reason != fsn::UnarmedReason::None ||
+                    !s->dir_id.same_as(res.parent_id)) {
+                    detach_sentinel_locked(w, fsn::MemberKind::Target);
+                    sentinel_stale_slot_.fetch_add(1, std::memory_order_relaxed);
+                    set_sentinel_unarmed_locked(w, fsn::UnarmedReason::Stale, res.parent_err,
+                                                w.last_verify_at);
+                }
+            }
             break;
+        }
         case Verdict::Unverifiable:
-            verify_unverifiable_.fetch_add(1, std::memory_order_relaxed);
+            (for_debt ? sentinel_verify_unverifiable_ : verify_unverifiable_)
+                .fetch_add(1, std::memory_order_relaxed);
+            fsn::harvest_undecided(w.debt, sentinel_floor()); // the debt stays owed
             if (++w.unverifiable_streak == 1) { // the first of a run: one warn per RUN, not per sample
                 try {
                     spdlog::warn("spark_file: '{}' directory identity check undecided at {} "
@@ -2252,7 +2322,8 @@ private:
                 mark_path_lost_locked(w, work, kReasonUnverifiable);
             break;
         case Verdict::Lost:
-            verify_lost_.fetch_add(1, std::memory_order_relaxed);
+            (for_debt ? sentinel_verify_lost_ : verify_lost_).fetch_add(1, std::memory_order_relaxed);
+            fsn::harvest_lost(w.debt); // the loss route below and the next commit cover it
             mark_path_lost_locked(w, work, kReasonPathLost);
             break;
         }
@@ -2398,6 +2469,9 @@ private:
             if (w && w->sentinel_id == id) {
                 w->sentinel_id = 0;
                 set_sentinel_unarmed_locked(*w, reason, 0, now);
+                // The slot went away under this member: whatever it would have reported from
+                // here on is lost, so the directory is owed a check (and a resync on Same).
+                note_sentinel_debt_locked(*w, fsn::DebtCause::Failed, now);
             }
         for (auto& [k, a] : ancestors_)
             if (a && a->sentinel_id == id) {
@@ -2571,17 +2645,56 @@ private:
         return true;
     }
 
-    /// One record read from a slot's buffer, or an event that reaches every member (an
-    /// overflow, a dead read, a record that could not be attributed). In this change the
-    /// records are COUNTED and dropped: no member state changes, so the caller reports
-    /// "nothing changed" and the worker goes back to its wait.
+    /// A debt-creating fact for a watched directory. Scalars only. Under mu_.
+    void note_sentinel_debt_locked(DirWatch& w, fsn::DebtCause cause, Clock::time_point now) noexcept {
+        fsn::note_debt(w.debt, cause, now, sentinel_floor());
+        sentinel_debt_created_.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    /// The watched directory that is member {Target, map_key} of slot `id`, or null. A linear
+    /// scan on purpose: dirs_ is keyed by std::wstring, and a lookup by a borrowed view would
+    /// have to build a string (an allocation the noexcept completion handler may not make).
+    /// Reached only for a record that names a member, which is rare. Under mu_.
+    [[nodiscard]] DirWatch* sentinel_target_locked(std::uint64_t id, std::wstring_view map_key) noexcept {
+        for (auto& [k, w] : dirs_)
+            if (w && w->sentinel_id == id && std::wstring_view(w->map_key) == map_key)
+                return w.get();
+        return nullptr;
+    }
+
+    /// One record read from a slot's buffer: every member it names (by folded leaf, or by file
+    /// id when the record carries one) is owed a check. Returns whether any member's state
+    /// changed. A record naming no member changes nothing. Under mu_.
     [[nodiscard]] bool note_sentinel_record_locked(ParentSentinel& s, std::wstring_view folded_leaf,
-                                                   std::optional<std::uint64_t> file_id) noexcept {
-        const fsn::MatchCount m =
-            s.members.for_match(folded_leaf, file_id, [](fsn::MemberKind, std::wstring_view) noexcept {});
+                                                   std::optional<std::uint64_t> file_id,
+                                                   Clock::time_point now) noexcept {
+        bool changed = false;
+        const fsn::MatchCount m = s.members.for_match(
+            folded_leaf, file_id, [&](fsn::MemberKind kind, std::wstring_view map_key) noexcept {
+                if (kind != fsn::MemberKind::Target)
+                    return;
+                if (DirWatch* w = sentinel_target_locked(s.id, map_key)) {
+                    note_sentinel_debt_locked(*w, fsn::DebtCause::Event, now);
+                    changed = true;
+                }
+            });
         if (m.total != 0)
             sentinel_records_matched_.fetch_add(1, std::memory_order_relaxed);
-        return false;
+        return changed;
+    }
+
+    /// Records may have been lost for slot `s` (an overflow, a malformed buffer, a record that
+    /// could not be attributed): every member is owed a check. Returns whether any member's
+    /// state changed. Scalar writes only. Under mu_.
+    [[nodiscard]] bool note_sentinel_overflow_locked(ParentSentinel& s, Clock::time_point now) noexcept {
+        sentinel_overflows_.fetch_add(1, std::memory_order_relaxed);
+        bool changed = false;
+        for (auto& [k, w] : dirs_)
+            if (w && w->sentinel_id == s.id) {
+                note_sentinel_debt_locked(*w, fsn::DebtCause::Overflow, now);
+                changed = true;
+            }
+        return changed;
     }
 
     /// Handle one dequeued completion of a sentinel slot, named by its tagged key. Runs before
@@ -2613,7 +2726,7 @@ private:
         }
         bool changed = false;
         if (bytes == 0) {
-            sentinel_overflows_.fetch_add(1, std::memory_order_relaxed);
+            changed = note_sentinel_overflow_locked(*s, now); // the kernel dropped records
         } else {
             const auto layout = s->extended ? fsn::NotifyLayout::Extended : fsn::NotifyLayout::Plain;
             const std::span<const std::byte> buf(s->buf.get(), (std::min)(bytes, s->buf_bytes));
@@ -2636,11 +2749,12 @@ private:
                     const std::optional<std::uint64_t> fid =
                         rec.has_file_id ? std::optional<std::uint64_t>(rec.file_id) : std::nullopt;
                     if (note_sentinel_record_locked(
-                            *s, std::wstring_view(folded.data(), static_cast<std::size_t>(m)), fid))
+                            *s, std::wstring_view(folded.data(), static_cast<std::size_t>(m)), fid,
+                            now))
                         changed = true;
                 });
             if (wr.end != fsn::WalkEnd::Clean || unattributable)
-                sentinel_overflows_.fetch_add(1, std::memory_order_relaxed); // records may be lost
+                changed = note_sentinel_overflow_locked(*s, now) || changed; // records may be lost
         }
         const bool reissued =
             !sentinel_stage_fails(FileSentinelStage::Reissue, s->dir) && issue_sentinel_read(*s);
@@ -3029,6 +3143,10 @@ private:
         w.verified_at = w.last_verify_at;  // age of a fresh establishment
         w.verify_wait_since = {};
         w.verify_starved = false;
+        w.verify_is_sentinel = false;
+        w.debt_wait_since = {};
+        w.debt_starved = false;
+        fsn::harvest_dropped(w.debt);      // the dropped check settles nothing: a commit never settles debt
         w.verified_since_commit = false;   // lost_flaps (the damping seed) is deliberately NOT reset here
         const bool was_reappearance = w.probe_is_reappearance;
         bool committed = false;
@@ -3042,8 +3160,10 @@ private:
             // never fails this commit. An Ancestor-mode commit holds no directory of its own.
             if (res.mode == WatchMode::Target)
                 attach_sentinel_locked(w, fsn::MemberKind::Target, res, work);
-            else
+            else {
                 detach_sentinel_locked(w, fsn::MemberKind::Target);
+                fsn::settle_detached(w.debt); // no directory handle of its own left to check
+            }
             committed = res.mode == WatchMode::Target
                            ? attach_dir_locked(w, res, work, report_health)
                            : attach_ancestor_locked(w, res, work, report_health);
@@ -3106,6 +3226,16 @@ private:
             w.health_desired_faulted = false;
             w.fault_reason = "recovered";
             check_health_edge_locked(w, work);
+        }
+        // The confirming check (#7877 F2). The sentinel read was issued before this directory's
+        // own read, but the detached probe opened the directory earlier still: a rename in
+        // between is on no record. So every arm inside a commit owes ONE identity check,
+        // launched after both reads are live. It is noted BEFORE the resync below is staged
+        // (which can throw): a resync this commit owes is dispatched after every earlier
+        // record either way, by this commit or by the sweep's retry, so it covers them.
+        if (res.mode == WatchMode::Target && w.sentinel_id != 0) {
+            fsn::note_establish(w.debt, Clock::now(), sentinel_floor(), w.needs_resync);
+            sentinel_debt_created_.fetch_add(1, std::memory_order_relaxed);
         }
         if (w.needs_resync)
             stage_resync_emit_locked(w, work);
@@ -3568,8 +3698,12 @@ private:
         // Fair admission of verifications: only as many launches as the lane has free slots,
         // chosen least-recently-verified first; nothing in this pass erases dirs_ entries,
         // so the pointers stay valid under mu_. Offered below, staged after the loop.
-        std::array<DirWatch*, kVerifyLaneCap> picks{};
-        std::size_t npick = 0;
+        // Two classes share the lane (#7877 F2): watches with sentinel debt due, earliest due
+        // first, and periodic candidates, least recently verified first. Each keeps its `room`
+        // best; fsn::pick_quota then splits the room so neither class starves the other.
+        std::array<DirWatch*, kVerifyLaneCap> picks{};  // periodic
+        std::array<DirWatch*, kVerifyLaneCap> spicks{}; // sentinel debt
+        std::size_t npick = 0, nspick = 0, due_periodic = 0, due_sentinel = 0;
         const std::size_t active = verify_lane_.active_workers();
         const std::size_t room = active < kVerifyLaneCap ? kVerifyLaneCap - active : 0;
         for (auto& [dirkey, slot] : dirs_) {
@@ -3681,8 +3815,43 @@ private:
                     stage_resync_emit_locked(w, work);
                     resync_retries_.fetch_add(1, std::memory_order_relaxed);
                 }
-                if (w.probe == ProbeState::Idle && !w.verify_call && verify_scheduled(w) &&
+                if (w.probe == ProbeState::Idle && !w.verify_call && verify_eligible(w) &&
+                    fsn::sentinel_due(w.debt, now)) {
+                    // Sentinel debt is due. Its own predicate: it never consults the periodic
+                    // interval, so it works with the periodic check off. A wait of three floors
+                    // unlaunched is counted and warned once per episode (observation only: a
+                    // check lane pinned by hung checks is not escalated here either).
+                    ++due_sentinel;
+                    if (w.debt_wait_since == Clock::time_point{}) {
+                        w.debt_wait_since = now;
+                    } else if (!w.debt_starved &&
+                               now - w.debt_wait_since >=
+                                   fsn::kSentinelDebtStarvedFloors * sentinel_floor()) {
+                        w.debt_starved = true;
+                        sentinel_debt_starved_.fetch_add(1, std::memory_order_relaxed);
+                        try {
+                            spdlog::warn("spark_file: '{}' is owed a directory identity check that "
+                                         "has not been launched for {} ms ({} of {} verification "
+                                         "slots busy)",
+                                         ::yuzu::log_key_token(fs::path(w.dir).string()),
+                                         std::chrono::duration_cast<std::chrono::milliseconds>(
+                                             now - w.debt_wait_since).count(),
+                                         active, kVerifyLaneCap);
+                        } catch (...) {
+                        }
+                    }
+                    const auto before = [](const DirWatch* a, const DirWatch* b) {
+                        return fsn::pick_before({true, a->debt.due_at, {}}, {true, b->debt.due_at, {}});
+                    };
+                    if (nspick < room)
+                        spicks[nspick++] = &w;
+                    else if (nspick != 0 && before(&w, spicks[nspick - 1]))
+                        spicks[nspick - 1] = &w;
+                    for (auto i = nspick; i-- > 1 && before(spicks[i], spicks[i - 1]);)
+                        std::swap(spicks[i], spicks[i - 1]);
+                } else if (w.probe == ProbeState::Idle && !w.verify_call && verify_scheduled(w) &&
                     now - w.last_verify_at >= path_verify_interval()) {
+                    ++due_periodic;
                     // Due. The wait is anchored to the first pass it was due and unlaunched
                     // (not to wall age since the last verify), so a clock jump never
                     // mass-flags. One counted warn per episode.
@@ -3714,13 +3883,20 @@ private:
                 break;
             }
         }
-        for (std::size_t i = 0; i < npick; ++i) {
+        const fsn::PickQuota quota = fsn::pick_quota(room, due_sentinel, due_periodic, sentinel_turn_);
+        sentinel_turn_ = quota.sentinel_turn;
+        for (std::size_t i = 0; i < nspick && i < quota.sentinel; ++i) {
+            DirWatch& p = *spicks[i];
+            if (verify_eligible(p) && !p.verify_call && !p.path_lost && p.probe == ProbeState::Idle)
+                stage_verify_locked(p, work, now, /*for_sentinel_debt=*/true);
+        }
+        for (std::size_t i = 0; i < npick && i < quota.periodic; ++i) {
             DirWatch& p = *picks[i];
             // Re-checked: nothing above may have changed these for a picked watch, but this
             // is the only place a verification is staged.
             if (verify_eligible(p) && !p.verify_call && !p.path_lost && p.probe == ProbeState::Idle) {
                 p.verify_wait_since = {};
-                stage_verify_locked(p, work, now);
+                stage_verify_locked(p, work, now, /*for_sentinel_debt=*/false);
             }
         }
     }
@@ -3777,6 +3953,24 @@ private:
                     wake = std::min(wake, now + cadence);
                     any = true;
                     continue;
+                }
+                if (w.verify_call) {
+                    // An outstanding check is polled on the sweep cadence WHATEVER staged it
+                    // and whatever the periodic interval is (#7877 F2): its worker posts
+                    // nothing to the IOCP, and a check staged for sentinel debt can be in
+                    // flight with the periodic check off.
+                    wake = std::min(wake, now + cadence);
+                    any = true;
+                } else if (fsn::owed(w.debt) && verify_eligible(w)) {
+                    // Sentinel debt that can launch: wake at its own due time. The same
+                    // predicate as the launch, minus the time test, so a state that cannot
+                    // launch produces no wake. Due while every lane slot is taken waits on a
+                    // slot, not on the clock (a zero timeout there would spin the sweep).
+                    auto due = w.debt.due_at;
+                    if (due <= now && verify_lane_.active_workers() >= kVerifyLaneCap)
+                        due = now + cadence;
+                    wake = std::min(wake, due);
+                    any = true;
                 }
                 if (verify_scheduled(w)) {
                     // An idle healthy watch otherwise waits INFINITE: this is the
@@ -3899,21 +4093,34 @@ private:
                     // sweep stages only into free slots (picks, sweep_probes_locked),
                     // so verify_refused staying 0 is the tripwire that admission and
                     // the lane agree.
-                    if (vw && vw->verify_gen == pl.gen)
-                        vw->last_verify_at =
-                            Clock::now() - path_verify_interval() + admission_seed();
+                    if (vw && vw->verify_gen == pl.gen) {
+                        const auto t = Clock::now();
+                        vw->last_verify_at = t - path_verify_interval() + admission_seed();
+                        // The debt is untouched: only the snapshot and the due time move.
+                        fsn::launch_not_started(vw->debt, t, admission_seed());
+                        vw->verify_is_sentinel = false;
+                    }
                     continue;
                 }
                 // The launch started a worker. Counted here, before the publish-or-stale
                 // decision below, so a launched-but-stale verification is counted too: a
                 // test of "verification off" asserts this stays 0 (it cannot rely on the
                 // verify hook alone, because the launch returns before the worker runs).
-                verify_launched_.fetch_add(1, std::memory_order_relaxed);
-                if (vw && vw->verify_gen == pl.gen && !vw->verify_call && verify_eligible(*vw) &&
-                    !vw->path_lost)
+                // A check staged for sentinel debt is counted apart, so verify_launched keeps
+                // meaning "periodic" (it stays 0 with the periodic check off).
+                const bool current = vw && vw->verify_gen == pl.gen;
+                (current && vw->verify_is_sentinel ? sentinel_verify_launched_ : verify_launched_)
+                    .fetch_add(1, std::memory_order_relaxed);
+                if (current && !vw->verify_call && verify_eligible(*vw) && !vw->path_lost) {
                     vw->verify_call = std::move(pl.call);
-                else
+                    fsn::launch_started(vw->debt, Clock::now()); // the floor anchor
+                } else {
                     work.stale_calls.push_back(std::move(*pl.call));
+                    if (current) { // launched but stale: nothing will be harvested for it
+                        fsn::launch_not_started(vw->debt, Clock::now(), admission_seed());
+                        vw->verify_is_sentinel = false;
+                    }
+                }
                 continue;
             }
             if (pl.job) {
@@ -4617,7 +4824,31 @@ private:
     void run() {
         std::unique_lock lk(mu_);
         while (!stop_.load(std::memory_order_acquire)) {
-            const DWORD timeout_ms = replay_.empty() ? wait_timeout_locked(Clock::now()) : 0;
+            // The wake is recomputed by every iteration EXCEPT one that follows a skipped
+            // parent-watch completion (#7877 F2). Such a completion changed nothing, so it must
+            // not push back what is already owed: the wait then runs to the ABSOLUTE deadline
+            // the last recomputation stored, and once that has passed the next completion is
+            // no longer skipped (see below). Otherwise completions arriving faster than one
+            // cadence would keep a finished check from ever being harvested.
+            DWORD timeout_ms = 0;
+            if (replay_.empty()) {
+                const auto wait_now = Clock::now();
+                if (sentinel_skipped_) {
+                    timeout_ms = INFINITE;
+                    if (maintenance_due_at_) {
+                        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            *maintenance_due_at_ - wait_now).count();
+                        timeout_ms = left <= 0 ? 0 : static_cast<DWORD>(left);
+                    }
+                } else {
+                    timeout_ms = wait_timeout_locked(wait_now);
+                    if (timeout_ms == INFINITE)
+                        maintenance_due_at_.reset(); // nothing is owed
+                    else
+                        maintenance_due_at_ = wait_now + std::chrono::milliseconds(timeout_ms);
+                }
+            }
+            sentinel_skipped_ = false;
             lk.unlock();
             DWORD bytes = 0;
             ULONG_PTR ckey = 0;
@@ -4651,9 +4882,16 @@ private:
                     static_cast<std::uint64_t>(ckey), gqcs_ok != FALSE, bytes);
                 if (stop_.load(std::memory_order_acquire))
                     break;
-                if (!changed)
-                    continue;
-                ov = nullptr; // serve the change as a sweep pass (the control-wake branch below)
+                if (!changed) {
+                    if (fsn::maintenance_skip_allowed(Clock::now(), maintenance_due_at_)) {
+                        sentinel_skipped_ = true; // back to the wait; the deadline stands
+                        continue;
+                    }
+                    // The owed deadline has passed while unrelated completions kept arriving:
+                    // this one runs the full pass.
+                    sentinel_maintenance_forced_.fetch_add(1, std::memory_order_relaxed);
+                }
+                ov = nullptr; // serve it as a sweep pass (the control-wake branch below)
             }
             const bool real_completion = (ov != nullptr);
             if (real_completion) {
@@ -4863,6 +5101,11 @@ private:
     /// id -> slot, covering both containers above. Non-owning; what a completion key and a
     /// member's back-reference are resolved through.
     fsn::SentinelIdTable<ParentSentinel> sentinel_by_id_;
+    bool sentinel_turn_{true}; ///< whose turn it is when one lane slot is contended (pick_quota)
+    /// The absolute wake the worker's last recomputation stored (nullopt: nothing owed), and
+    /// whether the last iteration skipped a parent-watch completion. Worker only, under mu_.
+    std::optional<Clock::time_point> maintenance_due_at_;
+    bool sentinel_skipped_{false};
 
     /// Pass-failure episode (#4658). Written only by run() (the sole worker),
     /// under mu_; read under mu_ by wait_timeout_locked() and debug_counters().
