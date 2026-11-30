@@ -694,6 +694,17 @@ inline std::uint64_t next_watch_id() noexcept {
     return counter.fetch_add(1, std::memory_order_relaxed) + 1;
 }
 
+/// ReadDirectoryChangesExW (Windows 10 1709 and later), resolved once at run time. With the
+/// extended information class each record carries the 64-bit file id of the object it names,
+/// which is what lets the parent watch match a record by IDENTITY as well as by name: a rename
+/// made through a directory's 8.3 short name is reported under that alias only (measured), and
+/// name matching alone would miss it. Without the function a slot reads plain records and
+/// matches by name only. The last argument is READ_DIRECTORY_NOTIFY_INFORMATION_CLASS;
+/// 2 = ReadDirectoryNotifyExtendedInformation (the same resolution guard_file.cpp does).
+using ReadDirChangesExFn = BOOL(WINAPI*)(HANDLE, LPVOID, DWORD, BOOL, DWORD, LPDWORD, LPOVERLAPPED,
+                                         LPOVERLAPPED_COMPLETION_ROUTINE, int);
+constexpr int kNotifyExtendedClass = 2;
+
 /// One parent-directory watch (#7877 F2): a non-recursive, directory-name-only read on the
 /// PARENT of one or more held directories (the members). One slot per distinct parent
 /// directory, shared and refcounted through `members`. Deliberately NOT a DirWatch: its buffer
@@ -1072,6 +1083,10 @@ public:
         sink_sealed_ = true;
         if (iocp_)
             return; // idempotent
+        // Resolved HERE, once, before the worker exists: never under mu_ on a caller thread
+        // at arm time. A kernel32 export, never unloaded; null on a system without it.
+        read_ex_ = reinterpret_cast<ReadDirChangesExFn>(reinterpret_cast<void*>(
+            ::GetProcAddress(::GetModuleHandleW(L"kernel32.dll"), "ReadDirectoryChangesExW")));
         emit_ = std::move(emit);
         fault_ = std::move(fault);
         iocp_.reset(::CreateIoCompletionPort(INVALID_HANDLE_VALUE, nullptr, kControlKey, 1));
@@ -2403,8 +2418,13 @@ private:
         return sentinel_fail_hook_ && sentinel_fail_hook_(stage, parent);
     }
 
-    /// Issue (or reissue) a slot's read: directory names only, not recursive. Under mu_.
-    [[nodiscard]] static bool issue_sentinel_read(ParentSentinel& s) noexcept {
+    /// Issue (or reissue) a slot's read: directory names only, not recursive, in the layout the
+    /// slot was armed with. Under mu_.
+    [[nodiscard]] bool issue_sentinel_read(ParentSentinel& s) noexcept {
+        if (s.extended && read_ex_ != nullptr)
+            return read_ex_(s.handle.get(), s.buf.get(), s.buf_bytes, FALSE,
+                            FILE_NOTIFY_CHANGE_DIR_NAME, nullptr, &s.ov, nullptr,
+                            kNotifyExtendedClass) != 0;
         return ::ReadDirectoryChangesW(s.handle.get(), s.buf.get(), s.buf_bytes, FALSE,
                                        FILE_NOTIFY_CHANGE_DIR_NAME, nullptr, &s.ov, nullptr) != 0;
     }
@@ -2699,8 +2719,15 @@ private:
                 bool queued = false;
                 if (associated) {
                     sp->handle = std::move(res.parent_handle); // noexcept
-                    queued = !sentinel_stage_fails(FileSentinelStage::Issue, sp->dir) &&
-                             issue_sentinel_read(*sp);
+                    const bool hooked = sentinel_stage_fails(FileSentinelStage::Issue, sp->dir);
+                    sp->extended = read_ex_ != nullptr; // file ids when the system has them
+                    queued = !hooked && issue_sentinel_read(*sp);
+                    if (!queued && !hooked && sp->extended) {
+                        // The extended read was refused (a filesystem that does not support
+                        // it): fall back to plain records and name-only matching.
+                        sp->extended = false;
+                        queued = issue_sentinel_read(*sp);
+                    }
                     if (!queued)
                         err = ::GetLastError();
                 }
@@ -2793,6 +2820,8 @@ private:
             });
         if (m.total != 0)
             sentinel_records_matched_.fetch_add(1, std::memory_order_relaxed);
+        if (m.id_only != 0) // reached by identity under another name (an alias report)
+            sentinel_records_matched_id_only_.fetch_add(m.id_only, std::memory_order_relaxed);
         return changed;
     }
 
@@ -5295,6 +5324,7 @@ private:
     /// id -> slot, covering both containers above. Non-owning; what a completion key and a
     /// member's back-reference are resolved through.
     fsn::SentinelIdTable<ParentSentinel> sentinel_by_id_;
+    ReadDirChangesExFn read_ex_{nullptr}; ///< resolved in start(); null: plain records only
     bool sentinel_turn_{true}; ///< whose turn it is when one lane slot is contended (pick_quota)
     /// The absolute wake the worker's last recomputation stored (nullopt: nothing owed), and
     /// whether the last iteration skipped a parent-watch completion. Worker only, under mu_.

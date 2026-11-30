@@ -19822,6 +19822,69 @@ TEST_CASE("File spark (real mechanism): a fifth re-arm waits behind four parked 
     engine.stop();
 }
 
+TEST_CASE("File spark (real mechanism): a rename made through the directory's short name is "
+          "matched by file id (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    // A watched directory with a long name, so the volume gives it a distinct 8.3 alias.
+    F2Tree tree("alias");
+    const auto watched = tree.p / "yuzu long watched directory name";
+    const auto file = watched / "file.txt";
+    std::filesystem::create_directories(watched);
+    { std::ofstream(file) << "seed"; }
+    std::wstring short_path(1024, L'\0');
+    const DWORD n = ::GetShortPathNameW(watched.c_str(), short_path.data(),
+                                        static_cast<DWORD>(short_path.size()));
+    REQUIRE(n < short_path.size());
+    short_path.resize(n);
+    const std::filesystem::path alias(short_path);
+    if (n == 0 || alias.filename() == watched.filename()) {
+        SKIP("this volume gives the directory no 8.3 short name: the alias rename cannot be made "
+             "here, and matching by file id is NOT covered by this run");
+    }
+    Collector got;
+    SparkEngine engine;
+    auto mech = make_file_mechanism(nullptr, 0ms); // nothing but the parent watch can see this
+    ISparkMechanism* raw = mech.get();
+    REQUIRE(engine.register_mechanism(SparkType::File, std::move(mech)).has_value());
+    REQUIRE(set_file_test_controls_for_test(*raw, f2_controls()));
+    auto c = engine.register_consumer("c", got.handler());
+    REQUIRE(c.has_value());
+    const auto spec = file_spec(file.string());
+    const std::string key = spark_key(spec);
+    auto sub = engine.arm(*c, spec);
+    REQUIRE(sub.has_value());
+    engine.start();
+    REQUIRE(eventually(
+        [&] {
+            const auto d = f2_counters(*raw);
+            return deaf_coverage(engine, *sub) == SparkCoverage::Notification &&
+                   d.live_sentinels == 1 && d.sentinel_verify_same >= 1;
+        },
+        kDeafBound));
+    if (f2_counters(*raw).sentinel_name_only != 0) {
+        SKIP("ReadDirectoryChangesExW is not available: the slot matches by name only, and "
+             "matching by file id is NOT covered by this run");
+    }
+    const auto d0 = f2_counters(*raw);
+    // One way, THROUGH THE ALIAS: the parent's record for the old name carries the alias only
+    // (measured on this build), so the name matches nothing. Only the file id names the member.
+    const auto away = tree.p / "away";
+    REQUIRE(::MoveFileExW(alias.c_str(), away.c_str(), 0) != 0);
+    // Mutation M29: the file-id match removed -> no member is named, no check runs, no fault.
+    const bool faulted = eventually(
+        [&] { return count_kind(got, key, SparkEventKind::Faulted) >= 1; }, kDeafBound);
+    INFO("alias used: " << alias.filename().string());
+    CHECK(faulted);
+    const auto d = f2_counters(*raw);
+    // The attribution: this is what makes the fault above evidence about the id match, and
+    // what a mutation run must have seen at 1 or more to be conclusive.
+    CHECK(d.sentinel_records_matched_id_only >= d0.sentinel_records_matched_id_only + 1);
+    CHECK(d.sentinel_verify_lost >= d0.sentinel_verify_lost + 1);
+    CHECK(d.pass_failed == 0);
+    engine.disarm(*sub);
+    engine.stop();
+}
+
 TEST_CASE("File spark (real mechanism): a failed ancestor re-arm plus a failing re-probe faults "
           "the watch inside the bound and recovers (#5719 item 5)",
           "[spark][mechanism][windows][5719]") {
