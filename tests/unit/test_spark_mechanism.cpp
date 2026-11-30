@@ -18269,12 +18269,6 @@ struct F2Gate {
         }
         cv.notify_all();
     }
-    /// Park again after a release.
-    void rearm() {
-        std::lock_guard lk(mu);
-        open = false;
-        park.store(true, std::memory_order_release);
-    }
     void wait_if_parking() {
         entered.fetch_add(1, std::memory_order_acq_rel);
         if (!park.load(std::memory_order_acquire))
@@ -19459,9 +19453,12 @@ TEST_CASE("File spark (real mechanism): unrelated churn in the parent cannot kee
                    rig.fired() >= fired0 + 1;
         },
         kDeafBound);
-    const bool noise_still_running = !stop.load(std::memory_order_acquire);
     CHECK(harvested);
-    CHECK(noise_still_running);
+    // The noise is still producing records after the harvest, so the harvest above happened
+    // under it and not after it stopped (a vacuous flag check could not tell the two apart).
+    const auto h0 = rig.d().sentinel_records;
+    std::this_thread::sleep_for(100ms);
+    CHECK(rig.d().sentinel_records >= h0 + 20);
     // sentinel_maintenance_forced counts a completion that ran the pass because the deadline
     // had passed. It is reported, not required: the truncated wait just before the deadline can
     // expire first, in which case an ordinary timeout pass harvests and the count stays 0.
@@ -19518,8 +19515,6 @@ TEST_CASE("File spark (real mechanism): a record naming a lost directory pulls i
             ctl.release_suppressed_completions = release;
             return ctl;
         };
-        F2Tree probe_tree("pull_pending_path"); // only to learn the spelling the rig will use
-        (void)probe_tree;
         F2Rig rig("pull_pending", f2_controls());
         watched_dir = rig.tree.watched.wstring();
         REQUIRE(set_file_test_controls_for_test(*rig.raw, controls(false)));
@@ -19806,7 +19801,9 @@ TEST_CASE("File spark (real mechanism): a fifth re-arm waits behind four parked 
     }
     // Discovery is not affected by the parked re-arm workers: a FRESH watch still establishes.
     // Mutation M42 (the lane half): re-arm jobs on the discovery lane -> they hold its slots.
-    CHECK(f2_counters(*raw).probe_workers_active == 0);
+    // File watch() may return success with its discovery probe still running past the caller's
+    // 50 ms budget, so the worker count is fenced, not sampled.
+    CHECK(eventually([&] { return f2_counters(*raw).probe_workers_active == 0; }, kDeafBound));
     auto fresh = engine.arm(*c, file_spec(trees[5]->file.string()));
     REQUIRE(fresh.has_value());
     CHECK(eventually(
@@ -20085,10 +20082,8 @@ TEST_CASE("File spark (real mechanism): a shelter invalidated by its sentinel is
           "[spark][mechanism][windows][5719][f2sentinel]") {
     for (const bool retire_throws : {false, true}) {
         CAPTURE(retire_throws);
-        F2Tree* tree_ptr = nullptr;
         {
             F2ShelterRig rig("shelter_teardown", f2_controls());
-            tree_ptr = &rig.tree;
             REQUIRE(rig.d().live_sentinels == 1);
             const auto teardowns = rig.d().sentinel_shelter_live_teardowns;
             if (retire_throws) {
@@ -20136,7 +20131,6 @@ TEST_CASE("File spark (real mechanism): a shelter invalidated by its sentinel is
                 CHECK_FALSE(ec);
             }
         }
-        (void)tree_ptr;
     }
 }
 
