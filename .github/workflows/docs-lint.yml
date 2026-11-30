@@ -523,8 +523,11 @@ jobs:
       # in every workflow and composite action sets `flavor: latest=false`, so
       # the explicit raw rule stays the one source of :latest (v0.16.0 run
       # 46326352497 failed on a duplicate). Runs a mutation self-test. Parses
-      # with the runner image's system PyYAML, required here so the lint
-      # cannot skip (exit 77) in this job.
+      # with the runner image's system PyYAML (python3-yaml), required here so
+      # the lint cannot skip (exit 77) in this job. The hash-pinned
+      # `pip install --user` used by other jobs in this file cannot serve this
+      # step: `python3 -I` ignores the user site. If the image ever drops
+      # python3-yaml, this step fails with "PyYAML is not installed" (exit 1).
       - name: Metadata-action latest flavor lint
         env:
           YUZU_REQUIRE_PYYAML: '1'
