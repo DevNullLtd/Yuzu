@@ -48,6 +48,19 @@
 ///     excerpt of the device text, never the whole of it. A cut answer whose head chunk is `error|` answers `device_error` even where the same device, read uncut, would end as `device_failed` on its terminal row: both are the same 502;
 ///   - otherwise nothing is decided yet.
 ///
+/// TWO commands, one request (process_tree: the tree, then network_diag/connections): `poll_live_pair`
+/// runs ONE loop under ONE deadline for both (the same 40 polls and 25 s as one command), so the held
+/// slot, the lease and the wall time are those of a single read. The FIRST command (`primary`) governs
+/// the request exactly as `poll_live_output` would decide it alone: its failure, error, timeout,
+/// incompleteness, store degrade or shutdown is the answer and the second command is dropped. The
+/// SECOND command (`secondary`) can only add to an ok primary and is never a request failure: it is
+/// read from the first iteration, so a quick command is usually decided before a slow primary is; once
+/// the primary is ok it is decided in that same iteration or, failing that, read for a grace
+/// (`LivePairLimits::secondary_grace`, never past the deadline) and then reported as it stands: a
+/// `timeout` (no row), `incomplete` (output, no terminal row) or `store_degraded`. An answer of the
+/// secondary over ITS byte cap is `output_too_large` (never cut and joined). `shutting_down` while the
+/// secondary is open is the secondary's outcome too (the tree is whole).
+///
 /// How a poll ends without an answer: nothing at all by the deadline is `timeout`; output but no
 /// terminal row by the deadline is `incomplete` (the partial output is discarded, never returned);
 /// every read degraded is `store_degraded`; the stop predicate firing is `shutting_down`.
@@ -61,6 +74,7 @@
 /// content of a successful answer.
 
 #include "live_outcome.hpp"
+#include "live_result_json.hpp" // LiveConnectionsRead: connections_read_from_poll
 #include "mcp_retry.hpp" // kLiveReadIncompleteRetryMs, pinned to LivePollLimits::deadline below
 #include "response_store.hpp"
 
@@ -153,6 +167,18 @@ static_assert(std::chrono::milliseconds{yuzu::server::mcp::kLiveReadIncompleteRe
                   LivePollLimits{}.deadline,
               "the incomplete retry hint must equal the poll's wall deadline");
 
+/// The budget of a two-command poll. `primary` is the whole loop's budget (polls, interval, wall
+/// deadline) and the first command's byte cap and over-cap policy; the second command shares the
+/// loop and takes only the byte cap below, always refused over it.
+struct LivePairLimits {
+    LivePollLimits primary;
+    std::size_t secondary_max_output_bytes = 1u * 1024u * 1024u;
+    /// How long after an ok primary the loop keeps reading an undecided secondary, never past the
+    /// wall deadline. 3 s: the connections read is fast on every OS that serves it, but the macOS
+    /// socket walk (libproc) can lag the tree; a longer wait would hold the slot for a join.
+    std::chrono::milliseconds secondary_grace{3000};
+};
+
 /// How a poll ended. `outcome` is one of: kOk, kDeviceFailed, kDeviceError, kOutputTooLarge,
 /// kTimeout, kIncomplete, kStoreDegraded, kShuttingDown.
 struct LivePollOutcome {
@@ -203,6 +229,38 @@ using LiveClockFn = std::function<std::chrono::steady_clock::time_point()>;
                                                const LiveSleepFn& sleep_fn = {},
                                                const LiveStopFn& should_stop = {},
                                                const LiveClockFn& now_fn = {});
+
+/// How a pair ended. `primary` is the request's outcome. `secondary` is present only when the primary
+/// is kOk: kOk, kDeviceFailed, kDeviceError, kOutputTooLarge, kTimeout, kIncomplete, kStoreDegraded or
+/// kShuttingDown, none of which fails the request.
+struct LivePairOutcome {
+    LivePollOutcome primary;
+    std::optional<LivePollOutcome> secondary;
+};
+
+/// The pair loop over two injected reads (the store overload below is the production wiring). The
+/// stop, sleep and clock seams are those of `poll_live_output`.
+[[nodiscard]] LivePairOutcome poll_live_pair(const LiveRowsFn& read_primary,
+                                             const LiveRowsFn& read_secondary,
+                                             std::string_view agent_id, const LivePairLimits& limits,
+                                             const LiveSleepFn& sleep_fn = {},
+                                             const LiveStopFn& should_stop = {},
+                                             const LiveClockFn& now_fn = {});
+
+/// Production wiring: both commands' rows for `agent_id` from `store`, each scoped in SQL, under the
+/// same fixed-plugin tier filter as `poll_live_output`.
+[[nodiscard]] LivePairOutcome poll_live_pair(const ResponseStore& store, const std::string& command_id,
+                                             const std::string& secondary_command_id,
+                                             std::string_view agent_id,
+                                             const ForensicsPluginSet* forensics_plugins,
+                                             const LivePairLimits& limits,
+                                             const LiveSleepFn& sleep_fn = {},
+                                             const LiveStopFn& should_stop = {},
+                                             const LiveClockFn& now_fn = {});
+
+/// A secondary poll outcome as the render input: kOk joins its output and grade; any other outcome is
+/// an omission whose reason is the outcome's token.
+[[nodiscard]] LiveConnectionsRead connections_read_from_poll(const LivePollOutcome& polled);
 
 /// Production wiring: reads `command_id`'s rows for `agent_id` from `store`, scoped in SQL, under
 /// `ResponseTierFilter::for_fixed_plugin_poll(forensics_plugins)`.

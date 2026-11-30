@@ -17,12 +17,12 @@
 /// (scripts/ci/check-seam-closure.py), so a store include here fails CI.
 ///
 /// ONE table, two views. All 22 kinds the dashboard offers are rows of the table; the
-/// REST route and the MCP tool accept only the rows flagged `rest_v1` (twenty-one today; only
-/// process_tree is still dashboard-only). resolve_dashboard_kind()
-/// and resolve_rest_kind() are the only two ways to look a kind up, so widening the REST
-/// surface never needs a second table. Serving a kind takes flipping `rest_v1` on its row
-/// and, for a kind with a bespoke parser, teaching live_result_json (live_result_json.cpp)
-/// to render it: a generic kind (non-empty `columns`) is rendered from its row alone.
+/// REST route and the MCP tool accept only the rows flagged `rest_v1` (all 22 today).
+/// resolve_dashboard_kind() and resolve_rest_kind() are the only two ways to look a kind up, so
+/// widening the REST surface never needs a second table. Serving a kind takes flipping `rest_v1`
+/// on its row and, for a kind with a bespoke parser, teaching live_result_json
+/// (live_result_json.cpp) to render it: a generic kind (non-empty `columns`) is rendered from its
+/// row alone.
 
 #include <cstddef>
 #include <cstdint>
@@ -128,10 +128,11 @@ struct LiveKind {
     std::string action;
     std::string label;
     std::string audit_action;
-    /// Optional SECONDARY dispatch joined at render (the dashboard process_tree card
-    /// dispatches network_diag/connections alongside processes/list_tree and joins by
-    /// PID). Empty for kinds with no join. The REST route ignores these: it does not
-    /// serve the multi-card kinds.
+    /// Optional SECONDARY dispatch joined at render (process_tree dispatches
+    /// network_diag/connections alongside processes/list_tree and joins by PID). Empty for kinds
+    /// with no join. The dashboard dispatches both unconditionally. REST and MCP dispatch the second
+    /// only where `plan_process_tree_connections` says the join key is a pid, and a secondary that
+    /// fails, is denied or is late never fails the request (the connections are omitted).
     std::string plugin2;
     std::string action2;
     /// Generic pipe-row rendering (the ten physical-kit panels, plus every other flat-table kind
@@ -309,12 +310,43 @@ Uptime parse_uptime(const std::string& output, std::vector<std::string>* skipped
                     std::size_t* skipped_dropped = nullptr);
 
 /// processes/list_tree: `proc|pid|ppid|name|sha256|path`. A pid above UINT32_MAX drops the
-/// row; a ppid above it (or unparseable) becomes 0 (root).
-std::vector<LiveProcNode> parse_process_tree(const std::string& output);
+/// row (it is a skipped line); a ppid above it (or unparseable) becomes 0 (root). At most
+/// kMaxLiveRows rows are kept: a further data row stops the parse and sets `*rows_capped` (when
+/// non-null), so a caller can tell a cut tree from a whole one. `skipped` and `skipped_dropped` are
+/// as for parse_processes: every non-empty line that produced no row (a foreign prefix, a short or
+/// unparseable row) is appended to `skipped` (at most kMaxLiveRows kept) and the rest are counted.
+std::vector<LiveProcNode> parse_process_tree(const std::string& output,
+                                             std::vector<std::string>* skipped = nullptr,
+                                             std::size_t* skipped_dropped = nullptr,
+                                             bool* rows_capped = nullptr);
 
 /// network_diag/connections for the process_tree join: `conn|tcp|lip|lport|rip|rport|pid`
-/// (Windows emits the pid). A pid above UINT32_MAX drops the row.
-std::vector<LiveConn> parse_process_conns(const std::string& output);
+/// (Windows and macOS emit the pid; Linux emits the socket inode in that field, so it is never
+/// joined: `plan_process_tree_connections`). A pid above UINT32_MAX drops the row. The three
+/// out-parameters are as for parse_process_tree.
+std::vector<LiveConn> parse_process_conns(const std::string& output,
+                                          std::vector<std::string>* skipped = nullptr,
+                                          std::size_t* skipped_dropped = nullptr,
+                                          bool* rows_capped = nullptr);
+
+/// The two closed reasons a kind's SECOND command is not dispatched (the rest of the vocabulary of
+/// `connections_omitted_reason` is the LiveOutcome tokens, live_outcome.hpp `to_token`).
+inline constexpr std::string_view kConnectionsNoPidAttribution = "no_pid_attribution";
+inline constexpr std::string_view kConnectionsOsUnknown = "os_unknown";
+
+/// Whether process_tree dispatches its second command (network_diag/connections) for a device whose
+/// registered OS is `agent_os`, and why not. Windows and macOS: yes. Linux: no (`no_pid_attribution`:
+/// the agent writes the socket inode where the join needs a pid). Anything else, empty and `?`
+/// included: no (`os_unknown`; the tree is still served, never refused for want of the OS).
+struct LiveConnectionsPlan {
+    bool dispatch{false};
+    std::string_view skip_reason; ///< empty iff `dispatch`
+};
+[[nodiscard]] LiveConnectionsPlan plan_process_tree_connections(std::string_view agent_os);
+
+/// The most connections one tree node carries in the JSON answer (the rest are counted in the node's
+/// `connections_total`). One value for REST and MCP, so the two surfaces cannot drift.
+inline constexpr std::size_t kLiveTreeMaxConnsPerNode = 16;
 
 struct LiveServices {
     std::vector<LiveService> rows;

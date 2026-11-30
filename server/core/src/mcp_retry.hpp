@@ -154,7 +154,7 @@ enum class LiveKindClass : unsigned char { kQuick, kSlow };
 /// (live_model.hpp `LiveKind::slow`): the table is the ONE place that names the slow kinds, and
 /// every retry hint below follows it. Thirteen kinds are marked: `processes` and `process_tree` (budget
 /// `kActionBudget`, pinned to `kLiveReadProcessesTimeoutRetryMs` by
-/// tests/test_live_retry_budget_lexical.py; `process_tree` is the one kind not served yet), the eight hardware and
+/// tests/test_live_retry_budget_lexical.py; `process_tree` is a two-command read, and a late second command is an omission, not a retry), the eight hardware and
 /// disk kinds hw_disks, hw_memory, hw_processors, hw_drivers, battery, thermal, smart and volumes
 /// (a conservative price, see above), and `dns_cache`, `wifi` and `services` (tool ladders above the poll
 /// or no deadline at all; the same conservative price). A token that is not a table row is QUICK.

@@ -119,6 +119,9 @@ namespace detail {
 // `kLiveReadSurfaceCap`), so a test exercises it by passing a budget of its own.
 std::atomic<int>& live_poll_max_polls();   // default 40
 std::atomic<int>& live_poll_interval_ms(); // default 500
+// How long after an ok first command a two-command kind (process_tree) keeps reading its second
+// command (live_read_poll.hpp `LivePairLimits::secondary_grace`), in ms. Default 3000.
+std::atomic<int>& live_pair_grace_ms();
 // DELETE /api/v1/quarantine/{agent_id}: how many times (one per live_poll_interval_ms) the handler
 // reads the device's reply to its firewall.release before answering 202. Same seam, same reason.
 std::atomic<int>& release_confirm_max_polls(); // default 10

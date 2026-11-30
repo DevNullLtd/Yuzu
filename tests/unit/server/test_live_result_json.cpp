@@ -11,9 +11,11 @@
 #include <nlohmann/json.hpp>
 
 #include <array>
+#include <optional>
 #include <set>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace live = yuzu::server::live;
 using json = nlohmann::json;
@@ -139,33 +141,33 @@ TEST_CASE("live_result_json: row cap cuts the rows and sets truncated", "[live][
 
 TEST_CASE("live_result_json: a kind with no renderer is refused, never rendered as processes",
           "[live][json]") {
-    // process_tree is a real dashboard kind with no renderer in this unit; services has one only
-    // for a device OS it has a shape for (see the services cases below).
-    CHECK_FALSE(live::live_result_json("process_tree", "proc|1|a|b|c|d\n"));
+    // services has a renderer only for a device OS it has a shape for (see the services cases
+    // below); process_tree renders with or without the connections context.
+    CHECK(live::live_result_json("process_tree", "proc|1|0|a|b|c\n"));
     CHECK_FALSE(live::live_result_json("services", ""));
     CHECK_FALSE(live::live_result_json("", ""));
     CHECK_FALSE(live::live_result_json("UPTIME", ""));
     CHECK_FALSE(live::live_result_json("nope", "proc|1|a\n"));
 }
 
-TEST_CASE("live_result_json: every rest_v1 kind renders, and the kinds with no renderer are exactly the one dashboard-only kind",
+TEST_CASE("live_result_json: every dashboard kind renders, and a kind that needs the device OS renders only with one",
           "[live][json]") {
     // If a kind is flagged rest_v1 in live_model without teaching the builder, this fails. A kind
     // with per-OS shapes (services) renders for a device OS, which the caller supplies.
     for (const auto& kind : live::dashboard_kind_tokens()) {
         CAPTURE(kind);
         if (live::resolve_rest_kind(kind))
-            CHECK(live::live_result_json(kind, "", 0, live::LiveResultStatus::kUndeclared, "linux"));
+            CHECK(live::live_result_json(kind, "", 0, live::LiveResultStatus::kUndeclared, {"linux"}));
     }
-    // The renderers: uptime, processes, disk, capture_sources, services (given an OS) and every
-    // generic (`columns`) kind. Exactly this dashboard-only kind has none yet (the typed dashboard
+    // The renderers: uptime, processes, process_tree, disk, capture_sources, services (given an OS)
+    // and every generic (`columns`) kind: every one of the 22 kinds has one (the typed dashboard
     // cards of users, netconfig, arp, dns_cache, listening and connections are unchanged: they declare
     // columns for the JSON side).
     std::set<std::string> none;
     for (const auto& kind : live::dashboard_kind_tokens())
-        if (!live::live_result_json(kind, "", 0, live::LiveResultStatus::kUndeclared, "linux"))
+        if (!live::live_result_json(kind, "", 0, live::LiveResultStatus::kUndeclared, {"linux"}))
             none.insert(kind);
-    CHECK(none == std::set<std::string>{"process_tree"});
+    CHECK(none.empty());
     // Without an OS the services kind has no renderer, and no other kind needs one.
     std::set<std::string> needs_os;
     for (const auto& kind : live::dashboard_kind_tokens())
@@ -714,7 +716,7 @@ TEST_CASE("live_result_json: every served kind carries result_status right after
             line = "disk|/|10|5|50\n";
         else
             line = lk->row_prefix + "|x\n";
-        const auto def = live::live_result_json(token, line, 0, live::LiveResultStatus::kUndeclared, "linux");
+        const auto def = live::live_result_json(token, line, 0, live::LiveResultStatus::kUndeclared, {"linux"});
         REQUIRE(def);
         const auto j = json::parse(def->body);
         REQUIRE(j.contains("result_status"));
@@ -722,7 +724,7 @@ TEST_CASE("live_result_json: every served kind carries result_status right after
         // Position: kind first, result_status second (the body is ordered).
         CHECK(def->body.find(R"({"kind":")" + token + R"(","result_status":")") == 0);
         for (const auto status : live::kAllLiveResultStatuses) {
-            const auto r = live::live_result_json(token, line, 0, status, "linux");
+            const auto r = live::live_result_json(token, line, 0, status, {"linux"});
             REQUIRE(r);
             CHECK(json::parse(r->body)["result_status"] == std::string(live::to_token(status)));
         }
@@ -764,7 +766,7 @@ TEST_CASE("LiveResultStatus: the wire values map to the closed vocabulary and th
 namespace {
 json render_services(const char* os, const std::string& out, std::size_t max_rows = 0,
                      bool* truncated = nullptr, bool* empty = nullptr, std::size_t* count = nullptr) {
-    const auto r = live::live_result_json("services", out, max_rows, live::LiveResultStatus::kOk, os);
+    const auto r = live::live_result_json("services", out, max_rows, live::LiveResultStatus::kOk, {os});
     REQUIRE(r);
     if (truncated)
         *truncated = r->truncated;
@@ -781,7 +783,7 @@ TEST_CASE("live_result_json: services echoes the OS and renders that OS's column
     SECTION("windows") {
         const auto r = live::live_result_json(
             "services", "svc|wuauserv|Windows Update|running|automatic\nsvc|Fabrikam|Fab|rikam | Sync|stopped|manual\n",
-            0, live::LiveResultStatus::kOk, "windows");
+            0, live::LiveResultStatus::kOk, {"windows"});
         REQUIRE(r);
         CHECK(r->body ==
               R"({"kind":"services","result_status":"ok","os":"windows","columns":["name","display_name","status","startup"],)"
@@ -794,7 +796,7 @@ TEST_CASE("live_result_json: services echoes the OS and renders that OS's column
     SECTION("linux") {
         const auto r = live::live_result_json(
             "services", "svc|sshd.service|running|OpenSSH server daemon\nsvc|odd.service|exited|a | b | c\n",
-            0, live::LiveResultStatus::kUndeclared, "linux");
+            0, live::LiveResultStatus::kUndeclared, {"linux"});
         REQUIRE(r);
         CHECK(r->body ==
               R"({"kind":"services","result_status":"undeclared","os":"linux","columns":["name","status","description"],)"
@@ -805,7 +807,7 @@ TEST_CASE("live_result_json: services echoes the OS and renders that OS's column
         const auto r = live::live_result_json(
             "services",
             "svc|com.apple.Finder|421|0|automatic\nsvc|com.apple.mdworker|-|-9|disabled\nsvc|com.old|12|0\n",
-            0, live::LiveResultStatus::kOk, "darwin");
+            0, live::LiveResultStatus::kOk, {"darwin"});
         REQUIRE(r);
         CHECK(r->body ==
               R"({"kind":"services","result_status":"ok","os":"darwin","columns":["label","pid","last_exit_status","startup"],)"
@@ -825,10 +827,10 @@ TEST_CASE("live_result_json: services never guesses a shape; an OS outside the a
     const std::string out = "svc|a|b|c|d\n";
     for (const char* os : {"", "?", "macos", "Darwin", "WINDOWS", "freebsd", " linux"}) {
         CAPTURE(os);
-        CHECK_FALSE(live::live_result_json("services", out, 0, live::LiveResultStatus::kOk, os));
+        CHECK_FALSE(live::live_result_json("services", out, 0, live::LiveResultStatus::kOk, {os}));
     }
     // A kind that has no per-OS shapes ignores the OS entirely and never echoes it.
-    const auto r = live::live_result_json("users", "user|a|b|c|d\n", 0, live::LiveResultStatus::kOk, "linux");
+    const auto r = live::live_result_json("users", "user|a|b|c|d\n", 0, live::LiveResultStatus::kOk, {"linux"});
     REQUIRE(r);
     CHECK_FALSE(json::parse(r->body).contains("os"));
 }
@@ -923,4 +925,249 @@ TEST_CASE("live_result_json: capture_sources with no source is empty, odd lines 
     const auto bad = live::live_result_json("capture_sources", "config|a\xff_enabled|\xfe\nconfig|dns_enabled|true\n");
     REQUIRE(bad);
     CHECK_NOTHROW(json::parse(bad->body));
+}
+
+// ── C2: process_tree (the tree, with the connections joined by pid when they were read) ───────────
+
+namespace {
+using LCR = live::LiveConnectionsRead;
+
+// One tree render: the tree's output, the connections as `conns` (read) or omitted with `why`.
+std::optional<live::LiveResultJson> render_tree(const std::string& out, std::optional<LCR> conns,
+                                                std::size_t max_rows = 0) {
+    return live::live_result_json("process_tree", out, max_rows, live::LiveResultStatus::kOk,
+                                  live::LiveRenderContext{.agent_os = "windows",
+                                                          .connections = std::move(conns)});
+}
+LCR conns_read(const std::string& out, live::LiveResultStatus st = live::LiveResultStatus::kOk) {
+    return LCR{.omitted_reason = {}, .output = out, .result_status = st};
+}
+LCR conns_omitted(const std::string& why) { return LCR{.omitted_reason = why}; }
+std::vector<std::pair<int, int>> pid_depth(const json& d) {
+    std::vector<std::pair<int, int>> v;
+    for (const auto& p : d["processes"])
+        v.emplace_back(p["pid"].get<int>(), p["depth"].get<int>());
+    return v;
+}
+} // namespace
+
+TEST_CASE("live_result_json: process_tree is a flat depth-first list with ppid and depth, wire key order pinned",
+          "[live][json][tree]") {
+    // Wire order is not the tree order: a child is listed before its parent, siblings out of pid order.
+    const auto r = render_tree(
+        "proc|30|10|c|hc|/c\nproc|10|1|b|hb|/b\nproc|1|0|init|hi|/i\nproc|20|10|d|hd|/d\nproc|50|1|e|he|/e\n",
+        conns_read(""));
+    REQUIRE(r);
+    const auto d = json::parse(r->body);
+    CHECK(pid_depth(d) == std::vector<std::pair<int, int>>{{1, 0}, {10, 1}, {20, 2}, {30, 2}, {50, 1}});
+    CHECK(d["processes"][1]["ppid"] == 1);
+    CHECK(d["processes"][2]["ppid"] == 10);
+    CHECK(r->count == 5);
+    CHECK_FALSE(r->truncated);
+    CHECK_FALSE(r->empty);
+    CHECK(d["kind"] == "process_tree");
+    CHECK(d["result_status"] == "ok");
+    CHECK(d["count"] == 5);
+    // The key order is part of the wire shape.
+    CHECK(r->body.rfind(R"({"kind":"process_tree","result_status":"ok","processes":[{"pid":1,"ppid":0,"depth":0,"name":"init","sha256":"hi","path":"/i"},)", 0) == 0);
+    const auto tail = r->body.substr(r->body.find("],\"connections_omitted\""));
+    CHECK(tail == R"(],"connections_omitted":false,"connections_result_status":"ok","connections_unattributed":0,"notes":[],"count":5})");
+}
+
+TEST_CASE("live_result_json: process_tree roots, orphans, cycles and duplicate pids each appear exactly once",
+          "[live][json][tree]") {
+    SECTION("ppid 0, self-parent and an absent parent are roots; a node with an absent parent is not lost") {
+        const auto r = render_tree("proc|5|5|self|\nproc|7|999|orphan|\nproc|2|0|zero|\nproc|6|2|kid|\n",
+                                   conns_read(""));
+        REQUIRE(r);
+        CHECK(pid_depth(json::parse(r->body)) ==
+              std::vector<std::pair<int, int>>{{2, 0}, {6, 1}, {5, 0}, {7, 0}});
+    }
+    SECTION("an ancestry cycle terminates, and every member is shown as a root of its own walk") {
+        const auto r = render_tree("proc|1|0|init|\nproc|10|11|a|\nproc|11|10|b|\nproc|12|11|c|\n", conns_read(""));
+        REQUIRE(r);
+        const auto got = pid_depth(json::parse(r->body));
+        // init, then the first unreached pid (10) as a root; 11 is its child via the cycle, 12 under 11.
+        CHECK(got == std::vector<std::pair<int, int>>{{1, 0}, {10, 0}, {11, 1}, {12, 2}});
+        CHECK(r->count == 4);
+    }
+    SECTION("a duplicate pid is listed twice, its children once") {
+        const auto r = render_tree("proc|1|0|init|\nproc|4|1|a|\nproc|4|1|a2|\nproc|9|4|kid|\n", conns_read(""));
+        REQUIRE(r);
+        const auto d = json::parse(r->body);
+        CHECK(d["processes"].size() == 4);
+        std::size_t kids = 0;
+        for (const auto& p : d["processes"])
+            kids += p["pid"] == 9 ? 1 : 0;
+        CHECK(kids == 1);
+    }
+    SECTION("a 20000-deep chain does not recurse (iterative walk)") {
+        std::string chain;
+        for (int i = 1; i <= 20000; ++i)
+            chain += "proc|" + std::to_string(i) + "|" + std::to_string(i - 1) + "|n|\n";
+        const auto r = render_tree(chain, conns_read(""));
+        REQUIRE(r);
+        CHECK(r->count == 20000);
+        CHECK_FALSE(r->truncated);
+        const auto d = json::parse(r->body);
+        CHECK(d["processes"][19999]["depth"] == 19999);
+    }
+}
+
+TEST_CASE("live_result_json: process_tree joins connections by pid, with a per-node cap that is not a cut",
+          "[live][json][tree]") {
+    const auto r = render_tree(
+        "proc|1|0|init|\nproc|10|1|svc|h|/s\nproc|20|1|idle|\n",
+        conns_read("conn|tcp|10.0.0.1|5000|1.2.3.4|443|10\nconn|tcp|10.0.0.1|5001|5.6.7.8|80|10\n"
+                   "conn|tcp|10.0.0.1|5002|9.9.9.9|22|777\nconn|tcp|bad\nnoise\n",
+                   live::LiveResultStatus::kConstrained));
+    REQUIRE(r);
+    const auto d = json::parse(r->body);
+    CHECK(d["connections_omitted"] == false);
+    CHECK_FALSE(d.contains("connections_omitted_reason"));
+    CHECK(d["connections_result_status"] == "constrained"); // the connections' own grade
+    CHECK(d["result_status"] == "ok");                       // the tree's
+    CHECK(d["connections_unattributed"] == 1);               // pid 777 is no listed process
+    const auto& svc = d["processes"][1];
+    REQUIRE(svc["pid"] == 10);
+    REQUIRE(svc["connections"].size() == 2);
+    CHECK(svc["connections"][0] == json({{"local_port", 5000}, {"remote_addr", "1.2.3.4"}, {"remote_port", 443}}));
+    CHECK(svc["connections_total"] == 2);
+    // A node with no connection has neither key (absent means none when connections_omitted is false).
+    CHECK_FALSE(d["processes"][0].contains("connections"));
+    CHECK_FALSE(d["processes"][2].contains("connections_total"));
+    // The two lines that made no connection row are one counted note, not 2 note lines of device text.
+    CHECK(d["notes"] == json::array({"connections: 2 output lines were not connection rows"}));
+
+    SECTION("a node over kLiveTreeMaxConnsPerNode shows the cap and the true total, and is not truncated") {
+        std::string many;
+        for (int i = 0; i < 40; ++i)
+            many += "conn|tcp|10.0.0.1|" + std::to_string(6000 + i) + "|1.1.1.1|443|10\n";
+        const auto cut = render_tree("proc|10|0|svc|\n", conns_read(many));
+        REQUIRE(cut);
+        const auto cd = json::parse(cut->body);
+        CHECK(cd["processes"][0]["connections"].size() == live::kLiveTreeMaxConnsPerNode);
+        CHECK(cd["processes"][0]["connections_total"] == 40);
+        CHECK_FALSE(cut->truncated); // a connection cut never refuses the REST answer
+        CHECK_FALSE(cd["notes"].empty());
+        CHECK(cd["notes"][0].get<std::string>().rfind("connections: 24 not shown", 0) == 0);
+    }
+    SECTION("the attached connections are bounded by the node cap, so the body is bounded at the maxima") {
+        // 40 processes, each with 16 connections = 640; a cap of 30 rows allows at most 30 attached.
+        std::string tree, many;
+        for (int p = 1; p <= 40; ++p) {
+            tree += "proc|" + std::to_string(p) + "|0|n|\n";
+            for (int i = 0; i < 16; ++i)
+                many += "conn|tcp|1.1.1.1|1|2.2.2.2|2|" + std::to_string(p) + "\n";
+        }
+        const auto cut = render_tree(tree, conns_read(many), 30);
+        REQUIRE(cut);
+        const auto cd = json::parse(cut->body);
+        std::size_t attached = 0;
+        for (const auto& p : cd["processes"])
+            attached += p.contains("connections") ? p["connections"].size() : 0;
+        CHECK(attached <= 30);
+        CHECK(cut->truncated); // 40 nodes cut to 30
+        CHECK(cd["processes"].size() == 30);
+    }
+}
+
+TEST_CASE("live_result_json: process_tree omits the connections with a closed reason, never joins them",
+          "[live][json][tree]") {
+    const std::string tree = "proc|1|0|init|\nproc|10|1|svc|\n";
+    // A pid equal to a Linux socket inode must not attach: the omitted reason wins over any output.
+    const std::string would_join = "conn|tcp|10.0.0.1|5000|1.2.3.4|443|10\n";
+    for (const char* why : {"no_pid_attribution", "os_unknown", "dispatch_denied", "plugin_not_found",
+                            "kill_switched_os", "quarantined", "timeout", "incomplete", "device_failed",
+                            "device_error", "output_too_large", "store_degraded", "shutting_down"}) {
+        CAPTURE(why);
+        const auto r = render_tree(tree, LCR{.omitted_reason = why, .output = would_join});
+        REQUIRE(r);
+        const auto d = json::parse(r->body);
+        CHECK(d["connections_omitted"] == true);
+        CHECK(d["connections_omitted_reason"] == why);
+        CHECK_FALSE(d.contains("connections_result_status"));
+        CHECK_FALSE(d.contains("connections_unattributed"));
+        CHECK_FALSE(d["processes"][1].contains("connections"));
+        CHECK(r->connections_omitted);
+        CHECK(r->connections_omitted_reason == why);
+        CHECK(r->count == 2); // the tree is whole
+        CHECK_FALSE(r->truncated);
+        CHECK_FALSE(r->empty);
+    }
+    // A context with no connections at all reads as not read, never as "there are none".
+    const auto absent = render_tree(tree, std::nullopt);
+    REQUIRE(absent);
+    CHECK(json::parse(absent->body)["connections_omitted_reason"] == "unavailable");
+    // The other kinds carry no omission fields.
+    const auto up = live::live_result_json("uptime", "uptime_seconds|1\n");
+    REQUIRE(up);
+    CHECK_FALSE(up->connections_omitted);
+    CHECK(up->connections_omitted_reason.empty());
+}
+
+TEST_CASE("live_result_json: process_tree cuts are signalled, a connections cut is an omission",
+          "[live][json][tree]") {
+    SECTION("a further node past the parser bound is truncated") {
+        std::string in;
+        for (std::size_t i = 0; i < live::kMaxLiveRows + 1; ++i)
+            in += "proc|" + std::to_string(i + 1) + "|0|n|\n";
+        const auto r = render_tree(in, conns_read(""));
+        REQUIRE(r);
+        CHECK(r->truncated);
+        CHECK(r->count == live::kMaxLiveRows);
+        const auto exact = render_tree(in.substr(0, in.rfind("proc|")), conns_read(""));
+        REQUIRE(exact);
+        CHECK_FALSE(exact->truncated);
+    }
+    SECTION("more non-data lines than the parser keeps is truncated, and notes_omitted counts them") {
+        std::string in = "proc|1|0|a|\n";
+        for (std::size_t i = 0; i < live::kMaxLiveRows + 4; ++i)
+            in += "noise " + std::to_string(i) + "\n";
+        const auto r = render_tree(in, conns_read(""));
+        REQUIRE(r);
+        CHECK(r->truncated);
+        const auto d = json::parse(r->body);
+        CHECK(d["notes"].size() == live::kLiveMaxNotes);
+        CHECK(d["notes_omitted"] == live::kMaxLiveRows + 4 - live::kLiveMaxNotes);
+    }
+    SECTION("max_rows keeps a depth-first prefix, so every kept node's parent is kept") {
+        const auto r = render_tree("proc|1|0|a|\nproc|2|1|b|\nproc|3|2|c|\nproc|4|1|d|\nproc|5|0|e|\n",
+                                   conns_read(""), 3);
+        REQUIRE(r);
+        CHECK(r->truncated);
+        CHECK(r->count == 3);
+        CHECK(pid_depth(json::parse(r->body)) == std::vector<std::pair<int, int>>{{1, 0}, {2, 1}, {3, 2}});
+        const auto whole = render_tree("proc|1|0|a|\nproc|2|1|b|\nproc|3|2|c|\n", conns_read(""), 3);
+        REQUIRE(whole);
+        CHECK_FALSE(whole->truncated);
+    }
+    SECTION("a connections list past its own parser bound is an omission (output_too_large), the tree stays whole") {
+        std::string many;
+        for (std::size_t i = 0; i < live::kMaxLiveRows + 1; ++i)
+            many += "conn|tcp|1.1.1.1|1|2.2.2.2|2|10\n";
+        const auto r = render_tree("proc|10|0|n|\n", conns_read(many));
+        REQUIRE(r);
+        CHECK_FALSE(r->truncated);
+        CHECK(r->connections_omitted);
+        CHECK(r->connections_omitted_reason == "output_too_large");
+        CHECK_FALSE(json::parse(r->body)["processes"][0].contains("connections"));
+    }
+}
+
+TEST_CASE("live_result_json: process_tree with no process row is empty, and text from the device stays valid JSON",
+          "[live][json][tree]") {
+    const auto none = render_tree("", conns_read(""));
+    REQUIRE(none);
+    CHECK(none->empty);
+    CHECK(none->count == 0);
+    const auto only_notes = render_tree("error|no access\n", conns_read(""));
+    REQUIRE(only_notes);
+    CHECK(only_notes->empty);
+    CHECK(json::parse(only_notes->body)["notes"] == json::array({"error|no access"}));
+    // Invalid UTF-8 in a name, a path and a remote address is replaced, never a broken body.
+    const auto bad = render_tree("proc|10|0|n\xff|h|/p\xfe\n", conns_read("conn|tcp|1|2|3\xff|4|10\n"));
+    REQUIRE(bad);
+    CHECK_NOTHROW(json::parse(bad->body));
+    CHECK_FALSE(bad->empty);
 }

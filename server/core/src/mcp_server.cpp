@@ -2814,7 +2814,7 @@ static const ToolDef kTools[] = {
     // LIVE read. Legacy dispatch branch (the registry lane does not dispatch). The row classifies
     // with the route's FIRST gate (GuaranteedState:Read); the handler enforces both scoped pairs.
     {"get_device_live",
-     "Read ONE device's live state from the agent right now; kind picks one of 21 reads (see its "
+     "Read ONE device's live state from the agent right now; kind picks one of 22 reads (see its "
      "schema: each kind has its own grant, data class and retry class). agent_id comes from "
      "list_agents; for many devices use execute_instruction, not a loop of this "
      "tool. THIS IS NOT A PASSIVE READ. Every call DISPATCHES a command to the device ('processes' "
@@ -2861,19 +2861,27 @@ static const ToolDef kTools[] = {
      "later or elsewhere. Mirrors POST /api/v1/dex/devices/{id}/live.",
      R"j({"type":"object","properties":{)j"
      R"j("agent_id":{"type":"string","minLength":1,"maxLength":256,"description":"Exact agent/device id (never __all__)"},)j"
-     R"j("kind":{"type":"string","enum":["uptime","processes","services","users","netconfig","arp","dns_cache","listening","connections","capture_sources","disk","hw_disks","hw_memory","hw_processors","hw_drivers","battery","thermal","smart","volumes","adapters","wifi"],"description":"Each kind is one read-only plugin action, audited as device.live.<kind>, with its own global grant. Inventory:Read: uptime (uptime display text and seconds); processes (running processes with pid, name, path and SHA-256, hashing executables on the device; personal data, as paths can contain user names; a row can carry an empty sha256 and path (protected, kernel, network, device or non-fixed images) or a hash_unavailable:<cause> marker; an unprivileged Linux agent cannot read other users' images, and Linux kernel threads have no executable link even for a privileged agent); disk (total and free bytes of the root volume); hw_disks, hw_memory, hw_processors, hw_drivers, battery, thermal, smart, volumes (hardware and power rows). Infrastructure:Read: adapters (name, MAC, speed, status); services (the device's services; the answer carries os and its columns differ per OS: windows name, display_name, status, startup; linux name, status, description; darwin label, pid, last_exit_status, startup, where last_exit_status is launchctl's last exit code and pid - means not running, so no running or stopped state is derived; the device OS is read first and an unreadable one answers unavailable, nothing sent); capture_sources (Echo capture sources: sources[] of name, enabled true, false or errored, and rows, the row count of the source's finest storage tier); netconfig (adapter, address, prefix length, gateway); arp (neighbour IPs and MACs; personal data); listening (open TCP ports; the last column is the owning PID on Windows and macOS but the socket inode on Linux); connections (established TCP flows with remote endpoints, same last column; personal data); dns_cache (resolved names; personal data; macOS and a current Linux return no names: read notes, and on Linux result_status unavailable); wifi (connected SSID and BSSID; personal data). UserManagement:Read: users (logged-in accounts with remote host or domain; personal data). Slow kinds (retry_after_ms 120000, others 3000 or 25000): processes, services, dns_cache, hw_disks, hw_memory, hw_processors, hw_drivers, battery, thermal, smart, volumes and wifi. No data row is count 0 for users, netconfig, arp, dns_cache, listening, connections, hw_drivers, battery, thermal, smart, volumes and wifi (device_error for every other kind). No line at all is also count 0 for users, netconfig, arp, listening and connections (a read that failed silently reads the same: read result_status and notes), and device_error for the rest."})j"
+     R"j("kind":{"type":"string","enum":["uptime","processes","process_tree","services","users","netconfig","arp","dns_cache","listening","connections","capture_sources","disk","hw_disks","hw_memory","hw_processors","hw_drivers","battery","thermal","smart","volumes","adapters","wifi"],"description":"Each kind is one read-only plugin action, audited as device.live.<kind>, with its own global grant. Inventory:Read: uptime (uptime display text and seconds); processes (running processes with pid, name, path and SHA-256, hashing executables on the device; personal data, as paths can contain user names; a row can carry an empty sha256 and path (protected, kernel, network, device or non-fixed images) or a hash_unavailable:<cause> marker; an unprivileged Linux agent cannot read other users' images, and Linux kernel threads have no executable link even for a privileged agent); process_tree (the same processes as a flat depth-first list with ppid and depth, hashing executables on the device; personal data. A SECOND command, network_diag/connections, needs Infrastructure:Read and joins each process's established TCP connections by pid on Windows and macOS only. On Linux (the agent reports a socket inode, not a pid), for an unreadable device OS, without that grant, or when the second command fails or is late, the tree is still returned with connections_omitted true and a connections_omitted_reason: not an error, and retrying the whole tree to get connections re-hashes every image); disk (total and free bytes of the root volume); hw_disks, hw_memory, hw_processors, hw_drivers, battery, thermal, smart, volumes (hardware and power rows). Infrastructure:Read: adapters (name, MAC, speed, status); services (the device's services; the answer carries os and its columns differ per OS: windows name, display_name, status, startup; linux name, status, description; darwin label, pid, last_exit_status, startup, where last_exit_status is launchctl's last exit code and pid - means not running, so no running or stopped state is derived; the device OS is read first and an unreadable one answers unavailable, nothing sent); capture_sources (Echo capture sources: sources[] of name, enabled true, false or errored, and rows, the row count of the source's finest storage tier); netconfig (adapter, address, prefix length, gateway); arp (neighbour IPs and MACs; personal data); listening (open TCP ports; the last column is the owning PID on Windows and macOS but the socket inode on Linux); connections (established TCP flows with remote endpoints, same last column; personal data); dns_cache (resolved names; personal data; macOS and a current Linux return no names: read notes, and on Linux result_status unavailable); wifi (connected SSID and BSSID; personal data). UserManagement:Read: users (logged-in accounts with remote host or domain; personal data). Slow kinds (retry_after_ms 120000, others 3000 or 25000): processes, process_tree, services, dns_cache, hw_disks, hw_memory, hw_processors, hw_drivers, battery, thermal, smart, volumes and wifi. No data row is count 0 for users, netconfig, arp, dns_cache, listening, connections, hw_drivers, battery, thermal, smart, volumes and wifi (device_error for every other kind). No line at all is also count 0 for users, netconfig, arp, listening and connections (a read that failed silently reads the same: read result_status and notes), and device_error for the rest."})j"
      R"j(},"required":["agent_id","kind"],"additionalProperties":false})j",
      R"j({"type":"object","properties":{"agent_id":{"type":"string"},)j"
-     R"j("kind":{"type":"string","enum":["uptime","processes","services","users","netconfig","arp","dns_cache","listening","connections","capture_sources","disk","hw_disks","hw_memory","hw_processors","hw_drivers","battery","thermal","smart","volumes","adapters","wifi"]},)j"
+     R"j("kind":{"type":"string","enum":["uptime","processes","process_tree","services","users","netconfig","arp","dns_cache","listening","connections","capture_sources","disk","hw_disks","hw_memory","hw_processors","hw_drivers","battery","thermal","smart","volumes","adapters","wifi"]},)j"
      R"j("result_status":{"type":"string","enum":["undeclared","ok","constrained","unavailable","permission_denied"],"description":"The plugin's own typed status for its answer, the worst over the rows read, least to most severe in enum order. Not an outcome: constrained, unavailable or permission_denied with empty rows means the read failed or covered part, not an empty device."},)j"
      R"j("os":{"type":"string","enum":["windows","linux","darwin"],"description":"Only for kind=services: the device OS the columns follow."},)j"
      R"j("uptime_display":{"type":"string"},"uptime_seconds":{"type":"integer"},)j"
      R"j("sources":{"type":"array","maxItems":64,"items":{"type":"object","properties":{)j"
      R"j("name":{"type":"string"},"enabled":{"type":"string","enum":["true","false","errored"]},"rows":{"type":["integer","null"]}},)j"
      R"j("required":["name","enabled","rows"]}},)j"
-     R"j("processes":{"type":"array","maxItems":1000,"items":{"type":"object","properties":{)j"
-     R"j("pid":{"type":"integer"},"name":{"type":"string"},"sha256":{"type":"string"},"path":{"type":"string"}},)j"
+     R"j("processes":{"type":"array","maxItems":2000,"items":{"type":"object","properties":{)j"
+     R"j("pid":{"type":"integer"},"name":{"type":"string"},"sha256":{"type":"string"},"path":{"type":"string"},)j"
+     R"j("ppid":{"type":"integer","description":"Only kind=process_tree."},"depth":{"type":"integer","description":"Only kind=process_tree: 0 for a root."},)j"
+     R"j("connections":{"type":"array","maxItems":16,"description":"Only kind=process_tree, only a node that has connections; at most 16, connections_total has the true count.","items":{"type":"object","properties":{)j"
+     R"j("local_port":{"type":"integer"},"remote_addr":{"type":"string"},"remote_port":{"type":"integer"}},)j"
+     R"j("required":["local_port","remote_addr","remote_port"]}},"connections_total":{"type":"integer"}},)j"
      R"j("required":["pid","name","sha256","path"]}},)j"
+     R"j("connections_omitted":{"type":"boolean","description":"Only kind=process_tree: true when the connections were not joined. The tree is then still whole."},)j"
+     R"j("connections_omitted_reason":{"type":"string","description":"Only when connections_omitted: no_pid_attribution (Linux), os_unknown, or an outcome token such as dispatch_denied, plugin_not_found, timeout, incomplete, device_failed, device_error, output_too_large."},)j"
+     R"j("connections_result_status":{"type":"string","enum":["undeclared","ok","constrained","unavailable","permission_denied"],"description":"Only kind=process_tree with connections read: the connections command's own result_status."},)j"
+     R"j("connections_unattributed":{"type":"integer","description":"Only kind=process_tree with connections read: connections whose pid is no listed process."},)j"
      R"j("filesystems":{"type":"array","maxItems":16,"items":{"type":"object","properties":{)j"
      R"j("path":{"type":"string"},"total_bytes":{"type":"integer"},"free_bytes":{"type":"integer"},"percent_used":{"type":"integer"}},)j"
      R"j("required":["path","total_bytes","free_bytes","percent_used"]}},)j"
@@ -2883,7 +2891,9 @@ static const ToolDef kTools[] = {
      R"j("notes":{"type":"array","maxItems":16,"items":{"type":"string","maxLength":256}},"notes_omitted":{"type":"integer"},)j"
      R"j("count":{"type":"integer"},"truncated":{"type":"boolean"},)j"
      R"j("audit_persisted":{"type":"boolean"}},"required":["agent_id","kind","result_status","count","truncated"],)j"
-     R"j("allOf":[{"if":{"properties":{"kind":{"enum":["users","hw_disks","hw_memory","hw_processors","thermal","volumes","adapters"]}},"required":["kind"]},)j"
+     R"j("allOf":[{"if":{"properties":{"kind":{"const":"processes"}},"required":["kind"]},)j"
+     R"j("then":{"properties":{"processes":{"maxItems":1000}}}},)j"
+     R"j({"if":{"properties":{"kind":{"enum":["users","hw_disks","hw_memory","hw_processors","thermal","volumes","adapters"]}},"required":["kind"]},)j"
      R"j("then":{"properties":{"rows":{"maxItems":256},"raw_rows":{"maxItems":256}}}},)j"
      R"j({"if":{"properties":{"kind":{"const":"wifi"}},"required":["kind"]},)j"
      R"j("then":{"properties":{"rows":{"maxItems":16},"raw_rows":{"maxItems":16}}}},)j"
@@ -7165,7 +7175,7 @@ static const std::unordered_map<std::string, ToolAnnotation> kToolAnnotation = {
     // and NOT idempotent (each call is another device command and another stored result).
     // openWorldHint stays false like execute_instruction: the target is a managed device, not an
     // administrator-registered outside host.
-    {"get_device_live", {ToolEffect::Additive, false, "Probe one device's live state (uptime, processes, disk, hardware, network, users)"}},
+    {"get_device_live", {ToolEffect::Additive, false, "Probe one device's live state (uptime, processes and process tree, services, disk, hardware, network, users)"}},
     {"get_dex_app", {ToolEffect::ReadOnly, true, "Get DEX app blast radius"}},
     {"list_dex_apps", {ToolEffect::ReadOnly, true, "List DEX app stability"}},
     {"get_dex_catalogue", {ToolEffect::ReadOnly, true, "Get DEX signal catalogue"}},
@@ -22629,7 +22639,7 @@ McpServer::HandlerFn McpServer::build_handler(
             }
 
             // ── get_device_live (#2146, api-parity PR B): the MCP twin of POST
-            // /api/v1/dex/devices/{id}/live, one device's LIVE read of any of the twenty-one served kinds of the kind table. ──────────
+            // /api/v1/dex/devices/{id}/live, one device's LIVE read of any of the 22 kinds of the kind table. ──────────
             //
             // Registry row: the Read pair GuaranteedState:Read (the route's first gate), so the
             // generic C8 gate classifies it; THIS branch enforces. It decides both scoped pairs
@@ -22782,7 +22792,7 @@ McpServer::HandlerFn McpServer::build_handler(
                     return;
                 }
                 // The kind is resolved through the REST kind table, so the two surfaces serve the
-                // same kinds and the one dashboard-only kind (process_tree) is not reachable here.
+                // same kinds (all 22 of the table).
                 const auto lk = live::resolve_rest_kind(kind);
                 if (!lk) {
                     outcome = live::LiveOutcome::kBadKind;
@@ -22874,7 +22884,14 @@ McpServer::HandlerFn McpServer::build_handler(
                 // Audit-on-open, FAIL CLOSED: the call is usage-class behavioural data, so a
                 // `requested` row that is known to have been lost sends nothing. An unwired
                 // audit sink (audit off) is not a persistence failure and proceeds.
-                if (!domain_row("requested", "MCP live " + lk->plugin + "/" + lk->action)) {
+                // A two-command kind (process_tree) names BOTH pairs, always: the row records what the
+                // call was entitled to attempt (the device OS that decides whether the second is sent
+                // is read only after the re-decision below).
+                if (!domain_row("requested",
+                                "MCP live " + lk->plugin + "/" + lk->action +
+                                    (lk->plugin2.empty()
+                                         ? std::string{}
+                                         : " + " + lk->plugin2 + "/" + lk->action2))) {
                     outcome = live::LiveOutcome::kAuditFailed;
                     const bool audit_ok = mcp_audit(
                         "failure", "audit_failed agent=" + audit_caller_id(agent_id) + " cid=" + cid);
@@ -22973,6 +22990,8 @@ McpServer::HandlerFn McpServer::build_handler(
                     // value outside the agent's vocabulary are the same refusal: the shape is never
                     // guessed.
                     std::string device_os;
+                    live::LiveConnectionsPlan conn_plan; // process_tree only: is the second command sent
+                    std::string conn_omitted; // why the connections are not joined, when they are not
                     if (!lk->os_shapes.empty()) {
                         if (device_api) {
                             const auto found = device_api->lookup_device(agent_id);
@@ -22993,6 +23012,18 @@ McpServer::HandlerFn McpServer::build_handler(
                                 "application/json");
                             return;
                         }
+                    } else if (!lk->plugin2.empty()) {
+                        // process_tree: the OS decides only whether the SECOND command is sent (a pid
+                        // join is sound on Windows and macOS alone), so an unreadable OS is not a
+                        // refusal: the tree is served without connections (reason os_unknown).
+                        if (device_api) {
+                            const auto found = device_api->lookup_device(agent_id);
+                            if (found && *found)
+                                device_os = (*found)->row.os;
+                        }
+                        conn_plan = live::plan_process_tree_connections(device_os);
+                        if (!conn_plan.dispatch)
+                            conn_omitted = std::string(conn_plan.skip_reason);
                     }
                     const auto dispatched =
                         dispatch_fn(lk->plugin, lk->action, std::vector<std::string>{agent_id},
@@ -23075,14 +23106,65 @@ McpServer::HandlerFn McpServer::build_handler(
                     const live::LiveStopFn should_stop = [stream_budget] {
                         return stream_budget != nullptr && stream_budget->closing();
                     };
-                    const auto polled = live::poll_live_output(*response_store, dispatched.command_id,
-                                                               agent_id, forensics_plugins_, limits,
-                                                               {}, should_stop);
+                    // The second command of a two-command kind, sent only once the first is, with
+                    // the SAME `caller` (no second DispatchCaller is built): identical principal,
+                    // admin bit, approval provenance and visible set. Its chokepoint grant
+                    // (Infrastructure:Read for network_diag/connections) is decided there and
+                    // nowhere else; a refusal, a zero-reach cause or a throw only omits the
+                    // connections, never fails the call. The reason is a LiveOutcome token.
+                    std::string command_id2;
+                    if (conn_plan.dispatch && !lk->plugin2.empty()) {
+                        try {
+                            const auto second =
+                                dispatch_fn(lk->plugin2, lk->action2, std::vector<std::string>{agent_id},
+                                            std::string{}, {}, std::string{}, caller);
+                            if (second.denied) {
+                                conn_omitted =
+                                    std::string(live::to_token(live::LiveOutcome::kDispatchDenied));
+                            } else if (second.sent == 0) {
+                                conn_omitted = std::string(live::to_token(live::live_outcome_for(
+                                    classify_zero_reach(second,
+                                                        yuzu::protective::is_protective_action(
+                                                            lk->plugin2, lk->action2)))));
+                            } else {
+                                command_id2 = second.command_id;
+                            }
+                        } catch (...) {
+                            conn_omitted = std::string(live::to_token(live::LiveOutcome::kInternal));
+                        }
+                    }
+                    live::LivePollOutcome polled;
+                    std::optional<live::LivePollOutcome> polled2;
+                    if (!command_id2.empty()) {
+                        live::LivePairLimits pair_limits;
+                        pair_limits.primary = limits;
+                        pair_limits.secondary_grace = std::chrono::milliseconds(
+                            yuzu::server::detail::live_pair_grace_ms().load(std::memory_order_relaxed));
+                        auto pair = live::poll_live_pair(*response_store, dispatched.command_id,
+                                                         command_id2, agent_id, forensics_plugins_,
+                                                         pair_limits, {}, should_stop);
+                        polled = std::move(pair.primary);
+                        polled2 = std::move(pair.secondary);
+                    } else {
+                        polled = live::poll_live_output(*response_store, dispatched.command_id,
+                                                        agent_id, forensics_plugins_, limits, {},
+                                                        should_stop);
+                    }
                     outcome = polled.outcome;
                     switch (polled.outcome) {
                     case live::LiveOutcome::kOk: {
+                        live::LiveRenderContext render_ctx{.agent_os = device_os,
+                                                           .connections = std::nullopt};
+                        if (!lk->plugin2.empty()) {
+                            if (!conn_omitted.empty()) {
+                                render_ctx.connections =
+                                    live::LiveConnectionsRead{.omitted_reason = conn_omitted};
+                            } else if (polled2) {
+                                render_ctx.connections = live::connections_read_from_poll(*polled2);
+                            } // else absent: the renderer reads it as `unavailable`
+                        }
                         const auto rendered = live::live_result_json(kind, polled.output, lk->mcp_max_rows,
-                                                                     polled.result_status, device_os);
+                                                                     polled.result_status, render_ctx);
                         if (!rendered) { // retry-hint-exempt: unreachable, the kind was resolved to a rest_v1 kind above
                             outcome = live::LiveOutcome::kInternal;
                             const bool row_ok = domain_row("failure", "reason=render_failed");
@@ -23111,9 +23193,19 @@ McpServer::HandlerFn McpServer::build_handler(
                         const bool truncated = rendered->truncated || polled.truncated;
                         // Set-and-proceed: the data was already served to the audited request, so a
                         // lost success row flags the body instead of withholding it.
-                        const bool audit_ok = mcp_audit(
+                        bool audit_ok = mcp_audit(
                             "success", "agent=" + audit_caller_id(agent_id) + " kind=" + kind +
-                                           " cid=" + cid + (truncated ? " truncated=true" : ""));
+                                           " cid=" + cid + (truncated ? " truncated=true" : "") +
+                                           (rendered->connections_omitted ? " connections_omitted=true"
+                                                                          : ""));
+                        if (rendered->connections_omitted) {
+                            // The tree is served and the call is an `ok`; the missing half is
+                            // recorded as a `partial` row of the kind's own verb. Set-and-proceed, as
+                            // the success row: a lost row flags the answer, it does not withhold it.
+                            if (!domain_row("partial", "connections_omitted reason=" +
+                                                           rendered->connections_omitted_reason))
+                                audit_ok = false;
+                        }
                         using ojson = nlohmann::ordered_json;
                         auto parsed = ojson::parse(rendered->body, nullptr, false);
                         ojson out = ojson::object();

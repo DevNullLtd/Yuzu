@@ -13506,6 +13506,15 @@ struct LiveDispatchProbe {
     yuzu::server::DispatchCaller caller;
     yuzu::server::ConfinedDispatchOutcome result{.sent = 1, .command_id = "live-cmd-1"};
     std::function<void()> on_dispatch; // sampled or thrown from inside the dispatch
+    /// A two-command kind (process_tree): every dispatch in order, with the caller it carried, a
+    /// per-plugin answer that replaces `result` for that plugin, and plugins whose dispatch throws.
+    struct Call {
+        std::string plugin, action;
+        yuzu::server::DispatchCaller caller;
+    };
+    std::vector<Call> all_calls;
+    std::map<std::string, yuzu::server::ConfinedDispatchOutcome> by_plugin;
+    std::set<std::string> throw_plugins;
 
     yuzu::server::mcp::McpServer::DispatchFn fn() {
         return [this](const std::string& p, const std::string& a, const std::vector<std::string>& ids,
@@ -13521,8 +13530,13 @@ struct LiveDispatchProbe {
             params = prm;
             execution_id = exec_id;
             caller = c;
+            all_calls.push_back({p, a, c});
             if (on_dispatch)
                 on_dispatch();
+            if (throw_plugins.contains(p))
+                throw std::runtime_error("dispatch threw");
+            if (const auto it = by_plugin.find(p); it != by_plugin.end())
+                return it->second;
             return result;
         };
     }
@@ -14296,9 +14310,9 @@ TEST_CASE("MCP get_device_live: the served description states the lease limits t
           std::string::npos);
     CHECK(description.find("a retry returns the same") != std::string::npos);
     // The third grant, which is not a scoped gate: the pair's own global grant, decided by the dispatch
-    // chokepoint. It is per kind (Inventory:Read for eleven kinds, Infrastructure:Read for nine,
+    // chokepoint. It is per kind (Inventory:Read for twelve kinds, Infrastructure:Read for nine,
     // UserManagement:Read for users; test_engine_aware_visibility.cpp runs the real chokepoint over
-    // all twenty-one). The description names the three securables and points at the kind schema, which
+    // all twenty-two). The description names the three securables and points at the kind schema, which
     // carries the per-kind assignment. It no longer says the two scoped gates are the whole requirement.
     CHECK(description.find("and the kind's own global grant (Inventory:Read, Infrastructure:Read or "
                            "UserManagement:Read; see the kind schema), decided by the dispatch "
@@ -14306,8 +14320,8 @@ TEST_CASE("MCP get_device_live: the served description states the lease limits t
     CHECK(description.find("and a global Inventory:Read, decided by the dispatch chokepoint") ==
           std::string::npos); // the C1 wording, wrong for ten kinds
     CHECK(description.find("Needs BOTH") == std::string::npos);
-    // One dashboard kind (process_tree) is still not served, but the description no longer counts it:
-    // the count sat in the 4096-byte budget and the enum is the authority.
+    // All 22 kinds are served; the description counts them only through "kind picks one of N reads"
+    // (asserted below), and says nothing of a kind that is not served.
     CHECK(description.find("dashboard kinds are not served") == std::string::npos);
     // The typed result status is described, with its closed vocabulary in severity order.
     CHECK(description.find("'result_status' grades the plugin's answer (undeclared, ok, constrained, "
@@ -14415,6 +14429,17 @@ TEST_CASE("MCP get_device_live: the served description states the lease limits t
                                     "linux name, status, description; darwin label, pid, "
                                     "last_exit_status, startup") != std::string::npos);
         CHECK(kind_description.find("so no running or stopped state is derived") != std::string::npos);
+        // process_tree: the flat list, the second command and its grant, the OS rule, and that an
+        // omission is not an error (so a caller does not retry the whole hashing tree for it).
+        CHECK(kind_description.find("process_tree (the same processes as a flat depth-first list with "
+                                    "ppid and depth") != std::string::npos);
+        CHECK(kind_description.find("A SECOND command, network_diag/connections, needs "
+                                    "Infrastructure:Read and joins each process's established TCP "
+                                    "connections by pid on Windows and macOS only") != std::string::npos);
+        CHECK(kind_description.find("the tree is still returned with connections_omitted true and a "
+                                    "connections_omitted_reason: not an error") != std::string::npos);
+        CHECK(kind_description.find("retrying the whole tree to get connections re-hashes every image") !=
+              std::string::npos);
         CHECK(kind_description.find("an unreadable one answers unavailable, nothing sent") !=
               std::string::npos);
         CHECK(kind_description.find("capture_sources (Echo capture sources: sources[] of name, enabled "
@@ -14457,8 +14482,8 @@ TEST_CASE("MCP get_device_live: the served description states the lease limits t
     // PX-1: the per-OS claim is exact. No OS hashes every row, so the description must not say so.
 }
 
-TEST_CASE("MCP get_device_live: a kind that is not served (process_tree, an unknown name, "
-          "another case) is -32602, counted bad_kind, with no row and no dispatch",
+TEST_CASE("MCP get_device_live: a kind that is not served (an unknown name, another case) is -32602, "
+          "counted bad_kind, with no row and no dispatch",
           "[mcp][integration][live][2146]") {
     yuzu::MetricsRegistry metrics;
     LiveDispatchProbe probe;
@@ -14467,7 +14492,7 @@ TEST_CASE("MCP get_device_live: a kind that is not served (process_tree, an unkn
     ts.scoped_perm_fn_for_test = [](const httplib::Request&, httplib::Response&, const std::string&,
                                     const std::string&, const std::string&) { return true; };
     ts.start_with_dispatch(probe.fn(), "operator");
-    for (const char* kind : {"process_tree", "bogus", "Uptime", "uptime ", ""}) {
+    for (const char* kind : {"Process_Tree", "bogus", "Uptime", "uptime ", ""}) {
         INFO(kind);
         auto res = ts.call(live_req(live_args("WS-1", kind)));
         const auto err = live_error(res);
@@ -14479,10 +14504,10 @@ TEST_CASE("MCP get_device_live: a kind that is not served (process_tree, an unkn
     }
     CHECK(probe.calls == 0);
     CHECK(ts.audit_log.empty());
-    // A text that is one of the 22 kind names but not served yet is counted under its own name
-    // (never under the raw text); any other text is `unknown`.
-    CHECK(mcp_live_count(metrics, "process_tree", "bad_kind") == 1.0);
-    CHECK(mcp_live_count(metrics, "unknown", "bad_kind") == 4.0);
+    // Every one of the 22 kind names is served now, so every refused text is `unknown` (never the
+    // raw text), and process_tree is never counted bad_kind.
+    CHECK(mcp_live_count(metrics, "process_tree", "bad_kind") == 0.0);
+    CHECK(mcp_live_count(metrics, "unknown", "bad_kind") == 5.0);
 }
 
 TEST_CASE("MCP get_device_live: the served schemas pin the kind enum to the REST subset and bound the input",
@@ -14515,22 +14540,50 @@ TEST_CASE("MCP get_device_live: the served schemas pin the kind enum to the REST
     for (const auto& k : (*tool)["outputSchema"]["properties"]["kind"]["enum"])
         out_enum.push_back(k.get<std::string>());
     CHECK(out_enum == yuzu::server::live::rest_kind_tokens());
-    CHECK(served.size() == 21);
+    CHECK(served.size() == 22);
     for (const auto& k : served)
         CHECK(yuzu::server::live::resolve_rest_kind(k).has_value());
-    for (const char* k : {"process_tree", "disks"})
-        CHECK_FALSE(yuzu::server::live::resolve_rest_kind(k).has_value());
-    for (const char* k : {"services", "capture_sources"})
+    CHECK_FALSE(yuzu::server::live::resolve_rest_kind("disks").has_value());
+    for (const char* k : {"services", "capture_sources", "process_tree"})
         CHECK(yuzu::server::live::resolve_rest_kind(k).has_value());
     CHECK(in["required"] == nlohmann::json::array({"agent_id", "kind"}));
     // Typed output, bounded.
     const auto& out = (*tool)["outputSchema"];
-    CHECK(out["properties"]["processes"]["maxItems"] == 1000);
+    // `processes` is shared by two kinds: the base bound is the larger (process_tree, 2000) and an
+    // allOf branch lowers it to the table value for kind=processes (1000).
+    CHECK(out["properties"]["processes"]["maxItems"] == 2000);
     CHECK(out["properties"]["truncated"]["type"] == "boolean");
     // Every served kind's row cap in the schema is the kind table's `mcp_max_rows`: the typed
     // arrays carry their own maxItems, and the generic kinds get `rows` / `raw_rows` maxItems from
     // the default or from the allOf entry that names the kind.
-    CHECK(out["properties"]["processes"]["maxItems"] == yuzu::server::live::resolve_rest_kind("processes")->mcp_max_rows);
+    CHECK(out["properties"]["processes"]["maxItems"] == yuzu::server::live::resolve_rest_kind("process_tree")->mcp_max_rows);
+    {
+        std::size_t processes_cap = out["properties"]["processes"]["maxItems"].get<std::size_t>();
+        for (const auto& clause : out["allOf"]) {
+            const auto& ks = clause["if"]["properties"]["kind"];
+            if (ks.contains("const") && ks["const"] == "processes")
+                processes_cap = clause["then"]["properties"]["processes"]["maxItems"].get<std::size_t>();
+        }
+        CHECK(processes_cap == yuzu::server::live::resolve_rest_kind("processes")->mcp_max_rows);
+    }
+    // process_tree: bespoke fields, each node's connections bounded by the table's per-node cap, the
+    // omission fields typed, and the grading enum the same closed vocabulary as result_status.
+    {
+        const auto& item = out["properties"]["processes"]["items"];
+        CHECK(item["required"] == nlohmann::json::array({"pid", "name", "sha256", "path"}));
+        CHECK(item["properties"]["ppid"]["type"] == "integer");
+        CHECK(item["properties"]["depth"]["type"] == "integer");
+        CHECK(item["properties"]["connections"]["maxItems"].get<std::size_t>() ==
+              yuzu::server::live::kLiveTreeMaxConnsPerNode);
+        CHECK(item["properties"]["connections"]["items"]["required"] ==
+              nlohmann::json::array({"local_port", "remote_addr", "remote_port"}));
+        CHECK(item["properties"]["connections_total"]["type"] == "integer");
+        CHECK(out["properties"]["connections_omitted"]["type"] == "boolean");
+        CHECK(out["properties"]["connections_omitted_reason"]["type"] == "string");
+        CHECK(out["properties"]["connections_unattributed"]["type"] == "integer");
+        CHECK(out["properties"]["connections_result_status"]["enum"] ==
+              out["properties"]["result_status"]["enum"]);
+    }
     CHECK(out["properties"]["filesystems"]["maxItems"] == yuzu::server::live::resolve_rest_kind("disk")->mcp_max_rows);
     CHECK(out["properties"]["notes"]["maxItems"] == yuzu::server::live::kLiveMaxNotes);
     CHECK(out["properties"]["notes"]["items"]["maxLength"] == yuzu::server::live::kLiveNoteMaxBytes);
@@ -65361,5 +65414,341 @@ TEST_CASE("MCP get_device_live capture_sources: dispatches echo/status and repor
         const auto err = live_error(f.call("WS-1", "capture_sources"));
         CHECK(err["data"]["reason"] == "device_error");
         CHECK(mcp_live_count(f.metrics, "capture_sources", "device_error") == 1.0);
+    }
+}
+
+// ── process_tree: the tree plus a SECOND command (network_diag/connections) joined by pid ─────────
+//
+// The same shape as the REST route: one request, one lease, the SAME caller on both dispatches, the
+// connections sent on Windows and macOS only, and any secondary failure omits them with a reason
+// and a `partial` row without failing the call.
+
+namespace {
+const char* const kMcpTreeRows =
+    "proc|1|0|init|h1|/sbin/init\n"
+    "proc|420|1|svc|h2|/usr/bin/svc\n"
+    "proc|900|420|child|h3|/usr/bin/child\n";
+const char* const kMcpConnRows =
+    "conn|tcp|10.0.0.5|51000|93.184.216.34|443|420\n"
+    "conn|tcp|10.0.0.5|51001|93.184.216.35|80|420\n"
+    "conn|tcp|10.0.0.5|51002|1.1.1.1|53|4242\n";
+
+// A fixture with the three devices of the OS rule and a distinct command id per plugin.
+struct TreeMcp {
+    LiveMcpFixture f;
+    explicit TreeMcp(const std::string& dsn) : f{dsn} {
+        f.ts.extra_agents_for_test.push_back(live_agent("WS-win", "windows"));
+        f.ts.extra_agents_for_test.push_back(live_agent("WS-mac", "darwin"));
+        f.probe.by_plugin["processes"] = {.sent = 1, .command_id = "live-cmd-tree"};
+        f.probe.by_plugin["network_diag"] = {.sent = 1, .command_id = "live-cmd-conn"};
+    }
+    void answer(const std::string& agent, const char* tree = kMcpTreeRows, const char* conns = kMcpConnRows) {
+        f.put_row("live-cmd-tree", agent, 1, tree);
+        if (conns != nullptr)
+            f.put_row("live-cmd-conn", agent, 1, conns);
+    }
+};
+} // namespace
+
+TEST_CASE("MCP get_device_live process_tree: Windows and macOS dispatch both commands as one request with the identical caller and join by pid",
+          "[pg][mcp][integration][live][tree][2146]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    for (const char* agent : {"WS-win", "WS-mac"}) {
+        DYNAMIC_SECTION(agent) {
+            TreeMcp t{db.dsn()};
+            t.answer(agent);
+            std::vector<std::size_t> leases;
+            t.f.probe.on_dispatch = [&] {
+                leases.push_back(t.f.budget.active_for(yuzu::server::detail::SseSurface::kLiveRead, "test-user"));
+            };
+            t.f.start();
+            const auto res = t.f.call(agent, "process_tree");
+            const auto p = live_payload(res);
+            REQUIRE(t.f.probe.all_calls.size() == 2);
+            CHECK(t.f.probe.all_calls[0].plugin == "processes");
+            CHECK(t.f.probe.all_calls[0].action == "list_tree");
+            CHECK(t.f.probe.all_calls[1].plugin == "network_diag");
+            CHECK(t.f.probe.all_calls[1].action == "connections");
+            const auto& a = t.f.probe.all_calls[0].caller;
+            const auto& b = t.f.probe.all_calls[1].caller;
+            CHECK(a.principal == "test-user");
+            CHECK(b.principal == a.principal);
+            CHECK(b.principal_is_admin == a.principal_is_admin);
+            CHECK(b.approval_provenance == a.approval_provenance);
+            CHECK(b.approval_provenance == yuzu::server::ApprovalProvenance::None); // the stamped Ticket is stripped
+            CHECK(b.exec_visible == a.exec_visible);
+            CHECK(leases == std::vector<std::size_t>{1, 1}); // one lease for the whole call
+            CHECK(t.f.budget.active() == 0);
+            CHECK(p["kind"] == "process_tree");
+            CHECK(p["count"] == 3);
+            CHECK(p["truncated"] == false);
+            CHECK(p["connections_omitted"] == false);
+            CHECK(p["connections_unattributed"] == 1);
+            CHECK(p["processes"][1]["connections"].size() == 2);
+            CHECK(p["processes"][1]["connections_total"] == 2);
+            CHECK(p["processes"][2]["depth"] == 2);
+            CHECK(t.f.ts.device_api_for_test_->lookup_calls == 1);
+            // One `requested` row naming both pairs, then the generic success row: nothing omitted.
+            REQUIRE(t.f.ts.audit_log.size() == 2);
+            CHECK(t.f.ts.audit_log[0] == "device.live.process_tree|requested");
+            CHECK(t.f.ts.audit_details[0].find("MCP live processes/list_tree + network_diag/connections cid=") == 0);
+            CHECK(t.f.ts.audit_log[1] == "mcp.get_device_live|success");
+            CHECK(t.f.ts.audit_details[1].find("connections_omitted") == std::string::npos);
+            CHECK(mcp_live_count(t.f.metrics, "process_tree", "ok") == 1.0);
+        }
+    }
+}
+
+TEST_CASE("MCP get_device_live process_tree: Linux and an unreadable OS serve the tree without connections and say why",
+          "[pg][mcp][integration][live][tree][2146]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    struct Case {
+        const char* name;
+        const char* agent;
+        const char* reason;
+    };
+    // WS-1 is the linux device; an agent id the registry does not hold has no OS to read.
+    const Case cases[] = {{"linux", "WS-1", "no_pid_attribution"}, {"not in the registry", "WS-ghost", "os_unknown"}};
+    for (const auto& c : cases) {
+        DYNAMIC_SECTION(c.name) {
+            TreeMcp t{db.dsn()};
+            t.answer(c.agent); // a connections answer exists: it must never be read
+            t.f.start();
+            const auto p = live_payload(t.f.call(c.agent, "process_tree"));
+            CHECK(t.f.probe.all_calls.size() == 1);
+            CHECK(p["count"] == 3);
+            CHECK(p["connections_omitted"] == true);
+            CHECK(p["connections_omitted_reason"] == c.reason);
+            for (const auto& proc : p["processes"])
+                CHECK_FALSE(proc.contains("connections"));
+            REQUIRE(t.f.ts.audit_log.size() == 3);
+            CHECK(t.f.ts.audit_log[0] == "device.live.process_tree|requested");
+            CHECK(t.f.ts.audit_details[0].find("MCP live processes/list_tree + network_diag/connections cid=") == 0);
+            // The generic success row names the omission; the kind's own verb carries the reason.
+            CHECK(t.f.ts.audit_log[1] == "mcp.get_device_live|success");
+            CHECK(t.f.ts.audit_details[1].find("connections_omitted=true") != std::string::npos);
+            CHECK(t.f.ts.audit_log[2] == "device.live.process_tree|partial");
+            CHECK(t.f.ts.audit_details[2].find(std::string("connections_omitted reason=") + c.reason + " cid=") == 0);
+            CHECK(mcp_live_count(t.f.metrics, "process_tree", "ok") == 1.0);
+            CHECK_FALSE(p.contains("audit_persisted"));
+        }
+    }
+}
+
+TEST_CASE("MCP get_device_live process_tree: a second pair that is refused or reaches no device omits the connections, the call stays ok",
+          "[pg][mcp][integration][live][tree][2146]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    struct Case {
+        const char* name;
+        std::function<void(yuzu::server::ConfinedDispatchOutcome&)> shape;
+        const char* token;
+    };
+    const Case cases[] = {
+        {"the chokepoint refuses it (no Infrastructure:Read)",
+         [](auto& o) {
+             o.denied = yuzu::server::detail::DispatchDenial{
+                 yuzu::server::detail::DispatchDenialReason::Forbidden, "Infrastructure",
+                 yuzu::server::authz::Operation::Read};
+         },
+         "dispatch_denied"},
+        {"plugin_not_found", [](auto& o) { o.unknown_plugin_count = 1; }, "plugin_not_found"},
+        {"kill_switched_os", [](auto& o) { o.kill_switched_os_count = 1; }, "kill_switched_os"},
+        {"quarantined", [](auto& o) { o.denied_quarantined_count = 1; }, "quarantined"},
+        {"offline", [](auto&) {}, "unavailable"},
+    };
+    for (const auto& c : cases) {
+        DYNAMIC_SECTION(c.name) {
+            TreeMcp t{db.dsn()};
+            t.answer("WS-win", kMcpTreeRows, nullptr);
+            yuzu::server::ConfinedDispatchOutcome o;
+            o.sent = 0;
+            o.command_id = "live-cmd-conn";
+            c.shape(o);
+            t.f.probe.by_plugin["network_diag"] = o;
+            t.f.start();
+            const auto p = live_payload(t.f.call("WS-win", "process_tree"));
+            CHECK(t.f.probe.all_calls.size() == 2);
+            CHECK(p["count"] == 3);
+            CHECK(p["connections_omitted"] == true);
+            CHECK(p["connections_omitted_reason"] == c.token);
+            CHECK(live_domain_rows(t.f.ts) ==
+                  std::vector<std::string>{"device.live.process_tree|requested", "device.live.process_tree|partial"});
+            CHECK(mcp_live_count(t.f.metrics, "process_tree", "ok") == 1.0);
+        }
+    }
+    SECTION("a second dispatch that throws") {
+        TreeMcp t{db.dsn()};
+        t.answer("WS-win", kMcpTreeRows, nullptr);
+        t.f.probe.throw_plugins.insert("network_diag");
+        t.f.start();
+        const auto p = live_payload(t.f.call("WS-win", "process_tree"));
+        CHECK(p["connections_omitted_reason"] == "internal");
+        CHECK(mcp_live_count(t.f.metrics, "process_tree", "ok") == 1.0);
+    }
+}
+
+TEST_CASE("MCP get_device_live process_tree: a late, partial or failed second command omits the connections, the tree is served",
+          "[pg][mcp][integration][live][tree][2146]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    const int saved_grace = yuzu::server::detail::live_pair_grace_ms().load();
+    yuzu::server::detail::live_pair_grace_ms().store(5);
+    struct Restore {
+        int v;
+        ~Restore() { yuzu::server::detail::live_pair_grace_ms().store(v); }
+    } restore{saved_grace};
+    SECTION("no connections row: timeout") {
+        TreeMcp t{db.dsn()};
+        t.answer("WS-win", kMcpTreeRows, nullptr);
+        t.f.start();
+        const auto p = live_payload(t.f.call("WS-win", "process_tree"));
+        CHECK(p["connections_omitted_reason"] == "timeout");
+        CHECK(p["count"] == 3);
+    }
+    SECTION("output with no terminal row: incomplete, never joined") {
+        TreeMcp t{db.dsn()};
+        t.answer("WS-win", kMcpTreeRows, nullptr);
+        t.f.put_row("live-cmd-conn", "WS-win", 0, kMcpConnRows);
+        t.f.start();
+        const auto p = live_payload(t.f.call("WS-win", "process_tree"));
+        CHECK(p["connections_omitted_reason"] == "incomplete");
+        CHECK_FALSE(p["processes"][1].contains("connections"));
+    }
+    SECTION("the connections command failed: device_failed") {
+        TreeMcp t{db.dsn()};
+        t.answer("WS-win", kMcpTreeRows, nullptr);
+        t.f.put_row("live-cmd-conn", "WS-win", 2, "", "access denied");
+        t.f.start();
+        CHECK(live_payload(t.f.call("WS-win", "process_tree"))["connections_omitted_reason"] == "device_failed");
+    }
+    SECTION("the connections command answered error|: device_error") {
+        TreeMcp u{db.dsn()};
+        u.answer("WS-win", kMcpTreeRows, "error|socket table unreadable\n");
+        u.f.start();
+        CHECK(live_payload(u.f.call("WS-win", "process_tree"))["connections_omitted_reason"] == "device_error");
+    }
+    SECTION("a lost partial row flags the answer and withholds nothing") {
+        TreeMcp t{db.dsn()};
+        t.answer("WS-1", kMcpTreeRows, nullptr);
+        t.f.ts.audit_fail_action_result_ = "device.live.process_tree|partial";
+        t.f.start();
+        const auto p = live_payload(t.f.call("WS-1", "process_tree"));
+        CHECK(p["count"] == 3);
+        CHECK(p["audit_persisted"] == false);
+    }
+}
+
+TEST_CASE("MCP get_device_live process_tree: a failed tree is the call's answer, refusals before the dispatch send neither command",
+          "[pg][mcp][integration][live][tree][2146]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    SECTION("the tree's pair is refused: -32003 and the second is never sent") {
+        TreeMcp t{db.dsn()};
+        t.f.probe.by_plugin["processes"] = {.denied = yuzu::server::detail::DispatchDenial{
+                                                yuzu::server::detail::DispatchDenialReason::Forbidden,
+                                                "Inventory", yuzu::server::authz::Operation::Read}};
+        t.f.start();
+        const auto err = live_error(t.f.call("WS-win", "process_tree"));
+        CHECK(err["code"] == yuzu::server::mcp::kPermissionDenied);
+        CHECK(t.f.probe.all_calls.size() == 1);
+        CHECK(live_domain_rows(t.f.ts) ==
+              std::vector<std::string>{"device.live.process_tree|requested", "device.live.process_tree|failure"});
+        CHECK(mcp_live_count(t.f.metrics, "process_tree", "dispatch_denied") == 1.0);
+    }
+    SECTION("the tree failed on the device: the request fails whatever the connections say") {
+        TreeMcp t{db.dsn()};
+        t.f.put_row("live-cmd-tree", "WS-win", 2, "", "list_tree failed");
+        t.f.put_row("live-cmd-conn", "WS-win", 1, kMcpConnRows);
+        t.f.start();
+        const auto err = live_error(t.f.call("WS-win", "process_tree"));
+        CHECK(err["data"]["reason"] == "device_failed");
+        CHECK(live_domain_rows(t.f.ts) == std::vector<std::string>{"device.live.process_tree|requested"});
+    }
+    SECTION("a supervised token, a readonly token and read-only mode send neither command") {
+        for (const char* tier : {"supervised", "readonly"}) {
+            DYNAMIC_SECTION(tier) {
+                TreeMcp t{db.dsn()};
+                t.f.start(tier);
+                const auto err = live_error(t.f.call("WS-win", "process_tree"));
+                CHECK(err["code"] == yuzu::server::mcp::kTierDenied);
+                CHECK(t.f.probe.all_calls.empty());
+                CHECK(t.f.ts.device_api_for_test_->lookup_calls == 0);
+            }
+        }
+    }
+    SECTION("a lost requested row (fail closed) sends neither command and never reads the OS") {
+        TreeMcp t{db.dsn()};
+        t.f.ts.audit_fail_action_result_ = "device.live.process_tree|requested";
+        t.f.start();
+        const auto err = live_error(t.f.call("WS-win", "process_tree"));
+        CHECK(err["code"] == yuzu::server::mcp::kInternalError);
+        CHECK(t.f.probe.all_calls.empty());
+        CHECK(t.f.ts.device_api_for_test_->lookup_calls == 0);
+    }
+    SECTION("a refused scoped gate never reads the OS") {
+        for (const char* op : {"Read", "Execute"}) {
+            DYNAMIC_SECTION(op) {
+                TreeMcp t{db.dsn()};
+                t.f.gate_admits = [op](const std::string&, const std::string& o) { return o != op; };
+                t.f.start();
+                const auto r = t.f.call("WS-win", "process_tree");
+                REQUIRE(r);
+                CHECK(r->status == 403);
+                CHECK(t.f.ts.device_api_for_test_->lookup_calls == 0);
+                CHECK(t.f.probe.all_calls.empty());
+            }
+        }
+    }
+    SECTION("a grant withdrawn while the requested row is written sends neither command") {
+        TreeMcp t{db.dsn()};
+        t.f.ts.scoped_gate_fn_for_test = [](const httplib::Request&, httplib::Response&, const std::string&,
+                                            const std::string&, const std::string&) {
+            return yuzu::server::ScopedGateOutcome::Denied;
+        };
+        t.f.start();
+        const auto err = live_error(t.f.call("WS-win", "process_tree"));
+        CHECK(err["data"]["reason"] == "permission_revoked");
+        CHECK(t.f.probe.all_calls.empty());
+        CHECK(t.f.ts.device_api_for_test_->lookup_calls == 0);
+    }
+}
+
+TEST_CASE("MCP get_device_live process_tree: the node cap and the parser bounds flag truncated; a connection cut does not",
+          "[pg][mcp][integration][live][tree][2146]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    const std::size_t cap = yuzu::server::live::resolve_rest_kind("process_tree")->mcp_max_rows;
+    SECTION("cap + 1 nodes: a depth-first prefix of exactly the cap, truncated") {
+        TreeMcp t{db.dsn()};
+        std::string rows;
+        for (std::size_t i = 0; i < cap + 1; ++i)
+            rows += "proc|" + std::to_string(i + 1) + "|0|n|\n";
+        t.f.put_row("live-cmd-tree", "WS-1", 1, rows);
+        t.f.start();
+        const auto p = live_payload(t.f.call("WS-1", "process_tree"));
+        CHECK(p["processes"].size() == cap);
+        CHECK(p["count"] == cap);
+        CHECK(p["truncated"] == true);
+        CHECK(t.f.ts.audit_details[1].find("truncated=true") != std::string::npos);
+    }
+    SECTION("a flood of non-data lines past the parser bound is truncated") {
+        TreeMcp t{db.dsn()};
+        std::string rows = "proc|1|0|a|\n";
+        for (std::size_t i = 0; i < yuzu::server::live::kMaxLiveRows + 3; ++i)
+            rows += "noise\n";
+        t.f.put_row("live-cmd-tree", "WS-1", 1, rows);
+        t.f.start();
+        const auto p = live_payload(t.f.call("WS-1", "process_tree"));
+        CHECK(p["truncated"] == true);
+        CHECK(p["notes"].size() == yuzu::server::live::kLiveMaxNotes);
+    }
+    SECTION("a process with more connections than the per-node cap keeps the true total, and is not truncated") {
+        TreeMcp t{db.dsn()};
+        std::string conns;
+        for (int i = 0; i < 40; ++i)
+            conns += "conn|tcp|10.0.0.5|" + std::to_string(6000 + i) + "|1.1.1.1|443|420\n";
+        t.answer("WS-win", kMcpTreeRows, conns.c_str());
+        t.f.start();
+        const auto p = live_payload(t.f.call("WS-win", "process_tree"));
+        CHECK(p["processes"][1]["connections"].size() == yuzu::server::live::kLiveTreeMaxConnsPerNode);
+        CHECK(p["processes"][1]["connections_total"] == 40);
+        CHECK(p["truncated"] == false);
     }
 }

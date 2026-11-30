@@ -144,6 +144,45 @@ LivePollOutcome too_large() {
     return out;
 }
 
+/// One non-degraded read decided or not: the decided outcome (kOk, kDeviceFailed, kDeviceError, or
+/// kOutputTooLarge for an answer over the byte cap under kRefuse), or nullopt when nothing is decided
+/// yet (the caller reads again). `saw_partial` is set when output has arrived without a terminal row.
+std::optional<LivePollOutcome> decide_read(const LiveRowsRead& read, std::string_view agent_id,
+                                           const LivePollLimits& limits, bool& saw_partial) {
+    auto verdict = reduce_rows(read.rows, agent_id, read.facts ? &*read.facts : nullptr, read.capped);
+    LivePollOutcome out;
+    switch (verdict.outcome) {
+    case LiveOutcome::kOk:
+        out.outcome = LiveOutcome::kOk;
+        out.output = std::move(verdict.output);
+        out.result_status = verdict.result_status;
+        if (!apply_output_cap(out, limits, read.capped))
+            return too_large();
+        return out;
+    case LiveOutcome::kDeviceFailed:
+    case LiveOutcome::kDeviceError:
+        out.outcome = verdict.outcome;
+        out.detail = std::move(verdict.detail);
+        return out;
+    default: // kTimeout: undecided, read again unless the output is already over the cap
+        break;
+    }
+    if (verdict.partial) {
+        saw_partial = true;
+        // Output past the cap decides the answer without waiting for a terminal row: more
+        // output can only make it larger, and every further read would re-materialise it.
+        if (read.capped || verdict.output.size() > limits.max_output_bytes) {
+            out.outcome = LiveOutcome::kOk;
+            out.output = std::move(verdict.output);
+            out.result_status = verdict.result_status;
+            if (!apply_output_cap(out, limits, read.capped))
+                return too_large();
+            return out;
+        }
+    }
+    return std::nullopt;
+}
+
 } // namespace
 
 LivePollOutcome poll_live_output(const LiveRowsFn& read_rows, std::string_view agent_id,
@@ -182,38 +221,8 @@ LivePollOutcome poll_live_output(const LiveRowsFn& read_rows, std::string_view a
             ++degraded;
             continue;
         }
-        auto verdict = reduce_rows(read->rows, agent_id, read->facts ? &*read->facts : nullptr,
-                                   read->capped);
-        LivePollOutcome out;
-        switch (verdict.outcome) {
-        case LiveOutcome::kOk:
-            out.outcome = LiveOutcome::kOk;
-            out.output = std::move(verdict.output);
-            out.result_status = verdict.result_status;
-            if (!apply_output_cap(out, limits, read->capped))
-                return too_large();
-            return out;
-        case LiveOutcome::kDeviceFailed:
-        case LiveOutcome::kDeviceError:
-            out.outcome = verdict.outcome;
-            out.detail = std::move(verdict.detail);
-            return out;
-        default: // kTimeout: undecided, read again unless the output is already over the cap
-            break;
-        }
-        if (verdict.partial) {
-            saw_partial = true;
-            // Output past the cap decides the answer without waiting for a terminal row: more
-            // output can only make it larger, and every further read would re-materialise it.
-            if (read->capped || verdict.output.size() > limits.max_output_bytes) {
-                out.outcome = LiveOutcome::kOk;
-                out.output = std::move(verdict.output);
-                out.result_status = verdict.result_status;
-                if (!apply_output_cap(out, limits, read->capped))
-                    return too_large();
-                return out;
-            }
-        }
+        if (auto decided = decide_read(*read, agent_id, limits, saw_partial))
+            return std::move(*decided);
     }
     LivePollOutcome out;
     if (polls > 0 && degraded == polls) {
@@ -227,14 +236,14 @@ LivePollOutcome poll_live_output(const LiveRowsFn& read_rows, std::string_view a
     return out;
 }
 
-LivePollOutcome poll_live_output(const ResponseStore& store, const std::string& command_id,
-                                 std::string_view agent_id, const ForensicsPluginSet* forensics_plugins,
-                                 const LivePollLimits& limits, const LiveSleepFn& sleep_fn,
-                                 const LiveStopFn& should_stop, const LiveClockFn& now_fn) {
-    // #4990: this poll reads back a command the caller dispatched itself from the fixed live
-    // kinds (device info plugins, none Forensics-tier), so the Forensics tier is excluded
-    // outright rather than derived from the caller. A null set refuses every row.
-    const auto tier = ResponseTierFilter::for_fixed_plugin_poll(forensics_plugins);
+namespace {
+
+/// One command's read from the store: scoped to the agent in SQL, ordered by id, under the
+/// fixed-plugin tier filter, with decision facts over every stored row. The reader holds `store`
+/// and `tier` by reference and copies the rest: it must not outlive them.
+LiveRowsFn store_reader(const ResponseStore& store, const std::string& command_id,
+                        std::string_view agent_id, const ResponseTierFilter& tier,
+                        std::size_t max_output_bytes) {
     ResponseQuery q;
     q.agent_id = std::string(agent_id); // scoped in SQL, before the LIMIT
     q.limit = kLivePollRowLimit;
@@ -251,39 +260,192 @@ LivePollOutcome poll_live_output(const ResponseStore& store, const std::string& 
     // failing row, the terminal row or an `error|` head chunk that later rows (a late or duplicate
     // delivery) pushed past the row limit or the byte cap must still answer.
     q.with_decision_facts = true;
-    auto outcome = poll_live_output(
-        [&]() -> std::optional<LiveRowsRead> {
-            auto bounded = store.query_bounded(command_id, tier, q, std::nullopt, limits.max_output_bytes);
-            if (!bounded)
-                return std::nullopt;
-            LiveRowsRead read;
-            read.capped = bounded->row_cap_hit || bounded->byte_cap_hit;
-            read.rows = std::move(bounded->rows);
-            read.facts = std::move(bounded->facts);
-            return read;
-        },
-        agent_id, limits, sleep_fn, should_stop, now_fn);
-    // The four answers that carry no device text leave nothing in the audit rows or the response
-    // body that names the agent command. One line here, for both surfaces, gives an operator the
-    // command_id, which keys the stored rows. The request's own correlation id (`cid`) is not in
-    // scope in this unit, so a caller's `cid` reaches this line by agent_id and time only.
-    // agent_id is the caller's device id; command_id is server-minted. Both go through
-    // `log_token` (CWE-117), command_id as defence in depth. A shutdown is an expected operator
-    // action, so it logs at info like the other shutdown-time cancellations; the rest warn.
-    switch (outcome.outcome) {
+    return [&store, command_id, &tier, q = std::move(q),
+            max_output_bytes]() -> std::optional<LiveRowsRead> {
+        auto bounded = store.query_bounded(command_id, tier, q, std::nullopt, max_output_bytes);
+        if (!bounded)
+            return std::nullopt;
+        LiveRowsRead read;
+        read.capped = bounded->row_cap_hit || bounded->byte_cap_hit;
+        read.rows = std::move(bounded->rows);
+        read.facts = std::move(bounded->facts);
+        return read;
+    };
+}
+
+/// The four answers that carry no device text leave nothing in the audit rows or the response
+/// body that names the agent command. One line here, for both surfaces, gives an operator the
+/// command_id, which keys the stored rows. The request's own correlation id (`cid`) is not in
+/// scope in this unit, so a caller's `cid` reaches this line by agent_id and time only.
+/// agent_id is the caller's device id; command_id is server-minted. Both go through
+/// `log_token` (CWE-117), command_id as defence in depth. A shutdown is an expected operator
+/// action, so it logs at info like the other shutdown-time cancellations; the rest warn.
+void log_unanswered(LiveOutcome outcome, const std::string& command_id, std::string_view agent_id) {
+    switch (outcome) {
     case LiveOutcome::kTimeout:
     case LiveOutcome::kIncomplete:
     case LiveOutcome::kShuttingDown:
     case LiveOutcome::kStoreDegraded:
-        spdlog::log(outcome.outcome == LiveOutcome::kShuttingDown ? spdlog::level::info
-                                                                  : spdlog::level::warn,
-                    "live read: {} command_id={} agent_id={}", to_token(outcome.outcome),
+        spdlog::log(outcome == LiveOutcome::kShuttingDown ? spdlog::level::info : spdlog::level::warn,
+                    "live read: {} command_id={} agent_id={}", to_token(outcome),
                     ::yuzu::log_token(command_id), ::yuzu::log_token(agent_id));
         break;
     default:
         break;
     }
+}
+
+} // namespace
+
+LivePollOutcome poll_live_output(const ResponseStore& store, const std::string& command_id,
+                                 std::string_view agent_id, const ForensicsPluginSet* forensics_plugins,
+                                 const LivePollLimits& limits, const LiveSleepFn& sleep_fn,
+                                 const LiveStopFn& should_stop, const LiveClockFn& now_fn) {
+    // #4990: this poll reads back a command the caller dispatched itself from the fixed live
+    // kinds (device info plugins, none Forensics-tier), so the Forensics tier is excluded
+    // outright rather than derived from the caller. A null set refuses every row.
+    const auto tier = ResponseTierFilter::for_fixed_plugin_poll(forensics_plugins);
+    auto outcome = poll_live_output(store_reader(store, command_id, agent_id, tier,
+                                                 limits.max_output_bytes),
+                                    agent_id, limits, sleep_fn, should_stop, now_fn);
+    log_unanswered(outcome.outcome, command_id, agent_id);
     return outcome;
+}
+
+LivePairOutcome poll_live_pair(const LiveRowsFn& read_primary, const LiveRowsFn& read_secondary,
+                               std::string_view agent_id, const LivePairLimits& limits,
+                               const LiveSleepFn& sleep_fn, const LiveStopFn& should_stop,
+                               const LiveClockFn& now_fn) {
+    const auto now = [&]() { return now_fn ? now_fn() : std::chrono::steady_clock::now(); };
+    const auto stopping = [&]() { return should_stop && should_stop(); };
+    const auto deadline = now() + limits.primary.deadline;
+
+    // The secondary is read against its own byte cap and ALWAYS refused, never cut: a connections
+    // list cut at a newline would join as if it were whole.
+    LivePollLimits secondary_limits = limits.primary;
+    secondary_limits.max_output_bytes = limits.secondary_max_output_bytes;
+    secondary_limits.over_cap = OverCapPolicy::kRefuse;
+
+    struct Source {
+        int polls = 0;
+        int degraded = 0;
+        bool saw_partial = false;
+        std::optional<LivePollOutcome> decided;
+        /// What this source was when the loop ended without deciding it.
+        LivePollOutcome undecided() const {
+            LivePollOutcome out;
+            if (polls > 0 && degraded == polls) {
+                out.outcome = LiveOutcome::kStoreDegraded;
+            } else if (saw_partial) {
+                out.outcome = LiveOutcome::kIncomplete;
+                out.detail = std::string(kLiveIncompleteDetail);
+            } else {
+                out.outcome = LiveOutcome::kTimeout;
+            }
+            return out;
+        }
+    };
+    Source primary;
+    Source secondary;
+    const auto step = [&](Source& src, const LiveRowsFn& read_rows, const LivePollLimits& lim) {
+        ++src.polls;
+        const auto read = read_rows ? read_rows() : std::nullopt;
+        if (!read) {
+            ++src.degraded; // a degraded read is empty for this iteration
+            return;
+        }
+        src.decided = decide_read(*read, agent_id, lim, src.saw_partial);
+    };
+    const auto shutting_down = [&]() {
+        LivePollOutcome out;
+        out.outcome = LiveOutcome::kShuttingDown;
+        return out;
+    };
+    // The loop ended with the primary not decided, or decided ok: assemble the pair.
+    const auto finish_pair = [&](bool include_undecided_secondary) {
+        LivePairOutcome pair;
+        if (primary.decided)
+            pair.primary = *primary.decided;
+        else
+            pair.primary = primary.undecided();
+        if (primary.decided && primary.decided->outcome == LiveOutcome::kOk)
+            pair.secondary = secondary.decided ? *secondary.decided
+                             : include_undecided_secondary ? std::optional<LivePollOutcome>{secondary.undecided()}
+                                                           : std::nullopt;
+        return pair;
+    };
+
+    // The primary governs the request; the secondary (read from the first iteration, so a quick
+    // command is usually decided before the slow primary is) only ever adds to an ok answer. Once the
+    // primary is ok the loop keeps reading the secondary for the grace and no longer.
+    std::optional<std::chrono::steady_clock::time_point> grace_end;
+    for (int i = 0; i < limits.primary.max_polls; ++i) {
+        const auto stopped_pair = [&]() {
+            LivePairOutcome pair;
+            if (primary.decided && primary.decided->outcome == LiveOutcome::kOk) {
+                pair.primary = *primary.decided;
+                pair.secondary = shutting_down(); // the tree is whole; the connections are not
+            } else {
+                pair.primary = shutting_down();
+            }
+            return pair;
+        };
+        if (stopping())
+            return stopped_pair();
+        if (i > 0) { // read first; back off only after a miss
+            const auto t = now();
+            if (t >= deadline || (grace_end && t >= *grace_end))
+                break; // the wall budget, or the secondary's grace, is spent
+            if (sleep_fn)
+                sleep_fn(limits.primary.interval);
+            else
+                std::this_thread::sleep_for(limits.primary.interval);
+            if (stopping())
+                return stopped_pair();
+        }
+        if (!primary.decided) {
+            step(primary, read_primary, limits.primary);
+            if (primary.decided && primary.decided->outcome != LiveOutcome::kOk)
+                return finish_pair(false); // a failure of the tree is the answer; the secondary is dropped
+        }
+        if (!secondary.decided)
+            step(secondary, read_secondary, secondary_limits);
+        if (primary.decided) {
+            if (secondary.decided)
+                return finish_pair(false);
+            if (!grace_end)
+                grace_end = std::min(deadline, now() + limits.secondary_grace);
+        }
+    }
+    return finish_pair(true);
+}
+
+LivePairOutcome poll_live_pair(const ResponseStore& store, const std::string& command_id,
+                               const std::string& secondary_command_id, std::string_view agent_id,
+                               const ForensicsPluginSet* forensics_plugins,
+                               const LivePairLimits& limits, const LiveSleepFn& sleep_fn,
+                               const LiveStopFn& should_stop, const LiveClockFn& now_fn) {
+    const auto tier = ResponseTierFilter::for_fixed_plugin_poll(forensics_plugins);
+    auto pair = poll_live_pair(store_reader(store, command_id, agent_id, tier,
+                                            limits.primary.max_output_bytes),
+                               store_reader(store, secondary_command_id, agent_id, tier,
+                                            limits.secondary_max_output_bytes),
+                               agent_id, limits, sleep_fn, should_stop, now_fn);
+    log_unanswered(pair.primary.outcome, command_id, agent_id);
+    if (pair.secondary)
+        log_unanswered(pair.secondary->outcome, secondary_command_id, agent_id);
+    return pair;
+}
+
+LiveConnectionsRead connections_read_from_poll(const LivePollOutcome& polled) {
+    LiveConnectionsRead read;
+    if (polled.outcome == LiveOutcome::kOk) {
+        read.output = polled.output;
+        read.result_status = polled.result_status;
+    } else {
+        read.omitted_reason = std::string(to_token(polled.outcome));
+    }
+    return read;
 }
 
 } // namespace yuzu::server::live

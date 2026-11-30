@@ -15,7 +15,7 @@
 #include "agent_registry.hpp"          // classify_and_authorize_dispatch: the REAL chokepoint decision
 #include "capability_fragments.hpp"    // the SHIPPED composed catalogue
 #include "dispatch_caller.hpp"
-#include "live_model.hpp"              // the twenty-one kinds the live read serves
+#include "live_model.hpp"              // the twenty-two kinds the live read serves
 
 #include "../test_helpers.hpp"
 #include "test_mgmt_group_pg_helper.hpp"
@@ -309,10 +309,10 @@ TEST_CASE("an engine stays empty when the store's probe disagrees with the heade
 // ── The live device read's dispatch authorisation, through the REAL chokepoint decision ─────────
 //
 // REST `POST /api/v1/dex/devices/{id}/live` and MCP `get_device_live` dispatch the kind's own
-// (plugin, action) pair AS THE CALLER, so the global grant each of the twenty-one pairs needs is
+// (plugin, action) pair AS THE CALLER, so the global grant each of the twenty-two pairs needs is
 // decided by `classify_and_authorize_dispatch` against the SHIPPED catalogue (not a stub) with the
 // production binder (`visibility::dispatch_permission`) over a real RbacStore with the seeded roles.
-// The grant is per kind: Inventory:Read for eleven kinds, Infrastructure:Read for adapters, services,
+// The grant is per kind: Inventory:Read for twelve kinds (process_tree among them: its FIRST pair), Infrastructure:Read for adapters, services,
 // netconfig, arp, dns_cache, listening, connections, capture_sources and wifi, and UserManagement:Read
 // for users. A role that
 // holds Execution:Execute but not the kind's own grant is refused `Forbidden` naming the securable (the
@@ -358,6 +358,7 @@ TEST_CASE("live kinds: the real dispatch chokepoint admits each role the kind's 
     // test_capability_catalogue.cpp; restated here so a kind moved to another securable fails here too).
     const std::map<std::string, std::string> securable_of = {
         {"uptime", "Inventory"},       {"processes", "Inventory"},       {"disk", "Inventory"},
+        {"process_tree", "Inventory"},
         {"hw_disks", "Inventory"},     {"hw_memory", "Inventory"},       {"hw_processors", "Inventory"},
         {"hw_drivers", "Inventory"},   {"battery", "Inventory"},         {"thermal", "Inventory"},
         {"smart", "Inventory"},        {"volumes", "Inventory"},         {"adapters", "Infrastructure"},
@@ -366,7 +367,7 @@ TEST_CASE("live kinds: the real dispatch chokepoint admits each role the kind's 
         {"services", "Infrastructure"}, {"capture_sources", "Infrastructure"},
         {"users", "UserManagement"}};
     const auto kinds = live::rest_kind_tokens();
-    REQUIRE(kinds.size() == 21);
+    REQUIRE(kinds.size() == 22);
     REQUIRE(securable_of.size() == kinds.size());
     for (const auto& kind : kinds) {
         DYNAMIC_SECTION(kind) {
@@ -419,5 +420,59 @@ TEST_CASE("live kinds: the real dispatch chokepoint admits each role the kind's 
             REQUIRE_FALSE(engine.has_value());
             CHECK(engine.error().reason == detail::DispatchDenialReason::Forbidden);
         }
+    }
+}
+
+// process_tree dispatches a SECOND pair, network_diag/connections, as the same caller. Its grant is
+// Infrastructure:Read, decided by the same chokepoint and nowhere else: the Operator role (which holds
+// Inventory:Read for the tree) is refused it, which is what makes the route answer the tree with the
+// connections omitted. The route-level answer is pinned in the REST and MCP live tests; this pins the
+// decision itself against the shipped catalogue and the seeded roles.
+TEST_CASE("live process_tree: the second pair is decided by its own grant, apart from the tree's",
+          "[pg][live][2146][dispatch][tree]") {
+    VisRig r;
+    const CommandCapabilityRegistry registry{YUZU_ALL_CAPABILITY_FRAGMENTS};
+    REQUIRE(r.rbac.create_role({"ExecInventory2146", "", false, 0}).has_value());
+    REQUIRE(r.rbac.set_permission({"ExecInventory2146", "Execution", "Execute", "allow"}).has_value());
+    REQUIRE(r.rbac.set_permission({"ExecInventory2146", "Inventory", "Read", "allow"}).has_value());
+    r.grant_user("op-tree", "Operator");
+    r.grant_user("itso-tree", "ITServiceOwner");
+    r.grant_user("admin-tree", "Administrator");
+    r.grant_user("inv-only-tree", "ExecInventory2146");
+    const auto lk = live::resolve_rest_kind("process_tree");
+    REQUIRE(lk);
+    REQUIRE(lk->plugin2 == "network_diag");
+    REQUIRE(lk->action2 == "connections");
+    const auto decide = [&](const std::string& user, const std::string& plugin, const std::string& action) {
+        DispatchCaller caller;
+        caller.principal = user;
+        return detail::classify_and_authorize_dispatch(
+            registry, caller, plugin, action,
+            [&](std::string_view principal, std::string_view securable, authz::Operation op) {
+                return vis::dispatch_permission(&r.rbac, principal, securable, op);
+            });
+    };
+    // The tree is Inventory:Read; the connections are Infrastructure:Read, no execute gate on either.
+    for (const char* who : {"op-tree", "itso-tree", "admin-tree", "inv-only-tree"}) {
+        CAPTURE(who);
+        const auto tree = decide(who, lk->plugin, lk->action);
+        REQUIRE(tree.has_value());
+        CHECK(tree->securable == "Inventory");
+        CHECK(tree->execute_gate == ExecuteGate::None);
+    }
+    for (const char* who : {"itso-tree", "admin-tree"}) {
+        CAPTURE(who);
+        const auto conns = decide(who, lk->plugin2, lk->action2);
+        REQUIRE(conns.has_value());
+        CHECK(conns->securable == "Infrastructure");
+        CHECK(conns->operation == authz::Operation::Read);
+        CHECK(conns->execute_gate == ExecuteGate::None);
+    }
+    for (const char* who : {"op-tree", "inv-only-tree"}) {
+        CAPTURE(who);
+        const auto conns = decide(who, lk->plugin2, lk->action2);
+        REQUIRE_FALSE(conns.has_value());
+        CHECK(conns.error().reason == detail::DispatchDenialReason::Forbidden);
+        CHECK(conns.error().securable == "Infrastructure");
     }
 }

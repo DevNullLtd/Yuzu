@@ -41,9 +41,16 @@ const std::vector<KindEntry>& kind_table() {
         LiveKind process_tree{"processes", "list_tree", "Processes", "device.live.process_tree",
                               "network_diag", "connections"};
         // list_tree hashes every image under the same 120 s kActionBudget as list_hashed
-        // (processes_plugin.cpp do_list_tree). It is the one kind not served on REST or MCP yet, so
-        // the flag changes no hint yet; it keeps the table honest for the day it is.
+        // (processes_plugin.cpp do_list_tree), so its retry hints are the slow price.
         process_tree.slow = true;
+        // Served on REST and MCP (the last of the 22): the tree is the primary read and the
+        // connections (`plugin2`/`action2`) are a SECOND command of the same request, joined by pid
+        // only where the agent reports a pid (see `plan_process_tree_connections`).
+        process_tree.rest_v1 = true;
+        // A busy host runs thousands of processes; 2000 nodes (about 200 bytes each) fit the MCP
+        // 1 MiB device-output cap with room to spare and keep the answer well under the transport's
+        // practical size. The output schema's maxItems mirrors it (a test pins that).
+        process_tree.mcp_max_rows = 2000;
         add("process_tree", std::move(process_tree));
         // services/list: the wire row differs per OS, so the columns come from `os_shapes` and a
         // render needs the device OS (resolve_kind_for_os); it never guesses. The agent writes the
@@ -620,24 +627,33 @@ Uptime parse_uptime(const std::string& output, std::vector<std::string>* skipped
     return u;
 }
 
-std::vector<LiveProcNode> parse_process_tree(const std::string& output) {
+std::vector<LiveProcNode> parse_process_tree(const std::string& output,
+                                             std::vector<std::string>* skipped,
+                                             std::size_t* skipped_dropped, bool* rows_capped) {
     std::vector<LiveProcNode> nodes;
     for (const auto& l : split_lines(output)) {
-        if (!l.starts_with("proc|"))
+        if (!l.starts_with("proc|")) {
+            keep_skipped(skipped, skipped_dropped, l);
             continue;
+        }
         auto f = pipe_fields(l);
-        if (f.size() < 4)
+        if (f.size() < 4) {
+            keep_skipped(skipped, skipped_dropped, l);
             continue;
+        }
         LiveProcNode n;
         // Guard the 64-bit-unsigned-long -> uint32 narrowing: a forged pid/ppid above
         // UINT32_MAX would otherwise truncate (e.g. 2^32 -> 0) and collide with the
         // "ppid==0 => root" sentinel, corrupting parent->child attribution.
         try {
             unsigned long v = std::stoul(f[1]);
-            if (v > 0xFFFFFFFFUL)
+            if (v > 0xFFFFFFFFUL) {
+                keep_skipped(skipped, skipped_dropped, l);
                 continue;
+            }
             n.pid = static_cast<std::uint32_t>(v);
         } catch (...) {
+            keep_skipped(skipped, skipped_dropped, l);
             continue;
         }
         try {
@@ -651,31 +667,45 @@ std::vector<LiveProcNode> parse_process_tree(const std::string& output) {
             n.sha256 = f[4];
         if (f.size() > 5)
             n.path = f[5];
-        nodes.push_back(std::move(n));
-        if (nodes.size() >= kMaxLiveRows)
+        if (nodes.size() >= kMaxLiveRows) {
+            // A further data row exists: the cap cut something. The lines after it are never
+            // visited (the answer is truncated anyway).
+            if (rows_capped != nullptr)
+                *rows_capped = true;
             break;
+        }
+        nodes.push_back(std::move(n));
     }
     return nodes;
 }
 
-std::vector<LiveConn> parse_process_conns(const std::string& output) {
+std::vector<LiveConn> parse_process_conns(const std::string& output,
+                                          std::vector<std::string>* skipped,
+                                          std::size_t* skipped_dropped, bool* rows_capped) {
     std::vector<LiveConn> conns;
     for (const auto& l : split_lines(output)) {
-        if (!l.starts_with("conn|"))
-            continue; // conn|tcp|lip|lport|rip|rport|pid (Windows)
-        auto f = pipe_fields(l);
-        if (f.size() < 7)
+        if (!l.starts_with("conn|")) { // conn|tcp|lip|lport|rip|rport|pid (Windows, macOS)
+            keep_skipped(skipped, skipped_dropped, l);
             continue;
+        }
+        auto f = pipe_fields(l);
+        if (f.size() < 7) {
+            keep_skipped(skipped, skipped_dropped, l);
+            continue;
+        }
         LiveConn c;
         // Guard the uint32 narrowing exactly as the node-pid parse: a forged pid >
         // UINT32_MAX must not silently truncate (on LP64 std::stoul would not throw), so
         // the join key cannot collide via truncation.
         try {
             unsigned long v = std::stoul(f[6]);
-            if (v > 0xFFFFFFFFUL)
+            if (v > 0xFFFFFFFFUL) {
+                keep_skipped(skipped, skipped_dropped, l);
                 continue;
+            }
             c.pid = static_cast<std::uint32_t>(v);
         } catch (...) {
+            keep_skipped(skipped, skipped_dropped, l);
             continue;
         }
         c.remote_addr = f[4];
@@ -687,11 +717,28 @@ std::vector<LiveConn> parse_process_conns(const std::string& output) {
             c.local_port = std::stoi(f[3]);
         } catch (...) {
         }
-        conns.push_back(std::move(c));
-        if (conns.size() >= kMaxLiveRows)
+        if (conns.size() >= kMaxLiveRows) {
+            if (rows_capped != nullptr)
+                *rows_capped = true;
             break;
+        }
+        conns.push_back(std::move(c));
     }
     return conns;
+}
+
+LiveConnectionsPlan plan_process_tree_connections(std::string_view agent_os) {
+    // The join key is the pid on the connection row. Windows (`dwOwningPid`) and macOS (the socket
+    // walk's pid) report one; the Linux leg reports the socket INODE in that field
+    // (agents/plugins/network_diag/src/network_diag_plugin.cpp parse_proc_tcp), which is not a pid and
+    // can equal an unrelated process's pid. Joining on it would attach connections to the wrong
+    // process, so Linux is never asked (owner ruling 2026-11-29). An OS outside the agent's closed
+    // vocabulary is never guessed at.
+    if (agent_os == "windows" || agent_os == "darwin")
+        return {true, {}};
+    if (agent_os == "linux")
+        return {false, kConnectionsNoPidAttribution};
+    return {false, kConnectionsOsUnknown};
 }
 
 LiveServices parse_services(const std::string& output, const std::string& agent_os) {

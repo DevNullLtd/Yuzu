@@ -147,32 +147,35 @@ TEST_CASE("live kind table: escaped_rows is exactly the six kinds whose writers 
         CHECK(live::resolve_dashboard_kind(k)->rest_v1);
 }
 
-TEST_CASE("live kind table: REST subset is exactly the twenty-one served kinds", "[live][model]") {
+TEST_CASE("live kind table: REST subset is exactly the twenty-two served kinds", "[live][model]") {
     std::set<std::string> rest;
     for (const auto& k : all_kinds())
         if (live::resolve_rest_kind(k))
             rest.insert(k);
     // This exact-set pin is the tripwire for a positional mis-port of a boolean into LiveKind
     // (the hazard #8122 raised for `escaped_rows`): a positional `true` after `columns` would
-    // silently bind to `rest_v1` and widen the REST surface to a dashboard-only kind, which
-    // this check turns into a failure. Do not loosen it to a subset check.
-    CHECK(rest == std::set<std::string>{"uptime", "processes", "services", "users", "netconfig",
-                                        "arp", "dns_cache", "listening", "connections",
+    // silently bind to `rest_v1` and widen the REST surface to a kind that is not meant to be
+    // served, which this check turns into a failure. Do not loosen it to a subset check.
+    CHECK(rest == std::set<std::string>{"uptime", "processes", "process_tree", "services", "users",
+                                        "netconfig", "arp", "dns_cache", "listening", "connections",
                                         "capture_sources", "disk", "hw_disks", "hw_memory",
                                         "hw_processors", "hw_drivers", "battery", "thermal", "smart",
                                         "volumes", "adapters", "wifi"});
+    // All 22 dashboard kinds are served: the REST view is the whole table.
+    CHECK(rest.size() == all_kinds().size());
     // The token list the surfaces print is the table's own, in TABLE order (the dashboard's
-    // historical order, which is also the order of kAllKindLabels): the served kinds are not one
-    // contiguous block, so both published kind enums (OpenAPI, MCP) are written in this order.
+    // historical order, which is also the order of kAllKindLabels): both published kind enums
+    // (OpenAPI, MCP) are written in this order.
     CHECK(live::rest_kind_tokens() ==
-          std::vector<std::string>{"uptime", "processes", "services", "users", "netconfig", "arp",
-                                   "dns_cache", "listening", "connections", "capture_sources",
-                                   "disk", "hw_disks", "hw_memory", "hw_processors", "hw_drivers",
-                                   "battery", "thermal", "smart", "volumes", "adapters", "wifi"});
+          std::vector<std::string>{"uptime", "processes", "process_tree", "services", "users",
+                                   "netconfig", "arp", "dns_cache", "listening", "connections",
+                                   "capture_sources", "disk", "hw_disks", "hw_memory",
+                                   "hw_processors", "hw_drivers", "battery", "thermal", "smart",
+                                   "volumes", "adapters", "wifi"});
     CHECK(live::rest_kind_list("|") ==
-          "uptime|processes|services|users|netconfig|arp|dns_cache|listening|connections|"
-          "capture_sources|disk|hw_disks|hw_memory|hw_processors|hw_drivers|battery|thermal|smart|"
-          "volumes|adapters|wifi");
+          "uptime|processes|process_tree|services|users|netconfig|arp|dns_cache|listening|"
+          "connections|capture_sources|disk|hw_disks|hw_memory|hw_processors|hw_drivers|battery|"
+          "thermal|smart|volumes|adapters|wifi");
     // The REST view is the SAME row as the dashboard view, not a second table.
     for (const char* k : {"uptime", "processes", "hw_disks", "volumes"}) {
         const auto d = live::resolve_dashboard_kind(k);
@@ -200,12 +203,8 @@ TEST_CASE("live kind table: unknown or malformed tokens resolve to nothing", "[l
         CHECK_FALSE(live::resolve_dashboard_kind(k));
         CHECK_FALSE(live::resolve_rest_kind(k));
     }
-    // The one dashboard kind that is not served yet stays dashboard-only.
-    for (const char* k : {"process_tree"}) {
-        CAPTURE(k);
-        CHECK(live::resolve_dashboard_kind(k));
-        CHECK_FALSE(live::resolve_rest_kind(k));
-    }
+    // process_tree is served like every other kind, but only as its exact token.
+    CHECK(live::resolve_rest_kind("process_tree"));
 }
 
 TEST_CASE("live kind table: process_tree carries the secondary connections dispatch",
@@ -216,6 +215,38 @@ TEST_CASE("live kind table: process_tree carries the secondary connections dispa
     CHECK(lk->action == "list_tree");
     CHECK(lk->plugin2 == "network_diag");
     CHECK(lk->action2 == "connections");
+    // Served on REST and MCP, slow class (the tree hashes every image under the plugin's 120 s
+    // budget), 2000 nodes on MCP (the output schema's maxItems for the kind is this value).
+    CHECK(lk->rest_v1);
+    CHECK(lk->slow);
+    CHECK(lk->mcp_max_rows == 2000);
+    CHECK(lk->audit_action == "device.live.process_tree");
+    // It is the ONLY kind with a second command.
+    for (const auto& k : all_kinds())
+        CHECK((k == "process_tree") == !live::resolve_dashboard_kind(k)->plugin2.empty());
+}
+
+TEST_CASE("live process_tree connections plan: only a pid-reporting OS is asked", "[live][model]") {
+    // Windows reports the owning pid and macOS the socket walk's pid: the join is sound.
+    for (const char* os : {"windows", "darwin"}) {
+        CAPTURE(os);
+        const auto plan = live::plan_process_tree_connections(os);
+        CHECK(plan.dispatch);
+        CHECK(plan.skip_reason.empty());
+    }
+    // Linux writes the socket INODE where the join needs a pid: never asked (owner ruling).
+    const auto lin = live::plan_process_tree_connections("linux");
+    CHECK_FALSE(lin.dispatch);
+    CHECK(lin.skip_reason == "no_pid_attribution");
+    CHECK(live::kConnectionsNoPidAttribution == "no_pid_attribution");
+    // An OS outside the agent's closed vocabulary is never guessed at, and never refuses the tree.
+    for (const char* os : {"", "?", "macos", "Windows", "WINDOWS", "Darwin", "freebsd", " linux", "linux "}) {
+        CAPTURE(os);
+        const auto plan = live::plan_process_tree_connections(os);
+        CHECK_FALSE(plan.dispatch);
+        CHECK(plan.skip_reason == "os_unknown");
+    }
+    CHECK(live::kConnectionsOsUnknown == "os_unknown");
 }
 
 TEST_CASE("live helpers: split_lines and pipe_fields", "[live][model]") {
@@ -258,6 +289,79 @@ TEST_CASE("live parsers: process tree guards uint32 narrowing", "[live][model][s
     CHECK(conns[0].remote_addr == "2.2.2.2");
     CHECK(conns[0].remote_port == 443);
     CHECK(conns[0].local_port == 80);
+}
+
+TEST_CASE("live parsers: the tree and connection parsers report a cut, never a silent stop",
+          "[live][model][security]") {
+    // At exactly kMaxLiveRows rows nothing was cut; one further data row is a cut and the parse stops.
+    const auto run_tree = [](std::size_t n, std::vector<std::string>* skipped, std::size_t* dropped) {
+        std::string in;
+        for (std::size_t i = 0; i < n; ++i)
+            in += "proc|" + std::to_string(i + 1) + "|0|n|h|p\n";
+        bool capped = false;
+        const auto nodes = live::parse_process_tree(in, skipped, dropped, &capped);
+        return std::pair{nodes.size(), capped};
+    };
+    CHECK(run_tree(live::kMaxLiveRows - 1, nullptr, nullptr) ==
+          std::pair<std::size_t, bool>{live::kMaxLiveRows - 1, false});
+    CHECK(run_tree(live::kMaxLiveRows, nullptr, nullptr) ==
+          std::pair<std::size_t, bool>{live::kMaxLiveRows, false});
+    CHECK(run_tree(live::kMaxLiveRows + 1, nullptr, nullptr) ==
+          std::pair<std::size_t, bool>{live::kMaxLiveRows, true});
+    const auto run_conns = [](std::size_t n) {
+        std::string in;
+        for (std::size_t i = 0; i < n; ++i)
+            in += "conn|tcp|1.1.1.1|1|2.2.2.2|2|9\n";
+        bool capped = false;
+        const auto conns = live::parse_process_conns(in, nullptr, nullptr, &capped);
+        return std::pair{conns.size(), capped};
+    };
+    CHECK(run_conns(live::kMaxLiveRows) == std::pair<std::size_t, bool>{live::kMaxLiveRows, false});
+    CHECK(run_conns(live::kMaxLiveRows + 1) == std::pair<std::size_t, bool>{live::kMaxLiveRows, true});
+    // A caller that passes no out-parameter keeps the old behaviour (the dashboard).
+    CHECK(live::parse_process_tree("proc|1|0|a|\n").size() == 1);
+
+    SECTION("every line that made no row is a kept skipped line") {
+        std::vector<std::string> skipped;
+        std::size_t dropped = 0;
+        bool capped = false;
+        const auto nodes = live::parse_process_tree(
+            "error|boom\nproc|4|0|System||\nproc|4294967296|4|huge|x|y\nproc|zz|0|bad|\nproc|1|2\n"
+            "garbage\n",
+            &skipped, &dropped, &capped);
+        REQUIRE(nodes.size() == 1);
+        CHECK(skipped == std::vector<std::string>{"error|boom", "proc|4294967296|4|huge|x|y",
+                                                  "proc|zz|0|bad|", "proc|1|2", "garbage"});
+        CHECK(dropped == 0);
+        CHECK_FALSE(capped);
+        std::vector<std::string> cskipped;
+        const auto conns = live::parse_process_conns(
+            "listen|tcp|0.0.0.0|22|9\nconn|tcp|1|2|3\nconn|tcp|1|2|3|4|4294967296\nconn|tcp|1|2|3|4|x\n"
+            "conn|tcp|1.1.1.1|80|2.2.2.2|443|800\n",
+            &cskipped, nullptr, nullptr);
+        REQUIRE(conns.size() == 1);
+        CHECK(cskipped.size() == 4);
+    }
+    SECTION("skipped lines past the bound are counted, not kept") {
+        std::string in;
+        for (std::size_t i = 0; i < live::kMaxLiveRows + 5; ++i)
+            in += "note " + std::to_string(i) + "\n";
+        in += "proc|1|0|a|\n";
+        std::vector<std::string> skipped;
+        std::size_t dropped = 0;
+        const auto nodes = live::parse_process_tree(in, &skipped, &dropped, nullptr);
+        CHECK(nodes.size() == 1);
+        CHECK(skipped.size() == live::kMaxLiveRows);
+        CHECK(dropped == 5);
+        std::string cin;
+        for (std::size_t i = 0; i < live::kMaxLiveRows + 3; ++i)
+            cin += "note\n";
+        std::vector<std::string> cs;
+        std::size_t cd = 0;
+        (void)live::parse_process_conns(cin, &cs, &cd, nullptr);
+        CHECK(cs.size() == live::kMaxLiveRows);
+        CHECK(cd == 3);
+    }
 }
 
 TEST_CASE("live parsers: services shapes follow the device OS, then the sniff", "[live][model]") {
@@ -673,7 +777,8 @@ TEST_CASE("live kind table: empty_is_normal and the MCP row caps are the recorde
         {"hw_memory", 256},  {"hw_processors", 256}, {"battery", 64}, {"thermal", 256},
         {"smart", 128},      {"volumes", 256},     {"adapters", 256}, {"wifi", 16},
         {"users", 256},      {"netconfig", 1000},  {"arp", 1000},     {"dns_cache", 1000},
-        {"listening", 1000}, {"connections", 1000},   {"services", 1000},  {"capture_sources", 64}};
+        {"listening", 1000}, {"connections", 1000},   {"services", 1000},  {"capture_sources", 64},
+        {"process_tree", 2000}};
     for (const auto& [k, cap] : caps) {
         CAPTURE(k);
         CHECK(live::resolve_dashboard_kind(k)->mcp_max_rows == cap);
@@ -971,8 +1076,8 @@ TEST_CASE("live kind table: the OpenAPI kind enums and the empty-answer sentence
     }
     // The 400 text the route answers lists the same kinds.
     CHECK(live::rest_kind_list("|") ==
-          "uptime|processes|services|users|netconfig|arp|dns_cache|listening|connections|"
-          "capture_sources|disk|hw_disks|hw_memory|hw_processors|hw_drivers|battery|thermal|smart|"
+          "uptime|processes|process_tree|services|users|netconfig|arp|dns_cache|listening|"
+          "connections|capture_sources|disk|hw_disks|hw_memory|hw_processors|hw_drivers|battery|thermal|smart|"
           "volumes|adapters|wifi");
     // The shapes only services and capture_sources carry: the OS of a services answer and the
     // sources of a capture_sources answer, both in the response schema.

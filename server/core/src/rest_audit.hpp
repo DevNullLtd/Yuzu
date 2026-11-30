@@ -89,9 +89,7 @@
 ///     written BEFORE the read, so a historical lens row can say `success`
 ///     for a read that rendered the degraded placeholder.
 ///   * the 22 `device.live.<kind>` verbs, one per kind of the one live kind
-///     table (`live_model.hpp`; the twenty-one served kinds are uptime, processes, disk, the eight
-///     hardware and disk kinds, adapters, wifi, services, netconfig, arp, dns_cache, listening,
-///     connections, users and capture_sources; process_tree is dashboard-only; the per-device
+///     table (`live_model.hpp`; all 22 kinds are served by the per-device
 ///     live read: REST `POST /api/v1/dex/devices/{id}/live` and MCP
 ///     `get_device_live`) audit BEFORE the dispatch with `result="requested"`
 ///     and fail closed: the row says only that the probe was authorised and
@@ -99,7 +97,12 @@
 ///     audit is on). What happened afterwards is a later `failure` row on the
 ///     same verb (nothing sent, a permission withdrawn or unreadable) or the
 ///     answer itself; the MCP tool adds a generic `mcp.get_device_live` row
-///     after a successful answer. The device-page "Get live info" panel
+///     after a successful answer. process_tree is a two-command read: its
+///     `requested` row names both pairs, and an answer served WITHOUT the
+///     connections (Linux, an unreadable OS, a refused or late second pair)
+///     adds a set-and-proceed `partial` row of the same verb, detail
+///     `connections_omitted reason=<token>`; the request itself is still an
+///     `ok` (no new outcome word and no metric change). The device-page "Get live info" panel
 ///     audits AFTER the dispatch (`dispatched`/`no_agents`, set-and-proceed).
 /// These postures are a known, accepted split across surfaces, not a bug in
 /// any one of them — an auditor reading raw rows must not assume one meaning
