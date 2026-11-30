@@ -418,6 +418,10 @@ struct FileProbeJob {
     /// handle is closed here on the worker), so the owner can tell a slot that is no longer on
     /// the directory's parent. One more open per sentinel-driven check, none per periodic one.
     bool verify_parent{false};
+    /// The standalone re-arm of a watched directory's sentinel: open the PARENT of `dir`, read
+    /// its identity and return the handle. Nothing else: `dir` itself is not opened, no walk,
+    /// no probe hook. The result is never `ok` (it carries no directory handle).
+    bool parent_only{false};
 
     /// Whether `p` is on a remote filesystem: a UNC path, or a drive whose type is remote.
     /// A remote parent is not armed (named not covered). Runs on the detached worker:
@@ -559,6 +563,13 @@ struct FileProbeJob {
     FileProbeResult operator()() {
         if (verify_only)
             return verify();
+        if (parent_only) {
+            FileProbeResult r;
+            r.mode = WatchMode::Target;
+            r.stage = "parent-only";
+            open_parent(dir, r);
+            return r;
+        }
         FileProbeResult r;
         if (hook && *hook)
             (*hook)(dir); // test seam: may park (a hung/unresponsive path) or throw
@@ -889,6 +900,10 @@ struct DirWatch {
     std::uint64_t verify_slot_id{0};     ///< ... of this slot
     Clock::time_point debt_wait_since{}; ///< first pass the debt was due and not launched; {} = none
     bool debt_starved{false};            ///< that wait passed three floors (counted and warned once)
+    /// The outstanding standalone re-arm job, engaged once its launch is published. Watched
+    /// directories only: a shelter's sentinel is re-armed through a dependent's probe.
+    std::optional<DetachedCall<FileProbeResult>> sentinel_call;
+    std::uint64_t sentinel_gen{0};       ///< mechanism-global gen stamped when a re-arm is staged
     /// From a path loss until the next successful commit. While set, a record naming this
     /// directory pulls its retry forward (bounded by the sentinel floor). Its own scalar: the
     /// fault_reason pointer cannot serve, a failed re-establishment overwrites it.
@@ -911,6 +926,9 @@ struct FilePassWork {
         /// member: every discovery staging site aggregate-initialises the first
         /// five positionally.
         bool verify{false};
+        /// A standalone sentinel re-arm (launched on rearm_lane_, `gen` is the watch's
+        /// sentinel_gen). After `verify`, for the same positional-initialisation reason.
+        bool rearm{false};
     };
     struct Notice {
         enum class Kind : std::uint8_t { Emit, Fault } kind{Kind::Emit};
@@ -1033,7 +1051,8 @@ public:
     /// sees it.
     WindowsFileMechanism(std::shared_ptr<std::atomic<std::size_t>> f3_counter,
                          std::chrono::milliseconds path_verify)
-        : probe_lane_(f3_counter, kProbeLaneCap), verify_lane_(std::move(f3_counter), kVerifyLaneCap) {
+        : probe_lane_(f3_counter, kProbeLaneCap), verify_lane_(f3_counter, kVerifyLaneCap),
+          rearm_lane_(std::move(f3_counter), fsn::kSentinelArmConcurrency) {
         path_verify_ms_.store(path_verify.count() < 0 ? kFilePathVerifyDefault.count()
                                                       : path_verify.count(),
                               std::memory_order_relaxed);
@@ -1447,6 +1466,15 @@ public:
         for (auto& [dirkey, slot] : dirs_)
             if (slot)
                 slot->verify_call.reset();
+        // A re-arm job may be parked in its parent open. Abandoning its call is the same narrow
+        // shutdown exception: the result owns at most an UNASSOCIATED handle, which the worker
+        // closes when it finishes. Counted like an abandoned probe.
+        for (auto& [dirkey, slot] : dirs_)
+            if (slot && slot->sentinel_call) {
+                if (!slot->sentinel_call->done())
+                    quarantined_.fetch_add(1, std::memory_order_relaxed);
+                slot->sentinel_call.reset();
+            }
         // NOTE: destroying an abandoned DetachedCall<FileProbeResult> under
         // mu_ here (rather than staging it off-lock like every other path in
         // this file) is a deliberate, narrow exception at shutdown only: a
@@ -1714,6 +1742,7 @@ public:
         d.sweep_passes = sweep_passes_.load(std::memory_order_relaxed);
         d.stash_dropped = stash_dropped_.load(std::memory_order_relaxed);
         d.probe_workers_active = probe_lane_.active_workers();
+        d.sentinel_rearm_workers = rearm_lane_.active_workers();
         // Parent-directory watch, the "sentinel" (#7877 F2).
         const auto ld = [](const std::atomic<std::uint64_t>& a) {
             return a.load(std::memory_order_relaxed);
@@ -1845,7 +1874,7 @@ private:
         // unwatch()) touches at most a small, fixed number of entries — cheap
         // headroom, not a derived bound (mirrors spark_registry.cpp watch()'s
         // own local `discards` reservation).
-        w.stale_calls.reserve(2);
+        w.stale_calls.reserve(3); // a probe call, a verify call and a sentinel re-arm call
         w.dead_results.reserve(2);
         w.dead_watches.reserve(2);
         w.old_handles.reserve(4); // a commit may discard a parent handle as well as the old one
@@ -2497,6 +2526,68 @@ private:
         sentinel_completion_failed_.fetch_add(1, std::memory_order_relaxed);
         orphan_sentinel_members_locked(s.id, fsn::UnarmedReason::ReadFailed, now);
         drop_sentinel(&s); // `s` is gone after this
+    }
+
+    /// `w` is a watched directory with a live read, no sentinel, and a timed re-arm scheduled.
+    /// The wake clause uses exactly this; the launch adds the time test. Under mu_.
+    [[nodiscard]] bool rearm_pending_locked(const DirWatch& w) const noexcept {
+        return w.sentinel_id == 0 && !w.sentinel_call && w.sentinel_retry_at != Clock::time_point{} &&
+               verify_eligible(w) && !w.path_lost && w.probe == ProbeState::Idle;
+    }
+    [[nodiscard]] bool rearm_due_locked(const DirWatch& w, Clock::time_point now) const noexcept {
+        return rearm_pending_locked(w) && now >= w.sentinel_retry_at;
+    }
+
+    /// Stage the standalone re-arm job for `w`: a parent-only open on the re-arm lane. The retry
+    /// time is restamped FIRST, on the attempt and before anything allocates, so a job that
+    /// hangs or a staging that throws is retried on the schedule and never at once (the timed
+    /// retry the legacy file guard lacks). Caller has pre-reserved work.probe_launches. Under mu_.
+    void stage_rearm_locked(DirWatch& w, FilePassWork& work, Clock::time_point now) {
+        w.sentinel_retry_at =
+            fsn::rearm_retry_class(w.sentinel_reason) == fsn::RearmRetry::FlatTenBase
+                ? now + 10 * backend_retry_base()
+                : now + doubled(backend_retry_base(), w.sentinel_attempts + 1, kFileBackendRetryCap);
+        std::wstring dirkey_copy = w.map_key;
+        FileProbeJob job;
+        job.dir = w.dir;
+        job.parent_only = true;
+        job.sentinel_open_hook = sentinel_open_hook_;
+        w.sentinel_gen = ++gen_;
+        work.probe_launches.push_back({std::move(dirkey_copy), w.sentinel_gen, std::move(job),
+                                       DetachedLaunch::LaunchFailed, std::nullopt, false, true});
+    }
+
+    /// Consume a finished re-arm job, if any: attach the sentinel from the parent handle it
+    /// brought. A successful re-arm owes the directory a check whose Same stages a resync (the
+    /// directory went unwatched from above for a while); a failed one leaves the watch unarmed
+    /// with its reason and its next retry, set by the attach. Under mu_.
+    void harvest_rearm_locked(DirWatch& w, FilePassWork& work, Clock::time_point now) {
+        if (!w.sentinel_call)
+            return;
+        auto r = w.sentinel_call->try_take();
+        if (!r)
+            return; // still running (possibly parked in its open)
+        w.sentinel_call.reset();
+        if (!r->has_value()) {
+            sentinel_rearm_failed_.fetch_add(1, std::memory_order_relaxed);
+            if (w.sentinel_id == 0)
+                set_sentinel_unarmed_locked(w, fsn::UnarmedReason::Error, 0, now);
+            return;
+        }
+        FileProbeResult res = std::move(**r);
+        if (w.sentinel_id == 0 && verify_eligible(w) && !w.path_lost) {
+            res.id = w.dir_id; // the identity this watch HOLDS: what a record's file id is matched to
+            if (attach_sentinel_locked(w, fsn::MemberKind::Target, res, work))
+                note_sentinel_debt_locked(w, fsn::DebtCause::Rearm, now);
+            else
+                sentinel_rearm_failed_.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (res.parent_handle) { // not consumed: dispose off-lock when there is room
+            try {
+                work.old_handles.push_back(std::move(res.parent_handle));
+            } catch (...) {
+            }
+        }
     }
 
     /// The 64-bit file id a notify record can carry for the object `id` names, or nullopt
@@ -3736,6 +3827,8 @@ private:
         std::array<DirWatch*, kVerifyLaneCap> picks{};  // periodic
         std::array<DirWatch*, kVerifyLaneCap> spicks{}; // sentinel debt
         std::size_t npick = 0, nspick = 0, due_periodic = 0, due_sentinel = 0;
+        std::array<DirWatch*, fsn::kSentinelArmConcurrency> rearm_picks{};
+        std::size_t nrearm = 0;
         const std::size_t active = verify_lane_.active_workers();
         const std::size_t room = active < kVerifyLaneCap ? kVerifyLaneCap - active : 0;
         for (auto& [dirkey, slot] : dirs_) {
@@ -3807,6 +3900,22 @@ private:
                 harvest_verify_locked(w, work);
                 if (w.path_lost)
                     break; // harvest just found the path lost: same rule as above
+                harvest_rearm_locked(w, work, now);
+                if (rearm_due_locked(w, now)) {
+                    // The gate: at most kSentinelArmConcurrency re-arm WORKERS alive (the lane's
+                    // physical count, plus what this pass has already picked). A due re-arm the
+                    // gate refuses restamps its OWN due time before the wake is computed, so it
+                    // can never be a zero-timeout spin.
+                    if (parent_sentinel_off_) {
+                        w.sentinel_retry_at = {};
+                        w.sentinel_reason = fsn::UnarmedReason::Disabled;
+                    } else if (fsn::rearm_admitted(rearm_lane_.active_workers() + nrearm)) {
+                        rearm_picks[nrearm++] = &w;
+                    } else {
+                        w.sentinel_retry_at = fsn::gate_restamp(now, sweep_cadence());
+                        sentinel_gate_deferred_.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
                 if (w.confirmation_due) {
                     // Shelter confirmation (discover/attach race): an
                     // intermediate directory may have appeared between the
@@ -3913,6 +4022,20 @@ private:
                         std::swap(picks[i], picks[i - 1]);
                 }
                 break;
+            }
+        }
+        // Re-arm jobs are staged AFTER the loop, so the discovery probes of this pass launch
+        // first. A failure to stage one is caught HERE: the pass itself succeeds, so the
+        // pass-failure backoff would never engage, and the due time was already restamped
+        // (stage_rearm_locked stamps before it allocates).
+        for (std::size_t i = 0; i < nrearm; ++i) {
+            try {
+                stage_rearm_locked(*rearm_picks[i], work, now);
+            } catch (...) {
+                DirWatch& rw = *rearm_picks[i];
+                rw.sentinel_retry_at = fsn::failure_restamp(now, admission_seed(), rw.sentinel_attempts + 1,
+                                                            kFileAdmissionBackoffCap);
+                sentinel_local_failures_.fetch_add(1, std::memory_order_relaxed);
             }
         }
         const fsn::PickQuota quota = fsn::pick_quota(room, due_sentinel, due_periodic, sentinel_turn_);
@@ -4032,6 +4155,13 @@ private:
                     wake = std::min(wake, w.resync_retry_at);
                     any = true;
                 }
+                if (w.sentinel_call) {
+                    wake = std::min(wake, now + cadence); // a re-arm job posts nothing either
+                    any = true;
+                } else if (rearm_pending_locked(w)) {
+                    wake = std::min(wake, w.sentinel_retry_at); // restamped by every refusal
+                    any = true;
+                }
                 if (w.confirmation_due) {
                     // Due immediately - sweep_probes_locked's own Idle branch
                     // stages the confirmation probe on the very next pass
@@ -4102,6 +4232,25 @@ private:
     /// top-of-loop reserve() in run() — see its own comment.
     void reconcile_probe_launches_locked(FilePassWork& work) noexcept {
         for (auto& pl : work.probe_launches) {
+            if (pl.rearm) {
+                // A standalone sentinel re-arm. A launch that did not start (refused, failed,
+                // or the pass threw first) is an admission refusal, NOT an attempt: the retry
+                // is re-seeded on the admission schedule.
+                auto rit = dirs_.find(pl.dirkey);
+                DirWatch* rw = (rit != dirs_.end() && rit->second) ? rit->second.get() : nullptr;
+                const bool current = rw && rw->sentinel_gen == pl.gen && !rw->sentinel_call;
+                if (pl.job || pl.status != DetachedLaunch::Launched || !pl.call) {
+                    if (current)
+                        rw->sentinel_retry_at = fsn::gate_restamp(Clock::now(), admission_seed());
+                    continue;
+                }
+                sentinel_rearm_launched_.fetch_add(1, std::memory_order_relaxed);
+                if (current && rw->sentinel_id == 0)
+                    rw->sentinel_call = std::move(pl.call);
+                else
+                    work.stale_calls.push_back(std::move(*pl.call));
+                continue;
+            }
             if (pl.verify) {
                 // An identity verification: no Pending/Deferred bookkeeping. A
                 // launched one is published only if its watch is still the one it
@@ -4187,9 +4336,10 @@ private:
     void run_off_lock(FilePassWork& work) {
         bool had_probe_launches = false; // discovery probes only: the test hook below models a probe
         for (auto& pl : work.probe_launches) {
-            if (!pl.verify)
+            if (!pl.verify && !pl.rearm)
                 had_probe_launches = true;
-            auto lr = (pl.verify ? verify_lane_ : probe_lane_).launch(std::move(*pl.job));
+            auto lr = (pl.rearm ? rearm_lane_ : pl.verify ? verify_lane_ : probe_lane_)
+                          .launch(std::move(*pl.job));
             pl.job.reset();
             pl.status = lr.status;
             pl.call = std::move(lr.call);
@@ -4761,6 +4911,10 @@ private:
             work.stale_calls.push_back(std::move(*w.verify_call)); // capacity: reserve_discard_capacity
             w.verify_call.reset();
         }
+        if (w.sentinel_call) {
+            work.stale_calls.push_back(std::move(*w.sentinel_call)); // capacity: as above
+            w.sentinel_call.reset();
+        }
         w.probe = ProbeState::Idle; // no further retry is meaningful once retired
         detach_sentinel_locked(w, fsn::MemberKind::Target); // before the retire below (#7877 F2)
         release_ancestor_locked(w);
@@ -4992,7 +5146,10 @@ private:
                     // throw lands from here on, so unwind_pass_locked's
                     // consumed-completion recovery still applies correctly
                     // even if the very first reserve() call is what throws.
-                    const std::size_t cap = dirs_.size() + ancestors_.size() + 1;
+                    // + kSentinelArmConcurrency: at most that many re-arm jobs are staged,
+                    // launched and reconciled per pass.
+                    const std::size_t cap =
+                        dirs_.size() + ancestors_.size() + 1 + fsn::kSentinelArmConcurrency;
                     work.probe_launches.reserve(cap);
                     work.stale_calls.reserve(cap);
                     work.dead_results.reserve(cap);
@@ -5056,7 +5213,7 @@ private:
                 // real_completion branch above; `work.consumed` stays
                 // nullptr here regardless (no completion to recover on
                 // this branch), so no ordering concern.
-                const std::size_t cap = dirs_.size() + 1;
+                const std::size_t cap = dirs_.size() + 1 + fsn::kSentinelArmConcurrency;
                 work.probe_launches.reserve(cap);
                 work.stale_calls.reserve(cap);
                 work.dead_results.reserve(cap);
@@ -5121,6 +5278,11 @@ private:
 
     SparkDetachedLane probe_lane_;
     SparkDetachedLane verify_lane_; ///< identity verifications only (#5719 item 5)
+    /// Standalone sentinel re-arm jobs only (#7877 F2). A lane of its own so that its
+    /// active_workers() is the PHYSICAL count of re-arm workers, abandoned ones included (an
+    /// abandoned call's worker is still parked in its open), and so that a hung parent open can
+    /// never take one of the discovery lane's slots. Same F3 counter as the other two lanes.
+    SparkDetachedLane rearm_lane_;
 
     // Parent-directory watches (#7877 F2). All under mu_.
     /// Live slots by folded parent path. A slot retired in place (its move to the retiring

@@ -19230,11 +19230,41 @@ TEST_CASE("File spark (real mechanism): a parent replaced under a directory that
     // Mutation M31: no parent revalidation at a sentinel-driven Same -> the slot stays on the
     // OLD parent, armed and deaf, and this stays 0.
     CHECK(eventually([&] { return rig.d().sentinel_stale_slot == 1; }, kDeafBound));
-    const auto d = rig.d();
-    CHECK(d.sentinel_unarmed[static_cast<std::size_t>(file_sentinel::UnarmedReason::Stale)] == 1);
-    CHECK(d.sentinel_refcount_mismatch == 0);
-    CHECK(rig.faulted() == 0);
-    CHECK(d.pass_failed == 0);
+    {
+        const auto d = rig.d();
+        CHECK(d.sentinel_unarmed[static_cast<std::size_t>(file_sentinel::UnarmedReason::Stale)] == 1);
+        CHECK(d.sentinel_refcount_mismatch == 0);
+        CHECK(rig.faulted() == 0);
+        CHECK(d.pass_failed == 0);
+    }
+    // The stale member is re-armed at once, on a FRESH slot for the new parent, without the
+    // directory itself being probed again.
+    const auto probes = rig.d().probe_launched;
+    REQUIRE(eventually(
+        [&] {
+            const auto x = rig.d();
+            return x.sentinel_armed == 2 && x.live_sentinels == 1 && x.sentinel_members == 1;
+        },
+        kDeafBound));
+    CHECK(rig.d().probe_launched == probes);
+    CHECK(rig.d().sentinel_rearm_launched >= 1);
+    // ... and the new slot hears the directory: let the re-arm's own check and fire finish,
+    // then a round trip under the NEW parent fires again.
+    std::size_t last = rig.fired();
+    REQUIRE(eventually(
+        [&] {
+            std::this_thread::sleep_for(700ms); // more than two floors
+            const auto now = rig.fired();
+            const bool same = now == last;
+            last = now;
+            return same;
+        },
+        kDeafBound));
+    const auto fired1 = rig.fired();
+    f2_round_trip(rig.tree.watched);
+    CHECK(eventually([&] { return rig.fired() >= fired1 + 1; }, kDeafBound));
+    CHECK(rig.d().sentinel_stale_slot == 1);
+    CHECK(rig.d().sentinel_refcount_mismatch == 0);
 }
 
 TEST_CASE("File spark (real mechanism): a parent that stays refused after an arm makes one stale "
@@ -19277,6 +19307,9 @@ TEST_CASE("File spark (real mechanism): a parent that stays refused after an arm
     CHECK(rig.fired() == fired_settled);
     CHECK(d.sentinel_verify_launched == launched_settled);
     CHECK(d.sentinel_unarmed_now_target == 1);
+    // One immediate re-arm for the stale transition; it is refused, and the refused retry is
+    // the flat 10 x 60 s here, so no second one runs inside this case.
+    CHECK(d.sentinel_rearm_launched == 1);
     CHECK(rig.faulted() == 0);
 }
 
@@ -19605,6 +19638,188 @@ TEST_CASE("File spark (real mechanism): the confirming check after a re-establis
     REQUIRE(eventually([&] { return rig.faulted() >= 2; }, kDeafBound));
     CHECK(rig.d().path_lost_flaps == 1);
     std::filesystem::rename(away, rig.tree.watched, ec);
+}
+
+TEST_CASE("File spark (real mechanism): a parent watch that could not be armed is re-armed on a "
+          "timer, without the watched directory being probed again (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    auto deny = std::make_shared<std::atomic<bool>>(true);
+    const auto controls = [&] {
+        auto ctl = f2_controls();
+        ctl.backend_retry_base = 100ms; // so the refused-open retry (ten times the base) is 1 s
+        ctl.sentinel_open_hook = [deny](std::wstring_view) -> unsigned long {
+            return deny->load(std::memory_order_acquire) ? 5 : 0; // ERROR_ACCESS_DENIED
+        };
+        return ctl;
+    };
+    F2Rig rig("rearm", controls());
+    REQUIRE(rig.d().live_sentinels == 0);
+    REQUIRE(f2_unarmed(*rig.raw, file_sentinel::UnarmedReason::Denied) >= 1);
+    REQUIRE(eventually([&] { return rig.fired() >= rig.d().synthetic_fires; }, kDeafBound));
+    const auto fired0 = rig.fired();
+    const auto probes0 = rig.d().probe_launched;
+
+    deny->store(false, std::memory_order_release); // the access-control fix
+    // Mutation M22: no timed re-arm -> the watch stays unarmed until its next establishment.
+    REQUIRE(eventually([&] { return rig.d().live_sentinels == 1; }, kDeafBound));
+    {
+        const auto d = rig.d();
+        CHECK(d.sentinel_armed == 1);
+        CHECK(d.sentinel_rearm_launched >= 1);
+        CHECK(d.probe_launched == probes0); // the directory itself was never re-probed
+        CHECK(d.sentinel_unarmed_now_target == 0);
+        CHECK(d.sentinel_refcount_mismatch == 0);
+    }
+    // The directory went unwatched from above for a while: the re-arm's check stages a resync.
+    CHECK(eventually([&] { return rig.fired() >= fired0 + 1; }, kDeafBound));
+    CHECK(rig.d().sentinel_same_resync >= 1);
+    CHECK(rig.d().sentinel_rearm_workers == 0);
+    CHECK(rig.d().pass_failed == 0);
+    CHECK(rig.faulted() == 0);
+}
+
+TEST_CASE("File spark (real mechanism): stop() does not wait for a re-arm job parked in its "
+          "parent open (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    F2Tree tree("rearm_stop");
+    auto f3 = std::make_shared<std::atomic<std::size_t>>(0);
+    auto gate = std::make_shared<F2Gate>();
+    auto first = std::make_shared<std::atomic<bool>>(true);
+    Collector got;
+    {
+        F2GateRelease release_at_exit{gate};
+        SparkEngine engine;
+        auto mech = make_file_mechanism(f3, 0ms);
+        ISparkMechanism* raw = mech.get();
+        REQUIRE(engine.register_mechanism(SparkType::File, std::move(mech)).has_value());
+        auto ctl = f2_controls();
+        ctl.backend_retry_base = 100ms;
+        ctl.sentinel_open_hook = [gate, first](std::wstring_view) -> unsigned long {
+            if (first->exchange(false, std::memory_order_acq_rel))
+                return 5; // the in-commit open is refused: the watch starts unarmed
+            gate->wait_if_parking(); // the re-arm job's open parks
+            return 0;
+        };
+        REQUIRE(set_file_test_controls_for_test(*raw, std::move(ctl)));
+        gate->park.store(true, std::memory_order_release);
+        auto c = engine.register_consumer("c", got.handler());
+        REQUIRE(c.has_value());
+        auto sub = engine.arm(*c, file_spec(tree.file.string()));
+        REQUIRE(sub.has_value());
+        engine.start();
+        REQUIRE(eventually(
+            [&] { return deaf_coverage(engine, *sub) == SparkCoverage::Notification; }, kDeafBound));
+        REQUIRE(eventually([&] { return gate->parked.load() >= 1; }, kDeafBound));
+        REQUIRE(f2_counters(*raw).sentinel_rearm_workers == 1);
+        const auto t0 = std::chrono::steady_clock::now();
+        engine.stop();
+        const auto took = std::chrono::steady_clock::now() - t0;
+        INFO("stop() took " << std::chrono::duration_cast<std::chrono::milliseconds>(took).count()
+                            << " ms with one re-arm job parked");
+        CHECK(took < 3000ms);
+        CHECK(f3->load(std::memory_order_acquire) >= 1); // the parked worker is still counted
+    }
+    // Released (the scope guard): the worker finishes, closes its handle and is uncounted.
+    CHECK(eventually([&] { return f3->load(std::memory_order_acquire) == 0; }, kDeafBound));
+    std::error_code ec;
+    std::filesystem::rename(tree.base, tree.root / "base_renamed", ec);
+    CHECK_FALSE(ec); // no handle left below `base`
+}
+
+TEST_CASE("File spark (real mechanism): a fifth re-arm waits behind four parked ones without "
+          "spinning, and abandoned re-arm workers still count (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    std::vector<std::unique_ptr<F2Tree>> trees;
+    for (int i = 0; i < 6; ++i)
+        trees.push_back(std::make_unique<F2Tree>(("rearm_gate_" + std::to_string(i)).c_str()));
+    auto gate = std::make_shared<F2Gate>();
+    F2GateRelease release_at_exit{gate};
+    // Phase 1: every parent open is refused. Phase 2: the first FOUR opens park; any later one
+    // is refused at once (so a re-established watch stays unarmed without parking a probe).
+    auto phase2 = std::make_shared<std::atomic<bool>>(false);
+    auto parks_left = std::make_shared<std::atomic<int>>(4);
+    Collector got;
+    SparkEngine engine;
+    auto mech = make_file_mechanism(nullptr, 0ms);
+    ISparkMechanism* raw = mech.get();
+    REQUIRE(engine.register_mechanism(SparkType::File, std::move(mech)).has_value());
+    auto ctl = f2_controls();
+    ctl.backend_retry_base = 100ms; // refused-open retry: 1 s
+    ctl.sentinel_open_hook = [gate, phase2, parks_left](std::wstring_view) -> unsigned long {
+        if (!phase2->load(std::memory_order_acquire))
+            return 5;
+        if (parks_left->fetch_sub(1, std::memory_order_acq_rel) > 0) {
+            gate->wait_if_parking();
+            return 0;
+        }
+        return 5;
+    };
+    REQUIRE(set_file_test_controls_for_test(*raw, std::move(ctl)));
+    auto c = engine.register_consumer("c", got.handler());
+    REQUIRE(c.has_value());
+    std::vector<SparkSpec> specs;
+    std::vector<SparkEngine::SubscriptionId> subs;
+    for (int i = 0; i < 5; ++i) {
+        specs.push_back(file_spec(trees[i]->file.string()));
+        auto s = engine.arm(*c, specs.back());
+        REQUIRE(s.has_value());
+        subs.push_back(*s);
+    }
+    engine.start();
+    REQUIRE(eventually(
+        [&] {
+            for (const auto s : subs)
+                if (deaf_coverage(engine, s) != SparkCoverage::Notification)
+                    return false;
+            return f2_counters(*raw).sentinel_unarmed_now_target == 5;
+        },
+        kDeafBound));
+    gate->park.store(true, std::memory_order_release);
+    phase2->store(true, std::memory_order_release);
+    // Preconditions first: four re-arm workers parked, and the fifth watch refused by the gate.
+    REQUIRE(eventually([&] { return gate->parked.load() == 4; }, kDeafBound));
+    REQUIRE(eventually([&] { return f2_counters(*raw).sentinel_gate_deferred >= 2; }, kDeafBound));
+    REQUIRE(f2_counters(*raw).sentinel_rearm_workers == 4);
+    const auto p0 = f2_counters(*raw).sweep_passes;
+    std::this_thread::sleep_for(1500ms);
+    const auto passes = f2_counters(*raw).sweep_passes - p0;
+    INFO("sweep passes in 1500 ms with four re-arm jobs parked and a fifth due: " << passes);
+    // Mutation M35: a due re-arm the gate refused is not restamped -> a zero timeout, thousands.
+    CHECK(passes <= 200);
+
+    // Abandon the four parked jobs: disarm and re-arm their watches a few times. The workers
+    // are still parked in their opens, so they still hold the lane (the physical count), and
+    // the re-established watches (refused at once by the hook) stay behind the gate.
+    for (int round = 0; round < 5; ++round) {
+        for (int i = 0; i < 5; ++i) {
+            engine.disarm(subs[i]);
+            auto s = engine.arm(*c, specs[i]);
+            REQUIRE(s.has_value());
+            subs[i] = *s;
+        }
+        const auto d = f2_counters(*raw);
+        CHECK(d.sentinel_rearm_workers == 4); // never above four, and not freed by the unwatch
+    }
+    // Discovery is not affected by the parked re-arm workers: a FRESH watch still establishes.
+    // Mutation M42 (the lane half): re-arm jobs on the discovery lane -> they hold its slots.
+    CHECK(f2_counters(*raw).probe_workers_active == 0);
+    auto fresh = engine.arm(*c, file_spec(trees[5]->file.string()));
+    REQUIRE(fresh.has_value());
+    CHECK(eventually(
+        [&] { return deaf_coverage(engine, *fresh) == SparkCoverage::Notification; }, kDeafBound));
+    CHECK(gate->parked.load() == 4);
+
+    phase2->store(false, std::memory_order_release); // later opens: refused again, never parked
+    gate->release();
+    CHECK(eventually([&] { return f2_counters(*raw).sentinel_rearm_workers == 0; }, kDeafBound));
+    const auto d = f2_counters(*raw);
+    CHECK(d.pass_failed == 0);
+    CHECK(d.sentinel_refcount_mismatch == 0);
+    CHECK(raw->stats().watch_rejected_total == 0);
+    engine.disarm(*fresh);
+    for (const auto s : subs)
+        engine.disarm(s);
+    engine.stop();
 }
 
 TEST_CASE("File spark (real mechanism): a failed ancestor re-arm plus a failing re-probe faults "
