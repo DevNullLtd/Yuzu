@@ -30,7 +30,6 @@
 #include "tag_routes.hpp"
 #include "test_route_sink.hpp"
 
-#include "test_mgmt_group_pg_helper.hpp"
 #include "test_tag_store_pg_helper.hpp"
 
 #include "../test_helpers.hpp"
@@ -374,18 +373,15 @@ TEST_CASE("POST /api/tags/set: happy path writes the tag, audits success, and tr
     CHECK(h.push_calls[0] == "agent-1");
 }
 
-TEST_CASE("POST /api/tags/set: a service tag write creates no management group (#6352)",
+TEST_CASE("POST /api/tags/set: a service tag write is stored and answers 200 (#6352)",
           "[server][routes][tag_routes][rest][pg]") {
-    // The route used to create a dynamic `Service: <value>` group as a side
-    // effect of a `service` tag write. `tag::Deps` now holds no handle on any
-    // group store, so this case cannot fail by construction on this route: it
-    // documents the intent and runs against a real group store. The guard
-    // that fails if the side effect returns is the source tripwire in the
-    // wiring case at the end of this file (added later in the same PR).
+    // The route used to create a dynamic `Service: <value>` group as a side effect of a
+    // `service` tag write. `tag::Deps` now holds no handle on any group store, so a
+    // "no group was created" assertion here could not fail on this route: this case
+    // pins only the route's own effect (status and the stored tag). The pin against the
+    // side effect returning is the closed-set source tripwire in the wiring case at the
+    // end of this file, "no service-group creation is reachable from the tag routes".
     PgHarness h;
-    yuzu::test::ManagementGroupStorePg groups;
-    auto before = groups->list_groups_checked();
-    REQUIRE(before.has_value());
 
     auto r = h.sink.Post("/api/tags/set",
                          R"({"agent_id":"agent-1","key":"service","value":"printers"})");
@@ -397,11 +393,6 @@ TEST_CASE("POST /api/tags/set: a service tag write creates no management group (
     REQUIRE(tags->size() == 1);
     CHECK((*tags)[0].key == "service");
     CHECK((*tags)[0].value == "printers");
-
-    CHECK_FALSE(groups->find_group_by_name("Service: printers").has_value());
-    auto after = groups->list_groups_checked();
-    REQUIRE(after.has_value());
-    CHECK(after->size() == before->size());
 }
 
 TEST_CASE("POST /api/tags/set: an out-of-set value for a closed category is a 400, audited "
@@ -693,25 +684,111 @@ TEST_CASE("tag_routes: wiring -- server.cpp still calls register_tag_routes",
     CHECK(src.find("register_tag_routes(") != std::string::npos);
 }
 
-// #6352: best-effort lexical backstop. No route creates a management group as a
-// side effect of a `service` tag write: the server helper is gone and nothing in
-// the two tag-route files or server.cpp may name it or call the one function
-// that helper fed. A string scan, not proof: a renamed helper would pass. The
-// behavioural cases above are the real pins on the REST and legacy routes.
-// `refresh_dynamic_membership(` has no production caller today; its removal or
-// replacement belongs to the dynamic-membership work, which owns the second
-// string.
+// #6352: best-effort lexical backstop, closed-set rather than name-only. A string scan, not
+// proof: it cannot see a differently named helper that builds a group some other way, so the
+// behavioural cases for the REST v1 route (test_rest_tag_routes.cpp) and MCP `set_tag`
+// (test_mcp_server.cpp) stay the real pins there. What it pins:
+//   1. the removed helper's name appears in none of the files that handle a tag write or build
+//      the server;
+//   2. `refresh_dynamic_membership(` has no production caller in those files (its removal or
+//      replacement belongs to the dynamic-membership work, which owns that string);
+//   3. `create_group(` is called exactly once in server.cpp (the root "All Devices" bootstrap)
+//      and never in the tag route files, whatever a new helper is called;
+//   4. the removed `ServiceGroupFn` parameter does not come back through a later merge, in
+//      the production tree or in a test call site.
+namespace {
+
+std::string read_whole_file(const std::filesystem::path& path) {
+    std::ifstream in(path);
+    REQUIRE(in.is_open());
+    return std::string{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+}
+
+std::size_t count_occurrences(const std::string& haystack, const std::string& needle) {
+    std::size_t n = 0;
+    for (auto pos = haystack.find(needle); pos != std::string::npos;
+         pos = haystack.find(needle, pos + needle.size()))
+        ++n;
+    return n;
+}
+
+} // namespace
+
 TEST_CASE("tag_routes: wiring -- no service-group creation is reachable from the tag routes",
           "[server][routes][tag_routes]") {
 #ifndef YUZU_SERVER_SRC_DIR
 #error "YUZU_SERVER_SRC_DIR must be injected by tests/meson.build."
 #endif
-    for (const char* file : {"server.cpp", "tag_routes.cpp", "rest_api_v1.cpp"}) {
-        INFO("file: " << file);
-        std::ifstream in(std::filesystem::path(YUZU_SERVER_SRC_DIR) / file);
-        REQUIRE(in.is_open());
-        std::string src{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
-        CHECK(src.find("ensure_service_management_group") == std::string::npos);
-        CHECK(src.find("refresh_dynamic_membership(") == std::string::npos);
+    const std::filesystem::path src_dir{YUZU_SERVER_SRC_DIR};
+
+    SECTION("the removed helper is named in no tag-handling or server file") {
+        for (const char* file : {"server.cpp", "tag_routes.cpp", "tag_routes.hpp",
+                                 "rest_api_v1.cpp", "mcp_server.cpp", "dashboard_routes.cpp"}) {
+            INFO("file: " << file);
+            INFO("a service tag write must not create a management group (#6352): the removed "
+                 "helper must not return, and nothing here may refresh dynamic membership");
+            const std::string src = read_whole_file(src_dir / file);
+            CHECK(src.find("ensure_service_management_group") == std::string::npos);
+            CHECK(src.find("refresh_dynamic_membership(") == std::string::npos);
+        }
+    }
+
+    SECTION("create_group( is called once in server.cpp (the root bootstrap) and never in the "
+            "tag route files") {
+        // A new caller of ManagementGroupStore::create_group in server.cpp, or any call from a
+        // tag route, is a new group-creation path. It needs its own ManagementGroup:Write
+        // check and audit row, and a deliberate change to these counts.
+        INFO("server.cpp must call create_group( once (the root group bootstrap) and the tag route"
+             " files never: another call is a new group-creation path that needs its own"
+             " ManagementGroup:Write check and audit row (#6352)");
+        CHECK(count_occurrences(read_whole_file(src_dir / "server.cpp"), "create_group(") == 1);
+        CHECK(count_occurrences(read_whole_file(src_dir / "tag_routes.cpp"), "create_group(") == 0);
+        CHECK(count_occurrences(read_whole_file(src_dir / "tag_routes.hpp"), "create_group(") == 0);
+    }
+
+    SECTION("the removed ServiceGroupFn parameter is in no production or test file") {
+        // RestApiV1::register_routes lost its ServiceGroupFn parameter, and its call sites
+        // lost the matching positional `{}`. A merge of dev that adds a call site written
+        // against the old signature still compiles when the argument that follows is
+        // `{}`-constructible, and silently shifts every later argument. If this fails after a
+        // merge, remove the extra `{}` (the old `service_group_fn` slot) from that call site
+        // so each later argument is back in its own parameter. The names are searched in the
+        // production tree and in every test file except this one, which names them here.
+        // YUZU_TEST_GOLDEN_DIR is tests/unit/server/golden, so its parent is the directory
+        // holding the server test sources (no new meson define is needed).
+#ifndef YUZU_TEST_GOLDEN_DIR
+#error "YUZU_TEST_GOLDEN_DIR must be injected by tests/meson.build."
+#endif
+        const std::filesystem::path test_dir =
+            std::filesystem::path{YUZU_TEST_GOLDEN_DIR}.parent_path();
+        REQUIRE(std::filesystem::exists(test_dir / "test_tag_routes.cpp"));
+
+        std::size_t scanned = 0;
+        const auto scan_tree = [&](const std::filesystem::path& root, bool skip_this_file) {
+            for (const auto& entry : std::filesystem::recursive_directory_iterator(root)) {
+                if (!entry.is_regular_file())
+                    continue;
+                const auto ext = entry.path().extension().string();
+                if (ext != ".cpp" && ext != ".hpp" && ext != ".h")
+                    continue;
+                if (skip_this_file && entry.path().filename() == "test_tag_routes.cpp")
+                    continue;
+                INFO("file: " << entry.path().string());
+                INFO("the ServiceGroupFn parameter of RestApiV1::register_routes was removed; if "
+                     "this follows a merge of dev, delete the extra {} (the old service_group_fn "
+                     "slot) from that call site so every later argument binds to its own "
+                     "parameter");
+                const std::string src = read_whole_file(entry.path());
+                CHECK(src.find("service_group_fn") == std::string::npos);
+                CHECK(src.find("ServiceGroupFn") == std::string::npos);
+                ++scanned;
+            }
+        };
+        scan_tree(src_dir, false);
+        const std::size_t production_files = scanned;
+        scan_tree(test_dir, true);
+        // A wrong directory would scan nothing and pass: floor both counts.
+        CHECK(production_files > 100);
+        CHECK(scanned - production_files > 100);
     }
 }
