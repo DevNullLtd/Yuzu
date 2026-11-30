@@ -1711,6 +1711,8 @@ TEST_CASE("POST and DELETE /management-groups/{id}/roles: a session or permissio
         REQUIRE(h.audits.size() == 2);
         CHECK(h.audits[1].result == "failure");
         CHECK(h.audits[1].detail == "permission_revoked someone:Viewer");
+        CHECK(h.audits[1].bound);
+        CHECK(h.audits[1].principal == "tester");
     }
 
     SECTION("unassign role, another principal resolves") {
@@ -1739,6 +1741,8 @@ TEST_CASE("POST and DELETE /management-groups/{id}/roles: a session or permissio
         REQUIRE(h.audits.size() == 2);
         CHECK(h.audits[1].result == "failure");
         CHECK(h.audits[1].detail == "permission_revoked held:Viewer");
+        CHECK(h.audits[1].bound);
+        CHECK(h.audits[1].principal == "tester");
     }
 }
 
@@ -1809,6 +1813,7 @@ TEST_CASE("DELETE /management-groups/{id}/roles: a group id longer than any grou
                                     body, "application/json");
     REQUIRE(at_bound);
     CHECK(at_bound->status == 200);
+    CHECK(h.audits.size() == 2); // the idempotent call writes its attempted and success rows
     h.audits.clear();
 
     // The route has no group-exists answer on purpose: a row naming a group that is gone must
@@ -1947,8 +1952,56 @@ TEST_CASE("POST /management-groups/{id}/roles: a group id longer than any group'
         auto res = h.sink.Post(path, body);
         REQUIRE(res);
         CHECK(res->status == 404);
+        CHECK(res->body.find("group not found") != std::string::npos);
         CHECK(h.audits.empty());
     }
+}
+
+// The two orderings audit-log.md states for an over-256-byte group id (in production the HTTP
+// router answers 404 first for any path over 256 bytes; these are the handlers' own orders): POST
+// checks the permission first, DELETE bounds the id first.
+TEST_CASE("POST and DELETE /management-groups/{id}/roles: a caller without the permission and an "
+          "over-256-byte group id: POST is 403, DELETE is 404, neither writes a management_group "
+          "row (#6969)",
+          "[pg][rest][mgmt_group][6969][audit-first]") {
+    GroupRolesHarness h;
+    h.perm_override = [](const std::string& securable, const std::string& op) {
+        return !(securable == "ManagementGroup" && op == "Write");
+    };
+    const std::string path = "/api/v1/management-groups/" + std::string(257, 'a') + "/roles";
+    const std::string body = R"({"principal_id":"someone","role_name":"Viewer"})";
+
+    auto post = h.sink.Post(path, body);
+    REQUIRE(post);
+    CHECK(post->status == 403);
+    auto del = h.sink.dispatch("DELETE", path, body, "application/json");
+    REQUIRE(del);
+    CHECK(del->status == 404);
+    for (const auto& row : h.audits) {
+        INFO(row.action << " " << row.result);
+        CHECK_FALSE(row.action.starts_with("management_group."));
+    }
+}
+
+TEST_CASE("POST and DELETE /management-groups/{id}/roles: a fleet-wide caller is asked for the "
+          "fleet-wide permission twice, at the first gate and again at the re-check (#6969)",
+          "[pg][rest][mgmt_group][6969][audit-first]") {
+    GroupRolesHarness h;
+    const std::string gid = make_group(h, "mg-roles-fleet-probe-count");
+    const std::string path = "/api/v1/management-groups/" + gid + "/roles";
+
+    h.write_probes = 0;
+    auto post = h.sink.Post(path, R"({"principal_id":"someone","role_name":"Viewer"})");
+    REQUIRE(post);
+    CHECK(post->status == 201);
+    CHECK(h.write_probes == 2);
+
+    h.write_probes = 0;
+    auto del = h.sink.dispatch("DELETE", path, R"({"principal_id":"someone","role_name":"Viewer"})",
+                               "application/json");
+    REQUIRE(del);
+    CHECK(del->status == 200);
+    CHECK(h.write_probes == 2);
 }
 
 TEST_CASE("POST /management-groups/{id}/roles: a lost group_not_found failure row marks the "

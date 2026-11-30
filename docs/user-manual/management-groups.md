@@ -542,7 +542,7 @@ Two gauges are exposed on the `/metrics` endpoint, refreshed on every scrape:
 | Cascade delete | Deleting a group cascade-deletes all children, memberships, and role assignments |
 | Dynamic scope syntax | Same as the scope engine (see `docs/yaml-dsl-spec.md` section on scope expressions) |
 | Visibility filtering | Non-admin users see only agents in groups where they hold a role assignment |
-| Text bounds | A group name, a parent id, a group id and an agent id are each at most 256 bytes. A group name and a parent id must not contain control characters or invalid UTF-8. A value that breaks a bound is refused with `400` (`404` for a group id over 256 bytes in a member path) before any audit row is written; the Settings form shows the refusal text inline instead of answering `400`. An agent id with a control byte or invalid UTF-8 is also `400`, but writes a `denied` audit row (`detail=invalid_agent_id`) |
+| Text bounds | A group name, a parent id, a group id and an agent id are each at most 256 bytes. A group name and a parent id must not contain control characters or invalid UTF-8. A value that breaks a bound is refused with `400` (`404` for a group id over 256 bytes in a member or role path) before any audit row is written; the Settings form shows the refusal text inline instead of answering `400`. An agent id with a control byte or invalid UTF-8 is also `400`, but writes a `denied` audit row (`detail=invalid_agent_id`) |
 
 ## Planned Features
 
