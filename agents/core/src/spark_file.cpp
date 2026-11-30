@@ -2571,11 +2571,12 @@ private:
 
     /// A slot armed in the plain record layout because the extended read was refused with a
     /// non-transient error `err`, with a resource-class one on a shelter (never retried), or
-    /// with a resource-class one on a watched directory after three retried refusals, on the
-    /// fourth (kSentinelExtendedTransientStrikes): it matches by NAME only, for the life of the slot, and a
-    /// rename of a member through its 8.3 short name is reported under the alias alone (rig
-    /// probe P3), so it is not seen on this slot. One counted, logged line per slot, because a
-    /// slot is armed once. The log call is caught. Under mu_.
+    /// with a resource-class one on a watched directory's fourth consecutive such refusal (the
+    /// first three were retried; kSentinelExtendedTransientStrikes), or any shelter's first: it
+    /// matches by NAME only, for the life of the slot, and a rename of a member through its 8.3
+    /// short name is reported under the alias alone (rig probe P3), so it is not seen on this
+    /// slot. One counted, logged line per slot, because a slot is armed once. The log call is
+    /// caught. Under mu_.
     void note_extended_downgrade_locked(const ParentSentinel& s, DWORD err) noexcept {
         sentinel_extended_downgraded_.fetch_add(1, std::memory_order_relaxed);
         try {
@@ -2660,7 +2661,8 @@ private:
                                  .count());
             else
                 spdlog::warn("spark_file: '{}' has no parent-directory watch ({}, err={}); a rename "
-                             "of this directory is noticed only by the periodic check, if that is on",
+                             "of this directory is noticed only by the periodic check, if that is on and the "
+                             "directory has a file id",
                              ::yuzu::log_key_token(fs::path(w.dir).string()),
                              fsn::unarmed_reason_token(reason), err);
         } catch (...) {
@@ -2984,7 +2986,16 @@ private:
                             // is idle, about every 300 s), and its strikes live on the shared
                             // shelter, burned by each dependent's commit with no schedule between
                             // attempts; so a shelter takes the downgrade below at once, as it did
-                            // before this retry existed (UP-G8C-1, UP-G8C-2).
+                            // before this retry existed: a shelter has no timed re-arm of its
+                            // own and its strike count is shared by every dependent's commit, so
+                            // a retried refusal would leave a single-dependent shelter unarmed
+                            // for the 300 s re-confirmation and let four dependents strike it
+                            // out in one pass.
+                            // Known residual: a watched directory A that shares the parent slot
+                            // with a shelter below it is not retried if the SHELTER's attach
+                            // creates the slot first (the shelter downgrades the slot to plain
+                            // and the Target then reuses it): A is name-only for the life of the
+                            // slot, counted by sentinel_name_only.
                             sentinel_extended_transient_.fetch_add(1, std::memory_order_relaxed);
                             err = first_err;
                             strikes_after = w.extended_strikes + 1;
