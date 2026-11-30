@@ -35,14 +35,20 @@ For every workflow under .github/workflows and every composite action under
 - no other `with:` value is a quoted string left open on its line or a plain
   value continued onto a deeper line, either of which could swallow the
   `flavor:` line;
-- no file holds a line-break-like or BOM character (U+000B, U+000C, U+0085,
-  U+2028, U+2029, U+FEFF), which YAML, the action and Python could split
-  differently; no `uses:` value holds a backslash (a YAML escape could spell
-  the action's name past the match); and no file names `INPUT_FLAVOR`, the
-  environment variable the action reads its flavor input from;
-- every non-comment mention of the action is a step this test parsed, so a
-  step written in a form the parser does not recognise fails instead of being
-  skipped;
+- no step-level key of such a step holds a quoted string left open on its
+  line or a `{`/`[` flow value, either of which could hide a decoy `with:`;
+- in every file, every line with a `uses` key is the plain form
+  `uses: <ref>` (optionally after `- `, optionally with a ` # comment`): no
+  quotes, escapes, flow mappings, or a value on the next line, any of which
+  could spell the action's name past the match; no file holds a
+  line-break-like or BOM character (U+000B, U+000C, U+0085, U+2028, U+2029,
+  U+FEFF), which YAML, the action and Python could split differently; and no
+  file names `INPUT_FLAVOR`, the environment variable the action reads its
+  flavor input from;
+- every non-comment mention of the action, counted after decoding YAML
+  `\\xHH`/`\\uHHHH`/`\\UHHHHHHHH` escapes and escaped line breaks, is a step this
+  test parsed, so a step written in a form the parser does not recognise
+  fails instead of being skipped;
 - release.yml has at least one such step, so the test cannot pass by matching
   nothing.
 
@@ -67,7 +73,9 @@ RELEASE_NAME = ".github/workflows/release.yml"
 
 ACTION = r"[A-Za-z0-9_.-]+/(?:metadata-action|ghaction-docker-meta)@"
 USES_RE = re.compile(rf"""^(\s*)(-\s+)?uses:\s*["']?{ACTION}""", re.IGNORECASE)
-USES_LINE_RE = re.compile(r"^\s*(-\s+)?uses\s*:", re.IGNORECASE)
+ANY_USES_RE = re.compile(r"""(^|[\s{,\[])["']?uses["']?\s*:""", re.IGNORECASE)
+PLAIN_USES_RE = re.compile(r"""^\s*(-\s+)?uses: [^\s"'#,{}\[\]\\]+( +#.*)?$""")
+ESCAPE_RE = re.compile(r"\\x([0-9a-fA-F]{2})|\\u([0-9a-fA-F]{4})|\\U([0-9a-fA-F]{8})")
 MENTION_RE = re.compile(ACTION, re.IGNORECASE)
 BLOCK_SCALAR_RE = re.compile(r"^[|>][+-]?\d*\s*(#.*)?$")
 WITH_ANY_RE = re.compile(r"^(-\s+)?with\s*:", re.IGNORECASE)
@@ -76,7 +84,7 @@ PLAIN_KEY_RE = re.compile(r"^[a-z][a-z0-9_-]*:( |$)")
 FLAVOR_ANY_RE = re.compile(r"""^["']?flavor["']?\s*:""", re.IGNORECASE)
 FLAVOR_INLINE_RE = re.compile(r"^flavor: latest=false( +#.*)?$")
 FLAVOR_BLOCK_RE = re.compile(r"^flavor: \|-?( +#.*)?$")
-ODD_BREAKS = "\x0b\x0c\x85  ﻿"
+ODD_BREAKS = "\x0b\x0c\x85\u2028\u2029\ufeff"
 
 M_FORM = "flavor is not `flavor: latest=false` or `flavor: |` then `latest=false`"
 M_BLOCK = "flavor block is not exactly the line `latest=false`, two spaces past `flavor:`"
@@ -193,14 +201,39 @@ def flavor_problem(lines, f, w_end, child_ind):
     return None
 
 
+def decoded(text):
+    """The text with YAML escaped line breaks joined and hex escapes decoded."""
+    text = re.sub(r"\\\n\s*", "", text)
+    return ESCAPE_RE.sub(lambda m: chr(int(m.group(1) or m.group(2) or m.group(3), 16)), text)
+
+
+def step_key_problems(lines, start, end, key_ind):
+    """Step-level keys holding an open quote or a flow value."""
+    found = []
+    for j in range(start, end):
+        if not is_content(lines[j]) or indent(lines[j]) not in (key_ind, key_ind - 2):
+            continue
+        stripped = lines[j].strip()
+        if stripped.startswith("- "):
+            stripped = stripped[2:].lstrip()
+        if ":" not in stripped:
+            continue
+        value = stripped.split(":", 1)[1].strip()
+        if open_quote(value):
+            found.append(f"line {j + 1}: step key holds a quoted string left open on its line")
+        elif value[:1] in ("{", "["):
+            found.append(f"line {j + 1}: step key holds a flow value")
+    return found
+
+
 def file_problems(name, lines):
     found = []
     odd = [i + 1 for i, ln in enumerate(lines) if any(c in ln for c in ODD_BREAKS)]
     if odd:
         found.append(f"{name}: line-break-like or BOM character on line(s) {odd}")
     for i, ln in enumerate(lines):
-        if USES_LINE_RE.match(ln) and "\\" in ln:
-            found.append(f"{name}:{i + 1}: backslash in a `uses:` value")
+        if is_content(ln) and ANY_USES_RE.search(ln) and not PLAIN_USES_RE.match(ln):
+            found.append(f"{name}:{i + 1}: `uses` line is not a plain `uses: <ref>`")
         if is_content(ln) and "input_flavor" in ln.lower():
             found.append(f"{name}:{i + 1}: names INPUT_FLAVOR, the action's flavor input")
     return found
@@ -212,7 +245,8 @@ def problems(texts):
     for name, text in texts.items():
         lines = text.split("\n")
         found.extend(file_problems(name, lines))
-        mentions = sum(1 for ln in lines if is_content(ln) and MENTION_RE.search(ln))
+        mentions = sum(1 for ln in decoded(text).split("\n")
+                       if is_content(ln) and MENTION_RE.search(ln))
         parsed = 0
         for i, line in enumerate(lines):
             if not USES_RE.match(line):
@@ -224,6 +258,10 @@ def problems(texts):
                 continue
             parsed += 1
             start, end, key_ind = bounds
+            keyed = step_key_problems(lines, start, end, key_ind)
+            if keyed:
+                found.extend(f"{where}: {p}" for p in keyed)
+                continue
             withs = [j for j in range(start, end)
                      if is_content(lines[j]) and indent(lines[j]) in (key_ind, key_ind - 2)
                      and WITH_ANY_RE.match(lines[j].strip())]
@@ -355,7 +393,7 @@ class MetadataActionFlavor(unittest.TestCase):
             "inline expression": (
                 r.replace(FLAVOR, "          flavor: latest=false,${{ inputs.extra }}\n", 1), M_FORM),
             "inline no-break space before #": (
-                r.replace(FLAVOR, "          flavor: latest=false #,latest=auto\n", 1), M_FORM),
+                r.replace(FLAVOR, "          flavor: latest=false\xa0#,latest=auto\n", 1), M_FORM),
             "quoted inline": (r.replace(FLAVOR, "          flavor: \"latest=false\"\n", 1), M_FORM),
             "doubled single quote": (r.replace(FLAVOR, "          flavor: 'latest=false'''\n", 1), M_FORM),
             "empty flavor": (r.replace(FLAVOR, "          flavor: \"\"\n", 1), M_FORM),
@@ -386,20 +424,42 @@ class MetadataActionFlavor(unittest.TestCase):
             "with: with an anchor": (
                 r.replace(META_WITH, "# v6.2.0\n        with: &w\n", 1), "not a bare `with:`"),
             "line separator inside the flavor": (
-                r.replace(FLAVOR, flavor_block("latest=false latest=auto"), 1), "line-break-like or BOM"),
+                r.replace(FLAVOR, flavor_block("latest=false\u2028latest=auto"), 1), "line-break-like or BOM"),
             "BOM in the flavor": (
-                r.replace(FLAVOR, flavor_block("latest=false", "﻿latest=auto"), 1), "line-break-like or BOM"),
+                r.replace(FLAVOR, flavor_block("latest=false", "\ufefflatest=auto"), 1), "line-break-like or BOM"),
             "escaped action name in uses": (
                 no_flavor.replace(USES, 'uses: "docker/metadata\\x2daction@', 1).replace(
                     "# v6.2.0\n        with:", '" # v6.2.0\n        with:', 1),
-                "backslash in a `uses:` value"),
+                "not a plain `uses: <ref>`"),
+            "escaped action name on the line after uses": (
+                no_flavor.replace(USES, 'uses:\n          "docker/metadata\\x2daction@', 1).replace(
+                    "# v6.2.0\n        with:", '" # v6.2.0\n        with:', 1),
+                "not a plain `uses: <ref>`"),
+            "escaped line break in the action name": (
+                no_flavor.replace(USES, 'uses: "docker/metadata-\\\n          action@', 1).replace(
+                    "# v6.2.0\n        with:", '" # v6.2.0\n        with:', 1),
+                "not a plain `uses: <ref>`"),
+            "quoted uses key": (
+                no_flavor.replace(USES, '"uses": docker/metadata-action@', 1), "not a plain `uses: <ref>`"),
+            "escaped uses key and action name": (
+                no_flavor.replace(USES, '"u\\x73es": "docker/metadata\\x2daction@', 1).replace(
+                    "# v6.2.0\n        with:", '" # v6.2.0\n        with:', 1),
+                "non-comment mentions of metadata-action but"),
+            "flow-style step": (
+                no_flavor.replace("        id: meta\n        " + USES,
+                                  "        id: meta\n      - {name: x, uses: docker/metadata-action@", 1).replace(
+                    "# v6.2.0\n        with:", "}\n        with:", 1),
+                "not a plain `uses: <ref>`"),
+            "decoy with: inside an open step name": (
+                no_flavor.replace("        id: meta\n", "        id: meta\n        name2: \"x\n", 1),
+                "step key holds a quoted string left open"),
             "INPUT_FLAVOR in a step env": (
                 r.replace(META_WITH, "# v6.2.0\n        env:\n          INPUT_FLAVOR: latest=auto\n        with:\n", 1),
                 "INPUT_FLAVOR"),
             "quoted uses, no flavor": (
                 no_flavor.replace(USES, 'uses: "docker/metadata-action@', 1).replace(
                     "# v6.2.0\n        with:", '" # v6.2.0\n        with:', 1),
-                "0 `flavor:` keys"),
+                "not a plain `uses: <ref>`"),
             "mixed-case uses, no flavor": (
                 no_flavor.replace(USES, "uses: Docker/Metadata-Action@", 1), "0 `flavor:` keys"),
             "another owner's metadata-action, no flavor": (
