@@ -7747,7 +7747,7 @@ groups:
   #           a drop is a silent compliance failure. Check consumer throughput + queue cap.
   #         runbook_url: "https://docs.yuzu.io/runbooks/spark-queued-dropped"
 
-  # ── yuzu-fleet-spark-rung1 — ACTIVE (the one live-actionable spark signal today) ──
+  # ── yuzu-fleet-spark-rung1: ACTIVE (boot failure and baseline persistence) ──
   # yuzu_fleet_spark_failed is NOT one of the latching counter-sums above: it is a STATE
   # gauge recomputed and cleared on every 15s sweep (an agent that recovers or restarts
   # leaves it within one sweep), and it carries real signal at rung 1 — boot-time
@@ -7863,6 +7863,84 @@ groups:
   #           sweep stopped. Correlate with yuzu_fleet_net_*/agent-online gauges before
   #           reading this as a spark problem.
 
+  # ── yuzu-fleet-spark-mechanism: ACTIVE, Windows File and Registry only (#2084) ──
+  # A fleet CAPABILITY DEFICIT: agents reporting the Spark engine running, minus agents listing
+  # the mechanism in yuzu.spark_mechs (an agent leaves out a mechanism that is inert or was
+  # never registered). Both are server gauges rebuilt each sweep on each core replica.
+  #
+  # WHY THIS QUERY SHAPE (cases SM1 to SM23b in tests/prometheus/yuzu-alerts.test.yml):
+  #  - The deficit is computed from one evaluation instant, THEN carried. A max_over_time on
+  #    each operand instead subtracts peaks taken at different times: while one inert agent's
+  #    counts move between two replicas it reads 0 and the alert does not fire (SM10).
+  #  - A bare instant subtraction returns nothing when no reporting series is visible, which
+  #    restarts `for:` (SM9). last_over_time over a subquery with a 1m step carries the last
+  #    COMPUTED value across such a gap, for under 5 minutes. A computed 0 replaces the carried
+  #    value at the next step, so recovery is not held back by the window (SM5).
+  #  - It does NOT bridge a partial gap, because what is left still computes and can be 0. A
+  #    failed scrape or restart of one replica can therefore restart `for:` (SM21). After a
+  #    server restart, even with only one server, the counts rebuild as agents report back one
+  #    at a time, so healthy agents counted first compute a 0 that resolves a firing alert
+  #    (SM23a) or resets the hold (SM23b); it fires again after the hold once the affected agent
+  #    reports. An accepted limit of this query.
+  #  - The 1m subquery step samples the deficit once a minute whatever the rule interval is, so a
+  #    change shorter than that can be missed, or read as lasting the whole minute.
+  #  - `sum by (job, os)` drops `instance`: a failover in which the affected agent stays counted
+  #    keeps one alert and its `for:` (SM12).
+  #  - `or ... * 0`: the mechanisms series is absent, not 0, when no agent lists the
+  #    mechanism, and a subtraction against an absent series returns nothing (SM7).
+  #  - `mechanism` is a static label: the aggregation yields no `mechanism` label.
+  #
+  # severity=warning: both inputs are agent-self-reported inside the heartbeat trust boundary.
+  # The threshold, window and hold are not derived from fleet data.
+  - name: yuzu-fleet-spark-mechanism
+    rules:
+      - alert: YuzuSparkFileMechanismInert
+        expr: |
+          last_over_time((
+            sum by (job, os) (yuzu_fleet_spark_reporting{os="windows"})
+            - (
+              sum by (job, os) (yuzu_fleet_spark_mechanisms{os="windows",mechanism="file"})
+              or sum by (job, os) (yuzu_fleet_spark_reporting{os="windows"}) * 0
+            )
+          )[5m:1m]) > 0
+        for: 10m
+        labels:
+          severity: warning
+          mechanism: file
+        annotations:
+          summary: "SparkEngine file mechanism missing on about {{ $value }} {{ $labels.os }} agent(s) in job {{ $labels.job }} (last computed)"
+          description: >-
+            As last computed, about {{ $value }} agent(s) reported SparkEngine running without listing
+            the file mechanism. That can include a double count or a value carried after reporting
+            stops. No endpoint is named: check the {{ $labels.os }} agent logs (the runbook lists
+            the log lines and the limits). Legacy Guardian detection is unaffected
+            by this (prefer_spark is off). A resolved alert is not proof of repair: a server restart, even
+            with only one server, can reset the 10 minute hold or resolve the alert.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/guaranteed-state.md#diagnosing-an-inert-file-worker-or-registry-sweeper-windows"
+      - alert: YuzuSparkRegistryMechanismInert
+        expr: |
+          last_over_time((
+            sum by (job, os) (yuzu_fleet_spark_reporting{os="windows"})
+            - (
+              sum by (job, os) (yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry"})
+              or sum by (job, os) (yuzu_fleet_spark_reporting{os="windows"}) * 0
+            )
+          )[5m:1m]) > 0
+        for: 10m
+        labels:
+          severity: warning
+          mechanism: registry
+        annotations:
+          summary: "SparkEngine registry mechanism missing on about {{ $value }} {{ $labels.os }} agent(s) in job {{ $labels.job }} (last computed)"
+          description: >-
+            As last computed, about {{ $value }} agent(s) reported SparkEngine running without listing
+            the registry mechanism. That can include a double count or a value carried after reporting
+            stops. No endpoint is named: check the {{ $labels.os }} agent logs (the runbook lists
+            the log lines and the limits). Legacy Guardian detection is unaffected
+            by this (prefer_spark is off). A resolved alert is not proof of repair: a server restart, even
+            with only one server, can reset the 10 minute hold or resolve the alert.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/guaranteed-state.md#diagnosing-an-inert-file-worker-or-registry-sweeper-windows"
+
   # ── yuzu-guardian-journal - DISABLED, and not only because the journal is inert ──
   #
   # #2298 gate 3. Two independent reasons this group is commented out; BOTH must clear
@@ -7871,7 +7949,7 @@ groups:
   # REASON 1 - inert. The durable lifecycle-audit journal does not run until the
   # prefer_spark cutover, so every yuzu_fleet_guardian_journal_* counter is provably 0
   # in production today and an enabled rule could only fire on a FORGED heartbeat.
-  # (Same reason the spark group above is commented out at rung 1.)
+  # (Same reason the yuzu-fleet-spark counter group above is commented out at rung 1.)
   #
   # REASON 2 - NO CHURN-ROBUST NEW-INCREMENT ALERT EXISTS OVER THIS SHAPE. This one does
   # not clear at the cutover. It clears only when a per-agent axis exists for the

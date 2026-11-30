@@ -19,9 +19,14 @@
 /// Several constants below share a numeric value with a neighbour. That is
 /// coincidental historical pricing, not derivation — each comment says so
 /// explicitly so a future re-tuning of one does not silently drag the other.
+///
+/// The live-read helpers below call `live::kind_is_slow`, so a target that
+/// includes this header needs live_model.cpp at link time.
 
 #include <cstdint>
 #include <string_view>
+
+#include "live_model.hpp" // live::kind_is_slow: the kind table's `slow` flag (pure, no store)
 
 namespace yuzu::server::mcp {
 
@@ -116,26 +121,52 @@ inline constexpr std::int64_t kMcpApprovalPollRetryMs = 30000;
 /// by REST parity, not by shared derivation: they are free to diverge.
 inline constexpr std::int64_t kMcpLiveReadCapRetryMs = 2000;
 
-/// `retry_after_ms` for a live read of a QUICK kind (`uptime`) when the device was reached but did
-/// not answer inside the poll budget. Anchor: the REST twin's 504 `retry_after_ms: 3000`. A quick
-/// kind that has not answered in 25 s is most plausibly not running at all, so the next attempt is
-/// worth making soon; 3 s is the REST route's own pricing of that trade, kept identical so the two
-/// surfaces agree. NOT the hint for `processes`: see `live_read_timeout_retry_ms`.
+/// `retry_after_ms` for a live read of a QUICK kind (any kind the table does not flag `slow`: only
+/// `disk` and `uptime` today) when the device was reached but did not answer inside the poll
+/// budget. Anchor: the REST twin's 504 `retry_after_ms: 3000`. A quick kind that has not answered
+/// in 25 s is most plausibly not running at all, so the next attempt is worth making soon; 3 s is
+/// the REST route's own pricing of that trade, kept identical so the two surfaces agree. That
+/// premise holds for `disk` and `uptime` only: the ten slow kinds (`processes`, `process_tree`
+/// and the eight hardware and disk kinds, named below; see `live_read_timeout_retry_ms`) can still be running, so they do not
+/// get this hint.
 inline constexpr std::int64_t kMcpLiveReadDeviceTimeoutRetryMs = 3000;
 
-/// `retry_after_ms` for a `processes` live read that ended `timeout`. A `processes` run hashes every
+/// `retry_after_ms` for a SLOW live read that ended `timeout`. A `processes` run hashes every
 /// executable image under the plugin's own 120 s action budget (`kActionBudget` in
 /// agents/plugins/processes/src/processes_plugin.cpp), and a retry is a fresh `command_id` that
 /// executes for real, so a retry inside the first run starts a second hash of every image on the
-/// same device. The hint is that budget. The two constants are not linked by a `static_assert`
+/// same device. The hint is that budget. The eight hardware and disk kinds marked slow by owner
+/// decision (2026-11-28) (hw_disks, hw_memory, hw_processors, hw_drivers, battery, thermal, smart
+/// and volumes) reuse the same figure as a CONSERVATIVE price, NOT a measured budget: hw_disks,
+/// hw_memory, hw_processors and hw_drivers can take up to 60 s through WMI on Windows, smart and
+/// volumes have no deadline at all there (so no hint is fully honest for those two, a known
+/// limit), and battery and thermal are fast on Windows but are priced in the same class so one
+/// rule covers every hardware and disk read. The two constants are not linked by a `static_assert`
 /// (the plugin is a separate DSO); the pairing is pinned by tests/test_live_retry_budget_lexical.py, which reads both numbers.
 inline constexpr std::int64_t kLiveReadProcessesTimeoutRetryMs = 120000;
 
+/// The price class of a live read's retry hints. A SLOW kind runs a plugin action whose own budget
+/// is longer than the 25 s poll (so its first run can still be working when a quick-kind retry
+/// arrives, and a retry is a fresh `command_id` that executes for real); every other kind is QUICK.
+enum class LiveKindClass : unsigned char { kQuick, kSlow };
+
+/// The class of the allowlist-resolved kind token, read from the kind table's `slow` flag
+/// (live_model.hpp `LiveKind::slow`): the table is the ONE place that names the slow kinds, and
+/// every retry hint below follows it. Ten kinds are marked: `processes` and `process_tree` (budget
+/// `kActionBudget`, pinned to `kLiveReadProcessesTimeoutRetryMs` by
+/// tests/test_live_retry_budget_lexical.py; `process_tree` is unserved) and the eight hardware and
+/// disk kinds hw_disks, hw_memory, hw_processors, hw_drivers, battery, thermal, smart and volumes
+/// (a conservative price, see above). A token that is not a table row is QUICK.
+[[nodiscard]] inline LiveKindClass live_kind_class(std::string_view kind) {
+    return live::kind_is_slow(kind) ? LiveKindClass::kSlow : LiveKindClass::kQuick;
+}
+
 /// The `retry_after_ms` a live read answers when it ends `timeout`, by the allowlist-resolved kind
-/// token. `processes` is the only slow kind either surface serves; every other token gets the
+/// token. A slow kind (`live_kind_class`) gets the plugin-budget price; every other token gets the
 /// quick-kind price. REST and MCP both call this, so the two cannot disagree.
-[[nodiscard]] inline constexpr std::int64_t live_read_timeout_retry_ms(std::string_view kind) noexcept {
-    return kind == "processes" ? kLiveReadProcessesTimeoutRetryMs : kMcpLiveReadDeviceTimeoutRetryMs;
+[[nodiscard]] inline std::int64_t live_read_timeout_retry_ms(std::string_view kind) {
+    return live_kind_class(kind) == LiveKindClass::kSlow ? kLiveReadProcessesTimeoutRetryMs
+                                                         : kMcpLiveReadDeviceTimeoutRetryMs;
 }
 
 /// `retry_after_ms` for a live read that ended `incomplete` (REST and MCP alike): the device sent
@@ -143,29 +174,31 @@ inline constexpr std::int64_t kLiveReadProcessesTimeoutRetryMs = 120000;
 /// when the caller retries. A retry that lands inside that run only adds device load and starts a
 /// second read of every executable image, so the hint is the poll's own wall deadline (the same
 /// 25 s as `LivePollLimits::deadline`, pinned equal by a `static_assert` in live_read_poll.hpp):
-/// by then a quick kind's first run has finished. This is the QUICK-KIND price: a `processes` run has
-/// a 120 s budget, so `live_read_incomplete_retry_ms` answers `kLiveReadProcessesTimeoutRetryMs` for
-/// it. Deliberately NOT the quick-kind timeout hint above, which fits a device that never answered at
+/// by then a quick kind's first run has finished. This is the QUICK-KIND price: a slow kind (a
+/// `processes` run has a 120 s budget; the hardware and disk kinds are priced conservatively the
+/// same way), is answered `kLiveReadProcessesTimeoutRetryMs` by `live_read_incomplete_retry_ms`. Deliberately NOT the quick-kind timeout hint above, which fits a device that never answered at
 /// all.
 inline constexpr std::int64_t kLiveReadIncompleteRetryMs = 25000;
 
 /// The `retry_after_ms` a live read answers when it ends `incomplete`, by the allowlist-resolved
-/// kind token. A `processes` run can hash for up to 120 s and its first run may still be going when
-/// a 25 s retry arrives, which would start a second hash of every image; it gets the same price as
-/// its `timeout` hint. Every other token gets `kLiveReadIncompleteRetryMs`. REST and MCP both call
-/// this, so the two cannot disagree.
-[[nodiscard]] inline constexpr std::int64_t live_read_incomplete_retry_ms(std::string_view kind) noexcept {
-    return kind == "processes" ? kLiveReadProcessesTimeoutRetryMs : kLiveReadIncompleteRetryMs;
+/// kind token. A slow kind's first run may still be going when a 25 s retry arrives (a `processes`
+/// run can hash for up to 120 s, and a retry would start a second hash of every image); a slow kind
+/// gets the same price as its `timeout` hint. Every other token gets `kLiveReadIncompleteRetryMs`. REST and MCP
+/// both call this, so the two cannot disagree.
+[[nodiscard]] inline std::int64_t live_read_incomplete_retry_ms(std::string_view kind) {
+    return live_kind_class(kind) == LiveKindClass::kSlow ? kLiveReadProcessesTimeoutRetryMs
+                                                         : kLiveReadIncompleteRetryMs;
 }
 
 /// The `retry_after_ms` a live read answers when every read of the response store degraded
 /// (`store_degraded`), by the allowlist-resolved kind token. The device may well have answered, so
 /// a quick kind gets the short store-fault price (`kMcpStoreFaultShortRetryMs`, REST parity). A
-/// `processes` read is different: its first run can still be hashing for up to 120 s, and a retry
-/// is a fresh `command_id` that executes for real, so it gets the same price as its `timeout` and
-/// `incomplete` hints. REST and MCP both call this, so the two cannot disagree.
-[[nodiscard]] inline constexpr std::int64_t live_read_store_degraded_retry_ms(std::string_view kind) noexcept {
-    return kind == "processes" ? kLiveReadProcessesTimeoutRetryMs : kMcpStoreFaultShortRetryMs;
+/// slow read is different: its first run can still be going (a `processes` read hashes for up to
+/// 120 s), and a retry is a fresh `command_id` that executes for real, so a slow kind gets the same
+/// price as its `timeout` and `incomplete` hints. REST and MCP both call this, so the two cannot disagree.
+[[nodiscard]] inline std::int64_t live_read_store_degraded_retry_ms(std::string_view kind) {
+    return live_kind_class(kind) == LiveKindClass::kSlow ? kLiveReadProcessesTimeoutRetryMs
+                                                         : kMcpStoreFaultShortRetryMs;
 }
 
 /// Metric-name symbol for the poll-rate counter (#3344), so the `describe`/
