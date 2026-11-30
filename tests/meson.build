@@ -1257,9 +1257,9 @@ endif
 # cross-platform pure cases of tests/unit/test_spark_file_sentinel.cpp (they compile on every
 # platform, so E is non-empty on Linux and macOS and the checker's 'matched ZERO cases' guard
 # holds) and, on Windows, the parent-watch mechanism cases of test_spark_mechanism.cpp. The
-# Windows figure and its source are in the message of the commit that added the last of those
-# cases, because it rots. Budget: at most 100s standalone on the rig; past that, split E, never
-# raise its timeout.
+# Windows figure and its source are in the message of the commit that last added a case to E
+# (git log -S f2sentinel -- tests/unit/test_spark_mechanism.cpp), because it rots. Budget: at
+# most 100s standalone on the rig; past that, split E, never raise its timeout.
 #
 # The real-DISM cases ([actions][windows_optional_features] in
 # test_windows_optional_features_local_dispatcher.cpp ~157-237) stay in ONE shard

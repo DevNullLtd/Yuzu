@@ -2281,8 +2281,10 @@ private:
     // warned once per episode (the flag clears at a decided Same or a commit; the warn is
     // per watch, the count a debug counter, not exported); verify_refused stays 0 in
     // steady state (it is a tripwire).
-    // LRU turns starvation into lag, it does not remove it; a hung verify of a
-    // watch is not flagged.
+    // LRU turns starvation into lag, it does not remove it. A verify that stays in flight is
+    // flagged once per episode, after fsn::kSentinelDebtStarvedFloors floors (the parent
+    // watch's floor, whether or not the periodic check is on; sentinel_verify_hung_warned),
+    // but it is not ended: it keeps its lane slot until its worker returns.
 
     /// A watch is verifiable only while it holds a live read on a directory whose
     /// identity is known. Under mu_.
@@ -2574,24 +2576,24 @@ private:
     /// the member has just been marked unarmed (the schedule starts) and true when a re-arm job
     /// is being staged (the attempt is restamped before it runs, so a hung job or a failed
     /// staging is retried on the schedule and never at once). `attempts` is the count of failed
-    /// arms in a row that the doubling reads. Every RearmRetry class is handled, so a class
-    /// added to the enum is a compile-time warning here and never a silent fall into doubling;
-    /// Never is not scheduled (an unset time), and a member of that class is not staged at all.
+    /// arms in a row that the doubling reads. The class-to-kind mapping is the pure
+    /// fsn::rearm_when, which names every RearmRetry class and is tested for each, at both
+    /// moments, on every platform: this file is built by MSVC only, where a switch that misses an
+    /// enumerator is not diagnosed at warning level 3, so the total mapping lives where a test
+    /// can see it. An unscheduled member is not staged at all (its retry time is unset).
     [[nodiscard]] Clock::time_point rearm_retry_at(fsn::RearmRetry cls, bool at_staging,
                                                    unsigned attempts, Clock::time_point now) const {
-        switch (cls) {
-        case fsn::RearmRetry::Never:
+        switch (fsn::rearm_when(cls, at_staging)) {
+        case fsn::RearmWhen::Unscheduled:
             return {};
-        case fsn::RearmRetry::FlatTenBase:
+        case fsn::RearmWhen::Now:
+            return now;
+        case fsn::RearmWhen::Flat:
             return now + flat_retry_interval();
-        case fsn::RearmRetry::Doubling:
+        case fsn::RearmWhen::Doubling:
             return now + doubled(backend_retry_base(), attempts, kFileBackendRetryCap);
-        case fsn::RearmRetry::ImmediateThenDoubling:
-            return at_staging ? now + doubled(backend_retry_base(), attempts, kFileBackendRetryCap)
-                              : now;
-        case fsn::RearmRetry::Admission:
-            return at_staging ? now + doubled(backend_retry_base(), attempts, kFileBackendRetryCap)
-                              : fsn::gate_restamp(now, sweep_cadence());
+        case fsn::RearmWhen::Admission:
+            return fsn::gate_restamp(now, sweep_cadence());
         }
         return {};
     }
@@ -2641,8 +2643,9 @@ private:
     /// Called after every change of the list. Scalars plus one caught log line. Under mu_.
     void note_sentinel_retiring_size_locked() noexcept {
         const std::size_t n = sentinel_retiring_.size();
-        if (!sentinel_retiring_cap_latched_ && n >= fsn::kSentinelRetiringCap) {
-            sentinel_retiring_cap_latched_ = true;
+        const fsn::RetiringEdge edge = fsn::retiring_cap_edge(sentinel_retiring_cap_latched_, n);
+        sentinel_retiring_cap_latched_ = edge.latched;
+        if (edge.warn) {
             sentinel_retiring_cap_warned_.fetch_add(1, std::memory_order_relaxed);
             try {
                 spdlog::warn("spark_file: {} parent-directory watch slots are waiting for a "
@@ -2652,8 +2655,6 @@ private:
                              n, fsn::kSentinelRetiringCap / 2);
             } catch (...) {
             }
-        } else if (sentinel_retiring_cap_latched_ && n < fsn::kSentinelRetiringCap / 2) {
-            sentinel_retiring_cap_latched_ = false; // re-armed: the next time it fills is news
         }
     }
 

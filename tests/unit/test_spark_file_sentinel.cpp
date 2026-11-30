@@ -1503,3 +1503,71 @@ TEST_CASE("File sentinel extended read: only a resource-class refusal is held ba
     // Mutation: the predicate always true -> a filesystem that cannot read the extended record
     // never arms at all; always false -> a transient refusal downgrades a slot for life.
 }
+
+TEST_CASE("File sentinel re-arm schedule: every retry class names a kind at both moments, and an "
+          "unknown class is never guessed as doubling (#7877 F2 CA-4)",
+          "[spark][mechanism][f2sentinel]") {
+    // Rows: class, kind when the member is marked unarmed, kind when its re-arm job is staged.
+    struct Row {
+        RearmRetry cls;
+        RearmWhen unarmed;
+        RearmWhen staged;
+    };
+    const std::array<Row, 5> rows{{
+        {RearmRetry::Never, RearmWhen::Unscheduled, RearmWhen::Unscheduled},
+        {RearmRetry::FlatTenBase, RearmWhen::Flat, RearmWhen::Flat},
+        {RearmRetry::Doubling, RearmWhen::Doubling, RearmWhen::Doubling},
+        {RearmRetry::ImmediateThenDoubling, RearmWhen::Now, RearmWhen::Doubling},
+        {RearmRetry::Admission, RearmWhen::Admission, RearmWhen::Doubling},
+    }};
+    // Mutation: a row dropped or a kind swapped (a flat class falling into doubling is the
+    // collapse the review found at the staging site).
+    for (const Row& r : rows) {
+        CHECK(rearm_when(r.cls, false) == r.unarmed);
+        CHECK(rearm_when(r.cls, true) == r.staged);
+    }
+    // Every enumerator is in the table: the last one, plus one, is the table's size. A class
+    // added after Admission without a row here fails this, and so does the mapping below.
+    CHECK(static_cast<std::size_t>(RearmRetry::Admission) + 1 == rows.size());
+    // A value outside the enum is not scheduled, never doubling.
+    const auto unknown = static_cast<RearmRetry>(250);
+    CHECK(rearm_when(unknown, false) == RearmWhen::Unscheduled);
+    CHECK(rearm_when(unknown, true) == RearmWhen::Unscheduled);
+    // And the classes the reasons map to are the ones the rows above describe.
+    CHECK(rearm_when(rearm_retry_class(UnarmedReason::Denied), true) == RearmWhen::Flat);
+    CHECK(rearm_when(rearm_retry_class(UnarmedReason::Stale), false) == RearmWhen::Now);
+    CHECK(rearm_when(rearm_retry_class(UnarmedReason::Root), false) == RearmWhen::Unscheduled);
+}
+
+TEST_CASE("File sentinel retiring list: the bound warns once and is re-armed only below half "
+          "(#7877 F2 SR2-4)",
+          "[spark][mechanism][f2sentinel]") {
+    bool latched = false;
+    std::size_t warns = 0;
+    const auto observe = [&](std::size_t n) {
+        const RetiringEdge e = retiring_cap_edge(latched, n);
+        latched = e.latched;
+        warns += e.warn ? 1u : 0u;
+    };
+    for (std::size_t n = 0; n < kSentinelRetiringCap; ++n)
+        observe(n);
+    CHECK(warns == 0); // below the bound: silent
+    observe(kSentinelRetiringCap);
+    CHECK(warns == 1);
+    // Hovering at and just under the bound, and anywhere above half, never warns again.
+    // Mutation: the latch cleared when the list drops below the bound (not below half) -> one
+    // warning per oscillation.
+    for (int i = 0; i < 10; ++i) {
+        observe(kSentinelRetiringCap - 1);
+        observe(kSentinelRetiringCap);
+        observe(kSentinelRetiringCap / 2);
+    }
+    CHECK(warns == 1);
+    CHECK(latched);
+    observe(kSentinelRetiringCap / 2 - 1); // below half: re-armed
+    CHECK_FALSE(latched);
+    CHECK(warns == 1);
+    observe(kSentinelRetiringCap); // the next time it fills is news again
+    CHECK(warns == 2);
+    // Mutation: a bound of zero or an unlatched warning -> the first loop above would warn.
+}

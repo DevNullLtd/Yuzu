@@ -659,6 +659,56 @@ enum class RearmRetry : std::uint8_t {
     return win32_error == 8 || win32_error == 14 || win32_error == 1450 || win32_error == 1816;
 }
 
+// ── Timed re-arm schedule ────────────────────────────────────────────────────────────────────
+
+/// What kind of time a member's next timed re-arm is stamped with (the pure half of
+/// spark_file.cpp's rearm_retry_at, which turns it into a time point). `at_staging` is false when
+/// the member has just been marked unarmed and true when its re-arm job is being staged: two
+/// classes differ between the two moments, the rest do not. A class this function does not know
+/// (a value added to RearmRetry without a row here) is Unscheduled, never a guess at doubling;
+/// the Linux case lists every class and both moments, so adding one fails it until it is named.
+enum class RearmWhen : std::uint8_t {
+    Unscheduled, ///< no timed re-arm
+    Now,         ///< due at once
+    Flat,        ///< ten times the backend retry base
+    Doubling,    ///< the backend retry base, doubling to its cap
+    Admission    ///< the sweep cadence: an admission refusal, not an attempt
+};
+
+[[nodiscard]] constexpr RearmWhen rearm_when(RearmRetry cls, bool at_staging) noexcept {
+    switch (cls) {
+    case RearmRetry::Never:
+        return RearmWhen::Unscheduled;
+    case RearmRetry::FlatTenBase:
+        return RearmWhen::Flat;
+    case RearmRetry::Doubling:
+        return RearmWhen::Doubling;
+    case RearmRetry::ImmediateThenDoubling:
+        return at_staging ? RearmWhen::Doubling : RearmWhen::Now;
+    case RearmRetry::Admission:
+        return at_staging ? RearmWhen::Doubling : RearmWhen::Admission;
+    }
+    return RearmWhen::Unscheduled;
+}
+
+// ── Retiring-list edge ───────────────────────────────────────────────────────────────────────
+
+struct RetiringEdge {
+    bool latched{false}; ///< the "list is at its bound" state after this observation
+    bool warn{false};    ///< log the one line now
+};
+
+/// The latched edge of the sentinel retiring list: warn once when it REACHES the bound, and
+/// re-arm only when it has fallen below half of it, so a list that hovers at the bound cannot
+/// warn per change. Backlog stays quiet per member; this is its one mechanism-wide line.
+[[nodiscard]] constexpr RetiringEdge retiring_cap_edge(bool latched, std::size_t retiring) noexcept {
+    if (!latched && retiring >= kSentinelRetiringCap)
+        return {true, true};
+    if (latched && retiring < kSentinelRetiringCap / 2)
+        return {false, false};
+    return {latched, false};
+}
+
 // ── Attach decision ──────────────────────────────────────────────────────────────────────────
 //
 // One slot per distinct parent directory, keyed by the folded parent path AND carrying the
