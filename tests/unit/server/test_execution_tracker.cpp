@@ -3573,6 +3573,38 @@ TEST_CASE("ExecutionTracker: #3844 a late device result is sent only while every
     }
 }
 
+TEST_CASE("ExecutionTracker: #3844 a late device result is compared with that device's own row",
+          "[pg][execution_tracker][outbox]") {
+    yuzu::test::ExecutionTrackerPg tracker_bundle;
+    ExecutionTracker& tracker = *tracker_bundle;
+    ExecutionEventBus bus;
+    tracker.set_event_bus(&bus);
+
+    auto id = tracker.create_execution(make_execution());
+    REQUIRE(id.has_value());
+    REQUIRE(tracker.set_agents_targeted(*id, 3)); // two answers leave the run unfinished
+    AgentExecStatus other = failed_device_result();
+    other.agent_id = "agent-2";
+    REQUIRE(tracker.update_agent_status(*id, other));
+    tracker.report_commits_as_failed_for_test(2);
+    CHECK_FALSE(tracker.update_agent_status(*id, failed_device_result()));
+    // Now only the other device's row matches what the late event says.
+    change_stored(tracker_bundle.pool(),
+                  "UPDATE execution_tracker.agent_exec_status SET exit_code = 7 "
+                  "WHERE execution_id = $1 AND agent_id = 'agent-1'",
+                  *id);
+    wait_until_settled(tracker_bundle.pool(), *id);
+    const auto before = bus.snapshot(*id).size();
+
+    for (int pass = 0; pass < 2; ++pass) { // the commits are forgotten, not tried again
+        INFO("pass " << pass);
+        auto got = tracker.poll_event_outbox_once();
+        REQUIRE(got.has_value());
+        CHECK(*got == 0);
+        CHECK(bus.snapshot(*id).size() == before);
+    }
+}
+
 TEST_CASE("ExecutionTracker: #3844 no late device result for a finished run, a running or "
           "made-up result, or an unreadable payload",
           "[pg][execution_tracker][outbox]") {
@@ -3729,6 +3761,29 @@ TEST_CASE("ExecutionTracker: #3844 a failed recovery query keeps the unconfirmed
 
     poll_until(tracker, bus, *id, 1);
     CHECK(bus.snapshot(*id).size() == 1);
+}
+
+TEST_CASE("ExecutionTracker: #3844 a failed late publish does not hold back the window",
+          "[pg][execution_tracker][outbox]") {
+    yuzu::test::ExecutionTrackerPg tracker_bundle;
+    ExecutionTracker& tracker = *tracker_bundle;
+    ExecutionEventBus bus;
+    tracker.set_event_bus(&bus);
+
+    // Not an xid8, so the late publish's read fails on every pass.
+    tracker.remember_unconfirmed_xid_for_test("not-an-xid");
+    insert_other_replica_event(tracker_bundle.pool(), "exec-first", "other", "agent-transition",
+                               "a");
+    wait_until_settled(tracker_bundle.pool(), "exec-first");
+    CHECK_FALSE(tracker.poll_event_outbox_once().has_value()); // still reported
+    CHECK(bus.snapshot("exec-first").size() == 1);
+
+    insert_other_replica_event(tracker_bundle.pool(), "exec-second", "other", "agent-transition",
+                               "b");
+    wait_until_settled(tracker_bundle.pool(), "exec-second");
+    CHECK_FALSE(tracker.poll_event_outbox_once().has_value());
+    CHECK(bus.snapshot("exec-second").size() == 1);
+    CHECK(bus.snapshot("exec-first").size() == 1); // the cursor moved on
 }
 
 TEST_CASE("ExecutionTracker: #3844 settled transactions with no rows are forgotten and "
@@ -4008,6 +4063,8 @@ TEST_CASE("ExecutionTracker: #3844 a horizon above the database's xmin moves dow
     CHECK(bus.snapshot("exec-seen").size() == 1);  // nothing is delivered a second time
     CHECK(bus.snapshot("exec-unread").empty());    // and nothing earlier is read again
     CHECK(rewinds() == 1.0);
+    // Window deliveries are counted: exec-seen and exec-later, once each.
+    CHECK(metrics.counter("yuzu_exec_outbox_poll_published_total").value() == 2.0);
 }
 
 TEST_CASE("ExecutionTracker: #3844 two replicas deliver to each other without "
@@ -5547,19 +5604,19 @@ TEST_CASE("ExecutionTracker: reap_stuck_running_executions does NOT recover "
 // ── #3834: read-degrade counter ─────────────────────────────────────────────
 //
 // yuzu_server_execution_tracker_read_degrade_total{method,reason} is bumped at every degrade
-// branch of the six `_checked` readers. These tests pin: the closed label sets (6 x 3 = 18
-// series, all pre-seeded to 0, label VALUES included), that each reason is attributed to the
-// right (method, reason) pair and to NOTHING else, that the unchecked wrappers that delegate are
-// counted, that a healthy read - including an empty or not-found one - is not a degrade, and that
-// server.cpp still seeds the family once.
+// branch of the six `_checked` readers and overlay_server_outcomes. These tests pin: the closed
+// label sets (7 x 3 = 21 series, all pre-seeded to 0, label VALUES included), that each reason is
+// attributed to the right (method, reason) pair and to NOTHING else, that the unchecked wrappers
+// that delegate are counted, that a healthy read - including an empty or not-found one - is not a
+// degrade, and that server.cpp still seeds the family once.
 //
 // The label values below are spelled here independently of production on purpose: a typo in a
 // production constant must fail a test, not be mirrored by it.
 
 static constexpr const char* kDegradeMetric = "yuzu_server_execution_tracker_read_degrade_total";
-static constexpr std::array<const char*, 6> kDegradeMethods{
+static constexpr std::array<const char*, 7> kDegradeMethods{
     "query_executions", "get_execution", "get_agent_statuses", "get_agent_statuses_for_executions",
-    "get_children",     "get_coverage"};
+    "get_children",     "get_coverage",  "overlay_server_outcomes"};
 static constexpr std::array<const char*, 3> kDegradeReasons{"store_not_open", "pool_acquire_timeout",
                                                             "query_error"};
 
@@ -5569,7 +5626,7 @@ static double degrade_count(yuzu::MetricsRegistry& m, const std::string& method,
 }
 
 // Every series of the family must be 0 except (method, reason), which must be exactly `expected`.
-// Checking all 18 (not just the one) is what catches a branch attributed to the wrong label.
+// Checking all 21 (not just the one) is what catches a branch attributed to the wrong label.
 // Pass method == "" to assert that NOTHING moved.
 static void check_only_degrade_series(yuzu::MetricsRegistry& m, const std::string& method,
                                       const std::string& reason, double expected = 1.0) {
@@ -5621,12 +5678,17 @@ std::vector<DegradeReader> degrade_readers() {
          [](ExecutionTracker& t) { (void)t.get_children_checked("exec-1", std::nullopt); }},
         {"get_coverage",
          [](ExecutionTracker& t) { (void)t.get_coverage_checked("exec-1"); }},
+        {"overlay_server_outcomes",
+         [](ExecutionTracker& t) {
+             std::vector<AgentExecStatus> rows;
+             (void)t.overlay_server_outcomes("exec-1", rows);
+         }},
     };
 }
 
 } // namespace
 
-TEST_CASE("ExecutionTracker: seed_read_degrade_metrics pre-seeds exactly the 18 closed series at 0",
+TEST_CASE("ExecutionTracker: seed_read_degrade_metrics pre-seeds exactly the 21 closed series at 0",
           "[execution_tracker]") {
     yuzu::MetricsRegistry m;
     ExecutionTracker::seed_read_degrade_metrics(m);
@@ -5649,7 +5711,7 @@ TEST_CASE("ExecutionTracker: seed_read_degrade_metrics pre-seeds exactly the 18 
     CHECK(out.find(std::string("# TYPE ") + kDegradeMetric + " counter") != std::string::npos);
 
     // The label VALUES, from this test's own literals: a typo in a production constant would still
-    // give 15 samples, so counting alone is not evidence of what was seeded.
+    // give 21 samples, so counting alone is not evidence of what was seeded.
     for (const char* method : kDegradeMethods)
         for (const char* reason : kDegradeReasons) {
             const std::string expected = std::string(kDegradeMetric) + "{method=\"" + method +
@@ -5796,7 +5858,8 @@ TEST_CASE("ExecutionTracker: a failing statement counts query_error for every _c
     {
         auto lease = bundle.pool().acquire();
         REQUIRE(lease);
-        for (const char* ddl : {"DROP TABLE execution_tracker.agent_exec_status CASCADE",
+        for (const char* ddl : {"DROP TABLE execution_tracker.execution_target CASCADE",
+                                 "DROP TABLE execution_tracker.agent_exec_status CASCADE",
                                 "DROP TABLE execution_tracker.executions CASCADE"}) {
             pg::PgResult r = pg::exec_params(lease.get(), ddl, std::vector<std::string>{});
             REQUIRE(r.status() == PGRES_COMMAND_OK);
@@ -5895,6 +5958,9 @@ TEST_CASE("ExecutionTracker: healthy reads, including empty and not-found ones, 
         CHECK(no_statuses->empty());
         CHECK(tracker.get_agent_statuses_for_executions_checked({"no-such-execution"}).has_value());
         CHECK(tracker.get_agent_statuses_for_executions_checked({}).has_value());
+        std::vector<AgentExecStatus> rows;
+        CHECK(tracker.overlay_server_outcomes(*parent, rows));
+        CHECK(tracker.overlay_server_outcomes("no-such-execution", rows));
         auto no_children = tracker.get_children_checked(*parent, std::nullopt);
         REQUIRE(no_children.has_value());
         CHECK(no_children->children.empty());

@@ -394,7 +394,7 @@ replica sees live execution progress driven from any replica. See
 
 | Metric | Type | Description |
 |---|---|---|
-| `yuzu_exec_outbox_poll_published_total` | counter | Durable `event_outbox` rows re-published onto **this** replica's in-memory SSE bus by the ~2s delivery poll: events written by another server process, plus some of this process's own events from a transaction whose commit was reported failed (completion events, and device results that still stand). On a single-replica deployment it can move after such a report, or after a restart (rows from an earlier server process), so an increase alone does not prove a lost commit acknowledgement. Flat while idle *or* while stalled behind a long-running transaction that pins the substrate's `pg_snapshot_xmin` — the two are not distinguished today (delivery-lag observability is tracked for WS-11). |
+| `yuzu_exec_outbox_poll_published_total` | counter | Durable `event_outbox` rows re-published onto **this** replica's in-memory SSE bus by the ~2s delivery poll: events written by another server process, plus some of this process's own events from a transaction whose commit was reported failed (completion events, and a device's own final result while it still stands on an unfinished run). On a single-replica deployment it can move after such a report, or after a restart (rows from an earlier server process), so an increase alone does not prove a lost commit acknowledgement. Flat while idle *or* while stalled behind a long-running transaction that pins the substrate's `pg_snapshot_xmin` — the two are not distinguished today (delivery-lag observability is tracked for WS-11). |
 | `yuzu_exec_outbox_poll_horizon_rewind_total` | counter | Times the delivery poll found the database's transaction horizon below its cursor (a lossy failover or restore) and moved the cursor down. The poll does not go back for earlier events, so live subscribers may miss events: read a run to confirm its state. Events can still arrive again or late after a change of database history, such as a restore into a new database server (#9106). At most once per such change for each server process that stayed running (one started afterwards records none). An increase with no failover or restore means the database changed underneath the server. |
 | `yuzu_exec_outbox_reap_total` | counter | Aged-out `event_outbox` rows deleted by the clock-guarded 24h retention sweep. |
 | `yuzu_exec_outbox_reap_clock_anomaly_total` | counter | Retention sweep passes DECLINED because the substrate `now()` reading was implausible (forward- or backward-skewed vs the persisted anchor) — the clock-guard refusing to delete under a mistrusted clock. A non-zero/rising value means investigate host/DB clock integrity, not retention. |
@@ -443,7 +443,7 @@ visible on a dashboard.
 
 | Metric | Type | Description |
 |---|---|---|
-| `yuzu_server_execution_tracker_read_degrade_total{method,reason}` | counter | An execution-tracker read returned a degraded answer instead of data. `method` ∈ `query_executions`\|`get_execution`\|`get_agent_statuses`\|`get_agent_statuses_for_executions`\|`get_children`\|`get_coverage` names the reader (it is not an HTTP method). `reason` ∈ `store_not_open`\|`pool_acquire_timeout`\|`query_error` says where the read failed, not why (see below). Pre-seeded to 0 for all 18 combinations. **Diagnostic only — not an availability or user-impact measure:** it also counts the server's own periodic reads (about 4 per minute per replica of `method="query_executions"` with no users at all, more while `/health`, `/api/health`, the health summary or the dashboard health fragment is polled by an authenticated caller), so any database trouble makes it non-zero within one 15 s tick plus the read wait. |
+| `yuzu_server_execution_tracker_read_degrade_total{method,reason}` | counter | An execution-tracker read returned a degraded answer instead of data. `method` ∈ `query_executions`\|`get_execution`\|`get_agent_statuses`\|`get_agent_statuses_for_executions`\|`get_children`\|`get_coverage`\|`overlay_server_outcomes` names the reader (it is not an HTTP method). `reason` ∈ `store_not_open`\|`pool_acquire_timeout`\|`query_error` says where the read failed, not why (see below). Pre-seeded to 0 for all 21 combinations. **Diagnostic only — not an availability or user-impact measure:** it also counts the server's own periodic reads (about 4 per minute per replica of `method="query_executions"` with no users at all, more while `/health`, `/api/health`, the health summary or the dashboard health fragment is polled by an authenticated caller), so any database trouble makes it non-zero within one 15 s tick plus the read wait. |
 
 **How to read it:**
 
@@ -451,6 +451,10 @@ visible on a dashboard.
   execution routes. Some server-internal readers fail open instead: the command-queue-depth gauge
   reads 0, the health summary shows 0 in flight, and the shutdown drain can see 0 running and end
   early. Those were already true; the counter makes them visible.
+- `method="overlay_server_outcomes"` is the read of the devices the response-deadline sweep gave up
+  on. The REST, MCP and dashboard routes that need it answer a degrade, with two exceptions: the
+  Instructions drawer shows the reported results under a notice, and the legacy failed-only rerun
+  counts the reported failures only.
 - `reason="pool_acquire_timeout"` means no database connection was obtained. That is pool
   saturation **or** a database that is unreachable or in connect backoff (or shutdown), so it is
   not by itself a reason to raise `--postgres-pool-size`. Check `yuzu_server_pg_reachable` first:

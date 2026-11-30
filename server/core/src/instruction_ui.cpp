@@ -26,6 +26,8 @@ code{font-family:var(--mds-font-family-mono);font-size:12.5px}
 .empty-state{color:var(--mut);text-align:center;padding:32px 16px;font-size:13.5px;background:var(--surface);border:1px solid var(--line);border-radius:var(--rad-panel)}
 .panel .empty-state,.exec-detail .empty-state{background:none;border:0}
 .exec-detail .empty-state{padding:12px}
+.exec-detail .empty-state.result-degrade-banner{margin-bottom:12px;padding:8px 12px;text-align:left;color:var(--ink2);background:var(--surface2);border:1px solid color-mix(in srgb,var(--warn) 50%,var(--line2));border-radius:var(--rad-panel)}
+.exec-detail .result-degrade-banner b{color:var(--ink)}
 .note{margin-bottom:12px}
 .hint{color:var(--mut);font-size:12.5px}
 /* tables: row skin comes from yuzu.css (.tw table / .panel table) */
@@ -778,9 +780,10 @@ function execStartLiveUpdates(drawerEl, execId) {
   es.addEventListener('heartbeat', function() {});
   es.onerror = function() {
     /* CONNECTING (0) is the auto-reconnect path — let it work. CLOSED (2)
-       means the server refused or ended the stream (410 for a finished run,
-       a stream limit, lapsed auth). Drop the source, then re-read the run
-       once: it may have finished while nothing was listening (#3844). */
+       means a connect or reconnect was refused (410 for a finished run, a
+       stream limit, lapsed auth); a stream that merely ends reconnects. Drop
+       the source, then re-read the run once: it may have finished while
+       nothing was listening (#3844). */
     if (es.readyState !== 2 /* CLOSED */) return;
     execStopLiveUpdates(execId);
     execScheduleDrawerRefresh(drawerEl, execId);

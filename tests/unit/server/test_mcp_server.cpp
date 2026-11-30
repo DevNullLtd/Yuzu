@@ -21164,6 +21164,22 @@ TEST_CASE("MCP list_workflow_executions: a store failure is a retryable error ne
     CHECK_FALSE(body.contains("result"));
 }
 
+TEST_CASE("MCP execute_instruction: the description says a late final result has no counts "
+          "(#3844)",
+          "[mcp][execution]") {
+    McpTestServer ts;
+    ts.start();
+    auto res = ts.call(R"({"jsonrpc":"2.0","method":"tools/list","id":3844})");
+    REQUIRE(res);
+    const auto listed = nlohmann::json::parse(res->body);
+    std::string description;
+    for (const auto& t : listed.at("result").at("tools"))
+        if (t.at("name") == "execute_instruction")
+            description = t.at("description").get<std::string>();
+    CHECK(description.find("A final result that follows a database write reported failed but "
+                           "committed also carries neither count") != std::string::npos);
+}
+
 TEST_CASE("MCP list_workflow_executions: advertised read-only with a bounded input schema",
           "[mcp][workflow][executions][list]") {
     McpTestServer ts;
@@ -54046,7 +54062,7 @@ TEST_CASE("MCP cancel_execution / record_execution_rerun: an unconfirmed or thro
             const auto body = nlohmann::json::parse(res->body);
             const auto advice = body.at("error").at("data").value("remediation", std::string{});
             if (!threw) {
-                CHECK(body["error"]["message"].get<std::string>().find("could not be confirmed") !=
+                CHECK(body.at("error").value("message", std::string{}).find("could not be confirmed") !=
                       std::string::npos);
             }
             // A rerun never changes the original, so only its children show a stored record.

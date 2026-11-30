@@ -3021,6 +3021,8 @@ static const ToolDef kTools[] = {
      "SCOPE: a caller whose Execution:Read is limited to a management group (or absent, or "
      "unresolvable) receives no progress notifications and a final result without "
      "agents_success/agents_failure; poll get_execution_status for the counts it may see. "
+     "A final result that follows a database write reported failed but committed also carries "
+     "neither count, whoever the caller is; read them with get_execution_status. "
      "FALLBACK when not streaming: poll query_responses with the "
      "returned execution_id - an EMPTY result means the run is still in flight, so wait ~2-5s "
      "and retry a few times (or call get_execution_status to confirm a terminal state), or "

@@ -54,28 +54,29 @@ constexpr std::size_t kMaxUnconfirmedXids = 1024;
 constexpr std::size_t kUnconfirmedXidsPerPass = 16;
 
 // Read-degrade observability (#3834, #1675 convention; mirrors InstructionStore's
-// note_read_degrade). One bounded-label counter for the five degrade-distinguishable
-// `_checked` readers, so an operator watching dashboards (not tailing logs) sees the store
-// degrade. Both label sets are CLOSED, and a label value is spelled in exactly ONE place: the
-// two arrays below. The named constants the emit sites use are INDEXED OUT of those arrays and
-// are never spelled a second time, so a value that is emitted but absent from the startup
-// pre-seed (seed_read_degrade_metrics reads the same arrays) cannot occur WHILE every emit site
-// uses them. note_read_degrade itself accepts any string, so that is a convention held by review
-// and the tests, not by the type system. A new `_checked` reader, or a new degrade cause, adds an
-// element to the array first and then names it - never pass a free-form string. The
-// index-to-name pairing is pinned by the tests (a swapped index would put a reader's degrade on
-// another reader's series).
+// note_read_degrade). One bounded-label counter for the degrade-distinguishable `_checked`
+// readers and `overlay_server_outcomes`, so an operator watching dashboards (not tailing logs)
+// sees the store degrade. Both label sets are CLOSED, and a label value is spelled in exactly
+// ONE place: the two arrays below. The named constants the emit sites use are INDEXED OUT of
+// those arrays and are never spelled a second time, so a value that is emitted but absent from
+// the startup pre-seed (seed_read_degrade_metrics reads the same arrays) cannot occur WHILE
+// every emit site uses them. note_read_degrade itself accepts any string, so that is a
+// convention held by review and the tests, not by the type system. A new `_checked` reader, or
+// a new degrade cause, adds an element to the array first and then names it - never pass a
+// free-form string. The index-to-name pairing is pinned by the tests (a swapped index would put
+// a reader's degrade on another reader's series).
 constexpr const char* kReadDegradeMetric = "yuzu_server_execution_tracker_read_degrade_total";
 
 constexpr std::array kReadDegradeMethods{ // CTAD: the compiler counts, so no trailing null slot
     "query_executions", "get_execution", "get_agent_statuses", "get_agent_statuses_for_executions",
-    "get_children",     "get_coverage"};
+    "get_children",     "get_coverage",  "overlay_server_outcomes"};
 constexpr const char* kMethodQueryExecutions = kReadDegradeMethods[0];
 constexpr const char* kMethodGetExecution = kReadDegradeMethods[1];
 constexpr const char* kMethodGetAgentStatuses = kReadDegradeMethods[2];
 constexpr const char* kMethodGetAgentStatusesForExecutions = kReadDegradeMethods[3];
 constexpr const char* kMethodGetChildren = kReadDegradeMethods[4];
 constexpr const char* kMethodGetCoverage = kReadDegradeMethods[5];
+constexpr const char* kMethodOverlayServerOutcomes = kReadDegradeMethods[6];
 
 constexpr std::array kReadDegradeReasons{"store_not_open", "pool_acquire_timeout",
                                          "query_error"};
@@ -796,8 +797,8 @@ bool ExecutionTracker::with_outbox_txn(
     // transaction leaves no rows.
     if (!committed && body_ok && !outbox_xid.empty()) {
         spdlog::warn("ExecutionTracker: outbox transaction {} was reported failed after its writes "
-                     "succeeded; the poll will try to publish any finish event or device result "
-                     "it committed",
+                     "succeeded; if it committed, the poll will try to publish its completion "
+                     "event, and a device's own final result while the run is unfinished",
                      outbox_xid);
         bool forgot_oldest = false;
         {
@@ -1018,9 +1019,10 @@ void ExecutionTracker::seed_read_degrade_metrics(yuzu::MetricsRegistry& metrics)
     // HELP text is 7-bit ASCII (scripts/ci/check-metrics-help-ascii.sh).
     metrics.describe(
         kReadDegradeMetric,
-        "ExecutionTracker reads (the six _checked readers) that returned a degraded answer "
-        "instead of data, by method (query_executions|get_execution|get_agent_statuses|"
-        "get_agent_statuses_for_executions|get_children|get_coverage) and reason: store_not_open (the "
+        "ExecutionTracker reads (the six _checked readers and overlay_server_outcomes) that "
+        "returned a degraded answer instead of data, by method (query_executions|get_execution|"
+        "get_agent_statuses|get_agent_statuses_for_executions|get_children|get_coverage|"
+        "overlay_server_outcomes) and reason: store_not_open (the "
         "tracker never opened; a running server refuses to boot in that state, so this stays 0), "
         "pool_acquire_timeout (no connection lease was obtained: pool saturated, database "
         "unreachable or in connect backoff, or shutdown), query_error (a lease was held and "
@@ -4420,8 +4422,8 @@ std::expected<int, std::string> ExecutionTracker::publish_unconfirmed_commits(PG
     if (res.status() != PGRES_TUPLES_OK)
         return std::unexpected(std::string("event_outbox unconfirmed commits: ") +
                                PQerrorMessage(conn));
-    // Everything is read before anything is published, so a failed read leaves the pass to be
-    // retried whole.
+    // Everything is read before anything is published, so a failed read leaves the whole late
+    // publish to be retried on the next pass.
     struct LateEvent {
         std::string execution_id;
         std::string type;
@@ -4499,9 +4501,9 @@ std::expected<int, std::string> ExecutionTracker::poll_event_outbox_once() {
         return 0;
     }
 
+    // A failed late publish must not hold back the window read below: the ids stay remembered
+    // for the next pass, and the failure is returned once the window has been delivered.
     const auto recovered = publish_unconfirmed_commits(conn);
-    if (!recovered)
-        return recovered;
 
     // s LEFT JOIN outbox: the settle-horizon xmin (s.x) always comes back — even when the
     // window matches no cross-replica rows — so the horizon can advance to the SAME xmin the
@@ -4527,7 +4529,8 @@ std::expected<int, std::string> ExecutionTracker::poll_event_outbox_once() {
         // See FAILOVER / RESTORE above: the window is empty and the horizon moves to xmin below.
         spdlog::warn("ExecutionTracker::poll_event_outbox_once: the database's transaction "
                      "horizon went backwards (xmin {} below cursor {}); moving the cursor down "
-                     "without reading earlier rows again",
+                     "without reading earlier rows again. Live subscribers may miss events, so "
+                     "read a run to confirm its state",
                      cur_xmin, poll_horizon_);
         if (metrics_)
             metrics_->counter("yuzu_exec_outbox_poll_horizon_rewind_total").increment();
@@ -4572,6 +4575,8 @@ std::expected<int, std::string> ExecutionTracker::poll_event_outbox_once() {
                           kPollBatchCap, last_wxid);
         poll_horizon_ = last_wxid;
     }
+    if (!recovered)
+        return std::unexpected(recovered.error());
     return *recovered + published;
 }
 
@@ -4852,14 +4857,21 @@ bool ExecutionTracker::overlay_server_outcomes(
     std::unordered_map<std::string, std::vector<AgentExecStatus>>& by_execution,
     const std::vector<std::string>& execution_ids,
     const std::optional<std::vector<std::string>>& visible_agents) const {
-    if (!open_)
+    if (!open_) {
+        note_read_degrade(metrics_, kMethodOverlayServerOutcomes, kReasonStoreNotOpen);
         return false;
+    }
     if (execution_ids.empty())
         return true;
     auto lease = pool_.try_acquire_for(kReadTimeout);
     if (!lease) {
-        spdlog::warn("ExecutionTracker::overlay_server_outcomes: pool acquire timed out: {}",
-                     pool_.last_error());
+        note_read_degrade(metrics_, kMethodOverlayServerOutcomes, kReasonPoolTimeout);
+        // The drawer repeats this read, so the line is throttled; the counter is not.
+        static RefusalLogThrottle throttle;
+        if (throttle.should_warn("overlay_server_outcomes_no_connection"))
+            spdlog::warn("ExecutionTracker::overlay_server_outcomes: could not get a database "
+                         "connection: {}",
+                         pool_.last_error());
         return false;
     }
     std::vector<std::string_view> views(execution_ids.begin(), execution_ids.end());
@@ -4874,6 +4886,7 @@ bool ExecutionTracker::overlay_server_outcomes(
     }
     pg::PgResult res = pg::exec_params(lease.get(), sql.c_str(), binds);
     if (res.status() != PGRES_TUPLES_OK) {
+        note_read_degrade(metrics_, kMethodOverlayServerOutcomes, kReasonQueryError);
         spdlog::warn("ExecutionTracker::overlay_server_outcomes: query failed: {}",
                      PQresultErrorMessage(res.get()));
         return false;

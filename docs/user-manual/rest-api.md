@@ -15474,7 +15474,7 @@ The `type` field is the canonical taxonomy: `agent-transition`, `execution-progr
 | Synthetic type | When emitted | Meaning |
 |---|---|---|
 | `heartbeat` | Every ≤3s of provider idle | Liveness check; `data:` is empty. Workers should ignore. |
-| `replay-gap` | First frame on reconnect if the ring buffer has evicted events with `id ≤ since` | Worker missed events `[missing_from..missing_to]` — state may be inconsistent. Payload: `{execution_id, type:"replay-gap", missing_from, missing_to}`. |
+| `replay-gap` | First frame when the request carries a cursor above 0 and the ring buffer has evicted events newer than it. Attaching with no cursor, or `since=0`, signals no gap | Worker missed events `[missing_from..missing_to]` — state may be inconsistent. Payload: `{execution_id, type:"replay-gap", missing_from, missing_to}`. |
 | `events-dropped` | Per-connection queue cap (500) was exceeded | A burst of events was dropped from THIS connection (not the bus). Payload: `{execution_id, type:"events-dropped", dropped_count, reason}`. Reconnect with `?since=<last_id>` to re-read what was dropped (subject to the bus ring-buffer window). |
 
 **Status-code map and error envelope:**

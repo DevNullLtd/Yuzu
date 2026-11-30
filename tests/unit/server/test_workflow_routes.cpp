@@ -1351,6 +1351,99 @@ TEST_CASE("executions drawer: a device the server gave up on is counted and list
     CHECK(degraded->body.find("data-given-up-unread=\"true\"") != std::string::npos);
     CHECK(degraded->body.find("agent-in") != std::string::npos);
     CHECK(degraded->body.find("agent-silent") == std::string::npos);
+
+    // The same failure for a confined viewer: the notice, and still only in-scope rows.
+    h.fleet_read_scope = yuzu::server::authz::VisibleSet{
+        std::unordered_set<std::string>{"agent-in", "agent-silent"}};
+    exec_sql(db.dsn(),
+             "ALTER TABLE execution_tracker.execution_target RENAME TO target_hidden_3844");
+    auto confined = h.sink.Get("/fragments/executions/" + eid + "/detail");
+    exec_sql(db.dsn(),
+             "ALTER TABLE execution_tracker.target_hidden_3844 RENAME TO execution_target");
+    REQUIRE(confined);
+    CHECK(confined->status == 200);
+    CHECK(confined->body.find("data-given-up-unread=\"true\"") != std::string::npos);
+    CHECK(confined->body.find("agent-in") != std::string::npos);
+    CHECK(confined->body.find("agent-running") == std::string::npos);
+}
+
+TEST_CASE("executions drawer: a given-up device sorts as failed, stays out of the duration "
+          "figures and adds no response rows (#3844)",
+          "[pg][workflow][executions][detail]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    ExecHarness h(pool);
+    h.make_def("def-D", "D def");
+    const auto eid = h.make_exec("def-D", "completed", 3, 1, 0, 1735689600, "carol");
+    h.agent_status(eid, "agent-ok", "success"); // 60 s
+    // Answered an hour after dispatch, after the server had given up on it.
+    h.agent_status(eid, "agent-late", "success", 0, {}, 1735693200);
+    REQUIRE(h.tracker->record_dispatch_targets(
+        eid,
+        {{"agent-ok", yuzu::server::TargetDisposition::Contacted},
+         {"agent-late", yuzu::server::TargetDisposition::Contacted},
+         {"agent-silent", yuzu::server::TargetDisposition::Contacted}},
+        /*connected_only=*/false));
+    exec_sql(db.dsn(), "UPDATE execution_tracker.execution_target SET outcome = 'timed_out' "
+                       "WHERE agent_id IN ('agent-late', 'agent-silent')");
+    // Untagged rows are joined on the devices that reported a status, not on the given-up ones.
+    h.store_response("def-D", "agent-ok", "from-ok", "", 1735689610, "os_info");
+    h.store_response("def-D", "agent-silent", "from-silent", "", 1735689610, "os_info");
+
+    auto res = h.sink.Get("/fragments/executions/" + eid + "/detail");
+    REQUIRE(res);
+    REQUIRE(res->status == 200);
+    const auto& body = res->body;
+    const auto row = [&](const std::string& agent) {
+        return body.find("per-agent-row-" + eid + "-" + agent);
+    };
+    REQUIRE(row("agent-ok") != std::string::npos);
+    CHECK(row("agent-late") < row("agent-ok"));
+    CHECK(row("agent-silent") < row("agent-ok"));
+    CHECK(body.find("exec-kpi-value\">1m 0s</div><div class=\"exec-kpi-label\">p50 duration") !=
+          std::string::npos);
+    CHECK(body.find("exec-kpi-value\">1m 0s</div><div class=\"exec-kpi-label\">p95 duration") !=
+          std::string::npos);
+    CHECK(body.find("title=\"agent-late · timed_out\"") != std::string::npos);
+    CHECK(body.find("title=\"agent-ok · success · 60000 ms\"") != std::string::npos);
+    CHECK(body.find("Show responses (1)") != std::string::npos);
+    CHECK(body.find("from-silent") == std::string::npos);
+}
+
+TEST_CASE("executions drawer: given-up devices count as failed in the over-1024 buckets (#3844)",
+          "[pg][workflow][executions][detail]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    ExecHarness h(pool);
+    h.make_def("def-B", "B def");
+    const auto eid = h.make_exec("def-B", "completed", 1100, 0, 0, 1735689600, "carol");
+    std::vector<yuzu::server::DispatchTarget> targets;
+    for (int i = 0; i < 1100; ++i)
+        targets.push_back({"agent-" + std::to_string(10000 + i),
+                           yuzu::server::TargetDisposition::Contacted});
+    REQUIRE(h.tracker->record_dispatch_targets(eid, targets, /*connected_only=*/false));
+    exec_sql(db.dsn(), "UPDATE execution_tracker.execution_target SET outcome = 'timed_out'");
+
+    auto res = h.sink.Get("/fragments/executions/" + eid + "/detail");
+    REQUIRE(res);
+    REQUIRE(res->status == 200);
+    CHECK(occurrences(res->body, "agent-cell agent-cell--bucket agent-cell--failed") == 10);
+    CHECK(res->body.find("Decile 1: 0 succeeded / 110 failed / 0 running / 0 pending") !=
+          std::string::npos);
+}
+
+TEST_CASE("executions list: Enter or Space clicks the row, so the drawer loads (#3844)",
+          "[pg][workflow][executions][list]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    ExecHarness h(pool);
+    h.make_def("def-K", "K def");
+    h.make_exec("def-K", "succeeded", 1, 1, 0);
+    auto res = h.sink.Get("/fragments/executions");
+    REQUIRE(res);
+    // The load is `hx-trigger="click once"`: calling the toggle alone would never fetch it.
+    CHECK(res->body.find("{event.preventDefault();this.click();}") != std::string::npos);
+    CHECK(res->body.find("preventDefault();toggleExecDetail(this)") == std::string::npos);
 }
 
 TEST_CASE("executions page detail: the responses list is scope-filtered before the total and "

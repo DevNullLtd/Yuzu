@@ -77,6 +77,12 @@ TEST_CASE("instruction extras ui: the legacy inline dispatcher refuses to run wi
     CHECK(guard < first_fetch); // refused BEFORE any request is built or sent
 }
 
+TEST_CASE("instruction extras ui: the drawer's degraded notice is styled (#3844)",
+          "[ui][instruction_extras]") {
+    const std::string page(kInstructionPageHtml);
+    CHECK(page.find(".exec-detail .empty-state.result-degrade-banner{") != std::string::npos);
+}
+
 TEST_CASE("instruction extras ui: the drawer schedules its final refresh after stopping live "
           "updates (#3844)",
           "[ui][instruction_extras]") {

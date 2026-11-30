@@ -4292,7 +4292,8 @@ public:
         metrics_.describe("yuzu_exec_outbox_poll_published_total",
                           "Durable event_outbox rows re-published onto this replica's in-memory "
                           "SSE bus by the delivery poll: other server processes' rows, and own "
-                          "completion events and device results after a commit reported failed",
+                          "completion events and standing device results of unfinished runs after "
+                          "a commit reported failed",
                           "counter");
         metrics_.counter("yuzu_exec_outbox_poll_published_total");
         metrics_.describe("yuzu_exec_outbox_poll_horizon_rewind_total",
@@ -21361,8 +21362,10 @@ private:
                         // ~tick latency. (A LISTEN/NOTIFY hint to cut that to
                         // near-zero is a deferred optimization; the durable
                         // outbox + horizon poll is the correctness substrate.) A
-                        // degrade does NOT advance the in-memory horizon, so the
-                        // window is re-read next tick (a duplicate, never a gap).
+                        // failed window read does NOT advance the in-memory horizon,
+                        // so the window is re-read next tick (a duplicate, not a gap,
+                        // unless the failures outlast the outbox's 24 h retention). A
+                        // failed late publish does not hold the window back (#3844).
                         if (execution_tracker_ && execution_tracker_->is_open()) {
                             // WS-10 ReplicaSafe — MUST run per-replica (ADR-2002 §5); never leader-gate.
                             YUZU_ASSERT_BACKGROUND_JOB("execution_tracker.poll_event_outbox_once");

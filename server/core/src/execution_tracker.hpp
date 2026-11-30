@@ -477,7 +477,7 @@ public:
 
     /// ADR-1007 — optional observability sink for the per-device
     /// concurrency-claim path (skip counts, force-releases) and, since #3834,
-    /// the read-degrade counter of the six `_checked` readers
+    /// the read-degrade counter of the six `_checked` readers and `overlay_server_outcomes`
     /// (`yuzu_server_execution_tracker_read_degrade_total{method,reason}`).
     /// nullptr (the default) means no metrics — matches every sibling store's
     /// `set_metrics` idiom (a post-construction setter, not a constructor
@@ -486,7 +486,7 @@ public:
     void set_metrics(yuzu::MetricsRegistry* m) noexcept { metrics_ = m; }
 
     /// #3834 — register (describe) and pre-seed to 0 every `(method, reason)` series of
-    /// `yuzu_server_execution_tracker_read_degrade_total` (5 methods x 3 reasons = 15), so a healthy
+    /// `yuzu_server_execution_tracker_read_degrade_total` (7 methods x 3 reasons = 21), so a healthy
     /// store reads "wired, nothing degraded" on a dashboard instead of "series absent" and
     /// `increase()` has a baseline (docs/observability-conventions.md). The label sets live in
     /// `execution_tracker.cpp`, and the constants the emit sites use are indexed out of the very
@@ -494,9 +494,11 @@ public:
     /// site uses those constants (a convention: `note_read_degrade` accepts any string). Call once
     /// at boot, next to `set_metrics()`. Static: it needs no store.
     ///
-    /// The six readers it covers: `get_coverage_checked`, `query_executions_checked`, `get_execution_checked`,
-    /// `get_agent_statuses_checked`, `get_agent_statuses_for_executions_checked`,
-    /// `get_children_checked`. The counter is bumped INSIDE those bodies, so the unchecked wrappers
+    /// The seven readers it covers: `get_coverage_checked`, `query_executions_checked`,
+    /// `get_execution_checked`, `get_agent_statuses_checked`,
+    /// `get_agent_statuses_for_executions_checked`, `get_children_checked` and
+    /// `overlay_server_outcomes`.
+    /// The counter is bumped INSIDE those bodies, so the unchecked wrappers
     /// that delegate to them (`query_executions`, `get_agent_statuses`,
     /// `get_agent_statuses_for_executions`, `get_children`) are counted too; the unchecked
     /// `get_execution()` has its own body and is NOT counted. A success-empty read (including an
@@ -1138,9 +1140,13 @@ public:
     ///
     /// Returns the count of events re-published this pass (0 on an empty window /
     /// no bus attached / closed store / the first init pass), or `unexpected` on
-    /// a pool-acquire timeout or query failure — a failure does NOT advance the
+    /// a pool-acquire timeout or query failure. A failed window read does NOT advance the
     /// horizon, so the window is re-read next pass (a duplicate, not a gap, unless the
-    /// failures outlast the outbox's 24 h retention). The caller counts a degrade metric.
+    /// failures outlast the outbox's 24 h retention). One gap remains: if the
+    /// construction-time cursor read failed, rows that settle before a later first-pass read
+    /// succeeds are never delivered. A failed late publish is returned too, but only after
+    /// the window has been delivered; its commits stay remembered. The caller counts a
+    /// degrade metric.
     [[nodiscard]] std::expected<int, std::string> poll_event_outbox_once();
 
     /// Test seam: the next `n` outbox transactions that commit are reported as failed,

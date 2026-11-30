@@ -687,7 +687,7 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                     "\" "
                     "onclick=\"toggleExecDetail(this)\" "
                     "onkeydown=\"if(event.key==='Enter'||event.key===' ')"
-                    "{event.preventDefault();toggleExecDetail(this);}\" "
+                    "{event.preventDefault();this.click();}\" "
                     "hx-get=\"/fragments/executions/" +
                     html_escape(e.id) +
                     "/detail\" "
@@ -1031,9 +1031,11 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                 } else
                     ++pending;
 
+                // A given-up device may have answered later; its row shows no duration, so
+                // it feeds no duration figure either.
                 int64_t dispatched = a.dispatched_at;
                 int64_t completed = a.completed_at;
-                if (dispatched > 0 && completed > dispatched) {
+                if (!drawer_server_outcome(a.status) && dispatched > 0 && completed > dispatched) {
                     int64_t dur = (completed - dispatched) * 1000; // → ms
                     durations_ms.push_back(dur);
                     if (dur > max_dur_ms)
@@ -1069,8 +1071,9 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             if (given_up_unread)
                 html += "<div class=\"empty-state result-degrade-banner\" "
                         "data-given-up-unread=\"true\"><b>Figures may be incomplete.</b> "
-                        "The devices the server gave up on could not be read, so only "
-                        "reported results are counted. Reload the page to retry.</div>";
+                        "The outcomes for the devices the server gave up on could not be "
+                        "read, so only stored device results are counted. Reload the page and "
+                        "open the run again.</div>";
             html += "<div class=\"exec-detail-grid\">";
 
             // KPI strip — id-tagged for the SSE drawer (#exec-kpi-{id}). PR 3
@@ -1212,13 +1215,13 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                           int rl = rank(l.status), rr = rank(r.status);
                           if (rl != rr)
                               return rl < rr;
-                          int64_t dl = (l.dispatched_at > 0 && l.completed_at > l.dispatched_at)
-                                           ? (l.completed_at - l.dispatched_at)
-                                           : -1;
-                          int64_t dr = (r.dispatched_at > 0 && r.completed_at > r.dispatched_at)
-                                           ? (r.completed_at - r.dispatched_at)
-                                           : -1;
-                          return dl > dr;
+                          auto shown_duration = [](const AgentExecStatus& a) -> int64_t {
+                              return !drawer_server_outcome(a.status) && a.dispatched_at > 0 &&
+                                             a.completed_at > a.dispatched_at
+                                         ? a.completed_at - a.dispatched_at
+                                         : -1;
+                          };
+                          return shown_duration(l) > shown_duration(r);
                       });
 
             for (const auto& a : sorted_agents) {
@@ -1271,8 +1274,8 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                 // status-class on this span without re-rendering the row.
                 html += "<td><span class=\"status-badge per-agent-status " + status_cls + "\">" +
                         html_escape(a.status) + "</span></td>";
-                // No exit code or duration for a server-decided outcome: with no answer, a
-                // "0" would read as a clean exit.
+                // No exit code or duration for a server-decided outcome, even if an answer
+                // arrived later: with none, a "0" would read as a clean exit.
                 if (drawer_server_outcome(a.status)) {
                     html += "<td class=\"per-agent-exit-code\">—</td><td>—</td>";
                 } else {

@@ -15,9 +15,11 @@
   The API description and the manual say a write reported failed may be stored, and the manual
   records where an unconfirmed save leaves no audit row.
 - **The Instructions drawer shows a finished run (#3844).** The drawer now re-reads a run when it
-  completes (the final refresh was cancelled as soon as it was scheduled) and when the server
-  refuses or ends its live stream, only after its first load has landed, and counts and lists the
-  devices the server gave up on as failed. If those outcomes cannot be read it shows the reported
-  results and says so.
+  completes (the final refresh was cancelled as soon as it was scheduled) and when connecting or
+  reconnecting to its live stream is refused, and does so only after its first load has landed. It
+  also counts and lists the devices the server gave up on as failed. If those outcomes cannot be
+  read it shows the reported results and says so, and the failure is counted on
+  `yuzu_server_execution_tracker_read_degrade_total{method="overlay_server_outcomes"}`. Opening a
+  run with Enter or Space now loads its details, as a click does.
 - **The Operate cancel dialog no longer says that devices which have not started will not run the
   command (#3844).** Cancel sends nothing to any device.

@@ -671,7 +671,7 @@ than letting them go silent.
     publish would recreate a collected bus channel that nothing collects. A
     subscriber learns of the finish from the finish event and should read the
     run, as the dashboard's Instructions drawer does 500 ms after
-    `execution-completed`, or after the server refuses or ends its stream.
+    `execution-completed`, or when connecting or reconnecting to its stream is refused.
   Nothing else is re-sent (progress and `running` updates): this publish is
   late and a subscriber applies what arrives last. The device result is checked
   just before the publish, so the run can finish in between and the result then
