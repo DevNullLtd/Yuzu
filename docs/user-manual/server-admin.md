@@ -6958,13 +6958,22 @@ command-line override. See [SparkEngine](guaranteed-state.md#sparkengine--the-ne
 for the specific rollback-lever case, and `docs/spark-flip-gate.md` §6 for the drill
 procedure and recovery from a malformed value (it shares the crash-loop backstop above).
 
+The same file can carry `YUZU_AGENT_SPARK_FILE_PATH_VERIFY_INTERVAL` (seconds; default `5` = on, `0` = off, an empty value counts as unset;
+`1` to `4` is raised to `5`), the boot-time setting for the Windows File spark mechanism's directory-identity check. At `0` a renamed,
+moved or replaced watched directory is not detected and an unverifiable one is not faulted. A malformed or out-of-range value stops the
+agent at start on every OS, as for the Registry variable below (`--spark-disable` does not bypass the check, and a trailing `#` comment on the line is a parse error that stops the agent too); rollback is to set it back or unset it and restart. See
+[the File setting](guaranteed-state.md#sparkengine--the-next-generation-detection-engine-observe-only).
+
 The same file can carry `YUZU_AGENT_SPARK_REGISTRY_PATH_VERIFY_INTERVAL` (seconds; `0` or unset = off; `1` to `4` is raised to `5`),
 the boot-time opt-in for the Windows Registry spark mechanism's rename check. A malformed or out-of-range value (negative, above
 86400, non-numeric, or with a trailing `#` comment, which `EnvironmentFile=` does not strip) stops the agent at start on every OS,
 including where the setting is ignored, and `--spark-disable` does not bypass that validation. Enabling it re-opens every watched
-registry key every interval, duplicates the held handle and reads canonical names, which on keys with an auditing SACL writes
-Security-log events (measured once on one key: 1 per check with Registry auditing alone, 6 with Handle Manipulation also on;
-leave it at `0` where SACLs audit object access). With it on, every establishment, re-arm and retry of a non-root Target
+registry key every interval, duplicates the held handle and reads canonical names (a watch whose target key does not exist yet
+holds its nearest existing ancestor and re-walks the path instead, one open per level; the Security-log cost of that walk is not
+measured), which on keys with an auditing SACL writes Security-log events (measured once on one key, per check: 1 with
+Registry auditing alone, 6 with Handle Manipulation also on;
+leave it at `0` where SACLs audit object access). With it on, three checks in a row that cannot decide fault the watch
+(reason `registry watch unverifiable`), and every establishment, re-arm and retry of a non-root Target
 watch whose first name read succeeds also opens the key a second time to confirm its name (derived from the
 by-path open measurement, not measured for this open: one more event, four with Handle Manipulation on); with it off
 there is no second open, only one name read per establishment on the handle already held: read

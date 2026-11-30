@@ -96,6 +96,22 @@ history:
     statement below that a rename of the PARENT is refused while the handle is open rests on the
     2026-09-21 probe (three runs); the File code comment that a handle follows its directory when
     "an ancestor" is renamed is NOT backed by any run and has been reworded.
+  - 2026-11-28 - #2084 status notes (no design change): the Windows File and Registry
+    mechanism alerts ship (R5.7 (g)(5), with how they fall short of the recorded requirement);
+    the deferral notes record that `mech_unsupported_total` is a gauge and not an arm-rejection
+    counter, and that liveness is partial; (g)(2) says what a failing Registry sweeper can still
+    report. Owner ruling the same day: the shipped alerts satisfy the flip precondition for the
+    per-mechanism alert, and the Service worker-death liveness and arm-rejection counter
+    remainders moved to follow-up issues (#8985, #8986).
+  - 2026-11-29 - #2084 (no design change): R5.7 (g)(4)'s blocked-sink limit corrected to the
+    asynchronous log hand-off (#4666 PR-2). Owner ruling (Dave, 2026-11-29): the liveness
+    remainder, a dead or wedged Spark worker that is not reported, still blocks the
+    `prefer_spark` flip until it is resolved or explicitly accepted (R5.7 (g)(5)). A second
+    ruling: that the fleet series cannot tell an unsupported mechanism from a failed or
+    runtime-degraded one does not block the flip and is tracked separately
+    (#8987). A third ruling: the untuned alert threshold, window and hold and
+    the missing Service, Linux and macOS alerts go to one ordinary, non-blocking follow-up issue
+    (#8988).
 ---
 
 # Spark Stage 2 — Guardian as the first SparkEngine consumer
@@ -1787,7 +1803,9 @@ consumer of `inert` needs and two further recorded limits.
    nothing announces a flip or a clear, and a heartbeat only sees an episode it happens to sample.
    `SparkMechanismStats` now DOES tell a boot-time inert (`start()` could not bind its OS facility,
    so every `watch()` is refused) apart from a runtime one (watches are accepted but cannot be
-   served until a pass succeeds) - told apart via the additive `boot_inert` field (#4685), which is
+   served properly until a pass succeeds; while the Registry sweeper is failing, each already armed
+   watch can report at most one further change until a sweep pass re-arms it) - told apart via the
+   additive `boot_inert` field (#4685), which is
    TRUE only for the boot-time case. `inert` itself is unchanged: still the polled union both
    `emit_spark_heartbeat_tags` (the CSV) and `subscription_establishment()`'s coverage overlay read,
    since either kind of gap means "not currently serviceable" for their purposes; only Guardian's
@@ -1829,34 +1847,33 @@ consumer of `inert` needs and two further recorded limits.
      failures. An alternating failure/success pattern therefore never flips `inert`. Movement of
      `pass_failed`, not `inert`, is the complete failure detector, and the #4606 harness must
      read it.
-   - Known limit: a blocked or slow log sink stalls the mechanism's own worker thread while it
-     runs, for as long as the sink blocks; only agent shutdown is bounded (the 20 s
-     `ShutdownDeadlineGuard`, `kShutdownDeadlineGrace`, armed in `AgentImpl::stop()` and in
-     `run()`'s teardown, ends in `hard_exit(4)` rather than an indefinite hang). Since #4704 the
-     two mechanisms share one shape for their pass-outcome lines (`pass failed`, `failing
-     persistently`, `pass recovered`): each is written OFF `mu_`, after the pass's bookkeeping
-     has released the lock. File: `log_pass_outcome()` (`spark_file.cpp:2941-2956`), called
-     after `lk.unlock()` at `:3316-3317` and `:3371-3372`. Registry: its own `PassOutcome` /
-     `log_pass_outcome()` (`spark_registry.cpp:1883-1912`), called after the `lk.unlock()` on
-     each of `sweeper_main()`'s two branches (recovery, and failure with the inert transition).
-     Before #4704 those three Registry lines ran while `mu_` was held, so a stalled sink there
-     also stalled every other `mu_` caller (`arm()`, `disarm()`, `apply_test_controls()`), a
-     strictly worse consequence than File's; the fix mirrored File's shape, not a shared async
-     primitive (ruled 2026-09-24). What a stalled sink still stalls, on either mechanism, is
-     that worker's own loop (File: IOCP draining; Registry: the next sweeper pass and any
-     re-arm or establishment report it owes) and the worker join in `stop()`;
-     `arm()`/`disarm()`/`stats()` keep working for a stall on one of the three pass-outcome
-     lines above. Registry's per-key `warn` lines (`fail_backend_locked()`,
-     `resolve_probe_locked()`, `park_lost_locked()`) are still written under `mu_`; they were
-     outside #4704's ruled scope and are tracked as #4999 (amended post-filing to correct a
-     stale citation and add `publish_locked()`'s own two sites, 5 total). File has its own
-     analogous per-key sites still under its own lock (e.g.
-     `defer_backend_retry_locked()`/`fail_backend_locked()` reached from `watch_incarnation()`),
-     tracked separately as #5002. Both issues are currently E6-capped by the same
-     `prefer_spark_=false` compensating control and are likely superseded once #4666's async log
-     hand-off is wired in as the process's default logger (#4666's own PR-2, already a blocking
-     F14 precondition here for unrelated reasons) - re-check whether either issue's fix is still
-     needed once that lands, rather than assuming per-site surgery is still required.
+   - Known limit: a blocked or slow log sink delays the agent's log lines and, past the queue
+     bound, loses them; it does not stall the mechanism's own worker thread (read from the code,
+     not measured on the File worker or the Registry sweeper). Since #4666 PR-2 the
+     agent's default spdlog logger is an asynchronous hand-off (`LogHandoff`,
+     `agents/core/src/log_handoff.cpp`: one `spdlog::async_logger` with `overrun_oldest`, a queue
+     of `kLogQueueCapacity` = 8192 messages and one writer thread; `main.cpp` installs it before
+     the agent is run). The spark translation units are compiled into the agent core library and
+     log through that default logger, so a `spdlog::` call there formats the line, queues it and
+     returns without waiting for sink I/O or for queue space (`flush_on(warn)` flushes on the
+     writer thread). What a blocked sink does stall is the writer thread, and so the agent's log
+     output, and the log teardown at shutdown, which is bounded by `kLogTeardownGrace` (2 s) and
+     ends in `hard_exit(5)`. Nothing in the shipped agent reads the stall or discard counters
+     (`StallObservableSink`, `overrun_total()`). Since #4704 the two mechanisms share one shape
+     for their pass-outcome lines (`pass failed`, `failing persistently`, `pass recovered`): each
+     is written OFF `mu_`, after the pass's bookkeeping has released the lock (File:
+     `log_pass_outcome()` in `spark_file.cpp`; Registry: its own `PassOutcome` /
+     `log_pass_outcome()` in `spark_registry.cpp`). Before #4704 those three Registry lines ran
+     while `mu_` was held, so with a synchronous logger a stalled sink there would also have
+     stalled every other `mu_` caller (`arm()`, `disarm()`, `apply_test_controls()`); the fix
+     mirrored File's shape, not a shared async primitive (ruled 2026-09-24). Registry's per-key
+     `warn` lines (`fail_backend_locked()`, `resolve_probe_locked()`, `park_lost_locked()`) are
+     still written under `mu_` and are tracked as #4999 (amended post-filing to correct a stale
+     citation and add `publish_locked()`'s own two sites, 5 total); File's analogous per-key sites
+     (e.g. `defer_backend_retry_locked()`/`fail_backend_locked()` reached from
+     `watch_incarnation()`) are tracked as #5002. With the hand-off in place those lines cost
+     formatting and a queue push under the lock, not sink I/O. Both issues were still open on
+     2026-11-29; whether their per-site change is still wanted is to be re-checked on them.
 5. The `pass_failed`, `pass_failures_consecutive` and `pass_backoff_ms` counters are readable only
    through the test seam (`file_debug_counters_for_test`, Windows only). The operator-visible
    signals are the log lines `spark_file: worker pass failed (consecutive #N) - retrying in M ms`,
@@ -1865,12 +1882,33 @@ consumer of `inert` needs and two further recorded limits.
    `yuzu.spark_mechs`. The fleet series STILL cannot tell a boot-time inert from a runtime one even
    after #4685: `boot_inert` is agent-local only (Guardian's own in-process capability filter),
    never serialised onto the wire or into the heartbeat - this fix does not give fleet telemetry a
-   way to distinguish startup refusal from runtime degradation - and no alert on
-   `yuzu_fleet_spark_mechanisms` ships today. A per-OS, per-mechanism alert is an F14
-   precondition: it needs a `for:` hold of at least two heartbeats so a self-clearing episode does
-   not fire it, a paging alert wants at least 10 minutes, tuned on fleet data, and it compares
-   `_reporting` with the one mechanism's series, not the sum over mechanisms (see
-   `docs/user-manual/metrics.md`).
+   way to distinguish startup refusal from runtime degradation (#8987; see the
+   #2084 status note under Inert-mechanism distinguishability). A per-OS, per-mechanism alert is
+   an F14 precondition: it needs a `for:` hold of at least two heartbeats so a self-clearing
+   episode does not fire it, a paging alert wants at least 10 minutes, tuned on fleet data, and it
+   compares `_reporting` with the one mechanism's series, not the sum over mechanisms (see
+   `docs/user-manual/metrics.md`). **Shipped for Windows File and Registry (#2084):**
+   `YuzuSparkFileMechanismInert` and `YuzuSparkRegistryMechanismInert` (group
+   `yuzu-fleet-spark-mechanism`), each against its one series with `for: 10m`. Against the
+   requirement above: they are severity warning, not paging; their threshold and hold are not
+   tuned on fleet data; and they cover neither Service nor another operating system. Owner
+   ruling (Dave, 2026-11-29): the untuned threshold, window and hold and the missing Service,
+   Linux and macOS alerts are tracked in one ordinary follow-up issue (#8988),
+   which does not block the flip. Their
+   limits are in `docs/user-manual/guaranteed-state.md` ("Diagnosing an inert File worker or
+   Registry sweeper (Windows)"). Issue #2084 also asked for the comparison to apply only while
+   `yuzu_fleet_spark_unsupported{os,mechanism}` is above zero. That condition is not
+   implemented: rules are classified unsupported only when an agent has `prefer_spark` enabled,
+   which no production agent does, so a rule carrying the condition could not fire; and a
+   runtime-degraded File worker or Registry sweeper lands no rule there (#4685), so the
+   condition would hide those episodes. **Owner ruling (Dave, 2026-11-28):** the warning severity
+   and leaving that condition out are accepted as satisfying this flip precondition for the
+   per-mechanism alert. The ruling was conditional on a live firing, run the same day: it
+   succeeded for the File alert, and the Registry alert reached pending only (what it covered is
+   in the runbook section named above). The ruling covers this alert precondition only.
+   **Owner ruling (Dave, 2026-11-29):** the liveness remainder of #2084, a dead or wedged Spark
+   worker that is not reported (#8985), still blocks the `prefer_spark` flip:
+   it must be resolved or explicitly accepted before the flip.
 
 **R5.7 as implemented (rung 9c PR-6 item 2, 2026-09-19)**: the re-measurement this section
 calls for is built and run. T2 is a new runtime-side log line at the LAST statement of
@@ -2644,9 +2682,25 @@ distinguishes them; **owned by rung 1** (observe-only), not left open. (sre F3.)
 > are registered **and functional**. Inert mechanisms still report their counters;
 > inertness suppresses the capability *claim*, not the telemetry.
 >
-> Still genuinely deferred to rung 2 (#2084): the **armed-but-deaf** liveness signal (a
+> Deferred to rung 2 under #2084 when this note was written (current status below): the
+> **armed-but-deaf** liveness signal (a
 > watcher that died after arming) and `mech_unsupported_total` (an arm-rejection counter
 > — nothing arms at rung 1, so it is structurally 0). Those really do need arming.
+>
+> **Status (#2084).** `mech_unsupported_total` shipped in F7 as a live gauge of rules
+> currently classified unsupported (`yuzu_fleet_spark_unsupported`), not as a counter of arm
+> rejections, so #2084's requirement for a counter at the arm-rejection path is NOT met; that
+> remainder moved to a follow-up issue (#8986). The
+> `yuzu_fleet_spark_armed_faulted` gauge ships; its alert is still commented out. Liveness is
+> partial: Service worker death is not reported through `inert`; that remainder moved to a
+> follow-up issue (#8985). A File worker wedged inside a callback also
+> still reads healthy (`spark_file.cpp`). Owner ruling (Dave, 2026-11-29): this liveness remainder, a
+> dead or wedged Spark worker that is not reported, still blocks the `prefer_spark` flip and
+> must be resolved or explicitly accepted before it. The fleet series also cannot tell an
+> unsupported mechanism from one that failed to register, failed at start or is degraded at
+> runtime: all are left off `yuzu.spark_mechs`. Owner ruling (Dave, 2026-11-29): that gap does
+> NOT block the flip and is tracked as its own issue (#8987). For the File
+> and Registry fleet alerts see R5.7 (g)(5).
 
 ### Not-running distinguishability (rung 1)
 A spark-capable agent reports exactly one of four postures, and each is distinguishable
@@ -2850,9 +2904,11 @@ Each rung is an independently-governed PR on `dev`, run through the full
      boot failure was invisible — a failed agent emitted nothing, identical to a
      deliberate opt-out.
 
-   **Genuinely still deferred to rung 2** (#2084): the ARMED-BUT-DEAF liveness signal (a
+   **Deferred to rung 2 under #2084 at the time:** the ARMED-BUT-DEAF liveness signal (a
    watcher that dies after arming) and `mech_unsupported_total{os,mechanism}` — both need
-   arming to carry signal. The alert group is enabled at rung 2 (#2083), and NOT by
+   arming to carry signal. Current status is in the #2084 note under §Inert-mechanism
+   distinguishability: the Service worker-death liveness remainder and the arm-rejection counter
+   moved to follow-up issues (#8985, #8986). The alert group is enabled at rung 2 (#2083), and NOT by
    "counter-typing the fleet sums" — see §Fleet metrics for why that does not work.
 2. **Guardian detection consumer** — the queued consumer + arm-per-rule (with the
    `spark_key→rule` index, refcounted shared watchers, and the re-arm/initial-eval

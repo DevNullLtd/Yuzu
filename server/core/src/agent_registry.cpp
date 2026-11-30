@@ -3869,8 +3869,9 @@ void AgentHealthStore::recompute_metrics(yuzu::MetricsRegistry& metrics,
         if (spark_state == SparkRunState::Running) {
             ++spark_reporting_os[net_os];
             // Capability: split the mechs CSV, bucket each recognised token so the
-            // fleet sees which mechanisms this OS supports (and, by absence of a
-            // {os,mechanism} series, which it does not).
+            // fleet sees how many agents of this OS list each mechanism. An absent
+            // {os,mechanism} series means no reporting agent lists it (unsupported,
+            // failed to register, or inert), not necessarily that the OS lacks it.
             for (const auto& tok : spark_mechs_from_csv(get_view(kKeySparkMechs)))
                 ++spark_mech_os[net_os][tok];
             // Engine-level cumulative counters (absent == 0).

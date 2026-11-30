@@ -108,14 +108,33 @@ struct Config {
                                // start. Emitting nothing at all is what made a fleet-wide
                                // boot failure invisible. The enforcing legacy Guardian path
                                // is unaffected.
+    // File spark periodic path verification (#5719 item 5, #7877 item 48):
+    // --spark-file-path-verify-interval SECONDS /
+    // YUZU_AGENT_SPARK_FILE_PATH_VERIFY_INTERVAL, boot-time. The DEFAULT is 5 (verification
+    // ON, every 5 s) and an unset setting changes nothing. 0 = OFF: the File mechanism then
+    // schedules no verification of any kind, so a renamed, moved or replaced watched
+    // directory stays healthy with no fault reported, and a directory that cannot be verified is no
+    // longer faulted. The setting is per agent and covers every File watch on it. Each
+    // check re-opens every idle watched directory by path, and on a directory with an auditing
+    // SACL an open can write a Security-log event. A value of 1..4 is raised to 5 s; the CLI
+    // refuses a negative or a value above 86400 on every OS (also under --spark-disable).
+    // Rollback: set it back or unset it and restart the agent, nothing persists. Windows
+    // only: accepted and ignored on Linux and macOS, where there is no File mechanism.
+    // Operator text: docs/user-manual/guaranteed-state.md.
+    int spark_file_path_verify_interval_s{5};
+
     // Registry spark periodic path verification (#5719 item 5, #7836, REG-15-I2):
     // --spark-registry-path-verify-interval SECONDS /
     // YUZU_AGENT_SPARK_REGISTRY_PATH_VERIFY_INTERVAL, boot-time. 0 (the default) = OFF:
     // the Registry mechanism runs no verification, because each check re-opens the key by
-    // path, duplicates the held handle and reads canonical names, and on a key with an
-    // auditing SACL that writes Security-log events (measured once on one key: 1 per check
-    // with Registry auditing alone, 6 with Handle Manipulation also on) and can evict older
-    // ones. With the check ON, each establishment, re-arm and retry of a non-root Target
+    // path, duplicates the held handle and reads canonical names (a watch whose target key
+    // does not exist yet holds its nearest existing ancestor and re-walks the path instead,
+    // one open per level; the Security-log cost of that walk is not measured), and on a key
+    // with an auditing SACL that writes Security-log events (measured once on one key,
+    // per check: 1 with Registry auditing alone, 6 with Handle Manipulation also
+    // on) and can evict older ones. With the check ON, three
+    // checks in a row that cannot decide fault the watch ("registry watch unverifiable"),
+    // and each establishment, re-arm and retry of a non-root Target
     // watch whose first name read succeeds also opens the key a second time to confirm its
     // name (derived: one more event, four with Handle Manipulation on). With it OFF there
     // is no second open: only one name read per establishment, on the handle already held.
