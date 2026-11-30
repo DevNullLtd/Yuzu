@@ -2359,6 +2359,20 @@ jobs:
           YUZU_REQUIRE_PSQL: "1"
         run: bash tests/shell/test_gateway_peer_boot_refusal.sh
 
+      # /metrics pre-routing admission, driven through the real binary: the default refusal (401
+      # JSON for no credential, a wrong bearer token and a remote peer), --metrics-trust-loopback
+      # (a direct loopback peer admitted, refused with any of the six forwarding headers or from
+      # another peer), and --metrics-no-auth (any peer admitted). The Catch2 suite never builds
+      # ServerImpl, so no other test makes a request through the real pre-routing handler.
+      # YUZU_REQUIRE_PSQL: the test creates one database per boot through psql, so a missing psql
+      # is a failure here, never a skip.
+      - name: /metrics pre-routing live test
+        timeout-minutes: 10
+        env:
+          YUZU_SERVER_BIN: build-linux-${{ matrix.compiler }}-${{ matrix.build_type }}/server/core/yuzu-server
+          YUZU_REQUIRE_PSQL: "1"
+        run: bash tests/shell/test_metrics_preauth_live.sh
+
       - name: Gateway entrypoint cookie refusal test
         timeout-minutes: 3
         env:

@@ -2376,6 +2376,19 @@ above, which carry the acknowledgement. The decision record,
 [Gateway peer authorization (minimal), 2026-10-07](security-reviews/gateway-peer-authz-minimal-2026-10-07.md),
 states what none of these cover.
 
+**`/metrics` pre-routing live test.** The `linux` job's step "/metrics pre-routing live test"
+(`tests/shell/test_metrics_preauth_live.sh`) boots the built server three times against the job's
+Postgres and requests `/metrics` through the real pre-routing handler, the only place the
+decision is made. Default configuration: no credential, a wrong bearer token and a peer at
+`127.0.0.2` all get 401 with the JSON error body, and a signed-in cookie session and a valid
+API bearer token (minted with that session) both get 200.
+`--metrics-trust-loopback`: a direct `127.0.0.1` peer gets 200, any of the six forwarding-evidence
+headers gets 401, and a peer at `127.0.0.2` gets 401. `--metrics-no-auth`: `127.0.0.1` and
+`127.0.0.2` both get 200, the former also with a forwarding header. The `127.0.0.2` peer is
+sourced with `curl --interface`, so the server stays bound to `127.0.0.1`. Like the gateway peer
+test, it needs `psql` (`YUZU_REQUIRE_PSQL=1` makes a missing one a failure) and skips on a
+developer box that lacks a prerequisite.
+
 ### Local coverage gate: fast harness subset (#5803, #6116)
 
 `scripts/test/coverage-gate.sh` is the local `/test` Phase 7b coverage gate: developer
