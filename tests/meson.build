@@ -4984,9 +4984,15 @@ test('agent kv_store heartbeat tags wiring lexical gate',
   timeout: 30,
 )
 
-# The positive owner test's two Windows callers (the probe file KvStore creates before a move, and
-# the shared permissions pass): no unit seam reaches either, so this pins both statements and
-# refuses a negated foreign_owner( call in either file. Carries its own in-memory mutation
+# Windows-only statements in kv_store.cpp, the shared permissions pass and the owner probe, pinned
+# lexically so they are checked on every host. (1) The positive owner test's two callers (the
+# probe file KvStore creates before a move, and the pass's main-file check): no unit seam makes
+# the owner read fail at either, so this pins both statements and refuses a negated
+# foreign_owner( call in either file. (2) The call of that probe ahead of the move. (3) The
+# refusal for a kv_store.db name the pass could not examine: its three call sites, and the tests
+# after the second pass and in the end-of-open pass. (4) The pass's test of the main file ahead of
+# a sidecar's removal, for which there is no unit case. (5) The owner probe's volume check ahead
+# of its owner read. The gate's own banner lists each pin. Carries its own in-memory mutation
 # self-test. No build required.
 test('agent kv_store owner test wiring lexical gate',
   _python3_test,

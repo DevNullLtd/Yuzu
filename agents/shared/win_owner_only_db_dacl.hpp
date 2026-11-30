@@ -404,8 +404,8 @@ struct SecuredDbFiles {
 // squatted-sidecar name). A renamed sidecar keeps its DACL, so for echo's this repeats what it has.
 // Not secure_db_files itself: its OPEN_ALWAYS would create empty sidecars beside the evidence.
 // KvStore never has a sidecar copied (it sets a claim op, under which one that cannot be renamed
-// stops the move). For it this pass protects a renamed sidecar of a foreign or linked main file,
-// which secure_db_files never reached.
+// stops the move). For it this pass protects a moved sidecar that passes the owner and link
+// tests: secure_db_files judged no sidecar of a store that was then moved.
 // Best effort and noted, the same availability-over-confidentiality posture as the live files.
 /// `store_name` is the store's name in the notes ("Echo", "the KV store").
 [[nodiscard]] inline std::vector<std::string>

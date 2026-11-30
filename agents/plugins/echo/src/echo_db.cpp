@@ -413,15 +413,20 @@ int exec_ddl_batch(sqlite3* db, const char* ddl, char** err_msg) {
 //  - -journal is on the list because SQLite replays a HOT rollback journal found beside the
 //    database BEFORE it looks at the WAL, as the agent: a journal planted by a local user would
 //    otherwise rewrite echo_config (the #559 class).
-//  - A sidecar is deleted and re-created when it is not ours. A sidecar the agent cannot examine
-//    is replaced, like any other sidecar that is not the agent's own, but only beside an echo.db
-//    that is the agent's own. An entry that cannot be removed fails the open with a refusal that
-//    names it.
-//  - A foreign-owned or hard-linked echo.db REFUSES the open. One that answers access denied is
-//    reported by the shared pass as `main_access_denied`: echo ignores that, the pass removes and
-//    creates nothing beside it, and the open then fails at SQLite. EchoDatabase::open moves aside
-//    none of these (KvStore moves its store aside instead). The corrupt-database quarantine and
-//    the tar.db adoption step are separate, and each can move an echo.db.
+//  - A sidecar is deleted and re-created only beside an echo.db that is established as the
+//    agent's own (created by the pass, or one with no second hard link found whose owner read
+//    back as accepted): one that fails the owner or link test, or that the agent cannot examine.
+//    An entry that cannot be removed fails the open with a refusal that names it. Beside an
+//    echo.db that is not established, nothing is removed or replaced: a sidecar that fails the
+//    owner or link test fails the open and is left in place, and one that cannot be examined
+//    gets a note.
+//  - A foreign-owned or hard-linked echo.db REFUSES the open. So does one that cannot be opened
+//    to check it, for any answer but access denied to both opens, before any sidecar is looked
+//    at. One that answers access denied to both opens is reported by the shared pass as
+//    `main_access_denied`: echo ignores that, the pass removes and creates nothing beside it, and
+//    the open then fails at SQLite. EchoDatabase::open moves aside none of these (KvStore moves
+//    its store aside instead). The corrupt-database quarantine and the tar.db adoption step are
+//    separate, and each can move an echo.db.
 //  - RESIDUAL (#1527): both the pass and refuse_linked_db_files judge the directory ENTRY, and
 //    SQLite's Windows VFS ignores SQLITE_OPEN_NOFOLLOW (CreateFileW follows a reparse point), so a
 //    link swapped into the entry between the last check and SQLite's own CreateFileW is followed.
@@ -447,10 +452,12 @@ int exec_ddl_batch(sqlite3* db, const char* ddl, char** err_msg) {
 //    "could not open ... (error 5)", then "failed to open echo.db". Not yet verified on a Windows
 //    host.
 
-// The shared pass returns notes; this is where Echo logs them, under its own prefix. Returns a
-// refusal message when a planted file, or a sidecar entry that cannot be removed, must stop the
-// open, else nullopt. `main_not_ours` and `main_access_denied` are deliberately ignored: this
-// open moves neither.
+// The shared pass returns notes; this is where Echo logs them, under its own prefix. Returns the
+// pass's refusal message when one must stop the open, else nullopt: an echo.db that is
+// foreign-owned or hard-linked, or that could not be opened to check it; a sidecar that fails
+// the owner or link test beside an echo.db not established as the agent's own (it is left in
+// place); or a sidecar entry that could not be removed or re-created. `main_not_ours` and
+// `main_access_denied` are deliberately ignored: this open moves neither.
 std::optional<std::string> secure_echo_db_files(const std::filesystem::path& db,
                                                yuzu::win::OwnerOnlyDbDacl& dacl) {
     auto secured = yuzu::win::secure_db_files(db, dacl, "echo.db");
