@@ -245,7 +245,7 @@ jobs:
       - name: Ensure Postgres (server tests)
         # The script bounds its per-job container restart itself; this bounds
         # the rest (docker inspect/start/run and the image pull have no limit).
-        timeout-minutes: 10
+        timeout-minutes: 15
         env:
           # Kill switch for the per-job restart: repository variable
           # YUZU_CI_PG_RESTART_PER_JOB=0 (docs/ci-architecture.md).
@@ -438,7 +438,7 @@ jobs:
       - name: Ensure Postgres (server tests)
         # The script bounds its per-job container restart itself; this bounds
         # the rest (docker inspect/start/run and the image pull have no limit).
-        timeout-minutes: 10
+        timeout-minutes: 15
         env:
           # Kill switch for the per-job restart: repository variable
           # YUZU_CI_PG_RESTART_PER_JOB=0 (docs/ci-architecture.md).
@@ -910,7 +910,7 @@ jobs:
       - name: Ensure Postgres (server tests)
         # The script bounds its per-job container restart itself; this bounds
         # the rest (docker inspect/start/run and the image pull have no limit).
-        timeout-minutes: 10
+        timeout-minutes: 15
         env:
           # Kill switch for the per-job restart: repository variable
           # YUZU_CI_PG_RESTART_PER_JOB=0 (docs/ci-architecture.md).

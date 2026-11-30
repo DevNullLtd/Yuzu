@@ -197,6 +197,12 @@ fi
 
 # ── 2. Docker (self-hosted Linux) ────────────────────────────────────────
 if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+  # The container's own log usually names the cause of a failure (a full
+  # disk, a failed recovery); every docker-path ::error shows its tail, so the
+  # job log does not need a box login.
+  show_container_log() {
+    timeout 10 docker logs --tail 20 "$CONTAINER" >&2 2>&1 9>&- || true
+  }
   LOCK_HELD=0
   if command -v flock >/dev/null 2>&1; then
     # Lock name embeds the (possibly per-agent) container name, so agents
@@ -240,11 +246,15 @@ if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
   # ci.yml's footprint probe. A restart racing either one fails that one read;
   # the sweep then exits 1 at the end and its next run sweeps again. The
   # restart runs only while we hold the per-container lock, which also makes
-  # the timer skip this container. A failed restart only warns; the start/run
-  # block below brings the container up either way. The docker CLI waits
-  # without a limit even with -t 30 (that only bounds SIGTERM -> SIGKILL inside
-  # the daemon), so the call runs under `timeout 90`, and with fd 9 closed so a
-  # docker child that outlives this script cannot keep holding the lock.
+  # the timer skip this container. The docker CLI waits without a limit even
+  # with -t 30 (that only bounds SIGTERM -> SIGKILL inside the daemon), so the
+  # call runs under `timeout --foreground` (in the step's process group, so a
+  # job cancel kills it too) and with fd 9 closed, so a docker child that
+  # outlives this script cannot keep holding the lock. A restart that FAILS
+  # only warns: the start/run block below brings the container up either way.
+  # A restart that TIMES OUT fails the job: the daemon may still finish it
+  # later, which would drop the database under the tests after the DSN had
+  # been emitted.
   # Knob: the repository variable YUZU_CI_PG_RESTART_PER_JOB, which the
   # workflows pass in as YUZU_CI_PG_RESTART_PER_JOB_VAR (a separate name, so an
   # unset repository variable, which arrives as "", cannot mask the runner-env
@@ -263,12 +273,16 @@ if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
     CLIENTS="$(timeout 10 docker exec "$CONTAINER" psql -U yuzu -d yuzu_test -Atc \
       "SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'client backend' AND pid <> pg_backend_pid()" \
       9>&- 2>/dev/null || true)"
-    if RESTART_ERR="$(timeout 90 docker restart -t 30 "$CONTAINER" 9>&- 2>&1 >/dev/null)"; then
+    if RESTART_ERR="$(timeout --foreground -k 5 90 docker restart -t 30 "$CONTAINER" 9>&- 2>&1 >/dev/null)"; then
       echo "ensure-postgres: restarted ${CONTAINER} (up since ${UP_SINCE:-unknown}, ${CLIENTS:-unknown} leftover client connection(s)) to reset DROP DATABASE aging" >&2
     else
       RESTART_RC=$?
       RESTART_ERR="$(printf '%s\n' "$RESTART_ERR" | tail -n 1)"
-      if [[ "$RESTART_RC" == "124" ]]; then RESTART_ERR="timed out after 90 s"; fi
+      if [[ "$RESTART_RC" == "124" || "$RESTART_RC" == "137" ]]; then
+        echo "::error::ensure-postgres: restart of ${CONTAINER} timed out after 90 s; the daemon may still complete it and drop the database mid-test, so failing the job. Check the docker daemon on this runner; YUZU_CI_PG_RESTART_PER_JOB=0 turns the restart off." >&2
+        show_container_log
+        exit "$SOFT_EXIT"
+      fi
       echo "::warning::ensure-postgres: restart of ${CONTAINER} (up since ${UP_SINCE:-unknown}) failed (${RESTART_ERR:-exit ${RESTART_RC}}); continuing without it, so DROP DATABASE may be slow. The start step below brings the container up if it is down." >&2
     fi
   fi
@@ -282,7 +296,7 @@ if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
       -e POSTGRES_USER=yuzu -e POSTGRES_PASSWORD=yuzu -e POSTGRES_DB=yuzu_test \
       -p "127.0.0.1:${DOCKER_PORT}:5432" \
       "$PG_IMAGE" ${DOCKER_PG_ARGS[@]+"${DOCKER_PG_ARGS[@]}"} >/dev/null \
-      || { echo "::error::ensure-postgres: could not start or create ${CONTAINER} (docker start and docker run both failed) — failing the job" >&2; exit "$SOFT_EXIT"; }
+      || { echo "::error::ensure-postgres: could not start or create ${CONTAINER} (docker start and docker run both failed) — failing the job" >&2; show_container_log; exit "$SOFT_EXIT"; }
   fi
   # 120 s budget (60 × 2 s): a cold PG18 first boot runs the init scripts +
   # pgvector extension install, which on a loaded self-hosted runner can take
@@ -297,9 +311,7 @@ if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
     sleep 2
   done
   echo "::error::ensure-postgres: ${CONTAINER} container did not become ready in 120s — failing the job (SOFT_EXIT=1 since #1320 PR 1)" >&2
-  # The container's own log usually names the cause (a full disk, a failed
-  # recovery); show its tail so the job log does not need a box login.
-  timeout 10 docker logs --tail 20 "$CONTAINER" >&2 2>&1 9>&- || true
+  show_container_log
   exit "$SOFT_EXIT"
 fi
 

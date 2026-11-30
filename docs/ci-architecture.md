@@ -4787,20 +4787,28 @@ Resolution order inside the script:
    with no restart between them, took 486 s, 537 s and 528 s: the later runs
    were about 9% slower than the first. That sample is small, so it is a
    pointer rather than proof. A restart takes about a second (0.4 s locally).
-   It runs under `timeout 90`, because the docker CLI itself waits without a
-   limit (`-t 30` only bounds the daemon's SIGTERM-to-SIGKILL), and with the
-   lock fd closed, so a docker child that outlives the script cannot hold the
-   lock. The step itself has `timeout-minutes: 10` in all four callers.
+   It runs under `timeout --foreground 90`, because the docker CLI itself
+   waits without a limit (`-t 30` only bounds the daemon's SIGTERM-to-SIGKILL),
+   and with the lock fd closed, so a docker child that outlives the script
+   cannot hold the lock. The step itself has `timeout-minutes: 15` in all four
+   callers (the worst legitimate case, a first container on an agent with a
+   slow image pull behind a 120 s lock wait and a 120 s readiness wait, is
+   about 8 minutes).
 
    *Why it is safe.* An agent runs one job at a time, so no other job's tests
    use its container, and any connection still open was left by an earlier
    job. Nothing in the job connects before the Ensure step. Two things do
    exec into every container: the weekly `sweep-test-databases.sh` and the
    footprint probe below. A restart that races either one fails that one
-   read, and the sweep reports it by exiting 1 at the end. A failed restart is
-   a `::warning`, never a failure; the start/run step that follows brings the
+   read, and the sweep reports it by exiting 1 at the end. A restart that
+   fails is a `::warning`: the start/run step that follows brings the
    container up either way, and fails the job with a named `::error` if it
-   cannot (a readiness timeout also prints the tail of the container's log).
+   cannot. A restart that TIMES OUT fails the job with a named `::error`,
+   because the daemon may still complete it later and drop the database under
+   the tests after the DSN was emitted. Every such `::error` prints the tail of
+   the container's log. Known residuals (the weekly sweep race, orphan
+   database directories after a SIGKILLed stop, a port taken in the restart
+   gap) are tracked in #9123.
    Single-agent boxes (the shared `yuzu-ci-postgres`) are not restarted.
 
    *Kill switch.* Set the repository variable `YUZU_CI_PG_RESTART_PER_JOB` to
@@ -4809,11 +4817,17 @@ Resolution order inside the script:
    repository variable (which arrives as an empty string) cannot mask a
    runner-environment `YUZU_CI_PG_RESTART_PER_JOB=0`, the fallback. Only the
    exact value `0` turns the restart off; `1` or empty leaves it on, and any
-   other value warns and leaves it on. Revert by removing the block in
+   other value warns and leaves it on. Flipping it changes CI behaviour
+   without a commit, so record the reason in the PR or issue that prompted
+   it. Revert by removing the block in
    `ensure-postgres.sh`; no container needs recreating. The step log line
    `restarted yuzu-ci-postgres-<n> (up since ..., N leftover client
    connection(s))` gives the uptime the job would otherwise have inherited
-   and how many connections an earlier job left open. The host timer reads
+   and how many connections an earlier job left open. Neither it nor the
+   failure lines are persisted outside the job log, so after a change here,
+   check a few days of Linux job logs per agent for `restarted
+   yuzu-ci-postgres-` against `restart of ... failed` and `timed out after
+   90 s`. The host timer reads
    the same lock path (`/tmp/yuzu-ci-postgres-<n>.lock`), so renaming it ends
    the timer's skip.
 
