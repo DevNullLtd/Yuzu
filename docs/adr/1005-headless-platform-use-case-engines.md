@@ -2460,12 +2460,17 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
        never a retryable `503`. A `services` read of a device whose OS is
        outside windows, linux and darwin answers `422` (MCP `-32602`) with its
        own reason `os_unsupported`, apart from the retryable `unavailable`; the
-       metric outcome label stays `unavailable`. A service-scoped token's
-       effective read is the intersection of the ceiling and the minter's own
-       grant on each pair: at most the 21 kinds ITServiceOwner covers, and only
-       those whose pair the minter also holds, for devices inside its service
-       (audit rows carry the minter's username). With the seeded roles the
-       ceiling refuses `users` for every service-scoped token. A refusal
+       metric outcome label stays `unavailable`. On REST and MCP a
+       service-scoped token's effective read is the intersection of the
+       ceiling and the minter's own grant on each pair: at most the 21 kinds
+       ITServiceOwner covers, and only those whose pair the minter also holds,
+       for devices inside its service (audit rows carry the minter's
+       username). On the dashboard cards the minter's grant is NOT consulted
+       (they dispatch as the system with no caller): only the ceiling and the
+       two scoped route gates apply, and the cards decide the ceiling once
+       (no `requested` row, no re-decision). With the seeded roles the
+       ceiling refuses `users` for every service-scoped token on all three
+       surfaces. A refusal
        of `process_tree`'s second pair serves the tree with `connections_omitted`
        (reason `dispatch_denied`, or `gate_unreadable`; the same applies to a
        chokepoint refusal, which also writes the chokepoint's denial token into
@@ -2504,11 +2509,21 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
        grants gate the REST route and the MCP tool. The dashboard Get live info
        cards dispatch as the system caller behind the two scoped gates only, so
        a seeded `Operator` reads `users`, connections, the DNS cache, Wi-Fi and
-       ARP there, where REST and MCP answer `403`; a service-scoped session is
-       the exception and is held to the ceiling there (see owner ruling 5), so
-       this residual covers the seeded-role and system dispatch of sessions
-       that are not service-scoped only. The bundle routes named in owner
-       ruling 5 are a further case where the ceiling does not apply. The stored reply is in the
+       ARP there, where REST and MCP answer `403`. A service-scoped session is
+       held to the ceiling there (see owner ruling 5) but the minter's grant is
+       not consulted, so the divergence also covers a service-scoped token: one
+       whose minter lacks `Infrastructure:Read` but whose `ITServiceOwner`
+       ceiling holds it reads connections, ARP, the DNS cache and Wi-Fi on the
+       cards, where REST and MCP answer `403`. **Accepted residual R-5:** Dave
+       Rae ruled on 2026-11-30 to close the ceiling gap on the cards and to
+       accept the minter-grant divergence there. The other dashboard
+       dispatchers (the DEX performance routes in `dex_routes.cpp`, the Echo
+       tree routes and the hardware sync) also dispatch as the system behind
+       scoped gates only: a service-scoped session's reach into those
+       dashboard fragments is not covered by this ceiling and was not verified
+       end to end (UNVERIFIED); a follow-up issue is to be filed at push time.
+       The bundle routes named in owner ruling 5 are a further case where the
+       ceiling does not apply. The stored reply is in the
        response store, and every `Response:Read` holder (seeded `Operator`,
        `Viewer` and `ITServiceOwner`) can read the stored rows of these kinds
        within device visibility: the Forensics tier does not cover them. Moving
