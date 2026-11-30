@@ -340,11 +340,9 @@ public:
     /// Borrows the shared pool and runs the `result_set_store` schema
     /// migration on a pinned lease. `is_open()` is false if the lease was
     /// empty or the migration failed. Zero cache budget disables retention.
-    /// The clock supplies replica wall time in Unix seconds. Tests can supply a clock
-    /// independent of PostgreSQL to exercise TTL boundaries. An empty callback uses the system clock.
+    /// All TTL writes, admission checks and sweep decisions use PostgreSQL time.
     explicit ResultSetStore(pg::PgPool& pool,
-                            std::size_t member_cache_bytes = kDefaultMemberCacheBytes,
-                            std::function<int64_t()> epoch_seconds = system_epoch_seconds);
+                            std::size_t member_cache_bytes = kDefaultMemberCacheBytes);
 
     ResultSetStore(const ResultSetStore&) = delete;
     ResultSetStore& operator=(const ResultSetStore&) = delete;
@@ -451,7 +449,7 @@ public:
     /// The decision comes from one live header read in one statement snapshot; the IDs come
     /// from that statement on a miss, or from a cache entry read under the same
     /// materialization generation on a hit (see the file-header note and its "Member cache
-    /// invariant"). Expiry uses this replica's clock, the clock that writes `ttl_at` and that
+    /// invariant"). Expiry uses PostgreSQL time, the same clock that writes `ttl_at` and that
     /// `gc_sweep` deletes by.
     /// `id` absent or expired and unpinned -> `std::unexpected(ResultSetError::NotFound)`;
     /// `id` exists but `owner` does not own it ->
@@ -589,9 +587,7 @@ public:
     int gc_sweep();
 
 private:
-    static int64_t system_epoch_seconds();
     pg::PgPool& pool_;
-    const std::function<int64_t()> epoch_seconds_;
     bool open_{false};
 
     struct CachedMembership {

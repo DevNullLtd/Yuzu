@@ -31,12 +31,6 @@ namespace yuzu::server {
 
 // ── Small helpers ────────────────────────────────────────────────────────────
 
-int64_t ResultSetStore::system_epoch_seconds() {
-    return std::chrono::duration_cast<std::chrono::seconds>(
-               std::chrono::system_clock::now().time_since_epoch())
-        .count();
-}
-
 static int64_t now_epoch_ms() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
                std::chrono::system_clock::now().time_since_epoch())
@@ -495,8 +489,9 @@ bool insert_members(PGconn* conn, const std::string& id, const std::vector<std::
 
 // Admission and its preflight count expiry against the same clock that authors ttl_at.
 constexpr char kCountActiveForOwner[] =
-    "SELECT COUNT(*) FROM result_set_store.result_sets WHERE owner_principal = $1 "
-    "AND (pinned OR ttl_at >= $2::bigint)";
+    "SELECT COUNT(*), floor(extract(epoch FROM statement_timestamp()))::bigint "
+    "FROM result_set_store.result_sets WHERE owner_principal = $1 "
+    "AND (pinned OR ttl_at >= floor(extract(epoch FROM statement_timestamp()))::bigint)";
 
 // Shared by pin() (same connection, no extra round trip) and the public
 // count_pinned_for_owner(). Returns -1 on query error so callers can
@@ -517,10 +512,8 @@ int count_pinned_on(PGconn* conn, const std::string& owner) {
 
 // ── Construction ─────────────────────────────────────────────────────────────
 
-ResultSetStore::ResultSetStore(pg::PgPool& pool, std::size_t member_cache_bytes,
-                               std::function<int64_t()> epoch_seconds)
-    : pool_(pool), epoch_seconds_(epoch_seconds ? std::move(epoch_seconds) : system_epoch_seconds),
-      member_cache_budget_(member_cache_bytes) {
+ResultSetStore::ResultSetStore(pg::PgPool& pool, std::size_t member_cache_bytes)
+    : pool_(pool), member_cache_budget_(member_cache_bytes) {
     auto lease = pool_.acquire();
     if (!lease) {
         spdlog::error("ResultSetStore: no database connection at construction ({}) — result-set "
@@ -574,9 +567,6 @@ std::expected<ResultSet, ResultSetError> ResultSetStore::insert_row_impl(
     row.id = generate_id();
     row.name = req.name;
     row.owner_principal = req.owner_principal;
-    row.created_at = epoch_seconds_();
-    row.ttl_at = row.created_at + kDefaultTtlSeconds;
-    row.last_used_at = row.created_at;
     row.pinned = false;
     row.parent_id = req.parent_id;
     row.source_kind = req.source_kind;
@@ -600,7 +590,7 @@ std::expected<ResultSet, ResultSetError> ResultSetStore::insert_row_impl(
         // spurious operator Quota failures. Still soft-guard-grade.
         pg::PgResult qc = pg::exec_params(
             conn, kCountActiveForOwner,
-            std::vector<std::string>{req.owner_principal, std::to_string(row.created_at)});
+            std::vector<std::string>{req.owner_principal});
         if (qc.status() != PGRES_TUPLES_OK) {
             spdlog::error("ResultSetStore::insert_row_impl: quota check failed: {}",
                           PQerrorMessage(conn));
@@ -610,6 +600,10 @@ std::expected<ResultSet, ResultSetError> ResultSetStore::insert_row_impl(
             quota_exceeded = true;
             return false;
         }
+
+        row.created_at = to_i64(PQgetvalue(qc.get(), 0, 1));
+        row.last_used_at = row.created_at;
+        row.ttl_at = row.created_at + kDefaultTtlSeconds;
 
         pg::PgResult r1 = pg::exec_params(
             conn,
@@ -969,16 +963,12 @@ ResultSetStore::member_set_owned(const std::string& id, const std::string& owner
     // under the header's "Member cache invariant": every write to a set's member rows
     // re-stamps its generation in the same transaction (migration v7 enforces it in SQL).
     //
-    // Expiry is judged on this replica's clock ($3), the clock that wrote ttl_at
-    // (insert_row_impl, touch, unpin) and that gc_sweep deletes by, so a set is refused here
-    // exactly when this replica's GC would treat it as expired. A comparison against the
-    // database clock would refuse a set up to the skew before its expiry on a replica whose
-    // clock runs behind the database.
+    // PostgreSQL supplies the expiry clock for both header and joined reads.
     static constexpr std::string_view columns =
         "SELECT (r.owner_principal = $2) AS owned, r.status, r.agents_failed, "
         "r.agents_unanswered, r.membership_generation ";
     static constexpr std::string_view live_row =
-        "WHERE r.id = $1 AND (r.pinned OR r.ttl_at >= $3::bigint)";
+        "WHERE r.id = $1 AND (r.pinned OR r.ttl_at >= floor(extract(epoch FROM statement_timestamp()))::bigint)";
     static const auto header_sql = std::format("{}FROM result_set_store.result_sets r {}",
                                                columns, live_row);
     static const auto members_sql = std::format(
@@ -986,7 +976,7 @@ ResultSetStore::member_set_owned(const std::string& id, const std::string& owner
         "LEFT JOIN result_set_store.result_set_members m "
         "ON m.result_set_id = r.id AND r.owner_principal = $2 {}", columns, live_row);
     auto cached = cached_members(id);
-    const std::vector<std::string> params{id, owner, std::to_string(epoch_seconds_())};
+    const std::vector<std::string> params{id, owner};
     pg::PgResult res;
     if (cached.members) {
         res = pg::exec_params(lease.get(), header_sql.c_str(), params);
@@ -1107,11 +1097,11 @@ std::expected<int, ResultSetError> ResultSetStore::count_for_owner_checked(
     // OVER-counts relative to the authoritative check and could reject a
     // dispatch the authoritative check would have allowed (a stalled GC
     // sweep converting GC debt into a spurious operator quota failure).
-    // Both calls use the same predicate and replica clock. Time or the rows may change
+    // Both calls use the same predicate and PostgreSQL clock. Time or the rows may change
     // before admission performs its own authoritative read.
     pg::PgResult res = pg::exec_params(
         lease.get(), kCountActiveForOwner,
-        std::vector<std::string>{owner, std::to_string(epoch_seconds_())});
+        std::vector<std::string>{owner});
     if (res.status() != PGRES_TUPLES_OK) {
         spdlog::error("ResultSetStore::count_for_owner_checked: query failed: {}",
                       PQerrorMessage(lease.get()));
@@ -1255,12 +1245,11 @@ std::expected<ResultSet, ResultSetError> ResultSetStore::unpin(const std::string
     // Restore ttl_at = now + default (design §3.3). The original was
     // INT64_MAX while pinned, so this clamps rather than "restoring" a prior
     // value — same behavior as the SQLite implementation.
-    int64_t new_ttl = epoch_seconds_() + kDefaultTtlSeconds;
     std::string sql = std::string("UPDATE result_set_store.result_sets SET pinned = false, "
-                                  "ttl_at = $1::bigint WHERE id = $2 RETURNING ") +
-                      kRowCols;
+                                  "ttl_at = floor(extract(epoch FROM statement_timestamp()))::bigint + $1::bigint "
+                                  "WHERE id = $2 RETURNING ") + kRowCols;
     pg::PgResult upd = pg::exec_params(
-        lease.get(), sql.c_str(), std::vector<std::string>{std::to_string(new_ttl), id});
+        lease.get(), sql.c_str(), std::vector<std::string>{std::to_string(kDefaultTtlSeconds), id});
     if (upd.status() != PGRES_TUPLES_OK) {
         spdlog::error("ResultSetStore::unpin: update failed: {}", PQerrorMessage(lease.get()));
         return std::unexpected(ResultSetError::DbError);
@@ -1278,14 +1267,14 @@ void ResultSetStore::touch(const std::string& id) {
         spdlog::error("ResultSetStore::touch: no connection ({})", pool_.last_error());
         return;
     }
-    int64_t now = epoch_seconds_();
-    // Do not shorten a pinned set's INT64_MAX ttl; only ever extend.
+    // A late touch must not revive an expired set. Pinned sets retain their sentinel TTL.
     pg::PgResult res = pg::exec_params(
         lease.get(),
-        "UPDATE result_set_store.result_sets SET last_used_at = $1::bigint, "
-        "ttl_at = GREATEST(ttl_at, $2::bigint) WHERE id = $3",
-        std::vector<std::string>{std::to_string(now), std::to_string(now + kDefaultTtlSeconds),
-                                 id});
+        "UPDATE result_set_store.result_sets SET last_used_at = t.now, "
+        "ttl_at = GREATEST(ttl_at, t.now + $2::bigint) "
+        "FROM (SELECT floor(extract(epoch FROM statement_timestamp()))::bigint AS now) t "
+        "WHERE id = $1 AND (pinned OR ttl_at >= t.now)",
+        std::vector<std::string>{id, std::to_string(kDefaultTtlSeconds)});
     if (res.status() != PGRES_COMMAND_OK)
         spdlog::error("ResultSetStore::touch: update failed: {}", PQerrorMessage(lease.get()));
 }
@@ -1589,7 +1578,8 @@ int ResultSetStore::gc_sweep() {
         // sibling replica is already sweeping this pass — skip quietly.
         pg::PgResult lk = pg::exec_params(
             conn,
-            "SELECT pg_try_advisory_xact_lock(hashtextextended('result_set_store:gc_sweep', 0))",
+            "SELECT pg_try_advisory_xact_lock(hashtextextended('result_set_store:gc_sweep', 0)), "
+            "floor(extract(epoch FROM statement_timestamp()))::bigint",
             std::vector<std::string>{});
         if (lk.status() != PGRES_TUPLES_OK) {
             spdlog::error("ResultSetStore::gc_sweep: lock probe failed: {}",
@@ -1599,7 +1589,7 @@ int ResultSetStore::gc_sweep() {
         if (!to_bool(PQgetvalue(lk.get(), 0, 0)))
             return true; // another replica holds the sweep
 
-        const int64_t now = epoch_seconds_();
+        const int64_t now = to_i64(PQgetvalue(lk.get(), 0, 1));
 
         // Load the persisted reading + last-reported anomaly fact set.
         pg::PgResult meta = pg::exec_params(

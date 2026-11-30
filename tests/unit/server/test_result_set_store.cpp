@@ -1557,80 +1557,72 @@ TEST_CASE("ResultSetStore: a materialize fill and a pending set stamp as the wri
     CHECK(store.member_set_owned(empty->id, "alice")->ids == first->ids);
 }
 
-TEST_CASE("ResultSetStore: membership and GC agree when the server and PostgreSQL clocks differ",
+TEST_CASE("ResultSetStore: PostgreSQL authors TTLs and alternating sweepers recover a skewed anchor",
           "[pg][result_set][member_cache][clock_skew]") {
     YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 2}};
-    const auto database_now = std::stoll(
-        query_scalar(db.dsn(), "SELECT floor(extract(epoch FROM clock_timestamp()))::bigint"));
-    const int skew_seconds = GENERATE(-86400, 86400);
-    CAPTURE(skew_seconds);
-    int64_t server_now = database_now + skew_seconds;
-    const auto clock = [&server_now] { return server_now; };
-    ResultSetStore warm{pool, ResultSetStore::kDefaultMemberCacheBytes, clock};
-    auto set = warm.create_materialized(req("alice"), {"dev-1"});
-    REQUIRE(set.has_value());
-    REQUIRE(set->created_at == server_now);
-    REQUIRE(set->ttl_at == server_now + ResultSetStore::kDefaultTtlSeconds);
-
-    server_now = set->ttl_at;
-    // A younger live set makes expiry of the first an ordinary, non-wipe sweep.
-    auto younger = warm.create_materialized(req("alice"), {"dev-2"});
-    REQUIRE(younger.has_value());
-    REQUIRE(warm.count_for_owner_checked("alice").value() == 2);
-    auto first = warm.member_set_owned(set->id, "alice");
-    REQUIRE(first.has_value());
-    auto hit = warm.member_set_owned(set->id, "alice");
-    REQUIRE(hit.has_value());
-    CHECK(hit->ids == first->ids);
-    REQUIRE(warm.gc_sweep() == 0);
-
-    ++server_now;
-    ResultSetStore cold{pool, ResultSetStore::kDefaultMemberCacheBytes, clock};
-    for (auto* reader : {&warm, &cold}) {
-        auto expired = reader->member_set_owned(set->id, "alice");
+    ResultSetStore first{pool};
+    ResultSetStore second{pool};
+    const auto db_now = [&] {
+        return std::stoll(query_scalar(db.dsn(),
+            "SELECT floor(extract(epoch FROM statement_timestamp()))::bigint"));
+    };
+    const auto before = db_now();
+    auto old = first.create_materialized(req("alice"), {"dev-1"});
+    auto live = second.create_materialized(req("alice"), {"dev-2"});
+    REQUIRE(old.has_value());
+    REQUIRE(live.has_value());
+    CHECK(old->created_at >= before);
+    CHECK(old->created_at <= db_now());
+    CHECK(old->ttl_at == old->created_at + ResultSetStore::kDefaultTtlSeconds);
+    REQUIRE(first.member_set_owned(old->id, "alice").has_value());
+    exec_sql(db.dsn(), "UPDATE result_set_store.result_sets SET ttl_at=1 WHERE id='" +
+                           old->id + "'");
+    for (auto* replica : {&first, &second}) {
+        replica->touch(old->id);
+        const auto expired = replica->member_set_owned(old->id, "alice");
         REQUIRE_FALSE(expired.has_value());
         CHECK(expired.error() == ResultSetError::NotFound);
+        REQUIRE(replica->count_for_owner_checked("alice").value() == 1);
     }
-    REQUIRE(cold.count_for_owner_checked("alice").value() == 1);
-    REQUIRE(cold.gc_sweep() == 1);
-    CHECK_FALSE(get_ok(cold, set->id).has_value());
-
-    cold.touch(younger->id);
-    const auto touched = get_ok(cold, younger->id);
+    // A persisted reading from a fast former leader is an anomaly on the first pass.
+    exec_sql(db.dsn(), "INSERT INTO result_set_store.gc_meta(key,value) "
+                       "VALUES ('last_pass_now','" + std::to_string(db_now() + 172800) +
+                       "') ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value");
+    REQUIRE(first.gc_sweep() == 0);
+    REQUIRE(second.gc_sweep() == 1);
+    REQUIRE(first.gc_sweep() == 0);
+    CHECK_FALSE(get_ok(first, old->id).has_value());
+    REQUIRE(get_ok(second, live->id).has_value());
+    second.touch(live->id);
+    const auto touched = get_ok(first, live->id);
     REQUIRE(touched.has_value());
-    CHECK(touched->last_used_at == server_now);
-    CHECK(touched->ttl_at == server_now + ResultSetStore::kDefaultTtlSeconds);
-    REQUIRE(cold.pin(younger->id).has_value());
-    ++server_now;
-    const auto unpinned = cold.unpin(younger->id);
+    CHECK(touched->last_used_at >= before);
+    CHECK(touched->last_used_at <= db_now());
+    CHECK(touched->ttl_at == touched->last_used_at + ResultSetStore::kDefaultTtlSeconds);
+    REQUIRE(first.pin(live->id).has_value());
+    const auto unpinned = second.unpin(live->id);
     REQUIRE(unpinned.has_value());
-    CHECK(unpinned->ttl_at == server_now + ResultSetStore::kDefaultTtlSeconds);
+    CHECK(unpinned->ttl_at >= before + ResultSetStore::kDefaultTtlSeconds);
+    CHECK(unpinned->ttl_at <= db_now() + ResultSetStore::kDefaultTtlSeconds);
 }
 
-TEST_CASE("ResultSetStore: admission and its quota preflight agree at the replica TTL boundary",
+TEST_CASE("ResultSetStore: quota preflight and admission both use PostgreSQL expiry",
           "[pg][result_set][clock_skew]") {
     YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 2}};
-    const auto database_now = std::stoll(
-        query_scalar(db.dsn(), "SELECT floor(extract(epoch FROM clock_timestamp()))::bigint"));
-    const int skew_seconds = GENERATE(-86400, 86400);
-    CAPTURE(skew_seconds);
-    int64_t server_now = database_now + skew_seconds;
-    ResultSetStore store{pool, ResultSetStore::kDefaultMemberCacheBytes,
-                         [&server_now] { return server_now; }};
+    ResultSetStore store{pool};
     exec_sql(db.dsn(), "INSERT INTO result_set_store.result_sets "
                        "(id, owner_principal, created_at, ttl_at, last_used_at, source_kind, "
-                       "source_payload) SELECT 'rs_quota_' || g, 'alice', 1, " +
-                           std::to_string(server_now) +
-                           ", 1, 'manual_curate', '{}' FROM generate_series(1, " +
+                       "source_payload) SELECT 'rs_quota_' || g, 'alice', 1, "
+                       "floor(extract(epoch FROM statement_timestamp()))::bigint+3600, "
+                       "1, 'manual_curate', '{}' FROM generate_series(1, " +
                            std::to_string(ResultSetStore::kMaxPerOwner) + ") AS g");
     REQUIRE(store.count_for_owner_checked("alice").value() == ResultSetStore::kMaxPerOwner);
     auto full = store.create_materialized(req("alice"), {});
     REQUIRE_FALSE(full.has_value());
     CHECK(full.error() == ResultSetError::QuotaExceeded);
-
-    ++server_now;
+    exec_sql(db.dsn(), "UPDATE result_set_store.result_sets SET ttl_at=1 WHERE owner_principal='alice'");
     REQUIRE(store.count_for_owner_checked("alice").value() == 0);
     REQUIRE(store.create_materialized(req("alice"), {}).has_value());
 }

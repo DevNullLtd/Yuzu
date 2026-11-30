@@ -60,7 +60,7 @@ CREATE TABLE result_sets (
   name            TEXT,                    -- nullable; operator-supplied alias (unique per owner)
   owner_principal TEXT NOT NULL,           -- session principal; result sets are per-operator
   created_at      INTEGER NOT NULL,        -- epoch seconds
-  ttl_at          INTEGER NOT NULL,        -- epoch seconds; row is GC'd when the serving replica's clock > ttl_at AND pinned=0
+  ttl_at          INTEGER NOT NULL,        -- epoch seconds; row is GC'd when PostgreSQL time > ttl_at AND pinned=0
   pinned          INTEGER NOT NULL DEFAULT 0,
   parent_id       TEXT REFERENCES result_sets(id) ON DELETE SET NULL,  -- lineage edge (nullable for ground sets)
   source_kind     TEXT NOT NULL,           -- 'inventory_query' | 'echo_query' | 'instruction_result' | 'manual_curate'
@@ -161,7 +161,7 @@ restore or repair".
 | Pin | `pinned = 1`, `ttl_at = INT64_MAX`. Audit row written. Pin is reversible — unpinning sets `ttl_at = now + 3600` (the pinned value was `INT64_MAX`, so there is no original to restore) |
 | Use as input scope | Touching an unexpired, unpinned set as the scope of a new query or action extends `ttl_at` to `max(ttl_at, now + 3600)` so an operator working a chain does not lose the head of the chain mid-investigation |
 | Pin storm guard | Per-operator cap of 50 pinned result sets; further pins return `409 PIN_LIMIT`. Operator must unpin or delete before pinning more |
-| Expiry before GC | From the moment `ttl_at` passes, an unpinned set is refused as a `from_result_set:` scope (not found, `404`), before the sweep deletes it. Using it as a scope no longer extends it. Pin a set that a recurring job targets; pinning an expired set the sweep has not yet removed makes it usable again |
+| Expiry before GC | From the moment `ttl_at` passes, an unpinned set is refused as a `from_result_set:` scope before the sweep deletes it. Touching an expired set leaves its TTL unchanged. Pin a set that a recurring job targets; pinning an expired set the sweep has not yet removed makes it usable again |
 | GC | Background sweep every 5 minutes deletes rows where `ttl_at < now AND pinned = 0`. Cascades via `ON DELETE CASCADE` to `result_set_members`. Counted in `yuzu_result_set_gc_total` and logged at info; no audit row is written. Post-ADR-0036: one replica sweeps per pass (Postgres advisory lock); a retention-clock anomaly (unusable prior reading, big step, would-wipe) declines the pass once per distinct anomaly fact-set (routed-concern "Clock-guarded retention"); every accepted pass is capped (5,000 sets, and within those the oldest-first prefix whose summed `device_count` stays within 5,000,000 member rows; the first set always goes), so one pass's cascade of server-filled sets stays well inside the 30 s statement timeout instead of rolling back and retrying the same sets forever (best-effort for member rows written out of band, which `device_count` does not count) |
 
 Hard maximum cap: **10,000 result sets per operator** (enforced at create time, returns `429 RESULT_SET_QUOTA`). Prevents a runaway script from filling the table.
