@@ -65,7 +65,37 @@
 /// of them is a server-side SQL-injection vector. Only the numeric values
 /// (`retention_window` → `cutoff`, `cap_per_pass`) are runtime, and those are
 /// bound as `$N` params. EXTEND this helper for a new store by adding a call site
-/// with constant fields; never route a runtime string through them.
+/// with constant fields; never route a runtime string through them. The same holds
+/// for the optional `after_delete_sql` statement text (see below): a compile-time
+/// constant only, its one runtime value (the cutoff) arrives as the bound `$1`.
+/// The same holds for the optional `every_pass_sql` statement text (see below): a
+/// compile-time constant only, its one runtime value (`now_unit`) arrives as `$1`.
+///
+/// OPTIONAL in-transaction hook (an EXTENSION of the seven parts, not a fork of
+/// them). `after_delete_sql`, when non-empty, runs inside the SAME transaction,
+/// immediately after the capped delete succeeded, with `$1` = the delete's own
+/// cutoff. It exists so a store can record a fact that must be true exactly when
+/// (and only when) that delete committed, from the SAME cutoff the delete used: a
+/// claim raised in a separate statement can run ahead of or behind the delete it
+/// describes. It is never run on a pass that is skipped on the lock, declined, finds
+/// nothing expired or fails before the delete, and a failure of the hook fails the
+/// whole pass (the delete rolls back, `error=true`). The statement MUST reference
+/// `$1`: it is sent with exactly one parameter, so a hook that does not bind it
+/// fails at execution. Empty (the default) leaves every other call site's
+/// behaviour unchanged.
+///
+/// OPTIONAL every-pass repair statement (`every_pass_sql`, a second extension of the same
+/// kind). When non-empty it runs inside the SAME transaction, under the advisory lock, AFTER
+/// the anomaly decision and BEFORE the nothing-expired early return, so it runs on every pass
+/// that holds the lock and was not DECLINED, including a pass that finds nothing expired. It
+/// never runs on a lock-skipped pass or on a declined pass (a clock-anomaly pass repairs
+/// nothing). `$1` = the pass's `now_unit`. It exists so a store can restore an invariant
+/// of its own bookkeeping row that a hand edit or a lost write could have damaged, without
+/// waiting for a pass that deletes. It must be a command (INSERT/UPDATE) returning
+/// PGRES_COMMAND_OK, it MUST reference `$1`, and any failure fails the whole pass (everything
+/// rolls back, `error=true`). Order inside a pass: this statement, then the capped delete,
+/// then `after_delete_sql`. A pass whose statement changed at least one row logs a WARN and
+/// reports the count in `ClockGuardedPruneOutcome::every_pass_changed`.
 
 #include "pg_pool.hpp"
 
@@ -116,6 +146,32 @@ struct ClockGuardedPruneSpec {
     /// boundary crossing. `app_perf`'s day-floored-seconds `day` sets 86400; the
     /// ms stores leave it 0.
     std::int64_t cutoff_align = 0;
+    /// Optional statement run INSIDE the prune transaction right after the capped
+    /// delete succeeded, with `$1` bound to the delete's cutoff (a decimal bigint in
+    /// the column's unit, after any `cutoff_align`). Default empty = none. Compile-time
+    /// constant text only (see the TRUSTED-CONSTANTS CONTRACT). It must be a command
+    /// (INSERT/UPDATE), not a query; any failure rolls back the delete too.
+    std::string_view after_delete_sql = {};
+    /// Optional statement run INSIDE the prune transaction on every pass that holds the lock
+    /// and was not declined, after the anomaly decision and before the nothing-expired early
+    /// return, with `$1` bound to the pass's `now_unit` (decimal bigint, the column's unit).
+    /// Default empty = none (every other adopter). Compile-time constant text only (see the
+    /// TRUSTED-CONSTANTS CONTRACT). A command, not a query; any failure rolls the whole pass
+    /// back.
+    std::string_view every_pass_sql = {};
+    /// Optional lock wait bound in milliseconds, default 0 = none (every other adopter keeps
+    /// whatever lock_timeout its connection has: the pool's own 10 s unless the DSN's `options`
+    /// or PGOPTIONS name `lock_timeout` themselves). When > 0 the guard sets `lock_timeout` for
+    /// the pass's transaction right after it wins the advisory lock, to the SMALLER of the
+    /// connection's value and this one (a stricter operator setting is kept). The bound is PER LOCK
+    /// WAIT, not per pass: a pass that waits twice under the bound succeeds, and one wait over it
+    /// fails the whole pass (the transaction is undone). The pool already injects its own bound, also
+    /// beside a DSN's other `options`, so this is the guard's second line for a connection whose
+    /// options name `lock_timeout` as 0 or as something long. It bounds lock waits only:
+    /// `statement_timeout` is not touched, and PostgreSQL's own timers stall while the database
+    /// clock steps backward. A value above 2147483647
+    /// (PostgreSQL's ceiling) is clamped to it. A plain integer, never text.
+    std::int64_t lock_timeout_ms = 0;
 };
 
 struct ClockGuardedPruneOutcome {
@@ -124,6 +180,7 @@ struct ClockGuardedPruneOutcome {
     bool declined = false;    ///< a new anomaly declined this pass
     bool skipped_lock = false;///< another replica held the advisory lock this tick
     bool error = false;       ///< the txn failed (connection/query); nothing deleted
+    int every_pass_changed = 0; ///< rows `every_pass_sql` changed this committed pass (0 = none or unset)
 };
 
 /// Run one clock-guarded, single-writer, capped retention pass per the spec.

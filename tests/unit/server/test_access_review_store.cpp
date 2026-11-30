@@ -1996,7 +1996,7 @@ TEST_CASE("an attest issued while a close is in flight waits, then is not_found 
 
 // The row-lock wait of the two write transactions is bounded by the store itself (SET LOCAL
 // lock_timeout = '3s'), not by the pool's or the DSN's setting: a DSN that sets its own
-// lock_timeout (PgPool then injects none) must not let an attest or a close pin a leased
+// lock_timeout (which replaces the pool's) must not let an attest or a close pin a leased
 // connection for as long as that DSN says. Here the pool allows 60 s; the waiters must give up in
 // about 3 s with the fixed retryable failure, and a lock holder's connection is not involved.
 TEST_CASE("record_attestation and close_campaign: the row-lock wait is bounded at about 3 s even "
