@@ -6637,9 +6637,9 @@ public:
             }
         }
 
-        // component_inventory's `native` action is on by default. An earlier release seeded it
-        // switched off; remove exactly that seeded row (set_by system, disabled, this reason) so
-        // upgraded installs match new ones. An operator's own switch is kept.
+        // component_inventory's `native` action is on by default. An earlier seed wrote it
+        // switched off; remove exactly that seeded row (set_by system, disabled, this reason).
+        // An operator's own switch is kept.
         if (plugin_config_store_ && !startup_failed_) {
             if (!plugin_config_store_->drop_seeded_action_default_off(
                     "component_inventory", "native",

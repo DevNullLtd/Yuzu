@@ -453,6 +453,7 @@ TEST_CASE("collection settings resolve: the kill fold ORs a key's entries and fa
     SECTION("nothing off: every plugin and carried key reads on") {
         const auto killed = cs::fold_kill_switches(get);
         REQUIRE(killed.has_value());
+        // 5: the distinct kKillCarried keys (component_inventory is listed twice).
         CHECK(killed->size() == cs::kCollectionPlugins.size() + 5);
         CHECK(std::ranges::none_of(*killed, [](const auto& kv) { return kv.second; }));
     }

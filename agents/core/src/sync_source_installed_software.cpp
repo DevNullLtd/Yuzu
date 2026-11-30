@@ -1285,10 +1285,10 @@ struct CollectorState {
     // THE FIRST-CYCLE HOLD: a newly enrolled agent holds no settings document, so every switch reads
     // as on until its first heartbeat, and its first collection could walk native libraries where
     // `native` is off. No component dispatch until some installed-software section of this agent
-    // has been acknowledged: a facet's acked set (persisted: an upgraded or restarted agent is not
-    // held) or an acknowledgement in this process of any section, status-only included (memory
-    // only: a restarted status-only device is held one cycle). Both are set only by on_ack, and
-    // neither is undone by Sync now or a nack.
+    // has been acknowledged: a facet's acked set (persisted: a restarted agent whose acknowledged
+    // sets are stored is not held) or an acknowledgement in this process of any section,
+    // status-only included (memory only: a restarted status-only device is held one cycle). Both
+    // are set only by on_ack, and neither is undone by Sync now or a nack.
     [[nodiscard]] bool awaiting_acknowledgement() const {
         const auto has_acked = [](const FacetState& f) { return f.acked.has_value(); };
         return !section_acknowledged && !std::ranges::any_of(facets, has_acked) &&

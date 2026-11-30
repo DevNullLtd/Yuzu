@@ -1739,7 +1739,7 @@ rows of a partial kind are deleted.
 **Decision 7's `first_seen`, as built.** The store does not yet preserve a component's `first_seen`
 across a full section: a full section deletes the device's component rows and inserts them again
 (ADR-0016), and a delta keeps `first_seen` for the rows it does not name. Decision 7 stands; its
-preserving upsert is not built.
+preserving upsert is not built (#9037).
 
 **All kinds are on by default.** `component_inventory.native` is no longer seeded switched off, which
 reverses the 2026-11-17 default-off. At server start-up the off switch an earlier seed wrote (the one
@@ -1770,8 +1770,9 @@ large hosts. Absence from a component search is not proof for a flagged device.
 **The first collection of a new device sends none.** A newly enrolled device's first collection sends
 the facet `not_collected` with the token `awaiting_settings`, so a device never walks a kind that is
 switched off fleet-wide before its settings arrive; its components arrive at its second collection. A
-restarted agent whose acknowledged sets are stored is not held. The hold relies on one heartbeat reaching a healthy server
-before the second collection; delivering the switches at registration is a protocol change, not built.
+restarted agent whose acknowledged sets are stored is not held. The hold relies on one heartbeat
+reaching a healthy server before the second collection; delivering the switches at registration is a
+protocol change, not built.
 
 **Bounds, per collection cycle, as shipped.**
 

@@ -7887,7 +7887,8 @@ TEST_CASE("component facet: an acknowledged status-only section releases the hol
     const auto forced = sync_now.collect_forced();
     REQUIRE(forced.has_value());
     CHECK(g_comp.calls == calls_before + 1);
-    const V3Sec* forced_comp = find_sec(sections_of(forced->first), kFacetComp);
+    const auto forced_secs = sections_of(forced->first); // named: `forced_comp` points into it
+    const V3Sec* forced_comp = find_sec(forced_secs, kFacetComp);
     REQUIRE(forced_comp != nullptr);
     CHECK(forced_comp->status == "full");
     // A nacked first report releases nothing.
