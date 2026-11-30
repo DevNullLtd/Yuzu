@@ -2376,8 +2376,14 @@ class ResolveDigestRedirect(unittest.TestCase):
         return self.mod._DropAuthOnRedirectAway().redirect_request(req, None, 307, "Redirect", {}, location)
 
     def test_cross_host_and_downgrade_redirects_drop_the_token(self):
+        import contextlib
+        import io
         for loc in ("https://pkg-containers.githubusercontent.com/blob", "http://ghcr.io/v2/other"):
-            self.assertFalse(self.redirect(loc).has_header("Authorization"), loc)
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                new = self.redirect(loc)
+            self.assertFalse(new.has_header("Authorization"), loc)
+            self.assertEqual(err.getvalue(), "registry redirect to another scheme or host: bearer token not forwarded\n", loc)
 
     def test_same_origin_redirect_keeps_the_token(self):
         self.assertEqual(self.redirect("https://ghcr.io/v2/other").get_header("Authorization"), "Bearer t")

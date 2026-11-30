@@ -757,8 +757,17 @@ class RedirectAuthorizationTests(unittest.TestCase):
         return handler.redirect_request(req, None, 307, "Temporary Redirect", {}, location)
 
     def test_cross_host_redirect_drops_the_token(self):
-        new = self.redirect("https://production.cloudflare.docker.com/blob")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            new = self.redirect("https://production.cloudflare.docker.com/blob")
         self.assertFalse(new.has_header("Authorization"))
+        self.assertEqual(err.getvalue(), "registry redirect to another scheme or host: bearer token not forwarded\n")
+
+    def test_same_host_redirect_logs_nothing(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.redirect("https://registry-1.docker.io/v2/other")
+        self.assertEqual(err.getvalue(), "")
 
     def test_scheme_downgrade_on_the_same_host_drops_the_token(self):
         new = self.redirect("http://registry-1.docker.io/v2/other")
