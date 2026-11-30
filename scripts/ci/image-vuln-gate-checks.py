@@ -857,6 +857,7 @@ class _DropAuthOnRedirectAway(urllib.request.HTTPRedirectHandler):
             a, b = urllib.parse.urlsplit(newurl), urllib.parse.urlsplit(req.full_url)
             if (a.scheme, a.netloc) != (b.scheme, b.netloc):
                 new.remove_header("Authorization")
+                print("registry redirect to another scheme or host: bearer token not forwarded", file=sys.stderr)
         return new
 
 

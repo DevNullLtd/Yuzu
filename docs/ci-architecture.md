@@ -1318,7 +1318,7 @@ after Trivy:
   `pkg:generic/erlang@<version>`, not an OS package of that name) at exactly the OTP version the
   image's Dockerfile pins (`grype did not catalogue erlang`, or `erlang <version> (expected ...)`
   for a version grype misread, or any other catalogued copy of `erlang` at a different version).
-  On 2026-11-20 each image showed one `erlang`, at `28.5.0.8`.
+  On 2026-11-20 the first `erlang` catalogued in each image was at `28.5.0.8`.
   The table is `GRYPE_REQUIRED_COMPONENTS` in the script; `tests/test_image_vuln_gate.py` fails when
   its versions differ from the OTP that `Dockerfile.gateway` and `Dockerfile.gateway.chisel` pin, so
   a builder bump updates the table in the same change (and runs the real gate, "grype" below).

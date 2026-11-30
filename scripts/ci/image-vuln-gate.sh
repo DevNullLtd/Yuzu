@@ -720,11 +720,14 @@ run_grype() {
         GRYPE_DB_VALIDATE_AGE=true GRYPE_DB_MAX_ALLOWED_BUILT_AGE=72h GRYPE_DB_REQUIRE_UPDATE_CHECK=false \
         GRYPE_CHECK_FOR_APP_UPDATE=false "$GRYPE" "$@"
 }
-run_grype "$RESOLVE_DEADLINE" --version > "$WORK/grype-version" 2>"$WORK/grype-version.err" || true
+gstatus=0
+run_grype "$RESOLVE_DEADLINE" --version > "$WORK/grype-version" 2>"$WORK/grype-version.err" || gstatus=$?
 if ! grep -qx "grype ${GRYPE_VERSION}" "$WORK/grype-version"; then
-    gcause="$(head -c 300 "$WORK/grype-version.err" | tr -c '[:print:]' ' ')"
+    # LC_ALL=C: in a UTF-8 locale a BSD tr exits 1 on an invalid byte or a character `head -c` cut,
+    # which under set -e would end the script before die reports.
+    gcause="$(head -c 300 "$WORK/grype-version.err" | LC_ALL=C tr -c '[:print:]' ' ')"
     [[ "$gcause" =~ [^[:space:]] ]] || gcause="it printed no error"
-    die "$GRYPE is not grype ${GRYPE_VERSION} (${gcause})"
+    die "$GRYPE is not grype ${GRYPE_VERSION} (exit ${gstatus}; ${gcause})"
 fi
 
 # The DB and layer cache: always a fresh, empty directory of this run.

@@ -187,7 +187,7 @@ GRYPE_STUB = textwrap.dedent(
     mode = os.environ.get("STUB_GRYPE_MODE", "clean")
     if args == ["--version"]:
         if mode == "version-error":
-            sys.stderr.write("env: 'timeout\\x1b[31m': No such file or directory\\n")
+            sys.stderr.write("env: 'timeout\\x1b[31m': No such file or directory\\n::error::injected\\n")
             sys.exit(127)
         print("grype " + ("0.120.0" if mode == "wrong-version" else "0.121.3"))
         sys.exit(0)
@@ -1482,11 +1482,12 @@ class GateBehaviour(unittest.TestCase):
     def test_a_failing_grype_version_probe_shows_its_cause_without_control_characters(self):
         r = self.run_gate("img:1", grype_mode="version-error")
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertIn("is not grype 0.121.3 (env: 'timeout", r.stderr)
+        self.assertIn("is not grype 0.121.3 (exit 127; env: 'timeout", r.stderr)
+        self.assertNotIn("\n::error::injected", r.stderr)
         self.assertIn("No such file or directory", r.stderr)
         self.assertNotIn("\x1b", r.stderr)
         r = self.run_gate("img:1", grype_mode="wrong-version")
-        self.assertIn("(it printed no error)", r.stderr)
+        self.assertIn("(exit 0; it printed no error)", r.stderr)
 
     def test_a_trivy_failure_still_runs_grype_for_the_record(self):
         rep = self.tmp / "rep"
