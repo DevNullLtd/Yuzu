@@ -50,8 +50,8 @@ what the switch does and does not stop, are in
 [collectors and plugins](collectors-and-plugins.md#the-dex-observer).
 
 On the REST route and the MCP tool, "Get live info" does not read stored signals. It dispatches
-a read-only action of the `os_info`, `processes`, `disk_space`, `hardware`, `power_health` or
-`disk_actions` plugin to the device, by the `kind` you ask for (eleven kinds); see
+a read-only action of the `os_info`, `processes`, `services`, `users`, `network_config`, `network_diag`, `echo`, `wifi`, `disk_space`, `hardware`, `power_health` or
+`disk_actions` plugin to the device, by the `kind` you ask for (22 kinds); see
 [collectors and plugins](collectors-and-plugins.md#plugins-a-dex-drill-dispatches).
 
 ## Using it in the dashboard
@@ -81,10 +81,10 @@ The same history is available from the device page's DEX tab.
 
 **Get live info.** On a device page, **Get live info** asks the device for live
 readings. Viewing a device page never dispatches anything on its own; the read
-happens only when you click. The REST route and the MCP tool support eleven kinds
-(uptime, processes, disk and the eight hardware and disk kinds `hw_disks`, `hw_memory`,
-`hw_processors`, `hw_drivers`, `battery`, `thermal`, `smart` and `volumes`). The device page
-offers more, each with its own `device.live.<kind>` audit verb; see
+happens only when you click. The REST route and the MCP tool support all 22 kinds of the device
+page's grid (uptime, processes, the process tree, services, users, the network kinds, capture
+sources, disk, the eight hardware and disk kinds and Wi-Fi), each with its own
+`device.live.<kind>` audit verb; see
 [device management](../user-manual/device-management.md#get-live-info).
 
 ## REST
@@ -146,8 +146,9 @@ routes carry it in the path as `{id}`.
 
 All reads need `GuaranteedState:Read`. The live-info route additionally needs
 `Execution:Execute`, on REST and MCP alike; both are checked against the device you target. The
-actions it dispatches (all eleven kinds, for example `os_info` `uptime` and `processes` `list_hashed`) are
-`Inventory:Read` actions, and that permission is checked when the command is
+actions it dispatches (all 22 kinds, for example `os_info` `uptime` and `processes` `list_hashed`) are
+`Inventory:Read`, `Infrastructure:Read` or `UserManagement:Read` actions (each kind's own
+grant is listed in the REST reference), and that permission is checked when the command is
 dispatched, after the request's audit row is written. A custom role needs all
 three.
 
