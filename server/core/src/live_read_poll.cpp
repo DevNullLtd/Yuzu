@@ -280,14 +280,17 @@ LiveRowsFn store_reader(const ResponseStore& store, const std::string& command_i
 /// agent_id is the caller's device id; command_id is server-minted. Both go through
 /// `log_token` (CWE-117), command_id as defence in depth. A shutdown is an expected operator
 /// action, so it logs at info like the other shutdown-time cancellations; the rest warn.
-void log_unanswered(LiveOutcome outcome, const std::string& command_id, std::string_view agent_id) {
+/// `role` is `primary` or `secondary` (a fixed word): a two-command kind's connections command that
+/// is late or incomplete leaves an `ok` tree, and a line without its role reads like a failed read.
+void log_unanswered(LiveOutcome outcome, const std::string& command_id, std::string_view agent_id,
+                    std::string_view role) {
     switch (outcome) {
     case LiveOutcome::kTimeout:
     case LiveOutcome::kIncomplete:
     case LiveOutcome::kShuttingDown:
     case LiveOutcome::kStoreDegraded:
         spdlog::log(outcome == LiveOutcome::kShuttingDown ? spdlog::level::info : spdlog::level::warn,
-                    "live read: {} command_id={} agent_id={}", to_token(outcome),
+                    "live read: {} role={} command_id={} agent_id={}", to_token(outcome), role,
                     ::yuzu::log_token(command_id), ::yuzu::log_token(agent_id));
         break;
     default:
@@ -308,7 +311,7 @@ LivePollOutcome poll_live_output(const ResponseStore& store, const std::string& 
     auto outcome = poll_live_output(store_reader(store, command_id, agent_id, tier,
                                                  limits.max_output_bytes),
                                     agent_id, limits, sleep_fn, should_stop, now_fn);
-    log_unanswered(outcome.outcome, command_id, agent_id);
+    log_unanswered(outcome.outcome, command_id, agent_id, "primary");
     return outcome;
 }
 
@@ -431,9 +434,9 @@ LivePairOutcome poll_live_pair(const ResponseStore& store, const std::string& co
                                store_reader(store, secondary_command_id, agent_id, tier,
                                             limits.secondary_max_output_bytes),
                                agent_id, limits, sleep_fn, should_stop, now_fn);
-    log_unanswered(pair.primary.outcome, command_id, agent_id);
+    log_unanswered(pair.primary.outcome, command_id, agent_id, "primary");
     if (pair.secondary)
-        log_unanswered(pair.secondary->outcome, secondary_command_id, agent_id);
+        log_unanswered(pair.secondary->outcome, secondary_command_id, agent_id, "secondary");
     return pair;
 }
 

@@ -18659,6 +18659,20 @@ private:
                                      const std::string& agent_id) -> yuzu::server::ScopedGateOutcome {
             return auth_routes_->require_scoped_permission_outcome(req, res, type, op, agent_id);
         };
+        // The service-token ceiling over the pairs a per-device live read dispatches (REST
+        // POST /api/v1/dex/devices/{id}/live and the MCP get_device_live): the dispatch
+        // chokepoint decides those pairs on the minter's grant and never sees the token's scope,
+        // so the ceiling is read here, through the one AuthRoutes reader, for a service-scoped
+        // session only. Both surfaces hold the SAME function (live_service_ceiling.hpp).
+        auto service_ceiling_fn = [this](const httplib::Request& req, httplib::Response& res,
+                                         const yuzu::server::auth::Session& session,
+                                         const std::string& securable, const std::string& op,
+                                         yuzu::server::live::CeilingWrite write)
+            -> yuzu::server::ScopedGateOutcome {
+            return auth_routes_->service_ceiling_pair(
+                req, res, session, securable, op,
+                write == yuzu::server::live::CeilingWrite::kWriteResponse);
+        };
         // ADR-0017 admit-then-filter list-read gate (wraps require_list_read).
         // The fleet guaranteed-state status route's SOLE authorization gate, and the MCP
         // get_guardian_status / list_plugin_config tools' — never stacked with perm_fn (see
@@ -24793,6 +24807,7 @@ private:
         // it leaves the purge on its fail-closed 500 for good); tests/test_echo_security_wiring_lexical.py
         // pins the order.
         rest_api_v1_->set_scoped_gate_fn(scoped_gate_fn);
+        rest_api_v1_->set_service_ceiling_fn(service_ceiling_fn); // BEFORE register_routes(), as above
         // #4983 — `POST /api/v1/result-sets`'s device_ids[] existence check.
         // registry_.all_ids() is presence-merged (HA WS-5), the SAME domain
         // scope_evaluate_fn's ScopePopulation::Fleet path above uses — NOT
@@ -25906,6 +25921,7 @@ private:
             // get_device_live's #7110 re-decision tells a withdrawn permission from an
             // unreadable gate: the SAME typed gate the REST purge and live routes hold.
             mcp_server_->set_scoped_gate_fn(scoped_gate_fn);
+            mcp_server_->set_service_ceiling_fn(service_ceiling_fn);
             // ADR-0031 WS-A4 (ninth family): the SAME Guardian-read API seam
             // instance the REST GET /api/v1/guaranteed-state/* handlers use
             // (constructed unconditionally above), so the 8 seamed MCP Guardian

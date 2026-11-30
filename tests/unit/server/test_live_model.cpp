@@ -1101,8 +1101,20 @@ TEST_CASE("live kind table: the OpenAPI kind enums and the empty-answer sentence
                     "connections, capture_sources and wifi") != std::string::npos);
     CHECK(desc.find("last_exit_status is launchctl's last exit code and pid - means not running") !=
           std::string::npos);
-    CHECK(post.at("responses").at("503").at("description").get<std::string>().find(
-              "operating system of the device could not be read") != std::string::npos);
+    const auto& r503 = post.at("responses").at("503").at("description").get<std::string>();
+    CHECK(r503.find("the operating system read that it needs before it sends anything failed") !=
+          std::string::npos);
+    CHECK(r503.find("failure audit row reason=os_lookup_failed") != std::string::npos);
+    CHECK(r503.find("the device is not connected (no_agents_reached, failure audit row "
+                    "reason=os_offline)") != std::string::npos);
+    // The permanent cause is its own status with no retry hint, and the ceiling is stated.
+    CHECK(post.at("responses").at("422").at("description").get<std::string>().find(
+              "reason=os_unsupported") != std::string::npos);
+    CHECK(desc.find("A service-scoped token is also held to the ITServiceOwner role on every pair the "
+                    "kind dispatches, whatever its minter holds: users is outside that role") !=
+          std::string::npos);
+    CHECK(desc.find("the partial audit row names os_cause=os_offline, os_lookup_failed or os_unsupported") !=
+          std::string::npos);
 }
 
 TEST_CASE("kAllKindLabels: unknown is the last entry and every other entry is a table token",
@@ -1592,4 +1604,28 @@ TEST_CASE("capture status parser: a flood of unique source names is capped, and 
     CHECK(rep.sources[0].enabled == "true");
     CHECK(rep.notes.size() == 1);
     CHECK_FALSE(rep.capped);
+}
+
+// ── the per-kind grant pairs (the service-token ceiling reads them) ───────────────────────────────
+
+TEST_CASE("kind_grant_pairs: every kind of the table names its pair, a Read on its securable; process_tree names two",
+          "[live][model][ceiling]") {
+    for (const auto& token : live::dashboard_kind_tokens()) {
+        INFO(token);
+        const auto pairs = live::kind_grant_pairs(token);
+        REQUIRE_FALSE(pairs.empty()); // a kind added without a pair would never reach the ceiling
+        for (const auto& p : pairs)
+            CHECK(p.operation == "Read");
+        CHECK(pairs.size() == (token == "process_tree" ? 2u : 1u));
+    }
+    const auto tree = live::kind_grant_pairs("process_tree");
+    REQUIRE(tree.size() == 2);
+    CHECK(tree[0] == live::LiveGrantPair{"Inventory", "Read"});         // the tree's own command
+    CHECK(tree[1] == live::LiveGrantPair{"Infrastructure", "Read"});   // network_diag/connections
+    CHECK(live::kind_grant_pairs("users") ==
+          std::vector<live::LiveGrantPair>{{"UserManagement", "Read"}});
+    // A token that is not a kind has no pair: a caller refuses it, never admits it.
+    CHECK(live::kind_grant_pairs("").empty());
+    CHECK(live::kind_grant_pairs("not_a_kind").empty());
+    CHECK(live::kind_grant_pairs("USERS").empty()); // exact match, as the kind resolvers
 }

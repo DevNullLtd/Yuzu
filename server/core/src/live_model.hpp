@@ -248,6 +248,23 @@ std::optional<LiveKind> resolve_dashboard_kind(const std::string& kind);
 /// True when the table row of `token` is flagged `slow`. A token that is not a table row is not slow.
 [[nodiscard]] bool kind_is_slow(std::string_view token);
 
+/// One (securable, operation) pair a live kind dispatches. Both views point at static text.
+struct LiveGrantPair {
+    std::string_view securable;
+    std::string_view operation;
+    friend bool operator==(const LiveGrantPair&, const LiveGrantPair&) = default;
+};
+
+/// The grant pairs a kind's dispatches need, in dispatch order: the primary command's pair first,
+/// then the secondary's (process_tree only: Inventory:Read for the tree, then Infrastructure:Read
+/// for network_diag/connections). The dispatch chokepoint decides a caller's grant on each pair
+/// from the capability catalogue; this table is the one place the SERVICE-TOKEN CEILING reads the
+/// same pairs from (live_service_ceiling.hpp), so a service-scoped token is held to the
+/// ITServiceOwner role on exactly what its kind dispatches. A test pins every pair to the
+/// catalogue's own row. An empty answer (a token that is not a kind of the table) is never
+/// admitted by a caller.
+[[nodiscard]] std::vector<LiveGrantPair> kind_grant_pairs(std::string_view token);
+
 /// The REST v1 subset: only rows flagged `rest_v1`.
 std::optional<LiveKind> resolve_rest_kind(const std::string& kind);
 

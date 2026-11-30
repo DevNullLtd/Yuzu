@@ -12,6 +12,7 @@
 #include "audit_store.hpp"
 #include "auth_routes.hpp"
 #include "authz_gates.hpp"
+#include "live_model.hpp" // kind_grant_pairs: the pairs a live kind asks the ceiling about
 #include "service_scope_policy.hpp"
 
 #include "management_group_store.hpp"
@@ -1649,4 +1650,161 @@ TEST_CASE("service_scope_authority_ok: a service-scoped session may never hold u
     CHECK_FALSE(authz::service_scope_authority_ok(service_scoped, list_unrestricted));
     CHECK(authz::service_scope_authority_ok(service_scoped, list_engaged));
     CHECK(authz::service_scope_authority_ok(plain, list_unrestricted));
+}
+
+// ── AuthRoutes::service_ceiling_pair: the ITServiceOwner ceiling over ONE pair a route dispatches ──
+//
+// The per-device live read dispatches the kind's own pair as the MINTER, and the dispatch chokepoint
+// never sees the token's scope, so the route asks this reader (live_service_ceiling.hpp). It reads
+// the same single row `require_scoped_permission`'s service branch reads, through the same
+// `authz::service_ceiling_check`, and writes the same retryable 503 for a failed read.
+
+namespace {
+auth::Session service_session(const std::string& service = "printers") {
+    auth::Session s;
+    s.username = "minter";
+    s.token_scope_service = service;
+    return s;
+}
+std::size_t audit_rows(GatesRig& r) {
+    auto rows = r.audit_store.query({});
+    REQUIRE(rows.has_value());
+    return rows->size();
+}
+} // namespace
+
+TEST_CASE("service_ceiling_pair: a session that is not service-scoped is admitted, nothing written",
+          "[pg][auth_routes][authz_gates][service_scope][live]") {
+    YUZU_REQUIRE_PG_DB_TPL(rbac_db_, rbac_gates_tpl);
+    GatesRig r{rbac_db_.dsn()};
+    auth::Session plain;
+    plain.username = "minter"; // token_scope_service empty
+    httplib::Request req;
+    httplib::Response res;
+    CHECK(r.ar->service_ceiling_pair(req, res, plain, "UserManagement", "Read", true) ==
+          ScopedGateOutcome::Admitted);
+    CHECK(res.status < 400); // untouched (a response nobody wrote has no status yet)
+    CHECK(res.body.empty());
+    CHECK(audit_rows(r) == 0);
+}
+
+TEST_CASE("service_ceiling_pair: Admit, then Deny (403, no .permission, reason dispatch_denied, one audit row), "
+          "and a verdict-only Deny writes nothing",
+          "[pg][auth_routes][authz_gates][service_scope][live]") {
+    YUZU_REQUIRE_PG_DB_TPL(rbac_db_, rbac_gates_tpl);
+    GatesRig r{rbac_db_.dsn()};
+    const auto session = service_session();
+    httplib::Request req = bearer_request("unused");
+
+    SECTION("a pair ITServiceOwner holds is admitted") {
+        httplib::Response res;
+        CHECK(r.ar->service_ceiling_pair(req, res, session, "Inventory", "Read", true) ==
+              ScopedGateOutcome::Admitted);
+        CHECK(res.status < 400);
+        CHECK(res.body.empty());
+        CHECK(audit_rows(r) == 0);
+    }
+    SECTION("UserManagement:Read is outside the seeded ITServiceOwner role: refused whatever the minter holds") {
+        // The minter holds the pair GLOBALLY (a role with UserManagement:Read): the ceiling is the
+        // role's, never the minter's.
+        REQUIRE(r.rbac.create_role({"UserReader", "", false, 0}).has_value());
+        REQUIRE(r.rbac.set_permission({"UserReader", "UserManagement", "Read", "allow"}).has_value());
+        REQUIRE(r.rbac.assign_role({"user", "minter", "UserReader"}).has_value());
+        httplib::Response res;
+        CHECK(r.ar->service_ceiling_pair(req, res, session, "UserManagement", "Read", true) ==
+              ScopedGateOutcome::Denied);
+        CHECK(res.status == 403);
+        const auto j = nlohmann::json::parse(res.body);
+        CHECK(j["error"]["reason"].get<std::string>() == "dispatch_denied");
+        CHECK(j["error"]["retry_after_ms"].is_null());
+        CHECK(res.body.find("\"permission\"") == std::string::npos); // routed-concern clause 5
+        auto rows = r.audit_store.query({});
+        REQUIRE(rows.has_value());
+        REQUIRE(rows->size() == 1);
+        CHECK(rows->front().action == "auth.scoped_permission_required");
+        CHECK(rows->front().result == "denied");
+        CHECK(rows->front().detail.find("UserManagement:Read") != std::string::npos);
+    }
+    SECTION("verdict-only: the same refusal writes no response and no audit row") {
+        httplib::Response res;
+        CHECK(r.ar->service_ceiling_pair(req, res, session, "UserManagement", "Read", false) ==
+              ScopedGateOutcome::Denied);
+        CHECK(res.status < 400);
+        CHECK(res.body.empty());
+        CHECK(audit_rows(r) == 0);
+    }
+    SECTION("a pair revoked from the role is refused: remove_permission leaves it absent") {
+        REQUIRE(r.rbac.remove_permission("ITServiceOwner", "Infrastructure", "Read").has_value());
+        httplib::Response res;
+        CHECK(r.ar->service_ceiling_pair(req, res, session, "Infrastructure", "Read", true) ==
+              ScopedGateOutcome::Denied);
+        CHECK(res.status == 403);
+        httplib::Response other;
+        CHECK(r.ar->service_ceiling_pair(req, other, session, "Inventory", "Read", true) ==
+              ScopedGateOutcome::Admitted); // a sibling pair is unaffected
+    }
+}
+
+TEST_CASE("service_ceiling_pair: a failed ceiling read is Unavailable (503, retry_after_ms 5000, no .permission, counted), never an admit; "
+          "verdict-only writes nothing",
+          "[pg][auth_routes][authz_gates][service_scope][live]") {
+    YUZU_REQUIRE_PG_DB_TPL(rbac_db_, rbac_gates_tpl);
+    yuzu::MetricsRegistry metrics; // declared before the rig: auth_mgr keeps a raw pointer to it
+    GatesRig r{rbac_db_.dsn()};
+    r.auth_mgr.set_metrics_registry(&metrics);
+    const auto session = service_session();
+    {
+        yuzu::server::pg::PgConn conn{PQconnectdb(rbac_db_.dsn().c_str())};
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        yuzu::server::pg::PgResult d{
+            PQexec(conn.get(), "DROP TABLE rbac_store.role_permissions CASCADE")};
+        REQUIRE(d.ok());
+    }
+    httplib::Request req = bearer_request("unused");
+    httplib::Response quiet;
+    CHECK(r.ar->service_ceiling_pair(req, quiet, session, "Inventory", "Read", false) ==
+          ScopedGateOutcome::Unavailable);
+    CHECK(quiet.status < 400);
+    CHECK(quiet.body.empty());
+    CHECK(audit_rows(r) == 0);
+
+    httplib::Response res;
+    CHECK(r.ar->service_ceiling_pair(req, res, session, "Inventory", "Read", true) ==
+          ScopedGateOutcome::Unavailable);
+    check_ceiling_degraded_503(res);
+    CHECK(metrics.counter("yuzu_server_rbac_read_degrade_total", {{"reason", "query_error"}}).value() >= 1.0);
+    auto rows = r.audit_store.query({});
+    REQUIRE(rows.has_value());
+    REQUIRE(rows->size() == 1);
+    CHECK(rows->front().result == "denied");
+    CHECK(rows->front().detail.find("lacks ITServiceOwner") == std::string::npos); // an outage, not a missing grant
+}
+
+TEST_CASE("service_ceiling_pair: under the seeded ITServiceOwner role every kind's pairs are admitted except the explicit refused list (users)",
+          "[pg][auth_routes][authz_gates][service_scope][live]") {
+    YUZU_REQUIRE_PG_DB_TPL(rbac_db_, rbac_gates_tpl);
+    GatesRig r{rbac_db_.dsn()};
+    const auto session = service_session();
+    httplib::Request req = bearer_request("unused");
+    // A kind added to the table whose pair the role does not hold fails here until it is listed
+    // on purpose (and the docs say so): the ceiling is part of a kind's contract.
+    const std::unordered_set<std::string> kRefused{"users"};
+    std::size_t checked = 0;
+    for (const auto& token : yuzu::server::live::dashboard_kind_tokens()) {
+        INFO(token);
+        const auto pairs = yuzu::server::live::kind_grant_pairs(token);
+        REQUIRE_FALSE(pairs.empty());
+        for (const auto& pair : pairs) {
+            httplib::Response res;
+            const auto got = r.ar->service_ceiling_pair(req, res, session, std::string(pair.securable),
+                                                        std::string(pair.operation), false);
+            INFO(pair.securable << ":" << pair.operation);
+            if (kRefused.count(token))
+                CHECK(got == ScopedGateOutcome::Denied);
+            else
+                CHECK(got == ScopedGateOutcome::Admitted);
+            ++checked;
+        }
+    }
+    CHECK(checked == 23); // 22 kinds, process_tree with two pairs
 }

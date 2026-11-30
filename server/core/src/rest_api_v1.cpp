@@ -2647,7 +2647,7 @@ const std::string& openapi_spec() {
         // Fresh literal split (MSVC C2026 16,380-byte cap; the segment ceiling is 15,000) before the live route.
         R"json(
     "/dex/devices/{id}/live": {
-      "post": {"operationId": "postDexDevicesByIdLive", "summary": "Live device read (system, hardware, network, services and logged-in users, twenty-two kinds)", "tags": ["DEX"], "description": "Requires GuaranteedState:Read AND Execution:Execute, each scoped to the device's management group, and the global grant of the dispatched pair: Inventory:Read for uptime, processes, process_tree, disk and the eight hardware kinds, Infrastructure:Read for adapters, services, netconfig, arp, dns_cache, listening, connections, capture_sources and wifi, UserManagement:Read for users (a custom role without it gets 403 dispatch denied: reason=forbidden; with RBAC on, Operator holds Inventory:Read but neither of the other two). POST (not GET) because it DISPATCHES a read-only plugin instruction to the device NOW (a side effect; not cached heartbeat data) and returns the result as JSON — the machine-readable equivalent of the dashboard 'Get live info' panel. kind=uptime returns {kind, result_status, uptime_display, uptime_seconds, notes}; kind=processes returns {kind, result_status, processes[].pid/name/sha256/path, notes, count} (the SHA-256 is of each on-disk executable); kind=process_tree returns {kind, result_status, processes[].pid/ppid/depth/name/sha256/path, connections_omitted, connections_omitted_reason, connections_result_status, connections_unattributed, notes, count}, a flat depth-first list (a parent before its children; ppid and depth carry the tree) that hashes every on-disk executable like processes, so a retry re-hashes every image. It sends a SECOND command, network_diag/connections (Infrastructure:Read, decided by the dispatch chokepoint for the same caller), and joins each established TCP connection by pid: a process that has connections carries connections[].local_port/remote_addr/remote_port (at most 16) and connections_total. The join is made on Windows and macOS only: on Linux the agent reports a socket inode, not a pid, so the second command is not sent and connections_omitted is true with connections_omitted_reason no_pid_attribution. connections_omitted is also true, with its reason, when the device OS cannot be read (os_unknown), when the second pair is refused for the caller (dispatch_denied) or reaches no device (plugin_not_found, kill_switched_os, quarantined, unavailable) and when it is late, partial, failed or too large (timeout, incomplete, device_failed, device_error, output_too_large): the tree is then still a 200 and the audit trail records a partial row. Connections are personal data (remote endpoints). kind=disk returns {kind, result_status, filesystems[].path/total_bytes/free_bytes/percent_used, notes, count} for the platform root volume only; each of hw_disks, hw_memory, hw_processors, hw_drivers, battery, thermal, smart, volumes, adapters, wifi, netconfig, arp, dns_cache, listening, connections, users and services returns {kind, result_status, columns[], rows[][], raw_rows[], notes, count} with every cell a string (the columns[] of listening and connections end in pid_or_inode: the owning PID on Windows and macOS, the socket inode on Linux; a wifi row can carry the access point's BSSID). services adds os (windows, linux or darwin) and its columns depend on it: windows name, display_name, status, startup; linux name, status, description; darwin label, pid, last_exit_status, startup (last_exit_status is launchctl's last exit code and pid - means not running: no running or stopped state is derived, and a list of 512 or more is ended by a note svc|__truncated__ that is not a cut flag). A cell that holds a pipe stays in its column. kind=capture_sources returns {kind, result_status, sources[].name/enabled/rows, notes, count}: enabled is the agent's true, false or errored (the dashboard card shows errored as off) and rows the row count of the source's finest storage tier, or null. result_status (every kind) is the typed status the plugin reported for its own answer, the worst over the rows read: undeclared, ok, constrained, unavailable or permission_denied, least to most severe; a constrained, unavailable or permission_denied answer with empty rows is a read that failed or covered only part, not an empty device. notes (on every kind; at most 16 entries of 256 bytes, notes_omitted counts the rest) holds the device lines that are not data rows, such as an error line, thermal unavailable, a battery that is not present or a placeholder row for an OS without the read: read it before taking an empty rows to mean nothing is there. For users, netconfig, arp, dns_cache, listening, connections, hw_drivers, battery, thermal, smart, volumes and wifi an answer with no data row is a 200 with count 0 when the device wrote at least one line; when it wrote none, that is still a 200 with count 0 for users, netconfig, arp, listening and connections (their plugins write nothing on a device with nothing to report, so a read that failed silently reads the same: read result_status and notes) and a 502 device_error for the rest; for every other kind no data row is a 502 device_error. On macOS and on a current Linux dns_cache returns no names: it answers count 0 with the reason in notes, and on Linux with result_status unavailable when no resolver tool answered (an older systemd can still return raw cache lines). SYNCHRONOUS: the call blocks until the device responds or the poll gives up (up to about 20 seconds when the store answers quickly, never longer than the 25 second poll deadline plus one 0.5 second interval and one store read). The request is audited per kind (device.live.<kind>, for example device.live.battery) with result=requested BEFORE the command is dispatched; if the audit row cannot persist the request is rejected with 503 + Sec-Audit-Failed: true and NO command is dispatched (audit-on-open, fail-closed). Once the requested row is stored both scoped gates and the caller are decided again: a permission withdrawn in between answers the gate's own 403, writes a failure audit row with detail permission_revoked (or caller_unresolved when the caller no longer resolves; both are audit-detail tokens, not response fields) and dispatches nothing. A dispatch the chokepoint refuses for the caller answers a 403 whose error message is 'dispatch denied: reason=<token>' (500 when the token is unclassified or ambiguous, a server catalogue fault) with a failure audit row dispatch_denied reason=<token>, never a retryable offline 503. Live reads are admitted against the shared held-open budget: at most 2 in flight per caller and 4 across all callers, and never beyond the server-wide held-open cap. Over budget answers 429 with a Retry-After header and retry_after_ms, writes no audit row and dispatches nothing; the error carries a reason of per_principal_stream_cap, surface_stream_cap or global_stream_cap. When the command reaches no device the error carries a reason that says why, and a failure audit row with detail reason=<token> is written: quarantined (409, the device is withheld by quarantine containment), plugin_not_found (422, the device does not report the plugin), kill_switched_os (403, the action is switched off for the device's OS), or, retryable with retry_after_ms, containment_unreadable, route_unreadable, os_gate_unreadable and no_agents_reached (503; the last is an offline device). A slow device returns 504 with retry_after_ms (reason timeout when nothing came back, retry_after_ms 3000 for a quick kind, or 120000 for a slow kind (processes, process_tree, services, the eight hardware and disk kinds, dns_cache and wifi; every other kind is quick): processes can hash for up to 120 seconds, and the other slow kinds are priced the same as a conservative figure, not a measured budget; reason incomplete when the device began to answer but never finished, retry_after_ms 25000 for a quick kind (the poll's own wall deadline) or 120000 for a slow kind; partial output without a final row is never returned, but a chunk the server failed to store cannot be detected; on Windows the smart and volumes reads have no deadline and can never return, so no hint is fully honest for them); a response store that could not be read returns 503 with retry_after_ms 2000 for a quick kind, or 120000 for a slow kind (reason store_degraded); a device that finishes with nothing usable (no data row for a kind where that is not a normal answer, or no uptime fields) or reports an error is 502 (reason device_error); device output over 4 MiB, more than 20000 data rows, more non-data lines than fit the parser's 20000-line bound (every kind; notes_omitted counts them all), or an answer spread over more than 64 stored rows is 502 (reason output_too_large) unless a stored failure or an error| first chunk decides it (reason device_failed or device_error). A server that is shutting down refuses a new read with 503 (reason shutting_down, no retry_after_ms, nothing sent) and abandons one it was waiting on with the same answer (the command may have been sent). If the permission store cannot be read at the second decision the answer is a 503 (the gate's own, or a retryable one with reason gate_unreadable), never a 403 revocation. The result is stored in the response store for the retention period, and process paths can contain user names: handle the answer as personal data. So are users (logged-in accounts and their remote hosts), connections (remote endpoints), dns_cache (resolved names), arp (neighbour IPs and MAC addresses) and wifi (SSID and BSSID). On every OS a processes row can carry an empty sha256 and path (protected or kernel processes, network, device or non-fixed images) or a hash_unavailable:<cause> marker in the sha256 field; an unprivileged Linux agent additionally cannot read other users' images, and Linux kernel threads have no executable link even for a privileged agent. This is the INTERACTIVE, single-device probe — NOT the fleet-scale path. To read many devices at once, dispatch to a scope via the async execution surface and collect by execution_id; do NOT fan a synchronous /live call out across the fleet (the cap will reject it by design).", "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}, {"name": "kind", "in": "query", "required": true, "schema": {"type": "string", "enum": ["uptime", "processes", "process_tree", "services", "users", "netconfig", "arp", "dns_cache", "listening", "connections", "capture_sources", "disk", "hw_disks", "hw_memory", "hw_processors", "hw_drivers", "battery", "thermal", "smart", "volumes", "adapters", "wifi"]}}], "responses": {"200": {"description": "Live result object (data.kind plus the fields of that kind)", "content": {"application/json": {"schema": {"type": "object", "properties": {"data": {"$ref": "#/components/schemas/DexLiveResult"}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}, "required": ["data", "meta"]}}}}, "400": {"description": "device id (the path id) over 256 bytes or carrying a byte below 0x20 (refused before the permission check; no audit row, counted bad_device_id), or unknown kind"}, "401": {"description": "Not authenticated, or the caller no longer resolves after the requested audit row was written (the resolver's own refusal, or a credential that now resolves to a different principal; audit detail caller_unresolved; nothing dispatched)"}, "403": {"description": "outside the caller's management scope, missing Execute, a scoped gate withdrawn after the requested audit row was written, the dispatch chokepoint refused the pair (message dispatch denied: reason=<token>), or the action is switched off for the device's OS (reason kill_switched_os)"}, "409": {"description": "the device is withheld by quarantine containment (reason quarantined); nothing was sent and retrying alone will not help"}, "422": {"description": "the device does not report the plugin the read needs (reason plugin_not_found), or is no longer one the caller may dispatch to at the moment of the send (reason no_targets); nothing was sent and retrying alone will not help"}, "429": {"description": "too many concurrent live reads: per caller, across callers, or server-wide (reason per_principal_stream_cap, surface_stream_cap or global_stream_cap); retry after the Retry-After header and retry_after_ms; no audit row is written and nothing was dispatched"}, "500": {"description": "scope gate not configured, or a server catalogue fault: the chokepoint reported the server-named pair as unclassified or ambiguous"}, "502": {"description": "the device reported an error or the query failed, finished with nothing usable (reason device_error; for a kind where an empty answer is normal, a device that wrote no output line at all, except users, netconfig, arp, listening and connections, whose plugins write no line on a device with nothing to report), or produced more than 4 MiB of output, 20000 data rows or 64 stored rows (reason output_too_large, unless a stored failure or an error| first chunk decides it as device_failed or device_error)"}, "503": {"description": "device offline or live query unavailable; the operating system of the device could not be read, which services needs before it sends anything (reason unavailable, retry_after_ms, a failure audit row reason=os_unknown); the audit row could not be written (Sec-Audit-Failed: true, nothing dispatched); the response store could not be read (reason store_degraded); the permission store could not be read at the second decision (reason gate_unreadable, with retry_after_ms, except when the gate itself answered 503, whose body is the gate's own); the server is shutting down (reason shutting_down, no retry_after_ms); or a retryable zero-reach cause. target_resolution_failed is answered the same way, but a read of one named device resolves no target list, so it is not expected here. The error carries a reason (containment_unreadable, route_unreadable, os_gate_unreadable or no_agents_reached) and retry_after_ms when the cause is known"}, "504": {"description": "device did not respond in time (reason timeout), or began to answer and did not finish (reason incomplete); retryable with retry_after_ms"}}}
+      "post": {"operationId": "postDexDevicesByIdLive", "summary": "Live device read (system, hardware, network, services and logged-in users, twenty-two kinds)", "tags": ["DEX"], "description": "Requires GuaranteedState:Read AND Execution:Execute, each scoped to the device's management group, and the global grant of the dispatched pair: Inventory:Read for uptime, processes, process_tree, disk and the eight hardware kinds, Infrastructure:Read for adapters, services, netconfig, arp, dns_cache, listening, connections, capture_sources and wifi, UserManagement:Read for users (a custom role without it gets 403 dispatch denied: reason=forbidden; with RBAC on, Operator holds Inventory:Read but neither of the other two). A service-scoped token is also held to the ITServiceOwner role on every pair the kind dispatches, whatever its minter holds: users is outside that role and answers 403 (reason dispatch_denied, no permission named), and a ceiling that cannot be read answers a retryable 503. POST (not GET) because it DISPATCHES a read-only plugin instruction to the device NOW (a side effect; not cached heartbeat data) and returns the result as JSON — the machine-readable equivalent of the dashboard 'Get live info' panel. kind=uptime returns {kind, result_status, uptime_display, uptime_seconds, notes}; kind=processes returns {kind, result_status, processes[].pid/name/sha256/path, notes, count} (the SHA-256 is of each on-disk executable); kind=process_tree returns {kind, result_status, processes[].pid/ppid/depth/name/sha256/path, connections_omitted, connections_omitted_reason, connections_result_status, connections_unattributed, notes, count}, a flat depth-first list (a parent before its children; ppid and depth carry the tree) that hashes every on-disk executable like processes, so a retry re-hashes every image. It sends a SECOND command, network_diag/connections (Infrastructure:Read, decided by the dispatch chokepoint for the same caller), and joins each established TCP connection by pid: a process that has connections carries connections[].local_port/remote_addr/remote_port (at most 16) and connections_total. The join is made on Windows and macOS only: on Linux the agent reports a socket inode, not a pid, so the second command is not sent and connections_omitted is true with connections_omitted_reason no_pid_attribution. connections_omitted is also true, with its reason, when the device OS cannot be used (os_unknown; the partial audit row names os_cause=os_offline, os_lookup_failed or os_unsupported), when the second pair is refused for the caller (dispatch_denied) or reaches no device (plugin_not_found, kill_switched_os, quarantined, unavailable) and when it is late, partial, failed or too large (timeout, incomplete, device_failed, device_error, output_too_large): the tree is then still a 200 and the audit trail records a partial row. Connections are personal data (remote endpoints). kind=disk returns {kind, result_status, filesystems[].path/total_bytes/free_bytes/percent_used, notes, count} for the platform root volume only; each of hw_disks, hw_memory, hw_processors, hw_drivers, battery, thermal, smart, volumes, adapters, wifi, netconfig, arp, dns_cache, listening, connections, users and services returns {kind, result_status, columns[], rows[][], raw_rows[], notes, count} with every cell a string (the columns[] of listening and connections end in pid_or_inode: the owning PID on Windows and macOS, the socket inode on Linux; a wifi row can carry the access point's BSSID). services adds os (windows, linux or darwin) and its columns depend on it: windows name, display_name, status, startup; linux name, status, description; darwin label, pid, last_exit_status, startup (last_exit_status is launchctl's last exit code and pid - means not running: no running or stopped state is derived, and a list of 512 or more is ended by a note svc|__truncated__ that is not a cut flag). A cell that holds a pipe stays in its column. kind=capture_sources returns {kind, result_status, sources[].name/enabled/rows, notes, count}: enabled is the agent's true, false or errored (the dashboard card shows errored as off) and rows the row count of the source's finest storage tier, or null. result_status (every kind) is the typed status the plugin reported for its own answer, the worst over the rows read: undeclared, ok, constrained, unavailable or permission_denied, least to most severe; a constrained, unavailable or permission_denied answer with empty rows is a read that failed or covered only part, not an empty device. notes (on every kind; at most 16 entries of 256 bytes, notes_omitted counts the rest) holds the device lines that are not data rows, such as an error line, thermal unavailable, a battery that is not present or a placeholder row for an OS without the read: read it before taking an empty rows to mean nothing is there. For users, netconfig, arp, dns_cache, listening, connections, hw_drivers, battery, thermal, smart, volumes and wifi an answer with no data row is a 200 with count 0 when the device wrote at least one line; when it wrote none, that is still a 200 with count 0 for users, netconfig, arp, listening and connections (their plugins write nothing on a device with nothing to report, so a read that failed silently reads the same: read result_status and notes) and a 502 device_error for the rest; for every other kind no data row is a 502 device_error. On macOS and on a current Linux dns_cache returns no names: it answers count 0 with the reason in notes, and on Linux with result_status unavailable when no resolver tool answered (an older systemd can still return raw cache lines). SYNCHRONOUS: the call blocks until the device responds or the poll gives up (up to about 20 seconds when the store answers quickly, never longer than the 25 second poll deadline plus one 0.5 second interval and one store read). The request is audited per kind (device.live.<kind>, for example device.live.battery) with result=requested BEFORE the command is dispatched; if the audit row cannot persist the request is rejected with 503 + Sec-Audit-Failed: true and NO command is dispatched (audit-on-open, fail-closed). Once the requested row is stored both scoped gates and the caller are decided again: a permission withdrawn in between answers the gate's own 403, writes a failure audit row with detail permission_revoked (or caller_unresolved when the caller no longer resolves; both are audit-detail tokens, not response fields) and dispatches nothing. A dispatch the chokepoint refuses for the caller answers a 403 whose error message is 'dispatch denied: reason=<token>' (500 when the token is unclassified or ambiguous, a server catalogue fault) with a failure audit row dispatch_denied reason=<token>, never a retryable offline 503. Live reads are admitted against the shared held-open budget: at most 2 in flight per caller and 4 across all callers, and never beyond the server-wide held-open cap. Over budget answers 429 with a Retry-After header and retry_after_ms, writes no audit row and dispatches nothing; the error carries a reason of per_principal_stream_cap, surface_stream_cap or global_stream_cap. When the command reaches no device the error carries a reason that says why, and a failure audit row with detail reason=<token> is written: quarantined (409, the device is withheld by quarantine containment), plugin_not_found (422, the device does not report the plugin), kill_switched_os (403, the action is switched off for the device's OS), or, retryable with retry_after_ms, containment_unreadable, route_unreadable, os_gate_unreadable and no_agents_reached (503; the last is an offline device). A slow device returns 504 with retry_after_ms (reason timeout when nothing came back, retry_after_ms 3000 for a quick kind, or 120000 for a slow kind (processes, process_tree, services, the eight hardware and disk kinds, dns_cache and wifi; every other kind is quick): processes can hash for up to 120 seconds, and the other slow kinds are priced the same as a conservative figure, not a measured budget; reason incomplete when the device began to answer but never finished, retry_after_ms 25000 for a quick kind (the poll's own wall deadline) or 120000 for a slow kind; partial output without a final row is never returned, but a chunk the server failed to store cannot be detected; on Windows the smart and volumes reads have no deadline and can never return, so no hint is fully honest for them); a response store that could not be read returns 503 with retry_after_ms 2000 for a quick kind, or 120000 for a slow kind (reason store_degraded); a device that finishes with nothing usable (no data row for a kind where that is not a normal answer, or no uptime fields) or reports an error is 502 (reason device_error); device output over 4 MiB, more than 20000 data rows, more non-data lines than fit the parser's 20000-line bound (every kind; notes_omitted counts them all), or an answer spread over more than 64 stored rows is 502 (reason output_too_large) unless a stored failure or an error| first chunk decides it (reason device_failed or device_error). A server that is shutting down refuses a new read with 503 (reason shutting_down, no retry_after_ms, nothing sent) and abandons one it was waiting on with the same answer (the command may have been sent). If the permission store cannot be read at the second decision the answer is a 503 (the gate's own, or a retryable one with reason gate_unreadable), never a 403 revocation. The result is stored in the response store for the retention period, and process paths can contain user names: handle the answer as personal data. So are users (logged-in accounts and their remote hosts), connections (remote endpoints), dns_cache (resolved names), arp (neighbour IPs and MAC addresses) and wifi (SSID and BSSID). On every OS a processes row can carry an empty sha256 and path (protected or kernel processes, network, device or non-fixed images) or a hash_unavailable:<cause> marker in the sha256 field; an unprivileged Linux agent additionally cannot read other users' images, and Linux kernel threads have no executable link even for a privileged agent. This is the INTERACTIVE, single-device probe — NOT the fleet-scale path. To read many devices at once, dispatch to a scope via the async execution surface and collect by execution_id; do NOT fan a synchronous /live call out across the fleet (the cap will reject it by design).", "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}, {"name": "kind", "in": "query", "required": true, "schema": {"type": "string", "enum": ["uptime", "processes", "process_tree", "services", "users", "netconfig", "arp", "dns_cache", "listening", "connections", "capture_sources", "disk", "hw_disks", "hw_memory", "hw_processors", "hw_drivers", "battery", "thermal", "smart", "volumes", "adapters", "wifi"]}}], "responses": {"200": {"description": "Live result object (data.kind plus the fields of that kind)", "content": {"application/json": {"schema": {"type": "object", "properties": {"data": {"$ref": "#/components/schemas/DexLiveResult"}, "meta": {"$ref": "#/components/schemas/ApiMeta"}}, "required": ["data", "meta"]}}}}, "400": {"description": "device id (the path id) over 256 bytes or carrying a byte below 0x20 (refused before the permission check; no audit row, counted bad_device_id), or unknown kind"}, "401": {"description": "Not authenticated, or the caller no longer resolves after the requested audit row was written (the resolver's own refusal, or a credential that now resolves to a different principal; audit detail caller_unresolved; nothing dispatched)"}, "403": {"description": "outside the caller's management scope, missing Execute, a scoped gate withdrawn after the requested audit row was written, the dispatch chokepoint refused the pair (message dispatch denied: reason=<token>), or the action is switched off for the device's OS (reason kill_switched_os)"}, "409": {"description": "the device is withheld by quarantine containment (reason quarantined); nothing was sent and retrying alone will not help"}, "422": {"description": "the device does not report the plugin the read needs (reason plugin_not_found), or is no longer one the caller may dispatch to at the moment of the send (reason no_targets), or, for services, reports an operating system outside windows, linux and darwin (reason unavailable, failure audit row reason=os_unsupported); nothing was sent and retrying alone will not help"}, "429": {"description": "too many concurrent live reads: per caller, across callers, or server-wide (reason per_principal_stream_cap, surface_stream_cap or global_stream_cap); retry after the Retry-After header and retry_after_ms; no audit row is written and nothing was dispatched"}, "500": {"description": "scope gate not configured, or a server catalogue fault: the chokepoint reported the server-named pair as unclassified or ambiguous"}, "502": {"description": "the device reported an error or the query failed, finished with nothing usable (reason device_error; for a kind where an empty answer is normal, a device that wrote no output line at all, except users, netconfig, arp, listening and connections, whose plugins write no line on a device with nothing to report), or produced more than 4 MiB of output, 20000 data rows or 64 stored rows (reason output_too_large, unless a stored failure or an error| first chunk decides it as device_failed or device_error)"}, "503": {"description": "device offline or live query unavailable; for services, the operating system read that it needs before it sends anything failed (reason unavailable, retry_after_ms, failure audit row reason=os_lookup_failed), or the device is not connected (no_agents_reached, failure audit row reason=os_offline); the audit row could not be written (Sec-Audit-Failed: true, nothing dispatched); the response store could not be read (reason store_degraded); the permission store could not be read at the second decision (reason gate_unreadable, with retry_after_ms, except when the gate itself answered 503, whose body is the gate's own); the server is shutting down (reason shutting_down, no retry_after_ms); or a retryable zero-reach cause. target_resolution_failed is answered the same way, but a read of one named device resolves no target list, so it is not expected here. The error carries a reason (containment_unreadable, route_unreadable, os_gate_unreadable or no_agents_reached) and retry_after_ms when the cause is known"}, "504": {"description": "device did not respond in time (reason timeout), or began to answer and did not finish (reason incomplete); retryable with retry_after_ms"}}}
     },
     )json"
         // Split (MSVC C2026 ~16 KB per-literal cap): the live read's description grew past the
@@ -4161,6 +4161,9 @@ void RestApiV1::register_routes(
     // The Echo purge route's typed per-device gate - see set_scoped_gate_fn's doc comment in the
     // .hpp. Copied here, at registration, which is why the setter must run first.
     ScopedGateFn scoped_gate_fn = scoped_gate_fn_;
+    // The live read's service-token ceiling - see set_service_ceiling_fn's doc comment in the .hpp.
+    // Copied here, at registration, which is why the setter must run first.
+    live::ServiceCeilingFn service_ceiling_fn = service_ceiling_fn_;
     // Cancel/rerun twins: bound to the tracker unless a test installed fake ports (see
     // set_execution_mutation_ports_for_test). Snapshotted like the members above.
     ExecutionMutationPorts execution_mutation_ports =
@@ -20330,7 +20333,7 @@ void RestApiV1::register_routes(
     // (architect B1). The read model above stays GET.
     sink.Post(
         R"(/api/v1/dex/devices/([^/]+)/live)",
-        [auth_fn, exec_visible_fn, scoped_perm_fn, scoped_gate_fn, response_store,
+        [auth_fn, exec_visible_fn, scoped_perm_fn, scoped_gate_fn, service_ceiling_fn, response_store,
          command_dispatch_fn, audit_fn, metrics_registry, resolve_secondary_caller, device_api,
          forensics_plugins, stream_budget, draining_fn = draining_fn_,
          audit_as_session = audit_as_session_fn_](const httplib::Request& req,
@@ -20433,6 +20436,48 @@ void RestApiV1::register_routes(
             if (!first_caller) {
                 outcome = live::LiveOutcome::kCallerUnresolved;
                 return; // the resolver wrote the refusal body
+            }
+            // The service-token CEILING over every pair this kind dispatches (a service-scoped
+            // session only): the chokepoint decides the kind's own pair on the MINTER's grant and
+            // never sees the token's scope, so a minter holding UserManagement:Read would otherwise
+            // read `users` through a token whose ITServiceOwner ceiling lacks it. Decided here,
+            // before the lease and the `requested` row (a refusal takes no slot and leaves no
+            // domain row), and again at the #7110 re-decision. The ceiling's own refusal wrote the
+            // response; only a missing verdict (an unwired function) is written here.
+            const auto refuse_ceiling = [&](const live::LiveCeilingDecision& d) {
+                outcome = d.result == live::LiveCeilingDecision::Result::kRefused
+                              ? live::live_outcome_for_ceiling(d.refusal)
+                              : live::LiveOutcome::kGateUnreadable;
+                // A refusal always answers: no verdict, or a function that refused and wrote
+                // nothing (a status still below 400), is a refusal here, never an empty 200.
+                const bool refused_unwritten =
+                    d.result == live::LiveCeilingDecision::Result::kRefused && res.status < 400;
+                if (d.result == live::LiveCeilingDecision::Result::kNoVerdict || refused_unwritten) {
+                    const bool denied = d.result == live::LiveCeilingDecision::Result::kRefused &&
+                                        d.refusal == ScopedGateOutcome::Denied;
+                    res.status = denied ? 403 : 503;
+                    detail::A4ErrorOpts opts;
+                    if (!denied)
+                        opts.retry_after_ms = 5000;
+                    opts.remediation = denied ? "ask an administrator to change the ITServiceOwner role"
+                                              : "retry the request";
+                    opts.reason = live::to_token(outcome);
+                    res.set_content(detail::error_json_a4(
+                                        res.status,
+                                        denied ? "service-token ceiling does not grant this read; "
+                                                 "nothing was sent"
+                                               : "service-token ceiling unavailable; nothing was sent",
+                                        cid, opts),
+                                    "application/json");
+                }
+            };
+            if (first_session) {
+                const auto ceiling =
+                    live::decide_live_service_ceiling(service_ceiling_fn, *first_session, kind, req, res);
+                if (!ceiling.admitted()) {
+                    refuse_ceiling(ceiling);
+                    return;
+                }
             }
             // The writer of every audit row of this call: session-bound when the deployment wired
             // the session writer (production always does), else the re-resolving `audit_fn`.
@@ -20566,6 +20611,19 @@ void RestApiV1::register_routes(
                 fail(std::string(live::to_token(outcome)));
                 return;
             }
+            // The ceiling again, on the same session the rows are written as: a grant removed from
+            // the ITServiceOwner role while the `requested` row was being written sends nothing.
+            std::string ceiling_secondary_omit;
+            if (first_session) {
+                const auto ceiling =
+                    live::decide_live_service_ceiling(service_ceiling_fn, *first_session, kind, req, res);
+                if (!ceiling.admitted()) {
+                    refuse_ceiling(ceiling);
+                    fail(std::string(live::to_token(outcome)));
+                    return;
+                }
+                ceiling_secondary_omit = std::string(ceiling.secondary_omit);
+            }
             const auto caller = resolve_secondary_caller(req, res);
             if (!caller) {
                 // The resolver wrote the refusal body.
@@ -20589,49 +20647,94 @@ void RestApiV1::register_routes(
                                 "application/json");
                 return;
             }
-            // The device's OS, for a kind whose columns depend on it (services): read HERE, after both
-            // scoped gates (twice) and the caller re-derivation so a refused caller never costs a
-            // lookup, and BEFORE the dispatch so an unknown OS sends nothing. A miss, a degraded read
-            // (the lookup also reads the tag store), an unwired seam and a value outside the agent's
-            // vocabulary are the same refusal: the shape is never guessed.
+            // The device's OS, for a kind that needs it (services' columns; process_tree's second
+            // command): read HERE, after both scoped gates (twice), the ceiling (twice) and the
+            // caller re-derivation so a refused caller never costs a lookup, and BEFORE the dispatch
+            // so an unusable OS sends nothing. The lookup answers four ways that an operator tells
+            // apart (live_service_ceiling.hpp): usable, the device is not connected, the lookup
+            // itself failed (it also reads the tag store), or the agent registered an OS outside
+            // windows, linux and darwin. The shape is never guessed.
             std::string device_os;
             live::LiveConnectionsPlan conn_plan; // process_tree only: is the second command sent
             std::string conn_omitted;            // why the connections are not joined, when they are not
-            if (!lk->os_shapes.empty()) {
+            std::string conn_omit_detail;        // the audit row's extra words on that omission
+            if (!lk->os_shapes.empty() || !lk->plugin2.empty()) {
+                bool lookup_ok = false;
+                bool device_found = false;
                 if (device_api) {
                     const auto found = device_api->lookup_device(agent_id);
-                    if (found && *found)
+                    lookup_ok = found.has_value();
+                    if (found && *found) {
+                        device_found = true;
                         device_os = (*found)->row.os;
+                    }
                 }
-                if (!live::resolve_kind_for_os(*lk, device_os)) {
-                    outcome = live::LiveOutcome::kUnavailable;
-                    fail("reason=os_unknown");
-                    res.status = 503;
-                    detail::A4ErrorOpts opts;
-                    opts.retry_after_ms = 5000;
-                    opts.remediation = "retry after the retry_after_ms interval; nothing was sent";
-                    opts.reason = live::to_token(live::LiveOutcome::kUnavailable);
-                    res.set_content(detail::error_json_a4(
-                                        503,
-                                        "the device's operating system could not be determined; "
-                                        "nothing was sent",
-                                        cid, opts),
-                                    "application/json");
-                    return;
+                const auto os_state = live::classify_live_os(lookup_ok, device_found, device_os);
+                if (os_state != live::LiveOsState::kKnown)
+                    device_os.clear(); // never carried into a shape, a plan or the render context
+                if (os_state == live::LiveOsState::kLookupFailed)
+                    spdlog::warn("live read: device OS lookup failed kind={} agent_id={}",
+                                 live::kind_label(kind), log_token(agent_id));
+                if (!lk->os_shapes.empty()) {
+                    if (os_state != live::LiveOsState::kKnown) {
+                        outcome = live::LiveOutcome::kUnavailable; // the metric series are unchanged
+                        fail("reason=" + std::string(live::os_cause_token(os_state)));
+                        detail::A4ErrorOpts opts;
+                        if (os_state == live::LiveOsState::kOffline) {
+                            // Answered as every other kind answers an unreachable device.
+                            const auto reply = command_v1::zero_reach_reply(
+                                ZeroReachCause::Generic, std::string{});
+                            res.status = reply.status;
+                            opts.retry_after_ms = reply.retry_after_ms;
+                            opts.remediation = reply.remediation;
+                            opts.reason = reply.reason;
+                            res.set_content(
+                                detail::error_json_a4(reply.status, reply.message, cid, opts),
+                                "application/json");
+                        } else if (os_state == live::LiveOsState::kLookupFailed) {
+                            res.status = 503;
+                            opts.retry_after_ms = 5000;
+                            opts.remediation =
+                                "retry after the retry_after_ms interval; nothing was sent";
+                            opts.reason = live::to_token(live::LiveOutcome::kUnavailable);
+                            res.set_content(detail::error_json_a4(
+                                                503,
+                                                "the device's operating system could not be read; "
+                                                "nothing was sent",
+                                                cid, opts),
+                                            "application/json");
+                        } else {
+                            // Permanent for this device: no retry hint.
+                            res.status = 422;
+                            opts.remediation = "the device reports an operating system this read "
+                                               "has no row shape for; retrying will not help";
+                            opts.reason = live::to_token(live::LiveOutcome::kUnavailable);
+                            res.set_content(detail::error_json_a4(
+                                                422,
+                                                "the device's operating system is not one this read "
+                                                "serves (windows, linux or darwin); nothing was sent",
+                                                cid, opts),
+                                            "application/json");
+                        }
+                        return;
+                    }
+                } else {
+                    // process_tree: the OS decides only whether the SECOND command is sent (a pid
+                    // join is sound on Windows and macOS alone), so an unusable OS is not a refusal:
+                    // the tree is served without connections, reason os_unknown, and the audit row
+                    // names the cause. A device that is not connected is refused by the dispatch.
+                    conn_plan = live::plan_process_tree_connections(device_os);
+                    if (!conn_plan.dispatch)
+                        conn_omitted = std::string(conn_plan.skip_reason);
+                    if (os_state != live::LiveOsState::kKnown)
+                        conn_omit_detail = " os_cause=" + std::string(live::os_cause_token(os_state));
+                    // The kind's second pair is outside the service token's ceiling: no second
+                    // command, the tree is served (a Linux skip reason is more fundamental and stays).
+                    if (conn_plan.dispatch && !ceiling_secondary_omit.empty()) {
+                        conn_plan.dispatch = false;
+                        conn_omitted = ceiling_secondary_omit;
+                    }
                 }
-            } else if (!lk->plugin2.empty()) {
-                // process_tree: the OS decides only whether the SECOND command is sent (a pid join is
-                // sound on Windows and macOS alone), so an unreadable OS is not a refusal: the tree is
-                // served without connections (reason os_unknown). Read at the same point as above:
-                // after both scoped gates (twice) and the caller re-derivation, before any dispatch.
-                if (device_api) {
-                    const auto found = device_api->lookup_device(agent_id);
-                    if (found && *found)
-                        device_os = (*found)->row.os;
-                }
-                conn_plan = live::plan_process_tree_connections(device_os);
-                if (!conn_plan.dispatch)
-                    conn_omitted = std::string(conn_plan.skip_reason);
             }
             const auto dispatch_outcome = command_dispatch_fn(plugin, action, {agent_id}, "", {},
                                                               /*execution_id=*/"", *caller);
@@ -20698,6 +20801,9 @@ void RestApiV1::register_routes(
                                                             {}, /*execution_id=*/"", *caller);
                     if (second.denied) {
                         conn_omitted = std::string(live::to_token(live::LiveOutcome::kDispatchDenied));
+                        // The chokepoint's own closed reason rides in the audit row: a missing
+                        // grant is only one of the reasons a pair is refused.
+                        conn_omit_detail += " denial=" + std::string(detail::to_string(second.denied->reason));
                     } else if (second.sent == 0) {
                         conn_omitted = std::string(live::to_token(live::live_outcome_for(
                             classify_zero_reach(second, yuzu::protective::is_protective_action(
@@ -20705,8 +20811,16 @@ void RestApiV1::register_routes(
                     } else {
                         command_id2 = second.command_id;
                     }
+                } catch (const std::exception& e) {
+                    conn_omitted = std::string(live::to_token(live::LiveOutcome::kInternal));
+                    spdlog::warn("live read: secondary dispatch threw role=secondary kind={} agent_id={} "
+                                 "what={}",
+                                 live::kind_label(kind), log_token(agent_id), log_token(e.what()));
                 } catch (...) {
                     conn_omitted = std::string(live::to_token(live::LiveOutcome::kInternal));
+                    spdlog::warn("live read: secondary dispatch threw a non-standard exception "
+                                 "role=secondary kind={} agent_id={}",
+                                 live::kind_label(kind), log_token(agent_id));
                 }
             }
             live::LivePollOutcome polled;
@@ -20780,7 +20894,7 @@ void RestApiV1::register_routes(
                     (void)detail::emit_behavioral_audit(
                         live_audit, req, res, audit_action, "partial", "Agent", agent_id,
                         "connections_omitted reason=" + rendered->connections_omitted_reason +
-                            " cid=" + cid);
+                            conn_omit_detail + " cid=" + cid);
                 }
                 res.set_content(ok_json(rendered->body), "application/json");
                 outcome = live::LiveOutcome::kOk; // only now: an exception above counts as internal

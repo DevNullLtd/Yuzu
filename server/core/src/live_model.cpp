@@ -402,6 +402,38 @@ bool kind_is_slow(std::string_view token) {
     return false;
 }
 
+std::vector<LiveGrantPair> kind_grant_pairs(std::string_view token) {
+    // Every pair is a Read. Keyed by the table token, not by the kind's plugin, so a second kind
+    // on the same plugin action cannot inherit a securable by accident. A kind with no entry has
+    // no pair and a caller refuses it (test_live_service_ceiling.cpp walks the whole table).
+    struct Grant {
+        std::string_view token;
+        std::string_view securable;
+    };
+    static constexpr Grant kGrants[] = {
+        {"uptime", "Inventory"},          {"processes", "Inventory"},
+        {"process_tree", "Inventory"},    {"services", "Infrastructure"},
+        {"users", "UserManagement"},      {"netconfig", "Infrastructure"},
+        {"arp", "Infrastructure"},        {"dns_cache", "Infrastructure"},
+        {"listening", "Infrastructure"},  {"connections", "Infrastructure"},
+        {"capture_sources", "Infrastructure"}, {"disk", "Inventory"},
+        {"hw_disks", "Inventory"},        {"hw_memory", "Inventory"},
+        {"hw_processors", "Inventory"},   {"hw_drivers", "Inventory"},
+        {"battery", "Inventory"},         {"thermal", "Inventory"},
+        {"smart", "Inventory"},           {"volumes", "Inventory"},
+        {"adapters", "Infrastructure"},   {"wifi", "Infrastructure"}};
+    for (const auto& g : kGrants) {
+        if (g.token != token)
+            continue;
+        std::vector<LiveGrantPair> pairs{{g.securable, "Read"}};
+        // The tree's second command is the connections kind's own pair.
+        if (token == "process_tree")
+            pairs.push_back({"Infrastructure", "Read"});
+        return pairs;
+    }
+    return {};
+}
+
 std::optional<LiveKind> resolve_rest_kind(const std::string& kind) {
     for (const auto& e : kind_table())
         if (kind == e.token)

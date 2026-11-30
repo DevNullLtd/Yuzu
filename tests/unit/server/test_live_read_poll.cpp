@@ -11,6 +11,7 @@
 #include "live_result_json.hpp"
 #include "pg/pg_pool.hpp"
 #include "response_store.hpp"
+#include "rest_api_v1.hpp" // detail::live_pair_grace_ms: the handlers' shared grace knob
 #include "utf8_clamp.hpp"
 #include "test_forensics_tier_fixture.hpp"
 
@@ -858,6 +859,21 @@ TEST_CASE("poll_live_output: the stop predicate abandons the poll with shutting_
     }
 }
 
+// Q-S1: the pair defaults are pinned beside the single-command ones. A handler builds its pair limits
+// from `LivePairLimits{}` and the grace knob; an edit to either default changes how long a slot is
+// held for a join, so it is a ruling, not a tuning.
+TEST_CASE("poll_live_pair: the default pair limits are a 3 s grace and a 1 MiB refusal cap", "[live][poll][pair]") {
+    const live::LivePairLimits l;
+    CHECK(l.secondary_grace == std::chrono::milliseconds(3000));
+    CHECK(l.secondary_max_output_bytes == 1u * 1024u * 1024u);
+    // The primary's budget is the single-command default.
+    CHECK(l.primary.max_polls == live::LivePollLimits{}.max_polls);
+    CHECK(l.primary.interval == live::LivePollLimits{}.interval);
+    CHECK(l.primary.deadline == live::LivePollLimits{}.deadline);
+    // The handlers' grace knob (REST and MCP read the same one) defaults to the same 3 s.
+    CHECK(yuzu::server::detail::live_pair_grace_ms().load() == 3000);
+}
+
 TEST_CASE("poll_live_output: the default limits are the ruled 40 x 500 ms, 25 s and 4 MiB refusal", "[live][poll]") {
     const live::LivePollLimits l;
     CHECK(l.max_polls == 40);
@@ -944,6 +960,36 @@ TEST_CASE("poll_live_output [pg]: a Forensics-plugin row and a null plugin set b
           live::LiveOutcome::kTimeout);
 }
 
+TEST_CASE("poll_live_pair [pg]: the secondary's no-answer line says it is the secondary (SRE-5)",
+          "[live][poll][pg][pair][2146]") {
+    if (yuzu::test::pg_admin_dsn_env() == nullptr)
+        SKIP("YUZU_TEST_POSTGRES_DSN not set - Postgres test skipped");
+    yuzu::test::PostgresTestDb db{live_poll_tpl};
+    REQUIRE(db.available());
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    REQUIRE(pool.valid());
+    ResponseStore store{pool};
+    REQUIRE(store.is_open());
+    // The primary answers; the secondary never does: an `ok` tree and a late connections command.
+    seed(store, "cmd-tree", "agent-1", 1, "proc|1|0|init\n");
+    yuzu::test::LogCapture capture;
+    live::LivePairLimits limits;
+    limits.primary = fast_limits(3);
+    limits.secondary_grace = std::chrono::milliseconds(0);
+    const auto pair = live::poll_live_pair(store, "cmd-tree", "cmd-conns", "agent-1",
+                                           &yuzu::server::test::forensics_plugin_set(), limits,
+                                           [](std::chrono::milliseconds) {});
+    capture.stop();
+    CHECK(pair.primary.outcome == live::LiveOutcome::kOk);
+    REQUIRE(pair.secondary.has_value());
+    CHECK(pair.secondary->outcome == live::LiveOutcome::kTimeout);
+    const auto text = capture.text();
+    CHECK(text.find("[warning] live read: timeout role=secondary command_id=cmd-conns agent_id=agent-1") !=
+          std::string::npos);
+    // The primary answered: it wrote no line, so the secondary's cannot be read as a failed tree.
+    CHECK(text.find("role=primary") == std::string::npos);
+}
+
 TEST_CASE("poll_live_output [pg]: a no-answer outcome logs the command_id and agent_id, an answer logs nothing",
           "[live][poll][pg][2146]") {
     if (yuzu::test::pg_admin_dsn_env() == nullptr)
@@ -986,11 +1032,11 @@ TEST_CASE("poll_live_output [pg]: a no-answer outcome logs the command_id and ag
     // Only the no-answer outcomes write a line, and each is a warning, except a shutdown, which is
     // an expected operator action and logs at info. The answered read above wrote none: the three
     // lines below are the only "live read:" lines, so a count of the marker pins that.
-    CHECK(text.find("[warning] live read: timeout command_id=cmd-none agent_id=agent-1") !=
+    CHECK(text.find("[warning] live read: timeout role=primary command_id=cmd-none agent_id=agent-1") !=
           std::string::npos);
-    CHECK(text.find("[warning] live read: incomplete command_id=cmd-run agent_id=agent-1") !=
+    CHECK(text.find("[warning] live read: incomplete role=primary command_id=cmd-run agent_id=agent-1") !=
           std::string::npos);
-    CHECK(text.find("[info] live read: shutting_down command_id=cmd-ok agent_id=agent-1") !=
+    CHECK(text.find("[info] live read: shutting_down role=primary command_id=cmd-ok agent_id=agent-1") !=
           std::string::npos);
     std::size_t lines = 0;
     for (auto at = text.find("live read:"); at != std::string::npos; at = text.find("live read:", at + 1))
@@ -1012,7 +1058,7 @@ TEST_CASE("poll_live_output: a store that is not open answers store_degraded and
     CHECK(live::poll_live_output(store, "cmd-degraded", "agent-1", plugins, fast_limits(2), sleep).outcome ==
           live::LiveOutcome::kStoreDegraded);
     capture.stop();
-    CHECK(capture.text().find("[warning] live read: store_degraded command_id=cmd-degraded agent_id=agent-1") !=
+    CHECK(capture.text().find("[warning] live read: store_degraded role=primary command_id=cmd-degraded agent_id=agent-1") !=
           std::string::npos);
 }
 

@@ -19,6 +19,7 @@
                          // rather than re-declared, so the two error-prefix constants stay one copy.
 #include "ca_store.hpp"
 #include "instruction_execute.hpp" // #2146: Ports for execute_instruction_definition
+#include "live_service_ceiling.hpp" // ServiceCeilingFn: the service-token ceiling over a live kind's pairs
 #include "command_capability.hpp" // #3685: CommandCapability / ClassificationError — ClassifyFn's return type
 #include "config_write.hpp" // config::Backing: get/set_runtime_config's backing pointers
 #include "dispatch_caller.hpp" // PLAN-006: DispatchCaller — the principal threaded to dispatch_fn
@@ -975,6 +976,13 @@ public:
         const std::string& operation, const std::string& agent_id)>;
     void set_scoped_gate_fn(ScopedGateFn fn) { scoped_gate_fn_ = std::move(fn); }
 
+    /// The service-token ceiling over the pairs a live kind dispatches (`live::ServiceCeilingFn`,
+    /// the same `AuthRoutes::service_ceiling_pair` the REST route holds). `get_device_live` decides
+    /// it for a service-scoped session before the `requested` row and again at the #7110
+    /// re-decision. Unset (a harness that does not wire it) refuses every service-scoped session on
+    /// that tool (fail closed); a session that is not service-scoped is unaffected.
+    void set_service_ceiling_fn(live::ServiceCeilingFn fn) { service_ceiling_fn_ = std::move(fn); }
+
     /// The wait before the single retry of an indeterminate per-step credential check in an
     /// `execute_workflow` run. Unset (the production default) is `kReauthorizeRetryDelay`; set
     /// only by a test that drives the indeterminate path.
@@ -1563,6 +1571,7 @@ private:
     WorkflowIdempotencyLookupFn workflow_idempotency_lookup_fn_; // see set_workflow_idempotency_lookup_fn
     std::function<bool()> draining_fn_;                      // see set_draining_fn
     ScopedGateFn scoped_gate_fn_;                            // see set_scoped_gate_fn
+    live::ServiceCeilingFn service_ceiling_fn_;              // see set_service_ceiling_fn
     std::function<std::optional<std::string>(std::string_view)> workflow_digest_fn_; // see set_workflow_digest_fn
     std::optional<std::chrono::milliseconds> workflow_reauthorize_retry_delay_; // see set_workflow_reauthorize_retry_delay
     StreamRevalidateFn workflow_revalidate_fn_;              // see set_workflow_revalidate_fn

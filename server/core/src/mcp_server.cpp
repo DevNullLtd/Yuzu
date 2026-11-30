@@ -2861,7 +2861,7 @@ static const ToolDef kTools[] = {
      "later or elsewhere. Mirrors POST /api/v1/dex/devices/{id}/live.",
      R"j({"type":"object","properties":{)j"
      R"j("agent_id":{"type":"string","minLength":1,"maxLength":256,"description":"Exact agent/device id (never __all__)"},)j"
-     R"j("kind":{"type":"string","enum":["uptime","processes","process_tree","services","users","netconfig","arp","dns_cache","listening","connections","capture_sources","disk","hw_disks","hw_memory","hw_processors","hw_drivers","battery","thermal","smart","volumes","adapters","wifi"],"description":"Each kind is one read-only plugin action, audited as device.live.<kind>, with its own global grant. Inventory:Read: uptime (uptime display text and seconds); processes (running processes with pid, name, path and SHA-256, hashing executables on the device; personal data, as paths can contain user names; a row can carry an empty sha256 and path (protected, kernel, network, device or non-fixed images) or a hash_unavailable:<cause> marker; an unprivileged Linux agent cannot read other users' images, and Linux kernel threads have no executable link even for a privileged agent); process_tree (the same processes as a flat depth-first list with ppid and depth, hashing executables on the device; personal data. A SECOND command, network_diag/connections, needs Infrastructure:Read and joins each process's established TCP connections by pid on Windows and macOS only. On Linux (the agent reports a socket inode, not a pid), for an unreadable device OS, without that grant, or when the second command fails or is late, the tree is still returned with connections_omitted true and a connections_omitted_reason: not an error, and retrying the whole tree to get connections re-hashes every image); disk (total and free bytes of the root volume); hw_disks, hw_memory, hw_processors, hw_drivers, battery, thermal, smart, volumes (hardware and power rows). Infrastructure:Read: adapters (name, MAC, speed, status); services (the device's services; the answer carries os and its columns differ per OS: windows name, display_name, status, startup; linux name, status, description; darwin label, pid, last_exit_status, startup, where last_exit_status is launchctl's last exit code and pid - means not running, so no running or stopped state is derived; the device OS is read first and an unreadable one answers unavailable, nothing sent); capture_sources (Echo capture sources: sources[] of name, enabled true, false or errored, and rows, the row count of the source's finest storage tier); netconfig (adapter, address, prefix length, gateway); arp (neighbour IPs and MACs; personal data); listening (open TCP ports; the last column is the owning PID on Windows and macOS but the socket inode on Linux); connections (established TCP flows with remote endpoints, same last column; personal data); dns_cache (resolved names; personal data; macOS and a current Linux return no names: read notes, and on Linux result_status unavailable); wifi (connected SSID and BSSID; personal data). UserManagement:Read: users (logged-in accounts with remote host or domain; personal data). Slow kinds (retry_after_ms 120000, others 3000 or 25000): processes, process_tree, services, dns_cache, hw_disks, hw_memory, hw_processors, hw_drivers, battery, thermal, smart, volumes and wifi. No data row is count 0 for users, netconfig, arp, dns_cache, listening, connections, hw_drivers, battery, thermal, smart, volumes and wifi (device_error for every other kind). No line at all is also count 0 for users, netconfig, arp, listening and connections (a read that failed silently reads the same: read result_status and notes), and device_error for the rest."})j"
+     R"j("kind":{"type":"string","enum":["uptime","processes","process_tree","services","users","netconfig","arp","dns_cache","listening","connections","capture_sources","disk","hw_disks","hw_memory","hw_processors","hw_drivers","battery","thermal","smart","volumes","adapters","wifi"],"description":"Each kind is one read-only plugin action, audited as device.live.<kind>, with its own global grant (a service-scoped token also needs the ITServiceOwner role to hold it: users is outside that ceiling, so it answers 403). Inventory:Read: uptime (uptime display text and seconds); processes (running processes with pid, name, path and SHA-256, hashing executables on the device; personal data, as paths can contain user names; a row can carry an empty sha256 and path (protected, kernel, network, device or non-fixed images) or a hash_unavailable:<cause> marker; an unprivileged Linux agent cannot read other users' images, and Linux kernel threads have no executable link even for a privileged agent); process_tree (the same processes as a flat depth-first list with ppid and depth, hashing executables on the device; personal data. A SECOND command, network_diag/connections, needs Infrastructure:Read and joins each process's established TCP connections by pid on Windows and macOS only. On Linux (the agent reports a socket inode, not a pid), for an unreadable device OS, without that grant (or outside a service token's ceiling), or when the second command fails or is late, the tree is still returned with connections_omitted true and a connections_omitted_reason: not an error, and retrying the whole tree to get connections re-hashes every image); disk (total and free bytes of the root volume); hw_disks, hw_memory, hw_processors, hw_drivers, battery, thermal, smart, volumes (hardware and power rows). Infrastructure:Read: adapters (name, MAC, speed, status); services (the device's services; the answer carries os and its columns differ per OS: windows name, display_name, status, startup; linux name, status, description; darwin label, pid, last_exit_status, startup, where last_exit_status is launchctl's last exit code and pid - means not running, so no running or stopped state is derived; the device OS is read first, nothing sent when it cannot be used: an offline device answers no_agents_reached, an OS read that failed answers unavailable (retry), an OS outside windows, linux and darwin answers unavailable with no retry hint); capture_sources (Echo capture sources: sources[] of name, enabled true, false or errored, and rows, the row count of the source's finest storage tier); netconfig (adapter, address, prefix length, gateway); arp (neighbour IPs and MACs; personal data); listening (open TCP ports; the last column is the owning PID on Windows and macOS but the socket inode on Linux); connections (established TCP flows with remote endpoints, same last column; personal data); dns_cache (resolved names; personal data; macOS and a current Linux return no names: read notes, and on Linux result_status unavailable); wifi (connected SSID and BSSID; personal data). UserManagement:Read: users (logged-in accounts with remote host or domain; personal data). Slow kinds (retry_after_ms 120000, others 2000, 3000 or 25000): processes, process_tree, services, dns_cache, hw_disks, hw_memory, hw_processors, hw_drivers, battery, thermal, smart, volumes and wifi. No data row is count 0 for users, netconfig, arp, dns_cache, listening, connections, hw_drivers, battery, thermal, smart, volumes and wifi (device_error for every other kind). No line at all is also count 0 for users, netconfig, arp, listening and connections (a read that failed silently reads the same: read result_status and notes), and device_error for the rest."})j"
      R"j(},"required":["agent_id","kind"],"additionalProperties":false})j",
      R"j({"type":"object","properties":{"agent_id":{"type":"string"},)j"
      R"j("kind":{"type":"string","enum":["uptime","processes","process_tree","services","users","netconfig","arp","dns_cache","listening","connections","capture_sources","disk","hw_disks","hw_memory","hw_processors","hw_drivers","battery","thermal","smart","volumes","adapters","wifi"]},)j"
@@ -2893,6 +2893,8 @@ static const ToolDef kTools[] = {
      R"j("audit_persisted":{"type":"boolean"}},"required":["agent_id","kind","result_status","count","truncated"],)j"
      R"j("allOf":[{"if":{"properties":{"kind":{"const":"processes"}},"required":["kind"]},)j"
      R"j("then":{"properties":{"processes":{"maxItems":1000}}}},)j"
+     R"j({"if":{"properties":{"kind":{"const":"process_tree"}},"required":["kind"]},)j"
+     R"j("then":{"required":["connections_omitted"]}},)j"
      R"j({"if":{"properties":{"kind":{"enum":["users","hw_disks","hw_memory","hw_processors","thermal","volumes","adapters"]}},"required":["kind"]},)j"
      R"j("then":{"properties":{"rows":{"maxItems":256},"raw_rows":{"maxItems":256}}}},)j"
      R"j({"if":{"properties":{"kind":{"const":"wifi"}},"required":["kind"]},)j"
@@ -6307,9 +6309,14 @@ static const ToolSecurityEntry kToolSecurityRows[] = {
     // additionally enforces Execution:Execute scoped to the device (and refuses the readonly and
     // supervised tiers itself). `confined`: a service-scoped token reaches the handler, and the
     // handler's two scoped gates then admit only a device carrying the token's own service tag
-    // (the ITServiceOwner ceiling holds both pairs). Proved end to end through the real
-    // AuthRoutes gate by "MCP get_device_live: a service-scoped token ...", which admits an
-    // in-service device and refuses an out-of-service and an untagged one.
+    // (the ITServiceOwner ceiling holds both of THOSE pairs). The kind's own pair (Inventory:Read,
+    // Infrastructure:Read or UserManagement:Read) is dispatched as the minter and is decided at the
+    // chokepoint, which never sees the token's scope; the handler therefore runs the ceiling over
+    // every pair the kind dispatches (`live::decide_live_service_ceiling`, twice), so a kind
+    // outside the ITServiceOwner ceiling (`users`) is refused to a service-scoped token whatever
+    // its minter holds. Proved end to end through the real AuthRoutes gate by "MCP get_device_live:
+    // a service-scoped token ..." (in-service, out-of-service and untagged devices) and by the
+    // ceiling cases beside it.
     {"get_device_live", {"GuaranteedState", "Read", ServiceScopeClass::confined}},
     // #4035: 8 genuinely-new twins. app/overview each enumerate a device
     // list and run their own deny_fleet_wide_service_scoped -> confined,
@@ -22812,6 +22819,49 @@ McpServer::HandlerFn McpServer::build_handler(
                     return;
                 }
 
+                // The service-token CEILING over every pair this kind dispatches (a service-scoped
+                // session only). The dispatch chokepoint decides the kind's own pair on the MINTER's
+                // grant and never sees the token's scope, so a minter holding UserManagement:Read
+                // would otherwise read `users` through a token whose ITServiceOwner ceiling lacks
+                // it. Decided before the lease and the `requested` row (a refusal takes no slot and
+                // leaves no domain row) and again at the #7110 re-decision. The ceiling's own
+                // refusal wrote the response, as the scoped gates above do; only a missing verdict
+                // (an unwired function) is written here.
+                {
+                    const auto ceiling = live::decide_live_service_ceiling(
+                        service_ceiling_fn_, *session, kind, req, res);
+                    if (!ceiling.admitted()) {
+                        outcome = ceiling.result == live::LiveCeilingDecision::Result::kRefused
+                                      ? live::live_outcome_for_ceiling(ceiling.refusal)
+                                      : live::LiveOutcome::kGateUnreadable;
+                        // A refusal always answers: no verdict, or a function that refused and
+                        // wrote nothing (a status still below 400), is a refusal, never an empty 200.
+                        if (ceiling.result == live::LiveCeilingDecision::Result::kNoVerdict ||
+                            res.status < 400) {
+                            const bool denied = ceiling.result ==
+                                                    live::LiveCeilingDecision::Result::kRefused &&
+                                                ceiling.refusal == ScopedGateOutcome::Denied;
+                            res.status = denied ? 403 : 503;
+                            if (denied)
+                                res.set_content(
+                                    a4_error(kPermissionDenied,
+                                             "service-token ceiling does not grant this read; "
+                                             "nothing was sent",
+                                             "ask an administrator to change the ITServiceOwner role",
+                                             -1, cid, true, live::to_token(*outcome)), // retry-hint-exempt: a refusal of this token's authority, not a store fault
+                                    "application/json");
+                            else
+                                res.set_content(
+                                    a4_error(kInternalError,
+                                             "service-token ceiling unavailable; nothing was sent",
+                                             "retry the request", mcp::kMcpStoreFaultRetryMs, cid, true,
+                                             live::to_token(*outcome)),
+                                    "application/json");
+                        }
+                        return;
+                    }
+                }
+
                 // Admission against the ONE held-open budget (SseSurface::kLiveRead): after every
                 // refusal that needs no slot and BEFORE the `requested` row, so an over-budget or
                 // draining call is answered with no audit row and nothing is sent. The lease is
@@ -22932,6 +22982,42 @@ McpServer::HandlerFn McpServer::build_handler(
                     // `gate_unreadable`; the first decision above is the one that used the bool gate.
                     regate = ScopedGateOutcome::Unavailable;
                 }
+                // The ceiling again, on the session this call dispatches as: a grant removed from the
+                // ITServiceOwner role while the `requested` row was written sends nothing. It runs
+                // only once the gates admit, and an unwired function refuses (`kNoVerdict`).
+                live::LiveCeilingDecision ceiling_redecision;
+                ceiling_redecision.result = live::LiveCeilingDecision::Result::kAdmitted;
+                if (regate == ScopedGateOutcome::Admitted && fresh) {
+                    ceiling_redecision = live::decide_live_service_ceiling(service_ceiling_fn_, *fresh,
+                                                                           kind, req, res);
+                    if (!ceiling_redecision.admitted()) {
+                        outcome = ceiling_redecision.result ==
+                                          live::LiveCeilingDecision::Result::kRefused
+                                      ? live::live_outcome_for_ceiling(ceiling_redecision.refusal)
+                                      : live::LiveOutcome::kGateUnreadable;
+                        const std::string withheld(live::to_token(*outcome));
+                        const bool row_ok = domain_row("failure", withheld);
+                        res.status = 200;
+                        if (*outcome == live::LiveOutcome::kGateUnreadable) {
+                            res.set_content(
+                                a4_error(kInternalError,
+                                         "the service-token ceiling could not be read; nothing was "
+                                         "sent",
+                                         "retry the request", mcp::kMcpStoreFaultRetryMs, cid,
+                                         row_ok, withheld),
+                                "application/json");
+                            return;
+                        }
+                        res.set_content(
+                            a4_error(kPermissionDenied,
+                                     "the service token's ceiling does not grant a pair this read "
+                                     "dispatches; nothing was sent",
+                                     "ask an administrator to change the ITServiceOwner role", -1,
+                                     cid, row_ok, withheld), // retry-hint-exempt: a refusal of this token's authority, not a store fault
+                            "application/json");
+                        return;
+                    }
+                }
                 if (regate != ScopedGateOutcome::Admitted) {
                     outcome = live::live_outcome_for(regate);
                     const std::string withdrawn(live::to_token(*outcome));
@@ -22983,47 +23069,90 @@ McpServer::HandlerFn McpServer::build_handler(
                         "application/json");
                 };
                 try {
-                    // The device's OS, for a kind whose columns depend on it (services): read here,
-                    // after both scoped gates (twice) and the caller derivation so a refused caller
-                    // never costs a lookup, and BEFORE the dispatch so an unknown OS sends nothing. A
-                    // miss, a degraded read (the lookup also reads the tag store), an unwired seam and a
-                    // value outside the agent's vocabulary are the same refusal: the shape is never
-                    // guessed.
+                    // The device's OS, for a kind that needs it (services' columns; process_tree's
+                    // second command): read here, after both scoped gates and the ceiling (twice) and
+                    // the caller derivation so a refused caller never costs a lookup, and BEFORE the
+                    // dispatch so an unusable OS sends nothing. The lookup answers four ways that an
+                    // operator tells apart (live_service_ceiling.hpp): usable, the device is not
+                    // connected, the lookup itself failed (it also reads the tag store), or the agent
+                    // registered an OS outside windows, linux and darwin. The shape is never guessed.
                     std::string device_os;
                     live::LiveConnectionsPlan conn_plan; // process_tree only: is the second command sent
                     std::string conn_omitted; // why the connections are not joined, when they are not
-                    if (!lk->os_shapes.empty()) {
+                    std::string conn_omit_detail; // the audit row's extra words on that omission
+                    if (!lk->os_shapes.empty() || !lk->plugin2.empty()) {
+                        bool lookup_ok = false;
+                        bool device_found = false;
                         if (device_api) {
                             const auto found = device_api->lookup_device(agent_id);
-                            if (found && *found)
+                            lookup_ok = found.has_value();
+                            if (found && *found) {
+                                device_found = true;
                                 device_os = (*found)->row.os;
+                            }
                         }
-                        if (!live::resolve_kind_for_os(*lk, device_os)) {
-                            outcome = live::LiveOutcome::kUnavailable;
-                            const std::string token(live::to_token(live::LiveOutcome::kUnavailable));
-                            const bool row_ok = domain_row("failure", "reason=os_unknown");
-                            res.set_content(
-                                a4_error(kInternalError,
-                                         "the device's operating system could not be determined; "
-                                         "nothing was sent",
-                                         "retry after the retry_after_ms interval",
-                                         static_cast<long>(mcp::kMcpStoreFaultRetryMs), cid, row_ok,
-                                         token),
-                                "application/json");
-                            return;
+                        const auto os_state = live::classify_live_os(lookup_ok, device_found, device_os);
+                        if (os_state != live::LiveOsState::kKnown)
+                            device_os.clear(); // never carried into a shape, a plan or the render context
+                        if (os_state == live::LiveOsState::kLookupFailed)
+                            spdlog::warn("live read: device OS lookup failed kind={} agent_id={}",
+                                         live::kind_label(kind), audit_token(agent_id));
+                        if (!lk->os_shapes.empty()) {
+                            if (os_state != live::LiveOsState::kKnown) {
+                                outcome = live::LiveOutcome::kUnavailable; // the metric series are unchanged
+                                const std::string token(live::to_token(live::LiveOutcome::kUnavailable));
+                                const bool row_ok = domain_row(
+                                    "failure", "reason=" + std::string(live::os_cause_token(os_state)));
+                                if (os_state == live::LiveOsState::kOffline) {
+                                    // Answered as every other kind answers an unreachable device.
+                                    const auto reply = command_v1::zero_reach_reply(
+                                        ZeroReachCause::Generic, std::string{});
+                                    res.set_content(
+                                        a4_error(kInternalError, reply.message, reply.remediation,
+                                                 static_cast<long>(reply.retry_after_ms.value_or(
+                                                     mcp::kMcpStoreFaultRetryMs)),
+                                                 cid, row_ok, reply.reason),
+                                        "application/json");
+                                } else if (os_state == live::LiveOsState::kLookupFailed) {
+                                    res.set_content(
+                                        a4_error(kInternalError,
+                                                 "the device's operating system could not be read; "
+                                                 "nothing was sent",
+                                                 "retry after the retry_after_ms interval",
+                                                 static_cast<long>(mcp::kMcpStoreFaultRetryMs), cid,
+                                                 row_ok, token),
+                                        "application/json");
+                                } else {
+                                    res.set_content(
+                                        a4_error(kInvalidParams,
+                                                 "the device's operating system is not one this read "
+                                                 "serves (windows, linux or darwin); nothing was sent",
+                                                 "the device reports an operating system this read "
+                                                 "has no row shape for; retrying will not help", -1,
+                                                 cid, row_ok, token), // retry-hint-exempt: a permanent refusal for this device, not a store fault
+                                        "application/json");
+                                }
+                                return;
+                            }
+                        } else {
+                            // process_tree: the OS decides only whether the SECOND command is sent (a
+                            // pid join is sound on Windows and macOS alone), so an unusable OS is not a
+                            // refusal: the tree is served without connections, reason os_unknown, and
+                            // the audit row names the cause. A device that is not connected is refused
+                            // by the dispatch.
+                            conn_plan = live::plan_process_tree_connections(device_os);
+                            if (!conn_plan.dispatch)
+                                conn_omitted = std::string(conn_plan.skip_reason);
+                            if (os_state != live::LiveOsState::kKnown)
+                                conn_omit_detail =
+                                    " os_cause=" + std::string(live::os_cause_token(os_state));
+                            // The kind's second pair is outside the service token's ceiling: no second
+                            // command, the tree is served (a Linux skip reason is more fundamental).
+                            if (conn_plan.dispatch && !ceiling_redecision.secondary_omit.empty()) {
+                                conn_plan.dispatch = false;
+                                conn_omitted = std::string(ceiling_redecision.secondary_omit);
+                            }
                         }
-                    } else if (!lk->plugin2.empty()) {
-                        // process_tree: the OS decides only whether the SECOND command is sent (a pid
-                        // join is sound on Windows and macOS alone), so an unreadable OS is not a
-                        // refusal: the tree is served without connections (reason os_unknown).
-                        if (device_api) {
-                            const auto found = device_api->lookup_device(agent_id);
-                            if (found && *found)
-                                device_os = (*found)->row.os;
-                        }
-                        conn_plan = live::plan_process_tree_connections(device_os);
-                        if (!conn_plan.dispatch)
-                            conn_omitted = std::string(conn_plan.skip_reason);
                     }
                     const auto dispatched =
                         dispatch_fn(lk->plugin, lk->action, std::vector<std::string>{agent_id},
@@ -23121,6 +23250,11 @@ McpServer::HandlerFn McpServer::build_handler(
                             if (second.denied) {
                                 conn_omitted =
                                     std::string(live::to_token(live::LiveOutcome::kDispatchDenied));
+                                // The chokepoint's own closed reason rides in the audit row: a
+                                // missing grant is only one of the reasons a pair is refused.
+                                conn_omit_detail +=
+                                    " denial=" +
+                                    std::string(yuzu::server::detail::to_string(second.denied->reason));
                             } else if (second.sent == 0) {
                                 conn_omitted = std::string(live::to_token(live::live_outcome_for(
                                     classify_zero_reach(second,
@@ -23129,8 +23263,17 @@ McpServer::HandlerFn McpServer::build_handler(
                             } else {
                                 command_id2 = second.command_id;
                             }
+                        } catch (const std::exception& e) {
+                            conn_omitted = std::string(live::to_token(live::LiveOutcome::kInternal));
+                            spdlog::warn("live read: secondary dispatch threw role=secondary kind={} "
+                                         "agent_id={} what={}",
+                                         live::kind_label(kind), audit_token(agent_id),
+                                         audit_token(e.what()));
                         } catch (...) {
                             conn_omitted = std::string(live::to_token(live::LiveOutcome::kInternal));
+                            spdlog::warn("live read: secondary dispatch threw a non-standard "
+                                         "exception role=secondary kind={} agent_id={}",
+                                         live::kind_label(kind), audit_token(agent_id));
                         }
                     }
                     live::LivePollOutcome polled;
@@ -23203,7 +23346,8 @@ McpServer::HandlerFn McpServer::build_handler(
                             // recorded as a `partial` row of the kind's own verb. Set-and-proceed, as
                             // the success row: a lost row flags the answer, it does not withhold it.
                             if (!domain_row("partial", "connections_omitted reason=" +
-                                                           rendered->connections_omitted_reason))
+                                                           rendered->connections_omitted_reason +
+                                                           conn_omit_detail))
                                 audit_ok = false;
                         }
                         using ojson = nlohmann::ordered_json;
