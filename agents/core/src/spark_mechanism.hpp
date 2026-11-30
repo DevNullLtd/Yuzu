@@ -776,6 +776,18 @@ struct FileMechanismTestControls {
     /// current value unchanged. Like probe_lane_cap, a lowered value stays lowered until a
     /// later call raises it.
     std::size_t verify_lane_cap{0};
+    /// Runs on the detached discovery-probe worker, with no lock, AFTER its opens (the parent
+    /// and the directory or shelter) and before it returns its result, with the directory
+    /// path being probed. Parking here holds a probe that has already looked, so a test can
+    /// change the world between the probe's opens and its commit. The test must release it
+    /// before stopping. The worker is detached and never joined, and the hook is copied into
+    /// it: capture shared state by value, never a test local by reference. Null clears it.
+    std::function<void(std::wstring_view dir)> probe_post_open_hook;
+    /// Added to the retiring count in the half-cap gate of sentinel-driven shelter
+    /// invalidation ONLY (never in the refusal of a new watch, and never in the exported
+    /// retiring figure), so a test can hold that gate closed without a real undrained read.
+    /// Replaced on every call (zero clears it).
+    std::size_t shelter_gate_retiring_bias{0};
 };
 
 /// Mechanism-internal counters the public SparkMechanismStats does not carry.
@@ -862,12 +874,23 @@ struct FileMechanismDebugCounters {
     std::uint64_t sentinel_retry_pulled{0};      ///< lost-directory retries pulled forward by a record
     std::uint64_t sentinel_shelter_invalidations{0}; ///< sentinel-driven shelter invalidations
     std::uint64_t sentinel_completion_failed{0}; ///< sentinel reads that completed in error or could not be reissued
-    std::uint64_t sentinel_rearm_launched{0};    ///< standalone re-arm jobs launched (never in probe_launched)
+    std::uint64_t sentinel_rearm_launched{0};    ///< standalone re-arm jobs launched on the re-arm lane
+                                                 ///< (never in probe_launched)
     std::uint64_t sentinel_rearm_failed{0};      ///< re-arm jobs or in-commit arms that failed
     std::uint64_t sentinel_stale_slot{0};        ///< members found on a slot that is no longer their parent
     std::uint64_t sentinel_stray_completion{0};  ///< completions for an unknown sentinel id (expected 0)
     std::uint64_t sentinel_refcount_mismatch{0}; ///< computed at read time: slots whose member count
                                                  ///< differs from a recount (expected 0)
+    std::uint64_t sentinel_records_matched_id_only{0}; ///< members a record reached by file id and not
+                                                       ///< by leaf name (an alias report)
+    std::uint64_t sentinel_shelter_live_teardowns{0};  ///< shelter invalidations that found the shelter's
+                                                       ///< read still live and retired it
+    std::uint64_t sentinel_maintenance_forced{0};      ///< unrelated completions that ran a full pass
+                                                       ///< because the owed maintenance deadline had passed
+    std::uint64_t sentinel_local_failures{0};          ///< sentinel failures caught inside a pass and
+                                                       ///< restamped with the doubling backoff
+    std::size_t sentinel_rearm_workers{0};             ///< gauge: re-arm lane workers alive, abandoned
+                                                       ///< ones included
 };
 
 /// Returns true if `mech` is the Windows File mechanism and the controls were
