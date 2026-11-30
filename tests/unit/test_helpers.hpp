@@ -866,10 +866,10 @@ private:
                 st.space.notify_all();
             }
         } catch (...) {
-            // Only a std::system_error from the mutex or condition variable can
-            // land here; the unique_lock was released when the try block
-            // unwound. The phase stays On and in_flight may stay raised, so
-            // later enqueue()/flush() calls can block; the shard timeout bounds
+            // Only a std::system_error from a failed mutex lock can land here,
+            // so the lock is not held. The phase is left as it was and
+            // in_flight may stay raised: if the phase was On, later
+            // enqueue()/flush() calls can block; the shard timeout bounds
             // that, as it bounds a hung drop.
             std::fputs("PgDeferredDropper: worker stopped on an exception\n", stderr);
         }
