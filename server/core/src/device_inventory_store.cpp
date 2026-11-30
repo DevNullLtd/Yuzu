@@ -1247,13 +1247,13 @@ DeviceCiKeysetStatement device_ci_keyset_statement(const DeviceCiKeysetQuery& q)
     return st;
 }
 
-std::optional<std::vector<DeviceCiRecord>>
+std::expected<std::vector<DeviceCiRecord>, CiReadError>
 DeviceInventoryStore::list_device_ci_after(const DeviceCiKeysetQuery& q) {
     if (!open_) {
         static DegradeSampler s;
         if (note_read_degrade(metrics_, kReasonStoreNotOpen, s).should_log)
             spdlog::warn("DeviceInventoryStore: keyset list on a closed store");
-        return std::nullopt;
+        return std::unexpected(CiReadError::kDegraded);
     }
     if (q.agent_ids && q.agent_ids->empty())
         return std::vector<DeviceCiRecord>{}; // a deny-all scope: nothing to read, no SQL
@@ -1263,14 +1263,17 @@ DeviceInventoryStore::list_device_ci_after(const DeviceCiKeysetQuery& q) {
     // Run in a transaction whose SELECT is capped by SET LOCAL statement_timeout (the
     // count_stale_agents idiom): this page holds one connection of the pool the RBAC and audit
     // stores share, so a slow SELECT is cancelled at 5 s rather than at the pool's 30 s default.
-    // A timeout errors the SELECT, rolls back and is a nullopt like any other query error.
+    // A timeout errors the SELECT and rolls back; it is the one failure reported apart from the
+    // others (`kStatementTimeout`, from the SELECT's SQLSTATE), because repeating the same page
+    // reproduces it. Every other failure is `kDegraded`.
     std::optional<std::vector<DeviceCiRecord>> out;
     bool entered = false;
     std::string err;
+    std::string sqlstate; // copied before the PgResult dies; empty unless the SELECT itself failed
     const bool ok = pool_.with_txn_for(kQueryAcquireTimeout, [&](PGconn* c) -> bool {
         entered = true;
         pg::PgResult t = pg::exec_params(
-            c, (std::string("SET LOCAL statement_timeout = '") + kKeysetStatementTimeout + "'").c_str(),
+            c, (std::string("SET LOCAL statement_timeout = '") + keyset_statement_timeout_ + "'").c_str(),
             std::vector<std::string>{});
         if (t.status() != PGRES_COMMAND_OK) {
             err = PQerrorMessage(c);
@@ -1279,6 +1282,8 @@ DeviceInventoryStore::list_device_ci_after(const DeviceCiKeysetQuery& q) {
         pg::PgResult res = pg::exec_params(c, sql.c_str(), params);
         if (res.status() != PGRES_TUPLES_OK) {
             err = PQerrorMessage(c);
+            if (const char* st = PQresultErrorField(res.get(), PG_DIAG_SQLSTATE))
+                sqlstate = st;
             return false;
         }
         const int rows = PQntuples(res.get());
@@ -1294,7 +1299,7 @@ DeviceInventoryStore::list_device_ci_after(const DeviceCiKeysetQuery& q) {
         return true;
     });
     if (ok)
-        return out;
+        return std::move(*out);
     // `entered == false` means the callback never ran: no connection within the bound, OR the
     // BEGIN on a leased connection failed (the helper does not tell the two apart, as in
     // instruction_store.cpp's insert path). The counter label keeps its existing `pool_acquire_
@@ -1312,7 +1317,7 @@ DeviceInventoryStore::list_device_ci_after(const DeviceCiKeysetQuery& q) {
                                                 : ::yuzu::log_key_token(err);
         spdlog::warn("DeviceInventoryStore: keyset list degraded: {}", cause);
     }
-    return std::nullopt;
+    return std::unexpected(ci_read_error_from_sqlstate(sqlstate.empty() ? nullptr : sqlstate.c_str()));
 }
 
 std::optional<std::int64_t> DeviceInventoryStore::device_ci_watermark() {

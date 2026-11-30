@@ -140,6 +140,12 @@ public:
     /// threads, like `set_metrics`.
     void set_digest_provider_for_test(DigestFn digest) noexcept { digest_fn_ = digest; }
 
+    /// TEST SEAM: replace the `SET LOCAL statement_timeout` value `list_device_ci_after` runs its
+    /// SELECT under (production: 5 s), so a test can make a real timeout without waiting for it.
+    /// `value` is a PostgreSQL time literal such as "300ms". Set before the store is used from
+    /// other threads, like `set_metrics`; production never calls this.
+    void set_keyset_statement_timeout_for_test(std::string_view value) { keyset_statement_timeout_ = std::string(value); }
+
     /// Canonical content hash over a device-CI record — the SAME bytes the agent
     /// hashes. PER VERSION: v1 (`blob_version` 1) = positional 22-field join + SHA-256
     /// (`device_ci_canonical_blob`, unchanged so old agents never loop on need_full); v2 =
@@ -193,15 +199,17 @@ public:
     /// transaction under `SET LOCAL statement_timeout = '5s'`: a SELECT that runs past 5 s is
     /// cancelled and that is a `std::nullopt` (the cap is per statement, not a bound on the whole
     /// call). Reads the CI table directly, so a device is returned for as long as its row exists,
-    /// whatever its last contact. Authoritative: `std::nullopt` on a closed store, a lease timeout
-    /// or a query error, NEVER an empty page. Reads serial / UUID / MAC: any caller must sit behind
+    /// whatever its last contact. Authoritative: `std::unexpected` on a closed store, a lease timeout
+    /// or a query error, NEVER an empty page. The error is `kStatementTimeout` when the page's SELECT
+    /// failed with SQLSTATE 57014 (cancelled by its `statement_timeout`) and `kDegraded` for every
+    /// other failure, including a failed BEGIN or `SET LOCAL`. Reads serial / UUID / MAC: any caller must sit behind
     /// the fail-closed `inventory.devices.ci` audit and the Inventory:Read scope gate.
     /// `changed_since` narrows to rows whose `changed_at >= changed_since` (migration v5's btree
     /// index serves a sparse delta; the planner picks it or the agent_id index per page).
     /// `changed_at` is the CONTENT-change marker, NOT a membership marker: a device entering or
     /// leaving a caller's scope does not move it, so a scope-confined caller cannot use the filter
     /// correctly (the route layer refuses that combination).
-    [[nodiscard]] std::optional<std::vector<DeviceCiRecord>>
+    [[nodiscard]] std::expected<std::vector<DeviceCiRecord>, CiReadError>
     list_device_ci_after(const DeviceCiKeysetQuery& q);
 
     /// The value a delta client keeps as its next `changed_since`: the PostgreSQL clock in epoch
@@ -363,6 +371,8 @@ private:
     const std::atomic<pg::CollationGate>* write_gate_{nullptr}; // borrowed; see set_write_gate
     std::atomic<bool> write_pause_logged_{false}; // true while the pause has already been logged
     DigestFn digest_fn_{nullptr}; // nullptr = sha256_hex; see set_digest_provider_for_test
+    /// The keyset read's `SET LOCAL statement_timeout` literal; see set_keyset_statement_timeout_for_test.
+    std::string keyset_statement_timeout_{"5s"};
 };
 
 } // namespace yuzu::server

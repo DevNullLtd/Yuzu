@@ -22413,11 +22413,11 @@ private:
         };
         // The keyset read of the stored CI rows behind GET /api/v1/hardware-ci and the MCP
         // list_hardware_ci_records twin: ONE closure for both, so they page the same table the same
-        // way. An unwired store reads as a degrade (nullopt), never an empty page.
+        // way. An unwired store reads as a degrade (kDegraded), never an empty page.
         auto hw_ci_page_reader =
-            [this](const DeviceCiKeysetQuery& q) -> std::optional<std::vector<DeviceCiRecord>> {
+            [this](const DeviceCiKeysetQuery& q) -> std::expected<std::vector<DeviceCiRecord>, CiReadError> {
             if (!device_inventory_store_)
-                return std::nullopt;
+                return std::unexpected(CiReadError::kDegraded);
             return device_inventory_store_->list_device_ci_after(q);
         };
         // The `changed_since` watermark both bulk-read transports stamp on the FIRST response of a

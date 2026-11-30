@@ -3355,6 +3355,40 @@ TEST_CASE("route: GET /api/v1/hardware-ci store degrade is a 503 with a retry hi
     }
 }
 
+// Kills: a statement timeout answered as the generic degrade (retry_after_ms 5000 invites the
+// client to repeat a deterministic failure), or advertising a Retry-After header.
+TEST_CASE("route: GET /api/v1/hardware-ci statement timeout is a 503 with no retry hint and its own audit detail",
+          "[hardware][route][rest][ci_page][statement_timeout]") {
+    HwHarness h;
+    seed_ci(h, {"a"});
+    h.ci_store.statement_timeout = true;
+    auto res = h.sink.Get("/api/v1/hardware-ci");
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    CHECK_FALSE(res->has_header("Retry-After"));
+    CHECK_FALSE(res->has_header("Sec-Audit-Failed"));
+    const auto body = nlohmann::json::parse(res->body, nullptr, false);
+    REQUIRE_FALSE(body.is_discarded());
+    CHECK_FALSE(body.contains("data"));
+    CHECK(body["error"]["retry_after_ms"].is_null()); // null (the A4 envelope's "none"), not 5000
+    CHECK(body["error"]["message"].get<std::string>() ==
+          "hardware CI records unavailable: the read exceeded the server's statement time limit");
+    CHECK(body["error"]["remediation"].get<std::string>() ==
+          std::string(hardware_ci_page::kStatementTimeoutRemediation));
+    REQUIRE(h.audit_full.size() == 1);
+    CHECK(h.audit_full[0] == "inventory.devices.ci|failure|Inventory|fleet");
+    CHECK(h.audit_details[0] == "hardware CI records (REST) state=statement timeout");
+    // the plain degrade keeps its hint and its own detail
+    HwHarness d;
+    seed_ci(d, {"a"});
+    d.ci_store.degraded = true;
+    auto dres = d.sink.Get("/api/v1/hardware-ci");
+    REQUIRE(dres);
+    CHECK(dres->status == 503);
+    CHECK(nlohmann::json::parse(dres->body)["error"]["retry_after_ms"].get<int>() == 5000);
+    CHECK(d.audit_details[0] == "hardware CI records (REST) state=store unreadable");
+}
+
 TEST_CASE("route: GET /api/v1/hardware-ci is gated by fleet_read alone and writes nothing when refused",
           "[hardware][route][rest][ci_page]") {
     HwHarness h;
@@ -3553,7 +3587,17 @@ TEST_CASE("route: GET /api/v1/hardware-ci changed_since page is audited like a f
     CHECK(ok->status == 200);
     REQUIRE(h.audit_full.size() == 1);
     CHECK(h.audit_full[0] == "inventory.devices.ci|success|Inventory|fleet");
-    CHECK(h.audit_details[0] == "hardware CI records (REST): rows=1 scope=fleet");
+    // a delta page ends its detail with the marker ...
+    CHECK(h.audit_details[0] == "hardware CI records (REST): rows=1 scope=fleet delta=1");
+    // ... and a full page from the same harness never carries it
+    auto full = h.sink.Get("/api/v1/hardware-ci");
+    REQUIRE(full);
+    CHECK(full->status == 200);
+    REQUIRE(h.audit_details.size() == 2);
+    CHECK(h.audit_details[1] == "hardware CI records (REST): rows=1 scope=fleet");
+    CHECK(h.audit_details[1].find("delta") == std::string::npos);
+    h.audit_full.resize(1);
+    h.audit_details.resize(1);
 
     h.audit_should_fail = true;
     auto bad = h.sink.Get("/api/v1/hardware-ci?changed_since=" + std::to_string(t));

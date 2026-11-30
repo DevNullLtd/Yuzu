@@ -3256,7 +3256,7 @@ TEST_CASE("list_device_ci_after pages the stored rows by agent_id and narrows in
 
 namespace {
 
-std::vector<std::string> keyset_ids(const std::optional<std::vector<DeviceCiRecord>>& page) {
+std::vector<std::string> keyset_ids(const std::expected<std::vector<DeviceCiRecord>, CiReadError>& page) {
     std::vector<std::string> out;
     if (page)
         for (const auto& r : *page)
@@ -4198,7 +4198,8 @@ TEST_CASE("list_device_ci_after gives up at its statement timeout and reads agai
     const auto t0 = std::chrono::steady_clock::now();
     const auto stalled = store.list_device_ci_after({});
     const auto waited = std::chrono::steady_clock::now() - t0;
-    CHECK_FALSE(stalled.has_value()); // a timeout is a degrade, never an empty page
+    REQUIRE_FALSE(stalled.has_value()); // a timeout is a failure, never an empty page
+    CHECK(stalled.error() == CiReadError::kStatementTimeout); // SQLSTATE 57014, not a generic degrade
     CHECK(waited >= std::chrono::seconds(4));
     CHECK(waited < std::chrono::seconds(15)); // the pool's own statement timeout is 30 s
 
@@ -4208,11 +4209,61 @@ TEST_CASE("list_device_ci_after gives up at its statement timeout and reads agai
     CHECK(after->size() == 1);
 }
 
+// Kills: classifying a timeout as the generic degrade (which advises a retry), and classifying by
+// message text. The stall is a table lock held by another connection; the store's timeout is the
+// test seam's 300 ms so the test does not wait for the production 5 s.
+TEST_CASE("list_device_ci_after reports a statement timeout as kStatementTimeout and succeeds once the lock is gone",
+          "[pg][device_ci][keyset][statement_timeout]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, device_ci_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 3, .lock_timeout_ms = 0}};
+    REQUIRE(pool.valid());
+    DeviceInventoryStore store{pool};
+    REQUIRE(store.is_open());
+    store.set_keyset_statement_timeout_for_test("300ms");
+    DeviceCiRecord r = distinct_v2_record("A");
+    r.content_hash = "hash-t2";
+    REQUIRE(store.apply_device_ci("agent-t2", DeviceInventoryStore::canonical_hash(r),
+                                  std::optional<DeviceCiRecord>{r}, 1) == InventoryIngestOutcome::kStored);
+
+    auto holder = pool.acquire();
+    REQUIRE(holder);
+    const auto run = [&](const char* sql) {
+        auto res = yuzu::server::pg::exec_params(holder.get(), sql, std::vector<std::string>{});
+        REQUIRE(res.status() == PGRES_COMMAND_OK);
+    };
+    run("BEGIN");
+    run("LOCK TABLE device_inventory_store.device_ci IN ACCESS EXCLUSIVE MODE");
+
+    const auto stalled = store.list_device_ci_after({});
+    REQUIRE_FALSE(stalled.has_value());
+    CHECK(stalled.error() == CiReadError::kStatementTimeout);
+
+    run("ROLLBACK");
+    const auto after = store.list_device_ci_after({});
+    REQUIRE(after.has_value());
+    CHECK(after->size() == 1);
+}
+
+// The classifier reads the SQLSTATE and nothing else.
+TEST_CASE("ci_read_error_from_sqlstate maps only 57014 to a statement timeout",
+          "[device_ci][keyset][statement_timeout]") {
+    using yuzu::server::ci_read_error_from_sqlstate;
+    CHECK(ci_read_error_from_sqlstate("57014") == CiReadError::kStatementTimeout);
+    CHECK(ci_read_error_from_sqlstate("55P03") == CiReadError::kDegraded); // lock_not_available
+    CHECK(ci_read_error_from_sqlstate("40001") == CiReadError::kDegraded); // serialization_failure
+    CHECK(ci_read_error_from_sqlstate("42P01") == CiReadError::kDegraded); // undefined_table
+    CHECK(ci_read_error_from_sqlstate("57014 ") == CiReadError::kDegraded); // exact match only
+    CHECK(ci_read_error_from_sqlstate("") == CiReadError::kDegraded);
+    CHECK(ci_read_error_from_sqlstate(nullptr) == CiReadError::kDegraded);
+}
+
 TEST_CASE("list_device_ci_after degrades (not empty) on a closed store", "[device_ci][keyset]") {
     PgPool pool{{.conninfo = "host=127.0.0.1 port=1 connect_timeout=1 dbname=x user=x", .size = 1}};
     DeviceInventoryStore store{pool};
     REQUIRE(!store.is_open());
-    CHECK_FALSE(store.list_device_ci_after({}).has_value());
+    const auto closed = store.list_device_ci_after({});
+    REQUIRE_FALSE(closed.has_value());
+    CHECK(closed.error() == CiReadError::kDegraded);
     yuzu::server::DeviceCiKeysetQuery deny_all;
     deny_all.agent_ids = std::vector<std::string>{};
     // a closed store is a degrade even for a deny-all read
@@ -4270,7 +4321,9 @@ TEST_CASE("list_device_ci_after counts a saturated pool as pool_acquire_timeout 
                 std::vector<std::string>{});
             REQUIRE(res.status() == PGRES_COMMAND_OK);
         }
-        CHECK_FALSE(store.list_device_ci_after({}).has_value());
+        const auto failed = store.list_device_ci_after({});
+        REQUIRE_FALSE(failed.has_value());
+        CHECK(failed.error() == CiReadError::kDegraded); // a missing table is not a timeout
         CHECK(ci_read_degrades(metrics, "query_error") == 1.0);
         CHECK(ci_read_degrades(metrics, "pool_acquire_timeout") == 0.0);
         CHECK(ci_read_degrades(metrics, "store_not_open") == 0.0);

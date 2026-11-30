@@ -179,7 +179,7 @@ struct Twin {
     // server that borrow it, so it is destroyed after them.
     std::unique_ptr<BulkReadSlots> ci_slots;
     // When set, replaces the fake store's read (a concurrency test counts the calls in flight).
-    std::function<std::optional<std::vector<DeviceCiRecord>>(const DeviceCiKeysetQuery&)> ci_read_hook;
+    std::function<std::expected<std::vector<DeviceCiRecord>, CiReadError>(const DeviceCiKeysetQuery&)> ci_read_hook;
     // Surfaces counted by the busy hook, in order.
     std::vector<hardware_ci_page::Surface> busy_seen;
     // Guards the vectors the audit sinks, the gate and the busy hook append to, so a test may
@@ -2473,7 +2473,7 @@ void install_counting_hook(Twin& t, InFlight& f, std::chrono::milliseconds hold)
         while (cur > seen && !f.peak.compare_exchange_weak(seen, cur)) {
         }
         std::this_thread::sleep_for(hold);
-        std::optional<std::vector<DeviceCiRecord>> rows;
+        std::expected<std::vector<DeviceCiRecord>, CiReadError> rows{std::vector<DeviceCiRecord>{}};
         {
             std::lock_guard lk(f.store_mu);
             rows = t.ci_store.read(q);
@@ -3386,12 +3386,14 @@ TEST_CASE("mcp list_hardware_ci_records: the changed_since input, the per-row ch
                                "your own clock", "restart a failed walk from page 1",
                                "never resume a saved cursor across days", "Do NOT send changed_since on an agent_id confirm read",
                                "does NOT mean no records exist",
-                               // the conditional, capped fallback (round 2): never an unconditional loop
-                               "If the same delta page returns the same error (-32603) with retry_after_ms 5000 at least 3 times over at least 60 s while unfiltered pages succeed, drop changed_since and run ONE full walk, at most once per walk and not on every scheduled run",
+                               // the conditional, capped fallback: only the statement-timeout error (no retry hint) drops the delta
+                               "If a delta page fails with the statement-timeout error (-32603, the message says the read exceeded the server's statement time limit, retry_after_ms null), do not repeat it: drop changed_since and run ONE full walk, at most once per walk and not on every scheduled run",
+                               "The generic store-read error (retry_after_ms 5000) stays retryable and is not a reason to fall back",
                                "honour every other hint (2000, 60000, an audit failure) and do not fall back for them",
                                // how to recognise the audit failure: the exact message of answer_audit_withheld
                                "An audit failure is the internal error whose message is \"audit subsystem unavailable, request not served\"",
-                               "If that full walk's first page also fails (it reads the watermark too) or the fallback recurs, stop and alert: the delta plan is slow, raise it with the operator",
+                               "If a full-walk page also fails with the statement-timeout error, or the fallback recurs, stop and alert: the delta plan is slow, raise it with the operator",
+                               "a read cut off by the server's statement time limit is the exception: it carries no retry_after_ms",
                                "Run the first full walk under the SAME global credential that will run the deltas",
                                "first-page next_changed_since is NOT valid for a later global delta",
                                "a replica whose clock is behind the database", "fleet-wide Inventory:Read grant",
@@ -3401,6 +3403,8 @@ TEST_CASE("mcp list_hardware_ci_records: the changed_since input, the per-row ch
         CHECK(desc.find(needle) != std::string::npos);
     }
     CHECK(desc.find("last_seen") != std::string::npos);
+    // the old advice (repeat the same error three times over a minute, then fall back) is gone
+    CHECK(desc.find("at least 3 times over at least 60 s") == std::string::npos);
 }
 
 // Kills: the delta filter not plumbed through MCP, the boundary dropped, and the new row and page
@@ -3426,11 +3430,85 @@ TEST_CASE("mcp list_hardware_ci_records: changed_since returns exactly the rows 
     CHECK(page["devices"][0]["changed_at"] == at);
     REQUIRE(t.ci_store.queries.back().changed_since.has_value());
     CHECK(*t.ci_store.queries.back().changed_since == at);
-    // the audit grammar lists no filter, exactly as for a full page
-    CHECK(t.domain_details.back() == "hardware CI records (MCP): rows=2 scope=fleet");
+    // the audit grammar lists no filter value, only the trailing delta marker
+    CHECK(t.domain_details.back() == "hardware CI records (MCP): rows=2 scope=fleet delta=1");
     CHECK(page == t.rest_data("/api/v1/hardware-ci?changed_since=" + std::to_string(at)));
     // the text copy equals the structured copy (the page is serialised once)
     CHECK(json::parse(r["result"]["content"][0]["text"].get<std::string>()) == page);
+}
+
+// Kills: the delta marker missing on either audit row, present on a full page, or the two
+// transports spelling it differently.
+TEST_CASE("mcp list_hardware_ci_records: a changed_since page ends both audit details with delta=1 and a full page never does",
+          "[mcp][hardware][ci_page][changed_since][delta_audit]") {
+    Twin t;
+    const std::int64_t at = mcp_delta_now() - 1000;
+    seed_changed(t, "d-new", at + 500);
+
+    t.clear_audit();
+    REQUIRE_FALSE(t.call("list_hardware_ci_records", {{"changed_since", at}}).contains("error"));
+    REQUIRE_FALSE(t.domain_details.empty());
+    REQUIRE_FALSE(t.generic_details.empty());
+    CHECK(t.domain_details.back() == "hardware CI records (MCP): rows=1 scope=fleet delta=1");
+    CHECK(t.generic_details.back() == "hardware CI records (MCP): rows=1 scope=fleet delta=1");
+
+    // changed_since=0 is a value: still a delta page
+    t.clear_audit();
+    REQUIRE_FALSE(t.call("list_hardware_ci_records", {{"changed_since", 0}}).contains("error"));
+    CHECK(t.domain_details.back() == "hardware CI records (MCP): rows=1 scope=fleet delta=1");
+
+    // the same detail as REST for the same request
+    t.rest_data("/api/v1/hardware-ci?changed_since=" + std::to_string(at));
+
+    // full pages: no token, at the default limit and at the limit boundary
+    for (const json& args : {json::object(), json{{"limit", 1}}, json{{"limit", 1000}}}) {
+        INFO(args.dump());
+        t.clear_audit();
+        REQUIRE_FALSE(t.call("list_hardware_ci_records", args).contains("error"));
+        REQUIRE_FALSE(t.domain_details.empty());
+        CHECK(t.domain_details.back() == "hardware CI records (MCP): rows=1 scope=fleet");
+        CHECK(t.domain_details.back().find("delta") == std::string::npos);
+        CHECK(t.generic_details.back().find("delta") == std::string::npos);
+    }
+}
+
+// Kills: a statement timeout answered as the generic retryable store fault on MCP, a hint that
+// differs from REST's, or a missing audit row.
+TEST_CASE("mcp list_hardware_ci_records: a statement timeout is -32603 with a null retry hint and agrees with REST",
+          "[mcp][hardware][ci_page][statement_timeout]") {
+    Twin t;
+    seed(t, {"a"});
+    t.ci_store.statement_timeout = true;
+    t.clear_audit();
+    const json r = t.call("list_hardware_ci_records");
+    REQUIRE(r.contains("error"));
+    CHECK_FALSE(r.contains("result"));
+    CHECK(r["error"]["code"] == mcp::kInternalError);
+    CHECK(r["error"]["message"] ==
+          "hardware CI records unavailable: the read exceeded the server's statement time limit");
+    CHECK(r["error"]["data"]["retry_after_ms"].is_null());
+    CHECK(r["error"]["data"]["remediation"] == std::string(hardware_ci_page::kStatementTimeoutRemediation));
+    CHECK(t.domain_rows.back() == "inventory.devices.ci|failure|Inventory|fleet");
+    CHECK(t.domain_details.back() == "hardware CI records (MCP) state=statement timeout");
+    CHECK(has(t.generic_rows, "mcp.list_hardware_ci_records|failure"));
+    CHECK(t.generic_details.back() == "hardware CI records (MCP) state=statement timeout");
+
+    // REST agreement: same status class, same message, same remediation, no hint on either
+    auto rest = t.sink.Get("/api/v1/hardware-ci");
+    REQUIRE(rest);
+    CHECK(rest->status == 503);
+    CHECK_FALSE(rest->has_header("Retry-After"));
+    const json rb = json::parse(rest->body);
+    CHECK(rb["error"]["message"] == r["error"]["message"]);
+    CHECK(rb["error"]["remediation"] == r["error"]["data"]["remediation"]);
+    CHECK(rb["error"]["retry_after_ms"].is_null());
+
+    // the plain degrade on the same Twin keeps its retryable hint
+    t.ci_store.statement_timeout = false;
+    t.ci_store.degraded = true;
+    const json d = t.call("list_hardware_ci_records");
+    REQUIRE(d.contains("error"));
+    CHECK(d["error"]["data"]["retry_after_ms"] == mcp::kMcpStoreFaultRetryMs);
 }
 
 // Kills: a malformed, wrongly typed, negative or future-dated value coerced or ignored.
