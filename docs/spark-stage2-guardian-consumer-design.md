@@ -121,12 +121,12 @@ history:
     a rename away and back between two samples) where the parent watch is armed. It is not armed
     where the agent may not list the parent, on a network share, for a volume root, where there is
     no usable file id, and for other causes; a watched directory there rests on the periodic check,
-    which does not run at interval 0, and a shelter there has only a re-confirmation about every
-    300 s. The parent watch has no setting, opens each watched directory's parent at any interval
+    which does not run at interval 0 and needs a file id for the directory itself, and a shelter
+    there has only a re-confirmation about every 300 s. The parent watch has no setting, opens each watched directory's parent at any interval
     including 0 (Security-log audit cost not measured), and only `--spark-disable` removes it.
     Not covered: a junction or mount point retargeted, non-NTFS and remote filesystems, files over
-    `max_bytes`, drift made and undone before evaluation. Not measured: end-to-end latency, SMB,
-    ReFS, FAT32, RDP or logoff, a standard user, a UAC-filtered token, the service identities, the
+    `max_bytes`, drift made and undone before evaluation. Also not covered, because unmeasured:
+    end-to-end latency, SMB, ReFS, FAT32, RDP or logoff, a standard user, a UAC-filtered token, the service identities, the
     kernel cost of the parent watches, repeat runs. **#4676 is NOT closed by this change.**
 ---
 
@@ -1765,9 +1765,9 @@ inferred from these results and `process_completion_locked`. Since #5719 item 5 
 has been run on local NTFS, and it now detects a rename or move of the watched directory by
 sampling (see the 2026-11-14 entry in the history above), and since #7877 F2 also through a
 watch on the watched directory's parent (and on the parent of an ancestor shelter), where that
-parent can be watched; that does not cover a share, a filesystem that gives no file id, or a
-directory or shelter whose parent cannot be watched (a shelter in that state is only
-re-confirmed about every 300 s), where a rename or delete can still leave coverage at
+parent can be watched; that does not cover a share, a filesystem that gives no file id, an
+ancestor shelter whose parent cannot be watched (only re-confirmed about every 300 s) or, at
+interval 0, a directory whose parent cannot be watched, where a rename or delete can still leave coverage at
 `Notification` while the target path is unwatched. #4676 tracks the resolution and
 is NOT closed by this change. Until it is, a reader must treat File `Notification` as
 unconfirmed for a target that could be renamed on those filesystems, and a post-establishment
