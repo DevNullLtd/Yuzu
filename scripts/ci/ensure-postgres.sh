@@ -29,7 +29,9 @@
 #      `--restart unless-stopped` + `docker start` makes this a one-time
 #      cost per runner. Multi-agent boxes (yuzu-bigtam-linux pool) get a
 #      container PER AGENT — `yuzu-ci-postgres-<n>` on 127.0.0.1:15440+<n>,
-#      self-created on the agent's first job (#2094).
+#      self-created on the agent's first job (#2094). A per-agent container
+#      that is already running is restarted at the start of every job, to
+#      reset DROP DATABASE aging (YUZU_CI_PG_RESTART_PER_JOB=0 turns it off).
 #   3. macOS (GHA-hosted, no docker): brew postgresql@18, throwaway
 #      trust-auth cluster under $RUNNER_TEMP on port 15432.
 #   4. Native cluster on 127.0.0.1:5432 (self-hosted Windows precondition —
@@ -217,6 +219,31 @@ if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
     if docker inspect "$CONTAINER" >/dev/null 2>&1; then
       echo "::error::ensure-postgres: failed to remove stale ${CONTAINER} - old tuning still active. See docs/ci-architecture.md 'Postgres for server tests'." >&2
       exit "$SOFT_EXIT"
+    fi
+  fi
+  # Restart per job (per-agent containers only). DROP DATABASE waits on
+  # IPC:ProcSignalBarrier, and that wait grows with the postmaster's age and
+  # churn. Big Tam's restart log (185 restarts, November 2026) put the median
+  # DROP at 30 ms after 6-14 h of uptime and 85 ms after 30-60 h, against
+  # 3.4 ms right after a restart. A restart takes about a second, and the
+  # 01:00/13:00 UTC maintenance timer skips any container that is busy for its
+  # whole window. A per-agent container serves one runner agent, which runs one
+  # job at a time, so no test of another job uses it: a test connection still
+  # open here is left over from an earlier job. Two things outside the job do
+  # exec into every container: the weekly sweep (sweep-test-databases.sh,
+  # cache-prune.yml) and ci.yml's footprint probe. A restart racing either one
+  # fails that one read; the sweep then exits 1 at the end and its next run
+  # sweeps again. We hold the per-container lock, so the timer skips this
+  # container while we restart it. A failed restart only warns; the start/run
+  # block below brings the container up either way.
+  # YUZU_CI_PG_RESTART_PER_JOB=0 (runner or job env) turns this off.
+  if [[ -n "$AGENT_IDX" && "${YUZU_CI_PG_RESTART_PER_JOB:-1}" != "0" \
+        && "$(docker inspect -f '{{.State.Running}}' "$CONTAINER" 2>/dev/null || true)" == "true" ]]; then
+    UP_SINCE="$(docker inspect -f '{{.State.StartedAt}}' "$CONTAINER" 2>/dev/null || true)"
+    if docker restart -t 30 "$CONTAINER" >/dev/null 2>&1; then
+      echo "ensure-postgres: restarted ${CONTAINER} (up since ${UP_SINCE:-unknown}) to reset DROP DATABASE aging" >&2
+    else
+      echo "::warning::ensure-postgres: restarting ${CONTAINER} (up since ${UP_SINCE:-unknown}) failed; continuing without the restart, so DROP DATABASE may be slow. If the container is now down, the start step below brings it up." >&2
     fi
   fi
   if [[ "$(docker inspect -f '{{.State.Running}}' "$CONTAINER" 2>/dev/null || true)" != "true" ]]; then

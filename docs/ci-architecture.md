@@ -4772,6 +4772,31 @@ Resolution order inside the script:
    (5433), and the UAT sidecar (15433). Lifecycle is `flock`-serialized
    per container name.
 
+   **Restart per job (2026-11-30).** A per-agent container that is already
+   running is restarted (`docker restart -t 30`) at the start of every job,
+   under the same lock. `DROP DATABASE ... WITH (FORCE)` waits on
+   `IPC:ProcSignalBarrier`, and that wait grows with the postmaster's age and
+   churn. Big Tam's host maintenance timer (outside this repo; it restarts each
+   container at 01:00 and 13:00 UTC) logged 185 restarts in November 2026.
+   Median DROP time was 30 ms at 6-14 h of uptime, 58 ms at 14-30 h and 85 ms
+   at 30-60 h, against 3.4 ms right after a restart. The timer skips a container
+   that is busy for its whole window (34 skipped windows that month), so a
+   busy agent aged for days. Back-to-back local runs showed the aging builds up
+   per job. Three CI-sized server-pg runs on one container, with no restart
+   between them, took 486 s, 537 s and 528 s. A restart takes about a second (0.4 s locally). Why it is safe:
+   an agent runs one job at a time, so no other job's tests use its container,
+   and a connection still open is left over from an earlier job. Two things do
+   exec into every container: the weekly `sweep-test-databases.sh` and the
+   footprint probe below. A restart that races either one fails that one read,
+   and the sweep reports it by exiting 1 at the end. A failed restart is a
+   `::warning`, never a failure; the start/run step that follows brings the
+   container up either way. Single-agent boxes (the shared
+   `yuzu-ci-postgres`) are not restarted. Turn it off with
+   `YUZU_CI_PG_RESTART_PER_JOB=0` in the runner or job environment. Revert by
+   removing the block in `ensure-postgres.sh`; no container needs recreating.
+   The step log line `restarted yuzu-ci-postgres-<n> (up since ...)` gives the
+   uptime the job would otherwise have inherited.
+
    **Footprint probe and the tmpfs PGDATA experiment (2026-10-21).** The
    Linux full-pg job ends with a `Postgres container footprint (tmpfs sizing
    probe)` step (`if: always()`, never fails the job) that prints `free -m`
@@ -4788,7 +4813,10 @@ Resolution order inside the script:
    otherwise tmpfs is not applied and the result is recorded here instead. A
    tmpfs cluster is empty after any container restart; the entrypoint then runs
    initdb and creates the database, the same path a brand-new container takes,
-   and the script's 120 s `pg_isready` wait covers it. The change is kept only
+   and the script's 120 s `pg_isready` wait covers it. Since restart per job
+   (above), a per-agent container restarts at the start of every job, so a tmpfs
+   cluster would also run initdb on every job. That cost belongs in the tmpfs
+   push's measurement. The change is kept only
    if the pg step's two samples show a gain; reverting is dropping the flag and
    bumping the label again. Docker Linux path only. Probe output and the
    decision: pending — filled by the push that applies or declines it.
