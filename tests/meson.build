@@ -3832,8 +3832,9 @@ test('agent-only release lint',
 )
 
 # docker/metadata-action latest flavor (#9074): every metadata-action step in
-# every workflow sets `flavor: latest=false`, so the explicit raw rule stays
-# the one source of :latest. Lints source text with a mutation self-test.
+# every workflow and composite action sets `flavor: latest=false`, so the
+# explicit raw rule stays the one source of :latest. Lints source text with a
+# mutation self-test.
 test('metadata-action latest flavor lint',
   _python3_test,
   args: [files('test_metadata_action_flavor.py')],

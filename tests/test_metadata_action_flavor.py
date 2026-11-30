@@ -8,7 +8,7 @@ explicit `type=raw,value=latest` rule, and the action's default flavor
 scripts/ci/image-publish.sh's distinct-tags check (`tags_ok`) refused. #9051
 fixed it with `flavor: latest=false` on each step.
 
-Nothing else catches a regression: tests/test_image_publish.py writes
+No other test catches a regression: tests/test_image_publish.py writes
 `steps.meta.outputs.tags` itself and never runs the action, and release.yml
 runs only on a tag. A dropped `flavor`, or a new metadata-action step without
 one, would first fail at the next stable tag, after the full build matrix.
@@ -16,21 +16,31 @@ one, would first fail at the next stable tag, after the full build matrix.
 What this pins, for every workflow under .github/workflows and every composite
 action under .github/actions:
 
-- every step that uses docker/metadata-action has a `with:` mapping holding
-  exactly one `flavor:` key, and that flavor names `latest` exactly once, as
+- every step that uses metadata-action (any owner, any letter case, or its old
+  name crazy-max/ghaction-docker-meta) has a `with:` mapping holding exactly
+  one `flavor:` key, and that flavor names `latest` exactly once, as
   `latest=false`. The rule covers every such step, not only those with a raw
   `:latest` rule: under `latest=auto` the action adds `:latest` on its own for
   a stable semver tag, so `latest=false` keeps the raw rule the one source of
   `:latest`, the convention release.yml documents;
-- every non-comment mention of `docker/metadata-action@` is a step this test
-  parsed, so a step written in a form the parser does not recognise fails
-  instead of being skipped;
+- the flavor is read the way the pinned action reads it (src/context.ts and
+  src/flavor.ts at dc80280): one entry per line, `#` lines dropped, each entry
+  split on commas and on `=`, both sides trimmed, the key compared without
+  regard to case, the last `latest` winning. A shape this parser cannot read
+  with certainty fails instead of passing: a folded (`>`) flavor, a `${{ }}`
+  expression in the flavor, a `with:` value that continues onto a deeper line,
+  or a quoted `with:` value left open at the end of its line;
+- every non-comment mention of the action is a step this test parsed, so a
+  step written in a form the parser does not recognise fails instead of being
+  skipped;
 - release.yml has at least one such step, so the test cannot pass by matching
   nothing.
 
 The parser reads the block-style YAML these workflows use, by indentation.
 Stdlib only, so it runs under `python3 -I` with no PyYAML. Each check is also
-run against mutated copies of the sources and must fail there.
+run against mutated copies of the sources and must fail there, for the reason
+the mutation names. The script exits non-zero unless every test ran, none was
+skipped, and all passed.
 """
 
 import re
@@ -43,8 +53,9 @@ WORKFLOWS = ROOT / ".github" / "workflows"
 ACTIONS = ROOT / ".github" / "actions"
 RELEASE_NAME = ".github/workflows/release.yml"
 
-USES_RE = re.compile(r"""^(\s*)(-\s+)?uses:\s*["']?docker/metadata-action@""")
-MENTION_RE = re.compile(r"docker/metadata-action@")
+ACTION = r"[A-Za-z0-9_.-]+/(?:metadata-action|ghaction-docker-meta)@"
+USES_RE = re.compile(rf"""^(\s*)(-\s+)?uses:\s*["']?{ACTION}""", re.IGNORECASE)
+MENTION_RE = re.compile(ACTION, re.IGNORECASE)
 BLOCK_SCALAR_RE = re.compile(r"^[|>][+-]?\d*\s*(#.*)?$")
 
 
@@ -94,7 +105,7 @@ def step_bounds(lines, uses_idx):
 
 
 def child_block(lines, start, end, parent_indent, key):
-    """Lines of the mapping under `key:` at parent_indent, as (indices)."""
+    """Indices of the `key:` lines at parent_indent."""
     hits = [i for i in range(start, end)
             if is_content(lines[i])
             and indent(lines[i]) == parent_indent
@@ -102,20 +113,74 @@ def child_block(lines, start, end, parent_indent, key):
     return hits
 
 
-def flavor_entries(lines, idx, stop):
-    """The flavor value's entries, split the way metadata-action splits a list."""
-    head = lines[idx].split(":", 1)[1].strip()
-    if head and not BLOCK_SCALAR_RE.match(head):
-        raw = head.split(" #", 1)[0].strip().strip("'\"")
+def inline_value(line):
+    """The inline value after `key:`, its trailing ` #` comment dropped."""
+    head = line.split(":", 1)[1].strip()
+    if head.startswith(("'", '"')):
+        return head
+    return head.split(" #", 1)[0].strip()
+
+
+def open_quote(value):
+    """True when a quoted inline value is not closed on its own line."""
+    if not value or value[0] not in "'\"":
+        return False
+    q = value[0]
+    rest = value[1:]
+    if q == "'":
+        rest = rest.replace("''", "")
     else:
+        rest = re.sub(r"\\.", "", rest)
+    return q not in rest
+
+
+def with_shape_problems(lines, w, w_end, child_ind):
+    """Inline `with:` values that continue past their own line."""
+    found = []
+    keys = [i for i in range(w + 1, w_end)
+            if is_content(lines[i]) and indent(lines[i]) == child_ind]
+    for n, k in enumerate(keys):
+        value = inline_value(lines[k])
+        if not value or BLOCK_SCALAR_RE.match(value):
+            continue
+        if open_quote(value):
+            found.append(f"line {k + 1}: quoted `with:` value is not closed on its line")
+            continue
+        nxt = keys[n + 1] if n + 1 < len(keys) else w_end
+        if any(is_content(lines[j]) for j in range(k + 1, nxt)):
+            found.append(f"line {k + 1}: inline `with:` value continues onto a deeper line")
+    return found
+
+
+def flavor_entries(lines, idx, stop):
+    """(entries, problem) for the flavor value, read the way the action reads it."""
+    head = inline_value(lines[idx])
+    if head and not BLOCK_SCALAR_RE.match(head):
+        raw_lines = [head.strip("'\"")]
+    else:
+        if head.startswith(">"):
+            return [], "folded (`>`) flavor; use a literal `|` block"
         key_ind = indent(lines[idx])
-        body = []
+        raw_lines = []
         for j in range(idx + 1, stop):
             if lines[j].strip() and indent(lines[j]) <= key_ind:
                 break
-            body.append(lines[j].strip())
-        raw = "\n".join(body)
-    return [e.strip() for e in re.split(r"[\n,]", raw) if e.strip()]
+            raw_lines.append(lines[j].strip())
+    raw_lines = [ln for ln in raw_lines if ln and not ln.startswith("#")]
+    if any("${{" in ln for ln in raw_lines):
+        return [], "flavor holds a `${{ }}` expression, which cannot be checked statically"
+    entries = [e.strip() for ln in raw_lines for e in ln.split(",") if e.strip()]
+    return entries, None
+
+
+def latest_entries(entries):
+    """Every entry whose key is `latest`, compared without regard to case, normalised."""
+    out = []
+    for e in entries:
+        key, _, value = e.partition("=")
+        if key.strip().lower() == "latest":
+            out.append(f"latest={value.strip()}")
+    return out
 
 
 def problems(texts):
@@ -150,16 +215,23 @@ def problems(texts):
                 found.append(f"{where}: metadata-action step has an empty `with:`")
                 continue
             child_ind = indent(lines[body[0]])
+            shape = with_shape_problems(lines, w, w_end, child_ind)
+            if shape:
+                found.extend(f"{where}: {p}" for p in shape)
+                continue
             flavors = child_block(lines, w + 1, w_end, child_ind, "flavor")
             if len(flavors) != 1:
-                found.append(f"{where}: metadata-action step has {len(flavors)} `flavor:` keys under `with:`, expected 1 holding latest=false")
+                found.append(f"{where}: metadata-action step has {len(flavors)} `flavor:` keys under `with:`, expected exactly 1 (holding latest=false)")
                 continue
-            latest = [e for e in flavor_entries(lines, flavors[0], w_end)
-                      if e.split("=", 1)[0].strip() == "latest"]
+            entries, why = flavor_entries(lines, flavors[0], w_end)
+            if why:
+                found.append(f"{where}: {why}")
+                continue
+            latest = latest_entries(entries)
             if latest != ["latest=false"]:
                 found.append(f"{where}: metadata-action flavor sets latest as {latest or 'nothing'}, expected exactly ['latest=false']")
         if parsed != mentions:
-            found.append(f"{name}: {mentions} non-comment mentions of docker/metadata-action@ but {parsed} parsed step(s)")
+            found.append(f"{name}: {mentions} non-comment mentions of metadata-action but {parsed} parsed step(s)")
         if name == RELEASE_NAME:
             release_steps = parsed
     if release_steps < 1:
@@ -186,20 +258,33 @@ jobs:
 """
 
 FLAVOR = "          flavor: |\n            latest=false\n"
+IMAGES = "          images: ghcr.io/"
+USES = "uses: docker/metadata-action@"
+
+
+def flavor_block(*body):
+    return "          flavor: |\n" + "".join(f"            {b}\n" for b in body)
 
 
 class MetadataActionFlavor(unittest.TestCase):
     def setUp(self):
         self.texts = sources()
         self.release = self.texts[RELEASE_NAME]
-        self.assertGreaterEqual(self.release.count(FLAVOR), 1, "mutation anchor not in release.yml")
+        steps = sum(1 for ln in self.release.splitlines() if USES_RE.match(ln))
+        self.assertGreaterEqual(steps, 1, "no metadata-action step in release.yml")
+        self.assertEqual(self.release.count(FLAVOR), steps,
+                         "every release.yml metadata-action step must carry the mutation anchor")
+        self.assertEqual(self.release.count(IMAGES), steps,
+                         "every release.yml metadata-action step must carry the images anchor")
 
-    def check(self, label, texts, expect_fail=True):
+    def check(self, label, texts, expect=None):
         got = problems(texts)
-        if expect_fail:
-            self.assertTrue(got, f"mutation not caught: {label}")
-        else:
+        if expect is None:
             self.assertEqual(got, [], f"accepted variant refused: {label}")
+        else:
+            self.assertTrue(got, f"mutation not caught: {label}")
+            self.assertTrue(any(expect in p for p in got),
+                            f"mutation {label!r} caught for another reason: {got}")
 
     def with_release(self, new):
         t = dict(self.texts)
@@ -211,44 +296,95 @@ class MetadataActionFlavor(unittest.TestCase):
 
     def test_mutations_are_caught(self):
         r = self.release
+        no_flavor = r.replace(FLAVOR, "", 1)
         mutations = {
-            "flavor dropped from one step": r.replace(FLAVOR, "", 1),
-            "flavor dropped from every step": r.replace(FLAVOR, ""),
-            "latest=auto": r.replace(FLAVOR, "          flavor: |\n            latest=auto\n", 1),
-            "latest=true": r.replace(FLAVOR, "          flavor: |\n            latest=true\n", 1),
-            "inline latest=auto": r.replace(FLAVOR, "          flavor: latest=auto\n", 1),
-            "latest=false then latest=auto": r.replace(FLAVOR, FLAVOR + "            latest=auto\n", 1),
-            "latest=false,latest=auto inline": r.replace(FLAVOR, "          flavor: latest=false,latest=auto\n", 1),
-            "flavor commented out": r.replace(FLAVOR, "          # flavor: |\n          #   latest=false\n", 1),
-            "flavor with only a prefix": r.replace(FLAVOR, "          flavor: |\n            prefix=x-\n", 1),
-            "flavor key duplicated": r.replace(FLAVOR, FLAVOR + "          flavor: |\n            latest=auto\n", 1),
-            "empty flavor": r.replace(FLAVOR, "          flavor: \"\"\n", 1),
-            "quoted uses, no flavor": r.replace(FLAVOR, "", 1).replace(
-                "uses: docker/metadata-action@", 'uses: "docker/metadata-action@', 1).replace(
-                "# v6.2.0\n        with:", '" # v6.2.0\n        with:', 1),
-            "no metadata-action step left": r.replace("docker/metadata-action@", "docker/other-action@"),
+            "flavor dropped from one step": (no_flavor, "0 `flavor:` keys"),
+            "flavor dropped from every step": (r.replace(FLAVOR, ""), "0 `flavor:` keys"),
+            "latest=auto": (r.replace(FLAVOR, flavor_block("latest=auto"), 1), "['latest=auto']"),
+            "latest=true": (r.replace(FLAVOR, flavor_block("latest=true"), 1), "['latest=true']"),
+            "latest=FALSE (the action refuses the value)": (
+                r.replace(FLAVOR, flavor_block("latest=FALSE"), 1), "['latest=FALSE']"),
+            "inline latest=auto": (r.replace(FLAVOR, "          flavor: latest=auto\n", 1), "['latest=auto']"),
+            "latest=false then latest=auto": (
+                r.replace(FLAVOR, flavor_block("latest=false", "latest=auto"), 1),
+                "['latest=false', 'latest=auto']"),
+            "latest=false then LATEST=auto (key case)": (
+                r.replace(FLAVOR, flavor_block("latest=false", "LATEST=auto"), 1),
+                "['latest=false', 'latest=auto']"),
+            "latest=false,latest=auto inline": (
+                r.replace(FLAVOR, "          flavor: latest=false,latest=auto\n", 1),
+                "['latest=false', 'latest=auto']"),
+            "flavor commented out": (
+                r.replace(FLAVOR, "          # flavor: |\n          #   latest=false\n", 1), "0 `flavor:` keys"),
+            "latest=false commented out inside the block": (
+                r.replace(FLAVOR, flavor_block("# latest=false", "prefix=x-"), 1), "as nothing"),
+            "inline comment on a block line (the action reads `false # keep`)": (
+                r.replace(FLAVOR, flavor_block("latest=false # keep"), 1), "['latest=false # keep']"),
+            "flavor with only a prefix": (r.replace(FLAVOR, flavor_block("prefix=x-"), 1), "as nothing"),
+            "flavor key duplicated": (
+                r.replace(FLAVOR, FLAVOR + flavor_block("latest=auto"), 1), "2 `flavor:` keys"),
+            "empty flavor": (r.replace(FLAVOR, "          flavor: \"\"\n", 1), "as nothing"),
+            "inline flavor continued on a deeper line": (
+                r.replace(FLAVOR, "          flavor: latest=false,\n            latest=auto\n", 1),
+                "continues onto a deeper line"),
+            "quoted inline flavor continued on a deeper line": (
+                r.replace(FLAVOR, "          flavor: \"latest=false,\n            latest=auto\"\n", 1),
+                "not closed on its line"),
+            "open quote on images swallows the flavor key": (
+                r.replace(IMAGES, '          images: "ghcr.io/', 1).replace(
+                    "          flavor: |\n            latest=false\n",
+                    "          flavor: latest=false\"\n", 1),
+                "not closed on its line"),
+            "folded flavor": (
+                r.replace(FLAVOR, "          flavor: >\n            prefix=x-\n            latest=false\n", 1),
+                "folded (`>`) flavor"),
+            "expression line beside latest=false": (
+                r.replace(FLAVOR, flavor_block("latest=false", "${{ inputs.extra }}"), 1),
+                "`${{ }}` expression"),
+            "inline expression beside latest=false": (
+                r.replace(FLAVOR, "          flavor: latest=false,${{ inputs.extra }}\n", 1),
+                "`${{ }}` expression"),
+            "quoted uses, no flavor": (
+                no_flavor.replace(USES, 'uses: "docker/metadata-action@', 1).replace(
+                    "# v6.2.0\n        with:", '" # v6.2.0\n        with:', 1),
+                "0 `flavor:` keys"),
+            "mixed-case uses, no flavor": (
+                no_flavor.replace(USES, "uses: Docker/Metadata-Action@", 1), "0 `flavor:` keys"),
+            "another owner's metadata-action, no flavor": (
+                no_flavor.replace(USES, "uses: example/metadata-action@", 1), "0 `flavor:` keys"),
+            "old action name, no flavor": (
+                no_flavor.replace(USES, "uses: crazy-max/ghaction-docker-meta@", 1), "0 `flavor:` keys"),
+            "no metadata-action step left": (
+                r.replace("docker/metadata-action@", "docker/other-action@"), "no docker/metadata-action step"),
         }
-        for label, mutated in mutations.items():
+        for label, (mutated, expect) in mutations.items():
             with self.subTest(label=label):
                 self.assertNotEqual(mutated, r, f"mutation did not apply: {label}")
-                self.check(label, self.with_release(mutated))
+                self.check(label, self.with_release(mutated), expect)
 
     def test_new_step_without_flavor_is_caught(self):
         t = dict(self.texts)
         t[".github/workflows/new.yml"] = NEW_STEP_NO_FLAVOR
-        self.check("new workflow step without flavor", t)
+        self.check("new workflow step without flavor", t, "0 `flavor:` keys")
 
     def test_unparsed_mention_is_caught(self):
         t = dict(self.texts)
         t[".github/workflows/new.yml"] = NEW_STEP_NO_FLAVOR.replace(
             "        uses: docker/metadata-action@", "        uses: >-\n          docker/metadata-action@")
-        self.check("folded uses value the parser cannot read", t)
+        self.check("folded uses value the parser cannot read", t, "parsed step(s)")
 
     def test_accepted_variants(self):
         r = self.release
         variants = {
             "inline latest=false": r.replace(FLAVOR, "          flavor: latest=false\n"),
-            "latest=false with a prefix": r.replace(FLAVOR, "          flavor: |\n            latest=false\n            prefix=x-\n"),
+            "quoted inline latest=false": r.replace(FLAVOR, "          flavor: \"latest=false\"\n"),
+            "inline latest=false with a trailing comment": r.replace(
+                FLAVOR, "          flavor: latest=false # the raw rule owns :latest\n"),
+            "strip-chomped block": r.replace(FLAVOR, "          flavor: |-\n            latest=false\n"),
+            "spaces around =": r.replace(FLAVOR, flavor_block("latest = false")),
+            "upper-case key": r.replace(FLAVOR, flavor_block("LATEST=false")),
+            "latest=false with a prefix": r.replace(FLAVOR, flavor_block("latest=false", "prefix=x-")),
+            "comment line inside the block": r.replace(FLAVOR, flavor_block("# the raw rule owns :latest", "latest=false")),
             "comma list": r.replace(FLAVOR, "          flavor: prefix=x-,latest=false\n"),
             "new step with flavor": None,
         }
@@ -256,12 +392,20 @@ class MetadataActionFlavor(unittest.TestCase):
             with self.subTest(label=label):
                 if mutated is None:
                     t = dict(self.texts)
-                    t[".github/workflows/new.yml"] = NEW_STEP_NO_FLAVOR + "          flavor: |\n            latest=false\n"
+                    t[".github/workflows/new.yml"] = NEW_STEP_NO_FLAVOR + FLAVOR
                 else:
                     self.assertNotEqual(mutated, r)
                     t = self.with_release(mutated)
-                self.check(label, t, expect_fail=False)
+                self.check(label, t)
 
+
+EXPECTED_TESTS = sum(1 for n in vars(MetadataActionFlavor) if n.startswith("test_"))
 
 if __name__ == "__main__":
-    sys.exit(0 if unittest.main(exit=False, verbosity=1).result.wasSuccessful() else 1)
+    result = unittest.main(exit=False, verbosity=1).result
+    ran_all = (EXPECTED_TESTS > 0 and result.testsRun == EXPECTED_TESTS
+               and not result.skipped)
+    if not ran_all:
+        print(f"expected {EXPECTED_TESTS} tests run and none skipped; ran {result.testsRun},"
+              f" skipped {len(result.skipped)}", file=sys.stderr)
+    sys.exit(0 if ran_all and result.wasSuccessful() else 1)

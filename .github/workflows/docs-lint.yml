@@ -520,9 +520,9 @@ jobs:
         run: python3 -I tests/test_release_agent_only.py
 
       # docker/metadata-action latest flavor (#9074): every metadata-action step
-      # in every workflow sets `flavor: latest=false`, so the explicit raw rule
-      # stays the one source of :latest (v0.16.0 run 46326352497 failed on a
-      # duplicate). Mutation-tests itself. Stdlib only.
+      # in every workflow and composite action sets `flavor: latest=false`, so
+      # the explicit raw rule stays the one source of :latest (v0.16.0 run
+      # 46326352497 failed on a duplicate). Runs a mutation self-test. Stdlib only.
       - name: Metadata-action latest flavor lint
         run: python3 -I tests/test_metadata_action_flavor.py
 
