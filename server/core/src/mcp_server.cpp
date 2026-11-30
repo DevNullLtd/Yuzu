@@ -16626,10 +16626,12 @@ McpServer::HandlerFn McpServer::build_handler(
                     return;
                 }
 
-                // The same two refusals the REST twin makes before any row, so a value that can
-                // never be stored burns no `attempted` row: a principal type outside the closed
-                // set (a fixed text, never an echo of the value) and the store's one-to-1024-byte
-                // rule. "engine" is let through so the store gives its own refusal.
+                // The REST twin's two refusals before any row (its own wording), so a value that
+                // can never be stored burns no `attempted` row: a principal type outside the
+                // closed set (a fixed text, never an echo of the value) and the store's
+                // one-to-1024-byte rule. "engine" is let through so the store gives its own
+                // refusal. On this surface the length rule is defence in depth: the tool schema
+                // and the earlier field checks already bound every field, so no call reaches it.
                 if (principal_type != "user" && principal_type != "group" &&
                     principal_type != "engine") {
                     res.set_content(a4_error(kInvalidParams,
@@ -16681,6 +16683,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 const auto fresh = auth_fn(req, res);
                 if (!fresh || fresh->username != session->username ||
                     fresh->mcp_tier != session->mcp_tier ||
+                    // Defence in depth: once the two tiers are equal this repeats the first gate.
                     !tier_allows(fresh->mcp_tier, "ManagementGroup", "Write")) {
                     (void)mg_audit_bound("management_group.assign_role", "failure", group_id,
                                          mgmt_group_failure_detail("session_revoked", key));

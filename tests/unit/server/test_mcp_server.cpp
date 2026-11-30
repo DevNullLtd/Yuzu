@@ -35229,7 +35229,8 @@ TEST_CASE("MCP management-group write tools: the output schemas declare audit_pe
     std::size_t seen = 0;
     for (const auto& tool : body["result"]["tools"]) {
         const auto name = tool["name"].get<std::string>();
-        if (name != "create_management_group" && name != "add_management_group_member")
+        if (name != "create_management_group" && name != "add_management_group_member" &&
+            name != "assign_management_group_role")
             continue;
         ++seen;
         INFO("tool: " << name);
@@ -35243,7 +35244,7 @@ TEST_CASE("MCP management-group write tools: the output schemas declare audit_pe
         CHECK(desc.find("intent audit row") == std::string::npos);
         CHECK(desc.find("audit_persisted:false") != std::string::npos);
     }
-    CHECK(seen == 2);
+    CHECK(seen == 3);
 }
 
 TEST_CASE("MCP add_management_group_member: the session_revoked failure row names the principal "
@@ -60470,7 +60471,9 @@ TEST_CASE("MCP assign_management_group_role: a group deleted between the check a
     REQUIRE(body.contains("error"));
     CHECK(body["error"]["code"] == kInvalidParams);
     CHECK(body["error"]["message"] == "group not found");
-    CHECK(body["error"]["data"]["retry_after_ms"].is_null()); // no retry hint
+    REQUIRE(body["error"].contains("data"));
+    REQUIRE(body["error"]["data"].contains("retry_after_ms")); // present, and null: not retryable
+    CHECK(body["error"]["data"]["retry_after_ms"].is_null());
     CHECK(f.store.get_group_roles(f.gid).empty());
     CHECK(mg_role_rows(ts) == kMgRoleAttemptedThenFailure);
     CHECK(mg_role_row_field(ts, ts.audit_details, 1) == "group_not_found alice:Operator");

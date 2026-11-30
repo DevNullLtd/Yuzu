@@ -5295,6 +5295,10 @@ void RestApiV1::register_routes(
                                        const std::string& original_username,
                                        bool admitted_fleet_wide, const std::string& role_name) {
         if (!mgmt_store) { // callers refuse a null store first; the precondition is explicit
+            // Past the `attempted` row every path writes an outcome row, this one included.
+            (void)detail::emit_behavioral_audit(bound_audit, req, res, action, "failure",
+                                                "ManagementGroup", group_id,
+                                                mgmt_group_failure_detail("store_error", key));
             res.status = 503;
             res.set_content(detail::a4_error(res, "service unavailable"), "application/json");
             return false;
@@ -5657,6 +5661,13 @@ void RestApiV1::register_routes(
                   if (!authorized) {
                       res.status = 403;
                       res.set_content(detail::a4_error(res, "forbidden"), "application/json");
+                      return;
+                  }
+
+                  // A group id longer than any group's names no group: 404 with no row, as on the
+                  // member routes, so no row below carries an unbounded target.
+                  if (group_id.size() > kMgmtGroupIdMaxBytes) {
+                      mgmt_group_not_found(res);
                       return;
                   }
 

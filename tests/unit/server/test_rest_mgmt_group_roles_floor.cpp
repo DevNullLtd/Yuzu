@@ -92,6 +92,8 @@ struct GroupRolesHarness {
     /// or the permission gate denies (the post-attempted re-check of an audit-first write).
     bool other_principal_after_attempted = false;
     bool perm_revoked_after_attempted = false;
+    /// How many times the route asked the fleet-wide `ManagementGroup:Write` permission.
+    std::size_t write_probes = 0;
     /// Runs ONCE, at the first session resolution after an `attempted` row is stored (the
     /// re-check): the deterministic point for a change that lands between the route's checks and
     /// its write, e.g. deleting the group.
@@ -150,6 +152,8 @@ struct GroupRolesHarness {
         };
         auto perm_fn = [this](const httplib::Request&, httplib::Response& res,
                               const std::string& type, const std::string& op) -> bool {
+            if (type == "ManagementGroup" && op == "Write")
+                ++write_probes;
             if ((perm_override && !perm_override(type, op)) ||
                 (perm_revoked_after_attempted && attempted_stored())) {
                 res.status = 403;
@@ -1693,6 +1697,9 @@ TEST_CASE("POST and DELETE /management-groups/{id}/roles: a session or permissio
         CHECK(h.audits[1].result == "failure");
         CHECK(h.audits[1].target_id == gid);
         CHECK(h.audits[1].detail == "session_revoked someone:Viewer");
+        // The row names the session that STARTED the call, not the one the re-check resolved.
+        CHECK(h.audits[1].bound);
+        CHECK(h.audits[1].principal == "tester");
     }
 
     SECTION("assign role, the permission is gone") {
@@ -1717,6 +1724,8 @@ TEST_CASE("POST and DELETE /management-groups/{id}/roles: a session or permissio
         REQUIRE(h.audits.size() == 2);
         CHECK(h.audits[1].result == "failure");
         CHECK(h.audits[1].detail == "session_revoked held:Viewer");
+        CHECK(h.audits[1].bound);
+        CHECK(h.audits[1].principal == "tester");
     }
 
     SECTION("unassign role, the permission is gone") {
@@ -1793,6 +1802,14 @@ TEST_CASE("DELETE /management-groups/{id}/roles: a group id longer than any grou
     REQUIRE(long_id);
     CHECK(long_id->status == 404);
     CHECK(h.audits.empty());
+
+    // Exactly the bound is accepted: the cap is "over 256", not "256 or more".
+    auto at_bound = h.sink.dispatch("DELETE",
+                                    "/api/v1/management-groups/" + std::string(256, 'a') + "/roles",
+                                    body, "application/json");
+    REQUIRE(at_bound);
+    CHECK(at_bound->status == 200);
+    h.audits.clear();
 
     // The route has no group-exists answer on purpose: a row naming a group that is gone must
     // stay removable, so this is the same idempotent call as an absent grant.
@@ -1890,4 +1907,61 @@ TEST_CASE("POST and DELETE /management-groups/{id}/roles: every row of a call is
     REQUIRE(h.audits.size() == 1);
     CHECK(h.audits[0].result == "denied");
     CHECK_FALSE(h.audits[0].bound);
+}
+
+TEST_CASE("POST and DELETE /management-groups/{id}/roles: a caller admitted only as owner is "
+          "asked for the fleet-wide permission once, at the first gate, never again (#6969)",
+          "[pg][rest][mgmt_group][6969][audit-first]") {
+    GroupRolesHarness h;
+    const std::string gid = make_group(h, "mg-roles-owner-probe-count");
+    const std::string path = "/api/v1/management-groups/" + gid + "/roles";
+    yuzu::test::plant_group_role_row(h.mgmt_bundle.dsn(),
+                                     GroupRoleAssignment{gid, "user", "tester", "ITServiceOwner"});
+    h.perm_override = [](const std::string& securable, const std::string& op) {
+        return !(securable == "ManagementGroup" && op == "Write"); // no fleet-wide arm
+    };
+
+    h.write_probes = 0;
+    auto post = h.sink.Post(path, R"({"principal_id":"someone","role_name":"Viewer"})");
+    REQUIRE(post);
+    CHECK(post->status == 201);
+    CHECK(h.write_probes == 1); // the first gate only: the owner arm carried the re-check
+
+    h.write_probes = 0;
+    auto del = h.sink.dispatch("DELETE", path, R"({"principal_id":"someone","role_name":"Viewer"})",
+                               "application/json");
+    REQUIRE(del);
+    CHECK(del->status == 200);
+    CHECK(h.write_probes == 1);
+}
+
+TEST_CASE("POST /management-groups/{id}/roles: a group id longer than any group's is 404 with no "
+          "row, even when the body would be refused (#6969)",
+          "[pg][rest][mgmt_group][6969][audit-first]") {
+    GroupRolesHarness h;
+    const std::string path = "/api/v1/management-groups/" + std::string(257, 'a') + "/roles";
+    for (const char* body : {R"({"principal_id":"someone","role_name":"Viewer"})",
+                             R"({"principal_id":"some\u0000one","role_name":"Viewer"})",
+                             R"({"principal_id":"someone","role_name":"View\u0000er"})"}) {
+        INFO(body);
+        auto res = h.sink.Post(path, body);
+        REQUIRE(res);
+        CHECK(res->status == 404);
+        CHECK(h.audits.empty());
+    }
+}
+
+TEST_CASE("POST /management-groups/{id}/roles: a lost group_not_found failure row marks the "
+          "response Sec-Audit-Failed (#6969)",
+          "[pg][rest][mgmt_group][6969][audit-first]") {
+    GroupRolesHarness h;
+    const std::string gid = make_group(h, "mg-roles-vanished-lost-row");
+    h.after_attempted_hook = [&h, gid] { (void)h.mgmt_bundle->delete_group(gid); };
+    h.fail_audit.insert("management_group.assign_role|failure");
+    auto res = h.sink.Post("/api/v1/management-groups/" + gid + "/roles",
+                           R"({"principal_id":"someone","role_name":"Viewer"})");
+    REQUIRE(res);
+    CHECK(res->status == 404);
+    CHECK(res->has_header("Sec-Audit-Failed"));
+    REQUIRE(h.audits.size() == 1); // the attempted row only
 }
