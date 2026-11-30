@@ -1318,7 +1318,7 @@ after Trivy:
   `pkg:generic/erlang@<version>`, not an OS package of that name) at exactly the OTP version the
   image's Dockerfile pins (`grype did not catalogue erlang`, or `erlang <version> (expected ...)`
   for a version grype misread, or any other catalogued copy of `erlang` at a different version).
-  Both images were checked to show `erlang 28.5.0.8` on 2026-11-20.
+  On 2026-11-20 the only distinct `erlang` version catalogued in each image was `28.5.0.8`.
   The table is `GRYPE_REQUIRED_COMPONENTS` in the script; `tests/test_image_vuln_gate.py` fails when
   its versions differ from the OTP that `Dockerfile.gateway` and `Dockerfile.gateway.chisel` pin, so
   a builder bump updates the table in the same change (and runs the real gate, "grype" below).
@@ -2014,9 +2014,12 @@ except the agent bundle:
   the pinned grype does not recognise; a newer grype or a supported OS release is a commit, so re-tag.
 - **grype did not catalogue erlang** (`grype did not catalogue erlang`, or `erlang <version>
   (expected ...)`): grype no longer recognises the gateway's bundled OTP runtime, or reads another
-  version than the table pins (a grype bump, a builder change that moved or stripped `beam.smp`, or
-  a builder bump without the table). Find which change did it; a fix is a commit, so re-tag. Do not drop the requirement
+  version than the table pins (a grype bump, a builder change that moved or stripped `beam.smp`,
+  a builder bump without the table, or a second copy of the runtime at another version in the image). Find which change did it; a fix is a commit, so re-tag. Do not drop the requirement
   to pass: without it the runtime ships unscanned.
+- **grype is not the pinned version** (`<grype> is not grype <version> (exit N; <cause>)`): the
+  binary the gate runs is not the pinned grype, or could not run. `exit N` is the probe's status and
+  the cause is its first 300 bytes of stderr; fix the install or the pin, so re-tag.
 - **grype's record and gate scans disagree** (`grype's record and gate scans disagree`): the gate
   scan passed while the record lists a fixable CRITICAL no acceptance covers. Treat it as a
   finding: read the record (`grype-<image>.attempt-<N>.txt`), and fix or accept it.
@@ -4737,10 +4740,12 @@ Resolution order inside the script:
    `::warning` — no flag day. Runners without a `-<n>` suffix use the DSN
    as-is. **The DSN must not set `options=`, and `PGOPTIONS` must be unset
    in the job environment** (checked unconditionally, before path
-   selection) — either silently disables PgPool's `statement_timeout`/
-   `lock_timeout` safety-bound GUCs (`pg_pool.cpp`'s `conninfo_has_options_`
-   gate), caught by the `[pg][hardening]` test "PgPool injects
-   statement_timeout and lock_timeout GUCs". Put durability tuning in
+   selection): either could name `statement_timeout` or `lock_timeout` and so replace
+   PgPool's safety-bound value for that setting (the pool puts its own
+   timeouts before the operator's `options` text, so a timeout the options name
+   wins; `pg_pool.cpp`), so the rule is kept as a simple guard that the CI database runs under the pool's bounds. The `[pg][hardening]` test "PgPool injects
+   statement_timeout and lock_timeout GUCs" and `[options-merge]` cover the
+   injection. Put durability tuning in
    `postgresql.conf` via `ALTER SYSTEM` instead (#2167).
 2. **Docker** (self-hosted Linux) — idempotent persistent container
    (`docker start` || `docker run --restart unless-stopped`, image pinned

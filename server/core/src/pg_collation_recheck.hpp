@@ -37,7 +37,7 @@
 /// seconds in `pg_collation_check.hpp`, so about 20 seconds at the worst; a saturated pool fails
 /// the acquire sooner; the `BEGIN` and the `SET LOCAL` that sets the 5 second bound run first,
 /// under the pool's 30 second statement timeout, and normally return at once; a connection
-/// string with its own `options` gets no pool statement timeout at all), and up to about 40
+/// string whose `options` name their own `statement_timeout` replaces the pool's), and up to about 40
 /// seconds if the network drops packets (a new connection adds the pool's 10 second connect timeout, and a
 /// silent connection is given up on by `tcp_user_timeout_ms`, 10 seconds by default, which
 /// `statement_timeout` cannot enforce; `pg_pool.hpp`). It is NOT bounded against a backend that is
