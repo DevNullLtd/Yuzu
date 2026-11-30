@@ -16838,6 +16838,9 @@ TEST_CASE("File spark (real mechanism): a watch whose verification stays undecid
     REQUIRE(engine.register_mechanism(SparkType::File, std::move(mech)).has_value());
     {
         auto ctl = identity_controls(30ms);
+        // The parent watch is forced off (#7877 F2): its confirming check would take one of the
+        // results this hook hands out, and this case counts them for the PERIODIC check.
+        ctl.parent_sentinel_off = true;
         ctl.verify_hook = forced_verify_hook(hook_state);
         REQUIRE(set_file_test_controls_for_test(*raw, std::move(ctl)));
     }
@@ -16899,6 +16902,9 @@ TEST_CASE("File spark (real mechanism): a network path that stops answering is u
     REQUIRE(engine.register_mechanism(SparkType::File, std::move(mech)).has_value());
     {
         auto ctl = identity_controls(30ms);
+        // The parent watch is forced off (#7877 F2): its confirming check would take one of the
+        // results this hook hands out, and this case counts them for the PERIODIC check.
+        ctl.parent_sentinel_off = true;
         ctl.verify_hook = forced_verify_hook(hook_state);
         REQUIRE(set_file_test_controls_for_test(*raw, std::move(ctl)));
     }
@@ -17580,6 +17586,9 @@ TEST_CASE("File spark (real mechanism): an OK completion already queued on the s
         auto ctl = identity_controls(50ms);
         // Both hooks capture the shared state by value. verify_hook runs on a detached,
         // never-joined worker; pass_fail_hook runs on the owner thread and never throws.
+        // The parent watch is forced off (#7877 F2): its confirming check would take one of the
+        // results this hook hands out, and this case counts them for the PERIODIC check.
+        ctl.parent_sentinel_off = true;
         ctl.verify_hook = [st](std::wstring_view) -> unsigned long {
             if (!st->park_armed.exchange(false, std::memory_order_acq_rel))
                 return 0;
@@ -17751,6 +17760,9 @@ TEST_CASE("File spark (real mechanism): a throw on the OK completion of a lost p
         // All three hooks capture the shared state by value. verify_hook runs on a detached,
         // never-joined worker; pass_fail_hook and completion_hook run on the owner thread under
         // mu_ and touch no mechanism member (filesystem calls and atomics only).
+        // The parent watch is forced off (#7877 F2): its confirming check would take one of the
+        // results this hook hands out, and this case counts them for the PERIODIC check.
+        ctl.parent_sentinel_off = true;
         ctl.verify_hook = [st](std::wstring_view) -> unsigned long {
             if (!st->park_armed.exchange(false, std::memory_order_acq_rel))
                 return 0;
@@ -17899,6 +17911,9 @@ std::chrono::system_clock::time_point nth_event_at(Collector& got, const std::st
 FileMechanismTestControls damping_controls(std::shared_ptr<VerifyHookState> st) {
     auto ctl = identity_controls(50ms);
     ctl.backend_retry_base = 200ms;
+    // The parent watch is forced off (#7877 F2): its confirming check would take one of the
+    // results this hook hands out, and this case counts them for the PERIODIC check.
+    ctl.parent_sentinel_off = true;
     ctl.verify_hook = forced_verify_hook(std::move(st));
     return ctl;
 }
@@ -19415,6 +19430,181 @@ TEST_CASE("File spark (real mechanism): unrelated churn in the parent cannot kee
     // expire first, in which case an ordinary timeout pass harvests and the count stays 0.
     INFO("maintenance passes forced by a completion: " << rig.d().sentinel_maintenance_forced);
     CHECK(rig.d().pass_failed == 0);
+}
+
+TEST_CASE("File spark (real mechanism): a record naming a lost directory pulls its retry "
+          "forward (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    SECTION("the record arrives after the lost read has drained") {
+        auto ctl = f2_controls();
+        ctl.backend_retry_base = 60'000ms; // the ordinary retry is far beyond the bound
+        F2Rig rig("pull", std::move(ctl));
+        rig.settle();
+        const auto d0 = rig.d();
+        const auto fired0 = rig.fired();
+        const auto away = rig.tree.p / "away";
+        std::error_code ec;
+        std::filesystem::rename(rig.tree.watched, away, ec);
+        REQUIRE_FALSE(ec);
+        REQUIRE(eventually([&] { return rig.faulted() >= 1; }, kDeafBound));
+        // Fence: the cancelled read has drained and the 60 s retry is scheduled, so the record
+        // below cannot take the pending route (that is the other section).
+        REQUIRE(eventually(
+            [&] { return rig.d().probe_backend_failed >= d0.probe_backend_failed + 1; },
+            kDeafBound));
+        std::filesystem::rename(away, rig.tree.watched, ec);
+        REQUIRE_FALSE(ec);
+        // Mutation M10: no pull at a deferred retry -> nothing re-establishes inside the bound.
+        CHECK(eventually(
+            [&] {
+                return deaf_coverage(rig.engine, rig.sub) == SparkCoverage::Notification &&
+                       rig.fired() >= fired0 + 1;
+            },
+            kDeafBound));
+        CHECK(rig.d().sentinel_retry_pulled >= 1);
+        CHECK(rig.d().pass_failed == 0);
+    }
+    SECTION("the record arrives before the lost read has drained") {
+        auto hold = std::make_shared<std::atomic<bool>>(false);
+        auto swallowed = std::make_shared<std::atomic<int>>(0);
+        std::wstring watched_dir;
+        const auto controls = [&](bool release) {
+            auto ctl = f2_controls();
+            ctl.backend_retry_base = 60'000ms;
+            ctl.completion_suppress_hook = [hold, swallowed, watched_dir](std::wstring_view d, bool,
+                                                                         unsigned long) {
+                if (!hold->load(std::memory_order_acquire) || d != watched_dir)
+                    return false;
+                swallowed->fetch_add(1, std::memory_order_relaxed);
+                return true;
+            };
+            ctl.release_suppressed_completions = release;
+            return ctl;
+        };
+        F2Tree probe_tree("pull_pending_path"); // only to learn the spelling the rig will use
+        (void)probe_tree;
+        F2Rig rig("pull_pending", f2_controls());
+        watched_dir = rig.tree.watched.wstring();
+        REQUIRE(set_file_test_controls_for_test(*rig.raw, controls(false)));
+        rig.settle();
+        const auto d0 = rig.d();
+        const auto fired0 = rig.fired();
+        const auto away = rig.tree.p / "away";
+        hold->store(true, std::memory_order_release);
+        std::error_code ec;
+        std::filesystem::rename(rig.tree.watched, away, ec);
+        REQUIRE_FALSE(ec);
+        REQUIRE(eventually([&] { return rig.faulted() >= 1; }, kDeafBound));
+        // The cancelled read's completion is held back: the watch is lost and NOT yet deferred.
+        REQUIRE(eventually([&] { return swallowed->load() >= 1; }, kDeafBound));
+        REQUIRE(rig.d().probe_backend_failed == d0.probe_backend_failed);
+        const auto matched = rig.d().sentinel_records_matched;
+        std::filesystem::rename(away, rig.tree.watched, ec);
+        REQUIRE_FALSE(ec);
+        REQUIRE(eventually([&] { return rig.d().sentinel_records_matched > matched; }, kDeafBound));
+        REQUIRE(rig.d().sentinel_retry_pulled == d0.sentinel_retry_pulled); // nothing to pull yet
+        hold->store(false, std::memory_order_release);
+        REQUIRE(set_file_test_controls_for_test(*rig.raw, controls(true))); // hand it back
+        // Mutation M11: the pending pull ignored at the drain -> the retry stays at 60 s.
+        CHECK(eventually(
+            [&] {
+                return deaf_coverage(rig.engine, rig.sub) == SparkCoverage::Notification &&
+                       rig.fired() >= fired0 + 1;
+            },
+            kDeafBound));
+        CHECK(rig.d().sentinel_retry_pulled >= d0.sentinel_retry_pulled + 1);
+    }
+}
+
+TEST_CASE("File spark (real mechanism): pulled retries are bounded by the floor however many "
+          "records name the lost directory (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    auto fail_probes = std::make_shared<std::atomic<bool>>(false);
+    const auto controls = [&] {
+        auto ctl = f2_controls();
+        ctl.sentinel_floor = 500ms;
+        ctl.backend_retry_base = 60'000ms;
+        ctl.probe_hook = [fail_probes](std::wstring_view) {
+            if (fail_probes->load(std::memory_order_acquire))
+                throw std::runtime_error("f2: injected probe failure");
+        };
+        return ctl;
+    };
+    F2Rig rig("pull_bound", controls());
+    rig.settle();
+    const auto d0 = rig.d();
+    const auto away = rig.tree.p / "away";
+    std::error_code ec;
+    fail_probes->store(true, std::memory_order_release); // every re-establishment fails from here
+    std::filesystem::rename(rig.tree.watched, away, ec);
+    REQUIRE_FALSE(ec);
+    REQUIRE(eventually([&] { return rig.faulted() >= 1; }, kDeafBound));
+    REQUIRE(eventually(
+        [&] { return rig.d().probe_backend_failed >= d0.probe_backend_failed + 1; }, kDeafBound));
+
+    // A stream of records naming the lost directory: a decoy created and removed at its name,
+    // every 20 ms for a little over four floors. Each pulled retry fails (the hook), which
+    // re-defers the watch for 60 s, so every later record is another chance to pull.
+    const auto d1 = rig.d();
+    const auto t0 = std::chrono::steady_clock::now();
+    while (std::chrono::steady_clock::now() - t0 < 2200ms) {
+        std::filesystem::create_directory(rig.tree.watched, ec);
+        std::filesystem::remove(rig.tree.watched, ec);
+        std::this_thread::sleep_for(20ms);
+    }
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0);
+    const auto d = rig.d();
+    const auto pulls = d.sentinel_retry_pulled - d1.sentinel_retry_pulled;
+    const auto probes = d.probe_launched - d1.probe_launched;
+    INFO("pulls " << pulls << ", probes " << probes << " in " << elapsed.count() << " ms (floor 500)");
+    REQUIRE(d.sentinel_records_matched >= d1.sentinel_records_matched + 20); // records really named it
+    CHECK(pulls >= 2); // not vacuous: the pull does repeat
+    // Mutation M12: the pull not floor-bounded -> one retry per record, dozens.
+    const auto bound = static_cast<std::uint64_t>(elapsed.count() / 500 + 2);
+    CHECK(pulls <= bound);
+    CHECK(probes <= bound);
+    CHECK(d.pass_failed == 0);
+    fail_probes->store(false, std::memory_order_release);
+    std::filesystem::rename(away, rig.tree.watched, ec);
+}
+
+TEST_CASE("File spark (real mechanism): the confirming check after a re-establishment does not "
+          "end a flap run (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    auto ctl = f2_controls();
+    ctl.backend_retry_base = 60'000ms;
+    F2Rig rig("flap", std::move(ctl));
+    rig.settle();
+    const auto away = rig.tree.p / "away";
+    std::error_code ec;
+    // First loss: not a flap.
+    const auto d0 = rig.d();
+    std::filesystem::rename(rig.tree.watched, away, ec);
+    REQUIRE_FALSE(ec);
+    REQUIRE(eventually([&] { return rig.faulted() >= 1; }, kDeafBound));
+    REQUIRE(eventually(
+        [&] { return rig.d().probe_backend_failed >= d0.probe_backend_failed + 1; }, kDeafBound));
+    REQUIRE(rig.d().path_lost_flaps == 0);
+    // Back: the pulled retry re-establishes, and its confirming check comes back Same.
+    const auto same0 = rig.d().sentinel_verify_same;
+    std::filesystem::rename(away, rig.tree.watched, ec);
+    REQUIRE_FALSE(ec);
+    REQUIRE(eventually(
+        [&] {
+            return deaf_coverage(rig.engine, rig.sub) == SparkCoverage::Notification &&
+                   rig.d().sentinel_verify_same >= same0 + 1;
+        },
+        kDeafBound));
+    REQUIRE(rig.d().verify_same == 0); // no periodic check ran: only the confirming one
+    // Second loss, with nothing but that confirming Same since the re-establishment: a flap.
+    // Mutation M33: the confirming check's Same ends the run -> path_lost_flaps stays 0 and the
+    // retry damping is defeated at every re-establishment.
+    std::filesystem::rename(rig.tree.watched, away, ec);
+    REQUIRE_FALSE(ec);
+    REQUIRE(eventually([&] { return rig.faulted() >= 2; }, kDeafBound));
+    CHECK(rig.d().path_lost_flaps == 1);
+    std::filesystem::rename(away, rig.tree.watched, ec);
 }
 
 TEST_CASE("File spark (real mechanism): a failed ancestor re-arm plus a failing re-probe faults "

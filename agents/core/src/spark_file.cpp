@@ -889,6 +889,11 @@ struct DirWatch {
     std::uint64_t verify_slot_id{0};     ///< ... of this slot
     Clock::time_point debt_wait_since{}; ///< first pass the debt was due and not launched; {} = none
     bool debt_starved{false};            ///< that wait passed three floors (counted and warned once)
+    /// From a path loss until the next successful commit. While set, a record naming this
+    /// directory pulls its retry forward (bounded by the sentinel floor). Its own scalar: the
+    /// fault_reason pointer cannot serve, a failed re-establishment overwrites it.
+    bool loss_episode{false};
+    Clock::time_point committed_at{};    ///< the last successful commit (ends a flap run on age)
 };
 
 /// Everything one pass wants to do OUTSIDE mu_: launches, dispatch, and the
@@ -2176,7 +2181,12 @@ private:
         w.path_lost = true;
         w.path_lost_since = Clock::now();
         w.path_lost_stuck_warned = false;
-        const bool flap = w.after_loss_commit && !w.verified_since_commit;
+        // A flap run also ends on AGE (#7877 F2): the confirming check after an arm does not
+        // count as the decided check that ends a run, so with the periodic check off and no
+        // further record every later loss would otherwise be a flap for good.
+        const bool flap = fsn::is_flap(w.after_loss_commit, w.verified_since_commit, w.path_lost_since,
+                                       w.committed_at, kFileBackendRetryCap);
+        w.loss_episode = true;
         w.lost_flaps = flap ? std::min(w.lost_flaps + 1, kMaxLostFlaps) : 0;
         if (flap)
             path_lost_flaps_.fetch_add(1, std::memory_order_relaxed);
@@ -2676,6 +2686,18 @@ private:
                 if (DirWatch* w = sentinel_target_locked(s.id, map_key)) {
                     note_sentinel_debt_locked(*w, fsn::DebtCause::Event, now);
                     changed = true;
+                    // A record naming a LOST directory: something happened at its name, so the
+                    // re-establishment retry is pulled forward instead of waiting out its 30 s
+                    // (or damped) schedule. At most one pulled retry per floor per watch, and
+                    // each pull needs a new record, so it is not self-sustaining.
+                    if (w->loss_episode) {
+                        if (w->probe == ProbeState::Deferred) {
+                            if (fsn::pull_retry(w->debt, now, sentinel_floor(), w->next_retry_at))
+                                sentinel_retry_pulled_.fetch_add(1, std::memory_order_relaxed);
+                        } else if (w->path_lost) {
+                            w->debt.pull_pending = true; // the cancelled read has not drained yet
+                        }
+                    }
                 }
             });
         if (m.total != 0)
@@ -3192,6 +3214,9 @@ private:
             detach_sentinel_locked(w, fsn::MemberKind::Target); // no directory handle was installed
             return; // attach_*_locked already routed this through fail_backend_locked
         }
+        w.loss_episode = false; // the episode ends at a successful commit, in either mode
+        w.debt.pull_pending = false;
+        w.committed_at = Clock::now();
         w.backend_attempts = 0;
         w.admission_attempts = 0;
         w.grace_counted = false;
@@ -3520,6 +3545,13 @@ private:
             w.handle.reset();
             defer_backend_retry_locked(w, w.fault_reason, 0, /*log=*/false);
             w.grace_counted = true;
+            if (w.debt.pull_pending) {
+                // A record named this directory while its cancelled read was still draining:
+                // apply the pull now that the retry it moves exists (#7877 F2).
+                w.debt.pull_pending = false;
+                if (fsn::pull_retry(w.debt, Clock::now(), sentinel_floor(), w.next_retry_at))
+                    sentinel_retry_pulled_.fetch_add(1, std::memory_order_relaxed);
+            }
             try {
                 spdlog::info("spark_file: '{}' stale read drained after path loss ({}); "
                              "re-establishment retry scheduled (repeat losses without a "
