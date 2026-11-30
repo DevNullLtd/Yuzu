@@ -30,9 +30,10 @@
  * cannot see that). A sidecar is therefore deleted and re-created (see SIDECARS). A main file that
  * is not ours is reported as `main_not_ours` (a refusal too): echo refuses the open; KvStore moves
  * the file aside unread through kv_store_quarantine.hpp and creates a fresh one. Only POSITIVE
- * evidence marks a main file as not ours; a failed owner read (FAT/exFAT: no ACL), link-count query
- * or DACL apply yields a note and does not by itself fail the open. The tests are
- * yuzu::win::EchoDbOwnerProbe's, shared with app_usage.
+ * evidence marks a main file as not ours; an owner that was not read (the read failed, or the
+ * volume lacks FILE_PERSISTENT_ACLS: see VOLUMES) or a failed DACL apply yields a note, a
+ * failed link-count query yields none, and none of the three by itself fails the open. The
+ * tests are yuzu::win::EchoDbOwnerProbe's, shared with app_usage.
  *
  * SIDECARS. A sidecar is removed or replaced only beside a main file that is established as the
  * agent's own: created by this call, or one with no second hard link found whose owner read back as
@@ -60,11 +61,23 @@
  * link swapped into the entry between the last check and SQLite's own CreateFileW is followed.
  * Recorded limits: outside WAL mode SQLite re-creates -journal per write with the inherited ACL;
  * the pass works on the wide path while both callers hand SQLite path.string() (the ANSI code
- * page, pre-existing at echo_db.cpp and kv_store.cpp (#9027)); on a volume whose files
- * never report an accepted owner (an SMB share) a file a call of this pass creates is not judged by
- * that call but is judged foreign by the next one. Both callers run the pass again at the end of
- * open(), so both refuse such a database from the FIRST open. KvStore moves nothing there: it moves
- * a store only after a file it has just created beside it reads back as its own (kv_store.cpp).
+ * page, pre-existing at echo_db.cpp and kv_store.cpp (#9027)).
+ *
+ * VOLUMES. Measured on a Windows host, on FAT32 and on exFAT, as an administrator and as SYSTEM:
+ * the volume's flags lack FILE_PERSISTENT_ACLS, an owner read answers success with S-1-1-0 (also
+ * for a file created a moment before), and applying the DACL answers success. Not measured: what
+ * such a volume keeps of that DACL. Read from the code, and not yet run on such a volume: where
+ * the flag is absent the probe reads no owner (win_echo_db_owner_probe.hpp), so every existing
+ * file gets the "could not read the owner" note (error 50), no owner test applies, the link test
+ * still does, and the DACL is applied all the same; an existing main file is not established as
+ * the agent's own there (that test still reads the owner), so no sidecar beside it is removed or
+ * replaced.
+ * On a volume that has the flag, or whose flags cannot be queried, a file whose owner never reads
+ * as an accepted one is not judged by the call of this pass that creates it and is judged foreign
+ * by the next one. Both callers run the pass again at the end of open(), so both refuse such a
+ * database from the FIRST open (read from the code; no such volume was measured). KvStore moves
+ * nothing on either kind of volume: it moves a store only after a file it has just created beside
+ * it reads back as its own (kv_store.cpp).
  */
 
 #ifdef _WIN32
@@ -379,8 +392,9 @@ struct SecuredDbFiles {
                 open_err));
             continue;
         }
-        // Owner read failed (no ACL on this filesystem) or the owner is ours: re-secure in
-        // place. Best-effort -- availability of a diagnostics DB over confidentiality.
+        // No owner was read (a failed read, or a volume without FILE_PERSISTENT_ACLS) or the owner
+        // is ours: re-secure in place. Best-effort -- availability of a diagnostics DB over
+        // confidentiality.
         if (const DWORD rc = dacl.apply(h.get()); rc != ERROR_SUCCESS) {
             result.notes.push_back(std::format("could not apply the owner-only DACL to {} (error "
                                                "{}); it keeps its current ACL",

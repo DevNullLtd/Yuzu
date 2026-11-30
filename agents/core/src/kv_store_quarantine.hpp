@@ -24,8 +24,9 @@
 ///    undoes the move (the primitive's rule for a rename claim, FsOps::claim).
 ///  - Crash semantics: the main file moves by ONE rename, so a crash leaves it under exactly one
 ///    name, the live one or the aside one. A crash after it moved and before a sidecar did leaves
-///    that sidecar at its live name; `sidecar_left_by_a_move` finds it, in a directory that holds
-///    an aside store (`is_aside_main_name`), before the next open can remove it.
+///    that sidecar at its live name; `sidecar_left_by_a_move` finds a -wal or -journal that holds
+///    data, in a directory that holds an aside store (`is_aside_main_name`), before the next open
+///    can remove it. It does not look for a -shm or for an empty sidecar.
 
 #include <sqlite_quarantine.hpp>
 

@@ -328,10 +328,10 @@ yuzu::shared::sqlite_quarantine::FsOps kv_move_ops() {
 }
 
 // Whether a file created beside `db` now reads back as the agent's own. Only then is a store moved
-// aside. Where such a file reads as foreign too (a volume that cannot say who owns a file, such as
-// an SMB share), its owner cannot be read (that counts as not ours), or it cannot be created,
-// nothing says anything about kv_store.db, and a move at every start would age the original out of
-// the kept aside stores. The file is deleted when its handle closes.
+// aside. Where such a file does not read as the agent's own (measured on a Windows host on FAT32
+// and exFAT, where its owner reads S-1-1-0), its owner cannot be read (that counts as not ours), or
+// it cannot be created, nothing says anything about kv_store.db, and a move at every start would
+// age the original out of the kept aside stores. The file is deleted when its handle closes.
 bool new_file_reads_as_ours(const std::filesystem::path& db, yuzu::win::OwnerOnlyDbDacl& dacl) {
     LARGE_INTEGER ticks{};
     ::QueryPerformanceCounter(&ticks);
@@ -384,9 +384,10 @@ struct KvSecured {
 //    to what it finds there.
 //  - The main file moves by one rename, so a crash leaves it under exactly one name, the live one
 //    or the aside one. A crash after it moved and before a sidecar did leaves that sidecar at its
-//    live name beside no kv_store.db: the next open meets the first rule above and refuses, so
-//    nothing removes it. A crash after the move and before the create leaves no file, and the next
-//    open creates one.
+//    live name beside no kv_store.db. For a -wal or -journal that holds data the next open meets
+//    the first rule above and refuses, so nothing removes it; that rule does not look for a -shm
+//    or for an empty sidecar, and the next open goes on past one. A crash after the move and
+//    before the create leaves no file, and the next open creates one.
 //  - Only kv_store.db, its three sidecars, kv_store.db.planted-<digits>[-<digits>][sidecar] and the
 //    short-lived kv_store.db.owner-probe-<pid>-<ticks> are ever created, changed or removed.
 KvSecured secure_or_recover_kv_db_files(const std::filesystem::path& db,

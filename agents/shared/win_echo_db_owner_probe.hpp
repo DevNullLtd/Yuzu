@@ -109,6 +109,9 @@ public:
     // The positive owner test: true only when the owner of `file` could be read AND is an
     // accepted one. A failed read, or a descriptor with no owner, is false here and nullopt from
     // foreign_owner, so a caller that needs the file to be ours never infers it from that one.
+    // This test has no volume check, on purpose: on a volume without FILE_PERSISTENT_ACLS it reads
+    // the owner the volume answers (measured on FAT32 and exFAT: S-1-1-0) and is false, so no
+    // existing file there is established as the agent's own and KvStore moves nothing there.
     [[nodiscard]] bool owner_accepted(HANDLE file) const {
         PSID owner = nullptr;
         PSECURITY_DESCRIPTOR sd = nullptr;

@@ -154,8 +154,8 @@ public:
      * the first check: otherwise, and when a later check of the same open gets that answer, the
      * open fails with a refusal that names it. The open also fails when kv_store.db cannot be
      * opened to check it for any other reason (nothing beside it is changed), and when a sidecar
-     * that fails the owner or link test is beside a kv_store.db that is not established as the
-     * agent's own (the sidecar is left in place).
+     * that fails the owner or link test is beside an existing kv_store.db whose owner was not
+     * read and that has no second hard link found (the sidecar is left in place).
      *
      * Sidecars. Beside the agent's own kv_store.db a planted one is replaced. A sidecar the agent
      * cannot examine is replaced, like any other sidecar that is not the agent's own. An entry
@@ -163,8 +163,8 @@ public:
      * moved aside takes its sidecars with it, not judged first and never read: one that is not
      * empty and cannot be moved stops the whole move, and nothing is moved. A move can succeed and
      * the open still fail afterwards: for a foreign-owned or hard-linked kv_store.db, for example,
-     * beside an empty planted sidecar that cannot be removed. A -wal or -journal that a stopped
-     * move left beside no kv_store.db fails the open and is not removed.
+     * beside an empty planted sidecar that cannot be removed. A -wal or -journal with data that a
+     * stopped move left beside no kv_store.db fails the open and is not removed.
      *
      * A sharing violation, a busy database or any other failure never moves a file. Other
      * platforms are unchanged.
