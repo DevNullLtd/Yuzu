@@ -1635,7 +1635,7 @@ CaStore::publish_next_crl(const CrlBuilder& build, const std::string& issuer_fin
     const bool committed = pool_.with_txn_for(kWriteTimeout, [&](PGconn* conn) -> bool {
         txn_body_ran = true;
         // Transaction-scoped bounds: they hold even when the pool could not set its own at
-        // connect time (a DSN carrying `options=`, or PGOPTIONS). lock_timeout bounds OUR wait;
+        // connect time (an operator's `options=` or PGOPTIONS naming its own timeouts). lock_timeout bounds OUR wait;
         // idle_in_transaction_session_timeout bounds how long WE can hold the lock if this
         // process is frozen mid-transaction (SIGSTOP, a paused container), so a stalled holder
         // cannot block every other replica's publish indefinitely.

@@ -31,6 +31,13 @@
 //     between judging and opening: the path is opened component by component relative to its
 //     parent descriptor (O_NOFOLLOW|O_PATH|O_DIRECTORY), and the OPENED file's filesystem type is
 //     checked (network, FUSE and pseudo filesystems are refused whatever the path text said).
+//   /proc magic links -- the walk above resolves `/proc/<pid>/exe`, `cwd`, `root` and `fd/<n>` to
+//     their targets, so the resolved path no longer names /proc. A caller that refuses them judges
+//     the caller's own spelling first (`posix_spelling_matches`: absolute, `//` and `.` collapsed,
+//     `..` kept and folded), and, once the judge has passed the path, asks
+//     `crosses_procfs_magic_link` about a route that spells no /proc name (a symlink elsewhere). The
+//     second is one `openat2` call and needs Linux 5.6 and no seccomp refusal of it; without that
+//     only the spelling test holds.
 //
 // WHAT IT DOES NOT DECIDE (residuals, stated so no caller or document claims more):
 //   * Windows link traversal (follow-up: #8208). A junction or directory symlink to a share is FOLLOWED by a path-
@@ -60,6 +67,7 @@
 #include <cstdint>
 #include <deque>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -72,7 +80,16 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #if defined(__linux__)
+#include <sys/syscall.h>
 #include <sys/vfs.h>
+// openat2 (Linux 5.6) is syscall 437 on x86, arm, arm64 and riscv. An old linux-libc-dev only lacks
+// the SYS_ macro, not the kernel the agent runs on. Architectures with their own numbering (alpha,
+// mips, ia64) stay undefined: no probe there, never a wrong syscall. Same fallback as
+// filesystem_find_by_hash.hpp.
+#if !defined(SYS_openat2) && (defined(__x86_64__) || defined(__i386__) || defined(__aarch64__) ||  \
+                              defined(__arm__) || defined(__riscv))
+#define SYS_openat2 437
+#endif
 #elif defined(__APPLE__)
 #include <sys/mount.h>
 #include <sys/param.h>
@@ -314,6 +331,87 @@ template <class DriveTypeFn>
         return Refusal::unresolvable;
     const std::string norm = abs.lexically_normal().string();
     return posix_under_mount(norm, network_mounts) ? Refusal::network_or_device : Refusal::none;
+}
+
+/// The absolute spelling of a POSIX `path` for a NAME test, never a resolution: a relative path is
+/// joined to `cwd`, and `//` and `.` collapse. With `resolve_dotdot` false each `..` stays as written,
+/// so `/proc/77/cwd/..` still names `cwd`; with it true each `..` folds away textually, so
+/// `/tmp/../proc/77/cwd` names `/proc`. A name test judges both. Empty when `path` is relative and
+/// `cwd` is not absolute. A hand loop, not `lexically_normal`: that treats a leading `//` as a root
+/// name on some standard libraries, which the kernel does not. Pure.
+[[nodiscard]] inline std::string posix_spelling(std::string_view path, std::string_view cwd,
+                                                bool resolve_dotdot) {
+    std::string joined;
+    if (path.empty() || path.front() != '/') {
+        if (cwd.empty() || cwd.front() != '/')
+            return {};
+        joined.assign(cwd);
+        joined += '/';
+    }
+    joined += path;
+    std::vector<std::string_view> keep;
+    for (std::size_t start = 0; start <= joined.size();) {
+        const auto slash = joined.find('/', start);
+        const std::string_view seg = std::string_view{joined}.substr(
+            start, slash == std::string::npos ? std::string::npos : slash - start);
+        if (seg == ".." && resolve_dotdot) {
+            if (!keep.empty())
+                keep.pop_back();
+        } else if (!seg.empty() && seg != ".") {
+            keep.push_back(seg);
+        }
+        if (slash == std::string::npos)
+            break;
+        start = slash + 1;
+    }
+    std::string out;
+    for (const auto seg : keep) {
+        out += '/';
+        out += seg;
+    }
+    return out.empty() ? "/" : out;
+}
+
+/// `pred` over both spellings `posix_spelling` gives `path` (`..` kept, then folded): true when either
+/// satisfies it, false when neither does, and no value when no spelling can be made (`path` relative,
+/// `cwd` not absolute). A caller reads "no value" as refused, never as "no match". The one home of the
+/// kept-and-folded rule: a test of one spelling misses `/proc/77/cwd/..` or `/tmp/../proc/77/cwd`.
+/// `path` is non-empty (an empty one has no spelling to judge; the caller answers it). Pure.
+template <typename Pred>
+[[nodiscard]] std::optional<bool> posix_spelling_matches(std::string_view path, std::string_view cwd,
+                                                         Pred pred) {
+    const std::string kept = posix_spelling(path, cwd, /*resolve_dotdot=*/false);
+    if (kept.empty())
+        return std::nullopt;
+    return pred(kept) || pred(posix_spelling(path, cwd, /*resolve_dotdot=*/true));
+}
+
+/// Linux: true when resolving `path` crosses a procfs magic link (`/proc/<pid>/exe`, `cwd`, `root`,
+/// `fd/<n>`, `ns/*`), by its own spelling, through `..`, or through a symlink elsewhere whose target
+/// is one. Such a link answers as its target once resolved, so no test of the resolved path can see
+/// it. ONE `openat2(O_PATH, RESOLVE_NO_MAGICLINKS)` call: the kernel refuses a magic link anywhere
+/// in the walk with ELOOP, nothing is opened for use and the descriptor is closed at once. Only ELOOP
+/// answers true; a plain symlink loop also answers ELOOP and is refused (fail closed). ENOSYS (a
+/// kernel before 5.6), a seccomp refusal (EPERM) and every other errno answer false, so on such a
+/// host the caller's spelling test is the only guard. It touches `path` like the open that follows
+/// would: call it only where that open is already allowed. False off Linux.
+[[nodiscard]] inline bool crosses_procfs_magic_link(const std::string& path) noexcept {
+#if defined(__linux__) && defined(SYS_openat2)
+    struct OpenHow { // declared locally so an old linux-libc-dev still compiles
+        std::uint64_t flags;
+        std::uint64_t mode;
+        std::uint64_t resolve;
+    } how{};
+    constexpr std::uint64_t kResolveNoMagicLinks = 0x02;
+    how.flags = static_cast<std::uint64_t>(O_PATH | O_CLOEXEC);
+    how.resolve = kResolveNoMagicLinks;
+    const yuzu::shared::ScopedFile opened{
+        static_cast<int>(::syscall(SYS_openat2, AT_FDCWD, path.c_str(), &how, sizeof(how)))};
+    return !opened.valid() && errno == ELOOP;
+#else
+    (void)path;
+    return false;
+#endif
 }
 
 #ifndef _WIN32

@@ -38,7 +38,7 @@ assumes the agent process may be compromised and asks what it can do with the ac
 | Actor and move | What it can and cannot do |
 |---|---|
 | A compromised agent holding the endpoint | **The agent's verb table binds only an honest agent.** A compromised agent can send any request the operator's endpoint admits. The endpoint contract (section 4) filters requests, not response bodies: an admitted `/containers/{id}/json` returns the runtime's whole inspect document (`Config.Env`, `Cmd`, `Entrypoint`, `Healthcheck`, `Labels`, `LogConfig` options, `HostConfig.Binds`, `Mounts`, `ExecIDs`, network addresses), and the admitted list reply carries `Command`, `Labels` and `Mounts` for every container. Container environments commonly hold credentials. Under the packaged unit this is not new reach: `CAP_DAC_READ_SEARCH` already reads the same documents from the runtime's data root on disk. On a host that took the capability opt-out (`docs/user-manual/upgrading.md`), the endpoint is new credential access. It still cannot create, exec into, attach to or stop anything, because the endpoint admits only the four `GET` requests. **Owner re-acknowledged 2026-11-11** (security review finding 1, section 11; the owner chose "Accept, then push"): the earlier text said the endpoint exposed "names, images, states and the six posture fields"; that was false. |
-| A compromised agent trying to reach the real socket | The four default sockets are `root`-owned (docker's is `root:docker`). The agent account is not in the `docker` group and is not granted any capability that bypasses socket permissions. The packaged unit's only capability is `CAP_DAC_READ_SEARCH` (read and directory search, not write); `connect(2)` on a unix socket needs write permission on the socket. This is the expected behaviour under `unix(7)` and is confirmed on a real host before release (section 9). If an operator drop-in has added the agent to the `docker` group, or a default socket is other-writable, the agent reports it (`overprivileged`, section 4) rather than relying on the refusal. |
+| A compromised agent trying to reach the real socket | The four default sockets are `root`-owned (docker's is `root:docker`). The agent account is not in the `docker` group and is not granted `CAP_DAC_OVERRIDE`, the capability that overrides write permission. The packaged unit's capabilities are `CAP_DAC_READ_SEARCH` (read and directory search, not write) and `CAP_SYS_PTRACE`, with `ptrace`, `process_vm_writev` and `pidfd_getfd` blocked; `connect(2)` on a unix socket needs write permission on the socket. For `CAP_DAC_READ_SEARCH` this is the expected behaviour under `unix(7)` and is confirmed on a real host before release (section 9). What `CAP_SYS_PTRACE` changes for connecting was not measured; [ADR-3009](adr/3009-cap-sys-ptrace-on-the-packaged-linux-agent.md) measured `pidfd_getfd`, the call that copies another process's open descriptor, answering `EPERM` under the unit, and did not measure a re-open of a socket through `/proc/<pid>/fd`. If an operator drop-in has added the agent to the `docker` group, or a default socket is other-writable, the agent reports it (`overprivileged`, section 4) rather than relying on the refusal. |
 | A compromised agent changing its own configuration | The endpoint comes from `/etc/yuzu-agent/yuzu-agent.env` (`root:root 0600`) or a unit drop-in, both root-owned. The agent process cannot write either. |
 | An operator who points the endpoint at a default socket by mistake | Refused and reported as `endpoint_refused` (section 4). The refusal is a structural guard, not the enforcement. |
 | A hostile or broken peer on the endpoint (huge reply, trickling bytes, never answers) | Bounded by a 1 MiB body cap, connect and inactivity timeouts, and a 20 s overall action deadline (section 5). Repeated dispatch against such a peer cannot pin more than one worker: the action is single-flight (section 5). |
@@ -422,8 +422,8 @@ body, with no probe committed:
    `constrained` with `version:timeout` (plus `deadline_exhausted` when a further request was due; with a
    trickling `/version` the client's total timeout ends the one request and no further request is sent, so
    `deadline_exhausted` alone is not the expected token); the elapsed time is recorded.
-5. `connect(2)` to a default runtime socket as an account holding only `CAP_DAC_READ_SEARCH` fails with
-   `EACCES`. This note and the privilege-model row are amended with the measured fact; until then the
+5. `connect(2)` to a default runtime socket as an account holding what the packaged unit holds
+   (`CAP_DAC_READ_SEARCH` and `CAP_SYS_PTRACE`, with the system call block) fails with `EACCES`. This note and the privilege-model row are amended with the measured fact; until then the
    claim in section 1 is an expectation from `unix(7)`.
 6. `connect(2)` through `/proc/self/fd/<N>` of an `O_PATH` descriptor on a unix socket succeeds (section
    4). If it does not, the fallback and its residual are recorded here and in section 4.
@@ -464,8 +464,9 @@ body, with no probe committed:
 **Packaging impact.** Nothing in `yuzu-agent.service` changes, and no package script changes. The operator
 sets `YUZU_AGENT_CONTAINER_RUNTIME_ENDPOINT=/run/yuzu-agent/runtime.sock` in `/etc/yuzu-agent/yuzu-agent.env` (the
 unit's existing `EnvironmentFile=`) or in an `Environment=` drop-in, then restarts the agent. The unit
-keeps only `CAP_DAC_READ_SEARCH`; connecting needs the socket's write bit, which that capability does not
-grant (section 9, item 5). The agent runs under `ProtectSystem=strict`, so `/run` is read-only to it and
+keeps its two capabilities, `CAP_DAC_READ_SEARCH` and `CAP_SYS_PTRACE`, and the system call block; connecting needs
+the socket's write bit, which `CAP_DAC_READ_SEARCH` does not grant (section 9, item 5; the effect of
+`CAP_SYS_PTRACE` on connecting was not measured). The agent runs under `ProtectSystem=strict`, so `/run` is read-only to it and
 it cannot create the endpoint directory itself; connecting to a socket does not need a writable
 filesystem.
 
