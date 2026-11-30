@@ -759,6 +759,19 @@ TEST_CASE("file list, dpkg: a root whose ONLY stanza is in a state with files st
     }
 }
 
+TEST_CASE("file list, dpkg: a root whose ONLY stanza is config-files has no dpkg database (edited real status)",
+          "[pkgdb][file_list]") {
+    Root root;
+    root.put_text("var/lib/dpkg/status",
+                  stanza_of(status_with_libacl1("deinstall ok config-files"), "libacl1") + "\n");
+    put_format(root, "1\n");
+    root.put_text("var/lib/dpkg/info/libacl1:arm64.list", std::string{kAclList});
+    const auto got = pkgdb::read_package_files(root.str(), "libacl1", pkgdb::Limits{}, {});
+    REQUIRE(got.failure.empty());
+    CHECK_FALSE(got.database_found);
+    CHECK(got.instances.empty());
+}
+
 TEST_CASE("file list, dpkg: a name outside the policy grammar is found by exact comparison", "[pkgdb][file_list]") {
     Root root;
     root.put_text("var/lib/dpkg/status", make_stanza("my_tool", "amd64") + make_stanza("r", "all") +
