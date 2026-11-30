@@ -18,10 +18,10 @@ Running `dev` between releases? Some entries below describe changes on `dev` tha
 **Before the new agent first starts**, check each such host from an elevated PowerShell prompt (`C:\ProgramData\Yuzu` is the installer's data directory; like every command in this entry, these have not yet been verified on a Windows host):
 
 1. `sc.exe qc YuzuAgent`: `SERVICE_START_NAME` is the account the service runs as.
-2. `Get-Acl "C:\ProgramData\Yuzu\kv_store.db*" | Format-List Path, Owner`: every owner is SYSTEM, the Administrators group or that account.
-3. `fsutil hardlink list "<file>"`, for `kv_store.db` and each sidecar that exists: one name each.
+2. Run the file check ([Check the files before you change them](#check-the-files-before-you-change-them)) on all eight store files. Every owner it prints is SYSTEM, the Administrators group or that account.
+3. In the same output, every entry is a plain file, neither a directory nor a reparse point, with exactly one name.
 4. The data directory is on a local volume that records who owns each file, not on a network share.
-5. When a check fails: if the host is under a firewall quarantine, release it first (see **Quarantined Windows hosts** below). Then fix what failed. For an owner you can account for, use the commands under **Before any change of the agent's account**; for a second link, remove the other name if you know what made it.
+5. When a check fails: if the host is under a firewall quarantine, release it first (see **Quarantined Windows hosts** below). Then fix what failed. For an owner you can account for, use the check and commands under **Before any change of the agent's account**; for a second link, remove the other name if you know what made it.
 
 **After the new agent first starts on a host,** search the agent log for `moved aside unread` and `Failed to open KV store` and look for `kv_store.db.planted-*` in the data directory (an aside file stays after the log has rotated). The agent log is the record. The agent also reports two heartbeat tags: `yuzu.kv_store_reset=1` (this start moved a store aside and opened an empty one; sent only when that same open succeeded) and `yuzu.kv_store_unavailable=1` (KV storage failed to open at this start, on any OS and for any cause). No REST, MCP, dashboard or metric surface returns either tag yet (#9026), and the server holds them only in memory with the latest heartbeat, so you cannot sweep a fleet with them today. A missing reset tag does not show that a store is healthy.
 
@@ -62,7 +62,7 @@ Running `dev` between releases? Some entries below describe changes on `dev` tha
 
 **Quarantine replies on Windows.** A first `quarantine` apply that fails before the plugin's Windows leg has written anything (to its stored restore data or to the firewall) now answers `refused|<reason>`, where it answered `rolled_back|apply_failed:<reason>`. Nothing is rolled back: the host keeps its current firewall state, and the record just written is dropped, so no time limit and no self-check run for that request. A host that still carries an earlier quarantine whose record was lost therefore stays contained; a `release` writes the OS default actions, and the rules the quarantine had disabled stay disabled. If the record cannot be dropped (`note|state_not_erased=1`), it stays `applying` and keeps the request's time limit. The server reads the old and the new answer alike, as not confirmed.
 
-**WARNING: taking ownership in your own name.** Taking ownership of `kv_store.db` as a named administrator (plain `takeown /f <file>`, or a recursive takeover of the data directory with `takeown /r` or Explorer's "Replace owner on subcontainers and objects") makes the next start move the store aside, because an administrator's own account is not an accepted owner. Taking over the directory alone does not change the file's owner. Use `takeown /f <file> /a` or `icacls <file> /setowner *S-1-5-32-544`, which set the owner to the Administrators group.
+**WARNING: taking ownership in your own name.** Taking ownership of `kv_store.db` as a named administrator (plain `takeown /f <file>`, or a recursive takeover of the data directory with `takeown /r` or Explorer's "Replace owner on subcontainers and objects") makes the next start move the store aside, because an administrator's own account is not an accepted owner. Taking over the directory alone does not change the file's owner. To change the owner, first run the file check ([Check the files before you change them](#check-the-files-before-you-change-them)), go on only as its stop rule allows, and use `takeown /f <file> /a` or `icacls <file> /setowner *S-1-5-32-544 /L`, which set the owner to the Administrators group.
 
 **WARNING: locking the file does not keep the agent off it.** If you set permissions on `kv_store.db` so that the agent account has no access, an agent that may delete in the data directory moves the file aside and uses an empty store.
 
@@ -71,38 +71,72 @@ Running `dev` between releases? Some entries below describe changes on `dev` tha
 - if the service account owns `kv_store.db`, the run treats it as not its own: it moves it aside (it cannot while the service holds it open) and creates a fresh store whose permissions have no entry for the service account;
 - if the owner is SYSTEM or the Administrators group (for example after the account-change commands), nothing is moved, but the run replaces the permissions with SYSTEM, Administrators and its own account, which removes the service account's entry. With the service stopped it also discards a `-wal` that the service account owns, which after an unclean stop can hold changes not yet written into the database. `echo.db` gets the same treatment when the run loads the Echo plugin.
 
-After such a move or rewrite, the service is denied its store: it runs without KV storage at every start, or, if its account may delete in the data directory, it moves the store aside and starts empty. To recover, when you know that such a run caused it: stop the service; in an elevated PowerShell prompt, read the owners (`Get-Acl "<data dir>\kv_store.db*", "<data dir>\echo.db*" | Format-List Path, Owner`) and stop if one is not SYSTEM, the Administrators group, the account you ran as or the service account; then run
+After such a move or rewrite, the service is denied its store: it runs without KV storage at every start, or, if its account may delete in the data directory, it moves the store aside and starts empty. To recover, when you know that such a run caused it: stop the service; in an elevated PowerShell prompt, run the file check ([Check the files before you change them](#check-the-files-before-you-change-them)) and go on only as its stop rule allows (here the accounts the agent ran as are the service account and the one you ran as); then run
 
 ```cmd
-icacls "C:\ProgramData\Yuzu\kv_store.db" /setowner *S-1-5-32-544
-icacls "C:\ProgramData\Yuzu\kv_store.db" /grant "<service account>:F"
+icacls "C:\ProgramData\Yuzu\kv_store.db" /setowner *S-1-5-32-544 /L
+icacls "C:\ProgramData\Yuzu\kv_store.db" /grant "<service account>:F" /L
 ```
 
 and the same two commands for each of `kv_store.db-wal`, `kv_store.db-shm`, `kv_store.db-journal`, `echo.db`, `echo.db-wal`, `echo.db-shm` and `echo.db-journal` that exists, and start the service. If the run moved the old store aside, this opens the fresh, empty one; the old one is the aside store that the run's log names (see **Restoring an aside store**).
 
-**Before any change of the agent's account, switching back to an earlier account included.** With the agent stopped, in an elevated PowerShell prompt, read the owners of `kv_store.db` and its sidecars (`Get-Acl "<data dir>\kv_store.db*" | Format-List Path, Owner`) and go on only if each is SYSTEM, the Administrators group or an account you know the agent ran as. Then, for each of the four files that exists (`kv_store.db`, `-wal`, `-shm`, `-journal`), run `icacls "<file>" /setowner *S-1-5-32-544` and `icacls "<file>" /grant "<account the agent will run as>:F"`. The new account then uses the files in place and nothing is moved. After an unclean stop the `-wal` belongs to the account that was running. If that account is neither SYSTEM nor an administrator and you do not re-own the file first, the next account's start discards it as planted, with every change not yet written into `kv_store.db`; the size warning above is the record. `echo.db` and its sidecars need the same two commands (see [Service Account](server-admin.md#service-account)).
+**Before any change of the agent's account, switching back to an earlier account included.** With the agent stopped, in an elevated PowerShell prompt, run the file check ([Check the files before you change them](#check-the-files-before-you-change-them)) on all eight files before any command, and go on only as its stop rule allows. Then, for each of the eight files that exists (`kv_store.db`, `echo.db` and the `-wal`, `-shm` and `-journal` file of each), run `icacls "<file>" /setowner *S-1-5-32-544 /L` and `icacls "<file>" /grant "<account the agent will run as>:F" /L`. The new account then uses the files in place and nothing is moved. Both commands are needed on every one of those files that exists, sidecars included, whatever account the agent ran as. Otherwise the next account's start can discard a sidecar, with every change not yet written into the database (after an unclean stop a `-wal` can hold such changes), or the open can fail. Where the agent could look at a sidecar that it discarded and the file held data, the size warning above is the record; a sidecar it could not examine gets no size warning. See also [Service Account](server-admin.md#service-account).
 
 **Restoring an aside store.** A restore makes the agent trust the file again, and it acts on whatever the file holds from the next start: stored Guardian rules are armed again, and their enforce rules write the registry and services as the agent account; a stored quarantine record is acted on (see **Quarantined Windows hosts**). Restore only a store you can account for. Stop the agent and use an elevated PowerShell prompt.
 
-1. Before changing anything, read the owner of every file of the aside set, the main file and each sidecar: `Get-Acl "<aside file>" | Format-List Path, Owner`.
+1. Before changing anything, run the file check ([Check the files before you change them](#check-the-files-before-you-change-them)) with every file of the aside set in `$names`: the main file and each sidecar.
 2. Stop here, and do not restore, if any of these holds. Step 4 overwrites the owner, which is the evidence.
+   - An entry is a directory or a reparse point, or its names cannot be listed.
    - An owner is not SYSTEM, the Administrators group or an account you know the agent ran as. A local user's `S-1-5-21-...` SID that the agent never ran as is the planted case.
    - An owner cannot be read.
    - You do not know why the store was moved. The log line gives the reason; for access denied it names no owner, so the cause must be one you know of (an account change, a run under another account, your own permission change or `takeown`).
-3. Remove what made the agent move it, or the next start moves it again. For a hard link, `fsutil hardlink list "<aside file>"` shows the other names: remove them only if you know what made them, otherwise stop. For a deny entry an administrator added: `icacls "<file>" /remove:d "<account>"`.
-4. For each file of the set: `icacls "<file>" /setowner *S-1-5-32-544` (never plain `takeown`) and `icacls "<file>" /grant "<agent account>:F"`.
+3. Remove what made the agent move it, or the next start moves it again. For a hard link, the check (or `fsutil hardlink list "<aside file>"`) shows the other names: remove them only if you know what made them, otherwise stop. Then run the check again, and go on only when every entry passes the stop rule. For a deny entry an administrator added: `icacls "<file>" /remove:d "<account>" /L`.
+4. For each file of the set: `icacls "<file>" /setowner *S-1-5-32-544 /L` (never plain `takeown`) and `icacls "<file>" /grant "<agent account>:F" /L`.
 5. Move each live file that exists (`kv_store.db`, `-wal`, `-shm`, `-journal`) out of the data directory. Rename the aside main file to `kv_store.db` and each aside sidecar to match (`kv_store.db.planted-<epoch>-wal` becomes `kv_store.db-wal`). Start the agent.
 
 **A store that could not be moved.** The log gives the refusal (it names the file, the reason and a remedy), then `Failed to open KV store` and `Plugin KV storage will be unavailable`. Fix the cause and restart:
 
 - another process holds the file open: close it;
-- the agent account has no access: grant it full control on each of the four files (`icacls "<file>" /grant "<agent account>:F"`). A store with an accepted owner is then secured and used in place, with its data; a foreign-owned or hard-linked one is moved aside. Granting *Delete subfolders and files* on the data directory instead also moves aside a store that the file grant would have kept, and starts empty;
-- a foreign owner or a hard link, and no right to move: to keep the store, only if you can account for it (steps 1 to 3 above), run step 4; to start empty, grant *Delete subfolders and files* on the data directory;
+- the agent account has no access: run the file check ([Check the files before you change them](#check-the-files-before-you-change-them)) and, only as its stop rule allows, grant the account full control on each of the four files (`icacls "<file>" /grant "<agent account>:F" /L`). A store whose owner the agent accepts is then secured and used in place, with its data; one whose owner it does not accept (a former agent account's, for example) is moved aside. Granting *Delete subfolders and files* on the data directory instead also moves aside a store that the file grant would have kept, and starts empty;
+- a foreign owner or a hard link, and no right to move: to keep the store, only if you can account for it, follow steps 1 to 4 under **Restoring an aside store** on the live files (the file check comes first, and a second link is removed in step 3, before any `icacls`); to start empty, grant *Delete subfolders and files* on the data directory;
 - the refusal says that a file created beside the store does not read as the agent's own, or could not be created: check that the agent can create files in the data directory, and that the directory is on a local volume that records who owns each file.
+
+Adopting a store in place by either route above (the grant for an account with no access, or steps 1 to 4) re-arms what it holds as a restore does (see **Restoring an aside store** and **A restored quarantine record is acted on at start**), so do not adopt one whose host may have been released or quarantined again by hand since.
 
 **Other cases that end without KV storage.** A data directory reached through a junction or a folder mount point, or one that does not resolve to a plain drive-letter path (a UNC path, or one spelled with the `\\?\` prefix), cannot have an access-denied store moved. A directory, or a link owned by another account, at the `kv_store.db` name leaves the agent without KV storage. A corrupt or busy store fails the open as before, and is never moved for that. A move can also succeed and the open still fail afterwards; the log says why and names the aside file. Unless a move had succeeded or its undo could not finish (the warnings say where each file is), `kv_store.db` stays at its name, unmoved and undeleted.
 
 **`echo.db`.** The move-aside above is for `kv_store.db` only. Opening `echo.db` does not move a file that is foreign-owned, hard-linked or closed to the agent: it refuses a foreign-owned or hard-linked one, and the open fails for one the account cannot open. The corrupt-database quarantine and the pre-rename `tar.db` adoption step, which can set an `echo.db` aside, are separate.
+
+### Check the files before you change them
+
+The procedures in this entry, and step 4 under [Service Account](server-admin.md#service-account), change the owner or the permissions of store files. Check the files first, every time. Paste the whole block into an elevated PowerShell prompt; it only reads (not yet verified on a Windows host). As written it looks for the eight live files in the installer's data directory. Change `$d` for another data directory, and for an aside set put that set's file names in `$names`.
+
+```powershell
+& {
+    $ErrorActionPreference = 'Stop'
+    $d = 'C:\ProgramData\Yuzu'
+    $names = 'kv_store.db', 'kv_store.db-wal', 'kv_store.db-shm', 'kv_store.db-journal',
+             'echo.db', 'echo.db-wal', 'echo.db-shm', 'echo.db-journal'
+    # Names are matched in the directory listing, hidden files included, so a file whose own
+    # permissions refuse a read is still printed.
+    foreach ($i in Get-ChildItem -LiteralPath $d -Force | Where-Object { $names -contains $_.Name }) {
+        $p = $i.FullName
+        $owner = $null
+        try { $owner = (Get-Acl -LiteralPath $p).Owner } catch { }
+        if (-not $owner) { $owner = 'CANNOT BE READ' }
+        $p
+        '  owner: {0}' -f $owner
+        '  directory: {0}   reparse point: {1}' -f (($i.Attributes -band 16) -ne 0), (($i.Attributes -band 1024) -ne 0)
+        if (($i.Attributes -band 1040) -eq 0) {
+            $links = @(fsutil hardlink list $p)
+            if ($LASTEXITCODE -ne 0) { '  names: CANNOT BE LISTED' }
+            else { $links | ForEach-Object { '  name: {0}' -f $_ } }
+        }
+    }
+}
+```
+
+**The stop rule.** Run no `icacls` on any of the files unless every entry the check prints is a plain file (neither a directory nor a reparse point) with exactly one name, and an owner that is SYSTEM, the Administrators group or an account you know the agent ran as. An owner that cannot be read also stops, and so do names that cannot be listed. The check prints nothing for a name it did not find, so run no `icacls` on a file that it did not print.
 
 ## New: two alerts for the Spark File and Registry mechanisms on Windows (#2084)
 

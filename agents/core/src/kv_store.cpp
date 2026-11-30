@@ -298,8 +298,8 @@ std::error_code rename_no_replace(const std::filesystem::path& from,
 // What the quarantine primitive is handed on Windows: the main file and a non-empty sidecar move by
 // the no-replace rename above, and an empty sidecar or an old aside file is removed by
 // delete_planted_file, whose last resort DeleteFileW removes a file the account has no entry on
-// when the directory grants the delete. copy always fails: a sidecar that cannot be renamed is
-// never read, and with claim set the primitive then undoes the whole move. link stays unset.
+// when the directory grants the delete. With claim set the primitive never copies: a sidecar that
+// cannot be renamed is never read, and the whole move is undone. link and copy stay unset.
 yuzu::shared::sqlite_quarantine::FsOps kv_move_ops() {
     yuzu::shared::sqlite_quarantine::FsOps ops;
     const auto rename = [](const std::filesystem::path& from, const std::filesystem::path& to,
@@ -308,9 +308,6 @@ yuzu::shared::sqlite_quarantine::FsOps kv_move_ops() {
     };
     ops.claim = rename;
     ops.move = rename;
-    ops.copy = [](const std::filesystem::path&, const std::filesystem::path&, std::error_code& ec) {
-        ec = std::make_error_code(std::errc::operation_not_permitted);
-    };
     ops.remove = [](const std::filesystem::path& name, std::error_code& ec) {
         const DWORD rc = yuzu::win::delete_planted_file(name);
         // std::filesystem::remove treats an absent file as no error; so does this.
@@ -323,9 +320,9 @@ yuzu::shared::sqlite_quarantine::FsOps kv_move_ops() {
 
 // Whether a file created beside `db` now reads back as the agent's own. Only then is a store moved
 // aside. Where such a file reads as foreign too (a volume that cannot say who owns a file, such as
-// an SMB share), or cannot be created, nothing says anything about kv_store.db, and a move at every
-// start would age the original out of the kept aside stores. The file is deleted when its handle
-// closes.
+// an SMB share), its owner cannot be read (that counts as not ours), or it cannot be created,
+// nothing says anything about kv_store.db, and a move at every start would age the original out of
+// the kept aside stores. The file is deleted when its handle closes.
 bool new_file_reads_as_ours(const std::filesystem::path& db, yuzu::win::OwnerOnlyDbDacl& dacl) {
     LARGE_INTEGER ticks{};
     ::QueryPerformanceCounter(&ticks);
@@ -335,7 +332,7 @@ bool new_file_reads_as_ours(const std::filesystem::path& db, yuzu::win::OwnerOnl
         scratch.c_str(), READ_CONTROL | DELETE,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, dacl.sa(), CREATE_NEW,
         FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr)};
-    return file.get() != INVALID_HANDLE_VALUE && !dacl.owner_probe().foreign_owner(file.get());
+    return file.get() != INVALID_HANDLE_VALUE && dacl.owner_probe().owner_accepted(file.get());
 }
 
 struct KvSecured {

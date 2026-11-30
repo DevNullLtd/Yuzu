@@ -1,0 +1,1 @@
+- **Breaking — Windows firewall: a first `quarantine` apply that stops before any write answers `refused`.** A first apply that fails before the plugin has written anything now drops its record and answers `refused|<reason>`, where it answered `rolled_back|apply_failed:<reason>`. The host keeps its current firewall state. See the upgrading guide.

@@ -1800,11 +1800,7 @@ TEST_CASE("KvStore quarantine: a sidecar that cannot be moved stops the whole mo
     put_file(db, "main");
     put_file(wal, "wal"); // moves first, so it has to come back
     put_file(journal, "journal");
-    CountingOps c;
-    // As KvStore's ops: a sidecar that cannot be renamed is never copied.
-    c.ops.copy = [](const fs::path&, const fs::path&, std::error_code& ec) {
-        ec = std::make_error_code(std::errc::operation_not_permitted);
-    };
+    CountingOps c; // `copy` stays the default: under a claim the primitive itself never copies
     const auto working_move = c.ops.move;
     const auto refuse = [](std::error_code& ec) {
         ec = std::make_error_code(std::errc::permission_denied);
@@ -2529,6 +2525,13 @@ TEST_CASE("KvStore (Windows): a sidecar entry that cannot be removed fails the o
 
 TEST_CASE("KvStore (Windows): a taken aside name is not replaced and the next one is used",
           "[kv_store][hardening]") {
+    // This case reads the wall clock, on purpose: KvStore::open takes no options by plan, and a
+    // test-only epoch parameter on a public API is not warranted. The collision retry itself is
+    // proven on every platform, with a fixed epoch, by the [quarantine] case "look-alike names are
+    // left alone and a taken name is never overwritten". This one adds only what that cannot: the
+    // production rename answering ERROR_ALREADY_EXISTS and being read as a taken name. It sleeps
+    // and polls nothing: it plants the two names that a move in this second or the next takes
+    // first. On a runner stalled past both it SKIPs, which Catch2 reports; never a false pass.
     KvAclDir d;
     if (!volume_has_hard_links(d.dir.path))
         SKIP("hard links unavailable on this volume");
@@ -2634,5 +2637,68 @@ TEST_CASE("KvStore (Windows): a foreign-owned sidecar is replaced, not adopted",
         assert_owner_only(wal);
     }
     CHECK(aside_main_names(d.dir.path).empty());
+}
+
+TEST_CASE("KvStore (Windows): only an owner that can be read and is accepted counts as ours",
+          "[kv_store][hardening]") {
+    KvAclDir d;
+    yuzu::win::OwnerOnlyDbDacl dacl;
+    REQUIRE(dacl.ok());
+    const yuzu::win::EchoDbOwnerProbe& probe = dacl.owner_probe();
+    const fs::path file = d.dir.path / "scratch.bin";
+    put_file(file, "x");
+    const auto open_with = [&](DWORD access) {
+        return yuzu::win::NoReparseHandle{::CreateFileW(
+            file.c_str(), access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr)};
+    };
+    {
+        const auto readable = open_with(READ_CONTROL);
+        REQUIRE(readable.get() != INVALID_HANDLE_VALUE);
+        CHECK(probe.owner_accepted(readable.get()));
+    }
+    {
+        // Without READ_CONTROL the owner read fails. foreign_owner then reports nothing, and that
+        // must not count as ours.
+        const auto blind = open_with(FILE_READ_ATTRIBUTES);
+        REQUIRE(blind.get() != INVALID_HANDLE_VALUE);
+        DWORD read_error = ERROR_SUCCESS;
+        CHECK_FALSE(probe.foreign_owner(blind.get(), &read_error).has_value());
+        CHECK(read_error != ERROR_SUCCESS);
+        CHECK_FALSE(probe.owner_accepted(blind.get()));
+    }
+    if (!set_foreign_owner(file, kOutsider))
+        SKIP("SeRestorePrivilege unavailable");
+    const auto outsiders = open_with(READ_CONTROL);
+    REQUIRE(outsiders.get() != INVALID_HANDLE_VALUE);
+    CHECK_FALSE(probe.owner_accepted(outsiders.get()));
+}
+
+TEST_CASE("KvStore (Windows): a discarded sidecar that held data is noted with its size",
+          "[kv_store][hardening]") {
+    KvAclDir d;
+    create_store(d.db);
+    const fs::path wal = d.file("-wal");
+    std::string bytes;
+    SECTION("with data") {
+        bytes = "sidecar-bytes";
+    }
+    SECTION("empty") {}
+    put_file(wal, bytes);
+    if (!set_foreign_owner(wal, kOutsider))
+        SKIP("SeRestorePrivilege unavailable");
+
+    yuzu::win::OwnerOnlyDbDacl dacl;
+    REQUIRE(dacl.ok());
+    const auto secured = yuzu::win::secure_db_files(d.db, dacl, "kv_store.db");
+    CHECK_FALSE(secured.refusal.has_value());
+    const auto noted = [&](std::string_view needle) {
+        return std::ranges::any_of(secured.notes,
+                                   [&](const std::string& n) { return contains(n, needle); });
+    };
+    CHECK(noted("replaced ")); // it was discarded, with data or without
+    CHECK(noted("was not empty") == !bytes.empty());
+    if (!bytes.empty())
+        CHECK(noted(std::format("was not empty ({} bytes)", bytes.size())));
 }
 #endif // _WIN32

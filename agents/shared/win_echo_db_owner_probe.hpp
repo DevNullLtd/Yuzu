@@ -94,6 +94,18 @@ public:
                            sid_text(owner));
     }
 
+    // The positive owner test: true only when the owner of `file` could be read AND is an
+    // accepted one. A failed read, or a descriptor with no owner, is false here and nullopt from
+    // foreign_owner, so a caller that needs the file to be ours never infers it from that one.
+    [[nodiscard]] bool owner_accepted(HANDLE file) const {
+        PSID owner = nullptr;
+        PSECURITY_DESCRIPTOR sd = nullptr;
+        const DWORD rc = ::GetSecurityInfo(file, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION,
+                                           &owner, nullptr, nullptr, nullptr, &sd);
+        const LocalPtr sd_guard{sd, ::LocalFree}; // `owner` points into it
+        return rc == ERROR_SUCCESS && owner_allowed(owner);
+    }
+
     // Why `file` (an open handle with FILE_READ_ATTRIBUTES) has other names, else nullopt. A
     // failed query is no evidence.
     [[nodiscard]] static std::optional<std::string> extra_links(HANDLE file) {

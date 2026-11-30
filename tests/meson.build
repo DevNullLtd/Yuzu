@@ -4915,6 +4915,18 @@ test('firewall Windows release-guard wiring lexical gate',
   timeout: 30,
 )
 
+# Firewall containment (Windows apply): static lexical gate pinning where WinLeg sets
+# StepResult::untouched: the wrapper line, and `wrote = true` ahead of each first write, the second
+# one outside the `if` that stores the disabled-rules list. The leg is `_WIN32` COM code, so no
+# macOS or Linux build observes an assignment deleted or moved. Carries its own in-memory mutation
+# self-test. No build required; well under a second.
+test('firewall Windows apply-untouched wiring lexical gate',
+  _python3_test,
+  args: [files('test_firewall_apply_untouched_wiring_lexical.py')],
+  suite: 'agent',
+  timeout: 30,
+)
+
 # Firewall state and rules reads: static lexical gate over the OS-specific wiring that only that OS
 # compiles. macOS: every pf read is run_bounded_subprocess(sudo_wrap(fq::pfctl_*_argv())) with stderr
 # unmerged and no /sbin/pfctl literal (a bare pfctl exits 1 for the least-privilege account).
@@ -4967,7 +4979,7 @@ test('agent command-dedup wiring lexical gate (#3668)',
 # in-memory mutation self-tests. No build required.
 test('agent kv_store heartbeat tags wiring lexical gate',
   _python3_test,
-  args: [files('test_kv_store_reset_wiring_lexical.py')],
+  args: [files('test_kv_store_heartbeat_tags_wiring_lexical.py')],
   suite: 'agent',
   timeout: 30,
 )

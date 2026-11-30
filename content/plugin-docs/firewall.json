@@ -1005,7 +1005,9 @@
     "capability_rows": [
       "server/core/src/capability_decls/plugin_action_catalogue_c.hpp"
     ],
-    "changelog": [],
+    "changelog": [
+      "changelog.d/2026-11-29-firewall-windows-first-apply-refused.changed.md"
+    ],
     "definitions": [
       "content/definitions/firewall.yaml"
     ],
@@ -1017,6 +1019,7 @@
     ],
     "privilege_row": true,
     "tests": [
+      "tests/test_firewall_apply_untouched_wiring_lexical.py",
       "tests/test_firewall_containment_ceremony.py",
       "tests/test_firewall_privilege_refusal_wiring_lexical.py",
       "tests/test_firewall_read_wiring_lexical.py",

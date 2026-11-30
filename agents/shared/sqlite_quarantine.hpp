@@ -188,9 +188,9 @@ struct FsOps {
     /// temporary, a failed flush keeps the complete copy and the note says so); default on Windows:
     /// `std::filesystem::copy_file` with `copy_options::none`, which fails rather than overwrite.
     /// When set it replaces the whole default. It is only called when no directory entry of any
-    /// kind, a dangling link included, exists at `to`. When it fails with anything but
-    /// `file_exists` and leaves a regular file at `to`, that partial file is removed, best effort,
-    /// and the note says whether it was.
+    /// kind, a dangling link included, exists at `to`, and never when `claim` is set. When it fails
+    /// with anything but `file_exists` and leaves a regular file at `to`, that partial file is
+    /// removed, best effort, and the note says whether it was.
     std::function<void(const std::filesystem::path& from, const std::filesystem::path& to,
                        std::error_code&)>
         copy;
@@ -203,9 +203,10 @@ struct FsOps {
     /// `file_identity` is nullopt and the regular-file check is the whole binding anyway. A POSIX
     /// caller that sets it gets an unbound move and must bind it itself.
     /// A rename can be undone, so `quarantine_corrupt_db` also gives such a caller its sidecars ALL
-    /// OR NOTHING: a sidecar that cannot be examined, or that is not empty and can be neither moved
-    /// nor copied, is never removed. The sidecars already moved and then the main file are moved
-    /// back (through `move` and `claim`) and `dest` is nullopt.
+    /// OR NOTHING: a sidecar that cannot be examined, or that is not empty and cannot be moved, is
+    /// neither copied nor removed (`copy` is never called when `claim` is set). The sidecars
+    /// already moved and then the main file are moved back (through `move` and `claim`) and `dest`
+    /// is nullopt.
     std::function<void(const std::filesystem::path& from, const std::filesystem::path& to,
                        std::error_code&)>
         claim;
@@ -576,11 +577,11 @@ claim_quarantine_name(const std::filesystem::path& file, std::int64_t epoch_seco
 /// partial file at that name removed where possible (it was free when checked, so it is not
 /// another recovery's evidence); the note says whether it was. If the removal of the original
 /// also fails a stale sidecar survives beside the fresh file: the Echo caller's post-reopen
-/// integrity check is the backstop. With `FsOps::claim` set a sidecar that could not be
-/// preserved is not removed: the whole move is undone (see that member). Empty means a regular
-/// file of size 0, examined without following a link: a link is never sized through. The moved
-/// files are then set owner-only, best effort (0600 on POSIX; a read-only-attribute toggle on
-/// Windows).
+/// integrity check is the backstop. With `FsOps::claim` set there is no copy: a sidecar that
+/// cannot be renamed is neither copied nor removed, and the whole move is undone (see that
+/// member). Empty means a regular file of size 0, examined without following a link: a link is
+/// never sized through. The moved files are then set owner-only, best effort (0600 on POSIX; a
+/// read-only-attribute toggle on Windows).
 /// Two recorded limits of the sidecar step. It is exists-then-rename on the derived name, so a
 /// writer of the directory who squats `<claimed>-wal` ahead of time makes the rename and the copy
 /// fail and the sidecar is removed under the rule above, its content not kept. And on Windows the
@@ -638,8 +639,8 @@ quarantine_corrupt_db(const std::filesystem::path& path, std::int64_t epoch_seco
     };
     secure(dest);
 
-    // (live name, aside name) of every sidecar that left its live name with its content, for the
-    // undo that a rename claim gets (FsOps::claim).
+    // (live name, aside name) of every sidecar renamed into the set, for the undo that a rename
+    // claim gets (FsOps::claim).
     std::vector<std::pair<fs::path, fs::path>> moved;
     bool undo = false;
 
@@ -700,6 +701,12 @@ quarantine_corrupt_db(const std::filesystem::path& path, std::int64_t epoch_seco
             moved.emplace_back(side, side_dest);
             continue;
         }
+        if (ops.claim) { // never copied, never removed: it stays where it is; the move is undone
+            result.notes.push_back(std::format("could not move {} to {} ({})", side.string(),
+                                               side_dest.string(), mec.message()));
+            undo = true;
+            break;
+        }
         // Rename failed: preserve by copy (fails rather than overwrite), then drop the original.
         // Never through a link: a link's target is not the evidence.
         // The copy runs only when no entry of any kind (a dangling link included) is at the
@@ -757,13 +764,6 @@ quarantine_corrupt_db(const std::filesystem::path& path, std::int64_t epoch_seco
                 fs::remove(side_dest, pec);
                 partial_note = detail::removal_note(pec, side_dest);
             }
-            if (ops.claim) { // never removed: it stays where it is, and the move is undone
-                result.notes.push_back(std::format("could not move {} to {} ({}){}", side.string(),
-                                                   side_dest.string(), mec.message(),
-                                                   partial_note));
-                undo = true;
-                break;
-            }
             result.notes.push_back(detail::failed_copy_note(side, side_dest, cec.message(),
                                                             partial_note, kept_as));
         } else {
@@ -786,8 +786,6 @@ quarantine_corrupt_db(const std::filesystem::path& path, std::int64_t epoch_seco
             result.notes.push_back(std::format("could not remove {} ({}); a stale sidecar may "
                                                "remain beside the fresh database",
                                                side.string(), rm.message()));
-        } else if (!cec) {
-            moved.emplace_back(side, side_dest);
         }
     }
     if (undo) {

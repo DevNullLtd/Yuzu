@@ -14,7 +14,7 @@ text cannot satisfy or break the check. Lexical only: code disabled by `#if 0` o
 `/* */` still matches. The self-test applies one in-memory mutation per tag and requires each to go
 red.
 
-Usage: python3 tests/test_kv_store_reset_wiring_lexical.py
+Usage: python3 tests/test_kv_store_heartbeat_tags_wiring_lexical.py
 """
 import re
 import sys
@@ -22,7 +22,7 @@ import unittest
 from pathlib import Path
 
 AGENT_CPP = Path(__file__).resolve().parent.parent / "agents" / "core" / "src" / "agent.cpp"
-TAG = "test_kv_store_reset_wiring_lexical"
+TAG = "test_kv_store_heartbeat_tags_wiring_lexical"
 # tag -> (the guard as source text, the guard as a pattern)
 TAGS = {
     "yuzu.kv_store_reset": ("if (kv_store_ && kv_store_->moved_aside_at_open())",

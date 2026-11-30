@@ -69,6 +69,7 @@ flowchart LR
   V -- "yes" --> REC["write record phase applying<br/>(refuse if it cannot be written)"]
   REC --> AP["apply OS leg<br/>Windows rule group, nft table, iptables generation, pf sub-anchor"]
   AP --> VF{"control channel reachable<br/>and probe target now timing out?"}
+  AP -- "Windows: failed before its first write" --> NW["drop the record: refused,<br/>firewall unchanged"]
   VF -- "no, first apply" --> RB["record phase releasing, then remove<br/>own rules, then the record: rolled_back"]
   VF -- "yes" --> ACT["record phase active<br/>status active or active_unproven"]
   ACT --> INIT["agent start: finish a release, or<br/>re-apply as a new generation"]
@@ -512,6 +513,7 @@ ruleset|1
 - Plugin: `agents/plugins/firewall/src/firewall_parsers.hpp` · `agents/plugins/firewall/src/firewall_plugin.cpp` · `agents/plugins/firewall/src/firewall_quarantine_parsers.hpp` · `agents/plugins/firewall/src/firewall_snapshot_reader.hpp`
 - Definitions: `content/definitions/firewall.yaml`
 - Capability rows: `server/core/src/capability_decls/plugin_action_catalogue_c.hpp`
-- Tests: `tests/test_firewall_containment_ceremony.py` · `tests/test_firewall_privilege_refusal_wiring_lexical.py` · `tests/test_firewall_read_wiring_lexical.py` · `tests/test_firewall_release_guard_wiring_lexical.py` · `tests/test_firewall_sample_shape.py` · `tests/unit/test_firewall_local_dispatcher.cpp` · `tests/unit/test_firewall_parsers.cpp` · `tests/unit/test_firewall_quarantine_live.cpp` · `tests/unit/test_firewall_quarantine_parsers.cpp` · `tests/unit/test_firewall_restore_compare.cpp`
+- Tests: `tests/test_firewall_apply_untouched_wiring_lexical.py` · `tests/test_firewall_containment_ceremony.py` · `tests/test_firewall_privilege_refusal_wiring_lexical.py` · `tests/test_firewall_read_wiring_lexical.py` · `tests/test_firewall_release_guard_wiring_lexical.py` · `tests/test_firewall_sample_shape.py` · `tests/unit/test_firewall_local_dispatcher.cpp` · `tests/unit/test_firewall_parsers.cpp` · `tests/unit/test_firewall_quarantine_live.cpp` · `tests/unit/test_firewall_quarantine_parsers.cpp` · `tests/unit/test_firewall_restore_compare.cpp`
 - Privilege row: `docs/agent-privilege-model.md`
+- Changelog: `changelog.d/2026-11-29-firewall-windows-first-apply-refused.changed.md`
 <!-- END GENERATED -->

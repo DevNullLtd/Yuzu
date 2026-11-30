@@ -7080,11 +7080,11 @@ To run the agent under a dedicated service account with minimal permissions rath
 1. Create a local user account (e.g., `YuzuSvc`) with no interactive logon rights.
 2. Grant the account read/write access to the Yuzu installation directory and data directory only.
 3. Assign the "Log on as a service" right via Local Security Policy (`secpol.msc`).
-4. Stop the service (`sc.exe stop YuzuAgent`) and give the account the agent's two protected databases. Once the agent has run, the directory grant in step 2 does not reach `kv_store.db`, `echo.db` or their `-wal`, `-shm` and `-journal` files: the agent gives those eight files their own protected permissions, which name SYSTEM, Administrators and the account it ran as. In an elevated PowerShell prompt, read their owners first (`Get-Acl "C:\ProgramData\Yuzu\kv_store.db*", "C:\ProgramData\Yuzu\echo.db*" | Format-List Path, Owner`) and go on only if each is SYSTEM, the Administrators group or an account you know the agent ran as. Then run both commands for each of the eight files that exists (not yet verified on a Windows host):
+4. Stop the service (`sc.exe stop YuzuAgent`) and give the account the agent's two protected databases. Once the agent has run, the directory grant in step 2 does not reach `kv_store.db`, `echo.db` or their `-wal`, `-shm` and `-journal` files: the agent gives those eight files their own protected permissions, which name SYSTEM, Administrators and the account it ran as. In an elevated PowerShell prompt, first run the block under [Check the files before you change them](upgrading.md#check-the-files-before-you-change-them) on all eight files. Run no `icacls` on any of them unless every entry it prints is a plain file with exactly one name and an owner that is SYSTEM, the Administrators group or an account you know the agent ran as; an owner that cannot be read also stops. Then run both commands for each of the eight files that exists, with this computer's name (`$env:COMPUTERNAME` prints it) in place of `<computer name>` (not yet verified on a Windows host):
 
    ```cmd
-   icacls "C:\ProgramData\Yuzu\kv_store.db" /setowner *S-1-5-32-544
-   icacls "C:\ProgramData\Yuzu\kv_store.db" /grant ".\YuzuSvc:F"
+   icacls "C:\ProgramData\Yuzu\kv_store.db" /setowner *S-1-5-32-544 /L
+   icacls "C:\ProgramData\Yuzu\kv_store.db" /grant "<computer name>\YuzuSvc:F" /L
    ```
 
 5. Configure the service to run as this account: `sc.exe config YuzuAgent obj= ".\YuzuSvc" password= "PASSWORD"`.
@@ -7094,7 +7094,7 @@ If you skip step 4, the new account has no access to the files the earlier accou
 - `kv_store.db`: if the account may delete in the data directory (Full control includes that right, Modify does not), the agent moves the store aside unread and starts with an empty one, so plugin storage and the Guardian state in it are no longer used. Otherwise the move fails and the agent runs without KV storage (`Failed to open KV store`, `Plugin KV storage will be unavailable`), and Guardian arms no rules.
 - `echo.db`: it is not moved. It fails to open.
 
-Run the step 4 commands again before any later change of the agent's account, switching back to LocalSystem included: after an unclean stop the `-wal` files belong to the account that was running, and unless you re-own them first, the next account's start can discard them with every change not yet written into the database. What a moved store loses, and how to restore it, is in [Upgrading](upgrading.md).
+Run step 4 again, its file check first, before any later change of the agent's account, switching back to LocalSystem included: after an unclean stop the `-wal` files belong to the account that was running, and unless you re-own them first, the next account's start can discard them with every change not yet written into the database. What a moved store loses, and how to restore it, is in [Upgrading](upgrading.md).
 
 Some agent plugins need the privileges `LocalSystem` grants; check `docs/agent-privilege-model.md` before moving the agent to a narrower account.
 

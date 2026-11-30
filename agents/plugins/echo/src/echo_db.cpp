@@ -414,8 +414,9 @@ int exec_ddl_batch(sqlite3* db, const char* ddl, char** err_msg) {
 //    database BEFORE it looks at the WAL, as the agent: a journal planted by a local user would
 //    otherwise rewrite echo_config (the #559 class).
 //  - A sidecar is deleted and re-created when it is not ours. A sidecar the agent cannot examine
-//    is replaced, like any other sidecar that is not the agent's own. An entry that cannot be
-//    removed fails the open with a refusal that names it.
+//    is replaced, like any other sidecar that is not the agent's own, but only beside an echo.db
+//    that is the agent's own. An entry that cannot be removed fails the open with a refusal that
+//    names it.
 //  - A foreign-owned or hard-linked echo.db REFUSES the open. One that answers access denied is
 //    reported by the shared pass as `main_access_denied`: echo ignores that, the pass removes and
 //    creates nothing beside it, and the open then fails at SQLite. EchoDatabase::open moves aside

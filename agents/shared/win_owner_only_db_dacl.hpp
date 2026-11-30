@@ -302,7 +302,7 @@ struct SecuredDbFiles {
                                                    "owner test is skipped for it",
                                                    name, owner_rc));
             }
-            if (is_main && why.empty() && owner_rc == ERROR_SUCCESS)
+            if (is_main && why.empty() && probe.owner_accepted(h.get()))
                 main_ours = true;
         }
         if (!why.empty()) {
@@ -372,9 +372,9 @@ struct SecuredDbFiles {
 // was removed by the quarantine: the first recorded limit in sqlite_quarantine.hpp, the
 // squatted-sidecar name). A renamed sidecar keeps its DACL, so for echo's this repeats what it has.
 // Not secure_db_files itself: its OPEN_ALWAYS would create empty sidecars beside the evidence.
-// KvStore never copies a sidecar (its copy op always fails, and such a sidecar stops its move). For
-// it this pass protects a renamed sidecar of a foreign or linked main file, which secure_db_files
-// never reached.
+// KvStore never has a sidecar copied (it sets a claim op, under which one that cannot be renamed
+// stops the move). For it this pass protects a renamed sidecar of a foreign or linked main file,
+// which secure_db_files never reached.
 // Best effort and noted, the same availability-over-confidentiality posture as the live files.
 /// `store_name` is the store's name in the notes ("Echo", "the KV store").
 [[nodiscard]] inline std::vector<std::string>
