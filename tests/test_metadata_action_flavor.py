@@ -18,20 +18,21 @@ anchors and aliases, folded scalars and flow style all resolve to the values
 GitHub sees. An earlier stdlib line reader lost that race one shape at a time
 (#9074 governance, owner decision 2026-11-30). On top of the parser, the test
 fails closed on the YAML that PyYAML and GitHub might read differently:
-duplicate keys (compared on the key's text, so YAML 1.1 booleans such as `ON`
-and `YES` stay distinct, as GitHub reads them), merge keys (`<<`), non-scalar
-keys, values that are not a mapping, sequence, string, number, boolean or null
+duplicate keys, merge keys (`<<`), non-scalar keys, values that are not a mapping, sequence, string, number, boolean or null
 (`!!set`, `!!omap`, `!!pairs`, `!!binary`, timestamps), and the
 line-break-like characters YAML 1.1 and 1.2 treat differently (U+0085, U+2028,
-U+2029) or a BOM/form feed/vertical tab. A file that is not UTF-8, cannot be
-read, or cannot be parsed is reported by name.
+U+2029) or a BOM/form feed/vertical tab. Mapping keys are kept as their text,
+as GitHub reads them, so YAML 1.1 booleans such as `on`, `yes` and `ON` stay
+distinct keys (and distinct jobs) instead of all becoming True. A file that is
+not UTF-8, cannot be read, or cannot be parsed is reported by name.
 
 Which files: every top-level workflow in .github/workflows (`.yml`/`.yaml`)
 and every `action.yml`/`action.yaml` (any letter case) in the files git lists
 as tracked or untracked-and-not-ignored. If git cannot list them, the test
-walks the tree instead, which scans a superset (it skips only `.git`,
-`node_modules`, top-level `build*` and `vcpkg_installed` directories and
-`.claude/worktrees`).
+walks the tree instead, skipping `.git`, `node_modules`, top-level `build*`
+and `vcpkg_installed` directories and `.claude/worktrees`. That is build and
+tooling output in practice, so it scans nearly the same set, plus ignored
+files; it misses only an action.yml tracked inside one of those trees.
 
 What it pins in those files:
 
@@ -59,7 +60,9 @@ What it pins in those files:
   the test cannot pass by matching nothing.
 
 What it cannot see: an action from another repository that wraps
-metadata-action (a remote composite action or reusable workflow).
+metadata-action (a remote composite action or reusable workflow), a fork
+renamed so its path no longer ends in `metadata-action`, and a vendored copy
+under another directory name that also drops its `flavor` input.
 
 Each check is also run against mutated copies of the sources and must fail
 there, for the reason the mutation names. The script exits non-zero unless
@@ -113,7 +116,8 @@ def git_paths(root):
 
 
 def walk_paths(root):
-    """Every file under root, skipping only directories git could never hand to GitHub."""
+    """Every file under root, skipping `.git`, `node_modules`, top-level `build*`/`vcpkg_installed`
+    and `.claude/worktrees`, which are build or tooling output in practice."""
     paths = []
     for d, dirs, files in os.walk(root):
         rel = Path(d).relative_to(root).as_posix()
@@ -172,7 +176,7 @@ def parse(text):
 
 if yaml is not None:
     class StrictLoader(yaml.SafeLoader):
-        """SafeLoader that refuses duplicate, merge and non-scalar keys."""
+        """SafeLoader that refuses duplicate, merge and non-scalar keys, and keeps keys as text."""
 
     def _construct_mapping(loader, node, deep=False):
         seen = set()
@@ -187,7 +191,8 @@ if yaml is not None:
                 raise yaml.constructor.ConstructorError(
                     None, None, f"duplicate key {key_node.value!r}", key_node.start_mark)
             seen.add(key_node.value)
-        return yaml.SafeLoader.construct_mapping(loader, node, deep=deep)
+        # Keys stay as their text (GitHub's reading): `on` and `yes` must not both become True.
+        return {k.value: loader.construct_object(v, deep=deep) for k, v in node.value}
 
     StrictLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _construct_mapping)
 
@@ -234,7 +239,7 @@ def check_step(where, step):
         return [f"{where}: metadata-action step's `with` is not a mapping"]
     odd = [k for k in w if not isinstance(k, str) or "${{" in k]
     if odd:
-        return [f"{where}: metadata-action step has `with` keys {odd} holding an expression or not a string"]
+        return [f"{where}: metadata-action step has `with` keys that are not plain strings or contain `${{{{`: {odd}"]
     flavors = [k for k in w if k.lower() == "flavor"]
     if not flavors:
         return [f"{where}: metadata-action step has no `flavor` under `with`, expected latest=false"]
@@ -247,21 +252,21 @@ def check_step(where, step):
 
 
 def file_problems(name, text):
-    """Problems in one file, and the ids of the metadata-action steps found in it."""
+    """(problems, whether the file was fully checked, document, ids of its metadata-action steps)."""
     if isinstance(text, UnicodeDecodeError):
-        return [f"{name}: not valid UTF-8: {text}"], None, set()
+        return [f"{name}: not valid UTF-8: {text}"], False, None, set()
     if isinstance(text, Exception):
-        return [f"{name}: cannot be read: {text}"], None, set()
+        return [f"{name}: cannot be read: {text}"], False, None, set()
     odd = sorted({label for ch, label in ODD_CHARS.items() if ch in text})
     if odd:
-        return [f"{name}: holds {', '.join(odd)}, which YAML parsers split differently"], None, set()
+        return [f"{name}: holds {', '.join(odd)}, which YAML parsers split differently"], False, None, set()
     found = []
     if "input_flavor" in text.lower():
         found.append(f"{name}: names INPUT_FLAVOR, the variable the action reads its flavor from")
     doc = parse(text)
     if isinstance(doc, Exception):
         first = (str(doc).splitlines() or [""])[0]
-        return found + [f"{name}: not parseable under the strict loader: {type(doc).__name__}: {first}"], None, set()
+        return found + [f"{name}: not parseable under the strict loader: {type(doc).__name__}: {first}"], False, None, set()
     steps = set()
     try:
         for path, parent, key, value in walk(doc):
@@ -280,21 +285,21 @@ def file_problems(name, text):
             if is_mention(key) or is_mention(value):
                 found.append(f"{name}:{dotted}: names metadata-action outside a step's `uses` value")
     except TooLarge as e:
-        return found + [f"{name}: too large to check: {e}"], None, set()
+        return found + [f"{name}: too large to check: {e}"], False, None, set()
     if is_scanned(name) and not name.startswith(".github/workflows/") and isinstance(doc, dict):
         for k, v in doc.items():
             if isinstance(k, str) and k.lower() == "inputs" and isinstance(v, dict) \
                     and any(isinstance(i, str) and i.lower() == "flavor" for i in v):
                 found.append(f"{name}: declares a `flavor` input (a vendored metadata-action?)")
-    return found, doc, steps
+    return found, True, doc, steps
 
 
 def problems(texts):
     found = []
     for name, text in texts.items():
-        got, doc, steps = file_problems(name, text)
+        got, checked, doc, steps = file_problems(name, text)
         found += got
-        if name == RELEASE_NAME and doc is not None:
+        if name == RELEASE_NAME and checked:
             jobs = doc.get("jobs") if isinstance(doc, dict) else None
             for job in PUBLISH_JOBS:
                 job_steps = (jobs or {}).get(job, {}).get("steps") if isinstance((jobs or {}).get(job), dict) else None
@@ -434,7 +439,7 @@ class MetadataActionFlavor(unittest.TestCase):
             "duplicate flavor key": (r.replace(FLAVOR, FLAVOR + "          flavor: latest=auto\n", 1), "duplicate key 'flavor'"),
             "case-variant flavor key": (r.replace(FLAVOR, FLAVOR + "          Flavor: latest=auto\n", 1), "flavor keys ['flavor', 'Flavor']"),
             "expression key beside flavor": (r.replace(FLAVOR, FLAVOR + "          ${{ 'flav' }}or: latest=auto\n", 1),
-                                             "holding an expression"),
+                                             "contain `${{`"),
             "flavor at step level": (no_flavor.replace(self.meta_with, self.meta_line + "        flavor: latest=false\n" + WITH_LINE, 1),
                                      "no `flavor`"),
             "capitalised With": (no_flavor.replace(self.meta_with, self.meta_line + "        With:\n", 1), "`with` keys ['With']"),
@@ -459,6 +464,7 @@ class MetadataActionFlavor(unittest.TestCase):
             "postgres job loses its step": (replace_nth(r, USES, "uses: docker/other-action@", 1),
                                             "job docker-publish-postgres has no metadata-action step"),
             "no step left": (r.replace(USES, "uses: docker/other-action@"), "has no metadata-action step"),
+            "release.yml emptied to a comment": ("# nothing\n", "has no metadata-action step"),
         }
         for ch, label in ODD_CHARS.items():
             cases[f"{label} in a comment"] = (r.replace("# v6.2.0\n", f"# v6.2.0{ch}\n", 1) if "# v6.2.0\n" in r
@@ -498,6 +504,9 @@ class MetadataActionFlavor(unittest.TestCase):
             "timestamp value": ({"new.yml": NEW_STEP_NO_FLAVOR + "          flavor: latest=false\n        date: 2026-11-30\n"},
                                 "holds a date"),
             "deep nesting, next file still checked": ({"deep.yml": deep, "new.yml": NEW_STEP_NO_FLAVOR}, "deep.yml"),
+            "YAML 1.1 boolean job ids stay two jobs": ({"new.yml": "on: push\njobs:\n  on:\n    steps:\n"
+                                                        "      - uses: docker/metadata-action@v6\n        with: {images: x}\n"
+                                                        "  yes:\n    steps:\n      - run: echo\n"}, "jobs.on.steps.0"),
             "not UTF-8": ({"bad.yml": decode(b"on: \xff\n")}, "bad.yml: not valid UTF-8"),
             "vendored action declares flavor": ({"third_party/m/action.yml": "name: m\ninputs:\n  flavor:\n    required: false\n"
                                                  "runs:\n  using: node20\n  main: index.js\n"}, "declares a `flavor` input"),
@@ -567,20 +576,24 @@ class MetadataActionFlavor(unittest.TestCase):
 
     def test_missing_pyyaml_exit_codes(self):
         script = str(Path(__file__).resolve())
-        env = {k: v for k, v in os.environ.items() if k != "YUZU_REQUIRE_PYYAML"}
-        skip = subprocess.run([sys.executable, "-I", "-S", script], capture_output=True, env=env, check=False)
+        env = {k: v for k, v in os.environ.items() if k != "YUZU_REQUIRE_PYYAML"} | {CHILD_ENV: "1"}
+        skip = subprocess.run([sys.executable, "-I", "-S", script], capture_output=True, env=env, check=False, timeout=60)
         self.assertEqual(skip.returncode, 77, skip.stderr)
         req = subprocess.run([sys.executable, "-I", "-S", script], capture_output=True,
-                             env=env | {"YUZU_REQUIRE_PYYAML": "1"}, check=False)
+                             env=env | {"YUZU_REQUIRE_PYYAML": "1"}, check=False, timeout=60)
         self.assertEqual(req.returncode, 1, req.stderr)
 
 
 EXPECTED_TESTS = 9
+CHILD_ENV = "YUZU_FLAVOR_LINT_CHILD"
 
 if __name__ == "__main__":
     if yaml is None:
         print("test_metadata_action_flavor: PyYAML is not installed", file=sys.stderr)
         sys.exit(1 if os.environ.get("YUZU_REQUIRE_PYYAML") == "1" else 77)
+    if os.environ.get(CHILD_ENV) == "1":
+        print("test_metadata_action_flavor: PyYAML visible under -S; refusing to rerun the suite", file=sys.stderr)
+        sys.exit(2)
     result = unittest.main(exit=False, verbosity=1).result
     ran_all = (result.testsRun == EXPECTED_TESTS and not result.skipped)
     if not ran_all:
