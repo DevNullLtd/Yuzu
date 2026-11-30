@@ -23,13 +23,20 @@ action under .github/actions:
   `:latest` rule: under `latest=auto` the action adds `:latest` on its own for
   a stable semver tag, so `latest=false` keeps the raw rule the one source of
   `:latest`, the convention release.yml documents;
-- the flavor is read the way the pinned action reads it (src/context.ts and
-  src/flavor.ts at dc80280): one entry per line, `#` lines dropped, each entry
-  split on commas and on `=`, both sides trimmed, the key compared without
-  regard to case, the last `latest` winning. A shape this parser cannot read
-  with certainty fails instead of passing: a folded (`>`) flavor, a `${{ }}`
-  expression in the flavor, a `with:` value that continues onto a deeper line,
-  or a quoted `with:` value left open at the end of its line;
+- the flavor has a small, closed form that the pinned action (src/context.ts
+  and src/flavor.ts at dc80280, which CSV-parse the value) reads one way only,
+  and anything outside it fails. The test does not emulate the action's parser;
+  it refuses what it does not accept. Accepted: an inline plain or single-pair
+  quoted value, or a literal (`|`) block whose lines sit at one indentation;
+  each line a comma-separated list of `key=value` entries in plain ASCII
+  letters, digits and `._+-`, with optional spaces around `=`. The key is
+  compared without regard to case, as the action compares it, and the action's
+  "last `latest` wins" never applies because exactly one `latest` entry is
+  allowed. Refused, among others: a folded (`>`) flavor, a `${{ }}` expression,
+  a quote or `#` comment line inside the value, a `with:` value that continues
+  onto a deeper line or leaves a quote open, and a line-break-like or BOM
+  character (U+2028, U+2029, NEL, VT, FF, U+FEFF) anywhere in the step, which
+  YAML, the action and Python could split differently;
 - every non-comment mention of the action is a step this test parsed, so a
   step written in a form the parser does not recognise fails instead of being
   skipped;
@@ -57,6 +64,9 @@ ACTION = r"[A-Za-z0-9_.-]+/(?:metadata-action|ghaction-docker-meta)@"
 USES_RE = re.compile(rf"""^(\s*)(-\s+)?uses:\s*["']?{ACTION}""", re.IGNORECASE)
 MENTION_RE = re.compile(ACTION, re.IGNORECASE)
 BLOCK_SCALAR_RE = re.compile(r"^[|>][+-]?\d*\s*(#.*)?$")
+ENTRY_RE = re.compile(r"^[A-Za-z]+ *= *[A-Za-z0-9._+-]*$")
+QUOTED_RE = re.compile(r"""^(["'])([^"'\\]*)\1(\s+#.*)?$""")
+ODD_BREAKS = "\x0b\x0c\x85\u2028\u2029\ufeff"
 
 
 def sources():
@@ -153,23 +163,41 @@ def with_shape_problems(lines, w, w_end, child_ind):
 
 
 def flavor_entries(lines, idx, stop):
-    """(entries, problem) for the flavor value, read the way the action reads it."""
-    head = inline_value(lines[idx])
+    """(entries, problem): the flavor's entries if it has the accepted form."""
+    head = lines[idx].split(":", 1)[1].strip()
     if head and not BLOCK_SCALAR_RE.match(head):
-        raw_lines = [head.strip("'\"")]
+        if head[0] in "'\"":
+            m = QUOTED_RE.match(head)
+            if not m:
+                return [], "quoted flavor is not a single plain quoted string"
+            raw_lines = [m.group(2)]
+        else:
+            raw_lines = [re.split(r"\s+#", head, maxsplit=1)[0].strip()]
     else:
         if head.startswith(">"):
             return [], "folded (`>`) flavor; use a literal `|` block"
         key_ind = indent(lines[idx])
-        raw_lines = []
+        body = []
         for j in range(idx + 1, stop):
             if lines[j].strip() and indent(lines[j]) <= key_ind:
                 break
-            raw_lines.append(lines[j].strip())
-    raw_lines = [ln for ln in raw_lines if ln and not ln.startswith("#")]
+            if lines[j].strip():
+                body.append(lines[j])
+        if body and len({indent(b) for b in body}) != 1:
+            return [], "flavor block lines are not all at one indentation"
+        raw_lines = [b.strip() for b in body]
     if any("${{" in ln for ln in raw_lines):
         return [], "flavor holds a `${{ }}` expression, which cannot be checked statically"
-    entries = [e.strip() for ln in raw_lines for e in ln.split(",") if e.strip()]
+    if any(ln.startswith("#") for ln in raw_lines):
+        return [], "flavor holds a `#` comment line; keep comments above the `flavor:` key"
+    entries = []
+    for ln in raw_lines:
+        if not ln:
+            continue
+        for e in ln.split(","):
+            if not ENTRY_RE.match(e.strip()):
+                return [], f"flavor entry {e.strip()!r} is not a plain key=value (letters, digits, ._+-)"
+            entries.append(e.strip())
     return entries, None
 
 
@@ -187,7 +215,7 @@ def problems(texts):
     found = []
     release_steps = 0
     for name, text in texts.items():
-        lines = text.splitlines()
+        lines = text.split("\n")
         mentions = sum(1 for ln in lines if is_content(ln) and MENTION_RE.search(ln))
         parsed = 0
         for i, line in enumerate(lines):
@@ -200,6 +228,10 @@ def problems(texts):
                 continue
             parsed += 1
             start, end, key_ind = bounds
+            odd = [j + 1 for j in range(start, end) if any(c in lines[j] for c in ODD_BREAKS)]
+            if odd:
+                found.append(f"{where}: line-break-like or BOM character on line(s) {odd}")
+                continue
             withs = child_block(lines, start, end, key_ind, "with")
             if len(withs) != 1:
                 found.append(f"{where}: metadata-action step has {len(withs)} `with:` keys, expected 1")
@@ -270,7 +302,7 @@ class MetadataActionFlavor(unittest.TestCase):
     def setUp(self):
         self.texts = sources()
         self.release = self.texts[RELEASE_NAME]
-        steps = sum(1 for ln in self.release.splitlines() if USES_RE.match(ln))
+        steps = sum(1 for ln in self.release.split("\n") if USES_RE.match(ln))
         self.assertGreaterEqual(steps, 1, "no metadata-action step in release.yml")
         self.assertEqual(self.release.count(FLAVOR), steps,
                          "every release.yml metadata-action step must carry the mutation anchor")
@@ -317,9 +349,28 @@ class MetadataActionFlavor(unittest.TestCase):
             "flavor commented out": (
                 r.replace(FLAVOR, "          # flavor: |\n          #   latest=false\n", 1), "0 `flavor:` keys"),
             "latest=false commented out inside the block": (
-                r.replace(FLAVOR, flavor_block("# latest=false", "prefix=x-"), 1), "as nothing"),
+                r.replace(FLAVOR, flavor_block("# latest=false", "prefix=x-"), 1), "`#` comment line"),
+            "comment line inside the block": (
+                r.replace(FLAVOR, flavor_block("# the raw rule owns :latest", "latest=false"), 1),
+                "`#` comment line"),
+            "deeper-indented comment line in the block": (
+                r.replace(FLAVOR, flavor_block("latest=false", " # note"), 1), "one indentation"),
+            "deeper-indented entry in the block": (
+                r.replace(FLAVOR, flavor_block("latest=false", "  prefix=x-"), 1), "one indentation"),
+            "CSV-quoted field spanning lines": (
+                r.replace(FLAVOR, flavor_block('"prefix=', "latest=false", '"'), 1), "not a plain key=value"),
+            "trailing comma": (
+                r.replace(FLAVOR, flavor_block("latest=false,"), 1), "not a plain key=value"),
+            "doubled quote after a single-quoted flavor": (
+                r.replace(FLAVOR, "          flavor: 'latest=false'''\n", 1), "single plain quoted string"),
+            "doubled quote before a single-quoted flavor": (
+                r.replace(FLAVOR, "          flavor: '''latest=false'\n", 1), "single plain quoted string"),
+            "line separator inside the flavor": (
+                r.replace(FLAVOR, flavor_block("latest=false latest=auto"), 1), "line-break-like or BOM"),
+            "BOM before a flavor key": (
+                r.replace(FLAVOR, flavor_block("latest=false", "﻿latest=auto"), 1), "line-break-like or BOM"),
             "inline comment on a block line (the action reads `false # keep`)": (
-                r.replace(FLAVOR, flavor_block("latest=false # keep"), 1), "['latest=false # keep']"),
+                r.replace(FLAVOR, flavor_block("latest=false # keep"), 1), "not a plain key=value"),
             "flavor with only a prefix": (r.replace(FLAVOR, flavor_block("prefix=x-"), 1), "as nothing"),
             "flavor key duplicated": (
                 r.replace(FLAVOR, FLAVOR + flavor_block("latest=auto"), 1), "2 `flavor:` keys"),
@@ -384,7 +435,9 @@ class MetadataActionFlavor(unittest.TestCase):
             "spaces around =": r.replace(FLAVOR, flavor_block("latest = false")),
             "upper-case key": r.replace(FLAVOR, flavor_block("LATEST=false")),
             "latest=false with a prefix": r.replace(FLAVOR, flavor_block("latest=false", "prefix=x-")),
-            "comment line inside the block": r.replace(FLAVOR, flavor_block("# the raw rule owns :latest", "latest=false")),
+            "single-quoted inline latest=false": r.replace(FLAVOR, "          flavor: 'latest=false'\n"),
+            "quoted inline latest=false with a trailing comment": r.replace(
+                FLAVOR, "          flavor: \"latest=false\" # the raw rule owns :latest\n"),
             "comma list": r.replace(FLAVOR, "          flavor: prefix=x-,latest=false\n"),
             "new step with flavor": None,
         }
