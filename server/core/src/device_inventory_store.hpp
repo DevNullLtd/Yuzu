@@ -332,15 +332,6 @@ public:
 
     static constexpr std::int64_t kRemovalsRetentionSeconds = 90LL * 24 * 60 * 60;
     static constexpr int kRemovalsPruneCapPerPass = 50'000;
-    /// The oldest PostgreSQL server the store opens against (PQserverVersion form: 150000 is 15.0). The
-    /// claim repair is a MERGE, which PostgreSQL 14 does not have, so on 14 every prune pass would fail
-    /// for good with an hourly error and nothing deleted. The documented floor is 16; 15 is accepted
-    /// because it works (chaos run 8) and is refused only below the feature the store needs.
-    static constexpr int kMinServerVersion = 150000;
-    /// True when `server_version` (PQserverVersion) is at or above `kMinServerVersion`.
-    [[nodiscard]] static constexpr bool server_version_supported(int server_version) noexcept {
-        return server_version >= kMinServerVersion;
-    }
     /// Bound on each row lock wait of a removals prune pass (the smaller of this and the
     /// connection's own lock_timeout applies). It equals the pool's default of 10 s on purpose, so
     /// a DSN whose options name `lock_timeout=0` still has a bound. A wait over it

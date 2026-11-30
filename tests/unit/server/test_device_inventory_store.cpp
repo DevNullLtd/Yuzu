@@ -6177,15 +6177,83 @@ TEST_CASE("run_retention_prune_removals: an operator transaction on the claim ro
     CHECK(store.removals_complete_since().value_or(0) > kOldClaim);
 }
 
-// The store refuses to open below PostgreSQL 15 (the claim repair is a MERGE). A real older server is not
-// available here, so the decision is the pure function the constructor calls, and the real server opens.
-TEST_CASE("DeviceInventoryStore: the server version floor is 15, the real test server is above it",
+// #9101: the held-claim-row failure above, run past the prune's one-day step floor. The stored anchor is
+// set one second inside the floor, so a rolled-back pass would leave the next pass (a second or two later,
+// after the 1.5 s lock bound) reading a step of a day or more and DECLINING. The guard advances the anchor
+// after a held-lock failure, so the second held pass is the same failure, never a decline, and the pass
+// after the release deletes. NOTE: a hold on the claim row or on the tombstone rows blocks AFTER the
+// anomaly classification (the delete and the claim raise come last), so without the advance the Step
+// decline would fire DURING the hold. A hold on the anchor row itself, or a table-level lock, is not
+// covered (the advance is best effort): the recorded residual DEVREM-CLAIM-ROW-LOCK.
+TEST_CASE("run_retention_prune_removals: a hold past the step floor is a warning and then a normal pass, never a decline",
+          "[pg][device_ci][removals][retention][claim-row-lock][lock-held]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, device_ci_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4, .lock_timeout_ms = 1500}};
+    REQUIRE(pool.valid());
+    DeviceInventoryStore store{pool};
+    REQUIRE(store.is_open());
+    constexpr long long kDay = 86400;
+    seed_tombstone(pool, "old", 91 * kDay);
+    seed_tombstone(pool, "fresh", 1 * kDay);
+    set_complete_since(pool, kOldClaim);
+    CHECK(store.run_retention_prune_removals() == 0); // the part-6 decline settles the bootstrap marker
+    // One second inside the floor: the first held pass reads a plausible continuation.
+    {
+        auto lease = pool.acquire();
+        REQUIRE(lease);
+        REQUIRE(yuzu::server::pg::exec_params(
+                    lease.get(),
+                    "UPDATE device_inventory_store.retention_meta SET value = "
+                    "(EXTRACT(EPOCH FROM now())::bigint - 86399)::text WHERE key = 'removals_prune_anchor'",
+                    std::vector<std::string>{})
+                    .status() == PGRES_COMMAND_OK);
+    }
+    std::string logs;
+    {
+        yuzu::test::LogCapture capture;
+        {
+            auto holder = pool.acquire();
+            REQUIRE(holder);
+            struct RollbackOnExit {
+                explicit RollbackOnExit(PGconn* c) : conn(c) {}
+                RollbackOnExit(const RollbackOnExit&) = delete;
+                RollbackOnExit& operator=(const RollbackOnExit&) = delete;
+                ~RollbackOnExit() {
+                    (void)yuzu::server::pg::exec_params(conn, "ROLLBACK", std::vector<std::string>{});
+                }
+                PGconn* conn;
+            } guard{holder.get()};
+            REQUIRE(yuzu::server::pg::exec_params(holder.get(), "BEGIN", std::vector<std::string>{}).status() ==
+                    PGRES_COMMAND_OK);
+            REQUIRE(yuzu::server::pg::exec_params(
+                        holder.get(),
+                        "UPDATE device_inventory_store.retention_meta SET value = value "
+                        "WHERE key = 'removals_complete_since'",
+                        std::vector<std::string>{})
+                        .status() == PGRES_COMMAND_OK);
+            // Both passes fail on the held claim row (-1). A decline would return 0 on the second.
+            CHECK(store.run_retention_prune_removals() == -1);
+            CHECK(store.run_retention_prune_removals() == -1);
+            CHECK(tombstone_count(pool, "old") == 1);
+            CHECK(tombstone_count(pool, "fresh") == 1);
+        }
+        capture.stop();
+        logs = capture.text();
+    }
+    CHECK(logs.find("blocked at") != std::string::npos);
+    CHECK(logs.find("pass rolled back, nothing deleted, retries next pass") != std::string::npos);
+    CHECK(logs.find("DECLINED") == std::string::npos);
+    // The next pass after the release is a normal pass: it deletes and raises the claim.
+    CHECK(store.run_retention_prune_removals() == 1);
+    CHECK(tombstone_count(pool, "old") == 0);
+    CHECK(store.removals_complete_since().value_or(0) > kOldClaim);
+}
+
+// The version floor is the server's one shared floor (pg/pg_server_floor.hpp, refused at boot, tested in
+// test_pg_server_floor.cpp), not the store's: the store itself opens against any server that has the MERGE
+// it needs, and the real test server is above the floor.
+TEST_CASE("DeviceInventoryStore: opens against the real test server (the version floor is the boot probe's)",
           "[pg][device_ci][removals][version-floor]") {
-    CHECK_FALSE(DeviceInventoryStore::server_version_supported(140012));
-    CHECK_FALSE(DeviceInventoryStore::server_version_supported(149999));
-    CHECK(DeviceInventoryStore::server_version_supported(150000));
-    CHECK(DeviceInventoryStore::server_version_supported(160016));
-    CHECK(DeviceInventoryStore::server_version_supported(180004));
     YUZU_REQUIRE_PG_DB_TPL(db, device_ci_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 2}};
     REQUIRE(pool.valid());

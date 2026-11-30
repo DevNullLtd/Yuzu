@@ -151,8 +151,10 @@ struct Request {
 /// `limit`, `epoch` (optional; when the key is present its value must be a well-formed epoch token,
 /// an empty or malformed one is refused with `kEpochInvalidMessage`, never read as absent). A
 /// repeated key keeps its FIRST value and an unknown key is ignored. A `limit` that is not
-/// a plain decimal integer (an optional leading `-` and digits) is refused; any such integer outside
-/// [1, kPageMax], including one too large for 64 bits, is clamped. A cursor over `kCursorMaxBytes`
+/// a plain decimal integer (an optional leading `-` and digits) is refused ("invalid limit (expected
+/// integer)"); any such integer outside [1, kPageMax] (zero, a negative, one above kPageMax, one too large
+/// for 64 bits) is refused with "limit must be between 1 and 1000", the MCP twin's text; nothing is
+/// clamped. An empty `limit=` is "not given". A cursor over `kCursorMaxBytes`
 /// or not valid text is refused with the one cursor message. The error is the 400 message.
 /// `now_secs` is injected so the future bound is testable to the second.
 [[nodiscard]] std::expected<Request, std::string> parse_params(const Params& p,
@@ -329,7 +331,8 @@ struct ReadFailure {
 /// first page) is `kDegraded`, never a guessed value. `Page::next_removed_since` is stamped HERE and
 /// only here, and only on a first page: a cursor page never calls the watermark provider. Rows are
 /// kept while the running sum of `row_wire_bytes` stays within the budget; the first row is always
-/// kept. A `rq.limit` outside [1, kPageMax] is clamped. There is no collation gate parameter (see the
+/// kept. A `rq.limit` outside [1, kPageMax] is clamped (defence in depth only: both parsers refuse such a
+/// value, so a hand-built Request is the only way to reach it). There is no collation gate parameter (see the
 /// file comment).
 [[nodiscard]] std::expected<Page, ReadFault>
 read_page(const Reader& read, const CompleteSince& complete_since, const Watermark& watermark,

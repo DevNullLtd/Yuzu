@@ -12,6 +12,7 @@
 #include "pg/pg_raii.hpp"
 
 #include "../test_helpers.hpp"
+#include "../test_log_capture.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -1005,4 +1006,139 @@ TEST_CASE("retention guard: a lock_timeout_ms above the PostgreSQL ceiling is cl
     CHECK_FALSE(r.error);
     CHECK(r.deleted == 3);
     CHECK(count_rows(pool) == 1);
+}
+
+// #9101: a pass that fails on a HELD lock names the hold (a warning, not a DECLINED) and does not leave the
+// next pass reading the hold as a clock step. A failed pass rolls its anchor stamp back with everything else,
+// so before this a hold longer than big_step_floor made the first pass after the release see a step of
+// floor or more and DECLINE. The guard now advances the anchor itself, in a separate short transaction, when
+// the reading is a plausible continuation of the stored one (a step below the floor, no anomaly decided).
+// Here big_step_floor is 3 s and each held pass waits 0.5 s, so the loop runs the hold well past the floor.
+namespace {
+
+std::optional<std::int64_t> meta_int(PgPool& pool, const std::string& key) {
+    std::optional<std::int64_t> v;
+    pool.with_txn_for(2000ms, [&](PGconn* c) {
+        PgResult r = yuzu::server::pg::exec_params(
+            c, "SELECT value FROM rg_test.retention_meta WHERE key = $1", std::vector<std::string>{key});
+        if (r.status() != PGRES_TUPLES_OK)
+            return false;
+        if (PQntuples(r.get()) == 1)
+            v = std::stoll(PQgetvalue(r.get(), 0, 0));
+        return true;
+    });
+    return v;
+}
+
+ClockGuardedPruneSpec held_spec() {
+    auto s = spec(60'000, 100, MissingAnchorPolicy::Proceed);
+    s.big_step_floor = 3000;
+    s.after_delete_sql = "UPDATE rg_test.retention_meta SET value = value || $1::text WHERE key = 'held'";
+    s.lock_timeout_ms = 500;
+    return s;
+}
+
+} // namespace
+
+TEST_CASE("retention guard: a hold longer than big_step_floor logs the hold, and the pass after the release is a normal pass",
+          "[pg][store][retention-guard][lock-held]") {
+    YUZU_REQUIRE_PG_DB(db);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4, .statement_timeout_ms = 0, .lock_timeout_ms = 0}};
+    setup_schema(pool);
+    set_meta(pool, "held", "1");
+    auto s = held_spec();
+    // An ordinary pass first, so there is a stored anchor (nothing is expired yet).
+    seed(pool, 1, 0);
+    const auto first = run_clock_guarded_prune(pool, s, 2000ms);
+    REQUIRE_FALSE(first.error);
+    REQUIRE_FALSE(first.declined);
+    const auto original_anchor = meta_int(pool, "t_last_pass_now");
+    REQUIRE(original_anchor.has_value());
+    seed(pool, 3, 3'600'000); // three rows past the window
+    REQUIRE(count_rows(pool) == 4);
+
+    std::string logs;
+    int held_passes = 0;
+    {
+        yuzu::test::LogCapture capture;
+        // Hold until the DB clock is more than the floor (3 s) past the ORIGINAL anchor, at least 5 passes.
+        while (held_passes < 5 || db_now_ms(pool) - *original_anchor <= s.big_step_floor + 1000) {
+            LockHolder holder{pool};
+            const auto t = run_held(pool, s, holder);
+            REQUIRE(t.bounded);
+            CHECK(t.outcome.error);
+            CHECK(t.outcome.lock_held);
+            CHECK(t.outcome.lock_held_stage == "after-delete statement");
+            CHECK_FALSE(t.outcome.declined);
+            CHECK(t.outcome.deleted == 0);
+            CHECK(count_rows(pool) == 4); // the delete went with the failed pass
+            REQUIRE(++held_passes < 40);
+        }
+        capture.stop();
+        logs = capture.text();
+    }
+    // Every held pass named the stage and the hold; none was a DECLINED.
+    CHECK(logs.find("blocked at after-delete statement by a lock held on") != std::string::npos);
+    CHECK(logs.find("pass rolled back, nothing deleted, retries next pass") != std::string::npos);
+    CHECK(logs.find("pg_stat_activity") != std::string::npos);
+    CHECK(logs.find("DECLINED") == std::string::npos);
+    // The hold outlasted the floor, yet the anchor kept up with the DB clock (it was advanced by the
+    // held passes, not left at the original reading).
+    const auto anchor_after_hold = meta_int(pool, "t_last_pass_now");
+    REQUIRE(anchor_after_hold.has_value());
+    CHECK(*anchor_after_hold > *original_anchor);
+    CHECK(db_now_ms(pool) - *anchor_after_hold < s.big_step_floor);
+
+    // The operator's transaction is over: a normal pass (no decline, no anomaly) that prunes.
+    const auto after = run_clock_guarded_prune(pool, s, 2000ms);
+    CHECK_FALSE(after.error);
+    CHECK_FALSE(after.lock_held);
+    CHECK_FALSE(after.declined);
+    CHECK(after.anomaly == yuzu::server::audit_retention::Anomaly::None);
+    CHECK(after.deleted == 3);
+    CHECK(count_rows(pool) == 1);
+}
+
+// The anchor is advanced ONLY for a plausible continuation. Here the stored reading is ten days old (a step
+// of far more than the floor) and the step was already classified on an earlier pass (the recorded fact set
+// is the one this pass computes, so the pass falls through to the drain and reaches the held hook): the
+// failed pass must NOT move the anchor, so the decline that the step is owed is not forgotten.
+// Kills: stamping the anchor on every failure (a failed pass would accept a forward clock jump that no
+// pass committed).
+TEST_CASE("retention guard: a held-lock failure does not advance an anchor that is a big step behind",
+          "[pg][store][retention-guard][lock-held]") {
+    YUZU_REQUIRE_PG_DB(db);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4, .statement_timeout_ms = 0, .lock_timeout_ms = 0}};
+    setup_schema(pool);
+    set_meta(pool, "held", "1");
+    seed(pool, 3, 3'600'000);
+    seed(pool, 1, 0);
+    auto s = held_spec();
+    const std::int64_t ten_days = 10LL * 24 * 3600 * 1000;
+    const std::int64_t old_anchor = db_now_ms(pool) - ten_days;
+    set_meta(pool, "t_last_pass_now", std::to_string(old_anchor));
+    set_meta(pool, "t_bootstrap_settled", "1");
+    // The fact set of this pass: has_expired, no would_wipe, a big step, anchor usable, anchor present.
+    set_meta(pool, "t_last_anomaly_facts", "h1w0s1p0n0");
+    {
+        LockHolder holder{pool};
+        const auto t = run_held(pool, s, holder);
+        REQUIRE(t.bounded);
+        CHECK(t.outcome.error);
+        CHECK(t.outcome.lock_held);
+        CHECK_FALSE(t.outcome.declined);
+        CHECK(count_rows(pool) == 4);
+    }
+    CHECK(meta_int(pool, "t_last_pass_now") == std::optional<std::int64_t>{old_anchor}); // NOT advanced
+    // Forget the recorded fact set (as a fresh anomaly would have): the next pass declines on the step.
+    REQUIRE(pool.with_txn_for(2000ms, [](PGconn* c) {
+        return yuzu::server::pg::exec_params(
+                   c, "DELETE FROM rg_test.retention_meta WHERE key = 't_last_anomaly_facts'",
+                   std::vector<std::string>{})
+                   .status() == PGRES_COMMAND_OK;
+    }));
+    const auto next = run_clock_guarded_prune(pool, s, 2000ms);
+    CHECK_FALSE(next.error);
+    CHECK(next.declined);
+    CHECK(next.anomaly == yuzu::server::audit_retention::Anomaly::Step);
 }

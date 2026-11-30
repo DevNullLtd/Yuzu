@@ -3768,6 +3768,11 @@ TEST_CASE("removals REST: argument errors are 400s that read nothing and write n
                                  std::string("?removed_since=99999999999999999999"),
                                  std::string("?removed_since=9999999999999"), // far in the future
                                  since_query(kRemovalsSince, "&limit=abc"),
+                                 since_query(kRemovalsSince, "&limit=0"),
+                                 since_query(kRemovalsSince, "&limit=-5"),
+                                 since_query(kRemovalsSince, "&limit=1001"),
+                                 since_query(kRemovalsSince, "&limit=99999999999999999999"),
+                                 since_query(kRemovalsSince, "&limit=-99999999999999999999"),
                                  since_query(kRemovalsSince, "&cursor=garbage"),
                                  since_query(kRemovalsSince, "&cursor=" + std::string(2049, 'a'))}) {
         INFO(q);
@@ -3787,6 +3792,50 @@ TEST_CASE("removals REST: argument errors are 400s that read nothing and write n
     // The messages are the model's (one spelling for REST and MCP).
     auto missing = t.sink.Get(kRemovalsPath);
     CHECK(json::parse(missing->body)["error"]["message"] == std::string(drp::kRemovedSinceMissingMessage));
+    // A looping caller cannot grow the audit log: 50 bad calls, 0 rows.
+    t.clear_audit();
+    for (int i = 0; i < 50; ++i) {
+        const auto r = t.sink.Get(std::string(kRemovalsPath) + since_query(kRemovalsSince, "&limit=0"));
+        REQUIRE(r);
+        CHECK(r->status == 400);
+    }
+    CHECK(t.domain_rows.empty());
+    CHECK(t.generic_rows.empty());
+}
+
+TEST_CASE("removals twins: an out-of-range limit is refused on REST and MCP with one text (JSON overflow aside), no row on either",
+          "[hardware][route][rest][mcp][removals][parity]") {
+    Twin t;
+    seed_removals(t, 2);
+    const std::string expected = "limit must be between 1 and 1000";
+    for (const std::string bad : {"0", "-5", "1001", "99999999999999999999", "-99999999999999999999"}) {
+        INFO(bad);
+        t.clear_audit();
+        t.removals_store.queries.clear();
+        const auto res = t.sink.Get(std::string(kRemovalsPath) + since_query(kRemovalsSince, "&limit=" + bad));
+        REQUIRE(res);
+        CHECK(res->status == 400);
+        CHECK(json::parse(res->body)["error"]["message"] == expected);
+        // MCP carries the integer as a JSON number. One too large for 64 bits is not an integer to the
+        // JSON parser (it reads as a float), so there MCP says "limit must be a JSON integer": still
+        // -32602 and no row, but not the REST text (REST has no JSON types, so it reads the digits).
+        const bool beyond_64_bits = bad.size() > 18;
+        const json lim = beyond_64_bits ? json::parse(bad) : json(std::stoll(bad));
+        const json r = t.call("list_device_removals", {{"removed_since", kRemovalsSince}, {"limit", lim}});
+        REQUIRE(r.contains("error"));
+        CHECK(r["error"]["code"] == mcp::kInvalidParams);
+        CHECK(r["error"]["message"] == (beyond_64_bits ? std::string("limit must be a JSON integer") : expected));
+        CHECK(t.removals_store.queries.empty());
+        CHECK(t.domain_rows.empty());
+        CHECK(t.generic_rows.empty());
+    }
+    // The in-range edges are served on both.
+    for (const int ok : {1, 1000}) {
+        const auto res = t.sink.Get(std::string(kRemovalsPath) +
+                                    since_query(kRemovalsSince, "&limit=" + std::to_string(ok)));
+        REQUIRE(res);
+        CHECK(res->status == 200);
+    }
 }
 
 TEST_CASE("removals REST: a removed_since older than complete_since is the terminal 400",
@@ -4160,7 +4209,7 @@ TEST_CASE("mcp list_device_removals: the default page is 20 rows",
     CHECK(t.removals_store.queries.back().limit == 21);
 }
 
-TEST_CASE("mcp list_device_removals: argument errors are -32602 and write only the generic denied row",
+TEST_CASE("mcp list_device_removals: argument errors are -32602 and write no audit row at all",
           "[mcp][hardware][removals][security]") {
     Twin t;
     seed_removals(t, 2);
@@ -4184,21 +4233,23 @@ TEST_CASE("mcp list_device_removals: argument errors are -32602 and write only t
         CHECK(r["error"]["code"] == mcp::kInvalidParams);
         CHECK(r["error"]["data"]["retry_after_ms"].is_null()); // terminal
         CHECK(t.removals_store.queries.empty());
-        CHECK(t.domain_rows.empty()); // no inventory.devices.removals row for a refused argument
-        REQUIRE(t.generic_rows.size() == 1);
-        CHECK(t.generic_rows[0] == "mcp.list_device_removals|denied");
-        CHECK(t.generic_details[0].starts_with("invalid arguments: "));
+        // A request refused on its own arguments before any store read writes NO audit row on
+        // either surface (the REST twin writes none): neither the domain row nor the generic one.
+        CHECK(t.domain_rows.empty());
+        CHECK(t.generic_rows.empty());
     }
-    // A refused cursor (malformed, over-long, or issued for another removed_since) is the ONE
-    // message, one remediation and the one fixed audit detail.
+    // A refused cursor is the ONE message and one remediation. An over-long (or non-text) cursor is refused
+    // on the argument alone: no audit row. One that does not decode, or was issued for another removed_since,
+    // is only known to be wrong once the page model has taken the slot and read the epoch, so it keeps the
+    // generic denied row, as an epoch mismatch does (REST writes no row for any of them).
     const std::string good_cursor = [&] {
         const json r = t.call("list_device_removals", {{"removed_since", kRemovalsSince}, {"limit", 1}});
         return r["result"]["structuredContent"]["next_cursor"].get<std::string>();
     }();
-    for (const json& args :
-         {json{{"removed_since", kRemovalsSince}, {"cursor", "garbage"}},
-          json{{"removed_since", kRemovalsSince}, {"cursor", std::string(2049, 'a')}},
-          json{{"removed_since", kRemovalsSince + 1}, {"cursor", good_cursor}}}) {
+    for (const json& args : {json{{"removed_since", kRemovalsSince}, {"cursor", "garbage"}},
+                             json{{"removed_since", kRemovalsSince}, {"cursor", std::string(2049, 'a')}},
+                             json{{"removed_since", kRemovalsSince + 1}, {"cursor", good_cursor}}}) {
+        const bool decided_after_the_read = !(args["cursor"].get<std::string>().size() > 2048);
         t.clear_audit();
         const json r = t.call("list_device_removals", args);
         REQUIRE(r.contains("error"));
@@ -4206,9 +4257,28 @@ TEST_CASE("mcp list_device_removals: argument errors are -32602 and write only t
         CHECK(r["error"]["message"] == "invalid cursor; restart from the first page");
         CHECK(r["error"]["data"]["remediation"] == "omit cursor to restart from the first page");
         CHECK(t.domain_rows.empty());
-        REQUIRE(t.generic_details.size() == 1);
-        CHECK(t.generic_details[0] == "invalid arguments: cursor");
+        if (decided_after_the_read) {
+            REQUIRE(t.generic_rows.size() == 1);
+            CHECK(t.generic_rows[0] == "mcp.list_device_removals|denied");
+            CHECK(t.generic_details[0] == "invalid arguments: cursor");
+        } else {
+            CHECK(t.generic_rows.empty());
+        }
     }
+    // A caller looping on a bad argument cannot grow the audit log: 50 bad calls, 0 rows.
+    t.clear_audit();
+    for (int i = 0; i < 50; ++i) {
+        const json r = t.call("list_device_removals", {{"removed_since", kRemovalsSince}, {"limit", 0}});
+        REQUIRE(r.contains("error"));
+    }
+    CHECK(t.domain_rows.empty());
+    CHECK(t.generic_rows.empty());
+    // A valid call still writes its two MCP rows (the domain row and the generic one).
+    t.clear_audit();
+    const json ok = t.call("list_device_removals", {{"removed_since", kRemovalsSince}});
+    REQUIRE_FALSE(ok.contains("error"));
+    CHECK(t.domain_rows.size() == 1);
+    CHECK(t.generic_rows.size() == 1);
 }
 
 TEST_CASE("mcp list_device_removals: a removed_since older than complete_since is the terminal -32602",
@@ -4644,9 +4714,10 @@ TEST_CASE("mcp list_device_removals: a malformed epoch argument is -32602 and th
         CHECK(r["error"]["code"] == mcp::kInvalidParams);
         CHECK(r["error"]["message"] == std::string(drp::kEpochInvalidMessage));
         CHECK(t.removals_store.queries.empty());
+        // A malformed epoch is refused on the argument alone, before any read: no audit row (an
+        // epoch MISMATCH is decided after the epoch read and keeps its denied row, above).
         CHECK(t.domain_rows.empty());
-        REQUIRE(t.generic_rows.size() == 1);
-        CHECK(t.generic_rows[0] == "mcp.list_device_removals|denied");
+        CHECK(t.generic_rows.empty());
     }
     // The tool's input pattern is the parser's: a token the parser accepts matches the pattern.
     auto res = t.post(R"({"jsonrpc":"2.0","method":"tools/list","id":1})");

@@ -72,7 +72,8 @@ constexpr const char* kRemovalsRaiseClaimSql =
 // until the claim is 300 s old, `ReadError::kClaimWarming`). A valid row is left untouched AND
 // UNLOCKED: this is one MERGE whose MATCHED arm acts only on a damaged value, so this statement
 // never waits on a healthy row (an INSERT .. ON CONFLICT DO UPDATE .. WHERE locks the existing row
-// even when the WHERE is false; PostgreSQL 15 and later have MERGE, the documented floor is 16).
+// even when the WHERE is false; PostgreSQL 15 and later have MERGE, and the server refuses to
+// start below the shared floor of 16, pg/pg_server_floor.hpp, so no store checks the version).
 // It does NOT make the pass immune to an operator's open transaction on the row: the raise
 // (`kRemovalsRaiseClaimSql`) of a pass that deleted tombstones must write the row in the same
 // transaction as the delete, so it can wait for the operator's lock. Each lock wait is bounded by
@@ -713,18 +714,6 @@ DeviceInventoryStore::DeviceInventoryStore(pg::PgPool& pool) : pool_(pool) {
         spdlog::error("DeviceInventoryStore: no database connection at construction ({}) — "
                       "device-CI persistence disabled",
                       pool_.last_error());
-        return;
-    }
-    if (!server_version_supported(PQserverVersion(lease.get()))) {
-        const int version = PQserverVersion(lease.get());
-        if (version == 0)
-            spdlog::error("DeviceInventoryStore: the server version could not be read (the connection "
-                          "is not usable) - device-CI persistence disabled; the server will not start");
-        else
-            spdlog::error("DeviceInventoryStore: PostgreSQL server version {} is older than 15 (the "
-                          "claim repair needs MERGE; the documented floor is 16) - device-CI "
-                          "persistence disabled; the server will not start",
-                          version);
         return;
     }
     if (!pg::PgMigrationRunner::run(lease.get(), kStoreName, migrations())) {

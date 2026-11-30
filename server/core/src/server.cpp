@@ -134,6 +134,7 @@
 #include "plugin_absence_confirmation.hpp"
 #include "pg/pg_collation_check.hpp"
 #include "pg/pg_server_encoding.hpp" // boot-time UTF8 database-encoding check (warn-only)
+#include "pg/pg_server_floor.hpp"    // the ONE PostgreSQL version floor (refuses to start below 16)
 #include "pg/pg_pool.hpp"
 #include "pg/pg_raii.hpp"
 #include "pg/secret_codec.hpp"
@@ -6044,10 +6045,20 @@ public:
                 } else {
                     spdlog::info("[PG] PostgreSQL substrate connected (pool size {})",
                                  pg_pool_->size());
-                    pg_probe_ok = true;
+                    // The ONE version floor (pg/pg_server_floor.hpp), checked before the encoding
+                    // and collation checks and before any store is built: a server below it is a
+                    // refusal to start, with one message naming the floor. Here and not in the
+                    // pool, which could only fail each connect with backoff.
+                    const int pg_server_version = PQserverVersion(probe.get());
+                    if (!pg::pg_server_version_supported(pg_server_version)) {
+                        spdlog::error("[PG] Refusing to start: {}",
+                                      pg::pg_server_floor_message(pg_server_version));
+                        startup_failed_ = true;
+                    } else
+                        pg_probe_ok = true;
                     // WARN-ONLY (owner decision pending on refusing to boot): the strict JSON
                     // dumps and PG's own invalid-UTF-8 rejection assume a UTF8 database.
-                    {
+                    if (pg_probe_ok) {
                         std::string enc;
                         const bool utf8 = pg::report_server_encoding(probe.get(), metrics_, &enc);
                         if (!utf8)

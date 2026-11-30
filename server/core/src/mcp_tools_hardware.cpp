@@ -328,18 +328,19 @@ void handle_list_device_removals(const ToolCallContext& ctx) {
     if (!gate.admitted)
         return;
 
-    // Input is judged before the store is read; the strict parser refuses what REST would clamp.
+    // Input is judged before the store is read. A request refused on its own arguments writes NO
+    // audit row, exactly as the REST twin (parse_params, 400): a caller looping on a bad argument
+    // cannot grow the audit log. A refusal decided after the read (confined caller, complete_since,
+    // epoch mismatch, store failure) keeps its row. The sibling list_hardware_ci_records still audits
+    // its argument refusals.
     const auto rq = drp::request_from_args(ctx.args);
     if (!rq) {
         const bool cursor_refused = rq.error().fault == drp::ArgFault::kCursorRefused;
-        const bool audit_ok = ctx.audit("denied", cursor_refused
-                                                      ? std::string(hardware_ci_page::kCursorRefusedAuditDetail)
-                                                      : "invalid arguments: " + rq.error().message);
         // retry-hint-exempt: caller-input rejection
         answer(ctx, ctx.a4_error(kInvalidParams, rq.error().message,
                                  cursor_refused ? std::string(hardware_ci_page::kCursorRefusedRemediation)
                                                 : std::string("fix the argument and re-call"),
-                                 -1, {}, audit_ok));
+                                 -1, {}, /*audit_ok=*/true));
         return;
     }
     // deps->ci_read_slots: the bulk-read concurrency cap shared with list_hardware_ci_records and

@@ -1733,6 +1733,7 @@ if build_server
       'unit/server/test_pg_retention_guard.cpp',
       'unit/server/test_pg_collation_check.cpp',
       'unit/server/test_pg_server_encoding.cpp', # WP07: boot-time UTF8 database-encoding check (warn-only)
+      'unit/server/test_pg_server_floor.cpp', # #9101: the ONE PostgreSQL version floor (predicate + message)
       'unit/server/test_pg_collation_recheck.cpp',
       'unit/server/test_audit_retention_rules.cpp',
       'unit/server/test_log_token.cpp',
