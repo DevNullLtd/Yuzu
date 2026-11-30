@@ -24,6 +24,50 @@ namespace yuzu::server {
 
 namespace {
 
+/// True when a frozen grant could never be attested: an empty or over-cap `principal_type`,
+/// `principal_id` or `role_name`, a NUL in one, or an over-cap `scope_group_id` (the bounds the
+/// attest endpoints enforce, `attest_grant_fields_within_bounds`; emptiness is the caller's check,
+/// and an empty scope is fleet-wide).
+bool grant_is_unattestable(const GrantRef& g) {
+    return g.principal_type.empty() || g.principal_id.empty() || g.role_name.empty() ||
+           !attest_grant_fields_within_bounds(g.principal_type, g.principal_id, g.role_name,
+                                              g.scope_group_id);
+}
+
+/// The refusal text for a population holding a grant that could never be attested. The fixed text
+/// leads (`kScopeGroupIdInvalidMessage` when the first offender's scope is the cause, else
+/// `kGrantFieldInvalidMessage`), so every surface that classifies or pins the constant by prefix
+/// still holds. It then names the FIRST such grant so an operator can find the row without
+/// diffing the export: its position among the frozen grants (one per principal, scope and role,
+/// not an export row) and each key field cut to its first 64 bytes and neutralised
+/// (`log_id_token`: pure ASCII, structural bytes folded, so a hostile id cannot forge a field or a
+/// log line, CWE-117), and how many such grants there are in all. Bounded, so a 4 MiB id cannot
+/// become a 4 MiB response or audit row. Not HTML-escaped: no HTML surface renders it as markup.
+std::string unattestable_population_message(const GrantRef& first, std::size_t first_index,
+                                            std::size_t total, std::size_t offenders) {
+    constexpr std::size_t kShown = 64;
+    const auto tok = [](const std::string& v) {
+        return yuzu::log_id_token(std::string_view(v).substr(0, kShown));
+    };
+    const std::string_view lead = scope_group_id_within_bounds(first.scope_group_id)
+                                      ? kGrantFieldInvalidMessage
+                                      : kScopeGroupIdInvalidMessage;
+    std::string out(lead);
+    out += " (grant " + std::to_string(first_index) + " of " + std::to_string(total) +
+           ": principal_type " + tok(first.principal_type) + ", principal_id " +
+           tok(first.principal_id) + " (" + std::to_string(first.principal_id.size()) +
+           " bytes), role_name " + tok(first.role_name) + " (" +
+           std::to_string(first.role_name.size()) + " bytes), ";
+    out += first.scope_group_id.empty()
+               ? std::string("scope fleet")
+               : "scope_group_id " + tok(first.scope_group_id) + " (" +
+                     std::to_string(first.scope_group_id.size()) + " bytes)";
+    out += ")";
+    if (offenders > 1)
+        out += "; " + std::to_string(offenders) + " such grants in all";
+    return out;
+}
+
 // Log a failed write with its SQLSTATE and return the fixed text the caller gets: the libpq message
 // can carry schema, constraint and value fragments, so it stays in the server log (bounded and
 // neutralised by log_key_token) and never reaches the REST or MCP client. The campaign id has
@@ -49,8 +93,8 @@ constexpr std::chrono::milliseconds kWriteTimeout{4000};
 
 // Row-lock wait bound for the two write transactions that queue on a campaign or grant row
 // (record_attestation, close_campaign). Set per transaction with SET LOCAL so the bound does not
-// depend on the DSN: PgPool injects its own lock_timeout only when neither `options=` nor
-// PGOPTIONS is set, and a waiter holds a pooled lease for the whole wait. A waiter that hits it
+// depend on the DSN: an operator can name `lock_timeout` themselves in `options=` or
+// PGOPTIONS and so replace the pool's, and a waiter holds a pooled lease for the whole wait. A waiter that hits it
 // fails with SQLSTATE 55P03 and takes the same retryable path as any other write fault. The bound
 // applies to EACH row-lock wait: an attest can wait on its grant row and then on the campaign row,
 // so up to about 6 s of lock waits on the leased connection (a close has one wait, 3 s). The
@@ -551,12 +595,31 @@ AccessReviewStore::open_campaign(std::string title, std::string created_by,
     rnames.reserve(frozen_population.size());
     snapshots.reserve(frozen_population.size());
     scopes.reserve(frozen_population.size());
-    for (const auto& g : frozen_population) {
-        // The one bound shared with the attest endpoints (access_review_model.hpp): a grant whose
-        // scope could never be attested must not be frozen into a campaign.
-        if (!scope_group_id_within_bounds(g.scope_group_id))
+    // A grant that could never be attested must not be frozen into a campaign: `record_attestation`
+    // refuses it at every attest (empty or over-cap key field, NUL, over-cap scope), so the campaign
+    // could never be complete. Refuse the whole open, loudly, naming the first one and counting them
+    // all (one scan, so the operator is not walked through them one retry at a time), and never
+    // drop or shorten a grant (completeness is grant-table-driven).
+    {
+        std::size_t offenders = 0, first_index = 0, index = 0;
+        const GrantRef* first = nullptr;
+        for (const auto& g : frozen_population) {
+            ++index;
+            if (!grant_is_unattestable(g))
+                continue;
+            if (first == nullptr) {
+                first = &g;
+                first_index = index;
+            }
+            ++offenders;
+        }
+        if (first != nullptr)
             return std::unexpected(std::string(kBadRequestPrefix) +
-                                   std::string(kScopeGroupIdInvalidMessage));
+                                   unattestable_population_message(*first, first_index,
+                                                                   frozen_population.size(),
+                                                                   offenders));
+    }
+    for (const auto& g : frozen_population) {
         ptypes.emplace_back(g.principal_type);
         pids.emplace_back(g.principal_id);
         rnames.emplace_back(g.role_name);
@@ -575,7 +638,10 @@ AccessReviewStore::open_campaign(std::string title, std::string created_by,
             conn, insert_campaign.c_str(),
             std::vector<std::string>{campaign_id, title, created_by, rbac_enforcement});
         if (r1.status() != PGRES_TUPLES_OK || PQntuples(r1.get()) == 0) {
-            error_msg = std::string("campaign insert failed: ") + PQerrorMessage(conn);
+            // The database text stays in the server log (bounded and neutralised); the response
+            // and the audit detail carry a fixed text.
+            error_msg = logged_write_fault("open_campaign (campaign insert)", campaign_id, conn,
+                                           r1.get());
             return false;
         }
         if (frozen_population.empty())
@@ -592,7 +658,11 @@ AccessReviewStore::open_campaign(std::string title, std::string created_by,
                                      pg::to_text_array(pids), pg::to_text_array(rnames),
                                      pg::to_text_array(snapshots), pg::to_text_array(scopes)});
         if (r2.status() != PGRES_COMMAND_OK && r2.status() != PGRES_TUPLES_OK) {
-            error_msg = std::string("attestation freeze insert failed: ") + PQerrorMessage(conn);
+            // The database text can carry constraint names and the offending row's values, and
+            // this string reaches the REST and MCP response and the audit detail: log it here,
+            // answer a fixed text.
+            (void)logged_write_fault("open_campaign (freeze insert)", campaign_id, conn, r2.get());
+            error_msg = "attestation freeze insert failed";
             return false;
         }
         return true;

@@ -2037,9 +2037,11 @@ TEST_CASE("rbac_assignable_roles.hpp's kRbacAssignableRoles matches "
 }
 
 // ── GET /api/v1/rbac/roles/assignments + list_rbac_role_assignments MCP
-// twin — the fleet-wide grant-table listing that reuses RbacStore::
-// list_all_principal_roles_checked() (the SAME bulk read build_access_review
-// uses for the SOC 2 CC6.2 export). Gated on perm_fn(AccessReview, Read),
+// twin — the fleet-wide grant-table listing that reads RbacStore::
+// list_all_principal_roles_checked() only (the SOC 2 CC6.2 export reads the
+// fleet and management-group tables through AccessReviewGrantOwner instead,
+// so it is the complete population and this listing is not). Gated on
+// perm_fn(AccessReview, Read),
 // UNLIKE every other route in this file (gated on is_rbac_administrator
 // instead) — RbacRoleHarness::perm_override (extracted onto the shared
 // harness for this suite) lets these tests exercise that gate directly. ────

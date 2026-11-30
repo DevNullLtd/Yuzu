@@ -40,9 +40,8 @@
  *     runs under the store's lease wait plus the pool's SERVER-SIDE statement_timeout, which a
  *     frozen backend cannot enforce (server.cpp, the "CONCURRENCY BOUND on the containment
  *     read" note: a paused backend returned after 101 s with neither statement_timeout nor
- *     tcp_user_timeout firing). Even that server-side timeout is in force only when the pool
- *     injects it: a DSN or PGOPTIONS carrying its own `options=` leaves the server's defaults
- *     (pg_pool.cpp). A transaction-scoped bound on the store compare-and-set is not added: the
+ *     tcp_user_timeout firing). Even that server-side timeout is the pool's: a DSN or PGOPTIONS
+ *     that names `statement_timeout` itself replaces it (pg_pool.cpp). A transaction-scoped bound on the store compare-and-set is not added: the
  *     writer route (PUT/DELETE /api/v1/dex/score-policy) documents the limit. So one stalled
  *     initiating request holds the writer lock and its own request thread for the stall, every
  *     other writer fails fast with WriterBusy, and readers are unaffected -- a stall delays

@@ -85,6 +85,7 @@ class SoftwareInventoryStore;
 // use the MEMBER threaded via set_engine_principal_store. Forward-declared;
 // the .cpp includes engine_principal_store.hpp.
 class EnginePrincipalStore;
+class AccessReviewGrantOwner; // #6969, borrowed (access-review grant population)
 // Periodic Access Reviews (SOC 2 CC6.2). AccessReviewStore is the campaign
 // persistence (open/attest/close); DirectorySync is optional read-model
 // enrichment (user email best-effort). Both forward-declared (pointer-only in
@@ -751,6 +752,15 @@ public:
     /// engine-principal routes answer 503.
     void set_engine_principal_store(EnginePrincipalStore* store) { engine_principal_store_ = store; }
 
+    /// #6969 - the cross-store grant owner the access-review export and campaign open read the
+    /// grant population through (fleet-wide AND management-group role grants, one statement).
+    /// Borrowed; MUST outlive this object and be set BEFORE `register_routes()`, same timing
+    /// contract as `set_engine_principal_store`. Unset (nullptr) = the export and the open
+    /// answer 503, never a fleet-grants-only list.
+    void set_access_review_grant_owner(const AccessReviewGrantOwner* owner) {
+        access_review_grant_owner_ = owner;
+    }
+
     /// PR 4.3 — see `UserExistsFn`'s doc comment above. MUST be called
     /// BEFORE `register_routes()`, same timing contract as
     /// `set_engine_principal_store`.
@@ -925,6 +935,7 @@ private:
     AuditAsSessionFn audit_as_session_fn_;
     std::function<bool()> draining_fn_; // see set_draining_fn
     EnginePrincipalStore* engine_principal_store_{nullptr};
+    const AccessReviewGrantOwner* access_review_grant_owner_{nullptr}; // #6969, borrowed
     UserExistsFn user_exists_fn_;
     const ForensicsPluginSet* forensics_plugins_{nullptr}; // #4990 - see set_forensics_plugin_set
     ForensicsVisibilityFn forensics_visibility_fn_;         // #4990 - see set_forensics_visibility_fn
