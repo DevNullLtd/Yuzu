@@ -2297,7 +2297,11 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
      6) now evaluates the pair for the first time. The strict exception pins and
      `GATE_PARITY_NO_GATE_MAX` (16) do not move. The shell row
      `get.fragments-device-live` keeps its `exception:#5955` status and its
-     revisit date.
+     revisit date. Its basis was re-confirmed on 2026-11-30: the route runs the
+     two scoped gates and returns static panel markup, with no dispatch and no
+     device data, and the one route it launches (`device/live/run`) is now
+     twinned. It is not a twin of anything, and moving its revisit date (the
+     shared 2026-11-30 date of the #5955 waiver) is the owner's decision.
      - **One table, still.** The eleven rows complete in the one kind table of
        `live_model.cpp` (columns, prefix, status rows, empty rules, row cap,
        retry class) and render through the same `live_result_json` builder, so
@@ -2349,17 +2353,36 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
        `DispatchCaller` object (no new construction site, no literal gate call
        for the second pair), and is decided in the tree's iteration or read for
        a 3 s grace that never passes the deadline. Its refusal by the chokepoint
-       (the caller lacks `Infrastructure:Read`), a zero-reach cause, a late,
-       partial, failed or over-cap answer omits the connections with a closed
-       reason token and never fails the request. The `requested` audit row
+       (the caller lacks `Infrastructure:Read`, or a service-scoped token's
+       ITServiceOwner ceiling does not hold it: ruling 5), a zero-reach cause,
+       a thrown dispatch, a late, partial, failed or over-cap answer omits the
+       connections with a closed reason token and never fails the request. The
+       reason is one of `no_pid_attribution`, `os_unknown`, `dispatch_denied`,
+       `gate_unreadable`, the zero-reach tokens (`plugin_not_found`,
+       `kill_switched_os`, `quarantined`, `invalid_scope`,
+       `containment_unreadable`, `route_unreadable`, `os_gate_unreadable`,
+       `no_targets`, `target_resolution_failed`, `unavailable`), `internal`, or
+       the outcome of a second command that was sent (`timeout`, `incomplete`,
+       `device_failed`, `device_error`, `output_too_large`, `store_degraded`,
+       `shutting_down`); `unavailable` is also what an answer reads when no
+       connections read was supplied to the renderer. The `requested` audit row
        names both pairs; an omission adds a set-and-proceed `partial` row of
        `device.live.process_tree` (`connections_omitted reason=<token>`), and
        the MCP success row gains `connections_omitted=true`. The verb is one, so
        a read of the tree counts under `device.live.process_tree` only, never
        under `device.live.connections`. Each node shows at most 16 connections;
        `connections_total` carries the true count and a connection cut is not
-       `truncated`. A cut tree is refused on REST (`output_too_large`) and
-       flagged `truncated` on MCP (2000 nodes). Retrying a whole tree to obtain
+       `truncated`. A pid's connections are listed once, on the first node of
+       that pid (a node that shares a pid with an earlier one carries
+       `connections_total` only, and a note counts them); the attached
+       connections of one answer are at most its node cap; every free-text
+       field is cut to a byte bound (address 64, name 1024, hash 128, path 4096)
+       with a note counting the cut fields; and the rendered `processes[]` is
+       bounded at 8 MiB (past it the list is cut at a node boundary, a note says
+       so, and the answer is `truncated`). The notes that say something was not
+       shown come first, so the 16-note cap cannot drop them. A cut tree is
+       refused on REST (`output_too_large`) and flagged `truncated` on MCP
+       (2000 nodes). Retrying a whole tree to obtain
        the connections re-hashes every image, so the hint for a slow kind
        applies.
      - **Defaults applied (owner may overrule).** `services` is slow-class; so
@@ -2370,15 +2393,22 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
        `adapters`, `users`, `netconfig`, `arp`, `listening`, `connections`,
        `capture_sources`); the 120 s price is conservative, not measured. The
        `services` row shape depends on the device OS, which is read from the
-       device record after both scoped gates and the re-decision; a miss, a
-       degraded read or a value outside `windows`, `linux` and `darwin` is a
-       `503` (`unavailable`) with nothing sent, and for `process_tree` only
-       omits the connections. The `services` answer echoes `os` and absorbs a
+       device record after both scoped gates and the re-decision; the lookup
+       answers four ways that are told apart. A device that is not connected is
+       answered like every other kind answers an unreachable device (`503`,
+       `no_agents_reached`, retryable; audit `reason=os_offline`); a failed
+       lookup (it also reads the tag store) is a retryable `503` `unavailable`
+       (audit `os_lookup_failed`, one WARN log line); a value outside `windows`,
+       `linux` and `darwin` is a permanent `422` (`-32602` on MCP, no
+       `retry_after_ms`; audit `os_unsupported`). Nothing is sent in any of
+       the three, and the metric outcome stays `unavailable` for all of them.
+       For `process_tree` an unusable OS only omits the connections (reason
+       `os_unknown`, with the cause in the `partial` row as `os_cause=`). The `services` answer echoes `os` and absorbs a
        pipe in the free-text cell. `process_tree` is slow-class with a 2000-node
        MCP cap.
      - **Accepted residuals (known limits, recorded in the manual, not
-       defects fixed here).** Linux `dns_cache` returns no names on a current
-       systemd (`resolvectl cache` is not a verb and `systemd-resolve
+       defects fixed here).** Linux `dns_cache` returned no names on the one host
+       observed, systemd 259 (`resolvectl cache` is not a verb and `systemd-resolve
        --statistics` is gone): `200`, `count` 0, `result_status` `unavailable`;
        a host where only the statistics tool works writes statistics lines with
        no status, so the answer is `200`, `count` 0 with the lines in `notes`;
@@ -2395,18 +2425,84 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
        text, `errored` capture sources shown as off, and, on Linux, a
        connections join that treats an inode as a pid (a separate defect on the
        dashboard path, left unchanged by owner ruling 1). The OS lookup reads
-       the device's tag store as well. Works-council counts are per verb, so
+       the device's tag store as well, so a tag-store fault refuses every
+       `services` read (retryably) and drops the connections of every Windows
+       and macOS `process_tree` for as long as it lasts. Works-council counts are per verb, so
        the connections read made for a tree is not counted under
        `device.live.connections`. A group-scoped operator without a global
        `Infrastructure:Read` always gets the tree with `connections_omitted`
        reason `dispatch_denied`, because the second grant is global. The 3 s
        grace can report a lagging macOS socket walk as `timeout`.
+     - **Owner ruling 5 (2026-11-30): the service-token ceiling holds for all
+       22 kinds.** The dispatch chokepoint decides a kind's own pair on the
+       minter's grant and never sees the token's scope, so a service-scoped
+       token whose minter held `UserManagement:Read` could read `users` although
+       the ITServiceOwner ceiling lacks it. One shared table (`kind_grant_pairs`,
+       pinned to the capability catalogue) names the pairs each kind dispatches
+       and one shared check (`decide_live_service_ceiling`, reading through
+       `AuthRoutes::service_ceiling_pair`) runs the ceiling over them for a
+       service-scoped session on REST and MCP, before the `requested` row and
+       again at the re-decision. A refusal is `403` (`-32003`) with
+       `error.reason` `dispatch_denied`, no `.permission` (no grant of the
+       minter's would admit the token) and nothing sent; an unreadable ceiling
+       is the shared retryable `503`. With the seeded roles that refuses `users`
+       for every service-scoped token and admits the other 21 kinds. A refusal
+       of `process_tree`'s second pair serves the tree with `connections_omitted`
+       (reason `dispatch_denied`, or `gate_unreadable`; the same applies to a
+       chokepoint refusal, which also writes the chokepoint's denial token into
+       the `partial` row as `denial=`). A service-scoped token is still refused
+       outright while RBAC is off. This live read is the first route that
+       reaches the dispatch chokepoint and that a service-scoped token can use,
+       which is why the ceiling had to be applied per pair here.
+     - **Owner ruling 6 (2026-11-30): the `process_tree` join limits are
+       accepted residuals, extending ruling 2.** The tree and the connections
+       are two reads taken a moment apart and matched on pid. (a)
+       `connections_omitted` false means the connections command answered, not
+       that every connection was seen: a Windows or macOS connections read that
+       failed silently writes nothing and joins as no connections, and the
+       Windows leg lists IPv4 established connections only. (b) A pid reused
+       between the two reads can attach one process's connections to its
+       successor. A caller treats `connections` as a point-in-time hint and
+       never as proof that a process has none.
+     - **Owner ruling 7 (2026-11-30): the Windows `adapters` link speed.** An
+       adapter with no link reads `speed_mbps` 18446744073709 from the Windows
+       agent (the API's all-ones speed divided by 10^6, written unchecked); the
+       server maps exactly that value to `0`, as Linux and macOS write unknown,
+       so `0` means "no speed known" on every OS. Any other number is the
+       device's own and is kept.
+     - **Owner ruling 8 (2026-11-30): pipes in device text.** A pipe in a Linux
+       `ut_host` or `ut_user` cannot move a cell into `users` `logon_type` or
+       `session`: the server absorbs surplus cells into `host_or_domain` and
+       anchors the last two columns from the row end (the user and host cells
+       can still be split wrongly). The Windows `dns_cache` name is written
+       unescaped, so a pipe in a cached name shifts that row's cells; that is a
+       documented residual, and escaping it on the agent is a follow-up.
+     - **Where the per-kind grant does not apply (risk R-5).** The grants gate
+       the REST route and the MCP tool. The dashboard Get live info cards
+       dispatch as the system caller behind the two scoped gates only, so a
+       seeded `Operator` reads `users`, connections, the DNS cache, Wi-Fi and
+       ARP there, where REST and MCP answer `403`. The stored reply is in the
+       response store, and every `Response:Read` holder (seeded `Operator`,
+       `Viewer` and `ITServiceOwner`) can read the stored rows of these kinds
+       within device visibility: the Forensics tier does not cover them. Moving
+       these kinds to a stored-row tier, or putting the dashboard behind the
+       per-kind grants, is a separate owner decision.
+     - **Further accepted residuals.** Windows `dns_cache` writes
+       `dns_cache|not_available|...` with no typed status when `dnsapi.dll` or
+       its function is missing or the query fails, so that failure reads as
+       `200`, `count` 0 and `result_status` `undeclared`. A service named
+       `__truncated__` reads as a note, and the macOS 512-service cap is only a
+       note (no `truncated` flag). The `capture_sources` `enabled` value is the
+       configured state, not proof that rows are being captured (Linux and
+       macOS answer a source enabled with zero rows).
      - Wire reference: `docs/user-manual/mcp.md` (row 246) and
        `docs/user-manual/rest-api.md`; audit rows:
        `docs/user-manual/audit-log.md`; per-kind tables and limits:
-       `docs/user-manual/device-management.md`; upgrade note:
-       `docs/user-manual/upgrading.md`.
-     - Recorded by the change author; ADR-owner acceptance pending.
+       `docs/user-manual/device-management.md` (also the grants an automation
+       account needs); upgrade note: `docs/user-manual/upgrading.md`.
+     - Rulings 1 to 4 were given by Dave Rae in session on 2026-11-29 and
+       rulings 5 to 8 on 2026-11-30; the change author recorded them here.
+       Defaults marked "owner may overrule" above remain the author's.
 
 ## Interim rules (until the named follow-ups ship)
 
