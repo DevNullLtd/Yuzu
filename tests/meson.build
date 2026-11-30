@@ -1253,12 +1253,13 @@ endif
 # (agent_shard_e_tags) created BEFORE the Windows cases that will fill it. Shard D measured about
 # 105s of its 240s on the Windows rig (44%, against the 50% budget rule); the F2 Windows cases
 # hold floors of 300 ms to 2 s each and would take D past that rule, so they carry [f2sentinel]
-# and NOT [7877], and run here. Every other shard carries ~[f2sentinel]. TODAY E holds only the
+# and NOT [7877], and run here. Every other shard carries ~[f2sentinel]. E holds the
 # cross-platform pure cases of tests/unit/test_spark_file_sentinel.cpp (they compile on every
-# platform, so E is non-empty on Linux, macOS and Windows and the checker's 'matched ZERO cases'
-# guard holds); its Windows case time is NOT measured, because the Windows cases do not exist
-# yet. Budget when they land: at most 100s standalone on the rig; past that, split E before
-# merging, never raise its timeout.
+# platform, so E is non-empty on Linux and macOS and the checker's 'matched ZERO cases' guard
+# holds) and, on Windows, the parent-watch mechanism cases of test_spark_mechanism.cpp. The
+# Windows figure and its source are in the message of the commit that added the last of those
+# cases, because it rots. Budget: at most 100s standalone on the rig; past that, split E, never
+# raise its timeout.
 #
 # The real-DISM cases ([actions][windows_optional_features] in
 # test_windows_optional_features_local_dispatcher.cpp ~157-237) stay in ONE shard
@@ -1350,8 +1351,8 @@ agent_shard_specs = {
 # `meson test`, so the shards must build it first.
 agent_shard_deps = [reserved_name_fixture_plugin, invalid_name_fixture_plugin, retired_name_fixture_plugin, abi3_fixture_plugin, abi4_declared_fixture_plugin, firewall_plugin_lib]
 # Per-shard meson timeouts. Only shard C is raised (#7135); A, B, D and E keep the old single
-# entry's 240s, because only C was measured to need more. E's 240s is NOT sized against a
-# measurement (see SHARD E above: its Windows cases do not exist yet). D's 240s is sized against its
+# entry's 240s, because only C was measured to need more. E's 240s sits over a measured
+# standalone case time under its 100s budget (see SHARD E above). D's 240s is sized against its
 # measured case time, about 105s for the 84 [7877] cases on the Windows rig (before dev's 7 File cases were merged in, not yet measured): 44% of 240s, under
 # the 50% budget rule, and about 2.3x headroom, in line with A's 240s over its ~98s once [7877]
 # is out. The figure and its source are in the commit message that added D, because it rots.

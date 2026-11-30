@@ -5180,11 +5180,12 @@ run; the CI figure is the #8852 acceptance criterion and is not yet measured.
 Shard E (#7877 F2) is the dedicated `[f2sentinel]` shard for the File parent-directory watch,
 created before the Windows cases that will fill it: about 40 Windows cases with floors of
 300 ms to 2 s each would take shard D past the 50% budget rule, so they carry `[f2sentinel]`
-and not `[7877]`. Today E holds only the cross-platform pure cases of
+and not `[7877]`. E holds the cross-platform pure cases of
 `tests/unit/test_spark_file_sentinel.cpp`, which compile on every platform, so E is non-empty
-on Linux, macOS and Windows and the checker's `matched ZERO cases` guard holds. Its Windows
-case time is not measured (those cases do not exist yet); the budget when they land is at
-most 100 s standalone on the rig, and past that E is split, never given a longer timeout.
+on Linux and macOS and the checker's `matched ZERO cases` guard holds, and on Windows the
+parent-watch mechanism cases of `test_spark_mechanism.cpp`: 71 cases in 59 s standalone on
+the Windows rig (one box, author-reported, not a CI run; 25% of E's 240 s). The budget is at
+most 100 s standalone on the rig; past that E is split, never given a longer timeout.
 Every CI leg selects the shards by `--suite agent` (ci.yml Linux step and Windows step,
 nightly.yml windows-asan) or runs `meson test` unfiltered (macOS, nightly and
 sanitizer legs); none selects the old entry name. `agent tsan-heavy checkpoints`

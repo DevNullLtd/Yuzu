@@ -21,6 +21,11 @@
  * directory is sampled on its own schedule (5 s by default, operator-settable at
  * boot, 0 = off; path_verify_interval), run by the
  * File mechanism itself and NOT coalesced onto the SparkEngine's timer wheel.
+ * Since #7877 F2 the File mechanism also holds one extra directory handle and one
+ * small read per DISTINCT parent of the directories it holds (the parent watch),
+ * and runs one identity check per watched directory per namespace change that
+ * names it, at most one per 5 s per directory: O(distinct parents) resident,
+ * event-driven work on top.
  * The Windows Registry mechanism does the same per idle, healthy watch of either mode (an
  * Ancestor-mode watch since #7877 item 33; not the empty-subkey root-key watch, which has no
  * path to resolve) (#7836) WHEN ENABLED (off by default; opt-in at boot, floor 5 s): at the
@@ -336,9 +341,12 @@ public:
 /// by default, every 5 s, and the operator can set the interval at boot with
 /// --spark-file-path-verify-interval SECONDS (#7877 item 48); the value reaches the
 /// factory below through this pure helper. The default does NOT change here: 5 s.
-/// Zero is OFF, with no verification of any kind: a renamed, moved or replaced watched
-/// directory stays healthy with no fault reported, and a directory that cannot be verified
-/// is no longer faulted. A value of 1..4 is raised to the 5 s floor, a value above the ceiling
+/// Zero switches the PERIODIC check off. It does not switch off the mechanism's watch on each
+/// watched directory's parent (#7877 F2), which has no setting: where that watch is armed a
+/// renamed, moved or replaced directory is still noticed at zero (one check at each
+/// establishment and one after each change that names the directory); where it is not armed,
+/// such a directory stays healthy with no fault reported, and a directory that cannot be
+/// verified is not faulted. A value of 1..4 is raised to the 5 s floor, a value above the ceiling
 /// is lowered to it. A NEGATIVE value maps to the default (verification stays ON): that
 /// is defence for a direct caller of this helper, because the command-line check refuses
 /// a negative value before it can reach here. Unlike the Registry helper below, where a
@@ -739,9 +747,7 @@ struct FileMechanismTestControls {
     bool release_suppressed_completions{false};
 
     // ── Parent-directory watch, the "sentinel" (#7877 F2) ────────────────────────────────────
-    // DECLARED AHEAD OF THE MECHANISM CODE THAT READS THEM: until that code lands,
-    // spark_file.cpp ignores every field in this group. Each comment below is the contract the
-    // mechanism code implements.
+    // Each comment below is the contract spark_file.cpp implements.
 
     /// Forces the unarmed state for every probe built after the call: no parent directory is
     /// opened and the member records the reason `disabled`. Replaced on every call, like the
@@ -841,8 +847,7 @@ struct FileMechanismDebugCounters {
                                            ///< so a test asserting an exact count must allow for it
 
     // ── Parent-directory watch, the "sentinel" (#7877 F2) ────────────────────────────────────
-    // DECLARED AHEAD OF THE MECHANISM CODE THAT FILLS THEM: until that code lands every field
-    // in this group reads zero. Test-visible only; nothing here is exported as a metric.
+    // Test-visible only; nothing here is exported as a metric.
     // "Sentinel-driven" checks are counted apart from verify_launched and its siblings above,
     // which keep meaning "periodic".
 

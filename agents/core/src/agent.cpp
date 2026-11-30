@@ -1710,8 +1710,9 @@ public:
                     if (file_path_verify.count() == 0) {
 #ifdef _WIN32
                         spdlog::warn("SparkEngine: File path verification: OFF (interval 0); "
-                                     "a renamed, moved or replaced watched directory is not "
-                                     "detected and an unverifiable one is not faulted");
+                                     "a renamed, moved or replaced watched directory is "
+                                     "detected only where its parent directory can be watched, "
+                                     "and not at all where it cannot");
 #else
                         spdlog::info("SparkEngine: File path verification: off "
                                      "(Windows only; ignored)");

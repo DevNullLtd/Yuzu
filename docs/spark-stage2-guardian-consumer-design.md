@@ -92,7 +92,9 @@ history:
     **#4676 is NOT resolved by this change** (it is partly addressed: File, local NTFS, sampled);
     still open there: filesystems that give no file id (reported on one FAT32 volume, author-reported,
     to go undetected), SMB and ReFS (untested), an ancestor shelter whose own parent is renamed,
-    a rename away and back between two samples, and, for the Registry twin (#7836), a rename followed by a re-creation of the path before the next sample (detected from #7877 item 31 R1 when the opt-in check is on and the held name is readable; residuals in docs/spark-flip-gate.md). The
+    a rename away and back between two samples (the last two are addressed, where the parent
+    directory can be watched on local NTFS, by the File parent watch of #7877 F2; a shelter whose
+    parent cannot be watched is only re-confirmed about every 300 s), and, for the Registry twin (#7836), a rename followed by a re-creation of the path before the next sample (detected from #7877 item 31 R1 when the opt-in check is on and the held name is readable; residuals in docs/spark-flip-gate.md). The
     statement below that a rename of the PARENT is refused while the handle is open rests on the
     2026-09-21 probe (three runs); the File code comment that a handle follows its directory when
     "an ancestor" is renamed is NOT backed by any run and has been reworded.
@@ -1747,9 +1749,12 @@ completion in 30 s. After a failed completion the old handle stays dead until re
 File mechanism was not run against a rename when that probe was written: its outcome was
 inferred from these results and `process_completion_locked`. Since #5719 item 5 (2026-11-14) it
 has been run on local NTFS, and it now detects a rename or move of the watched directory by
-sampling (see the 2026-11-14 entry in the history above); that does not cover a share, a
-filesystem that gives no file id, or an ancestor shelter, where a rename or delete still leaves
-coverage at `Notification` while the target path is unwatched. #4676 tracks the resolution and
+sampling (see the 2026-11-14 entry in the history above), and since #7877 F2 also through a
+watch on the watched directory's parent (and on the parent of an ancestor shelter), where that
+parent can be watched; that does not cover a share, a filesystem that gives no file id, or a
+directory or shelter whose parent cannot be watched (a shelter in that state is only
+re-confirmed about every 300 s), where a rename or delete can still leave coverage at
+`Notification` while the target path is unwatched. #4676 tracks the resolution and
 is NOT closed by this change. Until it is, a reader must treat File `Notification` as
 unconfirmed for a target that could be renamed on those filesystems, and a post-establishment
 write to the original path is only a point-in-time liveness check. Raw transcripts: `docs/spark-rebuild-baselines/raw/4659-file-rename-probe.txt`. (d)

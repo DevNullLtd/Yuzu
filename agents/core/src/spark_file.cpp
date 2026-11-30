@@ -22,6 +22,14 @@
  * ancestor watch that survives a deleted+recreated parent, and arm-before-check
  * ordering (ReadDirectoryChangesW issued before anything reads state).
  *
+ * Since #7877 F2 it also ports guard_file's watch on the PARENT of each held
+ * directory (a watched directory, or an ancestor shelter): one shared,
+ * refcounted ParentSentinel per distinct parent, a directory-name-only read
+ * whose records owe the named directory an identity check. The worker owns
+ * that I/O, its cancel and its drain (sentinel_retiring_, and stop() after the
+ * join); see the "parent-directory watch" block below. The mechanism is still
+ * one IOCP and one worker; a third detached lane carries the re-arm jobs.
+ *
  * WHY THE PR-B2 SHAPE (issues #2012/#3840). Before this PR, watch() ran
  * blocking OS calls (fs::is_directory / CreateFileW, and on absence an
  * unbounded nearest-ancestor walk) directly under mu_ — and since the engine
@@ -220,10 +228,13 @@ constexpr std::size_t kProbeLaneCap = 16; ///< concurrent detached discovery-pro
 /// SAMPLED check: a rename is noticed up to one interval late (at up to a few hundred
 /// watched directories; beyond that the lag grows with the directory count,
 /// docs/spark-flip-gate.md, cost item), and a rename away
-/// and back between two samples is not noticed at all (nothing was lost). This is
+/// and back between two samples is not noticed BY THIS CHECK (the parent-directory
+/// watch, #7877 F2, notices it where that watch is armed). This is
 /// the DEFAULT (kFilePathVerifyDefault, spark_mechanism.hpp), not a measured value.
 /// The operator sets it at boot with --spark-file-path-verify-interval (#7877 item
-/// 48) and 0 turns the whole check OFF: verify_scheduled() is the one gate. The test
+/// 48) and 0 turns the PERIODIC check off: verify_scheduled() is its one gate. Zero does
+/// not switch off the checks the parent-directory watch drives, which have their own
+/// predicate and never read this interval. The test
 /// control FileMechanismTestControls::path_verify_interval can still raise it from off
 /// to a positive value but never switches it off (zero there means "leave unchanged").
 constexpr std::chrono::milliseconds kFilePathVerifyInterval = kFilePathVerifyDefault;
@@ -860,7 +871,9 @@ struct DirWatch {
     bool coverage_report_due{false};
 
     // Directory-identity verification (#5719 item 5). Real directories in Target
-    // mode only: an ancestor shelter entry is never verified. A watch
+    // mode only: an ancestor shelter entry is never verified this way (since #7877 F2
+    // it is guarded by the watch on ITS parent, an identity compare at attach, and a
+    // slow re-confirmation while that watch is unarmed). A watch
     // whose directory was renamed or replaced keeps a healthy-looking read
     // outstanding on a handle that follows the OLD directory; nothing completes
     // and nothing faults. The owner therefore re-opens the PATH periodically on
@@ -2174,8 +2187,10 @@ private:
     // OLD name, the watch stays Healthy, and a change at the watched PATH is never
     // seen. Nothing completes, so the completion path cannot notice. The owner
     // therefore re-opens the path on a detached worker every
-    // path_verify_interval() (OFF when that is zero, #7877 item 48: no verification
-    // of any kind is then scheduled) and compares identities. One detached thread per
+    // path_verify_interval() (OFF when that is zero, #7877 item 48: no PERIODIC
+    // verification is then scheduled; the parent-directory watch below still drives a
+    // check at each establishment and after each record naming the directory) and
+    // compares identities. One detached thread per
     // verification per interval, per watched directory: steady state is
     // O(watched directories), not O(rules).
     //
@@ -2184,11 +2199,13 @@ private:
     // id; and a watch whose check could not decide kVerifyUnverifiableFaultStreak
     // times in a row (reported faulted, kReasonUnverifiable). What it does NOT
     // cover (documented residuals, not claims): an ANCESTOR SHELTER entry is never
-    // verified, and whether a rename of an ancestor of the watched directory
-    // moves the handle is UNMEASURED here (docs/spark-stage2-guardian-consumer-
-    // design.md records that a parent rename is refused while the handle is
-    // open); a watch whose directory gave no usable identity (never verified); a
-    // rename away and back between two samples (nothing was lost); and a
+    // verified by this periodic check (the parent-directory watch covers it where it
+    // is armed); a rename of an ancestor of a HELD directory is refused by Windows
+    // while the handle is open (measured on one build of local NTFS, four rename
+    // APIs, #7877 F2 probe P2), so one level of parent watch is enough there; a watch
+    // whose directory gave no usable identity (never verified); a rename away and
+    // back between two samples (not seen by this check; seen by the parent-directory
+    // watch where armed); and a
     // verification that hangs (it pins one of kVerifyLaneCap slots and that watch
     // stays unverified). Detection is sampled: up to one interval deaf (at up to a few
     // hundred watched directories; beyond that the lag grows with the directory count,
@@ -4364,12 +4381,11 @@ private:
                     // nothing to the IOCP).
                     // Gated on the interval being non-zero (#7877 item 48): at zero
                     // the due time below is always <= now, which would be a zero
-                    // timeout (a hot sweep spin), so with verification off this
-                    // clause adds no deadline and does not set `any`; an idle watch
-                    // then waits INFINITE like any other. Zero is only reachable at
-                    // construction (the test control never switches it off), so no
-                    // verification can be in flight here at zero. A future runtime
-                    // switch to off MUST keep polling an outstanding verify_call here.
+                    // timeout (a hot sweep spin), so with the periodic check off this
+                    // clause adds no deadline and does not set `any`. An outstanding
+                    // check is polled by the clause ABOVE, whatever the interval is
+                    // (#7877 F2: a check staged for sentinel debt can be in flight at
+                    // zero).
                     // A watch already due while every lane slot is taken waits on a slot,
                     // not on the clock: a zero timeout here would spin the sweep. (Due
                     // with a free slot but more due than slots keeps the zero timeout:
@@ -4512,10 +4528,11 @@ private:
                             .fetch_add(1, std::memory_order_relaxed);
                     // Safety net for a launch that did not start (LaunchFailed, or a
                     // pass that threw): retry after the admission seed instead of a
-                    // full interval. A REFUSAL (lane full) is no longer expected: the
-                    // sweep stages only into free slots (picks, sweep_probes_locked),
-                    // so verify_refused staying 0 is the tripwire that admission and
-                    // the lane agree.
+                    // full interval. A REFUSAL (lane full) is not expected in
+                    // production: the sweep stages only into free slots (picks,
+                    // sweep_probes_locked), so verify_refused staying 0 is the tripwire
+                    // that admission and the lane agree. (A test reaches it by lowering
+                    // the lane's own cap, the verify_lane_cap control.)
                     if (vw && vw->verify_gen == pl.gen) {
                         const auto t = Clock::now();
                         vw->last_verify_at = t - path_verify_interval() + admission_seed();
