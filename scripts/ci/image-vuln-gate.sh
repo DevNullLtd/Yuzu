@@ -720,8 +720,8 @@ run_grype() {
         GRYPE_DB_VALIDATE_AGE=true GRYPE_DB_MAX_ALLOWED_BUILT_AGE=72h GRYPE_DB_REQUIRE_UPDATE_CHECK=false \
         GRYPE_CHECK_FOR_APP_UPDATE=false "$GRYPE" "$@"
 }
-run_grype "$RESOLVE_DEADLINE" --version > "$WORK/grype-version" 2>/dev/null || true
-grep -qx "grype ${GRYPE_VERSION}" "$WORK/grype-version" || die "$GRYPE is not grype ${GRYPE_VERSION}"
+run_grype "$RESOLVE_DEADLINE" --version > "$WORK/grype-version" 2>"$WORK/grype-version.err" || true
+grep -qx "grype ${GRYPE_VERSION}" "$WORK/grype-version" || die "$GRYPE is not grype ${GRYPE_VERSION} ($(head -c 300 "$WORK/grype-version.err" | tr '\n' ' '))"
 
 # The DB and layer cache: always a fresh, empty directory of this run.
 CACHE="$WORK/cache"

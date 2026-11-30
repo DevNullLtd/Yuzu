@@ -39,6 +39,24 @@ This describes the build in a fresh deployment (see "Deployment contract (hard c
 
 **Census resync.** The flag works only on an agent that runs the Spark detection path (`prefer_spark`, off in every agent today); on the legacy path it has no effect. This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every agent runs this build, and this page is not a procedure for a rolling or mixed-version upgrade. There is no agent-to-server feedback: the server's `agents=<N>` and the `census_resync` counter count dispatches, not applications. To confirm that an agent applied a flagged push, look for `Guardian: census resync requested (marked=N, full_sync=<bool>, path=<spark|legacy>)` in its log; an agent that prints no such line did not apply the request. On the server, read `GET /api/v1/guaranteed-state/rules/{rule_id}/status` and compare the rows' `updated_at` with the push time (the fleet status counts `compliant_rules` and `drifted_rules` are always 0 and cannot confirm it).
 
+## Behaviour change: Windows `hardware.disks` reports the drive's own bus and media type
+
+This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build, and this page is not a procedure for a rolling or mixed-version upgrade.
+
+**In short.** Affected: anyone who reads or matches the Windows rows of `hardware.disks`, directly or through the device record's `disk` section and disk summary. To do: update filters, parsers and exports that match the old `interface` or `media_type` values, and expect one changed `disk` section from each Windows device with a disk at its first sync.
+
+**What changed.**
+
+- `interface` was the WMI storage-stack label (`InterfaceType`, for example `SCSI`, `IDE` or `USB`; an NVMe drive read `SCSI`). It is now the bus the drive itself reports, as one of the lower-case tokens `nvme`, `sata`, `usb`, `sas`, `virtual`, `scsi`, `raid`, `iscsi`, `sd`, `mmc` or `spaces`, else `unknown`. A drive on a bus none of these names (for example Fibre Channel, ATAPI, 1394 or UFS) reads `unknown`. Only `nvme` has been measured on real hardware.
+- `media_type` was derived from the WMI media text, so an SSD read `HDD`. `SSD` and `HDD` now come from the drive's own seek-penalty answer, and a drive that gives none reads `unknown`. `Removable` is unchanged.
+- A drive that cannot be opened or queried, has no index or an index of 64 or more, or whose disk number no longer holds the same device when checked again reads `unknown` bus and media (a removable drive still reads `Removable`), with no status.
+- When the read as a whole cannot be used, the rows keep index, model and size and the result is `CONSTRAINED` / `PARTIAL` with `windows:disks:call_in_progress`, `windows:disks:abandoned_call_pending`, `windows:disks:deadline_exceeded` or `windows:disks:probe_unverified` (the Result status table in `agents/plugins/hardware/README.md` says what each means).
+- A failed first Windows disk query now declares `wmi:disks:<cause>` (`CONSTRAINED`, `PERMISSION_DENIED` or `UNAVAILABLE`), and the record's `disk` section carries that status instead of reading `ok` and empty. A failure that also leaves manufacturer and model `unknown` skips that record cycle, as before.
+- A pipe in a Windows disk model is written `\|`, a backslash `/`, and a carriage return or line feed a space.
+
+**What to do.** Change anything that matches `SCSI`, `IDE` or `USB` as an interface, or that expects every fixed disk to read `HDD`. Each Windows device with a disk sends one changed `disk` section at its first sync after the upgrade; its disk summary changes where the media type or the model text does.
+
+
 ## ⚠️ Breaking: a run is `succeeded` only when every intended device succeeded, silent devices time out, and an empty target answers `422` (#2673, #2650)
 
 This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build, and this page is not a procedure for a rolling or mixed-version upgrade.
