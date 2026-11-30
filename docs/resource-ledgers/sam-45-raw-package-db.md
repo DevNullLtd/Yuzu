@@ -4,10 +4,12 @@ New or modified owned resources in `agents/shared/` (`pkgdb_budget.hpp`, `dpkg_s
 `rpmdb_parsers.hpp`, `posix_secure_read.hpp`), in agent-core (`agents/core/include/yuzu/agent/pkgdb_read.hpp`, the
 reader, shared with the file-list reads) and in `agents/plugins/installed_apps/src/`
 (`installed_apps_pkgdb_read.hpp`, which now holds only `read_host_packages_bounded`; `installed_apps_plugin.cpp`,
-`installed_apps_inventory.hpp`, `installed_apps_parsers.hpp`). Entries name functions, types and members, never
+`installed_apps_inventory.hpp`, `installed_apps_parsers.hpp`), plus the macOS receipt parser in agent-core
+(`macos_receipt_plist.hpp`, its own section below). Entries name functions, types and members, never
 line numbers, so a later edit to a header cannot leave one stale.
-The whole read runs on one `bounded_call_ex` worker, and every handle below is created and closed on that
-worker. Where a path is not covered, the entry says so.
+The whole package-database read runs on one `bounded_call_ex` worker, and every handle of that read is created
+and closed on that worker (the receipt parser's section states its own thread). Where a path is not covered, the
+entry says so.
 
 ## Resources
 
@@ -295,7 +297,8 @@ opens on a host with none). What it adds is below. Every handle is created and c
   gone before the list phase, so one `read_package_files` call reads at most twice `dpkg_max_bytes` of dpkg text:
   the status text under the first and the list text under the second. This is deliberate (`read_dpkg` is shared
   unchanged with the `installed_apps` path); the `Limits::dpkg_max_bytes` comment says so. The kept bound of the
-  list text is `Limits::file_list_max_kept_bytes` (32 MiB), the same figure the rpm read of this function takes.
+  list text starts from the one `Limits::file_list_max_kept_bytes` (32 MiB) allowance `read_package_files` holds;
+  what the lists leave of it is written back and is the rpm read's kept bound.
 - **Owner type:** a local value (counters plus the `expired` closure).
 - **Release point:** function exit. **Transfer:** by `PkgDbBudget&` to `parse_dpkg_list` and
   `dpkg_updates_failure`; never copied.
@@ -355,6 +358,9 @@ constants that are never released.
 - `tests/unit/test_rpmdb_parsers.cpp`: `blobs_of_sqlite` owns the connection and the statement with `std::unique_ptr`
   (the connection first, before the `REQUIRE` on the open result, so a failed open still closes; the statement
   declared after it so it is finalized first). This closes finding `qe-6-raw-sqlite-handle-in-test`.
+- `tests/unit/test_pkgdb_file_list.cpp`: `double_rows` owns its sqlite connection in a `SqliteDb`
+  (`std::unique_ptr` with `sqlite3_close`), taken before the open result is asserted and released at scope exit on
+  every path, a failed assertion included.
 - `tests/unit/test_pkgdb_file_list.cpp`: `append_rows_of` owns its sqlite connection with a `std::unique_ptr` (declared
   before the `REQUIRE` on the open result, so a failed open still closes); the roots are `TempDir` with the
   `yuzu_test_pkgdb_files_` prefix, and the symlink case links only inside its own scratch root.

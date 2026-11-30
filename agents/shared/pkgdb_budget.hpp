@@ -83,8 +83,8 @@ inline constexpr std::uint64_t kPkgDbMaxItemBytes = 256ull * 1024 * 1024;
 
 using PkgDbVoid = std::expected<void, PkgDbCause>;
 
-/// Rows, bytes read, bytes kept and time one read may spend. Plain arithmetic, never sticky: an
-/// exact fill is admitted, the next charge is refused. `expired` may be empty
+/// Rows, bytes read, bytes kept and time one read may spend. The charges are plain arithmetic, never
+/// sticky: an exact fill is admitted, the next charge is refused. `expired` may be empty
 /// (no deadline); it is called from check_time() only, so a reader decides how
 /// often a clock read is worth paying for. An `expired` that throws never escapes: check_time() is
 /// also called from a C callback, so it answers `unreadable`, and keeps answering it.

@@ -75,7 +75,7 @@
  * read_package_files (the file lists of one package name): the answer is every instance of the name
  * that has files on disk, with its file list, all-or-nothing on any failure in either database.
  * Detection differs from read_host_packages in one respect: BOTH databases are queried. dpkg is read
- * first and is consulted when a stanza is installed (the test above); the rpm database is then ALWAYS
+ * first and is consulted when any stanza is in a state with files; the rpm database is then ALWAYS
  * read, so a stray installed dpkg stanza on an rpm host cannot hide the rpm packages. Instances come back
  * dpkg's first, each naming its ecosystem, and `database_found` says whether either database exists; no
  * instance with `database_found` set is "not installed" and with it clear is "no database".
@@ -1063,8 +1063,8 @@ struct PackageInstance {
 
 /// The answer for one package name. `failure` set means NOTHING was returned (no instances,
 /// `database_found` clear). Otherwise `database_found` says a package database exists (a dpkg roster
-/// holding an installed stanza, or an rpm database holding a package) and `instances` are the name's
-/// instances in it, dpkg's first, empty when the package is not installed: found with no instances is
+/// holding a stanza in a state with files, or an rpm database holding a package) and `instances` are
+/// the name's instances in it, dpkg's first, empty when the package is not installed: found with no instances is
 /// "not installed", not found is "no package database".
 /// Which limit a `row_cap` failure names: dpkg, `dpkg_status:row_cap` is max_instances or the roster's own
 /// row cap (max_packages) and `dpkg_list:row_cap` is max_files; rpm, `<container>:row_cap` (rpm_sqlite,
