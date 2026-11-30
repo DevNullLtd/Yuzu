@@ -426,10 +426,12 @@ KvSecured secure_or_recover_kv_db_files(const std::filesystem::path& db,
                 false};
     }
     spdlog::error("KvStore: kv_store.db at {} {}; it was moved aside unread to {} and a fresh "
-                  "empty store is created. Not carried over: Guardian rules, baselines, the "
-                  "ordering epoch, the held policy generation and undelivered journal records, "
-                  "daily-sync state and settings, and plugin storage. Of the aside stores named "
-                  "no later than this one, the newest {} are kept",
+                  "empty store will be created. Not carried over: Guardian rules, baselines, the "
+                  "ordering epoch, the held policy generation, undelivered journal records and the "
+                  "lost-event ledger, daily-sync state and settings, and plugin storage (the "
+                  "firewall quarantine record, the saved firewall policy and the disabled-rules "
+                  "list included). Of the aside stores named no later than this one, the newest {} "
+                  "are kept",
                   name, why, yuzu::win::from_wide(moved.dest->c_str()),
                   kv_quarantine::kKeepRefused);
     for (const auto& pruned : moved.pruned)
