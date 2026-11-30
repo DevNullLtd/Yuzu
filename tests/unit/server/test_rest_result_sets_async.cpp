@@ -300,7 +300,7 @@ struct AsyncHarness {
                             with_instruction_store ? instr.get() : nullptr,
                             tracker.get(), /*schedule_engine=*/nullptr,
                             /*approval_manager=*/nullptr,
-                            /*tag_store=*/nullptr, /*audit_store=*/nullptr, /*service_group_fn=*/{},
+                            /*tag_store=*/nullptr, /*audit_store=*/nullptr,
                             /*tag_push_fn=*/{}, inventory,
                             /*product_pack_store=*/nullptr, /*sw_deploy_store=*/nullptr,
                             /*device_token_store=*/nullptr, /*license_store=*/nullptr,

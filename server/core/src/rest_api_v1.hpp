@@ -339,7 +339,6 @@ public:
     using AuditFn = std::function<bool(const httplib::Request&, const std::string& action,
                                        const std::string& result, const std::string& target_type,
                                        const std::string& target_id, const std::string& detail)>;
-    using ServiceGroupFn = std::function<void(const std::string& service_value)>;
     using TagPushFn = std::function<void(const std::string& agent_id, const std::string& key)>;
     /// Guardian rule push fan-out (contract step 3 / G12): resolve the scope →
     /// in-scope agents, build the GuaranteedStatePush from the store, and deliver via
@@ -505,7 +504,7 @@ public:
         QuarantineStore* quarantine_store, ResponseStore* response_store,
         InstructionStore* instruction_store, ExecutionTracker* execution_tracker,
         ScheduleEngine* schedule_engine, ApprovalManager* approval_manager, TagStore* tag_store,
-        AuditStore* audit_store, ServiceGroupFn service_group_fn = {}, TagPushFn tag_push_fn = {},
+        AuditStore* audit_store, TagPushFn tag_push_fn = {},
         InventoryStore* inventory_store = nullptr, ProductPackStore* product_pack_store = nullptr,
         SoftwareDeploymentStore* sw_deploy_store = nullptr,
         DeviceTokenStore* device_token_store = nullptr, LicenseStore* license_store = nullptr,
@@ -663,7 +662,7 @@ public:
         QuarantineStore* quarantine_store, ResponseStore* response_store,
         InstructionStore* instruction_store, ExecutionTracker* execution_tracker,
         ScheduleEngine* schedule_engine, ApprovalManager* approval_manager, TagStore* tag_store,
-        AuditStore* audit_store, ServiceGroupFn service_group_fn = {}, TagPushFn tag_push_fn = {},
+        AuditStore* audit_store, TagPushFn tag_push_fn = {},
         InventoryStore* inventory_store = nullptr, ProductPackStore* product_pack_store = nullptr,
         SoftwareDeploymentStore* sw_deploy_store = nullptr,
         DeviceTokenStore* device_token_store = nullptr, LicenseStore* license_store = nullptr,
