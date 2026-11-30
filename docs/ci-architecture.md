@@ -5183,7 +5183,9 @@ floors of 300 ms to 2 s each and would take shard D past the 50% budget rule, so
 `[f2sentinel]` and not `[7877]`. E holds the cross-platform pure cases of
 `tests/unit/test_spark_file_sentinel.cpp`, which compile on every platform, so E is non-empty
 on Linux and macOS and the checker's `matched ZERO cases` guard holds, and on Windows the
-parent-watch mechanism cases of `test_spark_mechanism.cpp`: 83 cases in 66 s standalone on
+parent-watch mechanism cases of `test_spark_mechanism.cpp`. The Windows figure is the whole
+`[f2sentinel]` selection, cross-platform pure cases included (38 of the 83 cases; the 38 are the
+whole of E on Linux): 83 cases in 66 s standalone on
 the Windows rig (`yuzu_agent_tests.exe "[f2sentinel]"`, one box, author-reported, 2026-11-30,
 measured at commit 40fd941ddd (65 s at 7314cb4898, whose source is the same), not a CI run; 28% of E's 240 s). Re-measure it whenever a case
 is added to E. The budget is at most 100 s standalone on the rig; past that E is split, never
