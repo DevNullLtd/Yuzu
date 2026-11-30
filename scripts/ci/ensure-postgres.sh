@@ -201,9 +201,11 @@ if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
   # disk, a failed recovery); every docker-path ::error shows its tail, so the
   # job log does not need a box login. Each line is indented, so a replayed
   # log line that starts with "::" is never read as a workflow command (the
-  # verify-healthcheck-invariants.sh idiom).
+  # verify-healthcheck-invariants.sh idiom). Plain `timeout` (not
+  # --foreground) so the whole process group is killed at 10 s and sed sees
+  # EOF even if a docker wrapper forked a child; neither side keeps fd 9.
   show_container_log() {
-    timeout --foreground 10 docker logs --tail 20 "$CONTAINER" 2>&1 9>&- | sed 's/^/    /' >&2 || true
+    timeout 10 docker logs --tail 20 "$CONTAINER" 2>&1 9>&- | sed 's/^/    /' 9>&- >&2 || true
   }
   LOCK_HELD=0
   if command -v flock >/dev/null 2>&1; then
@@ -264,13 +266,13 @@ if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
   # name, so it cannot overwrite the runner value), and
   # YUZU_CI_PG_RESTART_PER_JOB in the runner environment. "0" in EITHER turns
   # the restart off, so neither source can turn it back on over the other;
-  # unset, empty or "1" leaves it on; any other value warns and leaves it on.
+  # unset, empty or "1" leaves it on; any other value warns and is ignored.
   RESTART_OFF=0
   for knob in "${YUZU_CI_PG_RESTART_PER_JOB_VAR:-}" "${YUZU_CI_PG_RESTART_PER_JOB:-}"; do
     if [[ "$knob" == "0" ]]; then
       RESTART_OFF=1
     elif [[ -n "$knob" && "$knob" != "1" ]]; then
-      echo "::warning::ensure-postgres: YUZU_CI_PG_RESTART_PER_JOB='${knob//[^A-Za-z0-9_]/?}' is not '0' or '1'; only the exact value 0 turns the per-job restart off, so this value leaves it on" >&2
+      echo "::warning::ensure-postgres: YUZU_CI_PG_RESTART_PER_JOB='${knob//[^A-Za-z0-9_]/?}' is not '0' or '1'; only the exact value 0 turns the per-job restart off, so this value is ignored" >&2
     fi
   done
   if [[ -n "$AGENT_IDX" && "$LOCK_HELD" == "1" && "$RESTART_OFF" == "0" \
@@ -278,7 +280,7 @@ if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
     UP_SINCE="$(docker inspect -f '{{.State.StartedAt}}' "$CONTAINER" 2>/dev/null || true)"
     # Connections still open here were left by an earlier job (a cancelled
     # job's orphan, for instance); the restart ends them, so log the count.
-    CLIENTS="$(timeout --foreground 10 docker exec "$CONTAINER" psql -U yuzu -d yuzu_test -Atc \
+    CLIENTS="$(timeout 10 docker exec "$CONTAINER" psql -U yuzu -d yuzu_test -Atc \
       "SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'client backend' AND pid <> pg_backend_pid()" \
       9>&- 2>/dev/null || true)"
     if RESTART_ERR="$(timeout --foreground -k 5 90 docker restart -t 30 "$CONTAINER" 9>&- 2>&1 >/dev/null)"; then

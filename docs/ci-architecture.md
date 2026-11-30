@@ -4815,10 +4815,10 @@ Resolution order inside the script:
    *Kill switch.* Set the repository variable `YUZU_CI_PG_RESTART_PER_JOB` to
    `0`; no code change or runner login is needed. The four Ensure steps pass
    it in as `YUZU_CI_PG_RESTART_PER_JOB_VAR`; the runner environment's
-   `YUZU_CI_PG_RESTART_PER_JOB` is read too. `0` in either one turns the
-   restart off, so neither source can turn it back on over the other. Only
-   the exact value `0` turns it off; `1` or empty leaves it on, and any other
-   value warns and leaves it on. Before turning it off after a restart timed
+   `YUZU_CI_PG_RESTART_PER_JOB` is read too. `0` in either source turns the
+   restart off; the other source cannot override it. Only the exact value `0`
+   turns it off; `1` or empty leaves it on, and any other value warns and is
+   ignored. Before turning it off after a restart timed
    out, confirm with `docker ps` that no restart of that container is still
    pending, or the next job can lose its database mid-test the same way.
    Flipping it changes CI behaviour without a commit, so record the reason in
