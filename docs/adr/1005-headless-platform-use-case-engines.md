@@ -2479,7 +2479,9 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
        every step of `POST /api/v1/bundles` and the MCP tool `execute_bundle`
        (a `service_scoped` field on the dispatch caller, #9162; MCP also checks
        `Execution:Execute`). That closes the gap this ruling accepted on
-       2026-11-30, in this change instead of a follow-up.
+       2026-11-30, in this change instead of a follow-up. The owner
+       superseded the deferral on 2026-12-01 (PR #9164, issue comment
+       7323863907).
      - **Owner ruling 6 (2026-11-30): the `process_tree` join limits are
        accepted residuals, extending ruling 2.** The tree and the connections
        are two reads taken a moment apart and matched on pid. (a)
