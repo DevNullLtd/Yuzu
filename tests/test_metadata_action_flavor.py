@@ -17,10 +17,16 @@ The threat is an accidental edit, not hostile YAML: a committer able to hide a
 step could as easily edit this test. The files are read with PyYAML, so
 quoting, escapes, anchors and aliases, folded scalars and flow style resolve
 to the values GitHub sees (an earlier stdlib line reader could not keep up;
-owner decision 2026-11-30). The loader refuses duplicate and non-scalar keys
-everywhere, and keeps keys as their text, as GitHub reads them, so YAML 1.1
-booleans such as `on` and `yes` stay distinct keys. It reads no timestamps
-either: a date-like value stays a string, as GitHub reads it.
+owner decision 2026-11-30). The loader refuses non-scalar keys everywhere and
+duplicate keys in every mapping it builds (a mapping reached only through a
+`<<:` merge is not checked for duplicates, and a file that names the action
+may not use merge keys at all). It refuses a value under the `!!omap`,
+`!!pairs`, `!!set` or `!!binary` tag, which the checks would not walk; a `<<:`
+merge value under one is either merged as plain mappings and walked or
+refused, and a key under one keeps its text like any other. It keeps keys as
+their text, as GitHub reads them, so YAML 1.1 booleans such as `on` and `yes`
+stay distinct keys. It reads no timestamps either: a date-like value stays a
+string, as GitHub reads it.
 
 Which files: every top-level workflow in .github/workflows (`.yml` or
 `.yaml`) and every `action.yml`/`action.yaml`, all matched in any letter case,
@@ -49,13 +55,15 @@ What it pins in those files:
   checked out by name), or any string value or list item that is, as a whole,
   a reference to the action, such as the `action:` input of a generic retry
   wrapper. A whole reference is one token (no space or `*`; each `${{ }}`
-  expression read as one token) ending in a mention, optionally followed by a
-  sub-path, `@ref` or `:tag`, in one of the forms `uses` itself accepts: it
-  holds an `@` after the mention (`someone/metadata-action/sub@v6`,
-  `docker/metadata-action@${{ env.REF }}`), or it starts `docker://`, `./`
-  (a local action path) or `docker/`. A mention inside longer text (`name:`,
-  `run:`, a script, a path glob), in a plain path, URL or slug with none of
-  those forms (`tools/metadata-action`,
+  expression read as one token) that names the action, optionally followed by
+  a sub-path, `@ref` or `:tag`. It counts only in one of these forms: an `@`
+  after the first mention (`someone/metadata-action/sub@v6`,
+  `docker/metadata-action@${{ env.REF }}`), or a `docker://`, `./` (a local
+  action path) or `docker/` prefix. The `docker/` form counts with or without
+  a ref, which is stricter than `uses`. A mention inside longer text (`name:`,
+  `run:`, a script, a path glob), in a plain path, URL, slug or image name
+  with none of those forms (`tools/metadata-action`, `someone/metadata-action`,
+  `ghcr.io/docker/metadata-action:v6`,
   `${{ github.workspace }}/metadata-action/dist`,
   `https://github.com/docker/metadata-action`) and in comments is free;
 - no key is `INPUT_FLAVOR` (any letter case) and no string value or list item
@@ -85,8 +93,11 @@ vendored as a git submodule, since `git ls-files` lists only the submodule's
 gitlink, never its action.yml; a wrapper given the reference only as an
 expression (`action: ${{ vars.META_ACTION }}` or a secret), whose value lives
 outside the repository (one held in the repository's own `env:` or `inputs:`
-is still caught where it is written); and a wrapper given the owner and the
-repository as separate inputs.
+is still caught where it is written); a wrapper given a fork as a bare slug
+with no ref (`action: someone/metadata-action`), should the wrapper accept
+one; a reference whose `@` comes from an expression placed straight after the
+name (`docker/metadata-action${{ env.AT_REF }}`); and a wrapper given the
+owner and the repository as separate inputs.
 
 The real files are checked as they stand. The checks themselves are proved
 against an embedded fixture shaped like release.yml: each mutation of it must
@@ -105,6 +116,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 try:
@@ -121,11 +133,12 @@ TEXT_MENTION_RE = re.compile(r"metadata-action|ghaction-docker-meta", re.IGNOREC
 # Each `${{ ... }}` expression counts as one opaque token, so a ref such as
 # `docker/metadata-action@${{ env.REF }}` is still a reference.
 EXPR_RE = re.compile(r"\$\{\{.*?\}\}", re.DOTALL)
-# One token (no spaces or globs) ending in a mention, then an optional sub-path,
-# `@ref` or `:tag` (`rest`). is_reference() also requires one of the forms
-# `uses` accepts (REF_PREFIXES, or an `@` in `rest`), so a plain path, URL or
-# slug naming the action is not a reference.
-REF_RE = re.compile(r"[^\s*]*/(?:metadata-action|ghaction-docker-meta)(?P<rest>(?:[@:/][^\s*]*)?)", re.IGNORECASE)
+# One token (no spaces or globs) naming the action, then an optional sub-path,
+# `@ref` or `:tag` (`rest`). The prefix is lazy, so `rest` starts at the FIRST
+# mention and a second one after the `@` cannot hide it. is_reference() also
+# requires one of the reference forms (REF_PREFIXES, or an `@` in `rest`), so
+# a plain path, URL or slug naming the action is not a reference.
+REF_RE = re.compile(r"[^\s*]*?/(?:metadata-action|ghaction-docker-meta)(?P<rest>(?:[@:/][^\s*]*)?)", re.IGNORECASE)
 REF_PREFIXES = ("docker://", "./", "docker/")
 # Built with chr() so this file stays ASCII. PyYAML itself refuses U+000B and
 # U+000C anywhere (a parse error), so they need no entry here.
@@ -170,7 +183,7 @@ def sources(root=ROOT):
 
 if yaml is not None:
     class StrictLoader(yaml.SafeLoader):
-        """SafeLoader that refuses duplicate and non-scalar keys, keeps keys as text, and notes merge keys."""
+        """SafeLoader that refuses duplicate and non-scalar keys and unwalked tags, keeps keys as text, and notes merge keys."""
 
         merge_used = False
 
@@ -204,12 +217,20 @@ if yaml is not None:
 
     StrictLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _construct_mapping)
 
+    def _refuse_tag(loader, node):
+        raise yaml.constructor.ConstructorError(
+            None, None, f"tag {node.tag} refused: the checks do not walk its value", node.start_mark)
+
+    # These build tuples, sets or bytes, which walk() never enters: a step inside one would go unchecked.
+    for _tag in ("omap", "pairs", "set", "binary"):
+        StrictLoader.add_constructor(f"tag:yaml.org,2002:{_tag}", _refuse_tag)
+
 
 _PARSED = {}
 
 
 class LoaderFault(Exception):
-    """A non-YAML exception from the loader: most likely a bug in this lint, not in the file."""
+    """A non-YAML exception from the loader: a bug in this lint, or an explicit tag or nesting it cannot build."""
 
 
 def parse(text):
@@ -289,7 +310,8 @@ def file_problems(name, text):
     parsed = parse(text)
     if isinstance(parsed, LoaderFault):
         return [f"{name}: the lint's loader failed with {parsed}; this is likely a bug in "
-                f"tests/test_metadata_action_flavor.py, not in the file"], False, None, set()
+                f"tests/test_metadata_action_flavor.py, or a value under an explicit tag (`!!int`, "
+                f"`!!timestamp`) or a nesting depth the loader cannot build"], False, None, set()
     if isinstance(parsed, Exception):
         first = (str(parsed).splitlines() or [""])[0]
         return [f"{name}: not parseable under the strict loader: {type(parsed).__name__}: {first}"], False, None, set()
@@ -492,6 +514,10 @@ class SelfTest(unittest.TestCase):
                                                        "      - uses: some/wrapper@v1\n        with:\n"
                                                        "          action: someone/metadata-action/sub@v6\n", 1),
                                              "with.action: names metadata-action outside"),
+            "fork reference naming the action twice": (r.replace("      - run: echo build\n",
+                                                                 "      - uses: some/wrapper@v1\n        with:\n"
+                                                                 "          action: SomeOne/Metadata-Action@fix/metadata-action\n", 1),
+                                                       "with.action: names metadata-action outside"),
             "bare docker/ slug for a wrapper": (r.replace("      - run: echo build\n",
                                                           "      - uses: some/wrapper@v1\n        with:\n"
                                                           "          action: docker/metadata-action\n", 1),
@@ -564,6 +590,13 @@ class SelfTest(unittest.TestCase):
             "flow-style step": ({"new.yml": flow}, "steps.0: metadata-action step has no `flavor`"),
             "complex key": ({"new.yml": NEW_STEP_NO_FLAVOR + "          ? [flavor]\n          : latest=false\n"}, "non-scalar"),
             "complex key through a merge": ({"new.yml": "on: push\nenv:\n  <<: {[a]: 1}\n"}, "non-scalar"),
+            "step inside !!omap": ({"new.yml": "on: push\njobs:\n  j:\n    steps:\n      - !!omap [uses: docker/metadata-action@v6,"
+                                    " with: {images: x}]\n"}, "tag tag:yaml.org,2002:omap refused"),
+            "step inside !!pairs": ({"new.yml": "on: push\njobs:\n  j:\n    steps:\n      - !!pairs [uses: docker/metadata-action@v6]\n"},
+                                    "tag tag:yaml.org,2002:pairs refused"),
+            "steps as !!set": ({"new.yml": "on: push\njobs:\n  j:\n    steps: !!set {docker/metadata-action@v6}\n"},
+                               "tag tag:yaml.org,2002:set refused"),
+            "!!binary value": ({"new.yml": "on: push\nenv:\n  X: !!binary aGk=\n"}, "tag tag:yaml.org,2002:binary refused"),
             "YAML 1.1 boolean job ids stay two jobs": ({"new.yml": "on: push\njobs:\n  on:\n    steps:\n"
                                                         "      - uses: docker/metadata-action@v6\n        with: {images: x}\n"
                                                         "  yes:\n    steps:\n      - run: echo\n"}, "jobs.on.steps.0"),
@@ -577,13 +610,15 @@ class SelfTest(unittest.TestCase):
 
     def test_loader_fault_is_named_as_such(self):
         text = "name: loader fault probe\n"
-        _PARSED[text] = LoaderFault("TypeError: probe")
+        _PARSED.pop(text, None)
         try:
-            got = problems(self.release(FIXTURE, **{"probe.yml": text}))
+            with mock.patch.object(StrictLoader, "get_single_data", side_effect=TypeError("probe")):
+                got = file_problems("probe.yml", text)[0]
         finally:
-            del _PARSED[text]
-        self.assertTrue(any("probe.yml: the lint's loader failed with TypeError: probe" in g
-                            and "not parseable" not in g for g in got), got)
+            _PARSED.pop(text, None)
+        self.assertEqual(len(got), 1, got)
+        self.assertIn("probe.yml: the lint's loader failed with TypeError: probe", got[0])
+        self.assertNotIn("not parseable", got[0])
 
     def test_accepted_variants(self):
         r = FIXTURE
@@ -627,38 +662,49 @@ class SelfTest(unittest.TestCase):
         try:
             with tempfile.TemporaryDirectory(prefix="yuzu_test_flavor_") as tmp:
                 os.environ["GIT_CEILING_DIRECTORIES"] = str(Path(tmp).parent)
-                # The developer's own global or system excludes must not hide a fixture path.
+                # The developer's own git config, default excludes file (~/.config/git/ignore)
+                # and template info/exclude must not hide a fixture path.
                 os.environ["GIT_CONFIG_GLOBAL"] = os.devnull
                 os.environ["GIT_CONFIG_NOSYSTEM"] = "1"
+                os.environ.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="core.excludesFile",
+                                  GIT_CONFIG_VALUE_0=os.devnull)
+                # A template whose info/exclude hides the fixtures: `init --template=` must not copy it.
+                (Path(tmp) / "tpl/info").mkdir(parents=True)
+                (Path(tmp) / "tpl/info/exclude").write_bytes(b"tools/\n.github/\n")
+                os.environ["GIT_TEMPLATE_DIR"] = str(Path(tmp) / "tpl")
 
                 def git(*args):
                     r = subprocess.run(["git", "-C", tmp, "-c", "init.defaultBranch=main", *args], capture_output=True)
                     self.assertEqual(r.returncode, 0, f"git {' '.join(args)}: {r.stderr.decode('utf-8', 'replace')}")
 
-                git("init", "-q")
+                git("init", "-q", "--template=")
                 layout = (".github/workflows/a.yml", ".github/workflows/gone.yml", ".github/workflows/sub/b.yml",
                           "tools/x/action.yml", "tools/y/Action.yaml", "ignored/action.yml", "docs/actions.yml",
                           ".gitignore")
                 for rel in layout:
                     (Path(tmp) / rel).parent.mkdir(parents=True, exist_ok=True)
-                    (Path(tmp) / rel).write_text("ignored/\n" if rel == ".gitignore" else "name: x\n")
+                    (Path(tmp) / rel).write_bytes(b"ignored/\n" if rel == ".gitignore" else b"name: x\n")
                 git("add", ".github/workflows/a.yml", ".github/workflows/gone.yml")
                 (Path(tmp) / ".github/workflows/gone.yml").unlink()  # tracked, deleted from the work tree
                 expected = [".github/workflows/a.yml", "tools/x/action.yml", "tools/y/Action.yaml"]
                 # A directory name that is not valid UTF-8. A filesystem that refuses one
-                # (APFS) cannot hold such a file for git to list, so the case is moot there.
-                raw = os.path.join(os.fsencode(tmp), b"tools", b"\xff")
+                # (APFS) cannot hold such a file for git to list, and Windows refuses a
+                # bytes path that is not UTF-8 (ValueError), so the case is moot there.
+                # Only refusing the name skips the case; a failed write after that still errors.
                 try:
+                    raw = os.path.join(os.fsencode(tmp), b"tools", b"\xff")
                     os.makedirs(raw)
-                except OSError:
+                    f = open(os.path.join(raw, b"action.yml"), "wb")
+                except (OSError, ValueError):
                     pass
                 else:
-                    with open(os.path.join(raw, b"action.yml"), "wb") as f:
+                    with f:
                         f.write(b"name: x\n")
                     expected.append(os.fsdecode(b"tools/\xff/action.yml"))
                 self.assertEqual(discover(Path(tmp)), sorted(expected))
                 self.assertEqual(sources(Path(tmp)), {p: "name: x\n" for p in expected})
         finally:
+            # Drop every GIT_* (ours and any the test left), then restore the caller's own.
             for k in [k for k in os.environ if k.startswith("GIT_")]:
                 del os.environ[k]
             os.environ.update(saved)
