@@ -74,7 +74,7 @@ during unwinding (commit `4c6b286b68`, finding `corr-2`).
 
 - **`a274e5cdd8` and `4c6b286b68`.** Each store owns its copied or moved epoch callback. Production uses a stateless function. The skew tests declare their clock variable before the stores, which destroy their callbacks before that variable leaves scope. The concurrency test at `4c6b286b68` uses `std::vector<std::jthread>` and joins before examining the results. During unwinding each constructed thread is joined before the captured inputs, expected sets, atomics, store and pool go out of scope (closing `corr-2`).
 
-The quota check binds an owned string containing replica time. Its query result and pool
+At `4c6b286b68`, the quota check bound an owned string containing replica time. Its query result and pool
 lease retain their existing RAII owners. An empty clock callback selects the stateless system
 clock. The quota regression's local two-connection pool outlives the store, and its
 `server_now` outlives the store's borrowed capture. The SQL helpers' `PgConn` and `PgResult`
@@ -132,10 +132,17 @@ retains targeted invalidation. Direct member edits with the same generation prod
 warm read if invalidation is removed; the PostgreSQL suite exercises that invariant.
 
 The ability of alternately skewed sweepers to replace the shared anomaly facts was present at
-dev `cce353e10d`. Both versions use the replica system clock in production, persist the same
-anchor and compute the same anomaly before selecting deletion candidates. The packet's row
+dev `cce353e10d`. That revision and the original packet used the replica system clock in production, persisted the same
+anchor and computed the same anomaly before selecting deletion candidates. The packet's row
 budget only changes the later candidate selection. The existing clock-authority issue is
 [#2914](https://github.com/DevNullLtd/Yuzu/issues/2914). The new per-pass drain ceiling
 remains an open packet finding (`perf-12`).
 
 On 2026-11-28 Nathan authorized a throughput follow-up. [Issue #8966](https://github.com/DevNullLtd/Yuzu/issues/8966) tracks perf-12, including the per-tick work bound, concurrent sweepers and WAL measurements.
+
+
+## PostgreSQL clock and sweep resources, 1 December 2026
+
+From `0f3c2be4e1`, PostgreSQL supplies the statement time for TTL writes, quota, expiry and sweep anchoring. Removing the injected clock also removed the store-owned callback and its captured lifetimes. At `e8e681e4b8`, the pending query returns an age value owned by each pending-row record. The maintenance tick consumes that value without retaining a query result or acquiring another connection.
+
+At `48abfa10d8`, the sweep locks eligible headers in its existing transaction and skips headers already locked by another writer. The transaction releases its row locks on commit or rollback. The regression fixture holds a separate PostgreSQL connection across the first sweep and releases its competing transaction before the second sweep. The cache-enabled gauge is set once per initialized server store and has no per-set labels.
