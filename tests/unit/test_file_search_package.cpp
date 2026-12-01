@@ -16,6 +16,7 @@
 
 #include "file_search_package.hpp"
 #include "file_search_test_support.hpp"
+#include "local_dispatcher.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -196,6 +197,28 @@ Strs matched(const SliceResult& r) {
 bool has_gap(const SliceResult& r, const std::string& path, const std::string& cause) {
     const Strs gaps = rows_of(r, "gap|");
     return std::ranges::find(gaps, "gap|" + path + "|" + cause) != gaps.end();
+}
+
+// The fake plugin behind the execute_package_files cases; execute runs on the test's thread.
+struct ExecuteCall {
+    std::string_view offset;
+    std::string_view list;
+    PackageSliceFn run;
+};
+const ExecuteCall* g_execute = nullptr;
+
+int package_execute(YuzuCommandContext* raw, const char*, const YuzuParam*, std::size_t) {
+    yuzu::CommandContext ctx{raw};
+    return execute_package_files(ctx, "demo", g_execute->offset, g_execute->list, g_execute->run, {},
+                                 "linux:file_search:exception");
+}
+
+yuzu::agent::LocalDispatcher::Result dispatch_package(const ExecuteCall& call) {
+    YuzuPluginDescriptor descriptor{};
+    descriptor.execute = &package_execute;
+    g_execute = &call;
+    yuzu::agent::LocalDispatcher dispatcher;
+    return dispatcher.run(&descriptor, "package_files");
 }
 
 } // namespace
@@ -689,4 +712,41 @@ TEST_CASE("package_files: with no probe for this OS the answer is unsupported an
     CHECK(rig.reads == 0);
     CHECK(r.counters.slices == 0);
     CHECK(r.counters.failed == 0);
+}
+
+// ---- the execute body ----
+
+TEST_CASE("package_files execute: a refused request is one invalid row and no slice",
+          "[file_search][file_search_package]") {
+    int calls = 0;
+    const PackageSliceFn run = [&calls](const PackageRequest&) {
+        ++calls;
+        return SliceResult{};
+    };
+    const auto refused = [&run](std::string_view offset, std::string_view list, const std::string& token) {
+        const auto r = dispatch_package({offset, list, run});
+        CHECK(r.rc == 1);
+        CHECK(r.captured == "search|invalid|" + token + "|-|seq=0|q=-|links_skipped=0");
+        CHECK(r.result_status == YUZU_RESULT_STATUS_UNAVAILABLE);
+        CHECK(r.result_completeness == YUZU_RESULT_COMPLETENESS_UNKNOWN);
+        CHECK(r.result_provenance == "file_search:" + token);
+    };
+    refused("1", "", "missing_list");
+    refused("", "not-a-list", "bad_list");
+    CHECK(calls == 0);
+}
+
+TEST_CASE("package_files execute: a throwing slice function is contained as one internal_error row",
+          "[file_search][file_search_package]") {
+    int calls = 0;
+    const auto r = dispatch_package({"", "", [&calls](const PackageRequest&) -> SliceResult {
+                                         ++calls;
+                                         throw std::runtime_error("boom");
+                                     }});
+    CHECK(calls == 1);
+    CHECK(r.rc == 0);
+    CHECK(r.captured == "search|failed|internal_error|-|seq=0|q=-|links_skipped=0");
+    CHECK(r.result_status == YUZU_RESULT_STATUS_UNAVAILABLE);
+    CHECK(r.result_completeness == YUZU_RESULT_COMPLETENESS_UNKNOWN);
+    CHECK(r.result_provenance == "linux:file_search:exception");
 }
