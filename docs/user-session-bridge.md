@@ -468,6 +468,33 @@ record that cannot be parsed is kept, never opened and counted; the purge dates 
 | Not: the live output bus | The bus emits nothing for these frames. |
 | Not: logs above debug, metrics labels, the heartbeat, daily sync | Answers and account names are never logged above debug; the bridge counter's only label is the fixed `event` set. |
 
+**Who can read the device store.** The endpoint's file permissions decide. The Forensics read tier
+(section 10) is a server control and does not govern `kv_store.db`: a local read of the file needs no
+`Forensics:Read` and writes no `response.forensics.read` row. The bridge does not encrypt its records.
+The protection belongs to the agent's key-value store, not to the bridge, and is Windows only (no
+other OS has a bridge backend):
+
+- `kv_store.db` and its `-wal`, `-shm` and `-journal` files carry a protected DACL (SYSTEM,
+  Administrators and the agent's account, no inheritance), created or re-applied before every open
+  and once more at its end. Reading them needs an elevated administrator or the agent's own account;
+  code running as SYSTEM or as that account has the same access.
+- It is **best effort**. A file that passes the owner and hard-link checks but denies the agent the
+  right to change its permissions keeps them. When the agent cannot apply the DACL, or cannot read a
+  file's owner, it logs a warning and uses the file as it is (without the foreign-owner test in the
+  second case). When it cannot build the DACL at all, it secures nothing.
+- On a volume that does not report persistent ACLs (FAT32, exFAT), do not rely on the protection.
+- Outside WAL mode (the store asks for WAL), SQLite re-creates `-journal` per write with the
+  inherited ACL.
+- A store the agent moves aside (`kv_store.db.planted-<epoch>[-n]`) can hold survey records. The main
+  aside file keeps the owner and ACL it had; a moved sidecar that passes the owner and link checks is
+  given the protected DACL where the agent can set it. The agent never reads aside files, so the
+  survey purge does not reach them. Of the aside sets named no later than the one just made, the
+  newest three are kept (later-named ones are neither counted nor removed); delete them when they are
+  no longer needed. The new store starts empty, without the surveys the old one held.
+
+The full rules are in the [agent privilege model](agent-privilege-model.md#filesystem-hierarchy) and
+in the `kv_store.db` entry of the [upgrade guide](user-manual/upgrading.md).
+
 ## 10. Authorization, audit, kill switch
 
 - **Dispatch** of `notify`, `message_box`, `input`, `survey` and `set_dnd` is `Infrastructure` Write,
@@ -478,7 +505,8 @@ record that cannot be parsed is kept, never opened and counted; the purge dates 
 - **Reading** is gated separately. Every `interaction` action's stored result (the text a user typed,
   the account that gave it, even a notification's status) is served only to a caller holding a global
   `Forensics:Read`, through the existing Forensics read tier and its existing audit row
-  `response.forensics.read`. The tier is per plugin, so all seven rows carry the flag. A sender with no
+  `response.forensics.read`. This gate covers the rows the server stores, not the device store (section
+  9). The tier is per plugin, so all seven rows carry the flag. A sender with no
   `Forensics:Read` can send a dialog and read nothing back; the command id of the sender's own dispatch
   still selects a survey for `survey_cancel`. See `docs/authz-model.md` section 4.
 - **Audit.** Dispatch is audited as `command.dispatch`; every row-returning read of stored interaction
@@ -500,6 +528,7 @@ record that cannot be parsed is kept, never opened and counted; the purge dates 
 | Can a fake server impersonate the user through the pipe? | No: the helper opens at anonymous impersonation level. |
 | Can a process **of that same user, in that same session** connect first? | **Yes. Accepted.** |
 | Who can start the task? | SYSTEM, Administrators and the agent's service SID. The helper's file is the one the installer put in the install directory; replacing it needs the right to write there. |
+| Who can read the survey records stored on the device? | SYSTEM, Administrators and the agent's account, by the file's DACL, which is best effort (section 9). `Forensics:Read` has no part in it. That a second standard user cannot has **not yet been run** on a real host (section 15). |
 
 **The accepted same-user impostor risk.** The checks prove which **user** and which **session** are on
 the other end, not which **program**. Any process running as that user in that session (a script, a
@@ -721,6 +750,7 @@ sized by ADR-3008 D6 from the worst healthy time over ten runs each.
 - **Compiled and exercised only on Windows.** The pipe transport, the task calls, the account lookup,
   the helper's end of the pipe and the form shell. The unit suites cover their decisions; the calls
   themselves are exercised by the Windows build and the real-host run.
+- **Real-host case, not yet run:** a second standard user cannot read `kv_store.db` (section 9).
 - **Proved by unit tests only, not on a real host:** several users signed in at once, sign-out and
   sign-in, a reboot with a survey open, and DPI scales other than the test host's (the layout
   function itself is checked at two scales).

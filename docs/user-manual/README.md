@@ -203,6 +203,9 @@ policy the quarantine replaced and the list of firewall rules it turned off, and
 records of answer-later surveys (the questions, the account names and Windows account ids of
 the people asked, and their answers). Those records stay until the data directory is deleted:
 the 30-day purge of them runs only inside the agent, so it does not run after an uninstall.
+The server's `Forensics:Read` right does not govern this file; who can read it on the device, and
+the limits of that protection, are in section 9 of the
+[user-session bridge guide](../user-session-bridge.md#9-storage-capacity-and-retention).
 Uninstalling does not undo a quarantine, so answering **Yes** on a quarantined device deletes that record while
 the firewall changes stay in force: the host stays contained, and an agent installed on it has
 a new agent id (unless `--agent-id` or `YUZU_AGENT_ID` sets one) and no record of the quarantine.

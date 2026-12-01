@@ -193,6 +193,7 @@ What is proven, and what is not yet:
 | Several people signed in at once, sign-out and sign-in, a reboot with a survey open, other screen scalings | Unit tests only | Not yet exercised |
 | 500 surveys within 32 MiB are held, read and refused correctly | A unit test on the real store, in memory | Not applicable |
 | The time limits of the three bounded Windows calls (account lookup, starting the task, registering it) | Sized by rule (ADR-3008) from the worst healthy time over ten runs | Not yet measured |
+| A second standard user cannot read `kv_store.db`, where surveys are stored (section 7) | Not tested by the bridge's own tests; the file protection comes from the agent's key-value store | **Not yet run** |
 
 At the time of writing no real-device figure is recorded on this page. The real-device run for the
 pull request that introduced the bridge records its readings in that pull request. When a reading
@@ -223,13 +224,35 @@ exists, copy it into this table and change its row.
   freed space is reused.
 - Cancelling keeps the answers already collected until the 30 days are up.
 
-Who may do what:
+**Who can read the copy on the device.** The right to read results on the server (`Forensics:Read`,
+in the next table) does not cover this copy. It is a file on the device, and the bridge does not
+encrypt the survey records in it. On Windows, the only system that stores surveys today, the file's
+permissions decide who can open it:
+
+- The agent restricts `kv_store.db` and the working files beside it to the Windows system account,
+  the Administrators group and the account the agent runs as. Reading them takes an administrator
+  with elevated rights, or the agent's own account (or any program running as it, or as the system
+  account).
+- Anyone who can open the file that way can read the stored surveys without `Forensics:Read`, and
+  Yuzu's read audit does not record it.
+- The protection is **best effort**. If the agent cannot set the permissions, or cannot check who
+  owns a file, it logs a warning and uses the file as it is. On a drive that does not record file
+  permissions (FAT32 or exFAT), do not rely on the protection.
+- If the agent does not accept a store it finds, it can move it aside under a name starting
+  `kv_store.db.planted-` and start an empty one. The main file moved aside keeps its earlier
+  permissions, so whoever could read it before still can. The agent never reads it again, so the
+  30-day deletion does not reach any surveys in it.
+
+The exact rules and their other limits are in the engineering guide, [section 9](user-session-bridge.md#9-storage-capacity-and-retention),
+and the [agent privilege model](agent-privilege-model.md#filesystem-hierarchy).
+
+Who may do what through Yuzu:
 
 | To do this | You need | Notes |
 |---|---|---|
 | Send `notify`, `message_box`, `input`, `survey` or `set_dnd` | `Infrastructure` Write, as an administrator or with an approval | Can target a group or the whole fleet. |
 | Run `survey_result` | `Infrastructure` Read | Runs without approval, but see the next row. |
-| Read any `interaction` result, including every answer | A global `Forensics:Read` | Built in to `Administrator` and the read-only `ForensicsAnalyst` role. Without it you see nothing: no rows, no marker. Every read that returns rows is audited (`response.forensics.read`). |
+| Read any `interaction` result stored on the server, including every answer | A global `Forensics:Read` | Built in to `Administrator` and the read-only `ForensicsAnalyst` role. Without it you see nothing: no rows, no marker. Every read that returns rows is audited (`response.forensics.read`). |
 | Cancel a survey (`survey_cancel`) | `Infrastructure` Write | Medium risk. No approval step. It closes forms and deletes nothing. |
 
 - A sender without `Forensics:Read` can send a dialog but cannot read anything back. Because the
@@ -241,8 +264,10 @@ Who may do what:
 ## 8. Privacy and safety limits
 
 - **Answers and account names are personal data.** An answer is free text a person typed, and every
-  stored block names the account that gave it. Access is limited to `Forensics:Read` holders and
-  every read is audited.
+  stored block names the account that gave it. On the server, stored results are served only to
+  `Forensics:Read` holders, and every read that returns rows is audited. Neither rule covers the copy
+  of an answer-later survey on the device: file permissions protect that one, on a best-effort basis
+  (section 7).
 - **The form does not say who reads the answer or for how long.** It shows only the sender's words.
   The answer is stored against the person's account: on the device for 30 days after the window, and
   on the server for the response retention (90 days by default). A deployer should tell people so.
@@ -366,7 +391,7 @@ Known gaps, each tracked:
 | Session action | A plugin action that must run in a person's session. A plugin declares it; the agent never runs it in its own process. |
 | Survey, answer window | A survey with `answer_window_minutes` is asked again until the window ends. |
 | Stream, `stream_id` | The agent's name for an answer-later survey and its handle. |
-| `Forensics:Read` | The right needed to read stored `interaction` results. |
+| `Forensics:Read` | The right needed to read `interaction` results stored on the server. |
 | Do Not Disturb | A per-device flag (`set_dnd`) that holds back notifications and surveys. |
 | Provenance | A short token on a result that says why it is partial, for example `bridge:no_session`. |
 | SID | The unique id Windows gives an account. |
