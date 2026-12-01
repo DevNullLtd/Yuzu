@@ -3375,20 +3375,22 @@ TEST_CASE("ExecutionTracker: #3844 a late send that gets no connection keeps its
           "for the next pass and does not hold back the window",
           "[pg][execution_tracker][outbox]") {
     YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::execution_tracker_pg_template);
-    std::optional<pg::PgPool::Lease> first;
-    std::optional<pg::PgPool::Lease> second;
-    bool return_one_on_timeout = false;
+    std::optional<pg::PgPool::Lease>* give_back = nullptr;
     int timeouts = 0;
     pg::PgPool::Observer observer;
     observer.on_acquire_timeout = [&] {
         ++timeouts;
         // Hand one connection back as soon as the late send has given up, so the window
-        // read that follows gets it. On another thread, because the hook itself must not
-        // call into the pool.
-        if (return_one_on_timeout)
-            std::thread([&] { first.reset(); }).join();
+        // read that follows gets it. The pool runs this hook after releasing its lock, so a
+        // lease can be returned here.
+        if (give_back)
+            give_back->reset();
     };
     pg::PgPool pool{{.conninfo = db.dsn(), .size = 2, .observer = observer}};
+    // Declared after the pool: however the test ends, they are returned before the pool is
+    // destroyed, and its destructor waits for every lease.
+    std::optional<pg::PgPool::Lease> first;
+    std::optional<pg::PgPool::Lease> second;
     ExecutionTracker tracker(pool);
     REQUIRE(tracker.is_open());
     ExecutionEventBus bus;
@@ -3407,9 +3409,9 @@ TEST_CASE("ExecutionTracker: #3844 a late send that gets no connection keeps its
     second.emplace(pool.acquire());
     REQUIRE(*first);
     REQUIRE(*second);
-    return_one_on_timeout = true;
+    give_back = &first;
     auto got = tracker.poll_event_outbox_once();
-    return_one_on_timeout = false;
+    give_back = nullptr;
     CHECK(timeouts == 1); // the late send only
     REQUIRE_FALSE(got.has_value());
     CHECK(got.error().find("unconfirmed commits") != std::string::npos);

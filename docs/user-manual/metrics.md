@@ -448,9 +448,11 @@ visible on a dashboard.
 **How to read it:**
 
 - A counted degrade is answered `503` (or a retryable error) by the REST, MCP and dashboard
-  execution routes. Some server-internal readers fail open instead: the command-queue-depth gauge
-  reads 0, the health summary shows 0 in flight, and the shutdown drain can see 0 running and end
-  early. Those were already true; the counter makes them visible.
+  execution routes. The dashboard executions list is an exception: it answers `200` with a
+  "retry shortly" note (the next item names two more, for one reader). Some server-internal
+  readers fail open instead: the command-queue-depth gauge reads 0, the health summary shows 0 in
+  flight, and the shutdown drain can see 0 running and end early. Those were already true; the
+  counter makes them visible.
 - `method="overlay_server_outcomes"` is the read of the devices the response-deadline sweep gave up
   on. The REST, MCP and dashboard routes that need it answer a degrade, with two exceptions: the
   Instructions drawer shows the reported results under a notice, and the legacy failed-only rerun

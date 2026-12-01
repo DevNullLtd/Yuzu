@@ -81,7 +81,7 @@ expect(0, 'drawer closed before the final read');
 es = open(); es.fail(2); ok(es.closed && execEventSources.size === 0, 'a refused stream is dropped');
 expect(1, 'stream refused');
 es = open(); es.emit('agent-transition', { agent_id: 'a', status: 'success' }); es.fail(2);
-expect(1, 'stream ended with a refresh pending');
+expect(1, 'refused reconnect with a refresh pending');
 es = open(); es.fail(2); toggleExecDetail(row);
 expect(0, 'drawer closed after a refused stream');
 es = open(); es.fail(0); ok(!es.closed && execEventSources.size === 1, 'reconnecting keeps the stream');
