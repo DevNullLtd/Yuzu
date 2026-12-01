@@ -7494,8 +7494,9 @@ TEST_CASE("#4685 AC3 (Registry, real mechanism): an already-armed rule undergoin
 // apply() waits for the commit, not for that evaluation, so the evaluation can run after
 // apply() returns, concurrently with whatever the test does next (#9105). A target that
 // EXISTS when apply() runs is therefore captured without the test doing anything. The
-// failure-path cases (E2/E3/E5/E8) apply against an ABSENT target, break the KV, and only
-// then create the file and evaluate: the capture lands with the store already failing.
+// failure-path cases (E2/E3/E5/E8, E10, #5605 T7) apply against an ABSENT target, break the
+// KV, and only then create the file and evaluate: the capture lands with the store already
+// failing.
 // Because the lane can read the target at any moment, Spark4045Target::write replaces the
 // file atomically (see its comment). The explicit evaluate_key calls elsewhere are
 // redundant but harmless.
