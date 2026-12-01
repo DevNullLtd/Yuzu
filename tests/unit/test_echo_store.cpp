@@ -6354,6 +6354,11 @@ TEST_CASE("execute_user_query: the row cap still truncates to a successful resul
     auto r = t.db.execute_user_query("SELECT a.key FROM echo_config a, echo_config b", 5);
     REQUIRE(r.has_value());
     CHECK(r->rows.size() == 5);
+    CHECK(r->truncated);
+    auto complete = t.db.execute_user_query("SELECT a.key FROM echo_config a, echo_config b LIMIT 5", 5);
+    REQUIRE(complete.has_value());
+    CHECK(complete->rows.size() == 5);
+    CHECK_FALSE(complete->truncated);
 }
 
 TEST_CASE("execute_user_query: a step failure after rows is an error, not a short result",

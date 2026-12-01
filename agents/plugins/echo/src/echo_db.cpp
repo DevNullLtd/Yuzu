@@ -2550,11 +2550,10 @@ EchoDatabase::execute_user_query(const std::string& sql, int max_rows,
     }
 
     int row_count = 0;
-    bool truncated = false;
     while ((rc = sqlite3_step(stmt.get())) == SQLITE_ROW) {
         if (++row_count > max_rows) {
             spdlog::warn("execute_user_query: row limit ({}) exceeded, truncating", max_rows);
-            truncated = true;
+            result.truncated = true;
             break;
         }
         QueryRow row;
@@ -2568,7 +2567,7 @@ EchoDatabase::execute_user_query(const std::string& sql, int max_rows,
 
     // Anything other than end-of-data (or the deliberate row cap) is an error: a deadline hit
     // or a step failure must not read as a short, complete result.
-    if (!truncated && rc != SQLITE_DONE) {
+    if (!result.truncated && rc != SQLITE_DONE) {
         if (rc == SQLITE_INTERRUPT)
             return deadline_exceeded();
         auto err = std::string(sqlite3_errmsg(query_db_));

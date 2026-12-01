@@ -11,6 +11,14 @@ A statement elsewhere on this page that a rollback, a mixed fleet or an in-place
 
 Running `dev` between releases? Some entries below describe changes on `dev` that are not in a release yet. For what a `git pull` of `dev` changed, run the repository script `python3 scripts/whats-new.py` (`--versions` for the version bumps, rebuild notes and Docker image bumps); see `changelog.d/README.md`.
 
+## ⚠️ Breaking: explicit matchers on asynchronous result-set producers (#8608)
+
+This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build, and this page is not a procedure for a rolling or mixed-version upgrade.
+
+An explicit Echo REST or MCP matcher requires a recognized `kind`. Omit the matcher to select responders using `include_empty`. Both producers require a quantified kind for `where` and accept only `kind` and `n` on `any_response` or `echo_rows_ge`. Invalid requests return HTTP 400 or MCP −32602 before dispatch. Unframed instruction outputs can prove presence. An undecidable answer contributes to `agents_failed` and is excluded from the result set.
+
+ResponseStore migration 5 builds the execution/agent/frame index. PostgreSQL holds writes to the responses table during the index build.
+
 ## ⚠️ Breaking: the packaged Linux agent reads other accounts' processes, and what it starts cannot use `ptrace`, `process_vm_writev` or `pidfd_getfd` (#8072)
 
 **What changed.** The `.deb` and `.rpm` agent's systemd unit now grants the agent two Linux capabilities, `CAP_DAC_READ_SEARCH` and `CAP_SYS_PTRACE`, as ambient capabilities, and the capability bounding set is those two. The unit also blocks three system calls, `ptrace`, `process_vm_writev` and `pidfd_getfd`, for the agent and for every process it starts: each answers `EPERM`. `NoNewPrivileges=true` is kept and the agent still clears its inheritable and ambient sets at start. Both are on by default. The security review record is [ADR-3009](../adr/3009-cap-sys-ptrace-on-the-packaged-linux-agent.md).
