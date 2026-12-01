@@ -2000,6 +2000,7 @@ if build_server
       'unit/server/test_home_routes.cpp',         # Dashboard summary: gates, scope, degrade, caller matrix
       'unit/server/test_dashboard_ui.cpp',        # Dashboard page: row order, moved placeholders, controls, part pins
       'unit/server/test_home_ui.cpp',             # Home: page pins
+      'unit/server/test_unauthenticated_response.cpp', # the unauthenticated answer's response, per enumerator
       'unit/server/test_device_containment.cpp',  # es-1: quarantine read/renderers/fragments + estate JS pins
       'unit/server/test_device_data_render.cpp',  # Hardware record: custom properties + schemas panels
       'unit/server/test_device_data_routes.cpp',  # Hardware record: properties fragment gates and states
