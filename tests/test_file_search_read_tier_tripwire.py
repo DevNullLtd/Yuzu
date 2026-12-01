@@ -10,7 +10,8 @@ and the `response.forensics.read` audit row all apply with no edit: no second ti
 check, no new audit verb. A unit test cannot see most of these rows go missing; this gate pins them.
 
 Pinned over server/core/src (comments stripped): the enum and its ordinary default, the one derivation, the
-two catalogue defect rules and the four properties of the file_search row; the tier flag named only in the
+two catalogue defect rules and the four properties of EACH file_search row (the fragment holds exactly
+FILE_SEARCH_ROWS rows, and each states each property once); the tier flag named only in the
 enum, the derivation and the fragment; the plugin named by a string literal only in its fragment, the
 enablement table and the action descriptions (a name-keyed special case, or a seed for the plugin in
 server.cpp, is a second path around the set); no second-tier or new-audit-verb spelling. The four
@@ -18,7 +19,8 @@ server.cpp, is a second path around the set); no second-tier or new-audit-verb s
 
 GREP LIMIT: lexical; it cannot see a branch that never runs, a plugin name built at run time or one split
 across adjacent string literals (the unit tests assert the behaviour). `--selftest` deletes each required
-statement and appends each forbidden spelling in memory and requires the gate to name it.
+statement (a row statement from each row in turn) and appends each forbidden spelling in memory and requires
+the gate to name it.
 
 Usage: python3 -I tests/test_file_search_read_tier_tripwire.py [--selftest]
 """
@@ -76,6 +78,18 @@ REQUIRED: list[tuple[str, str, str, str]] = [
      "launching a search by a non-administrator needs an approval"),
 ]
 
+# A "row-" statement is required once in EACH catalogue row, not once in the fragment. A row is an
+# innermost brace block naming `.plugin` or `.action`; their number is pinned, so an added or lost row
+# is acknowledged here.
+FILE_SEARCH_ROWS = 2
+ROW_BLOCK = re.compile(r"\{[^{}]*\}")
+ROW_MARK = re.compile(r"\.(?:plugin|action)=")
+
+
+def catalogue_rows(text: str) -> list[re.Match[str]]:
+    return [m for m in ROW_BLOCK.finditer(text) if ROW_MARK.search(m.group())]
+
+
 # Spellings that must NOT occur anywhere under server/core/src (a second tier, a new audit verb).
 FORBIDDEN: list[tuple[str, str, str]] = [
     ("second-tier", r"\bTierVisibility\b|\brestricted_names\b|\bsame_securable\w*|StoredRowTier::SameSecurable",
@@ -121,10 +135,17 @@ def problems(texts: dict[str, str]) -> list[tuple[str, str]]:
     found: list[tuple[str, str]] = []
     for rid, path, snippet, why in REQUIRED:
         text = texts.get(path)
+        needle = canonical(snippet).strip()
         if text is None:
             found.append((rid, f"{path} is missing: {why}{HINT}"))
-        elif canonical(snippet).strip() not in text:
+        elif rid.startswith("row-"):
+            if any(m.group().count(needle) != 1 for m in catalogue_rows(text)) or needle not in text:
+                found.append((rid, f"{path}: not every row holds `{snippet}` exactly once: {why}{HINT}"))
+        elif needle not in text:
             found.append((rid, f"{path} no longer holds `{snippet}`: {why}{HINT}"))
+    rows = len(catalogue_rows(texts.get(FRAGMENT, "")))
+    if rows != FILE_SEARCH_ROWS:
+        found.append(("row-count", f"{FRAGMENT} holds {rows} catalogue rows, expected {FILE_SEARCH_ROWS}{HINT}"))
     for rid, pattern, why in FORBIDDEN:
         for path, text in sorted(texts.items()):
             if re.search(pattern, text):
@@ -161,11 +182,29 @@ def selftest() -> int:
         if needle not in text:
             expect(False, f"{rid}: the statement no longer matches the real source (stale snippet)")
             continue
-        deleted = dict(base, **{path: text.replace(needle, "", 1)})
-        expect(rid in ids(deleted), f"{rid}: deleting its statement was NOT detected")
+        if rid.startswith("row-"):
+            for i, row in enumerate(catalogue_rows(text)):
+                cut = row.group().replace(needle, "", 1)
+                deleted = dict(base, **{path: text[:row.start()] + cut + text[row.end():]})
+                expect(cut != row.group() and rid in ids(deleted),
+                       f"{rid}: deleting its statement from row {i} was NOT detected")
+        else:
+            deleted = dict(base, **{path: text.replace(needle, "", 1)})
+            expect(rid in ids(deleted), f"{rid}: deleting its statement was NOT detected")
         # A comment that merely mentions the statement must not satisfy it.
         commented = dict(base, **{path: canonical("// " + snippet + "\n")})
         expect(rid in ids(commented), f"{rid}: a comment mentioning its statement satisfied it")
+
+    # A lost row, and an added row that states none of the properties.
+    fragment = base.get(FRAGMENT, "")
+    rows = catalogue_rows(fragment)
+    expect(len(rows) == FILE_SEARCH_ROWS, "the row finder must see every file_search row")
+    for i, row in enumerate(rows):
+        lost = dict(base, **{FRAGMENT: fragment[:row.start()] + fragment[row.end():]})
+        expect("row-count" in ids(lost), f"row-count: losing row {i} was NOT detected")
+    bare = ids(dict(base, **{FRAGMENT: fragment + canonical('{.action = "x",}')}))
+    expect({"row-count", "row-plugin", "row-stored-rows", "row-dispatch-securable", "row-gate"} <= bare,
+           "row-*: an added row without the statements was NOT detected")
 
     for rid, pattern, _why in FORBIDDEN:
         spelling = {"second-tier": "TierVisibility x;", "new-audit-verb": '"response.restricted.read"'}[rid]
