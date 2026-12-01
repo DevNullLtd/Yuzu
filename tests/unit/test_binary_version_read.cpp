@@ -43,6 +43,7 @@
 #include <windows.h>
 
 #include <win_str.hpp>
+#include <win_thread_error_mode.hpp>
 
 #include "win_junction_test_support.hpp"
 #else
@@ -386,12 +387,10 @@ TEST_CASE("real file: the calling thread's cloud-files view and error mode are u
     REQUIRE(query_mode != nullptr);
     const yuzu::file_search_test::Fixture fx{"yuzu_test_binver_"};
     write_bytes(fx.root / "pe.dll", bhtest::load_fixture("pe_version.bin"));
-    DWORD error_before = 0, error_after = 0;
-    ::SetThreadErrorMode(0, &error_before);
+    const yuzu::win::ThreadErrorModeGuard mode{0}; // a known starting mode, restored on every exit
     const CHAR view_before = query_mode();
     REQUIRE(read(fx.root / "pe.dll").facts.outcome == Outcome::ok);
-    ::SetThreadErrorMode(error_before, &error_after);
-    CHECK(error_after == 0); // the mode this thread set above, not the one it started with
+    CHECK(::GetThreadErrorMode() == 0); // the mode set above, not the one the thread started with
     CHECK(query_mode() == view_before);
 }
 #endif
