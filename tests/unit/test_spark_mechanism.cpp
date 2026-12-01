@@ -18251,7 +18251,7 @@ struct F2Tree {
 
 /// True when the volume holding `dir` accepts the extended directory read the parent watch
 /// asks for (ReadDirectoryChangesExW, information class 2). A volume that refuses it (the CI
-/// runner's volume answered error 1, ERROR_INVALID_FUNCTION, to every arm) makes every slot read
+/// runner's volume answered error 1, ERROR_INVALID_FUNCTION, in 73 logged arms) makes every slot read
 /// names only, so a case that injects a resource-class refusal and then expects the REAL
 /// extended read to be issued and accepted cannot be run there: the slot downgrades for a reason
 /// the case did not inject. Such a case skips, saying so, and a companion case that runs ONLY on
@@ -18523,9 +18523,11 @@ TEST_CASE("File spark (real mechanism): the parent watch reads directory-name re
     const auto base2 = f2_counters(*raw);
     std::filesystem::rename(tree.watched, tree.p / "WATCHED", ec);
     REQUIRE_FALSE(ec);
-    // A case-only rename is reported as three records on NTFS and as none on ReFS (measured on a
-    // Dev Drive and on the CI runner's volume). When the volume reports no record at all there is
-    // nothing for the fold to match, so this leg is not covered there; the legs above are.
+    // A case-only rename gave three records on NTFS and none on a ReFS Dev Drive (one rig,
+    // author-reported). The Windows CI runner's volume also failed this leg (no record was
+    // counted); that it is ReFS is inferred, not confirmed. When the volume reports no record at
+    // all there is nothing for the fold to match, so this leg is not covered there; the legs
+    // above are.
     const bool volume_reports_case_rename = eventually(
         [&] { return f2_counters(*raw).sentinel_records > base2.sentinel_records; }, kDeafBound);
     if (volume_reports_case_rename) {
@@ -18545,8 +18547,8 @@ TEST_CASE("File spark (real mechanism): the parent watch reads directory-name re
     engine.disarm(*sub);
     engine.stop();
     if (!volume_reports_case_rename) {
-        SKIP("this volume reports no record for a case-only rename (ReFS does not): the "
-             "case-folded name match is NOT covered by this run");
+        SKIP("this volume reports no record for a case-only rename (none was seen on a ReFS Dev "
+             "Drive): the case-folded name match is NOT covered by this run");
     }
 }
 
@@ -20596,7 +20598,8 @@ TEST_CASE("File spark (real mechanism): a resource-class refusal of the extended
     // this must be an ordinary failed arm: the member is unarmed with that error, and the timed
     // retry asks for the extended read again and gets it.
     if (!f2_volume_accepts_extended_read(F2Tree("ext_probe").p)) {
-        SKIP("this volume does not accept the extended directory read itself: the slot downgrades "
+        SKIP("this volume (or this Windows) does not accept the extended directory read: the slot "
+             "downgrades "
              "to names only for that reason, so the injected refusal cannot be told apart and the "
              "retry to an accepted extended read is NOT covered by this run (the companion case "
              "asserts the natural downgrade here)");
@@ -20730,7 +20733,8 @@ TEST_CASE("File spark (real mechanism): three resource-class refusals then succe
     // SG-G8-3, the boundary: exactly the bound's worth of refusals, then the real extended read
     // is issued and accepted, so the slot is NOT downgraded.
     if (!f2_volume_accepts_extended_read(F2Tree("ext_probe").p)) {
-        SKIP("this volume does not accept the extended directory read itself: the slot downgrades "
+        SKIP("this volume (or this Windows) does not accept the extended directory read: the slot "
+             "downgrades "
              "to names only for that reason, so the boundary of the strike bound cannot be observed "
              "and the accepted extended read after it is NOT covered by this run (the companion "
              "case asserts the natural downgrade here)");
@@ -20912,17 +20916,19 @@ TEST_CASE("File spark (real mechanism): a failed ancestor re-arm plus a failing 
             return d.has_value() && d->live_ancestors >= 1;
         },
         kDeafBound));
-    // The establishment is over before the injections go in. The first probe's commit makes
-    // the ancestor live, and the commit arms the shelter's sentinel, which owes one confirming
-    // probe (#7877 F2). If the injections land between that probe's worker finishing and its
-    // commit being taken, the forced re-arm failure tears the ancestor down first and the
-    // commit then creates a new one, so the oracle below reads 1. Measured on one rig: that gap
-    // is under 1 ms, the case failed 8 of 8 runs started through PowerShell Start-Process (whose
-    // test thread is slower) and passed from cmd, bash or a direct call; with this 150 ms quiet
-    // wait it passed 15 of 15 (10 Start-Process, 5 direct) on an otherwise idle rig. NOT
-    // measured: a runner that stalls the engine or a probe worker for more than 150 ms between
-    // that probe's launch and its commit, which would reopen the window and make the case
-    // flaky (a red, never a false green). The wait is a time bound, not a commit signal.
+    // Let the establishment settle before the injections go in. The first probe's commit makes
+    // the ancestor live and queues one confirming probe (a new or changed shelter queues it, and
+    // #7877 F2 also queues it when that commit arms the shelter's sentinel). If the injections
+    // land after that probe's worker has finished but before the engine commits its result (a
+    // gap of about a millisecond on the rig), the forced re-arm failure removes the ancestor
+    // first, the commit then creates a new one, and the oracle below reads 1. Measured on one
+    // rig (author-reported, not CI): the case failed about 40 of 40 runs started through
+    // PowerShell Start-Process, whose test thread is slower, and passed from cmd, bash or a
+    // direct call; with this 150 ms quiet wait it passed 15 of 15 (10 Start-Process, 5 direct).
+    // NOT measured: a runner that stalls the engine or a probe worker for more than 150 ms
+    // between that probe's launch and its commit, which would let the injections through again
+    // and make the case flaky (a red, never a false green). The wait is a time bound, not a
+    // commit signal.
     REQUIRE(stable_for(
         [&] {
             const auto d = file_debug_counters_for_test(*raw);
@@ -28428,7 +28434,8 @@ TEST_CASE("File spark (real mechanism): a check in flight with the periodic chec
     INFO("sweep passes in 1500 ms with one check in flight, periodic check off: " << passes);
     // The poll is one pass per sweep cadence (20 ms here): about 75. Mutation M25a/M25b: the poll
     // inside the periodic guard, or gone while the debt branch still wakes at its past due time
-    // -> a zero timeout, thousands of passes. Mutation M25c: nothing wakes the worker -> none.
+    // -> a zero timeout, hundreds of thousands of passes (288,236 in 1.5 s when measured).
+    // Mutation M25c: nothing wakes the worker -> none.
     CHECK(passes >= 20);
     CHECK(passes <= 300);
     gate->release();
