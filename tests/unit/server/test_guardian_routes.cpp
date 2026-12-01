@@ -458,8 +458,8 @@ TEST_CASE("deploy_baseline on a store degraded AFTER open reports degraded, neve
     // bool cached at construction, never re-probed, so a connection lost
     // AFTER open (not before) reaches a REAL query failure, not the trivial
     // "never opened" guard case. Pattern: test_access_review_model.cpp's R1
-    // (`engine_db.reset()` mid-test, dropping the database out from under an
-    // already-`is_open()==true` store). Also pins the compliance-officer
+    // (`engine_db->drop_now()` mid-test, dropping the database out from under
+    // an already-`is_open()==true` store). Also pins the compliance-officer
     // finding that the "degraded" audit emission on deploy_baseline was
     // itself untested.
     Harness h;
