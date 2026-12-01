@@ -5887,14 +5887,12 @@ void GuardianSparkRuntime::set_attach_resume_hook_for_test(std::function<void()>
 }
 
 void GuardianSparkRuntime::set_receipt_read_hook_for_test(std::function<void(ReceiptReadSite)> hook) {
-    // The previous callable is swapped out under registry_mu_ and destroyed after the
-    // lock is released, so a callable whose destructor re-enters the runtime cannot
-    // self-deadlock.
-    std::function<void(ReceiptReadSite)> previous;
+    // The swap leaves the previous callable in the by-value parameter `hook`, which
+    // outlives the inner block, so it is destroyed after registry_mu_ is released and a
+    // callable whose destructor re-enters the runtime cannot self-deadlock.
     {
         std::lock_guard<std::mutex> lk{registry_mu_};
-        previous = std::move(receipt_read_hook_for_test_);
-        receipt_read_hook_for_test_ = std::move(hook);
+        receipt_read_hook_for_test_.swap(hook);
     }
 }
 

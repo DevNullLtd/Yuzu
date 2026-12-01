@@ -3118,8 +3118,9 @@ struct SeamProbe {
 /// Rig5459::wedge() calls receipt_status().
 void arm_landing(Rig5459& f, SeamProbe& probe, Landing kind) {
     f.rt->set_receipt_read_hook_for_test([&f, &probe, kind](RT::ReceiptReadSite s) {
-        // Runs on the caller's thread with registry_mu_ released. It calls only the backend and
-        // non-receipt runtime accessors: never the ledger, a receipt accessor or a Catch2 macro.
+        // Runs on the thread that made the consuming call, with registry_mu_ released. It calls
+        // only the backend and non-receipt runtime accessors: never the ledger, a receipt accessor
+        // or a Catch2 macro.
         probe.site.store(static_cast<int>(s));
         probe.fired.store(true);
         probe.landed_ok.store(land_late_outcome(f, kind));
@@ -3451,8 +3452,12 @@ const std::vector<SeamContractSite>& seam_contract_sites() {
          [](RT& rt, const RT::ArmReceipt& r) { return static_cast<int>(rt.receipt_recovery_status(r)); }},
         {"receipt_recovered", RT::ReceiptReadSite::Recovered, false, true,
          [](RT& rt, const RT::ArmReceipt& r) { return rt.receipt_recovered(r) ? 1 : 0; }},
-        // receipt_status() stays Wedged after the adoption (the claim's end is unchanged), so its
-        // own second value does not differ: the landing is proven by rule_count() instead.
+        // receipt_status() stays Wedged after the adoption, and a late failure was tried too: it
+        // leaves the wedged claim's end unchanged as well, so the value this accessor returns
+        // never differs across the landing and `got == before` is not a value-level check here.
+        // The is_terminal row (a Pending receipt, whose value does change) carries the
+        // value-level proof for the Status site; this row proves the call, the site, the consumed
+        // hook and the landing (rule_count()).
         {"receipt_status", RT::ReceiptReadSite::Status, false, false,
          [](RT& rt, const RT::ArmReceipt& r) { return static_cast<int>(rt.receipt_status(r)); }},
         {"is_terminal", RT::ReceiptReadSite::Status, true, true,
@@ -3489,6 +3494,7 @@ void contract_landing(const SeamContractSite& sc) {
         probe.landed_ok.store(land_late_outcome(f, Landing::AdoptedSuccess));
     });
     int got = -1;
+    REQUIRE(probe.count.load() == 0); // armed but unfired: nothing has consumed the hook yet
     under_bound("[5550seamcontract] landing call", [&] { got = sc.call(*rt, w); });
     REQUIRE(probe.count.load() == 1);
     CHECK(std::string{site_name(probe.site.load())} == site_name(static_cast<int>(sc.site)));
@@ -3554,8 +3560,10 @@ void contract_nested_accessor(const SeamContractSite& sc) {
     ContractProbe probe;
     Rig5459 f;
     RT* const rt = f.rt.get();
-    const yuzu::test::ScopeExit clear_hook{[rt] { rt->set_receipt_read_hook_for_test({}); }};
     const auto w = contract_receipt(f, sc);
+    // Declared AFTER `w`, which the hook captures by reference, so it runs first on every exit
+    // path and the hook never outlives the receipt it reads.
+    const yuzu::test::ScopeExit clear_hook{[rt] { rt->set_receipt_read_hook_for_test({}); }};
     rt->set_receipt_read_hook_for_test([&probe, rt, &w](RT::ReceiptReadSite s) {
         probe.count.fetch_add(1);
         probe.site.store(static_cast<int>(s));
@@ -3577,10 +3585,19 @@ TEST_CASE("GuardianSparkRuntime: the receipt-read hook fires once per accessor, 
     for (const auto& sc : seam_contract_sites()) {
         SECTION(sc.name) {
             INFO("accessor " << sc.name);
-            contract_landing(sc);
-            contract_empty_receipt(sc);
-            contract_throwing_hook(sc);
-            contract_nested_accessor(sc);
+            // Each phase builds its own rig, so every leaf section starts from a fresh one.
+            SECTION("landing") {
+                contract_landing(sc);
+            }
+            SECTION("empty receipt") {
+                contract_empty_receipt(sc);
+            }
+            SECTION("throwing hook") {
+                contract_throwing_hook(sc);
+            }
+            SECTION("nested accessor") {
+                contract_nested_accessor(sc);
+            }
         }
     }
 }
@@ -3774,13 +3791,33 @@ struct RaceTotals {
     int heartbeat_timed_out = 0;
     int snapshot_bad = 0;
     int end_bad = 0;
-    // The first iteration whose landing or loop stalled ends the whole run (-1: none stalled): a
-    // stall costs a 10 s liveness wait per iteration, so continuing would run for minutes.
+    // The first iteration whose landing or loop stalled ends this run (-1: none stalled) and,
+    // through g_race_stalled_5550, every later run of the case: a stall costs a 10 s liveness wait
+    // per iteration, so continuing would run for minutes.
     int stalled_at = -1;
     std::string stalled_why;
     std::vector<std::uint64_t> rounds_before_landing; // capped at 64
     std::vector<std::string> notes;                   // capped
 };
+
+/// Set by the first run that stalls and never reset, so every LATER section of the case fails at
+/// once instead of waiting out another liveness bound. Catch2 re-enters the case body once per
+/// leaf SECTION, so a flag reset at the top of the body would be cleared by every re-entry and
+/// would never carry from one section to the next; a process-lifetime flag survives them. It is
+/// correct because the case runs once per process (a fresh process starts clear) and no other
+/// case calls run_ledger_race().
+std::atomic<bool> g_race_stalled_5550{false};
+
+/// The text of an actor's exception, so the failure report names the cause instead of dropping it.
+std::string describe_exception(const std::exception_ptr& ep) {
+    try {
+        std::rethrow_exception(ep);
+    } catch (const std::exception& e) {
+        return e.what();
+    } catch (...) {
+        return "a non-standard exception";
+    }
+}
 
 const char* race_name(RaceScenario s, RaceLoop l) {
     switch (s) {
@@ -3877,7 +3914,10 @@ RaceTotals run_ledger_race(RaceScenario scenario, RaceLoop loop, int iterations)
         const std::string tag = std::string{race_name(scenario, loop)} + " iteration " + std::to_string(i);
         if (heart_err || release_err) {
             ++t.actor_exceptions;
-            add_note(t, tag + ": an actor threw");
+            if (heart_err)
+                add_note(t, tag + ": the heartbeat actor threw: " + describe_exception(heart_err));
+            if (release_err)
+                add_note(t, tag + ": the releaser actor threw: " + describe_exception(release_err));
         }
         if (!rec.saw_pre) {
             ++t.pre_unobserved;
@@ -3905,9 +3945,18 @@ RaceTotals run_ledger_race(RaceScenario scenario, RaceLoop loop, int iterations)
             t.rounds_before_landing.push_back(rec.rounds_when_landed);
         if (rec.timed_out || sh.land_timed_out.load() || !rec.saw_landed || !sh.landed.load()) {
             t.stalled_at = i;
-            t.stalled_why = std::string{rec.timed_out ? "heartbeat_timed_out " : ""} +
-                            (sh.land_timed_out.load() ? "land_timed_out " : "") +
-                            (!rec.saw_landed || !sh.landed.load() ? "not_landed" : "");
+            const auto add_why = [&](const char* word) {
+                if (!t.stalled_why.empty())
+                    t.stalled_why += ' ';
+                t.stalled_why += word;
+            };
+            if (rec.timed_out)
+                add_why("heartbeat_timed_out");
+            if (sh.land_timed_out.load())
+                add_why("land_timed_out");
+            if (!rec.saw_landed || !sh.landed.load())
+                add_why("not_landed");
+            g_race_stalled_5550.store(true);
             break; // fail fast: the repair and end-state checks below add nothing to a stall
         }
 
@@ -3957,6 +4006,8 @@ RaceTotals run_ledger_race(RaceScenario scenario, RaceLoop loop, int iterations)
 /// success-run report), then the assertions. The totals are asserted AFTER the loop so a bad
 /// iteration never stops collection early. No hit-rate figure is asserted anywhere.
 void report_and_check_race(RaceScenario scenario, RaceLoop loop, int iterations) {
+    if (g_race_stalled_5550.load())
+        FAIL("an earlier section stalled; not waiting again");
     auto t = run_ledger_race(scenario, loop, iterations);
     std::sort(t.rounds_before_landing.begin(), t.rounds_before_landing.end());
     const unsigned long long rmin = t.rounds_before_landing.empty() ? 0 : t.rounds_before_landing.front();

@@ -1919,9 +1919,13 @@ public:
     /// registry_mu_ RELEASED, before the accessor returns; the returned value is the one
     /// read before the hook ran, never re-read. It runs with whatever locks the caller
     /// holds (the engine's mtx_ on the tick) and with registry_mu_ already released, so it
-    /// must not call the ledger or the engine, wait on anything that needs the engine's
-    /// mtx_, or throw; it may call non-receipt runtime accessors that take registry_mu_
-    /// briefly (rule_count(), claim_queue_depth_for_test()). A call of ANY hooked accessor
+    /// must not call the ledger or the engine or wait on anything that needs the engine's
+    /// mtx_; it may call non-receipt runtime accessors that take registry_mu_ briefly
+    /// (rule_count(), claim_queue_depth_for_test()). A hook must not throw: if one does,
+    /// the exception propagates out of the accessor to its caller, the hook is already
+    /// consumed and registry_mu_ is already released, and that is unsupported under the
+    /// engine's mtx_ (the [5550seamcontract] case pins the propagate-and-consumed
+    /// behaviour at the runtime level only). A call of ANY hooked accessor
     /// by the test itself between arming and the operation consumes the hook. Empty by
     /// default; no production caller of this setter. Cost when unset: two empty
     /// std::function tests (one on the member under the lock, one on the local after the

@@ -176,14 +176,8 @@ void recreate_kv_store_table_for_test(const std::filesystem::path& db_path) {
     REQUIRE(rc == SQLITE_OK);
 }
 
-/// #5551 gap 2: veto every write of the ONE generation key (`__guardian__` /
-/// `meta:policy_generation`), and nothing else, so a persist of the generation fails while the
-/// rest of the store (the lifecycle journal, the rule rows) keeps working. drop_kv_store_table_for_test
-/// cannot do this: it fails every write, so the tick would fail at the journal persist before it
-/// reached the generation. KvStore::set is an upsert, and SQLite fires BEFORE INSERT for the insert
-/// arm and BEFORE UPDATE only when the row exists, so both triggers are needed (settled empirically
-/// on SQLite 3.46.1: either alone leaves a hole). The trigger names carry the yuzu_test_ prefix;
-/// each test has its own database file, so they need no further salt.
+/// Runs the DDL `sql` on a second connection to the engine's database, retrying only on
+/// SQLITE_BUSY until a kSpinScale-scaled deadline.
 void exec_trigger_ddl_for_test(const std::filesystem::path& db_path, const char* sql) {
     ScopedTestSqlite3 db;
     REQUIRE(sqlite3_open(db_path.string().c_str(), &db.raw) == SQLITE_OK);
@@ -195,15 +189,27 @@ void exec_trigger_ddl_for_test(const std::filesystem::path& db_path, const char*
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds{10 * yuzu::test::kSpinScale};
     int rc = SQLITE_OK;
+    int busy_retries = 0;
     for (;;) {
         rc = sqlite3_exec(db.raw, sql, nullptr, nullptr, nullptr);
         if (rc != SQLITE_BUSY || std::chrono::steady_clock::now() >= deadline)
             break;
-        std::this_thread::yield();
+        ++busy_retries;
+        std::this_thread::sleep_for(std::chrono::milliseconds{1});
     }
     INFO("sqlite rc " << rc << ": " << sqlite3_errmsg(db.raw));
+    INFO("busy retries: " << busy_retries);
     REQUIRE(rc == SQLITE_OK);
 }
+
+/// #5551 gap 2: veto every write of the ONE generation key (`__guardian__` /
+/// `meta:policy_generation`), and nothing else, so a persist of the generation fails while the
+/// rest of the store (the lifecycle journal, the rule rows) keeps working.
+/// drop_kv_store_table_for_test cannot do this: it fails every write, so the tick would fail at the
+/// journal persist before it reached the generation. KvStore::set is an upsert, and SQLite fires
+/// BEFORE INSERT for the insert arm and BEFORE UPDATE only when the row exists, so both triggers
+/// are needed (settled empirically on SQLite 3.46.1: either alone leaves a hole). The trigger names
+/// carry the yuzu_test_ prefix; each test has its own database file, so they need no further salt.
 void veto_generation_writes_for_test(const std::filesystem::path& db_path) {
     exec_trigger_ddl_for_test(
         db_path,
@@ -214,6 +220,7 @@ void veto_generation_writes_for_test(const std::filesystem::path& db_path) {
         "WHEN NEW.plugin = '__guardian__' AND NEW.key = 'meta:policy_generation' "
         "BEGIN SELECT RAISE(ABORT, 'yuzu_test injected generation write failure'); END;");
 }
+
 void allow_generation_writes_for_test(const std::filesystem::path& db_path) {
     exec_trigger_ddl_for_test(db_path,
                               "DROP TRIGGER IF EXISTS yuzu_test_gen_veto_ins;"
@@ -7163,13 +7170,13 @@ TEST_CASE("#5550 the tick reads a retained wedge once: a late success adopted ri
     CHECK(mech.unwatch_completed_count() == 0);
 }
 
-// #5550 [5550engine] (engine level, real threads): the issue's AC1 at engine level. A heartbeat actor
-// drives journal_maintenance_tick() (and, for an adopted success, identical pushes) while a
+// #5550 [5550engine] (engine level, real threads): the issue's AC1 at engine level. A heartbeat
+// actor drives journal_maintenance_tick() (and, for an adopted success, identical pushes) while a
 // releaser actor lands the parked arm's late outcome through the real completion worker. Only the
 // heartbeat touches the engine while the actors run; the case thread builds the pre-state before
 // any thread starts and reads the actors' records after both joins. No Catch2 macro runs on an
-// actor, and no sleep paces the landing (the handshake waits poll through yuzu::test::spin_until,
-// which sleeps 1 ms per poll). This is the real lock topology (the heartbeat takes mtx_ then registry_mu_, the
+// actor, and the only waits are condition polls (yuzu::test::spin_until, which sleeps 1 ms per
+// poll). This is the real lock topology (the heartbeat takes mtx_ then registry_mu_, the
 // releaser and the completion worker take registry_mu_ only; a worker that took mtx_ would abort a
 // debug or sanitizer build) and a body for the ThreadSanitizer run.
 //
@@ -7234,8 +7241,8 @@ void engine_race_note_5550(EngineRaceRecord5550& rec, const char* what) {
         rec.notes.emplace_back(std::string{what} + " (round " + std::to_string(rec.rounds) + ")");
 }
 
-/// The heartbeat's loop. No Catch2 macro, never throws out (the caller wraps it); no sleep paces
-/// the landing (its waits poll through spin_until). A
+/// The heartbeat's loop. No Catch2 macro, never throws out (the caller wraps it); its only waits
+/// are condition polls (spin_until, which sleeps 1 ms per poll). A
 /// fixed round budget, never a wall-clock or count cap that could end it before the landing.
 void engine_race_heartbeat_5550(GuardianEngine& engine, FakeServiceMechanism& mech,
                                 yuzu::agent::GuardianSparkRuntime& rt, const std::string& push_bytes,
