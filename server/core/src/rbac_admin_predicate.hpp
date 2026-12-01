@@ -53,6 +53,17 @@
 /// exception to any rule in this header; the REST route calls `deny_mcp_token_session` before
 /// the predicate, as A1 does.
 ///
+/// SCOPE EXTENSION (device removals feed epoch bump, #9098): `POST
+/// /api/v1/inventory/removals/epoch-bump` (`hardware_routes.cpp`, through `revocation_source::decide_admin`
+/// with `RbacAdminSurface::kRest`) and its MCP twin `bump_device_removals_epoch` (`mcp_server.cpp`,
+/// `kMcp`) gate on this predicate, then `check_caller_authorized_under_current_regime`, INSTEAD OF a
+/// securable. A bump refuses every removals consumer that holds the current epoch or a cursor issued
+/// under it, so it is a standing fleet-wide act and an `Inventory` grant must not suffice. As the
+/// predicate's decision 2 states, a role held only through a group does NOT pass here, so an
+/// administrator who holds `Administrator` only through a group cannot bump the epoch. The REST route
+/// refuses an MCP-tier token through `kRest`; the MCP tool keeps its supervised tier, approval ticket
+/// and empty-tier deny. Neither call site adds an exception to any rule in this header.
+///
 /// SCOPE EXTENSION (#6034, the Users and roles page hint): `rbac_admin_hint` (below) is the
 /// ONE advisory composition of this predicate (on the caller's `RbacAdminSurface`), then
 /// `RbacStore::check_caller_authorized_under_current_regime`. The A2 assign and unassign routes

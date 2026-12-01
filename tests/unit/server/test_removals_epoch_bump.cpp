@@ -1,0 +1,762 @@
+/**
+ * test_removals_epoch_bump.cpp - the device removals feed's operator epoch bump: the pure request
+ * and result helpers (device_removals_epoch_bump.hpp), the store method
+ * `DeviceInventoryStore::bump_removals_epoch`, the REST route
+ * `POST /api/v1/inventory/removals/epoch-bump` (HardwareRoutes) and its MCP twin
+ * `bump_device_removals_epoch`.
+ *
+ * Both transports are driven through RbacRoleHarness (test_rbac_admin_surface_harness.hpp), so they
+ * run off the SAME RbacStore / AuthDB / ApprovalManager and over a REAL DeviceInventoryStore on the
+ * harness database. A case that has to make the store fail swaps the bump or the epoch closure.
+ * The post-bump consumer refusal over the real feed route is in test_device_removals_feed_pg.cpp.
+ *
+ * The helper tests need no database. Every other test is PG-gated: it skips when
+ * YUZU_TEST_POSTGRES_DSN is unset and fails when set but broken.
+ */
+
+#include "device_inventory_store.hpp"
+#include "device_removals_epoch_bump.hpp"
+#include "device_removals_page_model.hpp"
+#include "hardware_routes.hpp"
+#include "mcp_jsonrpc.hpp"
+#include "mcp_tool_deps.hpp"
+#include "pg/pg_exec.hpp"
+#include "rbac_admin_predicate.hpp" // kRbacAdminGate*AuditReason
+#include "revocation_source_admin_gate.hpp"
+
+#include "test_rbac_admin_surface_harness.hpp" // AuditRecord, RbacRoleHarness
+
+#include <catch2/catch_test_macros.hpp>
+#include <nlohmann/json.hpp>
+
+#include <libpq-fe.h>
+
+#include <expected>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <regex>
+#include <string>
+#include <vector>
+
+using namespace yuzu::server;
+using nlohmann::json;
+namespace eb = yuzu::server::device_removals_epoch_bump;
+
+namespace {
+
+constexpr const char* kRoute = "/api/v1/inventory/removals/epoch-bump";
+constexpr const char* kTool = "bump_device_removals_epoch";
+constexpr const char* kEpochShape = "^e1:[0-9a-f]{16}$";
+
+json ack_body() { return {{"acknowledge_consumers_rebaseline", true}}; }
+
+// The harness plus a real DeviceInventoryStore on its database and the HardwareRoutes bump route
+// registered on the harness's sink. The closures forward to the store unless a test overrides one.
+struct BumpHarness : RbacRoleHarness {
+    DeviceInventoryStore store;
+    HardwareRoutes routes;
+    int bump_calls{0};
+    int epoch_reads{0};
+    // The RbacStore the administrator decision asks; null reproduces a gate that cannot be confirmed.
+    RbacStore* gate_rbac{nullptr};
+    std::function<std::expected<RemovalsEpochBump, EpochBumpError>()> bump_override;
+    std::function<std::optional<std::string>()> epoch_override;
+
+    BumpHarness() : RbacRoleHarness(GuardianStores::kNone), store(auth_db.pool()) {
+        REQUIRE(store.is_open());
+        gate_rbac = rbac.get();
+
+        const auto bump_fn = [this]() -> std::expected<RemovalsEpochBump, EpochBumpError> {
+            ++bump_calls;
+            return bump_override ? bump_override() : store.bump_removals_epoch();
+        };
+        const auto epoch_fn = [this]() -> std::optional<std::string> {
+            ++epoch_reads;
+            return epoch_override ? epoch_override() : store.database_epoch();
+        };
+
+        HardwareRoutes::Deps d;
+        d.auth_fn = [this](const httplib::Request&, httplib::Response&) -> std::optional<auth::Session> {
+            if (!auth_enabled)
+                return std::nullopt;
+            return rest_session();
+        };
+        d.audit_fn = [this](const httplib::Request&, const std::string& action, const std::string& result,
+                            const std::string& target_type, const std::string& target_id,
+                            const std::string& detail) -> bool {
+            audit_log.push_back({action, result, target_id, detail, target_type});
+            return audit_persists(result);
+        };
+        d.removals_epoch_fn = epoch_fn;
+        d.removals_epoch_bump_fn = bump_fn;
+        d.admin_fn = [this](const auth::Session& session, bool is_write) {
+            return revocation_source::decide_admin(session, auth_db.get(), gate_rbac,
+                                                   RbacAdminSurface::kRest, is_write);
+        };
+        d.step_up_fn = [this](const httplib::Request& req, httplib::Response& res,
+                              const auth::Session& session, const std::string& action) -> bool {
+            step_up_actions.push_back(action);
+            return !step_up || step_up(req, res, session, action);
+        };
+        d.write_gate = WriteGate{[this](const httplib::Request&) -> std::optional<auth::Session> {
+                                     return rest_session();
+                                 },
+                                 {}};
+        routes.register_routes(sink, std::move(d));
+
+        mcp::ToolDeps td;
+        td.removals_epoch_fn = epoch_fn;
+        td.removals_epoch_bump_fn = bump_fn;
+        mcp.set_tool_deps(std::move(td));
+    }
+
+    void admin() { make_caller_admin(/*rbac_on=*/false); }
+
+    std::string epoch() {
+        const auto e = store.database_epoch();
+        REQUIRE(e.has_value());
+        return *e;
+    }
+
+    auto bump_rest(const std::string& body = ack_body().dump()) { return sink.Post(kRoute, body); }
+
+    std::vector<AuditRecord> bump_rows() const {
+        std::vector<AuditRecord> out;
+        for (const auto& a : audit_log)
+            if (a.action == eb::kAuditAction)
+                out.push_back(a);
+        return out;
+    }
+    bool has_row(const std::string& result) const {
+        for (const auto& a : bump_rows())
+            if (a.result == result)
+                return true;
+        return false;
+    }
+
+    void run_sql(const char* sql) {
+        auto lease = auth_db.pool().acquire();
+        REQUIRE(lease);
+        pg::PgResult r = pg::exec_params(lease.get(), sql, std::vector<std::string>{});
+        INFO(PQresultErrorMessage(r.get()));
+        REQUIRE(r.status() == PGRES_COMMAND_OK);
+    }
+    // The stored nonce, or nullopt when the row is absent.
+    std::optional<std::string> nonce() {
+        auto lease = auth_db.pool().acquire();
+        REQUIRE(lease);
+        pg::PgResult r = pg::exec_params(
+            lease.get(),
+            "SELECT value FROM device_inventory_store.retention_meta WHERE key = 'removals_epoch_nonce'",
+            std::vector<std::string>{});
+        REQUIRE(r.status() == PGRES_TUPLES_OK);
+        if (PQntuples(r.get()) == 0)
+            return std::nullopt;
+        return std::string(PQgetvalue(r.get(), 0, 0));
+    }
+};
+
+} // namespace
+
+// -- the pure helpers ---------------------------------------------------------------------
+
+TEST_CASE("epoch bump request: only the acknowledgement set to the JSON boolean true is accepted",
+          "[removals][epoch-bump][parse]") {
+    CHECK(eb::parse_request(ack_body()).has_value());
+    for (const char* bad : {"{}", R"({"acknowledge_consumers_rebaseline":false})",
+                            R"({"acknowledge_consumers_rebaseline":"true"})",
+                            R"({"acknowledge_consumers_rebaseline":1})",
+                            R"({"acknowledge_consumers_rebaseline":null})",
+                            R"({"acknowledge_consumers_rebaseline":true,"extra":1})",
+                            R"({"other":true})", "[]", "true", "\"x\"", "null", "5"}) {
+        INFO("body=" << bad);
+        const auto r = eb::parse_request(json::parse(bad));
+        REQUIRE_FALSE(r.has_value());
+        CHECK_FALSE(r.error().empty());
+    }
+}
+
+TEST_CASE("epoch bump request: refusal text never echoes a request value and has no control bytes",
+          "[removals][epoch-bump][parse]") {
+    const auto r = eb::parse_request(json{{"acknowledge_consumers_rebaseline", true}, {"secret-key", 1}});
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().find("secret-key") == std::string::npos);
+    for (const auto& bad : {eb::parse_request(json::parse("{}")).error(), r.error(),
+                            eb::parse_request(json::parse("[]")).error()})
+        for (const unsigned char c : bad)
+            CHECK(c >= 0x20);
+}
+
+TEST_CASE("epoch bump result and audit text carry only epoch tokens and fixed words",
+          "[removals][epoch-bump][parse]") {
+    const std::string prev = "e1:0123456789abcdef";
+    const std::string next = "e1:fedcba9876543210";
+    CHECK(eb::result_json(prev, next) == json{{"epoch", next}, {"previous_epoch", prev}});
+    CHECK(eb::attempted_detail(prev) == "previous_epoch=e1:0123456789abcdef");
+    CHECK(eb::success_detail(prev, next) ==
+          "previous_epoch=e1:0123456789abcdef; epoch=e1:fedcba9876543210");
+    CHECK(eb::failure_detail(prev, EpochBumpError::kFailed).find("unconfirmed") != std::string::npos);
+    CHECK(eb::failure_detail(prev, EpochBumpError::kPoolTimeout).find("nothing was written") !=
+          std::string::npos);
+    CHECK(eb::failure_detail(prev, EpochBumpError::kRolledBack).find("rolled back") != std::string::npos);
+    CHECK(eb::failure_detail(prev, EpochBumpError::kRolledBack).find("unconfirmed") == std::string::npos);
+    CHECK(eb::failure_remediation(EpochBumpError::kFailed).find("read the feed's epoch") !=
+          std::string::npos);
+}
+
+// -- the store method ---------------------------------------------------------------------
+
+TEST_CASE("bump_removals_epoch: the new epoch is what database_epoch reads next, every bump is a new "
+          "one, and there is exactly one nonce row",
+          "[pg][removals][epoch-bump][store]") {
+    BumpHarness h;
+    const std::string base = h.epoch();
+    CHECK_FALSE(h.nonce().has_value());
+
+    const auto first = h.store.bump_removals_epoch();
+    REQUIRE(first.has_value());
+    CHECK(std::regex_match(first->epoch, std::regex(kEpochShape)));
+    CHECK(first->epoch != base);
+    CHECK(h.store.database_epoch() == first->epoch);
+    REQUIRE(h.nonce().has_value());
+    CHECK(h.nonce()->size() == 36); // a UUID in text form
+
+    const auto second = h.store.bump_removals_epoch();
+    REQUIRE(second.has_value());
+    CHECK(second->epoch != first->epoch);
+    CHECK(second->epoch != base);
+    CHECK(h.store.database_epoch() == second->epoch);
+}
+
+TEST_CASE("bump_removals_epoch: a bump whose statement fails changes neither the nonce nor the epoch",
+          "[pg][removals][epoch-bump][store]") {
+    BumpHarness h;
+    const auto good = h.store.bump_removals_epoch();
+    REQUIRE(good.has_value());
+    const auto nonce_before = h.nonce();
+    REQUIRE(nonce_before.has_value());
+
+    // A trigger that refuses the nonce upsert stands in for a read-only or failing database.
+    h.run_sql("CREATE FUNCTION device_inventory_store.yuzu_test_refuse_nonce() RETURNS trigger "
+              "LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused'; END $$");
+    h.run_sql("CREATE TRIGGER yuzu_test_refuse_nonce BEFORE INSERT OR UPDATE ON "
+              "device_inventory_store.retention_meta FOR EACH ROW EXECUTE FUNCTION "
+              "device_inventory_store.yuzu_test_refuse_nonce()");
+    const auto failed = h.store.bump_removals_epoch();
+    REQUIRE_FALSE(failed.has_value());
+    CHECK(failed.error() == EpochBumpError::kRolledBack);
+    h.run_sql("DROP TRIGGER yuzu_test_refuse_nonce ON device_inventory_store.retention_meta");
+    CHECK(h.nonce() == nonce_before);
+    CHECK(h.store.database_epoch() == good->epoch);
+}
+
+TEST_CASE("bump_removals_epoch: a bump that cannot name its new epoch is rolled back",
+          "[pg][removals][epoch-bump][store]") {
+    BumpHarness h;
+    // No removal table: the epoch is NULL (a standby's WAL function raising reads the same way), so
+    // the nonce this transaction wrote must not survive it.
+    h.run_sql("DROP TABLE device_inventory_store.device_removal");
+    const auto failed = h.store.bump_removals_epoch();
+    REQUIRE_FALSE(failed.has_value());
+    CHECK(failed.error() == EpochBumpError::kRolledBack);
+    CHECK_FALSE(h.nonce().has_value());
+}
+
+TEST_CASE("bump_removals_epoch: the production statement text is the one the method runs",
+          "[pg][removals][epoch-bump][store]") {
+    BumpHarness h;
+    const std::string text = DeviceInventoryStore::removals_epoch_bump_sql();
+    CHECK(text.find("removals_epoch_nonce") != std::string::npos);
+    CHECK(text.find("gen_random_uuid()") != std::string::npos);
+    CHECK(text.find("ON CONFLICT (key) DO UPDATE") != std::string::npos);
+    const std::string before = h.epoch();
+    h.run_sql(DeviceInventoryStore::removals_epoch_bump_sql());
+    CHECK(h.epoch() != before);
+}
+
+// -- the REST route -----------------------------------------------------------------------
+
+TEST_CASE("epoch bump REST: an administrator bumps the epoch; the response, the store and both audit "
+          "rows agree",
+          "[pg][removals][epoch-bump][rest]") {
+    BumpHarness h;
+    h.admin();
+    const std::string before = h.epoch();
+
+    const auto res = h.bump_rest();
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    CHECK(res->get_header_value("Cache-Control") == "no-store, private");
+    CHECK(res->get_header_value("Sec-Audit-Failed").empty());
+    const auto body = json::parse(res->body);
+    CHECK(body["meta"]["api_version"] == "v1");
+    const auto& data = body["data"];
+    CHECK(data["previous_epoch"] == before);
+    CHECK(data["epoch"] != before);
+    CHECK(data["epoch"] == h.epoch());
+    CHECK_FALSE(data.contains("audit_persisted"));
+    CHECK(std::regex_match(data["epoch"].get<std::string>(), std::regex(kEpochShape)));
+
+    const auto rows = h.bump_rows();
+    REQUIRE(rows.size() == 2);
+    CHECK(rows[0].result == "attempted");
+    CHECK(rows[0].detail == eb::attempted_detail(before));
+    CHECK(rows[1].result == "success");
+    CHECK(rows[1].detail == eb::success_detail(before, data["epoch"].get<std::string>()));
+    CHECK(rows[0].target_type == device_removals_page::kAuditTargetType);
+    CHECK(rows[0].target_id == device_removals_page::kAuditTargetId);
+    // The MFA step-up ran under the label the kStepUpPolicy row carries.
+    REQUIRE(h.step_up_actions.size() == 1);
+    CHECK(h.step_up_actions[0] == "POST /api/v1/inventory/removals/epoch-bump");
+}
+
+TEST_CASE("epoch bump REST: a second bump is a further new epoch and names the first as previous",
+          "[pg][removals][epoch-bump][rest]") {
+    BumpHarness h;
+    h.admin();
+    const auto a = json::parse(h.bump_rest()->body)["data"];
+    const auto b = json::parse(h.bump_rest()->body)["data"];
+    CHECK(b["previous_epoch"] == a["epoch"]);
+    CHECK(b["epoch"] != a["epoch"]);
+    CHECK(b["epoch"] == h.epoch());
+}
+
+TEST_CASE("epoch bump REST: a caller who is not a durable administrator is refused with no mutation",
+          "[pg][removals][epoch-bump][rest]") {
+    BumpHarness h;
+    const std::string before = h.epoch();
+
+    SECTION("a plain user, RBAC off") {
+        REQUIRE(h.auth_db->upsert_user("plainuser", "hash", "salt", auth::Role::user).has_value());
+        h.session_user = "plainuser";
+    }
+    SECTION("a role granted without the durable Administrator role, RBAC on") {
+        h.rbac->set_rbac_enabled(true);
+        REQUIRE(h.auth_db->upsert_user("operator1", "hash", "salt", auth::Role::user).has_value());
+        REQUIRE(h.rbac->assign_role({"user", "operator1", "Operator"}).has_value());
+        h.session_user = "operator1";
+    }
+    SECTION("a service-scoped token held by an administrator") {
+        h.admin();
+        h.session_token_scope_service = "some-service";
+    }
+    SECTION("an engine session") {
+        h.admin();
+        h.session_principal_kind = "engine";
+    }
+    SECTION("an MCP-tier token on the REST route") {
+        h.admin();
+        h.rest_session_mcp_tier = "supervised";
+    }
+
+    const auto res = h.bump_rest();
+    REQUIRE(res);
+    CHECK(res->status == 403);
+    CHECK(h.bump_calls == 0);
+    CHECK(h.epoch() == before);
+    CHECK(h.has_row("denied"));
+    CHECK_FALSE(h.has_row("attempted"));
+    CHECK_FALSE(h.has_row("success"));
+    CHECK(h.step_up_actions.empty()); // refused before the step-up
+}
+
+TEST_CASE("epoch bump REST: an administrator the store cannot confirm is a 503 with a retry hint",
+          "[pg][removals][epoch-bump][rest]") {
+    BumpHarness h;
+    h.admin();
+    h.gate_rbac = nullptr;
+    const std::string before = h.epoch();
+    const auto res = h.bump_rest();
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    CHECK(json::parse(res->body)["error"]["retry_after_ms"] == 5000);
+    CHECK(h.bump_calls == 0);
+    CHECK(h.epoch() == before);
+    CHECK(h.has_row("denied"));
+    CHECK_FALSE(h.has_row("attempted"));
+}
+
+TEST_CASE("epoch bump REST: a stale MFA proof is the step-up's 401 and nothing changes",
+          "[pg][removals][epoch-bump][rest]") {
+    BumpHarness h;
+    h.admin();
+    h.step_up = [](const httplib::Request&, httplib::Response& res, const auth::Session&,
+                   const std::string&) {
+        res.status = 401;
+        res.set_content(R"({"error":{"message":"step-up required"}})", "application/json");
+        return false;
+    };
+    const std::string before = h.epoch();
+    const auto res = h.bump_rest();
+    REQUIRE(res);
+    CHECK(res->status == 401);
+    CHECK(h.bump_calls == 0);
+    CHECK(h.epoch() == before);
+    CHECK_FALSE(h.has_row("attempted"));
+}
+
+TEST_CASE("epoch bump REST: a cookie session from another site is refused after the gates and before "
+          "the body",
+          "[pg][removals][epoch-bump][rest]") {
+    BumpHarness h;
+    h.admin();
+    h.sink.default_headers = {{"Host", "yuzu.test"}, {"Origin", "https://evil.example"}};
+    const std::string before = h.epoch();
+    const auto res = h.bump_rest();
+    REQUIRE(res);
+    CHECK(res->status == 403);
+    CHECK(h.bump_calls == 0);
+    CHECK(h.epoch() == before);
+    bool csrf = false;
+    for (const auto& a : h.audit_log)
+        csrf = csrf || a.action == "csrf.denied";
+    CHECK(csrf);
+    CHECK_FALSE(h.has_row("attempted"));
+}
+
+TEST_CASE("epoch bump REST: a body without the acknowledgement, a malformed one and an oversized one "
+          "change nothing",
+          "[pg][removals][epoch-bump][rest]") {
+    BumpHarness h;
+    h.admin();
+    const std::string before = h.epoch();
+
+    for (const char* bad : {"", "not json", "{}", R"({"acknowledge_consumers_rebaseline":false})",
+                            R"({"acknowledge_consumers_rebaseline":"yes"})",
+                            R"({"acknowledge_consumers_rebaseline":true,"extra":1})", "[true]"}) {
+        INFO("body=" << bad);
+        const auto res = h.bump_rest(bad);
+        REQUIRE(res);
+        CHECK(res->status == 400);
+    }
+    const auto big = h.bump_rest(std::string(eb::kBodyMaxBytes + 1, ' '));
+    REQUIRE(big);
+    CHECK(big->status == 413);
+
+    CHECK(h.bump_calls == 0);
+    CHECK(h.epoch() == before);
+    CHECK(h.has_row("denied"));
+    CHECK_FALSE(h.has_row("attempted"));
+}
+
+TEST_CASE("epoch bump REST: a failed read of the current epoch is a 503 and writes no audit row",
+          "[pg][removals][epoch-bump][rest]") {
+    BumpHarness h;
+    h.admin();
+    h.epoch_override = []() -> std::optional<std::string> { return std::nullopt; };
+    const auto res = h.bump_rest();
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    CHECK(json::parse(res->body)["error"]["retry_after_ms"] == 5000);
+    CHECK(h.bump_calls == 0);
+    CHECK(h.bump_rows().empty());
+    CHECK_FALSE(h.nonce().has_value());
+}
+
+TEST_CASE("epoch bump REST: when the attempted audit row cannot be stored the bump is refused and the "
+          "epoch is unchanged",
+          "[pg][removals][epoch-bump][rest][audit_failclose]") {
+    BumpHarness h;
+    h.admin();
+    const std::string before = h.epoch();
+    h.audit_fail_result = "attempted";
+    const auto res = h.bump_rest();
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
+    CHECK(json::parse(res->body)["error"]["retry_after_ms"] == 5000);
+    CHECK(h.bump_calls == 0);
+    h.audit_fail_result.clear();
+    CHECK(h.epoch() == before);
+    CHECK_FALSE(h.nonce().has_value());
+}
+
+TEST_CASE("epoch bump REST: when only the outcome row cannot be stored the answer is 200 with "
+          "audit_persisted false, because the bump took effect",
+          "[pg][removals][epoch-bump][rest][audit_failclose]") {
+    BumpHarness h;
+    h.admin();
+    const std::string before = h.epoch();
+    h.audit_fail_result = "success";
+    const auto res = h.bump_rest();
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
+    const auto data = json::parse(res->body)["data"];
+    CHECK(data["audit_persisted"] == false);
+    CHECK(data["previous_epoch"] == before);
+    h.audit_fail_result.clear();
+    CHECK(data["epoch"] == h.epoch());
+    CHECK(h.has_row("attempted"));
+}
+
+TEST_CASE("epoch bump REST: a store failure is a 503, an unconfirmed outcome advertises no retry, and a "
+          "failure row follows the attempted row",
+          "[pg][removals][epoch-bump][rest]") {
+    BumpHarness h;
+    h.admin();
+
+    SECTION("nothing was written: retryable") {
+        h.bump_override = []() -> std::expected<RemovalsEpochBump, EpochBumpError> {
+            return std::unexpected(EpochBumpError::kPoolTimeout);
+        };
+        const auto res = h.bump_rest();
+        REQUIRE(res);
+        CHECK(res->status == 503);
+        CHECK(json::parse(res->body)["error"]["retry_after_ms"] == 5000);
+    }
+    SECTION("a statement failed and the transaction rolled back: retryable, not unconfirmed") {
+        h.bump_override = []() -> std::expected<RemovalsEpochBump, EpochBumpError> {
+            return std::unexpected(EpochBumpError::kRolledBack);
+        };
+        const auto res = h.bump_rest();
+        REQUIRE(res);
+        CHECK(res->status == 503);
+        CHECK(json::parse(res->body)["error"]["retry_after_ms"] == 5000);
+        CHECK(res->body.find("unconfirmed") == std::string::npos);
+        const auto rows = h.bump_rows();
+        REQUIRE(rows.size() == 2);
+        CHECK(rows[1].detail.find("rolled back") != std::string::npos);
+    }
+    SECTION("the commit did not confirm: the outcome is unconfirmed, no retry hint, the remediation names the read") {
+        h.bump_override = []() -> std::expected<RemovalsEpochBump, EpochBumpError> {
+            return std::unexpected(EpochBumpError::kFailed);
+        };
+        const auto res = h.bump_rest();
+        REQUIRE(res);
+        CHECK(res->status == 503);
+        const auto err = json::parse(res->body)["error"];
+        CHECK((!err.contains("retry_after_ms") || err["retry_after_ms"].is_null()));
+        CHECK(err["remediation"].get<std::string>().find("read the feed's epoch") != std::string::npos);
+    }
+    const auto rows = h.bump_rows();
+    REQUIRE(rows.size() == 2);
+    CHECK(rows[0].result == "attempted");
+    CHECK(rows[1].result == "failure");
+    CHECK(h.bump_calls == 1);
+}
+
+// -- the MCP twin -------------------------------------------------------------------------
+
+TEST_CASE("MCP bump_device_removals_epoch: the first call mints an approval ticket and changes nothing",
+          "[pg][removals][epoch-bump][mcp]") {
+    BumpHarness h;
+    h.admin();
+    const std::string before = h.epoch();
+    const auto res = h.mcp_call_tool(kTool, ack_body());
+    REQUIRE(res);
+    const auto body = json::parse(res->body);
+    REQUIRE(body.contains("error"));
+    CHECK(body["error"]["code"] == mcp::kApprovalRequired);
+    CHECK(h.appr->pending_count() == 1);
+    CHECK(h.bump_calls == 0);
+    CHECK(h.epoch() == before);
+    CHECK_FALSE(h.has_row("attempted"));
+}
+
+TEST_CASE("MCP bump_device_removals_epoch: an administrator with an approved ticket bumps the epoch; "
+          "the result, the store and the audit rows agree",
+          "[pg][removals][epoch-bump][mcp]") {
+    BumpHarness h;
+    h.admin();
+    const std::string before = h.epoch();
+
+    const auto res = h.mcp_call_tool_approved(kTool, ack_body());
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    const auto body = json::parse(res->body);
+    REQUIRE_FALSE(body.contains("error"));
+    const auto sc = body["result"]["structuredContent"];
+    CHECK(sc["previous_epoch"] == before);
+    CHECK(sc["epoch"] != before);
+    CHECK(sc["epoch"] == h.epoch());
+    CHECK_FALSE(sc.contains("audit_persisted"));
+
+    const auto rows = h.bump_rows();
+    REQUIRE(rows.size() == 2);
+    CHECK(rows[0].result == "attempted");
+    CHECK(rows[0].detail == eb::attempted_detail(before));
+    CHECK(rows[1].result == "success");
+    CHECK(rows[1].detail == eb::success_detail(before, sc["epoch"].get<std::string>()));
+    CHECK(h.bump_calls == 1);
+}
+
+TEST_CASE("MCP bump_device_removals_epoch: a non-administrator, an engine session, a service-scoped "
+          "token and an empty-tier caller are each denied with no mutation",
+          "[pg][removals][epoch-bump][mcp]") {
+    BumpHarness h;
+    const std::string before = h.epoch();
+
+    SECTION("non-administrator") {
+        REQUIRE(h.auth_db->upsert_user("plainuser", "hash", "salt", auth::Role::user).has_value());
+        h.session_user = "plainuser";
+        const auto res = h.mcp_call_tool_approved(kTool, ack_body());
+        REQUIRE(res);
+        const auto body = json::parse(res->body);
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] == mcp::kPermissionDenied);
+        bool found = false;
+        for (const auto& a : h.bump_rows())
+            found = found || (a.result == "denied" && a.detail == std::string(kRbacAdminGateDeniedAuditReason));
+        CHECK(found);
+    }
+    SECTION("role granted without the durable Administrator role, RBAC on") {
+        h.rbac->set_rbac_enabled(true);
+        REQUIRE(h.auth_db->upsert_user("operator1", "hash", "salt", auth::Role::user).has_value());
+        REQUIRE(h.rbac->assign_role({"user", "operator1", "Operator"}).has_value());
+        h.session_user = "operator1";
+        const auto res = h.mcp_call_tool_approved(kTool, ack_body());
+        REQUIRE(res);
+        CHECK(json::parse(res->body).contains("error"));
+    }
+    SECTION("engine session") {
+        h.admin();
+        h.session_principal_kind = "engine";
+        const auto res = h.mcp_call_tool_approved(kTool, ack_body());
+        REQUIRE(res);
+        CHECK(json::parse(res->body).contains("error"));
+    }
+    SECTION("service-scoped token: denied before any ticket is minted") {
+        h.admin();
+        h.session_token_scope_service = "some-service";
+        const auto res = h.mcp_call_tool(kTool, ack_body());
+        REQUIRE(res);
+        CHECK(json::parse(res->body).contains("error"));
+        CHECK(h.appr->pending_count() == 0);
+    }
+    SECTION("empty mcp_tier is denied outright, with an audit row") {
+        h.admin();
+        h.session_mcp_tier = "";
+        const auto res = h.mcp_call_tool(kTool, ack_body());
+        REQUIRE(res);
+        CHECK(json::parse(res->body).contains("error"));
+        CHECK(res->body.find("requires an MCP-tier bearer token") != std::string::npos);
+        bool found = false;
+        for (const auto& a : h.bump_rows())
+            found = found || (a.result == "denied" && a.detail.find("empty mcp_tier") != std::string::npos);
+        CHECK(found);
+    }
+
+    CHECK(h.bump_calls == 0);
+    CHECK(h.epoch() == before);
+    CHECK_FALSE(h.has_row("attempted"));
+    CHECK_FALSE(h.has_row("success"));
+}
+
+TEST_CASE("MCP bump_device_removals_epoch: when the attempted audit row cannot be stored the call fails "
+          "with audit_persisted=false and the epoch is unchanged",
+          "[pg][removals][epoch-bump][mcp][audit_failclose]") {
+    BumpHarness h;
+    h.admin();
+    const std::string before = h.epoch();
+    const std::string approval_id = h.mcp_mint_and_approve(kTool, ack_body());
+    h.audit_fail_result = "attempted";
+    json args = ack_body();
+    args["approval_id"] = approval_id;
+
+    const auto res = h.mcp_call_tool(kTool, args);
+    REQUIRE(res);
+    const auto body = json::parse(res->body);
+    REQUIRE(body.contains("error"));
+    CHECK(body["error"]["data"]["audit_persisted"] == false);
+    CHECK(h.bump_calls == 0);
+    h.audit_fail_result.clear();
+    CHECK(h.epoch() == before);
+    CHECK_FALSE(h.has_row("success"));
+}
+
+TEST_CASE("MCP bump_device_removals_epoch: when only the outcome row cannot be stored the result is a "
+          "success carrying audit_persisted=false, never an error that invites a repeat",
+          "[pg][removals][epoch-bump][mcp][audit_failclose]") {
+    BumpHarness h;
+    h.admin();
+    const std::string before = h.epoch();
+    const std::string approval_id = h.mcp_mint_and_approve(kTool, ack_body());
+    h.audit_fail_result = "success";
+    json args = ack_body();
+    args["approval_id"] = approval_id;
+
+    const auto res = h.mcp_call_tool(kTool, args);
+    REQUIRE(res);
+    const auto body = json::parse(res->body);
+    REQUIRE_FALSE(body.contains("error"));
+    const auto sc = body["result"]["structuredContent"];
+    CHECK(sc["audit_persisted"] == false);
+    CHECK(sc["previous_epoch"] == before);
+    h.audit_fail_result.clear();
+    CHECK(sc["epoch"] == h.epoch());
+}
+
+TEST_CASE("MCP bump_device_removals_epoch: a failed read of the current epoch refuses with no audit row "
+          "and a store failure leaves a failure row",
+          "[pg][removals][epoch-bump][mcp]") {
+    BumpHarness h;
+    h.admin();
+
+    SECTION("the current epoch cannot be read") {
+        h.epoch_override = []() -> std::optional<std::string> { return std::nullopt; };
+        const auto res = h.mcp_call_tool_approved(kTool, ack_body());
+        REQUIRE(res);
+        CHECK(json::parse(res->body).contains("error"));
+        CHECK(h.bump_calls == 0);
+        CHECK(h.bump_rows().empty());
+    }
+    SECTION("the bump fails") {
+        h.bump_override = []() -> std::expected<RemovalsEpochBump, EpochBumpError> {
+            return std::unexpected(EpochBumpError::kFailed);
+        };
+        const auto res = h.mcp_call_tool_approved(kTool, ack_body());
+        REQUIRE(res);
+        CHECK(json::parse(res->body).contains("error"));
+        CHECK(h.has_row("attempted"));
+        CHECK(h.has_row("failure"));
+        CHECK_FALSE(h.has_row("success"));
+    }
+}
+
+TEST_CASE("MCP bump_device_removals_epoch: advertised in tools/list as a destructive, non-idempotent "
+          "write with a closed input schema",
+          "[pg][removals][epoch-bump][mcp]") {
+    BumpHarness h;
+    const auto res = h.mcp_call(R"({"jsonrpc":"2.0","method":"tools/list","id":1})");
+    REQUIRE(res);
+    const auto body = json::parse(res->body, nullptr, /*allow_exceptions=*/false);
+    REQUIRE_FALSE(body.is_discarded());
+    const json* tool = nullptr;
+    for (const auto& t : body.at("result").at("tools"))
+        if (t.is_object() && t.contains("name") && t.at("name") == kTool)
+            tool = &t;
+    REQUIRE(tool != nullptr);
+    const json& annotations = tool->at("annotations");
+    CHECK(annotations.at("destructiveHint") == true);
+    CHECK(annotations.at("idempotentHint") == false);
+    CHECK(annotations.at("readOnlyHint") == false);
+    CHECK(annotations.at("openWorldHint") == false);
+    const json& schema = tool->at("inputSchema");
+    CHECK(schema.at("additionalProperties") == false);
+    CHECK(schema.at("required") == json::array({"acknowledge_consumers_rebaseline"}));
+    CHECK(schema.at("properties").at("acknowledge_consumers_rebaseline").at("enum") ==
+          json::array({true}));
+    const json& out = tool->at("outputSchema");
+    CHECK(out.at("required") == json::array({"epoch", "previous_epoch"}));
+    const std::string description = tool->at("description").get<std::string>();
+    CHECK(description.find("NOT idempotent") != std::string::npos);
+}
+
+TEST_CASE("MCP bump_device_removals_epoch: a missing or false acknowledgement is refused by the input "
+          "schema before any ticket is minted",
+          "[pg][removals][epoch-bump][mcp]") {
+    BumpHarness h;
+    h.admin();
+    for (const json& args : {json::object(), json{{"acknowledge_consumers_rebaseline", false}},
+                             json{{"acknowledge_consumers_rebaseline", "true"}},
+                             json{{"acknowledge_consumers_rebaseline", true}, {"extra", 1}}}) {
+        INFO("args=" << args.dump());
+        const auto res = h.mcp_call_tool(kTool, args);
+        REQUIRE(res);
+        CHECK(json::parse(res->body).contains("error"));
+    }
+    CHECK(h.appr->pending_count() == 0);
+    CHECK(h.bump_calls == 0);
+}

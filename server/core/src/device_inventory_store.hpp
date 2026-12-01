@@ -293,6 +293,10 @@ public:
     /// statement, floored at `$1` (decision 15(g) of the review record); nothing else uses it.
     [[nodiscard]] static const char* removals_repair_claim_sql() noexcept;
 
+    /// The text of the operator epoch bump's upsert (no parameters). Exposed so a test can run the
+    /// PRODUCTION text; nothing else uses it.
+    [[nodiscard]] static const char* removals_epoch_bump_sql() noexcept;
+
     /// The database epoch: `e1:` and 16 lowercase hex digits, a digest over the cluster's
     /// `system_identifier`, the current WAL timeline (the first 8 hex digits of the current WAL file
     /// name, as the leader elector reads it) and the identity (oid) of the `device_removal` table. It
@@ -307,16 +311,28 @@ public:
     /// file, diverged clones or a split-brain promotion: the system identifier, timeline and table
     /// OID are equal, so the epoch repeats while the data differs), or (5) `TRUNCATE ... RESTART
     /// IDENTITY` on the removal table (the epoch is unchanged and `seq` rewinds). Those five are NOT
-    /// detected automatically: they are closed only when the operator runs the documented epoch bump
-    /// after the restore, a SQL statement that stores a fresh random nonce under `retention_meta` key
-    /// `removals_epoch_nonce` (a fourth input to the digest; an absent row reads as the empty string):
-    ///   INSERT INTO device_inventory_store.retention_meta (key, value) VALUES
-    ///   ('removals_epoch_nonce', gen_random_uuid()::text) ON CONFLICT (key) DO UPDATE SET value =
-    ///   excluded.value;
-    /// Until the operator runs it they are covered only by the consumers' generic "full walk after
-    /// any restore" backstop. Computed on every call and stored nowhere. `std::nullopt` on a closed store, a lease timeout, a query error, a
-    /// standby (the WAL function raises there) or a missing table, NEVER a guess.
+    /// detected automatically: they are closed only when an administrator bumps the epoch after the
+    /// restore (`bump_removals_epoch`, reached by `POST /api/v1/inventory/removals/epoch-bump` and the
+    /// MCP tool `bump_device_removals_epoch`), which stores a fresh random nonce under `retention_meta`
+    /// key `removals_epoch_nonce` (a fourth input to the digest; an absent row reads as the empty
+    /// string). Until it is bumped they are covered only by the consumers' generic "full walk after
+    /// any restore" backstop. Computed on every call and stored nowhere. `std::nullopt` on a closed
+    /// store, a lease timeout, a query error, a standby (the WAL function raises there) or a missing
+    /// table, NEVER a guess.
     [[nodiscard]] std::optional<std::string> database_epoch();
+
+    /// The operator epoch bump: stores a fresh random nonce under `retention_meta` key
+    /// `removals_epoch_nonce` and returns the NEW epoch, read in the same transaction (statement
+    /// timeout 5 s, lock wait 10 s, one bounded acquire). A bump never repeats an earlier one, even
+    /// when a restore reverted an earlier bump. Every consumer holding the old epoch or a cursor
+    /// issued under it is refused and re-baselines. A NULL or mis-shaped new token (a missing removal
+    /// table, a standby) rolls the nonce back: a bump that cannot name its new epoch changes nothing.
+    /// `kNotOpen` on a closed store, `kPoolTimeout` when no connection was obtained or BEGIN failed
+    /// (nothing written), `kRolledBack` when a statement failed inside the transaction (nothing written),
+    /// `kFailed` when the COMMIT did not confirm (the outcome is unknown: read `database_epoch()` to find
+    /// out). Does NOT consult the collation write-pause gate: it touches
+    /// `retention_meta` only, and a restore is exactly when collation may be paused.
+    [[nodiscard]] std::expected<RemovalsEpochBump, EpochBumpError> bump_removals_epoch();
 
     /// The value a removals consumer keeps as its next `removed_since`: exactly `device_ci_watermark`
     /// (database clock minus `kChangedSinceMarginSecs`, one implementation), because `removed_at` is

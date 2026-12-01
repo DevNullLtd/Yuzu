@@ -86,7 +86,7 @@ constexpr std::string_view kInventory[] = {"query_inventory", "list_inventory_ta
                                            "get_crypto_libraries", "list_crypto_library_devices",
                                            "export_crypto_cbom", "list_hardware_ci",
                                            "get_hardware_ci", "list_hardware_ci_records",
-                                           "list_device_removals",
+                                           "list_device_removals", "bump_device_removals_epoch",
                                            // SAM-35: the installed-software v3 reads and the
                                            // collection settings (read, set, per-device effective).
                                            "list_software_hosts", "get_software_host",

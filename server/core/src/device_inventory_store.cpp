@@ -100,8 +100,8 @@ constexpr const char* kRemovalsRepairClaimSql =
 // function raises, which is a degrade), and the oid names the removal table (it changes when the
 // table is dropped and recreated, as a dump restore does). A missing table yields NULL, a degrade.
 // A fourth input is the OPERATOR NONCE: the text of `retention_meta` key `removals_epoch_nonce`, or the
-// empty string when the row is absent (the normal state: nothing writes it but the documented operator
-// statement). The DBA runs that statement after a restore the other three inputs cannot see (two
+// empty string when the row is absent (the normal state: nothing writes it but `bump_removals_epoch`).
+// An administrator bumps it after a restore the other three inputs cannot see (two
 // promotions on the same timeline number, TRUNCATE RESTART IDENTITY, a snapshot reverted under a
 // stopped primary, a base backup restored without recovery, a data-only restore into the same table,
 // all listed at the declaration in device_inventory_store.hpp); the nonce is a fresh random value, so a
@@ -114,6 +114,18 @@ constexpr const char* kDatabaseEpochSql =
     "(to_regclass('device_inventory_store.device_removal')::oid)::text || ':' || "
     "coalesce((SELECT value FROM device_inventory_store.retention_meta "
     "WHERE key = 'removals_epoch_nonce'), ''), 'UTF8')), 'hex'), 1, 16)";
+
+// The operator epoch bump (`DeviceInventoryStore::bump_removals_epoch`): stores a fresh random nonce
+// under `retention_meta` key `removals_epoch_nonce`, the fourth input of `kDatabaseEpochSql`. Exposed
+// through `removals_epoch_bump_sql()` so a test can run the PRODUCTION text. The prune and the
+// every-pass repair never touch this row.
+constexpr const char* kRemovalsEpochBumpSql =
+    "INSERT INTO device_inventory_store.retention_meta (key, value) "
+    "VALUES ('removals_epoch_nonce', gen_random_uuid()::text) "
+    "ON CONFLICT (key) DO UPDATE SET value = excluded.value";
+// Bounds for the bump's one transaction. The statement timeout is the keyset read's; the lock wait is
+// ten seconds (the upsert waits only on a concurrent writer of the same row, which is another bump).
+constexpr const char* kEpochBumpLockTimeoutMs = "10000";
 
 // Read-degrade reason labels (mirror SoftwareInventoryStore / the alert taxonomy).
 constexpr const char* kReasonStoreNotOpen = "store_not_open";
@@ -1469,6 +1481,71 @@ std::optional<std::string> DeviceInventoryStore::database_epoch() {
     return text;
 }
 
+std::expected<RemovalsEpochBump, EpochBumpError> DeviceInventoryStore::bump_removals_epoch() {
+    // An operator action, so a failure is logged every time and never counted on the shared
+    // read-degrade counter (it would trip the read-degrade alert for a write).
+    if (!open_) {
+        spdlog::warn("DeviceInventoryStore: removals epoch bump on a closed store");
+        return std::unexpected(EpochBumpError::kNotOpen);
+    }
+    // ONE transaction: bound the statement and the lock wait, upsert the nonce, then read the epoch
+    // back in the SAME transaction. A NULL or mis-shaped token (the removal table is missing, a standby
+    // raises in the WAL function) returns false and rolls the nonce back, so a bump that cannot name
+    // its new epoch changes nothing. The write-pause collation gate is deliberately NOT consulted: this
+    // touches `retention_meta` only, and a restore is exactly when collation may be paused.
+    std::string token;
+    bool entered = false;
+    std::string err;
+    const bool ok = pool_.with_txn_for(kQueryAcquireTimeout, [&](PGconn* c) -> bool {
+        entered = true;
+        pg::PgResult t = pg::exec_params(
+            c, (std::string("SET LOCAL statement_timeout = '") + kKeysetStatementTimeout + "'").c_str(),
+            std::vector<std::string>{});
+        if (t.status() != PGRES_COMMAND_OK) {
+            err = PQerrorMessage(c);
+            return false;
+        }
+        pg::PgResult lt = pg::exec_params(c, "SELECT set_config('lock_timeout', $1, true)",
+                                          std::vector<std::string>{kEpochBumpLockTimeoutMs});
+        if (lt.status() != PGRES_TUPLES_OK) {
+            err = PQerrorMessage(c);
+            return false;
+        }
+        pg::PgResult up = pg::exec_params(c, kRemovalsEpochBumpSql, std::vector<std::string>{});
+        if (up.status() != PGRES_COMMAND_OK) {
+            err = PQerrorMessage(c);
+            return false;
+        }
+        pg::PgResult ep = pg::exec_params(c, kDatabaseEpochSql, std::vector<std::string>{});
+        if (ep.status() != PGRES_TUPLES_OK) {
+            err = PQerrorMessage(c);
+            return false;
+        }
+        if (PQntuples(ep.get()) != 1 || PQnfields(ep.get()) != 1 || PQgetisnull(ep.get(), 0, 0)) {
+            err = "epoch read returned no value";
+            return false;
+        }
+        std::string text = PQgetvalue(ep.get(), 0, 0);
+        if (text.size() != 19 || text.compare(0, 3, "e1:") != 0) {
+            err = "epoch read returned a token of the wrong shape";
+            return false;
+        }
+        token = std::move(text);
+        return true;
+    });
+    if (ok)
+        return RemovalsEpochBump{std::move(token)};
+    const std::string cause = !entered ? "pool acquire timeout or BEGIN failed: " + pool_.last_error()
+                              : err.empty() ? std::string("commit failed")
+                                            : ::yuzu::log_key_token(err);
+    spdlog::warn("DeviceInventoryStore: removals epoch bump failed: {}", cause);
+    // `token` is set only when the body ran to its end, so a failure with it set is a COMMIT that did
+    // not confirm (outcome unknown); a failure without it inside the transaction is a definite rollback.
+    if (!entered)
+        return std::unexpected(EpochBumpError::kPoolTimeout);
+    return std::unexpected(token.empty() ? EpochBumpError::kRolledBack : EpochBumpError::kFailed);
+}
+
 std::optional<std::vector<DeviceRemovalRow>>
 DeviceInventoryStore::list_device_removals(const DeviceRemovalQuery& q) {
     if (!open_) {
@@ -1531,6 +1608,8 @@ DeviceInventoryStore::list_device_removals(const DeviceRemovalQuery& q) {
 }
 
 const char* DeviceInventoryStore::removals_repair_claim_sql() noexcept { return kRemovalsRepairClaimSql; }
+
+const char* DeviceInventoryStore::removals_epoch_bump_sql() noexcept { return kRemovalsEpochBumpSql; }
 
 // Clock-guarded retention of the removal feed (docs/clock-guarded-retention.md, all seven parts
 // through the shared helper), modelled on SoftwareInventoryStore::run_retention_prune_changes.

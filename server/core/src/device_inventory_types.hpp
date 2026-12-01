@@ -191,4 +191,18 @@ struct DeviceRemovalRow {
     std::int64_t removed_at{0};
 };
 
+/// Why `DeviceInventoryStore::bump_removals_epoch` did not bump. `kNotOpen`: the store is closed.
+/// `kPoolTimeout`: no connection in time, or BEGIN failed (nothing was written). `kRolledBack`: a
+/// statement failed inside the transaction (an upsert error, a lock or statement timeout, an epoch that
+/// could not be read or had a bad shape), which rolled back: the nonce is unchanged. `kFailed`: the
+/// COMMIT did not confirm, so the nonce may or may not have changed and the caller reads the epoch to
+/// find out.
+enum class EpochBumpError { kNotOpen, kPoolTimeout, kRolledBack, kFailed };
+
+/// The new database epoch (`e1:` and 16 lowercase hex digits) a successful bump produced, read in the
+/// SAME transaction that wrote the nonce.
+struct RemovalsEpochBump {
+    std::string epoch;
+};
+
 } // namespace yuzu::server

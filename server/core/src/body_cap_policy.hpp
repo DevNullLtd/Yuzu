@@ -681,6 +681,16 @@ inline constexpr BodyCapEntry kBodyCapTable[] = {
     // DELETE share the path and carry no body.
     {kBodyCapAnyMethod, "/api/v1/inventory/software/lifecycle/rules", 4u * 1024 * 1024, false,
      "software_lifecycle_rules", kJsonValuesOff},
+    // POST /api/v1/inventory/removals/epoch-bump -- the removals feed's operator epoch bump
+    // (hardware_routes.cpp). The body is {"acknowledge_consumers_rebaseline": true}, under 64 bytes
+    // even pretty-printed; 1 KiB mirrors device_removals_epoch_bump::kBodyMaxBytes exactly (a
+    // static_assert in the routes TU pins the pair). Its administrator gate and MFA step-up run in the
+    // handler, after httplib buffers the body, so without its own entry the path would fall to the
+    // 4 MiB catch-all. A SPECIFIC prefix, not `/api/v1/inventory/removals`: the bodyless
+    // `GET /api/v1/inventory/removals` feed read stays on the catch-all, as every other GET read does.
+    // ANY method: matching is on the path.
+    {kBodyCapAnyMethod, "/api/v1/inventory/removals/epoch-bump", 1u * 1024, false,
+     "removals_epoch_bump", kJsonValuesOff},
     // /api/v1/commands -- POST: the REST v1 twin of MCP execute_instruction (command_v1_routes.cpp).
     // The same 4 MiB as the `/mcp/` row because the same worst case rides it: a maximal request
     // (10000 agent ids, 32 parameters of 64 KiB, an 8 KiB scope) is `kExecInstrWorstCaseBody`,

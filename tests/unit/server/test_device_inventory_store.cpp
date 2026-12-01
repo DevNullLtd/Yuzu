@@ -5550,18 +5550,23 @@ TEST_CASE("database_epoch is a stable e1: token that changes when the removal ta
     CHECK(store.database_epoch() == second);
 }
 
-// The operator epoch bump: the DOCUMENTED statement, byte for byte (docs/user-manual/server-admin.md
-// quotes the same text). The DBA runs it after a restore the epoch cannot see on its own. It is a plain
-// INSERT ... ON CONFLICT on `retention_meta`, run as the table owner; nothing in the server writes it.
-constexpr const char* kOperatorEpochBumpSql =
-    "INSERT INTO device_inventory_store.retention_meta (key, value) VALUES ('removals_epoch_nonce', "
-    "gen_random_uuid()::text) ON CONFLICT (key) DO UPDATE SET value = excluded.value;";
+// The operator epoch bump, through the store method the REST route and the MCP tool call
+// (`bump_removals_epoch`). It returns the new epoch, read in the same transaction as the write, so the
+// token it hands back is the one a following `database_epoch()` reads. Nothing else in the server writes
+// the nonce.
+std::string bump_epoch(DeviceInventoryStore& store) {
+    const auto bumped = store.bump_removals_epoch();
+    REQUIRE(bumped.has_value());
+    CHECK(std::regex_match(bumped->epoch, std::regex("^e1:[0-9a-f]{16}$")));
+    CHECK(store.database_epoch() == bumped->epoch);
+    return bumped->epoch;
+}
 
 // Kills: a nonce that is not part of the digest (the statement would do nothing and the five restore
 // classes stay undetected), a nonce that is a counter or is reused (a bump after a restore that reverted
 // an earlier bump could repeat a value a consumer already holds), an absent row that is not the empty
 // string (a fresh deployment would need a seed), and an epoch that drifts between bumps.
-TEST_CASE("database_epoch: the documented operator bump changes the epoch, every run changes it again, and "
+TEST_CASE("database_epoch: the operator bump changes the epoch, every run changes it again, and "
           "an absent nonce reads as the empty string",
           "[pg][device_ci][removals][epoch][epoch-bump]") {
     YUZU_REQUIRE_PG_DB_TPL(db, device_ci_tpl);
@@ -5583,8 +5588,8 @@ TEST_CASE("database_epoch: the documented operator bump changes the epoch, every
     exec_stmt(pool, "DELETE FROM device_inventory_store.retention_meta WHERE key = 'removals_epoch_nonce'");
     CHECK(store.database_epoch() == base);
 
-    // The documented statement: a new epoch, the same shape, stable between calls and across stores.
-    exec_stmt(pool, kOperatorEpochBumpSql);
+    // The bump: a new epoch, the same shape, stable between calls and across stores.
+    (void)bump_epoch(store);
     const auto nonce1 = meta_text(pool, "removals_epoch_nonce");
     REQUIRE(nonce1.has_value());
     CHECK(nonce1->size() == 36); // a UUID in text form
@@ -5601,7 +5606,7 @@ TEST_CASE("database_epoch: the documented operator bump changes the epoch, every
     }
 
     // A second run is another random value, so another epoch, never a repeat of an earlier one.
-    exec_stmt(pool, kOperatorEpochBumpSql);
+    (void)bump_epoch(store);
     const auto nonce2 = meta_text(pool, "removals_epoch_nonce");
     REQUIRE(nonce2.has_value());
     CHECK(*nonce2 != *nonce1);
@@ -5619,7 +5624,7 @@ TEST_CASE("database_epoch: the documented operator bump changes the epoch, every
     exec_stmt(pool, "UPDATE device_inventory_store.retention_meta SET value = '" + *nonce1 +
                         "' WHERE key = 'removals_epoch_nonce'");
     CHECK(store.database_epoch() == bumped1);
-    exec_stmt(pool, kOperatorEpochBumpSql);
+    (void)bump_epoch(store);
     const auto bumped3 = store.database_epoch();
     REQUIRE(bumped3.has_value());
     CHECK(*bumped3 != *bumped1);
@@ -5647,7 +5652,7 @@ TEST_CASE("database_epoch: the operator nonce row is untouched by the prune and 
         pool, "SELECT key, value FROM device_inventory_store.retention_meta "
               "WHERE key <> 'removals_epoch_nonce' ORDER BY key");
     REQUIRE_FALSE(others_before.empty());
-    exec_stmt(pool, kOperatorEpochBumpSql);
+    (void)bump_epoch(store);
     CHECK(removal_query(pool, "SELECT key, value FROM device_inventory_store.retention_meta "
                               "WHERE key <> 'removals_epoch_nonce' ORDER BY key") == others_before);
     const auto nonce = meta_text(pool, "removals_epoch_nonce");

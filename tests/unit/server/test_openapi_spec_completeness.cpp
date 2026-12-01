@@ -734,6 +734,50 @@ TEST_CASE("openapi_spec_json(): GET /inventory/removals documents the database e
           std::string::npos);
 }
 
+// The operator epoch bump is in the spec, not only the manual: the closed one-boolean request, the
+// typed result, and the gate, the audit order and the not-idempotent warning an operator reads first.
+TEST_CASE("openapi_spec_json(): POST /inventory/removals/epoch-bump documents the operator epoch bump",
+          "[openapi][removals][epoch-bump]") {
+    json spec = json::parse(yuzu::server::openapi_spec_json(), nullptr, /*allow_exceptions=*/false);
+    REQUIRE_FALSE(spec.is_discarded());
+    REQUIRE(spec["paths"].contains("/inventory/removals/epoch-bump"));
+    const json& post = spec["paths"]["/inventory/removals/epoch-bump"]["post"];
+    CHECK(post["operationId"] == "postInventoryRemovalsEpochBump");
+    CHECK(post["tags"] == json::array({"Inventory"}));
+
+    const json& body = post["requestBody"]["content"]["application/json"]["schema"];
+    CHECK(body["required"] == json::array({"acknowledge_consumers_rebaseline"}));
+    CHECK(body["additionalProperties"] == false);
+    CHECK(body["properties"]["acknowledge_consumers_rebaseline"]["enum"] == json::array({true}));
+
+    const json& r200 = post["responses"]["200"]["content"]["application/json"]["schema"];
+    CHECK(r200["$ref"] == "#/components/schemas/DeviceRemovalsEpochBumpResult");
+    const json& result =
+        spec["components"]["schemas"]["DeviceRemovalsEpochBumpResult"]["properties"]["data"];
+    CHECK(result["required"] == json::array({"epoch", "previous_epoch"}));
+    CHECK(result["properties"]["epoch"]["pattern"] == "^e1:[0-9a-f]{16}$");
+    CHECK(result["properties"]["audit_persisted"]["enum"] == json::array({false}));
+
+    std::set<std::string> statuses;
+    for (const auto& [code, _] : post["responses"].items())
+        statuses.insert(code);
+    CHECK(statuses == std::set<std::string>{"200", "400", "401", "403", "503"});
+
+    const std::string d = post["description"].get<std::string>();
+    for (const char* needle :
+         {"not idempotent", "acknowledge_consumers_rebaseline=true", "durable Administrator role held directly",
+          "a role granted through a group", "MFA step-up", "Origin or Referer",
+          "inventory.devices.removals.epoch_bump", "audit_persisted false",
+          "bump_device_removals_epoch"}) {
+        INFO(needle);
+        CHECK(d.find(needle) != std::string::npos);
+    }
+    // The feed's own text names the route, not hand-run SQL.
+    const std::string feed = spec["paths"]["/inventory/removals"]["get"]["description"].get<std::string>();
+    CHECK(feed.find("POST /inventory/removals/epoch-bump") != std::string::npos);
+    CHECK(feed.find("SQL statement the DBA runs") == std::string::npos);
+}
+
 TEST_CASE("openapi_spec_json(): the strict instruction create requests are closed schemas",
           "[openapi]") {
     // The routes refuse an unknown key (build_*_from_*_body), so a schema that omits
@@ -2398,7 +2442,7 @@ TEST_CASE("openapi documents: every operation has a unique, well-formed and pinn
     // docs/user-manual/upgrading.md and in the change's changelog fragment. The count is
     // derived from the document (it is the number of operations); the one hand-kept number
     // for it lives in the typed-response test's exclusion list, not here.
-    static const std::string kOperationIdChecksum = "\"893cd9a09e444b4e\"";
+    static const std::string kOperationIdChecksum = "\"3442191ab3cb5aa4\"";
     static const std::regex kShape("^[a-z][A-Za-z0-9]*$");
     for (const bool with_guides : {false, true}) {
         INFO("form: " << form_name(with_guides));
@@ -3194,6 +3238,14 @@ TEST_CASE("openapi documents: the response status set of the hand-checked operat
         std::set<std::string> statuses;
     };
     const std::vector<Row> rows = {
+        // HardwareRoutes sink.Post("/api/v1/inventory/removals/epoch-bump") (hardware_routes.cpp): 200
+        // (also with audit_persisted false); 400 (invalid JSON, not an object, unknown field,
+        // acknowledgement missing or not true); 401 (auth_fn, step-up); 403 (administrator decision,
+        // cross-site cookie write); 503 (decision cannot be confirmed, epoch unreadable, attempted
+        // audit row, store failure). The 413 over 1 KiB comes from the pre-routing body cap, and from the
+        // handler for a body the cap could not measure (a chunked one); the document leaves it
+        // undeclared, like the other rows whose cap is the pre-routing one.
+        {"/inventory/removals/epoch-bump", "post", {"200", "400", "401", "403", "503"}},
         // register_routes(): sink.Post("/api/v1/quarantine"): 201; 400 (body, whitelist, dispatch
         // check cannot classify); 401 (auth_fn); 403 (scoped gate, dispatch check); 500 (gate or
         // authorizer not wired); 503 (store not open, store fault, attempt audit unavailable).
