@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Static lexical gate over the two Windows callers of the positive owner test,
-`EchoDbOwnerProbe::owner_accepted()`: agents/core/src/kv_store.cpp and
-agents/shared/win_owner_only_db_dacl.hpp, and over the volume check of the probe itself,
+"""Windows-only statements, pinned lexically so that every host checks them: the two callers of the
+positive owner test, `EchoDbOwnerProbe::owner_accepted()` (agents/core/src/kv_store.cpp and
+agents/shared/win_owner_only_db_dacl.hpp), the refusals around the move aside and the sidecar guard
+in those two files, and the volume check of the probe itself,
 agents/shared/win_echo_db_owner_probe.hpp.
 
 The probe has a Windows unit case of its own (tests/unit/test_kv_store.cpp), but no unit seam makes
@@ -16,15 +17,17 @@ agent's own, without having read an owner. This gate pins:
      main_ours = true;` exactly once, and `main_ours = true;` exactly twice (the other one is for a
      main file the pass has just created).
   3. Neither of the two caller files negates a `foreign_owner(` call.
-  4. kv_store.cpp: `if (!new_file_reads_as_ours(db, dacl)) {` exactly once, ahead of the call of
-     move_refused_store_aside().
+  4. kv_store.cpp: `if (!new_file_reads_as_ours(db, dacl)) { return {` exactly once, ahead of the
+     call of move_refused_store_aside(): the first statement of the guard is its return.
   5. kv_store.cpp: unexamined_main_refusal() is called exactly three times.
   6. kv_store.cpp: the statement right after the second pass tests `again.main_access_denied` and
-     sets that refusal.
+     sets that refusal, and the next one returns it: `return {std::move(again.refusal), true};`.
+     No unit case makes this test, or the one of pin 7, true: both refusals are pinned here only.
   7. kv_store.cpp: in KvStore::open(), after sqlite3_open_v2(), the end-of-open pass tests
      `secured.main_access_denied` and fails the open with that refusal.
   8. win_owner_only_db_dacl.hpp: in secure_db_files(), `if (!main_ours)` exactly once, ahead of
-     `delete_planted_file(file)`.
+     `delete_planted_file(file)`; its block opens by setting `result.refusal` and closes with
+     `return result;`. No unit case makes this test true.
   9. win_echo_db_owner_probe.hpp: in foreign_owner(), the volume check (the handle's flags
      answered and lack FILE_PERSISTENT_ACLS: ERROR_NOT_SUPPORTED, no owner test) exactly once,
      ahead of `GetSecurityInfo(`. No unit case can mount such a volume.
@@ -58,15 +61,18 @@ MOVE_RETURN = ("return file.get() != INVALID_HANDLE_VALUE && "
                "dacl.owner_probe().owner_accepted(file.get());")
 MAIN_OWNED = "if (is_main && why.empty() && probe.owner_accepted(h.get())) main_ours = true;"
 NEGATED = r"![ (]*(?:[A-Za-z_]\w*(?:\(\))?(?:\.|->|::))*foreign_owner\("
-MOVE_GUARD = "if (!new_file_reads_as_ours(db, dacl)) {"
+MOVE_GUARD = "if (!new_file_reads_as_ours(db, dacl)) { return {"
 REFUSAL_CALL = r"(?<!std::string )\bunexamined_main_refusal\("
 SECOND_PASS = ("auto again = secure_kv_db_files(db, dacl); if (!again.refusal && "
-               "again.main_access_denied) again.refusal = unexamined_main_refusal(db);")
+               "again.main_access_denied) again.refusal = unexamined_main_refusal(db); "
+               "return {std::move(again.refusal), true};")
 END_PASS = ("const auto secured = secure_kv_db_files(db_path, dacl); if (secured.refusal) "
             "return std::unexpected(KvStoreError{*secured.refusal}); "
             "if (secured.main_access_denied) "
             "return std::unexpected(KvStoreError{unexamined_main_refusal(db_path)});")
 SIDECAR_GUARD = "if (!main_ours)"
+GUARD_OPENS = SIDECAR_GUARD + " { result.refusal = "
+GUARD_CLOSES = "; return result; }"
 VOLUME_CHECK = ("if (::GetVolumeInformationByHandleW(file, nullptr, 0, nullptr, nullptr, "
                 "&volume_flags, nullptr, 0) && (volume_flags & FILE_PERSISTENT_ACLS) == 0) { "
                 "if (read_error != nullptr) *read_error = ERROR_NOT_SUPPORTED; "
@@ -135,10 +141,13 @@ def problems(sources):
             not 0 <= opened.find("sqlite3_open_v2(") < opened.find(END_PASS):
         out.append(f"kv_store.cpp {END_PROBLEM}: `{END_PASS}`")
     shared = function_of(header, "SecuredDbFiles secure_db_files(")
+    guard = function_of(shared, SIDECAR_GUARD)
     if shared.count(SIDECAR_GUARD) != 1 or \
+            not guard.startswith(GUARD_OPENS) or not guard.endswith(GUARD_CLOSES) or \
             not 0 <= shared.find(SIDECAR_GUARD) < shared.find("delete_planted_file(file)"):
         out.append(f"win_owner_only_db_dacl.hpp {SIDECAR_PROBLEM}: `{SIDECAR_GUARD}` exactly once "
-                   "in secure_db_files()")
+                   "in secure_db_files(), its block setting result.refusal and ending in "
+                   "`return result;`")
     foreign = function_of(normalise(sources["win_echo_db_owner_probe.hpp"]),
                           "std::optional<std::string> foreign_owner(")
     if foreign.count(VOLUME_CHECK) != 1 or \
@@ -170,11 +179,24 @@ MUTATIONS = [
      [CALLS_PROBLEM]),
     # The second pass's test dropped.
     ("kv_store.cpp", r"!again\.refusal && again\.main_access_denied", "false", [SECOND_PROBLEM]),
+    # The second pass's refusal set and then dropped.
+    ("kv_store.cpp", r"return \{std::move\(again\.refusal\), true\};",
+     "return {std::nullopt, true};", [SECOND_PROBLEM]),
+    # The move's guard no longer returns: the move below it is reached.
+    ("kv_store.cpp",
+     r"(if \(!new_file_reads_as_ours\(db, dacl\)\) \{(?:\s*//[^\n]*\n)*\s*)return \{",
+     r"\1(void)KvSecured{", [GUARD_PROBLEM]),
     # The end-of-open pass's test dropped.
     ("kv_store.cpp", r"if \(secured\.main_access_denied\)", "if (false)", [END_PROBLEM]),
     # The pass's guard ahead of its delete removed.
     ("win_owner_only_db_dacl.hpp", r"(?s)if \(!main_ours\) \{.*?return result;\s*\}", "",
      [SIDECAR_PROBLEM]),
+    # The pass's guard no longer returns: the delete below it is reached.
+    ("win_owner_only_db_dacl.hpp", r"(?s)(if \(!main_ours\) \{.*?)return result;(\s*\})",
+     r"\1\2", [SIDECAR_PROBLEM]),
+    # The pass's guard returns without setting a refusal: the open goes on.
+    ("win_owner_only_db_dacl.hpp", r"(if \(!main_ours\) \{\s*)result\.refusal = ",
+     r"\1const auto unused = ", [SIDECAR_PROBLEM]),
     # The probe's volume check never taken: such a volume's owner is read and judged again.
     ("win_echo_db_owner_probe.hpp", r"\(volume_flags & FILE_PERSISTENT_ACLS\) == 0", "false",
      [VOLUME_PROBLEM]),

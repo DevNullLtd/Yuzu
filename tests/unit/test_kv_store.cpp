@@ -1749,7 +1749,9 @@ TEST_CASE("KvStore quarantine: look-alike names are left alone and a taken name 
 TEST_CASE("KvStore quarantine: an entry with a name outside ASCII does not stop the prune",
           "[kv_store][quarantine]") {
     // On macOS and Linux a name needs no conversion, so this passes with or without the prune's
-    // skip. Only a Windows run, where a name is converted through the code page, can show it work.
+    // skip. On Windows a name is converted through the code page, and the case shows the skip at
+    // work only where that conversion fails for this name: the premise below checks that, and
+    // SKIPs where the code page can hold the name.
     yuzu::test::TempDir dir{"yuzu_test_kvq_"};
     fs::create_directories(dir.path);
     const fs::path db = dir.path / "kv_store.db";
@@ -1759,6 +1761,17 @@ TEST_CASE("KvStore quarantine: an entry with a name outside ASCII does not stop 
     const fs::path odd = dir.path / fs::path{u8"kv_store.db.planted-中"};
     put_file(odd, "odd");
     put_file(db, "main");
+#ifdef _WIN32
+    // Premise: narrowing this name throws here, as it would in the prune without its skip.
+    bool narrows = true;
+    try {
+        (void)odd.filename().string();
+    } catch (...) {
+        narrows = false;
+    }
+    if (narrows)
+        SKIP("this host's code page can hold the name: the case would pass without the skip");
+#endif
 
     CountingOps c;
     const auto moved = kvq::move_refused_store_aside(db, 100, c.ops);
@@ -1887,6 +1900,62 @@ TEST_CASE("KvStore quarantine: a sidecar that cannot be moved stops the whole mo
         };
         CHECK(noted(wal, "kv_store.db.planted-100-wal"));
         CHECK(noted(db, "kv_store.db.planted-100"));
+    }
+    // The two other places an undo can stop. The notes name exactly the files still aside, in the
+    // order the undo left them.
+    const auto still_aside = [](const kvq::MovedAside& moved) {
+        std::vector<std::string> out;
+        for (const std::string& n : moved.notes)
+            if (n.find(" is still at ") != std::string::npos)
+                out.push_back(n);
+        return out;
+    };
+    const auto aside_note = [&](const fs::path& live, const char* aside_name) {
+        return std::format("the file from {} is still at {}", live.string(),
+                           (dir.path / aside_name).string());
+    };
+    SECTION("the undo stops after one sidecar went back") {
+        const fs::path shm{db.string() + "-shm"};
+        put_file(shm, "shm"); // moves after the -wal, so it goes back first
+        c.ops.move = [&](const fs::path& f, const fs::path& t, std::error_code& ec) {
+            if (f == journal || t == wal) // the -wal cannot come back
+                refuse(ec);
+            else
+                working_move(f, t, ec);
+        };
+        const auto moved = kvq::move_refused_store_aside(db, 100, c.ops);
+        CHECK_FALSE(moved.dest.has_value());
+        CHECK(slurp_file(shm) == "shm"); // back at its name
+        CHECK_FALSE(fs::exists(dir.path / "kv_store.db.planted-100-shm"));
+        CHECK(slurp_file(dir.path / "kv_store.db.planted-100-wal") == "wal");
+        CHECK(slurp_file(dir.path / "kv_store.db.planted-100") == "main");
+        CHECK(slurp_file(journal) == "journal");
+        CHECK(still_aside(moved) ==
+              std::vector<std::string>{aside_note(wal, "kv_store.db.planted-100-wal"),
+                                       aside_note(db, "kv_store.db.planted-100")});
+    }
+    SECTION("only the main file cannot go back") {
+        const auto working_claim = c.ops.claim;
+        c.ops.claim = [&](const fs::path& f, const fs::path& t, std::error_code& ec) {
+            if (t == db) // the way back
+                refuse(ec);
+            else
+                working_claim(f, t, ec);
+        };
+        c.ops.move = [&](const fs::path& f, const fs::path& t, std::error_code& ec) {
+            if (f == journal)
+                refuse(ec);
+            else
+                working_move(f, t, ec);
+        };
+        const auto moved = kvq::move_refused_store_aside(db, 100, c.ops);
+        CHECK_FALSE(moved.dest.has_value());
+        CHECK(slurp_file(wal) == "wal"); // back at its name
+        CHECK(slurp_file(journal) == "journal");
+        CHECK(slurp_file(dir.path / "kv_store.db.planted-100") == "main");
+        CHECK_FALSE(fs::exists(db));
+        CHECK(still_aside(moved) ==
+              std::vector<std::string>{aside_note(db, "kv_store.db.planted-100")});
     }
 }
 
@@ -2284,7 +2353,9 @@ TEST_CASE("KvStore (Windows): a sharing violation does not move the store",
         // Deliberately slow: SQLite's own Windows open retry runs for some seconds before it gives
         // up; there is no faster end-to-end transient at this seam.
         auto refused = KvStore::open(d.db);
-        CHECK_FALSE(refused.has_value());
+        REQUIRE_FALSE(refused.has_value());
+        // The open failed at SQLite: no move was tried.
+        CHECK_FALSE(contains(refused.error().message, "cannot be moved aside"));
         CHECK(aside_main_names(d.dir.path).empty());
         CHECK(listed_size(d.db) == size);
     }
@@ -2494,7 +2565,7 @@ TEST_CASE("KvStore (Windows): a kv_store.db name that is not a regular file fail
     if (link_ec)
         SKIP("cannot create a file symbolic link here");
     const std::string target_owner = owner_sid(target);
-    if (!shut_out_link(d.db))
+    if (!shut_out(d.db))
         SKIP("SeRestorePrivilege unavailable");
     require_shut_out(d.db);                     // premise: the link itself answers access denied
     REQUIRE(owner_sid(target) == target_owner); // premise: its target was left alone
@@ -2691,6 +2762,7 @@ TEST_CASE("KvStore (Windows): a -wal a stopped move left behind fails the open a
     REQUIRE_FALSE(refused.has_value());
     CHECK(contains(refused.error().message, "kv_store.db-wal"));
     CHECK(contains(refused.error().message, "Nothing was changed"));
+    CHECK(contains(refused.error().message, "move this file out of the data directory"));
     CHECK(read_file(wal) == "left-behind");
     CHECK_FALSE(fs::exists(d.db)); // nothing was created
 }

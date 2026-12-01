@@ -10,7 +10,7 @@
 /// Two ways to hand a file to another owner, both needing SeRestorePrivilege:
 ///  - `enable_restore_privilege` (echo's existing cases) leaves the privilege ON for the rest of
 ///    the process.
-///  - `set_foreign_owner`, `shut_out`, `shut_out_link` and `hand_back` hold it only for the call.
+///  - `set_foreign_owner`, `shut_out` and `hand_back` hold it only for the call.
 ///    New cases use these: with the privilege on while agent code runs, DeleteFileW opens with
 ///    backup intent and deletes what the agent cannot in production.
 ///
@@ -182,7 +182,7 @@ inline bool enable_restore_privilege() {
 
 // Turns SeBackupPrivilege and SeRestorePrivilege OFF for its scope, then puts the prior state
 // back. For a case that asserts what the agent cannot do. Disabled, never SE_PRIVILEGE_REMOVED:
-// set_foreign_owner, shut_out, shut_out_link and hand_back still enable SeRestorePrivilege. A
+// set_foreign_owner, shut_out and hand_back still enable SeRestorePrivilege. A
 // privilege the token does not hold needs nothing done. It never REQUIREs. Of the premise checks,
 // only the DeleteFileW one in the kv no-delete case would notice a privilege still on.
 class BackupRestoreOff {
@@ -338,18 +338,6 @@ inline constexpr const char* kOutsider = "S-1-5-21-1111111111-2222222222-3333333
     return true;
 }
 
-// Shuts the test's own account out of `p`: owner and sole DACL entry are kOutsider, so the test's
-// account, SYSTEM and the Administrators group have NO entry at all, not even SYNCHRONIZE. The
-// owner goes FIRST, while the old DACL still grants READ_CONTROL for set_owner's read-back, then
-// the DACL, while the old DACL still grants WRITE_DAC. False when SeRestorePrivilege is not held.
-// Declare a ShutOutGuard so the temp directory can be removed afterwards.
-[[nodiscard]] inline bool shut_out(const fs::path& p) {
-    if (!set_foreign_owner(p, kOutsider))
-        return false;
-    set_only_dacl(p, FILE_ALL_ACCESS, {kOutsider});
-    return true;
-}
-
 // Opens `p` ITSELF (backup semantics, no link followed) and in one call, by handle, makes
 // `sid_text` its owner and the one FILE_ALL_ACCESS entry of a protected DACL. By handle because
 // SetNamedSecurityInfoW would act on a link's target. The caller holds SeRestorePrivilege, so the
@@ -387,14 +375,16 @@ inline constexpr const char* kOutsider = "S-1-5-21-1111111111-2222222222-3333333
     }
 }
 
-// shut_out for a link ITSELF, its target left alone. False when SeRestorePrivilege is not held (the
-// case then SKIPs); any other failure fails the case. Declare a ShutOutGuard so the link is handed
-// back and the temp directory can be removed.
-[[nodiscard]] inline bool shut_out_link(const fs::path& link) {
+// Shuts the test's own account out of `p` ITSELF, a file or a link (a link's target is left
+// alone): owner and sole DACL entry become kOutsider, so the test's account, SYSTEM and the
+// Administrators group have NO entry at all, not even SYNCHRONIZE. False when SeRestorePrivilege
+// is not held (the case then SKIPs); any other failure fails the case. Declare a ShutOutGuard so
+// the entry is handed back and the temp directory can be removed.
+[[nodiscard]] inline bool shut_out(const fs::path& p) {
     yuzu::win::PrivilegeScope restore{L"SeRestorePrivilege"};
     if (!restore.ok())
         return false;
-    REQUIRE(set_sole_owner_by_handle(link, kOutsider));
+    REQUIRE(set_sole_owner_by_handle(p, kOutsider));
     return true;
 }
 
