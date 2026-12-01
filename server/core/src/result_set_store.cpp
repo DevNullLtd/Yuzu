@@ -1748,22 +1748,23 @@ int ResultSetStore::gc_sweep() {
         // above are best-effort, the cap always applies: at most
         // kGcSweepCapPerPass sets, oldest first, and within those only the
         // prefix whose summed device_count stays within kGcSweepRowBudgetPerPass
-        // (the first set always goes, so a pass is never empty while sets are
-        // expired). DELETE ... RETURNING counts what the statement actually
+        // (the first unlocked candidate is eligible even if it exceeds the row budget).
+        // A pass can be empty when all expired headers are locked. RETURNING counts the rows actually
         // removed (the #1033-banning idiom). Cascades to result_set_members via
         // the FK.
         pg::PgResult res = pg::exec_params(
             conn,
-            // Skip rows held by another transaction so one stalled writer cannot stop GC.
-            // Keep the pin and expiry predicates on the DELETE itself.
-            "DELETE FROM result_set_store.result_sets WHERE NOT pinned AND ttl_at < $1::bigint AND id IN ("
-            "SELECT id FROM ("
-            "SELECT id, row_number() OVER w AS n, sum(GREATEST(device_count, 0)) OVER w AS rows_through "
-            "FROM (SELECT id, ttl_at, device_count FROM result_set_store.result_sets "
-            "WHERE pinned = false AND ttl_at < $1::bigint "
-            "ORDER BY ttl_at ASC, id ASC LIMIT $2 FOR UPDATE SKIP LOCKED) cohort "
-            "WINDOW w AS (ORDER BY ttl_at ASC, id ASC ROWS UNBOUNDED PRECEDING)) ranked "
-            "WHERE n = 1 OR rows_through <= $3::bigint) RETURNING id",
+            // Materialize the limited, locked cohort once so rescans cannot renew the budget.
+            "WITH cohort AS MATERIALIZED ("
+            "SELECT id, ttl_at, device_count FROM result_set_store.result_sets "
+            "WHERE NOT pinned AND ttl_at < $1::bigint "
+            "ORDER BY ttl_at, id LIMIT $2 FOR UPDATE SKIP LOCKED), "
+            "ranked AS (SELECT id, row_number() OVER w AS n, "
+            "sum(GREATEST(device_count, 0)) OVER w AS rows_through FROM cohort "
+            "WINDOW w AS (ORDER BY ttl_at, id ROWS UNBOUNDED PRECEDING)) "
+            "DELETE FROM result_set_store.result_sets AS target USING ranked "
+            "WHERE target.id = ranked.id AND NOT target.pinned AND target.ttl_at < $1::bigint "
+            "AND (ranked.n = 1 OR ranked.rows_through <= $3::bigint) RETURNING target.id",
             std::vector<std::string>{std::to_string(now), std::to_string(kGcSweepCapPerPass),
                                      std::to_string(kGcSweepRowBudgetPerPass)});
         if (res.status() != PGRES_TUPLES_OK) {

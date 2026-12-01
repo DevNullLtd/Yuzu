@@ -2217,10 +2217,18 @@ TEST_CASE("ResultSetStore: get/contains/resolve_alias report DbError on a genuin
 TEST_CASE("ResultSetStore: GC sweep caps a large expired batch at kGcSweepCapPerPass",
           "[pg][result_set][gc]") {
     YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
-    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    PgPool pool{{.conninfo = db.dsn(), .size = 1}};
     REQUIRE(pool.valid());
     ResultSetStore store(pool);
     REQUIRE(store.is_open());
+
+    // Exercise a nested-loop delete so the cap cannot depend on a hash or merge join.
+    {
+        auto lease = pool.acquire();
+        REQUIRE(lease);
+        REQUIRE(PgResult{PQexec(lease.get(), "SET enable_hashjoin = off")}.ok());
+        REQUIRE(PgResult{PQexec(lease.get(), "SET enable_mergejoin = off")}.ok());
+    }
 
     auto pinned = store.create_materialized(req("alice", "kept-cap"), {"z"});
     REQUIRE(pinned.has_value());

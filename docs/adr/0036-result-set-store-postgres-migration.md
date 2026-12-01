@@ -418,7 +418,7 @@ the header once per change of set in a bulk load that interleaves sets. A cascad
 expression per row (about 0.55 s instead of 0.45 s for a 1M-row cascade, measured once on
 PostgreSQL 16). Because the trigger adds that cost to every cascaded row, `gc_sweep` now also
 bounds each pass by member rows: within its 5,000-set cap it deletes only the oldest-first prefix of unlocked sets
-whose summed `device_count` stays within 5,000,000 (the first set always goes; a 5M-row pass with
+whose summed `device_count` stays within 5,000,000 (the first unlocked candidate is admitted even if it alone exceeds the budget; a 5M-row pass with
 the trigger took 3.13 to 3.35 s, and 3.65 s in a second reviewer's run, in Gate 8 measurements on
 scratch PostgreSQL 16 on 2026-11-21), so a backlog of sets the server filled can no longer make a
 pass exceed the 30 s statement timeout, roll back and retry the same sets forever (a defect the set
