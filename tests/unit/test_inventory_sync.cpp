@@ -8098,7 +8098,7 @@ TEST_CASE("component sweep: the classification runs in its declared order", "[sy
         call(nl({"status|sweep|constrained|linux:component_inventory:budget_time",
                  "status|scan|supported|-", "status|python|supported|-", "status|node|supported|-",
                  "status|native|supported|-", "comp|java|a|1.0|manifest|/opt/a|1|2|acme"}),
-             0, false, YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL),
+             0, false, kOk, kFull),
         all);
     CHECK(no_kind.token == "malformed");
     CHECK(no_kind.rows.empty());
