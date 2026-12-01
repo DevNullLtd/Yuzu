@@ -140,7 +140,9 @@ struct VolumeCoverage {
     Reason reason{Reason::none};
     Extents extents{Extents::not_collected};
     std::uint64_t entries{0};
-    // How the volume was searched when it was not walked, a closed token; empty prints no column.
+    // How the volume was searched when it was not walked, a closed token; empty prints nothing. It is written
+    // after `entries` in the same column (`entries=<n>,source=<token>`): a volume row stays the seven fields every
+    // row is, which the server's result-set matcher needs to read it.
     std::string source{};
 };
 
@@ -208,7 +210,7 @@ struct CoverageEnvelope {
                        to_token(v.state) + "|" + to_token(v.reason) +
                        "|extents=" + to_token(v.extents) + "|entries=" + std::to_string(v.entries));
         if (!v.source.empty())
-            rows.back() += "|source=" + v.source;
+            rows.back() += ",source=" + v.source;
     }
     for (const auto& g : e.gaps)
         rows.push_back("gap|" + encode_name(g.path) + "|" + to_token(g.cause));

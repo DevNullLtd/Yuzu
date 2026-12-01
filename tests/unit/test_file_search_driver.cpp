@@ -2926,7 +2926,7 @@ TEST_CASE("file_search driver: the volume row names the NTFS source, and a walke
     NtfsRig n;
     n.controls();
     const SliceResult r = checked_slice(make_request(kCtl, "/C:"), n.rig.b);
-    CHECK(row_of(r, "volume|") == "volume|/C:|NTFS|complete|none|extents=collected|entries=4|source=ntfs_enum");
+    CHECK(row_of(r, "volume|") == "volume|/C:|NTFS|complete|none|extents=collected|entries=4,source=ntfs_enum");
     NtfsRig walked("volume-guid");
     walked.rig.fs.add_file("/C:/yuzu-fs-control-2.bin", "x");
     const SliceResult w = checked_slice(make_request(kCtl, "/C:"), walked.rig.b);
@@ -3060,7 +3060,7 @@ TEST_CASE("file_search driver: a read that gave no answer three times ends stall
         CHECK(r.status == Status::failed);
         CHECK(r.reason == (attempt < 3 ? "no_progress" : "stalled"));
         CHECK(r.cursor.empty());
-        CHECK(row_of(r, "volume|") == "volume|/C:|NTFS|partial|stalled|extents=collected|entries=0|source=ntfs_enum");
+        CHECK(row_of(r, "volume|") == "volume|/C:|NTFS|partial|stalled|extents=collected|entries=0,source=ntfs_enum");
         CHECK(r.counters.stalled == (attempt < 3 ? 0u : 1u));
         CHECK(r.counters.timed_out == 0);
         CHECK(n.rig.state.abandoned_count() == 0);
@@ -3113,7 +3113,7 @@ TEST_CASE("file_search driver: a failed NTFS read ends the search ntfs_read_fail
     CHECK(r.cursor.empty());
     CHECK(row_of(r, "search|").starts_with("search|failed|ntfs_read_failed|"));
     CHECK(row_of(r, "volume|") ==
-          "volume|/C:|NTFS|partial|ntfs_read_failed|extents=collected|entries=3|source=ntfs_enum");
+          "volume|/C:|NTFS|partial|ntfs_read_failed|extents=collected|entries=3,source=ntfs_enum");
     CHECK(found(Run{{r}}) == Strs{kNtfsControls[0], kNtfsControls[1]});
     CHECK(row_of(r, "coverage|").starts_with("coverage|partial|"));
 

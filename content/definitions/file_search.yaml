@@ -160,7 +160,7 @@ spec:
         platforms: [windows, linux, darwin]
       - name: field_6
         type: string
-        description: 'match: system, or user for a path under a user profile directory (a rule on the path, so on Linux and macOS a home relocated elsewhere is not tagged). volume: entries=<n>, the entries visited on the volume (file records, where the volume was searched through them); only the volume row of such a search carries one more column after this one, source=ntfs_enum, and a volume row without it was walked. coverage: load_unchecked=<set>, the load signals that could not be read in this slice, spelled as load_busy is; all when no load check was made. search: links_skipped=<n>, links seen and never followed.'
+        description: 'match: system, or user for a path under a user profile directory (a rule on the path, so on Linux and macOS a home relocated elsewhere is not tagged). volume: entries=<n>, the entries visited on the volume (file records, where the volume was searched through them); the volume row of such a search ends entries=<n>,source=ntfs_enum, and a volume row without source= was walked. coverage: load_unchecked=<set>, the load signals that could not be read in this slice, spelled as load_busy is; all when no load check was made. search: links_skipped=<n>, links seen and never followed.'
         example: system
         platforms: [windows, linux, darwin]
     aggregation:
