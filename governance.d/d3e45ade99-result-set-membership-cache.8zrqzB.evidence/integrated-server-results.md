@@ -1,6 +1,6 @@
 # Packet 1.2 integration test results
 
-Historical evidence from November 2026. Test counts, findings and verdicts below apply to the revisions named in this report. See the packet ledger for subsequent revisions.
+The first three sections record November suites at their named revisions. The dated December sections record subsequent focused runs and the source revisions or files each run verified.
 
 
 ## 580a0b8ba7

@@ -1,6 +1,6 @@
 # Governance run report — feat/instructions-membership-cache (Gate 7 fixes + re-review)
 
-Historical evidence from November 2026. Test counts, findings and verdicts below apply to the revisions named in this report. See the packet ledger for subsequent revisions.
+The verdict below covers the November review range. The 1 December changes to the sweep SQL and locked-header tests have focused PostgreSQL evidence. The integrated run and independent re-review at the revised code are pending. [December test results](integrated-server-results.md#materialized-sweep-cohort-and-clock-step-verification-1-december-2026).
 
 
 - Range: merge-base `ddb5649aba` .. `d3e45ade99` (use `git diff $(git merge-base origin/dev HEAD)..HEAD`;
@@ -11,7 +11,7 @@ Historical evidence from November 2026. Test counts, findings and verdicts below
   `scripts/ci/check-governance-ledger.py --files <ledger>`: OK, lint clean. Park check (`jq -e`): exit 4 (clean).
 - Nothing pushed, published, filed or merged. All commits local on the branch.
 
-## Verdict
+## November verdict
 
 **Governance review: no open BLOCKING finding, no policy floor open. Merge readiness is CONDITIONAL on
 the Linux Meson server suite**, which this session could not run and whose results were not received.
