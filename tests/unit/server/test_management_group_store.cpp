@@ -2030,6 +2030,7 @@ TEST_CASE("ManagementGroupStore: an unacknowledged COMMIT is resolved by the tra
           "else by a read that only counts as 'gone'",
           "[pg][management_group][delete_grants]") {
     using Fault = ManagementGroupStore::CommitFaultForTest;
+    using XactStatus = ManagementGroupStore::XactStatusFaultForTest;
     using Outcome = ManagementGroupStore::DeleteOutcome;
     YUZU_REQUIRE_PG_DB_TPL(db, mgmt_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
@@ -2063,7 +2064,7 @@ TEST_CASE("ManagementGroupStore: an unacknowledged COMMIT is resolved by the tra
     }
     SECTION("pg_xact_status unavailable and the group is gone: committed") {
         const auto gid = dg_group(store, "dg-status-gone");
-        store.set_commit_fault_for_test(Fault::kReportUnconfirmedAfterCommit, {}, true);
+        store.set_commit_fault_for_test(Fault::kReportUnconfirmedAfterCommit, {}, XactStatus::kSkip);
         auto res = store.delete_group_recording_grants(gid, 10);
         REQUIRE(res.has_value());
         CHECK(res->outcome == Outcome::kCommitted);
@@ -2072,7 +2073,7 @@ TEST_CASE("ManagementGroupStore: an unacknowledged COMMIT is resolved by the tra
         // The CHAOS-1b shape: after a client-observed failure a row that is still present does
         // not prove the transaction aborted (it may land later).
         const auto gid = dg_group(store, "dg-status-present");
-        store.set_commit_fault_for_test(Fault::kRollBackAfterDelete, {}, true);
+        store.set_commit_fault_for_test(Fault::kRollBackAfterDelete, {}, XactStatus::kSkip);
         auto res = store.delete_group_recording_grants(gid, 10);
         REQUIRE(res.has_value());
         CHECK(res->outcome == Outcome::kUnknown);
@@ -2087,7 +2088,7 @@ TEST_CASE("ManagementGroupStore: an unacknowledged COMMIT is resolved by the tra
             PgResult d{PQexec(conn.get(), "ALTER TABLE management_group_store.management_groups "
                                           "RENAME TO mg_renamed")};
             CHECK(d.ok());
-        }, true);
+        }, XactStatus::kSkip);
         auto res = store.delete_group_recording_grants(gid, 10);
         REQUIRE(res.has_value());
         CHECK(fired == 1);
@@ -2285,5 +2286,178 @@ TEST_CASE("ManagementGroupStore: update_group keeps its answers, and a lock set 
         REQUIRE_FALSE(res.has_value());
         CHECK(mgmt_group_error_is_store_fault(res.error()));
         CHECK(store.get_group(other)->parent_id.empty());
+    }
+}
+
+// ── round 8: the resolution reads the group even when the status says committed, a broken status
+//    call runs the real failed branch, a throwing hook never escapes, the re-parent's lock does not
+//    stall foreign-key checks, and the update path's own failure cases ──
+
+TEST_CASE("ManagementGroupStore: a committed status is confirmed by a read of the group, and a "
+          "failed or absent status falls back to the same read",
+          "[pg][management_group][delete_grants]") {
+    using Fault = ManagementGroupStore::CommitFaultForTest;
+    using XactStatus = ManagementGroupStore::XactStatusFaultForTest;
+    using Outcome = ManagementGroupStore::DeleteOutcome;
+    YUZU_REQUIRE_PG_DB_TPL(db, mgmt_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    int fired = 0; // declared before the store, which holds hooks that capture it
+    ManagementGroupStore store{pool};
+    REQUIRE(store.is_open());
+
+    SECTION("status committed and the group is gone: committed") {
+        const auto gid = dg_group(store, "dg-c-gone");
+        store.set_commit_fault_for_test(Fault::kReportUnconfirmedAfterCommit);
+        auto res = store.delete_group_recording_grants(gid, 10);
+        REQUIRE(res.has_value());
+        CHECK(res->outcome == Outcome::kCommitted);
+    }
+    SECTION("status committed but the group is present again: unknown") {
+        const auto gid = dg_group(store, "dg-c-present");
+        store.set_commit_fault_for_test(Fault::kReportUnconfirmedAfterCommit, [&] {
+            ++fired;
+            ManagementGroup g;
+            g.id = gid; // a group with the deleted id exists again by the time we read
+            g.name = "dg-c-present-again";
+            g.membership_type = "static";
+            g.created_by = "tester";
+            CHECK(store.create_group(g).has_value());
+        });
+        auto res = store.delete_group_recording_grants(gid, 10);
+        REQUIRE(res.has_value());
+        CHECK(fired == 1);
+        CHECK(res->outcome == Outcome::kUnknown);
+    }
+    SECTION("status committed but the read fails: unknown") {
+        const auto gid = dg_group(store, "dg-c-unreadable");
+        store.set_commit_fault_for_test(Fault::kReportUnconfirmedAfterCommit, [&db] {
+            PgConn conn{PQconnectdb(db.dsn().c_str())};
+            CHECK(PQstatus(conn.get()) == CONNECTION_OK);
+            PgResult d{PQexec(conn.get(), "ALTER TABLE management_group_store.management_groups "
+                                          "RENAME TO mg_renamed")};
+            CHECK(d.ok());
+        });
+        auto res = store.delete_group_recording_grants(gid, 10);
+        REQUIRE(res.has_value());
+        CHECK(res->outcome == Outcome::kUnknown);
+    }
+    SECTION("the status call is made and FAILS (a refused argument): the read decides") {
+        const auto gone = dg_group(store, "dg-b-gone");
+        store.set_commit_fault_for_test(Fault::kReportUnconfirmedAfterCommit, {}, XactStatus::kBreak);
+        auto r1 = store.delete_group_recording_grants(gone, 10);
+        REQUIRE(r1.has_value());
+        CHECK(r1->outcome == Outcome::kCommitted);
+
+        const auto there = dg_group(store, "dg-b-present");
+        store.set_commit_fault_for_test(Fault::kRollBackAfterDelete, {}, XactStatus::kBreak);
+        auto r2 = store.delete_group_recording_grants(there, 10);
+        REQUIRE(r2.has_value());
+        CHECK(r2->outcome == Outcome::kUnknown); // never rolled back on a failed status
+        CHECK(store.get_group(there).has_value());
+    }
+    SECTION("no transaction id was captured: the read decides") {
+        const auto there = dg_group(store, "dg-e-present");
+        store.set_commit_fault_for_test(Fault::kRollBackAfterDelete, {}, XactStatus::kEmptyXid);
+        auto res = store.delete_group_recording_grants(there, 10);
+        REQUIRE(res.has_value());
+        CHECK(res->outcome == Outcome::kUnknown);
+    }
+    SECTION("a hook that throws never escapes: unknown") {
+        const auto gid = dg_group(store, "dg-throwing-hook");
+        store.set_commit_fault_for_test(Fault::kRollBackAfterDelete, [] {
+            throw std::runtime_error("test fault: the hook throws");
+        });
+        auto res = store.delete_group_recording_grants(gid, 10);
+        REQUIRE(res.has_value());
+        CHECK(res->outcome == Outcome::kUnknown);
+    }
+}
+
+TEST_CASE("ManagementGroupStore: a re-parent holding its locks does not stall a foreign-key check "
+          "on a group it locked, and two re-parents still queue",
+          "[pg][management_group][update_group_race]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mgmt_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 8}};
+    REQUIRE(pool.valid());
+    ManagementGroupStore store{pool};
+    REQUIRE(store.is_open());
+    const auto top = dg_group(store, "ug-nk-top");
+    const auto p = dg_group(store, "ug-nk-p", top);
+    const auto g = dg_group(store, "ug-nk-g");
+    // The re-parent of g under p locks {g, p, top} in id order. A holder on the HIGHEST of the
+    // three parks it there, with the lower rows already locked.
+    std::vector<std::string> ids{top, p, g};
+    std::sort(ids.begin(), ids.end());
+    OpenTxn holder(pool, row_lock_sql(ids.back()));
+    std::expected<void, std::string> moved;
+    std::atomic<bool> added{false};
+    std::expected<void, std::string> add_result;
+    yuzu::test::Workers workers([&] { holder.rollback(); });
+    workers.add([&] { moved = store.update_group(with_parent(store, g, p)); });
+    REQUIRE(yuzu::test::wait_for_lock_waiter(pool)); // the re-parent is parked, holding the rest
+    // add_member takes FOR KEY SHARE on the group row (the foreign key): it must not wait for
+    // the re-parent, which holds FOR NO KEY UPDATE on that row.
+    workers.add([&] {
+        add_result = store.add_member(ids.front(), "agent-nk");
+        added.store(true);
+    });
+    for (int i = 0; i < 300 && !added.load(); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    CHECK(added.load());
+    holder.commit();
+    workers.join_all();
+    CHECK(add_result.has_value());
+    CHECK(moved.has_value());
+    CHECK(store.get_group(g)->parent_id == p);
+}
+
+TEST_CASE("ManagementGroupStore: update_group failures inside the transaction roll back with the "
+          "existing answers",
+          "[pg][management_group][update_group_race]") {
+    using Fault = ManagementGroupStore::CommitFaultForTest;
+    YUZU_REQUIRE_PG_DB_TPL(db, mgmt_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 1}};
+    REQUIRE(pool.valid());
+    ManagementGroupStore store{pool};
+    REQUIRE(store.is_open());
+    const auto old_parent = dg_group(store, "ug-f-old");
+    const auto new_parent = dg_group(store, "ug-f-new");
+    dg_group(store, "ug-f-taken");
+    const auto g = dg_group(store, "ug-f-g", old_parent);
+
+    SECTION("a re-parent that also renames onto an existing name: the conflict, nothing changed") {
+        auto upd = with_parent(store, g, new_parent);
+        upd.name = "ug-f-taken";
+        auto res = store.update_group(upd);
+        REQUIRE_FALSE(res.has_value());
+        CHECK(res.error() == "a group with that name already exists");
+        const auto after = store.get_group(g);
+        REQUIRE(after.has_value());
+        CHECK(after->parent_id == old_parent); // the move rolled back with the failed rename
+        CHECK(after->name == "ug-f-g");
+    }
+    SECTION("a throw after the UPDATE: the fixed fault, rolled back") {
+        store.set_commit_fault_for_test(Fault::kThrowAfterDelete);
+        yuzu::test::LogCapture cap(spdlog::level::warn);
+        auto res = store.update_group(with_parent(store, g, new_parent));
+        cap.stop();
+        REQUIRE_FALSE(res.has_value());
+        CHECK(mgmt_group_error_is_store_fault(res.error()));
+        CHECK(res.error().find("test fault") == std::string::npos);
+        CHECK(cap.text().find("test fault: thrown inside the update transaction") !=
+              std::string::npos);
+        CHECK(cap.text().find("rolled back") != std::string::npos);
+        CHECK(store.get_group(g)->parent_id == old_parent);
+    }
+    SECTION("no connection can be had: pool acquire timed out, nothing changed") {
+        const auto upd = with_parent(store, g, new_parent); // read before the pool is drained
+        auto held = pool.acquire(); // the one connection of this pool
+        REQUIRE(held);
+        auto res = store.update_group(upd);
+        REQUIRE_FALSE(res.has_value());
+        CHECK(res.error() == "pool acquire timed out");
+        held = {};
+        CHECK(store.get_group(g)->parent_id == old_parent);
     }
 }

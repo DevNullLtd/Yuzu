@@ -1541,7 +1541,8 @@ TEST_CASE("Settings group delete: an unacknowledged COMMIT is resolved by the tr
         const auto gid = make_group(h, "Unknown Outcome");
         grant(h, gid, "alice", "Operator");
         h.mgmt_group_store.set_commit_fault_for_test(
-            ManagementGroupStore::CommitFaultForTest::kRollBackAfterDelete, {}, true);
+            ManagementGroupStore::CommitFaultForTest::kRollBackAfterDelete, {},
+            ManagementGroupStore::XactStatusFaultForTest::kSkip);
         yuzu::test::LogCapture cap(spdlog::level::err);
         auto res = h.del(gid);
         cap.stop();

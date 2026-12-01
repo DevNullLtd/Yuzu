@@ -7426,8 +7426,8 @@ void SettingsRoutes::register_routes(
                     bound_audit, req, res, "management_group.delete", "failure", "ManagementGroup",
                     id, mgmt_group_failure_detail(kMgmtGroupTokenOutcomeUnknown, key));
                 log_unrecorded_cascade(*deleted, id, 0, CascadeLogReason::kOutcomeUnknown);
-                refuse(503, "The outcome of the delete is unknown: check the group and its roles "
-                            "before trying again, it may have been deleted");
+                refuse(503, "The outcome of the delete is unknown; check the group and its roles "
+                            "before trying again, it may have been, or may yet be, deleted");
                 return;
             } else if (!deleted) {
                 // The attempted row is stored, so it gets an outcome with a FIXED token, never

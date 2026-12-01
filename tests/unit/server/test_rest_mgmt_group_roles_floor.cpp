@@ -1491,13 +1491,14 @@ TEST_CASE("mgmt_group_error: every std::unexpected literal in management_group_s
                        "or name it in this test");
         }
     }
-    // The file holds 47 literals today (28 faults, 15 validation occurrences of 10 distinct
-    // messages, 4 read-path). Minimum floors equal to those counts, so a change in literal shape
-    // cannot silently shrink what the scan sees. Messages RbacStore::validate_assignment returns
-    // through `v.error()` are not literals in this file and are outside the scan.
-    CHECK(seen >= 47);
-    CHECK(faults >= 28);
-    CHECK(validations >= 15);
+    // The file holds 53 literals today (32 faults, 17 validation occurrences of 10 distinct
+    // messages, 4 read-path), counted with this test's own pattern. Minimum floors equal to those
+    // counts, so a change in literal shape cannot silently shrink what the scan sees. Messages
+    // RbacStore::validate_assignment returns through `v.error()` are not literals in this file
+    // and are outside the scan.
+    CHECK(seen >= 53);
+    CHECK(faults >= 32);
+    CHECK(validations >= 17);
     CHECK(reads >= 4);
 }
 

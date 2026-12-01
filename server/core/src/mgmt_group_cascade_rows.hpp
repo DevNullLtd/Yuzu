@@ -108,10 +108,6 @@ mgmt_group_cascade_row_detail(const GroupRoleAssignment& grant,
            "; cascade_of=" + audit_token(deleted_group_id);
 }
 
-/// Writes the rows described above for a delete of `deleted_group_id` through `emit(action,
-/// result, target_type, target_id, detail) -> bool` (true when the row was stored). `deleted`
-/// is what the store returned. Returns false when a row could not be stored (the caller's own
-/// emit has already marked the response). Call it AFTER the delete's `success` row.
 /// Why some of a delete's grants have no audit row, for `log_unrecorded_cascade`.
 enum class CascadeLogReason {
     kWriterStopped, ///< the audit store refused a row and the writer stopped (ERROR)

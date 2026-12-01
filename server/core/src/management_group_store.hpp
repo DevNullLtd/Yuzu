@@ -153,14 +153,14 @@ public:
     /// How a `delete_group_recording_grants` whose transaction reached COMMIT ended.
     enum class DeleteOutcome {
         /// The group is deleted and the grants below are what the cascade removed: COMMIT was
-        /// acknowledged, or was not and the database (or a read that found the group gone) says
-        /// it committed.
+        /// acknowledged, or was not and a checked read found the group gone (and the database,
+        /// asked for the transaction status, did not say aborted).
         kCommitted,
         /// COMMIT was not acknowledged and the database says the transaction ABORTED
         /// (`pg_xact_status`): nothing was deleted, definitively.
         kRolledBack,
-        /// COMMIT was not acknowledged and neither `pg_xact_status` (in progress, too old, or the
-        /// call failed) nor a read of the group settles it (the group is still there, which a
+        /// COMMIT was not acknowledged and the transaction status and a read of the group do not
+        /// settle it (the status is not "aborted" and the group is still there, which a
         /// transaction that has not landed YET also looks like, or the read failed): the group
         /// may be deleted, now or later. `grants` and `total` are what the transaction read.
         kUnknown,
@@ -208,13 +208,20 @@ public:
     /// exception thrown inside the transaction rolls it back (RAII) and is reported the same
     /// way. The refusals are those of `delete_group` ("cannot delete root group", "group not
     /// found"). A COMMIT that is not acknowledged is NOT the fault: the value comes back with an
-    /// `outcome` resolved by `pg_xact_status` on the transaction id (committed or aborted: a
-    /// definitive answer), else by a checked read of the group (gone means it committed;
-    /// present is NOT proof of anything, because a transaction that lands later also looks like
-    /// that, so it is `kUnknown`). `limit` 0 is read as 1. Extend this, never read the grants in
+    /// `outcome` resolved by `pg_xact_status` on the transaction id on a fresh lease: "aborted"
+    /// is definitive (`kRolledBack`); anything else (including "committed") is confirmed by a
+    /// checked read of the group, where only "gone" counts (`kCommitted`); the group present
+    /// (a transaction that lands later also looks like that) or unreadable is `kUnknown`. A
+    /// throw while resolving is `kUnknown` too. `limit` 0 is read as 1. Extend this, never read the grants in
     /// a separate statement before a `delete_group`.
     std::expected<DeletedGroupGrants, std::string>
     delete_group_recording_grants(const std::string& id, std::size_t limit);
+
+    /// How the test hook treats the `pg_xact_status` lookup that resolves an unacknowledged
+    /// COMMIT. `kSkip`: do not call it (stands in for "unavailable"). `kBreak`: call it with an
+    /// argument the database refuses, so the real failed-call branch runs. `kEmptyXid`: behave
+    /// as if no transaction id had been captured.
+    enum class XactStatusFaultForTest { kNone, kSkip, kBreak, kEmptyXid };
 
     /// TEST-ONLY fault injection into `delete_group_recording_grants` and `update_group`, off by
     /// default (`kNone`), so a test can reach outcomes the pool gives no way to produce on
@@ -222,11 +229,12 @@ public:
     /// not acknowledged (the group is still there, the transaction aborted).
     /// `kReportUnconfirmedAfterCommit`: really commit, then report the COMMIT as not
     /// acknowledged (the group is gone). `kThrowAfterDelete`: throw inside the transaction after
-    /// the delete. `kNeverSettle`: report the lock set as never settling (the delete and the
-    /// re-parent in `update_group`). With
-    /// `skip_xact_status`, `pg_xact_status` is treated as unavailable (it stands in for "in
-    /// progress" and "too old"), so the group read decides. `on_fault`, when set, runs once at
-    /// the point of the report, so a test can break the next read. The settings are atomics and
+    /// the delete (after the UPDATE, in `update_group`). `kNeverSettle`: report the lock set as
+    /// never settling (the delete and the re-parent in `update_group`). `xact_status` changes
+    /// the `pg_xact_status` lookup of an unacknowledged delete COMMIT (see
+    /// `XactStatusFaultForTest`; `kSkip` stands in for "in progress" and "too old"), so the group
+    /// read decides. `on_fault`, when set, runs once at the point of the report, BEFORE the
+    /// outcome is resolved, so a test can break the lookups; only the delete path invokes it. The settings are atomics and
     /// the hook is guarded by a mutex, so a call racing a request is defined; no production code
     /// calls this (tests/test_commit_fault_hook_callers_lexical.py pins that).
     enum class CommitFaultForTest {
@@ -237,12 +245,13 @@ public:
         kNeverSettle,
     };
     void set_commit_fault_for_test(CommitFaultForTest fault, std::function<void()> on_fault = {},
-                                   bool skip_xact_status = false) {
+                                   XactStatusFaultForTest xact_status =
+                                       XactStatusFaultForTest::kNone) {
         {
             std::lock_guard lk{commit_fault_mu_};
             commit_fault_hook_ = std::move(on_fault);
         }
-        skip_xact_status_.store(skip_xact_status);
+        xact_status_fault_.store(xact_status);
         commit_fault_.store(fault);
     }
 
@@ -443,7 +452,7 @@ private:
     std::function<bool()> rbac_enabled_probe_;
     // Test-only commit fault for delete_group_recording_grants; kNone in production.
     std::atomic<CommitFaultForTest> commit_fault_{CommitFaultForTest::kNone};
-    std::atomic<bool> skip_xact_status_{false};
+    std::atomic<XactStatusFaultForTest> xact_status_fault_{XactStatusFaultForTest::kNone};
     std::mutex commit_fault_mu_;
     std::function<void()> commit_fault_hook_; // guarded by commit_fault_mu_
 

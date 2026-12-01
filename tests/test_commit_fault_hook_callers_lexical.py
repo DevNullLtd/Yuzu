@@ -16,6 +16,7 @@ one name and the one declaration site.
 Usage: python3 -I tests/test_commit_fault_hook_callers_lexical.py
 Self-test: python3 -I tests/test_commit_fault_hook_callers_lexical.py --selftest
 """
+import os
 import pathlib
 import sys
 
@@ -25,8 +26,11 @@ import cpp_lex_helper as lexh  # noqa: E402
 
 NAME = "set_commit_fault_for_test"
 SUFFIXES = {".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".m", ".mm"}
+# Exact directory names (a prefix match on "build" would hide a source directory such as
+# build_info): vcpkg, VCS, dependency and per-OS build trees, and tests/ (its callers are allowed).
 SKIP_DIRS = {".git", "vcpkg_installed", "node_modules", "tests", "build", "build-linux",
-             "build-windows", "build-macos", "build-ci", "subprojects"}
+             "build-windows", "build-macos", "build-ci", "build-tsan", "build-asan", "build-ubsan",
+             "build-coverage", "subprojects", "__pycache__"}
 DECLARATION = "server/core/src/management_group_store.hpp"
 
 
@@ -34,6 +38,8 @@ def offenders(files):
     """`files` maps repo-relative path -> text. Returns the paths that use NAME in code."""
     out = []
     for rel, text in sorted(files.items()):
+        if NAME not in text:
+            continue  # the cheap test first: only a file that names it is worth lexing
         code = lexh.code_only(text)
         if NAME not in code:
             continue
@@ -44,17 +50,19 @@ def offenders(files):
 
 
 def collect():
+    """Walk the tree once, pruning excluded directories in place so they are never entered."""
     files = {}
-    for path in ROOT.rglob("*"):
-        if path.suffix not in SUFFIXES or not path.is_file():
-            continue
-        rel = path.relative_to(ROOT)
-        if any(part in SKIP_DIRS or part.startswith("build") for part in rel.parts):
-            continue
-        try:
-            files[rel.as_posix()] = path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
+    for dirpath, dirnames, filenames in os.walk(ROOT):
+        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
+        for name in filenames:
+            if os.path.splitext(name)[1] not in SUFFIXES:
+                continue
+            path = pathlib.Path(dirpath) / name
+            rel = path.relative_to(ROOT).as_posix()
+            try:
+                files[rel] = path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
     return files
 
 

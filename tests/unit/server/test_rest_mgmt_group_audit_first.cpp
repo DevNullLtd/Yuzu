@@ -2822,7 +2822,8 @@ TEST_CASE("DELETE /management-groups/{id}: an unacknowledged COMMIT that nothing
 
     SECTION("the status is unavailable and the group is still there (it may land later)") {
         h.mgmt_bundle->set_commit_fault_for_test(
-            ManagementGroupStore::CommitFaultForTest::kRollBackAfterDelete, {}, true);
+            ManagementGroupStore::CommitFaultForTest::kRollBackAfterDelete, {},
+            ManagementGroupStore::XactStatusFaultForTest::kSkip);
     }
     SECTION("the status is unavailable and the read-back fails too") {
         h.mgmt_bundle->set_commit_fault_for_test(
@@ -2835,7 +2836,7 @@ TEST_CASE("DELETE /management-groups/{id}: an unacknowledged COMMIT that nothing
                     "ALTER TABLE management_group_store.management_groups RENAME TO mg_renamed")};
                 CHECK(d.ok());
             },
-            true);
+            ManagementGroupStore::XactStatusFaultForTest::kSkip);
     }
 
     yuzu::test::LogCapture cap(spdlog::level::err);
@@ -2850,6 +2851,8 @@ TEST_CASE("DELETE /management-groups/{id}: an unacknowledged COMMIT that nothing
     CHECK(body["error"]["message"] == "the outcome of the group delete is unknown");
     CHECK(body["error"]["remediation"].get<std::string>().find("GET") != std::string::npos);
     CHECK(body["error"]["retry_after_ms"].is_null());
+    CHECK(body["error"]["reason"] == "outcome_unknown"); // a closed machine token, no retry hint
+    CHECK(body["error"]["remediation"].get<std::string>().find("may yet be") != std::string::npos);
     const auto rows = h.rows_of(kDelete);
     REQUIRE(rows.size() == 2);
     CHECK(rows[1].result == "failure");
