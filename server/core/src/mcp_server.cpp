@@ -27409,7 +27409,11 @@ McpServer::HandlerFn McpServer::build_handler(
                     .approval_provenance =
                         approval_ticket_just_consumed
                             ? yuzu::server::ApprovalProvenance::Ticket
-                            : yuzu::server::ApprovalProvenance::None};
+                            : yuzu::server::ApprovalProvenance::None,
+                    // #9162: a service-scoped token's quarantine dispatch is held to its
+                    // ITServiceOwner ceiling on the dispatched pair too, as a session-derived
+                    // caller is (this caller is hand-built, so it must carry the flag itself).
+                    .service_scoped = !session->token_scope_service.empty()};
                 // #3893 fix round (Doomgoose review, blocking finding 2):
                 // pre-check BEFORE the store write below — a denial AFTER
                 // the write would leave a persisted-but-undispatched
@@ -28042,6 +28046,20 @@ McpServer::HandlerFn McpServer::build_handler(
                 // to add the ceiling. Both fail closed: an unwired ceiling function or an
                 // unreadable ceiling refuses the call, nothing is sent.
                 caller.service_scoped = !session->token_scope_service.empty();
+                // The REST twin refuses a service-scoped token outright while RBAC enforcement is
+                // off ("service-scoped tokens require RBAC to be enabled"); with it off the minter's
+                // grant is legacy-open, so the ceiling and the per-step check would be the only
+                // limits. Refuse here too, as the twin does (#9164 review, UP-11).
+                if (caller.service_scoped && !rbac_enforcement_in_effect(rbac_store)) {
+                    mcp_audit("denied", "service-scoped token blocked: RBAC enforcement is off");
+                    res.status = 403;
+                    res.set_content(a4_error(kPermissionDenied,
+                                             "service-scoped tokens require RBAC to be enabled",
+                                             "enable RBAC enforcement, or use a token without a "
+                                             "service scope"),
+                                    "application/json");
+                    return;
+                }
                 if (caller.service_scoped && !service_ceiling_fn_) {
                     // An unwired function is a permanent misconfiguration, not an outage (the
                     // same non-retryable answer get_device_live gives); never an admit.

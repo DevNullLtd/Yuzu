@@ -15916,6 +15916,9 @@ struct CeilingRig {
                                                 .exec_visible = std::nullopt,
                                                 .principal_is_admin = false};
         };
+        // The server's RBAC store, so handlers that read the enforcement state (the service-scoped
+        // bundle refusal while RBAC is off) see the rig's real one.
+        ts.rbac_store_for_test = &r.rbac;
         // The dry run `execute_bundle` runs per step: the same real chokepoint decision and binder.
         ts.authorize_dispatch_fn_for_test =
             [this](const yuzu::server::DispatchCaller& caller, std::string_view plugin,
@@ -16040,6 +16043,15 @@ TEST_CASE("MCP execute_bundle: a service-scoped token's steps are held to its ce
         REQUIRE(res);
         CHECK(res->body.find("bundle_id") != std::string::npos);
         CHECK(c.probe.calls == 1);
+    }
+    SECTION("with RBAC enforcement off a service-scoped token is refused outright, as the REST twin does") {
+        const auto token = c.service_token();
+        c.r.rbac.set_rbac_enabled(false);
+        const auto res = run(token, bundle("network_diag", "connections"));
+        REQUIRE(res);
+        CHECK(res->status == 403);
+        CHECK(res->body.find("require RBAC to be enabled") != std::string::npos);
+        CHECK(c.probe.calls == 0);
     }
     SECTION("Execution:Execute revoked from the ceiling refuses the whole call, the minter keeps it") {
         REQUIRE(c.r.rbac.remove_permission("ITServiceOwner", "Execution", "Execute").has_value());
