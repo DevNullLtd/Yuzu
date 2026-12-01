@@ -2070,6 +2070,66 @@ TEST_CASE("KvStore quarantine: a sidecar a stopped move left behind is found whi
     CHECK_FALSE(found().has_value()); // a link under an aside name
 }
 
+TEST_CASE("KvStore quarantine: an entry whose kind cannot be read counts in the stopped-move check",
+          "[kv_store][quarantine]") {
+    STATIC_REQUIRE(kvq::unexaminable(fs::file_type::none));
+    STATIC_REQUIRE(kvq::unexaminable(fs::file_type::unknown));
+    STATIC_REQUIRE_FALSE(kvq::unexaminable(fs::file_type::not_found));
+    STATIC_REQUIRE_FALSE(kvq::unexaminable(fs::file_type::regular));
+    STATIC_REQUIRE_FALSE(kvq::unexaminable(fs::file_type::directory));
+    STATIC_REQUIRE_FALSE(kvq::unexaminable(fs::file_type::symlink));
+
+    yuzu::test::TempDir dir{"yuzu_test_kvq_"};
+    fs::create_directories(dir.path);
+    const fs::path db = dir.path / "kv_store.db";
+    const fs::path wal{db.string() + "-wal"};
+    const fs::path aside = dir.path / "kv_store.db.planted-100";
+    const auto found = [&](kvq::KindOf kind_of = kvq::kind_no_follow) {
+        return kvq::sidecar_left_by_a_move(db, kind_of);
+    };
+    // Each stand-in answers one fixed kind for one name and reads every other path for real.
+    const kvq::KindOf aside_none = [](const fs::path& p) {
+        return p.filename() == "kv_store.db.planted-100" ? fs::file_type::none
+                                                         : kvq::kind_no_follow(p);
+    };
+    const kvq::KindOf aside_unknown = [](const fs::path& p) {
+        return p.filename() == "kv_store.db.planted-100" ? fs::file_type::unknown
+                                                         : kvq::kind_no_follow(p);
+    };
+    const kvq::KindOf aside_not_found = [](const fs::path& p) {
+        return p.filename() == "kv_store.db.planted-100" ? fs::file_type::not_found
+                                                         : kvq::kind_no_follow(p);
+    };
+    const kvq::KindOf wal_none = [](const fs::path& p) {
+        return p.filename() == "kv_store.db-wal" ? fs::file_type::none : kvq::kind_no_follow(p);
+    };
+
+    SECTION("an entry under an aside name whose kind query fails") {
+        put_file(wal, "wal");
+        fs::create_directory(aside);
+        CHECK_FALSE(found().has_value());
+        CHECK(found(aside_none) == std::optional<fs::path>{wal});
+    }
+    SECTION("an entry under an aside name whose kind reads as unknown") {
+        put_file(wal, "wal");
+        fs::create_directory(aside);
+        CHECK_FALSE(found().has_value());
+        CHECK(found(aside_unknown) == std::optional<fs::path>{wal});
+    }
+    SECTION("a sidecar whose kind query fails") {
+        put_file(aside, "aside");
+        put_file(wal, "");
+        CHECK_FALSE(found().has_value());
+        CHECK(found(wal_none) == std::optional<fs::path>{wal});
+    }
+    SECTION("an entry under an aside name that is no longer there") {
+        put_file(aside, "aside");
+        put_file(wal, "wal");
+        CHECK(found() == std::optional<fs::path>{wal});
+        CHECK_FALSE(found(aside_not_found).has_value());
+    }
+}
+
 TEST_CASE("KvStore quarantine: a sidecar that is a link is never sized through the link",
           "[kv_store][quarantine]") {
     yuzu::test::TempDir dir{"yuzu_test_kvq_"};
