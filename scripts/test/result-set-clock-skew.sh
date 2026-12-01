@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run the result-set clock checks with a skewed client and a separate PostgreSQL server.
+# Manual Linux verification. Run the result-set clock checks with a skewed client and a separate PostgreSQL server.
 # Usage: bash scripts/test/result-set-clock-skew.sh BUILD_DIR /absolute/path/to/libfaketime.so.1
 set -euo pipefail
 
@@ -24,13 +24,22 @@ for days in +2 -2; do
             exit 1
         fi
         echo "Testing with application clock offset ${days} days"
+        : > "$report"
         "$binary" "$filter" --reporter console --reporter "JUnit::out=$report"
         python3 - "$report" <<'PYTHON'
 import sys
 import xml.etree.ElementTree as ET
 
 cases = ET.parse(sys.argv[1]).findall(".//testcase")
-if not cases or any(case.find("skipped") is not None for case in cases):
+required = {
+    "ResultSetStore: async create -> materialize",
+    "ResultSetStore: PostgreSQL authors TTLs and alternating sweepers recover a skewed anchor",
+    "ResultSetStore: quota preflight and admission both use PostgreSQL expiry",
+}
+missing = required.difference(case.get("name") for case in cases)
+if missing:
+    sys.exit("missing required clock-skew cases: " + ", ".join(sorted(missing)))
+if any(case.find("skipped") is not None for case in cases):
     sys.exit("clock-skew verification requires every selected PostgreSQL case to execute")
 PYTHON
     )

@@ -162,3 +162,11 @@ The Big Tam store suite passed 1,774 assertions in 64 PostgreSQL cases. Tests co
 A separate private PostgreSQL instance exercised the store table and index layout, the v8 header and member DELETE triggers, and the actual cascading foreign key. Deleting 50 headers with 100,000 members each took 15,754.440 ms and left zero members. The session used a 30 s statement timeout and 64 kB each for work_mem and temp_file_limit. The fixture measured the cascade alone. The SQL and plan are on Big Tam in `/var/tmp/yuzu-p12-v8-cascade.sql` and `/var/tmp/yuzu-p12-a43d970565/v8-cascade.log`.
 
 The header-restore regression warmed a member cache, saved its header, removed the set and restored just the header in one transaction. The same server then observed a fresh generation and an empty membership. Both the insert and update sections passed (31 assertions; Big Tam `/var/tmp/yuzu-p12-a43d970565/v8-restore.log`).
+
+On 1 December the manual Linux clock harness required the three named PostgreSQL
+cases and cleared the report before each clock offset. On Big Tam, with a
+dedicated PostgreSQL instance, both +2 and −2 days passed 73 assertions across
+all three cases. The log is
+`/var/tmp/yuzu-p12-a43d970565/clock-required-cases.log`. Synthetic JUnit reports
+with a missing required case, skipped cases, and zero cases each exited 1. A
+complete three-case report exited 0.
