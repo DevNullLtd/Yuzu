@@ -161,8 +161,9 @@ public:
      * cannot examine is replaced, like any other sidecar that is not the agent's own. An entry
      * that cannot be removed fails the open with a refusal that names it. A kv_store.db that is
      * moved aside takes its sidecars with it, not judged first and never read: one that is not
-     * empty and cannot be moved stops the whole move, and nothing is moved. A move can succeed and
-     * the open still fail afterwards: for a foreign-owned or hard-linked kv_store.db, for example,
+     * empty and cannot be moved stops the whole move, and what had moved is moved back (if that
+     * undo cannot finish, the warnings say where each file is). A move can succeed and the open
+     * still fail afterwards: for a foreign-owned or hard-linked kv_store.db, for example,
      * beside an empty planted sidecar that cannot be removed. A -wal or -journal with data that a
      * stopped move left beside no kv_store.db fails the open and is not removed.
      *

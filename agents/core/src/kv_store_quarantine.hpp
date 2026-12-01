@@ -52,7 +52,7 @@ inline constexpr std::string_view kRefusedSuffix = ".planted-";
 inline constexpr std::size_t kKeepRefused = 3;
 
 struct MovedAside {
-    std::optional<std::filesystem::path> dest; ///< the aside main file; nullopt = not moved
+    std::optional<std::filesystem::path> dest; ///< the aside main file; nullopt = refuse the open
     std::vector<std::filesystem::path> pruned; ///< old aside files removed to keep the newest few
     std::vector<std::string> notes;            ///< for the caller to log
 };

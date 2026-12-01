@@ -356,8 +356,8 @@ struct KvSecured {
 
 // Secure the four files; when kv_store.db is not the agent's own, move it aside UNREAD and secure a
 // fresh one. Idempotent on every open; at most one move and one retry per open.
-//  - First, before anything can create kv_store.db: a -wal or -journal that a stopped move left
-//    behind (sidecar_left_by_a_move) refuses the open and is named. Nothing is changed.
+//  - First, before anything can create kv_store.db: a -wal or -journal with data that a stopped
+//    move left behind (sidecar_left_by_a_move) refuses the open and is named. Nothing is changed.
 //  - A refusal that is not about a foreign or linked kv_store.db is returned as it is, and nothing
 //    is moved: a main file that could not be opened to check it, a sidecar that could be neither
 //    removed nor re-created beside the agent's own kv_store.db, or a sidecar left in place beside
