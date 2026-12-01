@@ -682,7 +682,8 @@ than letting them go silent.
   lossy promotion or a restore), the cursor moves down to it
   (`yuzu_exec_outbox_poll_horizon_rewind_total`) and the poll does not go back
   for earlier rows: delivering rows a second time would put older state after
-  newer. **This guarantee holds only on the same database server**
+  newer. **This guarantee holds only while every replica uses the same database
+  server; failover to a standby is not covered yet**
   ([#9106](https://github.com/DevNullLtd/Yuzu/issues/9106)). After a restore into
   a new database server, a logical copy of the rows, or polls moving between two
   histories, rows at or above the cursor can still be delivered, again or late.
