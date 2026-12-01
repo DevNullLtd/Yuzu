@@ -307,14 +307,14 @@ struct ComponentAnswer {
 /// Parse a `sweep` answer. Every line is split with the pipe escape on at most ten tokens (a
 /// ten-token row is never read as nine). The sweep's own status row and each kind's, whether the
 /// kind was requested or not, are read with yuzu::shared::parse_status_row. A `comp` row of exactly
-/// nine tokens, of a requested kind, with a name becomes an SwComponent (`comp|kind|name|version|
-/// version_source|path|size|mtime|anchor_app`; a size or mtime that is not a number, `-` included,
-/// reads 0). Any other `comp` row, and any line that is neither a `comp` nor a status row, is
-/// dropped: it is counted against its kind when it is a `comp` row of a requested one, else against
-/// every requested kind whose status level is not `unsupported`. A status line is never counted. At
-/// most kV3MaxComponents + 1 rows are kept, so the planner sees an over-cap host and cuts it; a row
-/// past that is counted as dropped against its kind. The read goes on to the end of the capture, so
-/// a status row is read wherever it stands.
+/// nine tokens, of a requested kind, with a name the field clamp leaves non-empty becomes an
+/// SwComponent (`comp|kind|name|version|version_source|path|size|mtime|anchor_app`; a size or mtime
+/// that is not a number, `-` included, reads 0). Any other `comp` row, and any line that is neither
+/// a `comp` nor a status row, is dropped: it is counted against its kind when it is a `comp` row of
+/// a requested one, else against every requested kind whose status level is not `unsupported`. A
+/// status line is never counted. At most kV3MaxComponents + 1 rows are kept, so the planner sees an
+/// over-cap host and cuts it; a row past that is counted as dropped against its kind. The read goes
+/// on to the end of the capture, so a status row is read wherever it stands.
 YUZU_EXPORT ComponentSweepRead parse_component_sweep_output(const std::string& captured,
                                                             const ComponentKindSet& requested);
 

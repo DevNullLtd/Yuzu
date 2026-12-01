@@ -786,7 +786,10 @@ ComponentSweepRead parse_component_sweep_output(const std::string& captured,
         for (std::size_t i = 0; tok[0] == "comp" && tok.size() > 1 && i < kComponentKindCount; ++i)
             if (tok[1] == kComponentKinds[i].kind)
                 kind = i;
-        if (kind && requested[*kind] && tok.size() == 9 && !tok[2].empty()) {
+        // The writer's own clamp: it leaves out a name this empties, so that row is dropped here,
+        // where it is counted.
+        if (kind && requested[*kind] && tok.size() == 9 &&
+            !clamp_field(unescape_pipes(tok[2]), kV3MaxFieldLen).empty()) {
             const auto text = [&tok](std::size_t i) { return unescape_pipes(tok[i]); };
             SwComponent c;
             c.kind = std::string(tok[1]);
