@@ -107,14 +107,20 @@ using KindOf = std::filesystem::file_type (*)(const std::filesystem::path&);
 /// anything can create `db`, and the caller refuses the open. An EMPTY `db` counts as none for the
 /// -wal only: the first write of a new store puts its own -journal beside a still empty file. A
 /// directory that cannot be listed reads as having an aside store. A sidecar whose kind or size
-/// cannot be read counts as one that holds data.
+/// cannot be read counts as one that holds data, and a `db` whose kind or size cannot be read
+/// counts as an empty one.
 [[nodiscard]] inline std::optional<std::filesystem::path>
 sidecar_left_by_a_move(const std::filesystem::path& db, KindOf kind_of = kind_no_follow) {
     namespace fs = std::filesystem;
     std::error_code ec;
     const auto db_kind = kind_of(db);
     const bool absent = db_kind == fs::file_type::not_found;
-    if (!absent && !(db_kind == fs::file_type::regular && fs::file_size(db, ec) == 0 && !ec))
+    bool no_content = absent || unexaminable(db_kind);
+    if (!no_content && db_kind == fs::file_type::regular) {
+        const auto size = fs::file_size(db, ec);
+        no_content = ec || size == 0;
+    }
+    if (!no_content)
         return std::nullopt;
     std::optional<fs::path> left;
     for (const std::string_view suffix : {std::string_view{"-wal"}, std::string_view{"-journal"}}) {

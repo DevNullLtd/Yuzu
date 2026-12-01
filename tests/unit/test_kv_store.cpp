@@ -2100,6 +2100,12 @@ TEST_CASE("KvStore quarantine: an entry whose kind cannot be read counts in the 
         return p.filename() == "kv_store.db.planted-100" ? fs::file_type::not_found
                                                          : kvq::kind_no_follow(p);
     };
+    const kvq::KindOf db_none = [](const fs::path& p) {
+        return p.filename() == "kv_store.db" ? fs::file_type::none : kvq::kind_no_follow(p);
+    };
+    const kvq::KindOf db_regular = [](const fs::path& p) {
+        return p.filename() == "kv_store.db" ? fs::file_type::regular : kvq::kind_no_follow(p);
+    };
     const kvq::KindOf wal_none = [](const fs::path& p) {
         return p.filename() == "kv_store.db-wal" ? fs::file_type::none : kvq::kind_no_follow(p);
     };
@@ -2130,6 +2136,29 @@ TEST_CASE("KvStore quarantine: an entry whose kind cannot be read counts in the 
         CHECK_FALSE(found().has_value()); // no -wal at all
         // Read as a file, with nothing at the name: the size query fails.
         CHECK(found(wal_regular) == std::optional<fs::path>{wal});
+    }
+    SECTION("a database whose kind query fails counts as empty") {
+        put_file(db, "live");
+        put_file(aside, "aside");
+        put_file(wal, "wal");
+        CHECK_FALSE(found().has_value()); // read for real: a store with content
+        CHECK(found(db_none) == std::optional<fs::path>{wal});
+    }
+    SECTION("beside a database whose kind query fails a -journal is not looked for") {
+        put_file(db, "live");
+        put_file(aside, "aside");
+        put_file(fs::path{db.string() + "-journal"}, "journal");
+        CHECK_FALSE(found(db_none).has_value());
+    }
+    SECTION("a database whose size query fails counts as empty") {
+        put_file(aside, "aside");
+        put_file(fs::path{db.string() + "-journal"}, "journal");
+        // Nothing at the name: read for real it is absent, and the -journal counts.
+        CHECK(found().has_value());
+        // Read as a file, its size query fails: empty, not absent, so only a -wal counts.
+        CHECK_FALSE(found(db_regular).has_value());
+        put_file(wal, "wal");
+        CHECK(found(db_regular) == std::optional<fs::path>{wal});
     }
     SECTION("an entry under an aside name that is no longer there") {
         put_file(aside, "aside");
