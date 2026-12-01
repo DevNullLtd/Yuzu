@@ -1242,7 +1242,7 @@ server log when its change commits, failed audit writes are retried and logged, 
 leaves only those rows. Accepted by fjarvis (maintainer; not the change's author) on 2026-11-27 on pull
 request #8914. Follow-up: #8916.
 
-**Risk register entry (acceptance not yet independently recorded): a leftover `Service: <value>`
+**Risk register entry (adjudicated 2026-12-01 by an AI model, owner acceptance not yet recorded retrievably): a leftover `Service: <value>`
 management group keeps a stale-snapshot standing grant until it is deleted (CC6.2).** A `service`
 tag write no longer creates or refreshes a `Service: <value>` group, so a group an older build
 created is an ordinary group whose dynamic members are at most the snapshot written then, plus any
@@ -1286,11 +1286,21 @@ rest, not their identities; the cascade row does not record the principal type; 
 re-parent can still deadlock when either needs a second lock pass (one side gets a `503`, nothing is
 changed). The stale-snapshot reach was ruled on by the project owner, relayed to the change's author as
 2026-11-16 (no retrievable record is linked); that ruling covers the reach only, and the gaps above
-were recorded by the change's author afterwards and have not been separately accepted by anyone. The
-project owner is also the author of this change, so this is NOT an independent acceptance. A
-retrievable record (for example a comment on the pull request) must be pointed at here when the
-change is pushed; none is linked yet. No review date, no follow-up issue number and no pull request
-number is set.
+were recorded by the change's author afterwards and have not been separately accepted by anyone. On
+2026-12-01 the reach was adjudicated by Astra (gpt-6-astra), an AI model and not a person, at
+reviewed commit ecc8847778 by source inspection only (no tests were run); the verdict is accept with
+conditions. The project owner named Astra as the adjudicator and agreed with its findings, which is
+recorded in the working session only. This is NOT a human independent review, and the project owner
+is also the author of this change. The residual stays HIGH (confinement); the adjudication found
+that removing the creation-only helper does not worsen existing snapshots, and that two matters stay
+outside this acceptance: a rename that moves service-group authority
+(`rename-moves-service-group-authority`) and the gaps listed above. One condition is met: the remedy
+guidance in `docs/user-manual/management-groups.md` now says to read the failure row and check the
+group before any retry, names descendant reach and explicit grant unassignment, and states that the
+`Service: *` review is by name and is not automatic detection of stale membership. Still missing at
+push time: a retrievable record of the owner's acceptance (for example a comment on the pull
+request), the follow-up issue number, an accountable owner and a review date. No pull request number
+is set.
 
 ---
 

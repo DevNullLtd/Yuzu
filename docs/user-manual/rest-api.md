@@ -1279,7 +1279,7 @@ Delete a management group. The root group ("All Devices", ID `000000000000`) can
 
 **Error (404):** no group has this id, or it was deleted by another request after the check.
 
-**Error (503):** the group store could not be read or written (retry shortly; a `404` on the retry means the group is already gone), or the `attempted` audit row could not be stored (`Sec-Audit-Failed: true`; nothing was deleted).
+**Error (503):** the group store could not be read or written (read the failure row: `store_error` means this request's transaction did not commit, `outcome_unknown` means `GET` the group and its roles before any retry; see the Audit paragraph above), or the `attempted` audit row could not be stored (`Sec-Audit-Failed: true`; nothing was deleted).
 
 **Error (403) -- root group:**
 
