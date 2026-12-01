@@ -17,15 +17,23 @@ The threat is an accidental edit, not hostile YAML: a committer able to hide a
 step could as easily edit this test. The files are read with PyYAML, so
 quoting, escapes, anchors and aliases, folded scalars and flow style resolve
 to the values GitHub sees (an earlier stdlib line reader could not keep up;
-owner decision 2026-11-30). The loader refuses duplicate and non-scalar keys
-everywhere, and keeps keys as their text, as GitHub reads them, so YAML 1.1
-booleans such as `on` and `yes` stay distinct keys.
+owner decision 2026-11-30). The loader refuses non-scalar keys everywhere and
+duplicate keys in every mapping it builds (a mapping reached only through a
+`<<:` merge is not checked for duplicates, and a file that names the action
+may not use merge keys at all). It refuses a value under the `!!omap`,
+`!!pairs`, `!!set` or `!!binary` tag, which the checks would not walk; a `<<:`
+merge value under one is either merged as plain mappings and walked or
+refused, and a key under one keeps its text like any other. It keeps keys as
+their text, as GitHub reads them, so YAML 1.1 booleans such as `on` and `yes`
+stay distinct keys. It reads no timestamps either: a date-like value stays a
+string, as GitHub reads it.
 
-Which files: every top-level workflow in .github/workflows (`.yml`/`.yaml`)
-and every `action.yml`/`action.yaml` (any letter case) that `git ls-files`
-lists as tracked or untracked-and-not-ignored. So a local, untracked
-action.yml can fail the lint on a developer's machine but not in CI. If git
-cannot list the files, the test fails.
+Which files: every top-level workflow in .github/workflows (`.yml` or
+`.yaml`) and every `action.yml`/`action.yaml`, all matched in any letter case,
+that `git ls-files` lists as tracked or untracked-and-not-ignored, and that
+still exists in the work tree. So a local, untracked action.yml can fail the
+lint on a developer's machine but not in CI. If git cannot list the files,
+the test fails.
 
 What it pins in those files:
 
@@ -45,11 +53,19 @@ What it pins in those files:
 - a mention anywhere else fails when it is in a structural position: a
   mapping key, a `Uses`-style key, a `repository:`/`image:` value (an action
   checked out by name), or any string value or list item that is, as a whole,
-  a reference to the action (`docker/metadata-action@v6`, `docker://...`,
-  each `${{ }}` expression read as one token, so
-  `docker/metadata-action@${{ env.REF }}` counts), such as the `action:`
-  input of a generic retry wrapper. A mention inside
-  longer text (`name:`, `run:`, a script, a path glob) and in comments is free;
+  a reference to the action, such as the `action:` input of a generic retry
+  wrapper. A whole reference is one token (no space or `*`; each `${{ }}`
+  expression read as one token) that names the action, optionally followed by
+  a sub-path, `@ref` or `:tag`. It counts only in one of these forms: an `@`
+  after the first mention (`someone/metadata-action/sub@v6`,
+  `docker/metadata-action@${{ env.REF }}`), or a `docker://`, `./` (a local
+  action path) or `docker/` prefix. The `docker/` form counts with or without
+  a ref, which is stricter than `uses`. A mention inside longer text (`name:`,
+  `run:`, a script, a path glob), in a plain path, URL, slug or image name
+  with none of those forms (`tools/metadata-action`, `someone/metadata-action`,
+  `ghcr.io/docker/metadata-action:v6`,
+  `${{ github.workspace }}/metadata-action/dist`,
+  `https://github.com/docker/metadata-action`) and in comments is free;
 - no key is `INPUT_FLAVOR` (any letter case) and no string value or list item
   contains it: the action reads its flavor input from that variable. Comments
   are free;
@@ -61,17 +77,27 @@ What it pins in those files:
   PyYAML and GitHub could read it differently. Other files are not held to
   that (PyYAML refuses U+000B and U+000C in every file);
 - the three image-publish jobs of release.yml (docker-publish,
-  docker-publish-postgres, docker-publish-chisel) each have such a step, so
-  the test cannot pass by matching nothing.
+  docker-publish-postgres, docker-publish-chisel) each have such a step inline
+  in their own `steps`, so the test cannot pass by matching nothing. A step
+  moved into a reusable workflow or a local action fails here too, even when
+  the called file keeps the flavor: that move is a deliberate change to this
+  contract.
 
 What it cannot see: an action from another repository that wraps
 metadata-action (a remote composite action or reusable workflow); a fork whose
 repository name is not exactly `metadata-action` (for example
 `someone/docker-metadata-action`); a vendored copy under another directory
 name that also drops its `flavor` input; a copy fetched at run time
-(`run: git clone .../metadata-action meta`, then `uses: ./meta`); and a copy
+(`run: git clone .../metadata-action meta`, then `uses: ./meta`); a copy
 vendored as a git submodule, since `git ls-files` lists only the submodule's
-gitlink, never its action.yml.
+gitlink, never its action.yml; a wrapper given the reference only as an
+expression (`action: ${{ vars.META_ACTION }}` or a secret), whose value lives
+outside the repository (one held in the repository's own `env:` or `inputs:`
+is still caught where it is written); a wrapper given a fork as a bare slug
+with no ref (`action: someone/metadata-action`), should the wrapper accept
+one; a reference whose `@` comes from an expression placed straight after the
+name (`docker/metadata-action${{ env.AT_REF }}`); and a wrapper given the
+owner and the repository as separate inputs.
 
 The real files are checked as they stand. The checks themselves are proved
 against an embedded fixture shaped like release.yml: each mutation of it must
@@ -79,8 +105,9 @@ fail for the reason it names, and each accepted variant must pass, so an edit
 to release.yml never breaks the self-test. A further self-test runs the file
 discovery against a scratch git repository. The script exits non-zero unless
 the real-file check itself ran to the end and passed, no test was skipped,
-marked as an expected failure or passed unexpectedly, and every test passed. Without PyYAML it exits
-77 (a meson SKIP), or 1 when YUZU_REQUIRE_PYYAML=1, which Docs Lint sets.
+marked as an expected failure or passed unexpectedly, and every test passed.
+Without PyYAML it exits 77 (a meson SKIP), or 1 when YUZU_REQUIRE_PYYAML=1,
+which Docs Lint sets.
 """
 
 import os
@@ -89,6 +116,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 try:
@@ -102,11 +130,16 @@ PUBLISH_JOBS = ("docker-publish", "docker-publish-postgres", "docker-publish-chi
 
 MENTION_RE = re.compile(r"/(?:metadata-action|ghaction-docker-meta)(?![A-Za-z0-9_-])", re.IGNORECASE)
 TEXT_MENTION_RE = re.compile(r"metadata-action|ghaction-docker-meta", re.IGNORECASE)
-# A string that is, as a whole, a reference to the action: no spaces or globs.
-# Each `${{ ... }}` expression counts as one opaque token (EXPR_RE), so a ref
-# such as `docker/metadata-action@${{ env.REF }}` is still a reference.
+# Each `${{ ... }}` expression counts as one opaque token, so a ref such as
+# `docker/metadata-action@${{ env.REF }}` is still a reference.
 EXPR_RE = re.compile(r"\$\{\{.*?\}\}", re.DOTALL)
-REF_RE = re.compile(r"(?:docker://)?[^\s*]*/(?:metadata-action|ghaction-docker-meta)(?:[@:/][^\s*]*)?", re.IGNORECASE)
+# One token (no spaces or globs) naming the action, then an optional sub-path,
+# `@ref` or `:tag` (`rest`). The prefix is lazy, so `rest` starts at the FIRST
+# mention and a second one after the `@` cannot hide it. is_reference() also
+# requires one of the reference forms (REF_PREFIXES, or an `@` in `rest`), so
+# a plain path, URL or slug naming the action is not a reference.
+REF_RE = re.compile(r"[^\s*]*?/(?:metadata-action|ghaction-docker-meta)(?P<rest>(?:[@:/][^\s*]*)?)", re.IGNORECASE)
+REF_PREFIXES = ("docker://", "./", "docker/")
 # Built with chr() so this file stays ASCII. PyYAML itself refuses U+000B and
 # U+000C anywhere (a parse error), so they need no entry here.
 ODD_CHARS = {chr(c): f"U+{c:04X}" for c in (0x85, 0x2028, 0x2029, 0xFEFF)}
@@ -150,9 +183,20 @@ def sources(root=ROOT):
 
 if yaml is not None:
     class StrictLoader(yaml.SafeLoader):
-        """SafeLoader that refuses duplicate and non-scalar keys, keeps keys as text, and notes merge keys."""
+        """SafeLoader that refuses duplicate and non-scalar keys and unwalked tags, keeps keys as text, and notes merge keys."""
 
         merge_used = False
+
+    # GitHub reads YAML 1.2, which has no timestamp type: `2026-13-45` is a
+    # string there, never a ValueError. A copy, so SafeLoader keeps its own.
+    StrictLoader.yaml_implicit_resolvers = {
+        first: [r for r in resolvers if r[0] != "tag:yaml.org,2002:timestamp"]
+        for first, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()}
+
+    def _refuse_non_scalar(key_node):
+        if not isinstance(key_node, yaml.ScalarNode):
+            raise yaml.constructor.ConstructorError(
+                None, None, "non-scalar mapping key refused", key_node.start_mark)
 
     def _construct_mapping(loader, node, deep=False):
         seen = set()
@@ -160,32 +204,46 @@ if yaml is not None:
             if key_node.tag == "tag:yaml.org,2002:merge":
                 loader.merge_used = True
                 continue
-            if not isinstance(key_node, yaml.ScalarNode):
-                raise yaml.constructor.ConstructorError(
-                    None, None, "non-scalar mapping key refused", key_node.start_mark)
+            _refuse_non_scalar(key_node)
             if key_node.value in seen:
                 raise yaml.constructor.ConstructorError(
                     None, None, f"duplicate key {key_node.value!r}", key_node.start_mark)
             seen.add(key_node.value)
         loader.flatten_mapping(node)  # merged pairs first, so explicit keys win below
+        for key_node, _ in node.value:  # a merged mapping's keys were not checked above
+            _refuse_non_scalar(key_node)
         # Keys stay as their text (GitHub's reading): `on` and `yes` must not both become True.
         return {k.value: loader.construct_object(v, deep=deep) for k, v in node.value}
 
     StrictLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _construct_mapping)
 
+    def _refuse_tag(loader, node):
+        raise yaml.constructor.ConstructorError(
+            None, None, f"tag {node.tag} refused: the checks do not walk its value", node.start_mark)
+
+    # These build tuples, sets or bytes, which walk() never enters: a step inside one would go unchecked.
+    for _tag in ("omap", "pairs", "set", "binary"):
+        StrictLoader.add_constructor(f"tag:yaml.org,2002:{_tag}", _refuse_tag)
+
 
 _PARSED = {}
 
 
+class LoaderFault(Exception):
+    """A non-YAML exception from the loader: a bug in this lint, or an explicit tag or nesting it cannot build."""
+
+
 def parse(text):
-    """(document, merge keys used), or the exception. Cached: the self-test reparses one file."""
+    """(document, merge keys used), a yaml.YAMLError, or a LoaderFault. Cached: the self-test reparses one file."""
     if text not in _PARSED:
         loader = None
         try:
             loader = StrictLoader(text)  # the reader refuses some characters here already
             _PARSED[text] = (loader.get_single_data(), loader.merge_used)
-        except Exception as e:  # noqa: BLE001 - every failure is reported against the file
+        except yaml.YAMLError as e:
             _PARSED[text] = e
+        except Exception as e:  # noqa: BLE001 - still reported against the file, but named as a lint fault
+            _PARSED[text] = LoaderFault(f"{type(e).__name__}: {e}")
         finally:
             if loader is not None:
                 loader.dispose()
@@ -214,8 +272,12 @@ def is_mention(s):
 
 
 def is_reference(s):
-    """True when the whole string is a reference to the action (not prose, a script or a glob)."""
-    return isinstance(s, str) and REF_RE.fullmatch(EXPR_RE.sub("x", s.strip())) is not None
+    """True when the whole string is a reference to the action (not prose, a script, a glob or a plain path)."""
+    if not isinstance(s, str):
+        return False
+    token = EXPR_RE.sub("x", s.strip())
+    m = REF_RE.fullmatch(token)
+    return m is not None and ("@" in m.group("rest") or token.lower().startswith(REF_PREFIXES))
 
 
 def check_step(where, step):
@@ -246,6 +308,10 @@ def file_problems(name, text):
     if isinstance(text, Exception):
         return [f"{name}: cannot be read as UTF-8: {text}"], False, None, set()
     parsed = parse(text)
+    if isinstance(parsed, LoaderFault):
+        return [f"{name}: the lint's loader failed with {parsed}; this is likely a bug in "
+                f"tests/test_metadata_action_flavor.py, or a value under an explicit tag (`!!int`, "
+                f"`!!timestamp`) or a nesting depth the loader cannot build"], False, None, set()
     if isinstance(parsed, Exception):
         first = (str(parsed).splitlines() or [""])[0]
         return [f"{name}: not parseable under the strict loader: {type(parsed).__name__}: {first}"], False, None, set()
@@ -293,7 +359,8 @@ def problems(texts):
                 spec = jobs.get(job) if isinstance(jobs, dict) else None
                 job_steps = spec.get("steps") if isinstance(spec, dict) else None
                 if not (isinstance(job_steps, list) and any(id(s) in steps for s in job_steps)):
-                    found.append(f"{RELEASE_NAME}: job {job} has no metadata-action step (the test would match nothing)")
+                    found.append(f"{RELEASE_NAME}: job {job} has no inline metadata-action step; keep the step in "
+                                 f"this job's own steps (the lint does not follow a reusable workflow or local action)")
     if RELEASE_NAME not in texts:
         found.append(f"{RELEASE_NAME}: not found")
     return found
@@ -439,6 +506,29 @@ class SelfTest(unittest.TestCase):
                                                                "      - uses: Wandalen/wretry.action@v3\n        with:\n"
                                                                "          action: docker/metadata-action@${{ env.META_REF }}\n", 1),
                                                      "with.action: names metadata-action outside"),
+            "wrapper ref with a sub-path": (r.replace("      - run: echo build\n",
+                                                      "      - uses: Wandalen/wretry.action@v3\n        with:\n"
+                                                      "          action: docker/metadata-action/sub@v6\n", 1),
+                                            "with.action: names metadata-action outside"),
+            "fork reference for a wrapper": (r.replace("      - run: echo build\n",
+                                                       "      - uses: some/wrapper@v1\n        with:\n"
+                                                       "          action: someone/metadata-action/sub@v6\n", 1),
+                                             "with.action: names metadata-action outside"),
+            "fork reference naming the action twice": (r.replace("      - run: echo build\n",
+                                                                 "      - uses: some/wrapper@v1\n        with:\n"
+                                                                 "          action: SomeOne/Metadata-Action@fix/metadata-action\n", 1),
+                                                       "with.action: names metadata-action outside"),
+            "bare docker/ slug for a wrapper": (r.replace("      - run: echo build\n",
+                                                          "      - uses: some/wrapper@v1\n        with:\n"
+                                                          "          action: docker/metadata-action\n", 1),
+                                                "with.action: names metadata-action outside"),
+            "local action path for a wrapper": (r.replace("      - run: echo build\n",
+                                                          "      - uses: some/wrapper@v1\n        with:\n"
+                                                          "          action: ./third_party/metadata-action\n", 1),
+                                                "with.action: names metadata-action outside"),
+            "lower-case input_flavor in a value": (r.replace("      - run: echo build\n",
+                                                             "      - run: echo input_flavor=latest=auto >> \"$GITHUB_ENV\"\n", 1),
+                                                   "INPUT_FLAVOR"),
             "action reference in an env value": (r.replace("        id: meta\n",
                                                            "        id: meta\n        env:\n          META: docker/metadata-action@v6\n", 1),
                                                  "env.META: names metadata-action outside"),
@@ -462,10 +552,14 @@ class SelfTest(unittest.TestCase):
             "merge key in a mentioning file": (r.replace(FLAVOR, "          <<: {flavor: latest=false}\n", 1), "merge key"),
             "unparseable file": (r + "\n  : : bad\n\t- x\n", "not parseable"),
             "postgres job loses its step": (replace_nth(r, "uses: docker/metadata-action@", "uses: docker/other-action@", 1),
-                                            "job docker-publish-postgres has no metadata-action step"),
+                                            "job docker-publish-postgres has no inline metadata-action step"),
             "no step left": (r.replace("uses: docker/metadata-action@", "uses: docker/other-action@"),
-                             "has no metadata-action step"),
-            "release.yml emptied to a comment": ("# nothing\n", "has no metadata-action step"),
+                             "has no inline metadata-action step"),
+            "release.yml emptied to a comment": ("# nothing\n", "has no inline metadata-action step"),
+            "step moved to a reusable workflow": (r.replace(
+                "  docker-publish-postgres:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo build\n" + META,
+                "  docker-publish-postgres:\n    uses: ./.github/workflows/publish-postgres.yml\n", 1),
+                "job docker-publish-postgres has no inline metadata-action step; keep the step"),
         }
         # Hard-coded, so dropping an entry from ODD_CHARS fails here instead of
         # silently dropping its case too.
@@ -495,6 +589,14 @@ class SelfTest(unittest.TestCase):
             "alias reuses the action without flavor": ({"new.yml": anchored}, "steps.1: metadata-action step has no `flavor`"),
             "flow-style step": ({"new.yml": flow}, "steps.0: metadata-action step has no `flavor`"),
             "complex key": ({"new.yml": NEW_STEP_NO_FLAVOR + "          ? [flavor]\n          : latest=false\n"}, "non-scalar"),
+            "complex key through a merge": ({"new.yml": "on: push\nenv:\n  <<: {[a]: 1}\n"}, "non-scalar"),
+            "step inside !!omap": ({"new.yml": "on: push\njobs:\n  j:\n    steps:\n      - !!omap [uses: docker/metadata-action@v6,"
+                                    " with: {images: x}]\n"}, "tag tag:yaml.org,2002:omap refused"),
+            "step inside !!pairs": ({"new.yml": "on: push\njobs:\n  j:\n    steps:\n      - !!pairs [uses: docker/metadata-action@v6]\n"},
+                                    "tag tag:yaml.org,2002:pairs refused"),
+            "steps as !!set": ({"new.yml": "on: push\njobs:\n  j:\n    steps: !!set {docker/metadata-action@v6}\n"},
+                               "tag tag:yaml.org,2002:set refused"),
+            "!!binary value": ({"new.yml": "on: push\nenv:\n  X: !!binary aGk=\n"}, "tag tag:yaml.org,2002:binary refused"),
             "YAML 1.1 boolean job ids stay two jobs": ({"new.yml": "on: push\njobs:\n  on:\n    steps:\n"
                                                         "      - uses: docker/metadata-action@v6\n        with: {images: x}\n"
                                                         "  yes:\n    steps:\n      - run: echo\n"}, "jobs.on.steps.0"),
@@ -505,6 +607,18 @@ class SelfTest(unittest.TestCase):
         for label, (files, expect) in cases.items():
             with self.subTest(label=label):
                 self.check(label, self.release(FIXTURE, **files), expect)
+
+    def test_loader_fault_is_named_as_such(self):
+        text = "name: loader fault probe\n"
+        _PARSED.pop(text, None)
+        try:
+            with mock.patch.object(StrictLoader, "get_single_data", side_effect=TypeError("probe")):
+                got = file_problems("probe.yml", text)[0]
+        finally:
+            _PARSED.pop(text, None)
+        self.assertEqual(len(got), 1, got)
+        self.assertIn("probe.yml: the lint's loader failed with TypeError: probe", got[0])
+        self.assertNotIn("not parseable", got[0])
 
     def test_accepted_variants(self):
         r = FIXTURE
@@ -529,6 +643,11 @@ class SelfTest(unittest.TestCase):
                 "        env:\n          REPO: ${{ github.repository == 'docker/metadata-action' }}\n"
                 "        with:\n          script: core.info('see docker/metadata-action@v6')\n"
                 "          path: tools/metadata-action/**\n", 1), {}),
+            "plain paths, a URL and a slug naming the action": (r.replace("      - run: echo build\n",
+                "      - uses: actions/checkout@v4\n        with:\n          path: ${{ github.workspace }}/metadata-action/dist\n"
+                "        env:\n          SRC: https://github.com/docker/metadata-action\n          FORK: someone/metadata-action\n"
+                "          DIR: tools/metadata-action\n        working-directory: tools/metadata-action/sub\n", 1), {}),
+            "invalid date stays a string": (r.replace("        id: meta\n", "        id: meta\n        env:\n          D: 2026-13-45\n"), {}),
             "YAML 1.1 boolean keys": (r.replace("        id: meta\n", "        id: meta\n        env:\n          ON: a\n          YES: b\n"), {}),
             "one step shared across the publish jobs": (
                 FIXTURE.replace("      - name: Compute image tags and labels\n", "      - &metastep\n        name: Compute\n", 1), {}),
@@ -543,18 +662,51 @@ class SelfTest(unittest.TestCase):
         try:
             with tempfile.TemporaryDirectory(prefix="yuzu_test_flavor_") as tmp:
                 os.environ["GIT_CEILING_DIRECTORIES"] = str(Path(tmp).parent)
-                git = ["git", "-C", tmp, "-c", "init.defaultBranch=main"]
-                subprocess.run(git + ["init", "-q"], check=True, capture_output=True)
-                layout = (".github/workflows/a.yml", ".github/workflows/sub/b.yml", "tools/x/action.yml",
-                          "tools/y/Action.yaml", "ignored/action.yml", "docs/actions.yml", ".gitignore")
+                # The developer's own git config, default excludes file (~/.config/git/ignore)
+                # and template info/exclude must not hide a fixture path.
+                os.environ["GIT_CONFIG_GLOBAL"] = os.devnull
+                os.environ["GIT_CONFIG_NOSYSTEM"] = "1"
+                os.environ.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="core.excludesFile",
+                                  GIT_CONFIG_VALUE_0=os.devnull)
+                # A template whose info/exclude hides the fixtures: `init --template=` must not copy it.
+                (Path(tmp) / "tpl/info").mkdir(parents=True)
+                (Path(tmp) / "tpl/info/exclude").write_bytes(b"tools/\n.github/\n")
+                os.environ["GIT_TEMPLATE_DIR"] = str(Path(tmp) / "tpl")
+
+                def git(*args):
+                    r = subprocess.run(["git", "-C", tmp, "-c", "init.defaultBranch=main", *args], capture_output=True)
+                    self.assertEqual(r.returncode, 0, f"git {' '.join(args)}: {r.stderr.decode('utf-8', 'replace')}")
+
+                git("init", "-q", "--template=")
+                layout = (".github/workflows/a.yml", ".github/workflows/gone.yml", ".github/workflows/sub/b.yml",
+                          "tools/x/action.yml", "tools/y/Action.yaml", "ignored/action.yml", "docs/actions.yml",
+                          ".gitignore")
                 for rel in layout:
                     (Path(tmp) / rel).parent.mkdir(parents=True, exist_ok=True)
-                    (Path(tmp) / rel).write_text("ignored/\n" if rel == ".gitignore" else "name: x\n")
-                subprocess.run(git + ["add", ".github/workflows/a.yml"], check=True, capture_output=True)
-                self.assertEqual(discover(Path(tmp)),
-                                 [".github/workflows/a.yml", "tools/x/action.yml", "tools/y/Action.yaml"])
+                    (Path(tmp) / rel).write_bytes(b"ignored/\n" if rel == ".gitignore" else b"name: x\n")
+                git("add", ".github/workflows/a.yml", ".github/workflows/gone.yml")
+                (Path(tmp) / ".github/workflows/gone.yml").unlink()  # tracked, deleted from the work tree
+                expected = [".github/workflows/a.yml", "tools/x/action.yml", "tools/y/Action.yaml"]
+                # A directory name that is not valid UTF-8. A filesystem that refuses one
+                # (APFS) cannot hold such a file for git to list, and Windows refuses a
+                # bytes path that is not UTF-8 (ValueError), so the case is moot there.
+                # Only refusing the name skips the case; a failed write after that still errors.
+                try:
+                    raw = os.path.join(os.fsencode(tmp), b"tools", b"\xff")
+                    os.makedirs(raw)
+                    f = open(os.path.join(raw, b"action.yml"), "wb")
+                except (OSError, ValueError):
+                    pass
+                else:
+                    with f:
+                        f.write(b"name: x\n")
+                    expected.append(os.fsdecode(b"tools/\xff/action.yml"))
+                self.assertEqual(discover(Path(tmp)), sorted(expected))
+                self.assertEqual(sources(Path(tmp)), {p: "name: x\n" for p in expected})
         finally:
-            os.environ.pop("GIT_CEILING_DIRECTORIES", None)
+            # Drop every GIT_* (ours and any the test left), then restore the caller's own.
+            for k in [k for k in os.environ if k.startswith("GIT_")]:
+                del os.environ[k]
             os.environ.update(saved)
 
     def test_scanned_paths(self):
