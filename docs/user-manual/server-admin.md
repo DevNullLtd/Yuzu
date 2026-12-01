@@ -7080,7 +7080,7 @@ To run the agent under a dedicated service account with minimal permissions rath
 1. Create a local user account (e.g., `YuzuSvc`) with no interactive logon rights.
 2. Grant the account read/write access to the Yuzu installation directory and data directory only.
 3. Assign the "Log on as a service" right via Local Security Policy (`secpol.msc`).
-4. Stop the service (`sc.exe stop YuzuAgent`) and give the account the agent's two protected databases. Once the agent has run, the directory grant in step 2 does not reach `kv_store.db`, `echo.db` or their `-wal`, `-shm` and `-journal` files: the agent gives those eight files their own protected permissions, which name SYSTEM, Administrators and the account it ran as. In an elevated PowerShell prompt, first run the block under [Check the files before you change them](upgrading.md#check-the-files-before-you-change-them) on all eight files, and go on only as the stop rule there allows. Then run both commands for each of the eight files that the check printed, with this computer's name (`$env:COMPUTERNAME` prints it) in place of `<computer name>` (not yet verified on a Windows host). In the `/grant` command name the account the service will run as: `<computer name>\YuzuSvc` here, or `NT SERVICE\YuzuAgent` for the virtual service account (not yet verified on a Windows host). The block looks in `C:\ProgramData\Yuzu`; for another data directory, change its `$d` and the paths in the two commands together:
+4. Stop the service (`sc.exe stop YuzuAgent`) and give the account the agent's two protected databases. Once the agent has run, the directory grant in step 2 does not reach `kv_store.db`, `echo.db` or their `-wal`, `-shm` and `-journal` files: the agent gives those eight files their own protected permissions, which name SYSTEM, Administrators and the account it ran as. In an elevated PowerShell prompt, first run the block under [Check the files before you change them](upgrading.md#check-the-files-before-you-change-them) on all eight files, and go on only as the stop rule there allows. Then run both commands for each of the eight files that the check printed, with this computer's name (`$env:COMPUTERNAME` prints it) in place of `<computer name>`. In the `/grant` command name the account the service will run as: `<computer name>\YuzuSvc` here, or `NT SERVICE\YuzuAgent` for the virtual service account. The block looks in `C:\ProgramData\Yuzu`; for another data directory, change its `$d` and the paths in the two commands together:
 
    ```cmd
    icacls "C:\ProgramData\Yuzu\kv_store.db" /setowner *S-1-5-32-544 /L
@@ -7088,7 +7088,7 @@ To run the agent under a dedicated service account with minimal permissions rath
    ```
 
 5. Configure the service to run as this account: `sc.exe config YuzuAgent obj= ".\YuzuSvc" password= "PASSWORD"`.
-6. Start the service (`sc.exe start YuzuAgent`) and check the agent log for `KV store ready` (not yet verified on a Windows host).
+6. Start the service (`sc.exe start YuzuAgent`) and check the agent log for `KV store ready`. What steps 4 to 6 were run on is under **How these commands were tested** in [Upgrading](upgrading.md#check-the-files-before-you-change-them).
 
 If you skip step 4, the new account has no access to the files the earlier account created, and the agent still starts:
 
