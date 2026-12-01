@@ -515,6 +515,7 @@ TEST_CASE("scope v1: POST /api/v1/scope/preview resolves from_result_set: agains
     };
     REQUIRE(preview() == nlohmann::json::array({"agent-001"}));
 
+    ResultSetStore other_replica{pool};
     // A second preview can read the live header and use the same members even while
     // PostgreSQL blocks access to the member table. A fresh membership query times out.
     {
@@ -524,12 +525,14 @@ TEST_CASE("scope v1: POST /api/v1/scope/preview resolves from_result_set: agains
         REQUIRE(PgResult{PQexec(locker.get(), "LOCK TABLE result_set_store.result_set_members "
                                               "IN ACCESS EXCLUSIVE MODE")}.ok());
         CHECK(preview() == nlohmann::json::array({"agent-001"}));
+        const auto cold = other_replica.member_set_owned(set->id, set->owner_principal);
+        REQUIRE_FALSE(cold.has_value());
+        CHECK(cold.error() == ResultSetError::DbError);
         h.fleet_gate.scope = authz::deny_all();
-        CHECK(preview().empty());
+        CHECK(preview() == nlohmann::json::array());
     }
 
     // A delete by a different replica must be seen even with the old membership cached here.
-    ResultSetStore other_replica{pool};
     REQUIRE(other_replica.delete_set(set->id).has_value());
     h.fleet_gate.scope = std::nullopt;
     auto after_delete = h.sink.Post("/api/v1/scope/preview", body);

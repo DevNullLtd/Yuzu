@@ -1296,8 +1296,8 @@ TEST_CASE("ResultSetStore: a GC sweep cascading many member rows succeeds under 
     YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
     if (!role_is_superuser(db.dsn()))
         SKIP("temp_file_limit needs a superuser test role");
-    // Seed without the limits (the bulk INSERT's own re-stamp needs temp space), then set them on
-    // the database and open a fresh pool, so every connection the sweep can use carries them.
+    // Seed without the limits (the bulk INSERT's own re-stamp needs temp space), then apply session limits to both connections in
+    // the pool used for the sweep. Closing the pool releases those settings.
     std::string live_id;
     {
         PgPool seed_pool{{.conninfo = db.dsn(), .size = 1}};
@@ -1315,12 +1315,6 @@ TEST_CASE("ResultSetStore: a GC sweep cascading many member rows succeeds under 
                        "INSERT INTO result_set_store.result_set_members "
                        "SELECT 'rs_tflbulk' || g, 'dev-' || d FROM generate_series(1, 4) AS g, "
                        "generate_series(1, 10000) AS d");
-    exec_sql(db.dsn(),
-             "DO $$ BEGIN "
-             "EXECUTE format('ALTER DATABASE %I SET temp_file_limit = ''64kB''', "
-             "current_database()); "
-             "EXECUTE format('ALTER DATABASE %I SET work_mem = ''64kB''', current_database()); "
-             "END $$");
     PgPool pool{{.conninfo = db.dsn(), .size = 2}};
     REQUIRE(pool.valid());
     {
@@ -1330,6 +1324,8 @@ TEST_CASE("ResultSetStore: a GC sweep cascading many member rows succeeds under 
         REQUIRE(a);
         REQUIRE(b);
         for (PGconn* conn : {a.get(), b.get()}) {
+            REQUIRE(PgResult{PQexec(conn, "SET temp_file_limit = '64kB'")}.ok());
+            REQUIRE(PgResult{PQexec(conn, "SET work_mem = '64kB'")}.ok());
             PgResult r{PQexec(conn, "SELECT current_setting('temp_file_limit'), "
                                     "current_setting('work_mem')")};
             REQUIRE(PQresultStatus(r.get()) == PGRES_TUPLES_OK);
