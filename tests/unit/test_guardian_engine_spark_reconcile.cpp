@@ -33,6 +33,7 @@
 #include "spark_heartbeat.hpp" // emit_spark_heartbeat_tags (#4685 AC8)
 #include "spark_mechanism.hpp"
 
+#include "test_bounded_return.hpp" // must_return_within (#5551: the stop() under test must RETURN)
 #include "test_helpers.hpp"
 
 #include <catch2/catch_test_macros.hpp>
@@ -6752,6 +6753,85 @@ TEST_CASE("#5459 option D probe (NOT part of the regression set): after the late
         // The new generation is acknowledged by the NEXT drain after its arm commits.
         r.require_acknowledged_after_arm(6);
     }
+}
+
+// #5551 gap 1: stop() while a wedge is retained and its parked arm has NOT been released.
+// The sibling above (#2233 item 3, "a hung watch() no longer wedges apply_rules() or stop()")
+// stops with an arm that is parked but not yet expired, so no wedge is ever retained and nothing
+// is asserted about the ledger, the generation, a tick or a push after stop. Here the ledger holds
+// a retained, outstanding Wedged receipt when stop() runs, so what is pinned is: stop() RETURNS
+// with the arm still parked; the ledger is retired (nothing left to acknowledge); the generation
+// stays held in memory and on disk; a tick and a push are refused (a push with exit code 3); and
+// the late success, once released, is torn down and never adopted. Both stop() calls go through
+// must_return_within, which ends the process with a named message on a hang instead of unwinding
+// into the owner's destructor, which blocks in the same call. The parked arm is deliberately NOT
+// released on a timeout: the property is that stop() returns while it is still parked.
+TEST_CASE("#5551 stop() with a retained, unreleased wedge: the ledger is retired, the generation "
+          "stays held, a tick and a push are refused, and the late success is torn down, not "
+          "adopted",
+          "[spark][guardian][reconcile][ack][5459][5551][5551stop]") {
+    using namespace std::chrono_literals;
+    // The bound is the property under test, not a tuned figure: stop() must come back at all.
+    // must_return_within applies no scaling, so the sanitizer stretch is applied here.
+    const std::chrono::seconds stop_bound{30 * yuzu::test::kSpinScale};
+
+    LateFailureRig5459 r;
+    r.park_and_wedge();
+    auto& rt = r.runtime(); // once, on the case thread (runtime() holds a REQUIRE)
+    auto& engine = *r.f.engine;
+    auto& mech = *r.f.mechanism;
+
+    // The pre-state that makes the post-stop assertions non-vacuous: the wedge is a retained,
+    // outstanding failure and its claim is still queued behind the parked watch().
+    REQUIRE(engine.ack_failed_receipt_count_for_test() == 1);
+    REQUIRE(rt.claim_queue_depth_for_test(r.key) == 1);
+    REQUIRE(mech.watch_call_count() == 1);
+    REQUIRE(mech.unwatch_completed_count() == 0);
+    r.require_generation_held();
+
+    yuzu::test::must_return_within(stop_bound, "#5551 GuardianEngine::stop() with a retained wedge",
+                                   [&] { engine.stop(); });
+
+    // The arm is STILL parked: stop() did not wait for it and did not release it.
+    const auto require_stopped_state = [&] {
+        CHECK(engine.ack_failed_receipt_count_for_test() == 0); // retired, not merely drained
+        CHECK(engine.ack_pending_count_for_test() == 0);
+        r.require_generation_held();
+        // A tick after stop acknowledges nothing and persists nothing.
+        engine.journal_maintenance_tick();
+        r.require_generation_held();
+        // A push after stop is refused, and refused as exit code 3 (not merely nonzero).
+        const auto dr =
+            yuzu::agent::guardian_dispatch_push_bytes_for_test(engine, r.push_bytes);
+        CHECK(dr.exit_code == 3);
+        CHECK(mech.watch_call_count() == 1); // nothing reached the backend
+        CHECK(engine.spark_armed_rule_count() == 0);
+    };
+    require_stopped_state();
+    // Still parked: the late success has not landed.
+    REQUIRE(rt.claim_queue_depth_for_test(r.key) == 1);
+
+    // stop() has no early return on an already-stopped engine; a second call also returns and
+    // the same state holds. Never bare on the case thread.
+    yuzu::test::must_return_within(stop_bound,
+                                   "#5551 second GuardianEngine::stop() with a retained wedge",
+                                   [&] { engine.stop(); });
+    require_stopped_state();
+    REQUIRE(rt.claim_queue_depth_for_test(r.key) == 1);
+
+    // Release the parked arm. The late success lands after stop: it is torn down by the
+    // compensating disarm, never adopted into a live subscription. The order matters: wait for
+    // the worker and the claim to finish BEFORE the zero-watcher check, otherwise a zero that was
+    // already true while the arm was parked passes vacuously.
+    mech.release_hang();
+    r.await_late_result_landed();
+    REQUIRE(yuzu::test::spin_until([&] { return mech.watching_count() == 0; }, 10s));
+    CHECK(engine.spark_armed_rule_count() == 0);
+    CHECK(mech.watching_count() == 0);
+    CHECK(mech.watch_call_count() == 1);
+    CHECK(mech.unwatch_completed_count() == 1); // the late subscription WAS made, then disarmed
+    CHECK(rt.claim_queue_depth_for_test(r.key) == 0);
+    r.require_generation_held();
 }
 
 
