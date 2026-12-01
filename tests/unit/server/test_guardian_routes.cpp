@@ -489,8 +489,8 @@ TEST_CASE("deploy_baseline on a store degraded AFTER open reports degraded, neve
 // never a silent empty census indistinguishable from "no devices report
 // this guard/baseline". Sabotages ONLY the census table
 // (guardian_agent_rule_status) via a raw connection — NOT the
-// gs_db_pg.reset()/DROP-DATABASE pattern the deploy_baseline degrade test
-// above uses — because get_rule() (a DIFFERENT table,
+// bl_db_pg->drop_now()/DROP-DATABASE pattern the deploy_baseline degrade
+// test above uses — because get_rule() (a DIFFERENT table,
 // guaranteed_state_rules) must keep succeeding so the page reaches the
 // census read instead of falling through to the earlier, differently-
 // handled "Guard/Baseline not found" placeholder (get_rule's own degrade is
