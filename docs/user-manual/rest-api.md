@@ -1262,6 +1262,8 @@ Delete a management group. The root group ("All Devices", ID `000000000000`) can
 
 **Permission:** `ManagementGroup:Delete`
 
+**Audit:** audit-first, like create and the member writes. An `attempted` `management_group.delete` row is stored before the delete; if it cannot be stored the call answers `503` with `Sec-Audit-Failed: true` and deletes nothing. The row's `target_id` is the group id and its `detail` is `members=<n> descendants=<n> name=<group name>`: the member count and the number of groups below it, which the delete takes with it (`unreadable` replaces a count that could not be read, and the name is last because it can hold spaces). The session and the permission are decided again after the `attempted` row. The outcome row is a `success`, or a `failure` whose detail is `store_error`, `group_not_found`, `session_revoked` or `permission_revoked`, a space and the same key. If only the outcome row cannot be stored the `200` stands and carries `Sec-Audit-Failed: true`. A request refused before any write (permission, the root group, an unknown group id, a group id over 256 bytes) writes no `management_group.delete` row.
+
 **Response:**
 
 ```json
@@ -1270,6 +1272,10 @@ Delete a management group. The root group ("All Devices", ID `000000000000`) can
   "meta": { "api_version": "v1" }
 }
 ```
+
+**Error (404):** no group has this id, or it was deleted by another request after the check.
+
+**Error (503):** the group store could not be read or written (retry shortly; a `404` on the retry means the group is already gone), or the `attempted` audit row could not be stored (`Sec-Audit-Failed: true`; nothing was deleted).
 
 **Error (403) -- root group:**
 

@@ -273,6 +273,8 @@ Returns `200 OK`:
 }
 ```
 
+The delete is audit-first: if the `attempted` audit row cannot be stored the call answers `503` with `Sec-Audit-Failed: true` and deletes nothing. See "Service Groups (leftover)" below for what the delete takes with it.
+
 The root "All Devices" group (ID `000000000000`) cannot be deleted. Attempting to do so returns `403 Forbidden`:
 
 ```json
@@ -445,8 +447,8 @@ A dev or UAT stack you built earlier may carry groups named `Service: {value}` t
 - **Review those grants.** Group role assignments are in the access review export (see "Group role assignments in the access review" above). Check the grants on groups named `Service: *` in the next periodic access review campaign.
 - **Delete it by hand, and read what the delete takes with it first.** The delete cascades to child groups, their memberships and their role assignments (see "Delete a Group" above). `GET /api/v1/management-groups/{id}` and `GET /api/v1/management-groups/{id}/roles` first, to record what the group held.
 - **Deleting it does not revoke a service-scoped token already minted.** Such a token is confined by the live `service` tag of each device, not by any group, so the delete changes nothing for it.
-- **Deleting it ends one mint route.** With RBAC enforcement on, `POST /api/v1/tokens` with a `scope_service` of `{value}` admits, besides a caller with global `ManagementGroup:Write`, a caller who holds `ITServiceOwner` on the group named `Service: {value}` (not an engine or MCP-tier session). Once that group is deleted the second arm has nothing to find, and only a caller with global `ManagementGroup:Write` is admitted.
-- **The delete leaves thin evidence.** The `management_group.delete` audit row is written after the delete, with an empty detail, and the role assignments the cascade removed get no per-assignment unassign rows. The delete is not audit-first and proceeds during an audit outage. Record the group's roles before you delete it if you need that evidence.
+- **Deleting it ends the owner route on two mint surfaces.** With RBAC enforcement on, REST `POST /api/v1/tokens` and the MCP tool `create_api_token`, with a `scope_service` of `{value}`, admit, besides a caller with global `ManagementGroup:Write`, a caller who holds `ITServiceOwner` on the group named `Service: {value}` (not an engine or service-scoped session, and on REST not an MCP-tier session). Once that group is deleted the second arm has nothing to find on either surface, and only a caller with global `ManagementGroup:Write` is admitted.
+- **The delete is audited first, and the cascade leaves thin evidence.** `DELETE /api/v1/management-groups/{id}` stores an `attempted` `management_group.delete` row before it deletes anything, and if that row cannot be stored it answers `503` with `Sec-Audit-Failed: true` and deletes nothing, so retry once the audit log is available. The row names the group and records `members=<n> descendants=<n> name=<group name>`, but the role assignments the cascade removes get no per-assignment unassign rows, so record the group's roles before you delete it if you need that evidence. The Settings page group delete is a different route and is not audit-first.
 
 Remove such a group by hand:
 
@@ -455,7 +457,7 @@ curl -s -b cookies.txt -X DELETE http://localhost:8080/api/v1/management-groups/
   -H "Origin: http://localhost:8080"
 ```
 
-The call requires `ManagementGroup:Delete`, answers `403` for the root group and `404` for an unknown id, and writes a `management_group.delete` audit row after the delete.
+The call requires `ManagementGroup:Delete`, answers `403` for the root group and `404` for an unknown id, and answers `503` (deleting nothing) when its audit row cannot be stored or the group store cannot be read or written. After a `503`, retry; a `404` on the retry means the group is already gone.
 
 ## Practical Example: Regional Delegation
 

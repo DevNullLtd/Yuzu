@@ -1245,17 +1245,24 @@ request #8914. Follow-up: #8916.
 **Accepted risk: a leftover `Service: <value>` management group keeps a stale-snapshot standing
 grant until it is deleted (CC6.2), 2026-11-16.** Risk-register entry. A `service` tag write no
 longer creates or refreshes a `Service: <value>` group, so a group an older build created is an
-ordinary group whose members are at most the snapshot written then, and a role assignment on it
-keeps reaching those members until an operator deletes the group. Likelihood: not measured; the
-owner's stated position is that no real install relies on such groups, so the exposure is a dev
-or UAT stack built earlier. No purge, migration or boot reconcile exists (ruled out by the owner).
-Compensating control: the periodic access review export and campaign list group grants
-(`docs/user-manual/management-groups.md`, "Group role assignments in the access review"), so a
-grant on a group named `Service: *` is reviewable. Known gap in the revocation evidence: the group
-`DELETE` is not audit-first; it writes its `management_group.delete` row after the delete, with an
-empty detail, and the role assignments the cascade removes get no per-assignment unassign rows.
-Making it audit-first is a follow-up. Accepted by the project owner on 2026-11-16; no review date
-is set.
+ordinary group whose dynamic members are at most the snapshot written then, plus any static member
+an operator added, and a role assignment on it keeps reaching those members until an operator
+deletes the group. Likelihood: not measured; the owner's stated position is that no real install
+relies on such groups, so the exposure is a dev or UAT stack built earlier. No purge, migration or
+boot reconcile exists (ruled out by the owner). Compensating control: the periodic access review
+export and campaign list group grants (`docs/user-manual/management-groups.md`, "Group role
+assignments in the access review"), so a grant on a group named `Service: *` is reviewable. The
+remedy, `DELETE /api/v1/management-groups/{id}`, is audit-first (an `attempted`
+`management_group.delete` row naming the group, its member count and its descendant-group count is
+stored before the delete; if it cannot be stored the call answers `503` and deletes nothing).
+Remaining gaps in the revocation evidence: the role assignments the cascade removes get no
+per-assignment unassign rows, and the Settings page group delete is a different route that is not
+audit-first. Dave Rae accepted the stale-snapshot reach on 2026-11-16; that ruling covers the
+reach only, and the two remaining evidence gaps above were recorded by the author afterwards and
+have not been separately accepted by anyone. Dave Rae is the project owner and the author of this
+change, so this is NOT an independent acceptance. Record of the acceptance: a retrievable record
+(for example a comment on the pull request) must be pointed at here when the change is pushed;
+none is linked yet. No review date and no follow-up issue number is set.
 
 ---
 
