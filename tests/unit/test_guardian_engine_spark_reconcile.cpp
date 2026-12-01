@@ -7491,13 +7491,14 @@ TEST_CASE("#4685 AC3 (Registry, real mechanism): an already-armed rule undergoin
 //
 // ARM-TIME EVAL: an accepted arm's commit marks the key pending-initial and wakes the
 // convergence scheduler's priority lane, which evaluates the key once ON ITS OWN THREAD.
-// apply() waits for the commit, not for that evaluation, so it can run after apply() returns,
-// concurrently with whatever the test does next (#9105). A target that EXISTS when apply() runs
-// is therefore captured without the test doing anything. The failure-path cases (E2/E3/E5/E8)
-// apply against an ABSENT target, break the KV, and only then create the file and evaluate:
-// the capture lands with the store already failing. Because the lane can read the target at
-// any moment, Spark4045Target::write replaces the file atomically (see its comment). The
-// explicit evaluate_key calls elsewhere are redundant but harmless.
+// apply() waits for the commit, not for that evaluation, so the evaluation can run after
+// apply() returns, concurrently with whatever the test does next (#9105). A target that
+// EXISTS when apply() runs is therefore captured without the test doing anything. The
+// failure-path cases (E2/E3/E5/E8) apply against an ABSENT target, break the KV, and only
+// then create the file and evaluate: the capture lands with the store already failing.
+// Because the lane can read the target at any moment, Spark4045Target::write replaces the
+// file atomically (see its comment). The explicit evaluate_key calls elsewhere are
+// redundant but harmless.
 //
 // Waiting discipline: a FORCED persist pass (persist_now_4045) and evaluate_key make the flow
 // synchronous. The background drain worker may ALSO persist after an enqueue wake (its backstop
@@ -7518,8 +7519,10 @@ struct Spark4045Target {
     // creates before it flushes, and baseline-on-arm then captures the empty file's hash: E8
     // failed on exactly that in the 2026-11-30 nightly. Writing a sibling and renaming it over
     // the target means a read sees no file, the previous content, or the whole new content.
-    // The rename does not fail while a read holds the target open: the Windows reader opens
-    // with FILE_SHARE_DELETE, and POSIX rename never minds an open reader.
+    // POSIX rename never minds an open reader. On Windows a replacing rename can be refused
+    // while a reader has the target open (the reader's FILE_SHARE_DELETE is necessary but not
+    // sufficient under classic NTFS rename semantics), so the rename is retried, bounded: a
+    // reader holds the target only for the length of one read.
     static void write(const fs::path& p, const std::string& content) {
         fs::path staged = p;
         staged += ".yuzu_test_staged";
@@ -7530,9 +7533,12 @@ struct Spark4045Target {
             REQUIRE_FALSE(o.fail());
         }
         std::error_code ec;
-        fs::rename(staged, p, ec);
+        const bool renamed = yuzu::test::spin_until([&] {
+            fs::rename(staged, p, ec);
+            return !ec;
+        });
         INFO("rename " << staged.string() << " -> " << p.string() << ": " << ec.message());
-        REQUIRE_FALSE(ec);
+        REQUIRE(renamed);
     }
 };
 
@@ -8002,7 +8008,8 @@ TEST_CASE("#4045 E9: the drain worker alone persists a capture (no seam, no appl
     Spark4045Target t;
     SparkReconcileFixture f{3'600'000, std::nullopt, SparkType::File};
     const fs::path target = t.file();
-    Spark4045Target::write(target, "content A"); // PRESENT at apply(): the capture lands inside it
+    // PRESENT at apply(): the arm-time evaluation captures it.
+    Spark4045Target::write(target, "content A");
     const std::string h_a = hash_of_4045(target);
 
     f.apply(make_file_hash_rule("r1", target.string()));
@@ -8725,7 +8732,8 @@ TEST_CASE("#4045 E24: a capture that could not be staged keeps its baseline: a l
     Spark4045Target::write(target, "content A");
     const std::string h_a = hash_of_4045(target);
 
-    rt->fail_next_stage_baseline_for_test(); // consumed by the arm-time evaluation inside apply()
+    // Consumed by the arm-time evaluation (see the ARM-TIME EVAL note).
+    rt->fail_next_stage_baseline_for_test();
     f.apply(make_file_hash_rule("r1", target.string()));
     REQUIRE(yuzu::test::spin_until([&] { return rt->staged_baseline_drops() == 1; }));
     CHECK(rt->staged_baseline_count_for_test() == 0);
