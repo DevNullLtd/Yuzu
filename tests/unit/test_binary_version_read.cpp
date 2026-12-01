@@ -275,7 +275,8 @@ TEST_CASE("real file: a file, or a directory above it, the account may not open 
 TEST_CASE("real file: a path of 128 components reads and one of 129 is refused as absent",
           "[bounded_os_call][agent]") {
     const yuzu::file_search_test::Fixture fx{"yuzu_test_binver_"};
-    // The count runs from "/": the fixture root's own components, the directories below it and the leaf.
+    // This is the POSIX count: the names after "/", being the fixture root's own components, the
+    // directories below it and the leaf.
     const fs::path below_slash = fx.root.relative_path();
     const auto root_parts = static_cast<int>(std::distance(below_slash.begin(), below_slash.end()));
     REQUIRE(root_parts < 127);
