@@ -1,23 +1,29 @@
 /**
- * file_search_plugin.cpp -- on-demand, resumable search of the local disks by leaf name.
+ * file_search_plugin.cpp -- on-demand, resumable search of the local disks by leaf name, and where one
+ * package's files are.
  *
- * Action:
+ * Actions:
  *   "search" -- root (mandatory, absolute), pattern (mandatory, leaf-name glob), kinds (files, directories
  *               or both), cursor (the token of the previous slice; empty for the first). One call is one
  *               slice of the search: the caller loops on the cursor until a slice answers with none.
+ *   "package_files" -- package (mandatory, one name per call), offset and list (to continue a cut answer).
+ *               The files the dpkg and rpm databases list for the package, each with its size, time and
+ *               extents. Linux only: macOS and Windows answer unsupported. No cursor.
  *
  * Wire rows (file_search_rows.hpp): match, extents, volume, gap, coverage and cursor rows, then exactly one
- * `search` trailer last. Names, types, sizes, times and extents only: a matched file is opened for its
+ * `search` trailer last; package_files adds package and files rows and has no cursor row
+ * (file_search_package.hpp). Names, types, sizes, times and extents only: a matched file is opened for its
  * facts and never read, and no file content is read or hashed.
  *
- * SHIPPED LEGS. Linux, macOS and Windows. All three descriptor legs are declared unconditionally so the
- * capability-matrix generator sees a complete, stable shape. The plugin is ON by default on every OS (the
+ * SHIPPED LEGS. search: Linux, macOS and Windows. package_files: Linux; its macOS and Windows legs are
+ * declared planned. Every descriptor leg is declared unconditionally so the capability-matrix generator sees
+ * a complete, stable shape. The plugin is ON by default on every OS (the
  * per-plugin kill switch still turns it off).
  *
  * THIS TU holds the descriptors, init (the module pin and the context the heartbeat keys are written
  * through), shutdown (stop and a bounded quiesce) and the two hooks a finished slice triggers: the heartbeat
- * counters and the log line. The execute body and its one try/catch are in file_search_execute.hpp, the
- * state machine in file_search_driver.hpp, the process-wide slot and the worker runner in
+ * counters and the log line. The execute body and its one try/catch are in file_search_execute.hpp
+ * (package_files: both in file_search_package.hpp), the search's state machine in file_search_driver.hpp, the process-wide slot and the worker runner in
  * file_search_shell.cpp and the operating system in file_search_posix.cpp and file_search_win.cpp.
  *
  * THE MODULE PIN. A slice that times out leaves its worker thread running, and that worker runs this
@@ -37,6 +43,7 @@
 #include <yuzu/plugin.hpp>
 
 #include "file_search_execute.hpp"
+#include "file_search_package.hpp"
 
 #include <array>
 #include <atomic>
@@ -103,6 +110,27 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "#8755); file ids are reported on NTFS only; a folder the agent's token is refused is a gap; the "
          "search takes no extra privilege; the verdict reads partial when any volume, directory or name was "
          "not searched"},
+    },
+    {
+        /* .action      = */ "package_files",
+        /* .linux_leg   = */
+        {YUZU_SUPPORT_CONSTRAINED, 1,
+         "the file lists of one package name from the dpkg and rpm databases through one bounded agent-core "
+         "read; each listed path is reached from / through no-follow directory opens, with the extents of "
+         "every regular file from FIEMAP; files are opened and never read",
+         "constrained: dpkg and rpm only; a path on a mount a search would not walk is a gap and is never "
+         "opened; links are counted and never followed, except that the merged-usr alias is read as text "
+         "and a path is rewritten under /usr only when a top-level bin or lib link reads exactly usr/<same>; "
+         "one package name per call, continued by offset and list; the verdict reads partial when a path "
+         "was not checked"},
+        /* .macos_leg   = */
+        {YUZU_SUPPORT_PLANNED, 1, "none yet",
+         "planned: the action touches nothing and answers a partial coverage row and "
+         "search|failed|unsupported"},
+        /* .windows_leg = */
+        {YUZU_SUPPORT_PLANNED, 1, "none yet",
+         "planned: the action touches nothing and answers a partial coverage row and "
+         "search|failed|unsupported"},
     },
 };
 
@@ -211,7 +239,7 @@ public:
     }
 
     const char* const* actions() const noexcept override {
-        static const char* acts[] = {"search", nullptr};
+        static const char* acts[] = {"search", "package_files", nullptr};
         return acts;
     }
 
@@ -252,6 +280,10 @@ public:
 
     int execute(yuzu::CommandContext& ctx, std::string_view action, yuzu::Params params) override {
         const InFlight in_flight;
+        if (action == fs_plugin::kPackageFilesAction)
+            return fs_plugin::execute_package_files(ctx, params.get("package"), params.get("offset"),
+                                                    params.get("list"), &fs_plugin::run_live_package_slice,
+                                                    &after_slice, fs_plugin::kExceptionProvenance);
         return fs_plugin::execute_search(ctx, action, params.get("root"), params.get("pattern"),
                                          params.get("kinds"), params.get("cursor"), &fs_plugin::os_name_semantics,
                                          &fs_plugin::run_live_slice, &after_slice, fs_plugin::kExceptionProvenance,

@@ -20,6 +20,8 @@
  *   os_user_roots          profile directories of the unit's volume that the built-in `/home`-style rule does
  *                          not reach, as labels in the unit's own namespace. Called on the slice's worker; a
  *                          failure returns none.
+ *   os_make_package_probe  the probe factory of the package_files action: Linux only, empty elsewhere. The
+ *                          factory is called on the slice's worker.
  */
 #pragma once
 
@@ -76,5 +78,6 @@ void os_in_worker_environment(const std::function<void()>& body);
 [[nodiscard]] fsr::NameSemantics os_name_semantics();
 [[nodiscard]] std::expected<std::string, RequestError> os_normalise_root(std::string_view raw);
 [[nodiscard]] std::vector<std::string> os_user_roots(const Unit& unit);
+[[nodiscard]] PackageProbeFactory os_make_package_probe();
 
 } // namespace yuzu::file_search
