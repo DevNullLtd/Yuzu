@@ -2863,3 +2863,170 @@ TEST_CASE("PolicyStore: create fragment refuses a parameter key with a control b
     REQUIRE_FALSE(result.has_value());
     CHECK(result.error().find("param_key_invalid") != std::string::npos);
 }
+
+// ============================================================================
+// WP06 F4 on G01: the authorised-pair snapshot (decisions D1 and D8)
+//
+// "ready" = passes with the mechanical create_fragment/column change alone.
+// "red"   = fails until the snapshot shape and coverage rule land (they use only API that exists
+//           today, or detect the missing shape with a requires-expression, so the file compiles).
+// ============================================================================
+
+namespace {
+
+const std::string kSnapshotFragment = R"(
+apiVersion: yuzu.io/v1alpha1
+kind: PolicyFragment
+displayName: Snapshot Fragment
+spec:
+  check:
+    instruction: snap.check
+    compliance: "result.ok == 'yes'"
+  fix:
+    instruction: snap.fix
+  postCheck:
+    instruction: snap.verify
+    compliance: "result.ok == 'yes'"
+)";
+
+// One entry per named instruction, two separate fields each (D8).
+const std::string kFullSnapshot =
+    R"({"snap.check":{"plugin":"p","action":"a"},)"
+    R"("snap.fix":{"plugin":"p","action":"b"},)"
+    R"("snap.verify":{"plugin":"p","action":"c"}})";
+
+// D1: the named shape. A requires-expression, so this compiles against today's std::string
+// return and reports false instead of failing the build.
+template <class T>
+concept NamedInstruction = requires(const T& t) {
+    t.role;
+    t.id;
+};
+
+template <class Peeked>
+void check_peek_shape(const std::vector<Peeked>& peeked) {
+    // Dependent on Peeked, so the branch is discarded (not compiled) for std::string.
+    if constexpr (NamedInstruction<Peeked>) {
+        REQUIRE(peeked.size() == 3);
+        CHECK(peeked[0].role == "check");
+        CHECK(peeked[0].id == "snap.check");
+        CHECK(peeked[1].role == "fix");
+        CHECK(peeked[1].id == "snap.fix");
+        CHECK(peeked[2].role == "postCheck");
+        CHECK(peeked[2].id == "snap.verify");
+    }
+}
+
+} // namespace
+
+TEST_CASE("PolicyStore snapshot (red, D1): peek_fragment_instructions returns named role and id "
+          "in check, fix, postCheck order",
+          "[policy_store][snapshot][d1]") {
+    using Peeked = decltype(PolicyStore::peek_fragment_instructions(std::string{}))::value_type;
+    CHECK(NamedInstruction<Peeked>);
+    check_peek_shape(PolicyStore::peek_fragment_instructions(kSnapshotFragment));
+    // Empty ones are skipped, as today.
+    CHECK(PolicyStore::peek_fragment_instructions("kind: PolicyFragment\n").empty());
+    CHECK(PolicyStore::peek_fragment_instructions("").empty());
+}
+
+TEST_CASE("PolicyStore snapshot (ready): create_fragment stores the snapshot and get_fragment "
+          "returns it",
+          "[policy_store][pg][snapshot][d8]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, policy_store_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    PolicyStore store{pool};
+    REQUIRE(store.is_open());
+
+    auto id = store.create_fragment(kSnapshotFragment, kFullSnapshot);
+    REQUIRE(id.has_value());
+    auto frag = store.get_fragment(*id);
+    REQUIRE(frag.has_value());
+    REQUIRE(frag->has_value());
+    CHECK((*frag)->instruction_pairs == kFullSnapshot);
+}
+
+TEST_CASE("PolicyStore snapshot (ready): a fragment that names no instruction stores no snapshot",
+          "[policy_store][pg][snapshot][d8]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, policy_store_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    PolicyStore store{pool};
+    auto id = store.create_fragment(
+        "apiVersion: yuzu.io/v1alpha1\nkind: PolicyFragment\ndisplayName: No Instruction\n", "");
+    REQUIRE(id.has_value());
+    auto frag = store.get_fragment(*id);
+    REQUIRE(frag.has_value());
+    REQUIRE(frag->has_value());
+    CHECK((*frag)->instruction_pairs.empty());
+}
+
+TEST_CASE("PolicyStore snapshot (ready): migration v6 adds instruction_pairs, a row written "
+          "without it reads back empty, and re-running is a no-op",
+          "[policy_store][pg][snapshot][migration]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, policy_store_tpl);
+    {
+        PgConn conn{PQconnectdb(db.dsn().c_str())};
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        // A pre-v6 style insert: every column but instruction_pairs.
+        PgResult ins{PQexec(
+            conn.get(),
+            "INSERT INTO policy_store.policy_fragments (id, name, description, yaml_source, "
+            "check_instruction, check_compliance, check_parameters, fix_instruction, "
+            "fix_parameters, post_check_instruction, post_check_compliance, "
+            "post_check_parameters, created_at, updated_at) VALUES ('legacy-frag', 'Legacy', '', "
+            "'kind: PolicyFragment', 'legacy.check', '', '{}', '', '{}', '', '', '{}', 1, 1)")};
+        REQUIRE(ins.ok());
+    }
+    // Constructing a second store on the same database runs the migrations again.
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    PolicyStore again{pool};
+    REQUIRE(again.is_open());
+    auto frag = again.get_fragment("legacy-frag");
+    REQUIRE(frag.has_value());
+    REQUIRE(frag->has_value());
+    CHECK((*frag)->instruction_pairs.empty()); // never backfilled
+}
+
+TEST_CASE("PolicyStore snapshot (red, D8): create_fragment refuses a snapshot that leaves a "
+          "named instruction uncovered",
+          "[policy_store][pg][snapshot][d8]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, policy_store_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    PolicyStore store{pool};
+
+    // snap.fix is named by the YAML but absent from the snapshot.
+    const std::string missing_fix =
+        R"({"snap.check":{"plugin":"p","action":"a"},"snap.verify":{"plugin":"p","action":"c"}})";
+    auto r = store.create_fragment(kSnapshotFragment, missing_fix);
+    REQUIRE_FALSE(r.has_value());
+    CHECK_THAT(r.error(), ContainsSubstring("snap.fix"));
+}
+
+TEST_CASE("PolicyStore snapshot (red, D8): create_fragment refuses an empty snapshot for a "
+          "fragment that names instructions",
+          "[policy_store][pg][snapshot][d8]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, policy_store_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    PolicyStore store{pool};
+    CHECK_FALSE(store.create_fragment(kSnapshotFragment, "").has_value());
+    CHECK_FALSE(store.create_fragment(kSnapshotFragment, "not json").has_value());
+    CHECK_FALSE(store.create_fragment(kSnapshotFragment, "[]").has_value());
+}
+
+TEST_CASE("PolicyStore snapshot (red, D8): an entry must be two fields, never a joined string",
+          "[policy_store][pg][snapshot][d8]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, policy_store_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    PolicyStore store{pool};
+
+    // "p.a" cannot say whether the plugin is "p" or "p.a": both parts may contain '.'.
+    const std::string joined =
+        R"({"snap.check":"p.a","snap.fix":"p.b","snap.verify":"p.c"})";
+    CHECK_FALSE(store.create_fragment(kSnapshotFragment, joined).has_value());
+
+    // An object missing one of its two fields is no better.
+    const std::string no_action =
+        R"({"snap.check":{"plugin":"p"},"snap.fix":{"plugin":"p","action":"b"},)"
+        R"("snap.verify":{"plugin":"p","action":"c"}})";
+    CHECK_FALSE(store.create_fragment(kSnapshotFragment, no_action).has_value());
+}

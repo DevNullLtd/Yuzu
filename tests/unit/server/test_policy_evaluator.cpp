@@ -46,6 +46,7 @@
 #include <libpq-fe.h>
 #include <nlohmann/json.hpp>
 
+#include <array>
 #include <cstdio>
 #include <ctime>
 #include <map>
@@ -2974,4 +2975,286 @@ TEST_CASE("policy dispatch approval: a post-fix check whose definition needs app
     CHECK(j["reason"] == "approval_required");
     CHECK(metrics.counter("yuzu_server_policy_eval_errors_total", {{"phase", "verify"}}).value() == 0);
     CHECK(denied(metrics, "approval_required") == 1);
+}
+
+// ---------------------------------------------------------------------------
+// WP06 F4 on G01: the authorised-pair snapshot at the dispatch seam
+// (decisions D2, D3, D4, D6, D8; Justin's rulings F1 and F3).
+//
+// All RED today: they run against the evaluator's existing API and fail on behaviour (a pair is
+// dispatched, a status row is missing, a counter does not exist yet). Reasons are compared as
+// tokens (`to_string`), so the file compiles before the two new enumerators exist.
+//   - mismatch / missing-snapshot are REFUSALS: `blocked`, reason in the row, G01's gate first;
+//   - the blocked row keeps the CURRENT pair (F3: the approved pair goes in the audit row);
+//   - a deleted instruction is an ERROR (`instruction_missing`), never `dispatch_failed`.
+// ---------------------------------------------------------------------------
+namespace {
+
+constexpr const char* kPairMismatchTotal = "yuzu_server_policy_instruction_pair_mismatch_total";
+constexpr const char* kSnapshotMissingTotal = "yuzu_server_policy_snapshot_missing_total";
+constexpr const char* kInstructionMissingTotal = "yuzu_server_policy_instruction_missing_total";
+
+// {"<id>":{"plugin":"p","action":"a"}} from (id, plugin, action) rows (D8: two fields).
+std::string snapshot_of(const std::vector<std::array<std::string, 3>>& rows) {
+    nlohmann::json j = nlohmann::json::object();
+    for (const auto& r : rows)
+        j[r[0]] = nlohmann::json{{"plugin", r[1]}, {"action", r[2]}};
+    return j.dump();
+}
+
+std::string fragment_yaml(const std::string& check_instruction, const std::string& fix_instruction,
+                          const std::string& verify_instruction) {
+    std::string frag = "apiVersion: yuzu.io/v1alpha1\nkind: PolicyFragment\n"
+                       "spec:\n  check:\n    instruction: " +
+                       check_instruction + "\n    compliance: \"result.hostname != ''\"\n";
+    if (!fix_instruction.empty())
+        frag += "  fix:\n    instruction: " + fix_instruction + "\n";
+    if (!verify_instruction.empty())
+        frag += "  postCheck:\n    instruction: " + verify_instruction +
+                "\n    compliance: \"result.hostname != ''\"\n";
+    return frag;
+}
+
+std::string policy_over(Harness& h, const std::string& fragment_id) {
+    const std::string pol = std::string("apiVersion: yuzu.io/v1alpha1\nkind: Policy\n") +
+                            "spec:\n  fragment: " + fragment_id + "\n  managementGroups:\n    - " +
+                            h.group_id + "\n";
+    auto pid = h.ps.create_policy(pol);
+    REQUIRE(pid.has_value());
+    return *pid;
+}
+
+// Fragment + policy with an EXPLICIT snapshot (the shared test helper always authorises what the
+// definition says today, which is the opposite of what these tests need).
+std::string author_snapshot(Harness& h, const std::string& check_instruction,
+                            const std::string& snapshot, const std::string& fix_instruction = {},
+                            const std::string& verify_instruction = {}) {
+    auto fid = h.ps.create_fragment(
+        fragment_yaml(check_instruction, fix_instruction, verify_instruction), snapshot);
+    REQUIRE(fid.has_value());
+    return policy_over(h, *fid);
+}
+
+// A fragment stored the way a pre-v6 database holds one: written straight into the table, so it
+// has NO snapshot ('') whatever create_fragment will accept later.
+std::string author_legacy_no_snapshot(Harness& h, const std::string& dsn,
+                                      const std::string& check_instruction) {
+    const std::string id = "legacy-frag-" + check_instruction;
+    PgConn conn{PQconnectdb(dsn.c_str())};
+    REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+    const std::string sql =
+        "INSERT INTO policy_store.policy_fragments (id, name, description, yaml_source, "
+        "check_instruction, check_compliance, check_parameters, fix_instruction, fix_parameters, "
+        "post_check_instruction, post_check_compliance, post_check_parameters, created_at, "
+        "updated_at) VALUES ('" +
+        id + "', '" + id + "', '', 'kind: PolicyFragment', '" + check_instruction +
+        "', 'result.hostname != ''''', '{}', '', '{}', '', '', '{}', 1, 1)";
+    PgResult ins{PQexec(conn.get(), sql.c_str())};
+    REQUIRE(ins.ok());
+    return policy_over(h, id);
+}
+
+double phase_count(yuzu::MetricsRegistry& m, const char* name, const char* phase) {
+    return m.counter(name, {{"phase", phase}}).value();
+}
+
+} // namespace
+
+TEST_CASE("policy snapshot (red, D2): a definition edited to another pair after authoring is "
+          "refused at check, blocked with instruction_pair_mismatch, nothing sent",
+          "[pg][policy][evaluator][snapshot][d2]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    Harness h(pool);
+    h.capability_registry = &full_registry();
+    yuzu::MetricsRegistry metrics;
+    can_non_compliant(h, "echo");
+    const auto check = define_real_pair(h, "echo", "status"); // allowed today
+    // The author was authorised for echo.other_read; the id now resolves to echo.status.
+    const auto pid = author_snapshot(h, check, snapshot_of({{check, "echo", "other_read"}}));
+
+    auto deps = h.deps();
+    deps.metrics = &metrics;
+    PolicyEvaluator ev(deps);
+    auto kicked = ev.evaluate_now(pid);
+    h.fake_now += 20;
+    ev.tick(true);
+
+    CHECK(h.dispatch_calls == 0);
+    REQUIRE(kicked.has_value());
+    REQUIRE(kicked->denial.has_value());
+    CHECK(to_string(kicked->denial->reason) == "instruction_pair_mismatch");
+    // F3: the blocked row keeps the CURRENT pair; the approved pair is audit-only.
+    check_blocked(h, pid, "check", "instruction_pair_mismatch", "echo", "status");
+    CHECK(phase_count(metrics, kPairMismatchTotal, "check") == 1);
+    CHECK(phase_count(metrics, kSnapshotMissingTotal, "check") == 0);
+}
+
+TEST_CASE("policy snapshot (red, D2/D6): the same mismatch at remediate is blocked in phase fix, "
+          "refused as a value, claim released",
+          "[pg][policy][evaluator][snapshot][d2][d6]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    Harness h(pool);
+    h.capability_registry = &full_registry();
+    can_non_compliant(h, "echo");
+    h.canned["agentA|tags"] = {1, "ok"};
+    const auto check = define_real_pair(h, "echo", "status");
+    const auto fix = define_real_pair(h, "tags", "set"); // allowed today
+    const auto pid = author_snapshot(
+        h, check, snapshot_of({{check, "echo", "status"}, {fix, "tags", "other_set"}}), fix);
+
+    PolicyEvaluator ev(h.deps());
+    REQUIRE_FALSE(exec_id_of(ev.evaluate_now(pid)).empty());
+    h.fake_now += 20;
+    ev.tick(true);
+    REQUIRE(h.status_of(pid, "agentA") == "non_compliant");
+
+    auto rr = ev.remediate(pid, {"agentA"});
+    CHECK_FALSE(rr.ok);
+    REQUIRE(rr.denial.has_value());
+    CHECK(to_string(rr.denial->reason) == "instruction_pair_mismatch");
+    CHECK_FALSE(pair_was_dispatched(h, "tags.set"));
+    REQUIRE(h.status_of(pid, "agentA") == "blocked");
+    const auto j = row_json(h, pid, "agentA");
+    CHECK(j["phase"] == "fix");
+    CHECK(j["reason"] == "instruction_pair_mismatch");
+    CHECK(j["plugin"] == "tags");
+    CHECK(j["action"] == "set");
+}
+
+TEST_CASE("policy snapshot (red, D2): G01's reason wins, but the mismatch is still counted",
+          "[pg][policy][evaluator][snapshot][d2]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    Harness h(pool);
+    h.capability_registry = &full_registry();
+    yuzu::MetricsRegistry metrics;
+    // The definition was repointed at a destructive pair: G01 refuses it as destructive, and
+    // the repoint still has to reach the mismatch signal (it is the most dangerous kind).
+    const auto check = define_real_pair(h, "echo", "purge_source");
+    const auto pid = author_snapshot(h, check, snapshot_of({{check, "echo", "status"}}));
+
+    auto deps = h.deps();
+    deps.metrics = &metrics;
+    PolicyEvaluator ev(deps);
+    ev.evaluate_now(pid);
+
+    CHECK(h.dispatch_calls == 0);
+    check_blocked(h, pid, "check", "destructive", "echo", "purge_source");
+    CHECK(phase_count(metrics, kPairMismatchTotal, "check") == 1);
+}
+
+TEST_CASE("policy snapshot (red, D8): ('a.b','c') and ('a','b.c') are different pairs",
+          "[pg][policy][evaluator][snapshot][d8]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    Harness h(pool);
+    h.capability_registry = &full_registry();
+    yuzu::MetricsRegistry metrics;
+    // plugin "a", action "b.c" now; the author was authorised for plugin "a.b", action "c".
+    // A joined "a.b.c" compares equal for both, so a joined snapshot would count NO mismatch.
+    const auto check = define_real_pair(h, "a", "b.c");
+    const auto pid = author_snapshot(h, check, snapshot_of({{check, "a.b", "c"}}));
+
+    auto deps = h.deps();
+    deps.metrics = &metrics;
+    PolicyEvaluator ev(deps);
+    ev.evaluate_now(pid);
+
+    CHECK(h.dispatch_calls == 0);
+    CHECK(phase_count(metrics, kPairMismatchTotal, "check") == 1);
+}
+
+TEST_CASE("policy snapshot (red, D4): a fragment with no snapshot is blocked with "
+          "snapshot_missing, counted apart from a mismatch",
+          "[pg][policy][evaluator][snapshot][d4]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    Harness h(pool);
+    h.capability_registry = &full_registry();
+    yuzu::MetricsRegistry metrics;
+    can_non_compliant(h, "echo");
+    const auto check = define_real_pair(h, "echo", "status"); // an allowed pair
+    const auto pid = author_legacy_no_snapshot(h, db.dsn(), check);
+
+    auto deps = h.deps();
+    deps.metrics = &metrics;
+    PolicyEvaluator ev(deps);
+    auto kicked = ev.evaluate_now(pid);
+    h.fake_now += 20;
+    ev.tick(true);
+
+    CHECK(h.dispatch_calls == 0);
+    REQUIRE(kicked.has_value());
+    REQUIRE(kicked->denial.has_value());
+    CHECK(to_string(kicked->denial->reason) == "snapshot_missing");
+    check_blocked(h, pid, "check", "snapshot_missing", "echo", "status");
+    // Its own signal: the mismatch alert must not fire on every upgraded install.
+    CHECK(phase_count(metrics, kSnapshotMissingTotal, "check") == 1);
+    CHECK(phase_count(metrics, kPairMismatchTotal, "check") == 0);
+}
+
+TEST_CASE("policy snapshot (red, D3): a deleted check instruction is an error, "
+          "instruction_missing, not a silent no-op",
+          "[pg][policy][evaluator][snapshot][d3]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    Harness h(pool);
+    h.capability_registry = &full_registry();
+    yuzu::MetricsRegistry metrics;
+    const auto check = define_real_pair(h, "echo", "status");
+    const auto pid = author_snapshot(h, check, snapshot_of({{check, "echo", "status"}}));
+    REQUIRE(h.is.delete_definition(check).has_value());
+
+    auto deps = h.deps();
+    deps.metrics = &metrics;
+    PolicyEvaluator ev(deps);
+    ev.evaluate_now(pid);
+
+    CHECK(h.dispatch_calls == 0);
+    // Today nothing is written and the previous verdict would stand as current.
+    for (const char* agent : {"agentA", "agentB"}) {
+        INFO("agent " << agent);
+        REQUIRE(h.status_of(pid, agent) == "error");
+        const auto j = row_json(h, pid, agent);
+        CHECK(j["phase"] == "check");
+        CHECK(j["result"] == "instruction_missing");
+    }
+    CHECK(phase_count(metrics, kInstructionMissingTotal, "check") == 1);
+}
+
+TEST_CASE("policy snapshot (red, D3): a deleted post-fix check instruction is recorded as "
+          "instruction_missing in phase verify, not collapsed into dispatch_failed",
+          "[pg][policy][evaluator][snapshot][d3]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    Harness h(pool);
+    h.capability_registry = &full_registry();
+    can_non_compliant(h, "echo");
+    h.canned["agentA|tags"] = {1, "ok"};
+    const auto check = define_real_pair(h, "echo", "status");
+    const auto fix = define_real_pair(h, "tags", "set");
+    const auto verify = define_real_pair(h, "echo", "status", "pair.echo.status.verify");
+    const auto pid = author_snapshot(
+        h, check,
+        snapshot_of({{check, "echo", "status"}, {fix, "tags", "set"}, {verify, "echo", "status"}}),
+        fix, verify);
+
+    PolicyEvaluator ev(h.deps());
+    REQUIRE_FALSE(exec_id_of(ev.evaluate_now(pid)).empty());
+    h.fake_now += 20;
+    ev.tick(true);
+    REQUIRE(h.status_of(pid, "agentA") == "non_compliant");
+    auto rr = ev.remediate(pid, {"agentA"});
+    REQUIRE(rr.ok);
+
+    REQUIRE(h.is.delete_definition(verify).has_value());
+    h.fake_now += 20;
+    ev.tick(false); // the fix matures; the verify dispatch finds no definition
+
+    REQUIRE(h.status_of(pid, "agentA") == "error");
+    const auto j = row_json(h, pid, "agentA");
+    CHECK(j["phase"] == "verify");
+    CHECK(j["result"] == "instruction_missing");
 }

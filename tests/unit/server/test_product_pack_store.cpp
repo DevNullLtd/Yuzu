@@ -1702,3 +1702,60 @@ TEST_CASE("pack_advisory_note folds a hostile pack id and never throws", "[produ
     };
     CHECK(yuzu::server::pack_advisory_note(throwing, "d").empty());
 }
+
+// ── WP06 F4 on G01 (D5): documents install definitions first ─────────────────
+//
+// A fragment is now authorised against the instructions it names when it is stored, so a pack
+// whose bundle lists the fragment before the definition it names would be refused for ordering
+// alone. Install therefore orders documents by kind (definitions, fragments, policies, workflows),
+// stably within a kind. RED today: install walks the bundle in document order.
+
+TEST_CASE("ProductPackStore::install (red, D5): documents install by kind, definitions first, "
+          "stable within a kind",
+          "[product_pack_store][pg][d5]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, product_pack_store_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    ProductPackStore store{pool};
+    REQUIRE(store.is_open());
+    store.set_require_signed_packs(false);
+
+    // Deliberately the worst order: policy, fragment, then the definitions.
+    constexpr const char* kOutOfOrderBundle = R"(apiVersion: yuzu.io/v1alpha1
+kind: ProductPack
+name: test-install-order
+version: 1.0.0
+description: Bundle listed policy, fragment, definitions
+---
+apiVersion: yuzu.io/v1alpha1
+kind: Policy
+name: pol-1
+---
+apiVersion: yuzu.io/v1alpha1
+kind: PolicyFragment
+name: frag-1
+---
+apiVersion: yuzu.io/v1alpha1
+kind: InstructionDefinition
+name: def-1
+---
+apiVersion: yuzu.io/v1alpha1
+kind: InstructionDefinition
+name: def-2
+)";
+
+    std::vector<std::string> order;
+    auto install_fn =
+        [&order](const std::string& kind,
+                 const std::string& yaml_source) -> std::expected<std::string, std::string> {
+        const auto name = ProductPackStore::extract_yaml_value(yaml_source, "name");
+        order.push_back(kind + ":" + name);
+        return name; // a distinct item id per document
+    };
+
+    auto result = store.install(kOutOfOrderBundle, install_fn);
+    REQUIRE(result.has_value());
+    const std::vector<std::string> expected{"InstructionDefinition:def-1",
+                                            "InstructionDefinition:def-2",
+                                            "PolicyFragment:frag-1", "Policy:pol-1"};
+    CHECK(order == expected);
+}
