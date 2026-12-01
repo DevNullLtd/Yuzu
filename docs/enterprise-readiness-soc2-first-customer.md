@@ -1254,17 +1254,20 @@ export and campaign list group grants (`docs/user-manual/management-groups.md`, 
 assignments in the access review"), so a grant on a group named `Service: *` is reviewable. The
 remedy, `DELETE /api/v1/management-groups/{id}` (and the Settings page group delete, which writes the
 same rows), is audit-first (an `attempted` `management_group.delete` row naming the group, its direct
-member count, its descendant-group count and the role grants held on it, each as read just before the
+member count and its descendant-group count, each as read just before the
 delete, is stored before the delete; if it cannot be stored the call answers `503` and deletes
 nothing). This describes what a dev or UAT stack built earlier may contain; it is not an upgrade
-procedure. Remaining gaps in the revocation evidence: the role assignments the cascade removes get no
-per-assignment unassign rows (the `roles` count records how many, not which, and the role count is read
-through an accessor that cannot report its own failure), and the group update (`PUT
-/api/v1/management-groups/{id}` and the MCP tool `update_management_group`) is audited after the change,
-not audit-first, so it proceeds during an audit outage (pre-existing, outside this change). Dave Rae
-accepted the stale-snapshot reach on 2026-11-16; that ruling covers the reach only, and the two
-remaining evidence gaps above were recorded by the author afterwards and have not been separately
-accepted by anyone. Dave Rae is the project owner and the author of this change, so this is NOT an
+procedure. The REST group update (`PUT /api/v1/management-groups/{id}`) is audit-first too (an
+`attempted` `management_group.update` row is stored before anything changes, so a re-parent is never
+unrecorded). The role grants the cascade removes (on the group and on every group below it) are read,
+checked, before the `attempted` row (a read that cannot be completed refuses the delete) and recorded one `management_group.unassign_role` row per grant after the
+delete, at most 500 and then a `roles_truncated=<n>` row; the read is a pass over every role grant on
+record, and a grant added between the read and the delete is removed without a row. Remaining gap in the
+revocation evidence: the MCP tool `update_management_group` is audited after the change, not
+audit-first, so it proceeds during an audit outage (pre-existing, outside this change). Dave Rae
+accepted the stale-snapshot reach on 2026-11-16; that ruling covers the reach only, and the remaining
+evidence gap above was recorded by the author afterwards and has not been separately accepted by
+anyone. Dave Rae is the project owner and the author of this change, so this is NOT an
 independent acceptance. Record of the acceptance: a retrievable record (for example a comment on the
 pull request) must be pointed at here when the change is pushed;
 none is linked yet. No review date and no follow-up issue number is set.
