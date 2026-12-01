@@ -203,7 +203,7 @@ exists, copy it into this table and change its row.
 
 | Where | What | For how long |
 |---|---|---|
-| The device: the agent's local store (`kv_store.db`, in the agent's data directory) | For an answer-later survey: the survey as sent (title and questions), each person's account name and Windows account id, their outcome, their answers, and a delivery trail. | 30 days after the window ends, then deleted. |
+| The device: the agent's local store (`kv_store.db`, in the agent's data directory) | For an answer-later survey: the survey as sent (title and questions), each person's account name and Windows account id, their outcome, their answers, and a delivery trail. | 30 days after the window ends, then deleted. A copy of the store that the agent moves aside is not covered (below). |
 | The server: the response store | The rows an ask-now call or `survey_result` returned: answers and account names. | The response retention, 90 days by default (`--response-retention-days`). |
 
 - **Not kept anywhere else.** The answer of an ask-now call is not kept on the device. The agent's
@@ -235,13 +235,28 @@ permissions decide who can open it:
   account).
 - Anyone who can open the file that way can read the stored surveys without `Forensics:Read`, and
   Yuzu's read audit does not record it.
+- **That includes someone allowed to run scripts on the device.** A script that Yuzu runs there uses
+  the agent's own account (on Windows, normally the system account). The agent needs to open the
+  file, so file permissions cannot stop other code running as that account. Running a script takes
+  the right to execute commands (`Execution` Execute) and either an administrator or an approval; it
+  does not take `Forensics:Read`. Yuzu records that the command was sent, but writes no survey-read
+  audit entry. What the script prints comes back as an ordinary script result, which can also be
+  read without `Forensics:Read` and without that entry. Running a staged program
+  (`content_dist.execute_staged`) works the same way. This limit is accepted. It comes from reading
+  the code and has not been tried on a real machine.
 - The protection is **best effort**. If the agent cannot set the permissions, or cannot check who
   owns a file, it logs a warning and uses the file as it is. On a drive that does not record file
   permissions (FAT32 or exFAT), do not rely on the protection.
-- If the agent does not accept a store it finds, it can move it aside under a name starting
-  `kv_store.db.planted-` and start an empty one. The main file moved aside keeps its earlier
-  permissions, so whoever could read it before still can. The agent never reads it again, so the
-  30-day deletion does not reach any surveys in it.
+- **A copy moved aside keeps its survey answers.** This behaviour arrives with the agent change
+  that adds these protections. If the agent does not accept a store it finds, it can move it aside
+  under a name starting `kv_store.db.planted-` and start an empty one. The main file moved aside
+  keeps its earlier permissions, so whoever could read it before still can. Any survey answers go
+  with that copy. The agent never reads it again, and the 30-day deletion covers only the live
+  store. As read from the code, a copy is not removed because of its age. Older copies are removed
+  only when a store is moved aside: of the new copy and those named no later than it, the three
+  newest by name are kept. Copies with later names are neither counted nor removed, and a file that
+  cannot be deleted stays for a later try, so there can be more than three. Delete copies that are
+  no longer needed. This limit is accepted.
 
 The exact rules and their other limits are in the engineering guide, [section 9](user-session-bridge.md#9-storage-capacity-and-retention),
 and the [agent privilege model](agent-privilege-model.md#filesystem-hierarchy).
@@ -266,10 +281,11 @@ Who may do what through Yuzu:
 - **Answers and account names are personal data.** An answer is free text a person typed, and every
   stored block names the account that gave it. On the server, stored results are served only to
   `Forensics:Read` holders, and every read that returns rows is audited. Neither rule covers the copy
-  of an answer-later survey on the device: file permissions protect that one, on a best-effort basis
-  (section 7).
+  of an answer-later survey on the device: file permissions protect that one, on a best-effort basis,
+  and they do not stop someone allowed to run scripts there (section 7).
 - **The form does not say who reads the answer or for how long.** It shows only the sender's words.
-  The answer is stored against the person's account: on the device for 30 days after the window, and
+  The answer is stored against the person's account: on the device for 30 days after the window
+  (possibly longer in a copy of the store moved aside, section 7), and
   on the server for the response retention (90 days by default). A deployer should tell people so.
   For an EU workforce, treat a survey or an input prompt as a works-council co-determination
   trigger. A fixed notice on the form itself is a product change, not built.

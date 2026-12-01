@@ -492,6 +492,32 @@ other OS has a bridge backend):
   newest three are kept (later-named ones are neither counted nor removed); delete them when they are
   no longer needed. The new store starts empty, without the surveys the old one held.
 
+**A moved-aside copy keeps its survey answers (accepted limit).** Moving a store aside arrives with
+the agent change that adds this protection. Survey answers in the store go with the copy; the 30-day
+purge covers only the live store. As read from the code, copies do not expire by age: they are pruned
+only when a store is moved aside, by the keep rule in the last bullet above, and a file whose removal
+fails stays and is tried again at the next move. So more than three can remain.
+
+**Running a script on the device reaches the store (accepted limit).** `script_exec.exec` and
+`script_exec.powershell` (`script_exec.bash` is refused on Windows) start their program as a child of
+the agent without changing user, so it runs as the agent's account, normally LocalSystem on Windows.
+That account must be able to open the store, so file permissions cannot stop code running as it. Someone
+allowed to run these actions can therefore read the store without `Forensics:Read`, and the read
+writes no `response.forensics.read` row. `content_dist.execute_staged` runs a staged program the same
+way.
+
+- **What it takes:** `Execution` Execute and the `AdminOrApproval` gate (an administrator, or an
+  approval). These actions are classed Destructive; the `script_exec` ones are risk tier Critical,
+  `execute_staged` is High.
+- **What is recorded:** the sending of the command, in the audit trail as for any command
+  (`command.dispatch` on the command routes, naming the caller, plugin and action). That row does not
+  say what the program read.
+- **What the program prints** is stored as a `script_exec` or `content_dist` result, outside the
+  Forensics tier. Reading it needs no `Forensics:Read` and writes no `response.forensics.read` row,
+  so survey answers printed this way reach whoever can read that result (`Response:Read`).
+
+This comes from reading the code; it has **not been tried on a real machine**.
+
 The full rules are in the [agent privilege model](agent-privilege-model.md#filesystem-hierarchy) and
 in the `kv_store.db` entry of the [upgrade guide](user-manual/upgrading.md).
 
@@ -528,7 +554,7 @@ in the `kv_store.db` entry of the [upgrade guide](user-manual/upgrading.md).
 | Can a fake server impersonate the user through the pipe? | No: the helper opens at anonymous impersonation level. |
 | Can a process **of that same user, in that same session** connect first? | **Yes. Accepted.** |
 | Who can start the task? | SYSTEM, Administrators and the agent's service SID. The helper's file is the one the installer put in the install directory; replacing it needs the right to write there. |
-| Who can read the survey records stored on the device? | SYSTEM, Administrators and the agent's account, by the file's DACL, which is best effort (section 9). `Forensics:Read` has no part in it. That a second standard user cannot has **not yet been run** on a real host (section 15). |
+| Who can read the survey records stored on the device? | SYSTEM, Administrators and the agent's account, by the file's DACL, which is best effort (section 9). That includes someone allowed to run scripts on the device, because they run as the agent's account. `Forensics:Read` has no part in it. That a second standard user cannot has **not yet been run** on a real host (section 15). |
 
 **The accepted same-user impostor risk.** The checks prove which **user** and which **session** are on
 the other end, not which **program**. Any process running as that user in that session (a script, a
