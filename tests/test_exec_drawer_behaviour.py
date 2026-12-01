@@ -9,17 +9,22 @@ htmx, then asserts what an operator would see: one final re-read after the run c
 none while the browser is reconnecting, and none once the drawer is closed. The re-read is
 issued from the run's row so that htmx orders it after the row's first-load request.
 
+The row's own keydown handler (the attribute in server/core/src/workflow_routes.cpp) is run the
+same way: Enter and Space open the drawer once, a held key (`repeat`) does not toggle it again.
+
 Skips cleanly (exit 77) when `node` is not on PATH, unless YUZU_REQUIRE_NODE=1 is set, in
 which case a missing node fails (exit 1); docs-lint.yml sets it. Stdlib only.
 """
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 
 SRC = pathlib.Path(__file__).resolve().parents[1] / "server/core/src/instruction_ui.cpp"
+ROUTES = pathlib.Path(__file__).resolve().parents[1] / "server/core/src/workflow_routes.cpp"
 FIRST = "function execCssEsc("
 AFTER = "/* Tear down all sources on browser navigation away"
 
@@ -93,6 +98,41 @@ if (fails.length) { console.log(fails.join('\n')); process.exit(1); }
 console.log('executions drawer behaviour ok');
 """
 
+# The handler body, run as the browser would (`this` = the row, `event` = the key event).
+KEY_DRIVER = r"""
+const body = require('fs').readFileSync(0, 'utf8');
+const handler = new Function('event', body);
+const fails = [];
+function press(key, repeat) {
+  const row = { clicks: 0, click() { this.clicks++; } };
+  const ev = { key, repeat, prevented: 0, preventDefault() { this.prevented++; } };
+  handler.call(row, ev);
+  return { clicks: row.clicks, prevented: ev.prevented };
+}
+const check = (what, got, clicks, prevented) => {
+  if (got.clicks !== clicks || got.prevented !== prevented)
+    fails.push(what + ': expected ' + clicks + ' click(s) and ' + prevented + ' preventDefault, got '
+               + got.clicks + ' and ' + got.prevented);
+};
+check('Enter', press('Enter', false), 1, 1);
+check('Space', press(' ', false), 1, 1);
+check('held Enter', press('Enter', true), 0, 1);
+check('held Space', press(' ', true), 0, 1); // still stops the page scrolling
+check('Tab', press('Tab', false), 0, 0);
+if (fails.length) { console.log(fails.join('\n')); process.exit(1); }
+console.log('executions row key handler ok');
+"""
+
+
+def row_key_handler() -> str:
+    """The JavaScript in the row's `onkeydown="..."` attribute, from the C++ string literals."""
+    text = ROUTES.read_text(encoding="utf-8")
+    a = text.index('onkeydown=\\"')
+    z = text.index('\\" "', a)
+    region = text[a + len('onkeydown=\\"'):z]
+    # Adjacent C++ literals ("..." newline "...") are one string.
+    return re.sub(r'"\s*\n\s*"', "", region)
+
 
 def main() -> int:
     node = shutil.which("node")
@@ -118,6 +158,14 @@ def main() -> int:
             f.write(DRIVER)
         r = subprocess.run([node, str(driver)], input=js, capture_output=True, encoding="utf-8",
                            timeout=30)
+        sys.stdout.write(r.stdout + r.stderr)
+        if r.returncode:
+            return r.returncode
+        keys = pathlib.Path(tmp) / "keys.js"
+        with open(keys, "w", encoding="utf-8", newline="\n") as f:
+            f.write(KEY_DRIVER)
+        r = subprocess.run([node, str(keys)], input=row_key_handler(), capture_output=True,
+                           encoding="utf-8", timeout=30)
     sys.stdout.write(r.stdout + r.stderr)
     return r.returncode
 

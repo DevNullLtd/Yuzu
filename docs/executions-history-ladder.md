@@ -611,8 +611,9 @@ rather than re-implementing the envelope.
 ring-buffer loss and per-connection backpressure to the client rather
 than letting them go silent.
 
-- **Replay-gap signal.** If the bus's ring buffer has already evicted
-  events with id ≤ `since_id`, the handler emits a synthetic
+- **Replay-gap signal.** If the request carries a cursor above 0 and the
+  bus's ring buffer has already evicted events NEWER than that cursor
+  (its oldest buffered id is above `since_id + 1`), the handler emits a synthetic
   `replay-gap` envelope as the first frame
   (`{execution_id, type:"replay-gap", missing_from, missing_to}`) so the
   worker knows state may be inconsistent rather than silently observing
@@ -675,7 +676,14 @@ than letting them go silent.
   Nothing else is re-sent (progress and `running` updates): this publish is
   late and a subscriber applies what arrives last. The device result is checked
   just before the publish, so the run can finish in between and the result then
-  arrives after the completion. The memory is per process and bounded (1024 ids, oldest forgotten
+  arrives after the completion. Each poll pass runs this late send FIRST (not on the
+  pass that only sets the cursor), on a pool connection of its own: it reads everything on
+  that connection, releases it, and only then publishes, so no connection is held while
+  subscribers are called, and the pass takes its own connection for the window read
+  afterwards. If the late send cannot get a connection or its read fails, it publishes
+  nothing and the ids stay remembered for the next pass; it does not hold back the window
+  read, which is still delivered, and the pass then returns the failure (counted in
+  `yuzu_exec_outbox_store_degrade_total`). The memory is per process and bounded (1024 ids, oldest forgotten
   with an error log), so a restart forgets it, and rows past the 24 h retention
   are forgotten without a message.
 - **Failover and restore (#3844).** If the database's xmin is below the cursor (a

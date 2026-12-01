@@ -4402,7 +4402,7 @@ std::expected<int, std::string> ExecutionTracker::publish_unconfirmed_commits() 
         auto lease = pool_.try_acquire_for(kReadTimeout);
         if (!lease)
             return std::unexpected(
-                std::string("event_outbox unconfirmed commits: pool acquire timeout — ") +
+                std::string("event_outbox unconfirmed commits: no database connection — ") +
                 pool_.last_error());
         PGconn* conn = lease.get();
 
@@ -4542,9 +4542,10 @@ std::expected<int, std::string> ExecutionTracker::poll_event_outbox_once() {
     if (std::string_view(col(res.get(), 0, 7)) == "t") {
         // See FAILOVER / RESTORE above: the window is empty and the horizon moves to xmin below.
         spdlog::warn("ExecutionTracker::poll_event_outbox_once: the database's transaction "
-                     "horizon went backwards (xmin {} below cursor {}); moving the cursor down "
-                     "without reading earlier rows again. Live subscribers may miss events, so "
-                     "read a run to confirm its state",
+                     "horizon went backwards (xmin {} below cursor {}); moving the cursor down. "
+                     "This pass reads no earlier rows, but later passes can deliver rows stored "
+                     "before the change. Live subscribers may see events again or late, or miss "
+                     "events, so read a run to confirm its state",
                      cur_xmin, poll_horizon_);
         if (metrics_)
             metrics_->counter("yuzu_exec_outbox_poll_horizon_rewind_total").increment();
@@ -4901,8 +4902,11 @@ bool ExecutionTracker::overlay_server_outcomes(
     pg::PgResult res = pg::exec_params(lease.get(), sql.c_str(), binds);
     if (res.status() != PGRES_TUPLES_OK) {
         note_read_degrade(metrics_, kMethodOverlayServerOutcomes, kReasonQueryError);
-        spdlog::warn("ExecutionTracker::overlay_server_outcomes: query failed: {}",
-                     PQresultErrorMessage(res.get()));
+        // The drawer repeats this read, so the line is throttled; the counter above is not.
+        static RefusalLogThrottle throttle;
+        if (throttle.should_warn("overlay_server_outcomes_query_failed"))
+            spdlog::warn("ExecutionTracker::overlay_server_outcomes: query failed: {}",
+                         PQresultErrorMessage(res.get()));
         return false;
     }
     std::unordered_map<std::string, std::unordered_map<std::string, std::string>> outcomes;
