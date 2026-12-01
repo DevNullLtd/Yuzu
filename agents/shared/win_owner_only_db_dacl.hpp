@@ -67,7 +67,7 @@
  * the volume's flags lack FILE_PERSISTENT_ACLS, an owner read answers success with S-1-1-0 (also
  * for a file created a moment before), and applying the DACL answers success. Not measured: what
  * such a volume keeps of that DACL. Read from the code (an agent run on both logged the note
- * below for each existing file, opened its store and moved nothing): where
+ * below for each existing kv_store.db file, opened that store and moved nothing): where
  * the flag is absent the probe reads no owner (win_echo_db_owner_probe.hpp), so every existing
  * file gets the "could not read the owner" note (error 50), no owner test applies, the link test
  * still does, and the DACL is applied all the same; an existing main file is not established as
