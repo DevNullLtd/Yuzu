@@ -513,9 +513,21 @@ std::expected<void, std::string> ManagementGroupStore::update_group(const Manage
     const std::string self = sanitize_pg_text(group.id);
     const CommitFaultForTest fault = commit_fault_.load();
 
+    // Why the callback returned false; each is mapped to its answer below as a literal, so the
+    // closed-world scan of the store's std::unexpected messages (mgmt_group_error) sees them.
+    enum class Refusal {
+        kNone,
+        kLock,      // a lock statement failed or the set did not settle (store fault)
+        kChain,     // the ancestor read failed (store fault)
+        kNoParent,  // the new parent does not exist
+        kCycle,
+        kDepth,
+        kUpdate,    // the UPDATE itself refused: `update_answer` holds its answer
+    };
     bool entered = false;
-    std::string answer;  // the refusal or fault to return when the callback returns false
-    std::string failure; // the failing step, logged here
+    Refusal refusal = Refusal::kNone;
+    std::string update_answer; // run_update's answer when refusal == kUpdate
+    std::string failure;       // the failing step, logged here
     bool committed = false;
     try {
         committed = pool_.with_txn_for(kWriteTimeout, [&](PGconn* c) -> bool {
@@ -528,7 +540,7 @@ std::expected<void, std::string> ManagementGroupStore::update_group(const Manage
                                                     std::vector<std::string>{parent, self});
                 if (lock.status() != PGRES_TUPLES_OK) {
                     failure = std::string("lock: ") + PQerrorMessage(c);
-                    answer = "update failed: could not lock the groups";
+                    refusal = Refusal::kLock;
                     return false;
                 }
                 locked.clear();
@@ -539,53 +551,51 @@ std::expected<void, std::string> ManagementGroupStore::update_group(const Manage
             }
             if (!settled) {
                 failure = "lock: the set of groups to lock did not settle";
-                answer = "update failed: could not lock the groups";
+                refusal = Refusal::kLock;
                 return false;
             }
-            const auto held = [&locked](const std::string& gid) {
-                return std::find(locked.begin(), locked.end(), gid) != locked.end();
-            };
-            if (!held(parent)) {
-                answer = "parent group not found";
+            if (std::find(locked.begin(), locked.end(), parent) == locked.end()) {
+                refusal = Refusal::kNoParent;
                 return false;
             }
             pg::PgResult chain =
                 pg::exec_params(c, chain_sql.c_str(), std::vector<std::string>{parent});
             if (chain.status() != PGRES_TUPLES_OK) {
                 failure = std::string("ancestors: ") + PQerrorMessage(c);
-                answer = "failed to resolve ancestor chain (store degraded)";
+                refusal = Refusal::kChain;
                 return false;
             }
             std::size_t chain_size = 0;
             for (int i = 0; i < PQntuples(chain.get()); ++i) {
                 ++chain_size;
                 if (text_col(chain.get(), i, 0) == self) {
-                    answer = "re-parenting would create a cycle";
+                    refusal = Refusal::kCycle;
                     return false;
                 }
             }
             // +1 because `group` itself becomes a new level below the parent.
             if (chain_size + 1 >= 5) {
-                answer = "maximum hierarchy depth (5) exceeded";
+                refusal = Refusal::kDepth;
                 return false;
             }
             auto updated = run_update(c);
             if (!updated) {
-                answer = updated.error();
-                if (answer.starts_with("update failed: "))
-                    failure = "update: " + answer;
+                update_answer = updated.error();
+                if (update_answer.starts_with("update failed: "))
+                    failure = "update: " + update_answer;
+                refusal = Refusal::kUpdate;
                 return false;
             }
             return true;
         });
     } catch (const std::exception& e) {
         committed = false;
+        refusal = Refusal::kLock; // a fault: nothing was committed (the transaction rolled back)
         failure = std::string("an exception was thrown inside the update transaction: ") + e.what();
-        answer = "update failed: the update transaction did not complete";
     } catch (...) {
         committed = false;
+        refusal = Refusal::kLock;
         failure = "a non-standard exception was thrown inside the update transaction";
-        answer = "update failed: the update transaction did not complete";
     }
     if (committed)
         return {};
@@ -594,11 +604,24 @@ std::expected<void, std::string> ManagementGroupStore::update_group(const Manage
     if (!failure.empty())
         spdlog::warn("ManagementGroupStore::update_group: group {} not updated, rolled back: {}",
                      ::yuzu::log_id_token(group.id), ::yuzu::log_key_token(failure));
-    // The callback returned true but the COMMIT was not acknowledged: the update may or may not
-    // have landed, and the answer is the store fault, as before (a lost acknowledgement is not
-    // resolved here).
-    return std::unexpected(answer.empty() ? "update failed: the update transaction did not complete"
-                                          : answer);
+    switch (refusal) {
+    case Refusal::kNoParent:
+        return std::unexpected("parent group not found");
+    case Refusal::kCycle:
+        return std::unexpected("re-parenting would create a cycle");
+    case Refusal::kDepth:
+        return std::unexpected("maximum hierarchy depth (5) exceeded");
+    case Refusal::kChain:
+        return std::unexpected("failed to resolve ancestor chain (store degraded)");
+    case Refusal::kUpdate:
+        return std::unexpected(update_answer);
+    case Refusal::kLock:
+    case Refusal::kNone:
+        break;
+    }
+    // A lock failure, or the callback returned true and the COMMIT was not acknowledged (the
+    // update may or may not have landed; not resolved here): the store fault, as before.
+    return std::unexpected("update failed: the update transaction did not complete");
 }
 
 std::expected<void, std::string> ManagementGroupStore::delete_group(const std::string& id) {
