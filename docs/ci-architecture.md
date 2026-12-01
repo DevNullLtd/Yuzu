@@ -1317,7 +1317,8 @@ after Trivy:
   the reason grype runs, the image fails unless grype itself identified `erlang` (purl
   `pkg:generic/erlang@<version>`, not an OS package of that name) at exactly the OTP version the
   image's Dockerfile pins (`grype did not catalogue erlang`, or `erlang <version> (expected ...)`
-  for a version grype misread). Both images were checked to show `erlang 28.5.0.8` on 2026-11-20.
+  for a version grype misread, or any other catalogued copy of `erlang` at a different version).
+  On 2026-11-20 the only distinct `erlang` version catalogued in each image was `28.5.0.8`.
   The table is `GRYPE_REQUIRED_COMPONENTS` in the script; `tests/test_image_vuln_gate.py` fails when
   its versions differ from the OTP that `Dockerfile.gateway` and `Dockerfile.gateway.chisel` pin, so
   a builder bump updates the table in the same change (and runs the real gate, "grype" below).
@@ -1798,8 +1799,8 @@ shape, statement, expiry and approval rules; only the scope differs, because gry
 package rather than a path or a purl: `package_name` and `package_version` are both required
 (exactly as grype reports them, the NAME and INSTALLED columns of its table), `package_type` is
 optional, and none may hold whitespace or a glob character, so an entry never hides a
-vulnerability in every package or in every version of one. grype reads the package NAME as an
-anchored regular expression (checked with grype 0.121.3: `er+lang`, `erl[a]ng` and `erlang|zzz`
+vulnerability in every package or in every version of one. grype compares the package NAME by equality, and as an
+anchored regular expression when it holds regular-expression syntax (checked with grype 0.121.3: `er+lang`, `erl[a]ng` and `erlang|zzz`
 each suppressed package `erlang`), so a name may also hold no regular-expression character: no
 `+`, brackets, `|`, `\`, `^`, `$`, `*`, `?`, parentheses or braces (`.` is read literally). A
 package whose name needs one, such as `libstdc++`, cannot be accepted: its finding fails the gate
@@ -2013,9 +2014,12 @@ except the agent bundle:
   the pinned grype does not recognise; a newer grype or a supported OS release is a commit, so re-tag.
 - **grype did not catalogue erlang** (`grype did not catalogue erlang`, or `erlang <version>
   (expected ...)`): grype no longer recognises the gateway's bundled OTP runtime, or reads another
-  version than the table pins (a grype bump, a builder change that moved or stripped `beam.smp`, or
-  a builder bump without the table). Find which change did it; a fix is a commit, so re-tag. Do not drop the requirement
+  version than the table pins (a grype bump, a builder change that moved or stripped `beam.smp`,
+  a builder bump without the table, or a second copy of the runtime at another version in the image). Find which change did it; a fix is a commit, so re-tag. Do not drop the requirement
   to pass: without it the runtime ships unscanned.
+- **grype is not the pinned version** (`<grype> is not grype <version> (exit N; <cause>)`): the
+  binary the gate runs is not the pinned grype, or could not run. `exit N` is the probe's status and
+  the cause is its first 300 bytes of stderr; fix the install or the pin, so re-tag.
 - **grype's record and gate scans disagree** (`grype's record and gate scans disagree`): the gate
   scan passed while the record lists a fixable CRITICAL no acceptance covers. Treat it as a
   finding: read the record (`grype-<image>.attempt-<N>.txt`), and fix or accept it.
@@ -2374,6 +2378,19 @@ gateway redial is required. (4) The rigs
 above, which carry the acknowledgement. The decision record,
 [Gateway peer authorization (minimal), 2026-10-07](security-reviews/gateway-peer-authz-minimal-2026-10-07.md),
 states what none of these cover.
+
+**`/metrics` pre-routing live test.** The `linux` job's step "/metrics pre-routing live test"
+(`tests/shell/test_metrics_preauth_live.sh`) boots the built server three times against the job's
+Postgres and requests `/metrics` through the real pre-routing handler, the only place the
+decision is made. Default configuration: no credential, a wrong bearer token and a peer at
+`127.0.0.2` all get 401 with the JSON error body, and a signed-in cookie session and a valid
+API bearer token (minted with that session) both get 200.
+`--metrics-trust-loopback`: a direct `127.0.0.1` peer gets 200, any of the six forwarding-evidence
+headers gets 401, and a peer at `127.0.0.2` gets 401. `--metrics-no-auth`: `127.0.0.1` and
+`127.0.0.2` both get 200, the former also with a forwarding header. The `127.0.0.2` peer is
+sourced with `curl --interface`, so the server stays bound to `127.0.0.1`. Like the gateway peer
+test, it needs `psql` (`YUZU_REQUIRE_PSQL=1` makes a missing one a failure) and skips on a
+developer box that lacks a prerequisite.
 
 ### Local coverage gate: fast harness subset (#5803, #6116)
 
@@ -4736,10 +4753,12 @@ Resolution order inside the script:
    `::warning` — no flag day. Runners without a `-<n>` suffix use the DSN
    as-is. **The DSN must not set `options=`, and `PGOPTIONS` must be unset
    in the job environment** (checked unconditionally, before path
-   selection) — either silently disables PgPool's `statement_timeout`/
-   `lock_timeout` safety-bound GUCs (`pg_pool.cpp`'s `conninfo_has_options_`
-   gate), caught by the `[pg][hardening]` test "PgPool injects
-   statement_timeout and lock_timeout GUCs". Put durability tuning in
+   selection): either could name `statement_timeout` or `lock_timeout` and so replace
+   PgPool's safety-bound value for that setting (the pool puts its own
+   timeouts before the operator's `options` text, so a timeout the options name
+   wins; `pg_pool.cpp`), so the rule is kept as a simple guard that the CI database runs under the pool's bounds. The `[pg][hardening]` test "PgPool injects
+   statement_timeout and lock_timeout GUCs" and `[options-merge]` cover the
+   injection. Put durability tuning in
    `postgresql.conf` via `ALTER SYSTEM` instead (#2167).
 2. **Docker** (self-hosted Linux) — idempotent persistent container
    (`docker start` || `docker run --restart unless-stopped`, image pinned
@@ -4752,6 +4771,68 @@ Resolution order inside the script:
    15432 avoid colliding with native clusters (5432), the dev pg-canary
    (5433), and the UAT sidecar (15433). Lifecycle is `flock`-serialized
    per container name.
+
+   **Restart per job (2026-11-30).** A per-agent container that is already
+   running is restarted (`docker restart -t 30`) at every job's `Ensure
+   Postgres (server tests)` step, while the script holds the per-container
+   lock; without `flock` it is not restarted. `DROP DATABASE ... WITH (FORCE)`
+   waits on `IPC:ProcSignalBarrier`, and that wait grows with the
+   postmaster's age and churn. Big Tam's host maintenance timer (outside this
+   repo; it restarts each container at 01:00 and 13:00 UTC) logged 185
+   restarts in November 2026. Median DROP time was 30 ms at 6-14 h of uptime,
+   58 ms at 14-30 h and 85 ms at 30-60 h, against 3.4 ms right after a
+   restart. The timer skips a container that is busy for its whole window (34
+   skipped windows that month), so a busy agent could age past the measured
+   60 h range. Three back-to-back CI-sized server-pg runs on one container,
+   with no restart between them, took 486 s, 537 s and 528 s: the later runs
+   were about 9% slower than the first. That sample is small, so it is a
+   pointer rather than proof. A restart takes about a second (0.4 s locally).
+   It runs under `timeout --foreground -k 5 90`, because the docker CLI
+   itself waits without a limit (`-t 30` only bounds the daemon's
+   SIGTERM-to-SIGKILL), and with the lock fd closed, so a docker child that
+   outlives the script cannot hold the lock. The step itself has
+   `timeout-minutes: 15` in all four callers (the worst legitimate case, a
+   first container on an agent with a slow image pull behind a 120 s lock
+   wait and a 120 s readiness wait, is about 8 minutes).
+
+   *Why it is safe.* An agent runs one job at a time, so no other job's tests
+   use its container, and any connection still open was left by an earlier
+   job. Nothing in the job connects before the Ensure step. Two things do
+   exec into every container: the weekly `sweep-test-databases.sh` and the
+   footprint probe below. A restart that races either one fails that one
+   read, and the sweep reports it by exiting 1 at the end. A restart that
+   fails is a `::warning`: the start/run step that follows brings the
+   container up either way, and fails the job with a named `::error` if it
+   cannot. A restart that TIMES OUT fails the job with a named `::error`,
+   because the daemon may still complete it later and drop the database
+   under the tests after the DSN was emitted. Every `::error` on the Docker
+   path prints the tail of the container's log, indented so that no replayed
+   line can act as a workflow command. Single-agent boxes (the shared
+   `yuzu-ci-postgres`) are not restarted. Known residuals (the weekly sweep
+   race, orphan database directories after a SIGKILLed stop, a port taken in
+   the restart gap) are tracked in #9123.
+
+   *Kill switch.* Set the repository variable `YUZU_CI_PG_RESTART_PER_JOB` to
+   `0`; no code change or runner login is needed. The four Ensure steps pass
+   it in as `YUZU_CI_PG_RESTART_PER_JOB_VAR`; the runner environment's
+   `YUZU_CI_PG_RESTART_PER_JOB` is read too. `0` in either source turns the
+   restart off; the other source cannot override it. Only the exact value `0`
+   turns it off; `1` or empty leaves it on, and any other value warns and is
+   ignored. Before turning it off after a restart timed
+   out, confirm with `docker ps` that no restart of that container is still
+   pending, or the next job can lose its database mid-test the same way.
+   Flipping it changes CI behaviour without a commit, so record the reason in
+   the PR or issue that prompted it. Revert by removing the block in
+   `ensure-postgres.sh`; no container needs recreating.
+
+   The step log line `restarted yuzu-ci-postgres-<n> (up since ..., N
+   leftover client connection(s))` gives the uptime the job would otherwise
+   have inherited and how many connections an earlier job left open. Neither
+   it nor the failure lines are persisted outside the job log, so after a
+   change here, check a few days of Linux job logs per agent for `restarted
+   yuzu-ci-postgres-` against `restart of ... failed` and `timed out after
+   90 s`. The host timer reads the same lock path
+   (`/tmp/yuzu-ci-postgres-<n>.lock`), so renaming it ends the timer's skip.
 
    **Footprint probe and the tmpfs PGDATA experiment (2026-10-21).** The
    Linux full-pg job ends with a `Postgres container footprint (tmpfs sizing
@@ -4769,7 +4850,10 @@ Resolution order inside the script:
    otherwise tmpfs is not applied and the result is recorded here instead. A
    tmpfs cluster is empty after any container restart; the entrypoint then runs
    initdb and creates the database, the same path a brand-new container takes,
-   and the script's 120 s `pg_isready` wait covers it. The change is kept only
+   and the script's 120 s `pg_isready` wait covers it. Since restart per job
+   (above), a per-agent container restarts at every job's Ensure step, so a
+   tmpfs cluster would also run initdb on every job. That cost belongs in the
+   tmpfs push's measurement. The change is kept only
    if the pg step's two samples show a gain; reverting is dropping the flag and
    bumping the label again. Docker Linux path only. Probe output and the
    decision: pending — filled by the push that applies or declines it.
@@ -4957,10 +5041,14 @@ Big Tam cutover the legacy shared `yuzu-ci-postgres` container on
 with run-lifetime shared clones (one clone and persistent pool for each
 instantiated eligible high-volume test file) and per-process **template** databases
 (`yuzu_test_tpl_<epoch>_<salt>_<key>`, built once by `PgTestTemplate` and
-dropped at `testRunEnded`). At run end the listener invokes one ordered shared
-cleanup primitive: it drains every persistent pool first, drops those clones,
-then drops the templates, all before libpq/OpenSSL teardown. The active footprint
-is therefore the per-case databases currently in flight, one clone per
+dropped at `testRunEnded`). Per-case drops are deferred to one background thread
+per test process (`PgDeferredDropper`, at most 16 databases waiting or being
+dropped; `docs/testing/unit-test-conventions.md`, "Deferred drops"). At run end
+the listener invokes one ordered shared cleanup primitive: it drains every
+persistent pool first, drops those clones, then drops the templates, and finally
+drains the deferred per-case drops, all before libpq/OpenSSL teardown. The active
+footprint is therefore the per-case databases currently in flight plus up to 16
+more per test process awaiting their drop, one clone per
 instantiated shared-fixture file, and up to ~a dozen templates for each of the
 box's 4 runner agents. A pile-up is NOT
 automatically "teardown is failing": names embed their creation epoch, and

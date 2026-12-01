@@ -630,8 +630,8 @@ struct DetachedLaunchResult {
 /// worker is still parked does not stop that worker from being counted -
 /// see this file's header comment on F3). A mechanism owns one
 /// SparkDetachedLane per detached-call concern (PR-B: one per mechanism, or
-/// two for Registry's separate probe/drain lanes) - the lane itself IS the
-/// per-concern bulkhead; see "Versus GuardianIoExecutor::run" above for why
+/// three for Registry's separate probe/verification/drain lanes) - the lane
+/// itself IS the per-concern bulkhead; see "Versus GuardianIoExecutor::run" above for why
 /// no separate quota/keying layer is added on top.
 class SparkDetachedLane {
 public:

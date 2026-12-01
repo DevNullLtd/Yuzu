@@ -133,7 +133,7 @@ inline constexpr std::int32_t kHistoryJustificationPreviewChars = 64;
 
 /// One grant to freeze into a campaign at `open_campaign` time — the shape
 /// `access_review_model::AccessReviewRow` is expanded into (one `GrantRef`
-/// per (principal, role) pair, not per principal — a principal holding N
+/// per (principal, scope, role), not per principal — a principal holding N
 /// roles yields N frozen rows, each independently reviewable/attestable).
 struct GrantRef {
     std::string principal_type; ///< "user" | "group" | "engine"

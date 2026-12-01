@@ -1,0 +1,1 @@
+- Added the `YuzuGatewayForwardUnavailable` alert, which fires when commands to gateway-connected agents fail to reach the gateway management plane (`yuzu_server_gateway_forward_total{status="unavailable"}` rising), as when the node behind `--gateway-command-addr` is down (HA WS-13 slice 13.7, #7062).
