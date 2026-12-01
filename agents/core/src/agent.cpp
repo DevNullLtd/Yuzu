@@ -1488,9 +1488,11 @@ public:
             // downstream step in it (ConvergenceScheduler::stop(), OutboxDrainWorker::stop(),
             // stop_all_guards_locked(), GuardianSparkRuntime::begin_stop(),
             // lifecycle_journal_->request_stop()) is independently idempotent - verified, not
-            // a barrier. The Spark baseline Stop pass is the exception: a once-only latch
-            // makes a second call skip it (see GuardianEngine::stop()). #2233 item 3's
-            // watchdog above
+            // a barrier. The Spark baseline Stop pass runs again too: a pass with nothing staged
+            // makes no baseline write; one that would start 18 s or more after the first call's
+            // mark, on a shutdown with slow-store evidence at that point, is skipped whole, and one that
+            // starts earlier runs to its own budget (see GuardianEngine::stop(), #5641). #2233
+            // item 3's watchdog above
             // covers the case where the call THIS thread is executing hangs; it is
             // deliberately NOT layered with an AgentImpl-level once-only guard on top of
             // these calls - an earlier revision of this PR added one (stop_guardian_once/

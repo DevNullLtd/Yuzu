@@ -100,6 +100,17 @@ covers the wait for the slot and the call together.
   flag). Its paging rule predates this decision and is unchanged: the row cap keeps the rows; a
   listing that stops advancing, or has an unanswered page, writes no share rows and still reports
   `CONSTRAINED` + `PARTIAL`.
+- `read_file_names_by_id` reports a partial batch per id, not with a flag: when it is `Completed`
+  there is one entry per input id, an id it did not attempt carries 1460 (time budget) or 234
+  (result size cap), and `processed` is the number attempted, so a caller resumes from
+  `ids[processed]`. The first id is always attempted, so a `Completed` answer to a non-empty batch
+  has `processed` of at least 1 unless `win_error` is set. `read_usn_enum_page` answers one page and
+  carries neither flag.
+- Every call re-opens its volume by name, so `read_usn_enum_page` and `read_file_names_by_id` each
+  return `volume_serial`, read with `FSCTL_GET_NTFS_VOLUME_DATA` from the handle their data came
+  from (a serial that cannot be read fails the call). A caller joins pages and names batches only
+  while every `volume_serial` equals the first; otherwise the listing is incomplete. Two volumes
+  cloned from one image share a serial.
 - How a plugin reports an OS error that a call answered with is not decided here.
 
 ### D5. The plugin boundary
@@ -115,8 +126,9 @@ covers the wait for the slot and the call together.
   and value names are compile-time constants in the caller, never operator input.
 - `bounded_wait.hpp` is superseded for plugin use. Agent-core and test binaries remain valid
   callers. Existing plugin-local sites are frozen by `tests/test_bounded_os_call_lexical.py` until
-  each moves. The gate also refuses the listed direct Windows calls, a direct include of the driver
-  and a `_for_test` seam in plugin sources.
+  each moves. The gate also refuses the listed direct Windows calls (`OpenFileById` among them), any
+  spelling of `FSCTL_ENUM_USN_DATA`, `FSCTL_QUERY_USN_JOURNAL` or `FSCTL_GET_NTFS_VOLUME_DATA`, a
+  direct include of the driver and a `_for_test` seam in plugin sources.
 
 ### D6. Deadline sizing
 
@@ -130,6 +142,9 @@ covers the wait for the slot and the call together.
 | `read_local_group_members` | `win_account_enum.hpp` | `kGroupMembersDeadline` | 5000 ms | `g_members_slot` | all pages, up to 16,384 members |
 | `read_adapters` | `win_adapter_list.hpp` | `kAdapterListDeadline` | 5000 ms | `g_adapter_slot` | the adapter list |
 | `read_join_info` | `win_join_info.hpp` | `kJoinInfoDeadline` | 5000 ms | `g_join_slot` | one call |
+| `read_ntfs_volume` | `win_ntfs_enum.hpp` | `kNtfsVolumeDeadline` | 5000 ms | `g_volume_slot` | the volume open and the four control calls of one volume's facts |
+| `read_usn_enum_page` | `win_ntfs_enum.hpp` | `kUsnEnumDeadline` | 60000 ms | `g_usn_slot` | one `FSCTL_GET_NTFS_VOLUME_DATA` call for the serial and one `FSCTL_ENUM_USN_DATA` call into a 1 MiB buffer; one such page spanning 2,894,239 MFT record slots, with 6,292 records, ran past 5000 ms twice (the figures are at the constant in the header) |
+| `read_file_names_by_id` | `win_ntfs_enum.hpp` | `kFileNamesDeadline` | 5000 ms | `g_names_slot` | up to 1,024 ids and all their names, and the volume serial; the first id is always attempted, then the worker stops taking ids at three quarters of it and answers each remaining id as unattempted (1460, or 234 past the 8 MiB result cap) |
 | `read_physical_drives` | `win_physical_drives.hpp` | `kPhysicalDrivesDeadline` | 5000 ms | `g_drives_slot` | all drives asked for, up to 64 |
 | `read_hklm_values` | `win_registry_read.hpp` | `kRegistryReadDeadline` | 5000 ms | `g_registry_slot` | one request |
 | `read_smb_sessions` | `win_session_enum.hpp` | `kSmbSessionsDeadline` | 5000 ms | `g_smb_slot` | all pages at one level |
@@ -139,6 +154,10 @@ covers the wait for the slot and the call together.
 
 `yuzu::agent::read_device_load` (`agents/core/src/device_load_read.hpp`, `kDeviceLoadDeadline` 1000 ms,
 `g_load_slot`) bounds one device load reading on every OS.
+
+The time of `read_usn_enum_page` grows with the unused records one call passes, not with its buffer,
+so its constant covers a limited gap only: the header states how large, and a caller that must cover
+more passes a longer deadline.
 
 Measurement for `read_physical_drives` (PR #8939, 2026-11-28, one bare-metal Windows 11 host with one NVMe drive, MSVC debug build, measured while another build was running): five runs of the whole `hardware.disks` action, which includes two WMI queries and the process start of the capture tool, took 73 to 80 ms. The 5000 ms deadline is about 60 times the worst of them.
 

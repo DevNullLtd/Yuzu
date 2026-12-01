@@ -5,12 +5,19 @@ re-resolution of the reserved set. These rules cannot be driven through the plug
 (a NUL is truncated before the plugin; /.vol and macOS /dev/fd do not exist here), so a deleted call
 would leave every runtime test green. BEST-EFFORT tripwire: it reads the function body (comments
 stripped) and checks the calls are present, in an order where the cheap refusals precede the
-snapshot read."""
+snapshot read.
+
+It also pins the /proc link legs (#8072): the caller's spelling is judged before any resolution in
+`path_is_reserved_unguarded`, `validate_path_impl` and `validate_path_or_parent_impl`, the
+magic-link probe runs after the existing existence check, and `ioc` judges the same spelling before
+its mount judge and probes after it. A resolved /proc link answers as its target, so no runtime test
+of the resolved path can notice a deleted call."""
 import pathlib
 import re
 import sys
 
 SRC = pathlib.Path(__file__).resolve().parent.parent / "agents/plugins/filesystem/src/filesystem_plugin.cpp"
+IOC_SRC = pathlib.Path(__file__).resolve().parent.parent / "agents/plugins/ioc/src/ioc_plugin.cpp"
 
 
 def strip_comments(text: str) -> str:
@@ -115,12 +122,57 @@ def main() -> int:
         problems.append("a disabled branch (`if (false` / `if (0`) in the decision")
     if not re.search(r"constexpr int kMaxLinkHops = 40;", re.sub(r"\s+", " ", code)):
         problems.append("kMaxLinkHops is not the pinned 40")
+    check_proc_link_legs(code, flat, flat_code, problems)
+    ioc = strip_comments((pathlib.Path(sys.argv[2]) if len(sys.argv) > 2 else IOC_SRC).read_text())
+    check_ioc_proc_link_legs(ioc, problems)
     for p in problems:
         print("FAIL:", p)
     if problems:
         return 1
     print("filesystem reserved-path wiring lexical gate: OK")
     return 0
+
+
+def in_order(text: str, first: str, second: str) -> bool:
+    return first in text and second in text and text.index(first) < text.index(second)
+
+
+def check_proc_link_legs(code: str, flat: str, flat_code: str, problems: list) -> None:
+    """A /proc kernel link answers as its target once resolved: judge the caller's spelling first, and
+    probe for a magic link on a route that spells none."""
+    # The spelling leg of the decision: pure, so before the canonicalising call.
+    if "if (raw_spells_proc_secret(path_bytes(p))) return true;" not in flat:
+        problems.append("path_is_reserved_unguarded lost the caller-spelling /proc test")
+    elif not in_order(flat, "raw_spells_proc_secret(path_bytes(p))", "fs::weakly_canonical(p, ec)"):
+        problems.append("the caller-spelling /proc test must precede the canonicalising call")
+    if "return yuzu::filesystem::reserved::is_proc_secret_spelling(raw, cwd, own_pid());" not in flat_code:
+        problems.append("raw_spells_proc_secret is not exactly the is_proc_secret_spelling decision")
+    vb = re.sub(r"\s+", " ", body(code, "std::string validate_path_impl("))
+    if not in_order(vb, "if (raw_spells_proc_secret(raw_path)) return {};", "path_refused_as_network(raw_path)"):
+        problems.append("validate_path_impl must judge the caller's /proc spelling before any other call")
+    if "if (!fs::exists(path_str, ec)) return {}; if (yuzu::shared::local_path::crosses_procfs_magic_link(path_str)) return {};" not in vb:
+        problems.append("validate_path_impl must probe for a /proc magic link straight after the existence check")
+    elif not in_order(vb, "crosses_procfs_magic_link(path_str)", "fs::canonical(path_str, ec)"):
+        problems.append("validate_path_impl must probe before it canonicalises")
+    pb = re.sub(r"\s+", " ", body(code, "std::string validate_path_or_parent_impl("))
+    if "if (raw_path.empty()) return {}; if (raw_spells_proc_secret(raw_path)) return {};" not in pb:
+        problems.append("validate_path_or_parent_impl must judge the caller's /proc spelling first")
+    if "if (parent.empty() || !fs::exists(parent, ec)) return {}; if (yuzu::shared::local_path::crosses_procfs_magic_link(path_bytes(parent))) return {};" not in pb:
+        problems.append("validate_path_or_parent_impl must probe the parent for a /proc magic link after the existence check")
+
+
+def check_ioc_proc_link_legs(code: str, problems: list) -> None:
+    """ioc.check has no execute gate: it judges the same spelling, and probes only after its mount judge."""
+    b = re.sub(r"\s+", " ", body(code, "Examined examine_path_impl("))
+    spelled = "lp::posix_spelling_matches(path, cwd, lp::posix_pseudo_fs_path)"
+    if spelled not in b:
+        problems.append("ioc examine_path_impl must refuse a /proc, /sys or /dev caller spelling (both `..` forms)")
+    if not in_order(b, spelled, "guard.judge(path)"):
+        problems.append("ioc must judge the caller's spelling BEFORE the mount judge resolves it")
+    if "lp::crosses_procfs_magic_link(path)" not in b:
+        problems.append("ioc examine_path_impl lost the /proc magic-link probe")
+    elif not in_order(b, "lp::refused(j.refusal)", "lp::crosses_procfs_magic_link(path)"):
+        problems.append("ioc must probe only AFTER the mount judge has passed the path (no path touch ahead of the guard)")
 
 
 if __name__ == "__main__":
