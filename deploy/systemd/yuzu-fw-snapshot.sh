@@ -22,7 +22,7 @@
 #     Two reads can make the kernel load a module, both measured (ADR-3007, clause 3): an nft read
 #     on a host where nf_tables is not loaded makes the kernel load nf_tables, and a save tool that
 #     asks for a table whose module is not loaded makes the kernel load that module.
-#   - The agent unit (NoNewPrivileges, one capability) never changes: this program returns data,
+#   - The agent unit (NoNewPrivileges, no CAP_NET_ADMIN) never changes: this program returns data,
 #     it is not a way for the agent to gain anything.
 # The assignments and the three functions below are the root helper's `snapshot` word
 # (scripts/install-agent-user.sh), byte for byte; tests/test_legacy_quarantine_plugin_removed_lexical.py

@@ -210,7 +210,7 @@ TEST_CASE("reviews render: the summary card is an out-of-band swap with honest c
                                       "available yet. The decisions are in the JSON from GET "
                                       "/api/v1/access-reviews/{id}.\">Export decisions</button>"));
     CHECK_THAT(out, !ContainsSubstring("no route exports"));
-    // A campaign frozen before the stamp existed says so; it never prints an empty cell.
+    // An empty stamp (the column default) prints "not recorded", never an empty cell.
     auto c = camp("c1", "T");
     c.rbac_enforcement = "";
     out = campaign_html(view(c, five()), false);
@@ -435,7 +435,7 @@ TEST_CASE("reviews render: current grants cap; empty and unavailable", "[access-
     g.rows.assign(1001, r);
     out = render_grants(g);
     CHECK(count_of(out, "<tr><td class=\"long\">") == 1000);
-    CHECK_THAT(out, ContainsSubstring("Showing the first 1000 of 1001 principals."));
+    CHECK_THAT(out, ContainsSubstring("Showing the first 1000 of 1001 grant rows."));
 
     g.rows.clear();
     out = render_grants(g);
@@ -585,8 +585,7 @@ TEST_CASE("reviews render: a cut entry is never a re-record of its successor, on
     }
 }
 
-TEST_CASE("reviews render: a decision backfilled from before the history reads not recorded, never "
-          "pending",
+TEST_CASE("reviews render: an empty previous decision reads not recorded, never pending",
           "[access-reviews][render][4752]") {
     auto a = att("user", "bob", "Operator", "flagged_revoke", "dave");
     a.decision_seq = 2;
@@ -707,4 +706,28 @@ TEST_CASE("reviews render: the row carries data-scope and data-scope-group-id, e
     CHECK_THAT(out, ContainsSubstring("data-scope=\"management_group\" "
                                       "data-scope-group-id=\"g&quot;&lt;1&gt;\""));
     CHECK_THAT(out, !ContainsSubstring("g\"<1>"));
+}
+
+// #6969 B17: the current-grants table carries a Scope column. Fleet-wide reads "Fleet-wide"; a
+// group with a name reads "Group: <name>" with the id as the tooltip; a blank name reads "name
+// unavailable (<id>)", never an empty cell and never "not found".
+TEST_CASE("reviews render: the current grants table shows each row's scope (#6969 B17)",
+          "[access-reviews][render][6969]") {
+    GrantsView g;
+    g.rbac_enforcement = "enabled";
+    AccessReviewRow fleet;
+    fleet.principal_type = "user";
+    fleet.principal_id = "alice";
+    AccessReviewRow named = fleet;
+    named.scope_group_id = "grp-1";
+    named.scope_group_name = "North <Wing>";
+    AccessReviewRow blank = fleet;
+    blank.scope_group_id = "grp-2";
+    g.rows = {fleet, named, blank};
+    const auto out = render_grants(g);
+    CHECK_THAT(out, ContainsSubstring("<th>Scope</th>"));
+    CHECK_THAT(out, ContainsSubstring(">Fleet-wide</td>"));
+    CHECK_THAT(out, ContainsSubstring("title=\"grp-1\">Group: North &lt;Wing&gt;</td>"));
+    CHECK_THAT(out, ContainsSubstring("Group: name unavailable (grp-2)"));
+    CHECK_THAT(out, !ContainsSubstring("not found"));
 }

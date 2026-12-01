@@ -2730,7 +2730,7 @@ Guardian ladder must check these.
   `GuardianEngine::active_io_workers()` (above) with a separate
   `spark_detached_workers_` counter — constructed via a default member
   initializer before any `SparkEngine`/mechanism exists, and never read
-  through `spark_engine_`/`spark_boot_done_` — fed by `agents/core/src/
+  through `spark_engine_`/`boot_done_` — fed by `agents/core/src/
   spark_detached_call.hpp`'s `SparkDetachedLane`/`DetachedCall<T>` primitive,
   so it stays correct across a boot-time exception that resets
   `spark_engine_`. `main.cpp`/`service_win.cpp` poll the SUM at this
@@ -2875,20 +2875,20 @@ Guardian ladder must check these.
   (below), then stages any capture the runtime committed but could not stage
   (`stage_unstaged_baselines`: a stop withdraws no rule, so no withdrawal staging would run),
   then runs its pass LAST, after
-  the journal flush and the loss-ledger write, under the stop budget (no tuple cap, 1
+  the journal flush and the loss-ledger write, under the stop budget, per call (no tuple cap, 1
   failure, 1 s of wall between tuples). The pass is skipped in ONE case: it would start
   `kBaselineStopLatestStart` (18 s: the 20 s grace minus the pass's 1 s wall and one 1 s stop
-  busy budget) or more after the `begin_stop()` mark AND this same stop has shown the store to
-  be slow. The mark is taken at the very top of `stop()` before it waits for `mtx_` (and again
+  busy budget) or more after the `begin_stop()` mark AND this shutdown (any stop call so far) has shown the store to
+  be slow. The mark is taken at the very top of the first `stop()` call before it waits for `mtx_` (and again
   once it holds `mtx_`, first call wins, for a stop that read the persister pointer just before
-  the wire published it). Slow-store evidence is either (a) an earlier stage of this `stop()`
+  the wire published it). Slow-store evidence is either (a) an earlier stage of any `stop()` call so far
   (the two journal flushes and the loss-ledger write) that ran at least
   `kBaselineStopTroubleThreshold` (750 ms: the 1 s stop busy budget minus a 250 ms
   measurement slack: a BUSY stage is timed by a different clock reading than the
   handler's own deadline check, so it can measure a little under the budget;
-  `note_stop_store_trouble`), or (b) a persist pass (typically the worker's) whose failed write
-  took at least that long and ended at or after the mark (a stall that ends while `stop()` is
-  queued behind an `apply_rules` counts as this stop's). The worker join is NOT a stage in
+  `note_stop_store_trouble`), or (b) the latest persist pass that recorded a result (typically the
+  worker's), if its failed write took at least that long and ended at or after the mark (a stall that ends while `stop()` is
+  queued behind an `apply_rules` counts as this shutdown's). The worker join is NOT a stage in
   this sense: it is a thread join, not a store call, so a slow join is no evidence. A stage
   that failed FAST is not evidence: a BUSY store costs a whole busy budget per write, so it
   cannot hide behind a fast stage, and a store that fails fast fails the Stop pass fast too.
@@ -2930,7 +2930,7 @@ Guardian ladder must check these.
   than with SQLite's own handler.
   Every user of the shared store runs at the stop budget once `stop()` has
   lowered it: plugin actions and a plugin's `shutdown()` writes, the sync scheduler's and the
-  license scan's writes. TARGET: at most seven stop budgets (7 s): six enumerated waits plus
+  license scan's writes. TARGET, per stop call: at most seven stop budgets (7 s): six enumerated waits plus
   one budget of allowance for sleep overshoot and a queued caller. The six are journal flush
   1, the loss ledger, journal flush 2, the Stop pass (its wall is checked only from the
   second tuple on, so it can make two 1 s writes, a slow success followed by a failing one,
@@ -2986,8 +2986,8 @@ Guardian ladder must check these.
   code). TRADE-OFF (journal-record loss is an F14 precondition, not yet accepted; see
   `docs/spark-flip-gate.md` section 5): an external
   process holding the store locked for 1 to 5 s at the shutdown instant now fails the
-  stop-time writes that a 5 s budget would have survived: one recapture of the affected
-  baselines at the next boot (any drift between a lost capture and that boot is accepted as
+  stop-time writes that a 5 s budget would have survived: one recapture at the next boot of
+  each affected baseline that no stop call saves (any drift between a lost capture and that boot is accepted as
   the baseline), a stale but never corrupt loss ledger, and lifecycle-
   journal records still pending when the last stop-time flush fails are destroyed with the
   process (a count only; with `prefer_spark_` true these are audit evidence); the capture, the
@@ -3009,10 +3009,17 @@ Guardian ladder must check these.
   stages, or whose stages each stay under the 750 ms threshold, with the stop already 18 s
   late, still lets the Stop pass run, and the watchdog may cut it (the capture is lost and
   that loss has no log line; before #5604, 21.0 s and 20.11 s were reproduced for these
-  two shapes on the earlier 15 s / 4.5 s constants); the Stop pass also runs once per
-  engine, so a store that heals between `stop()` and the second `stop()` call that
-  `run()`'s exit teardown makes gets no second pass (pre-existing from #4045, pinned by a
-  test). A supervisor's own stop timeout is
+  two shapes on the earlier 15 s / 4.5 s constants); every `stop()` call runs the staging
+  sweep and a Stop pass (since #5641), which gives what an earlier call did not save another
+  chance, not a guarantee, but a pass skipped as late is skipped again by every later call;
+  lateness is judged only when a pass starts: a later pass that would start 18 s or more after
+  the first call's mark, on a shutdown with slow-store evidence at that point, is skipped whole, and one
+  that starts earlier runs to its own budget (the same between-tuple budget and SQLite busy
+  budget as the first); the sweep, lock waits, logging, slow successful writes and a stalled
+  disk are not bounded, and the destructor's call arms no shutdown deadline of its own (under a
+  Windows service, the 20 s wait for `service_main`, `kServiceMainDrainGrace`, counted from the
+  SCM dispatcher's return, can still hard-exit the process). A
+  supervisor's own stop timeout is
   implicit and may be shorter than the 20 s (Docker agent services stop at 10 s, so exit code
   4 never appears there). A slow SUCCESSFUL baseline write is not a failure and is
   not counted;
@@ -3031,14 +3038,15 @@ Guardian ladder must check these.
   still-unpersisted capture) and, as defence in depth that production cannot reach (an
   engine without a KV store arms no rule, so nothing is staged; only a test exercises it), a
   capture staged with no KV store (logged once, kept). Stop-time losses that are NOT counted:
-  a stop flush that ran out of its wall
-  budget with captures left, and one skipped (it started 18 s or more after the mark and this
-  stop had shown a slow store: a slow failed write or a stage that ran slow), each logged with
+  a stop call's flush that ran out of its wall
+  budget with captures left that no later call saves, and one skipped, which stays skipped (it started 18 s or more after the first stop call's mark and that
+  shutdown had shown a slow store: a slow failed write or a stage that ran slow), each logged with
   its own
   line (the skips by the persister, the others by the engine), and lifecycle-journal records
   still pending after the last stop-time flush (one engine ERROR line with the count;
   the records are destroyed with the process). Stop-time losses
-  whose count dies with the process, so the log line is the evidence: a capture that could
+  whose count dies with the process, so the log line is the evidence (each a loss only if no
+  later stop call saves the capture): a capture that could
   not be staged again at stop (each failed attempt is counted like any staging failure), a
   Stop pass or staging sweep cut short by a firewalled allocation or lock failure (counted
   in the persister's firewalled-exception count), and a failed write (counted as a failed
@@ -3057,16 +3065,17 @@ Guardian ladder must check these.
   benign duplicate after a throwing erase) and is not a failure; (3) the known
   residuals, eight: the crash window between a capture and its persist (wider than
   legacy's synchronous write and wake-driven rather than clocked), including
-  captures an `apply_rules` pass left for the worker; a stop that loses waiting
-  captures (its single allowed write failing, its 1 s wall budget running out, on a
+  captures an `apply_rules` pass left for the worker; a shutdown that loses waiting
+  captures that none of its stop calls (usually two or three) saves (a call's single allowed
+  write failing, its 1 s wall budget running out, on a
   slow store or on a healthy one holding more than roughly 2,000 to 3,000 captures,
-  its flush skipped because it could not start within 18 s after a slow failure during that
-  stop or an earlier stop stage that ran slow, an allocation or lock failure
+  its flush skipped because it could not start within 18 s of the start of the first stop call, with a slow failure during that
+  shutdown or an earlier stop stage that ran slow (later calls then skip it too), an allocation or lock failure
   cutting the flush or the shutdown staging short (logged), or the 20 s shutdown watchdog
   ending the process mid-stop);
   an allocation failure while staging, which keeps the baseline live and is retried
-  (evaluation, re-push, withdrawal, stop), so it is a window only until a retry
-  succeeds (the crash window, a stop-time retry that also fails (logged), or a re-push
+  (evaluation, re-push, withdrawal, each stop call), so it is a window only until a retry
+  succeeds (the crash window, a shutdown in which no stop call stages and saves it (logged), or a re-push
   whose retries all fail: a delta push retries twice, a full_sync once, and then the new
   arm captures afresh; the same when a retry succeeds but copying the staged hash back
   fails, where the saved record keeps the original hash while the live arm is judged

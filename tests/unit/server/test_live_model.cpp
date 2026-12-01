@@ -4,11 +4,15 @@
 /// render pins live in test_device_routes.cpp; these pin the pure functions directly.
 
 #include "live_model.hpp"
+#include "live_outcome.hpp"
+#include "openapi_spec_access.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+#include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <functional>
+#include <map>
 #include <set>
 #include <string>
 #include <utility>
@@ -115,10 +119,15 @@ TEST_CASE("live kind table: the 22 pinned tokens resolve and listed neighbours d
     }
 }
 
-TEST_CASE("live kind table: escaped_rows is exactly hw_memory + hw_processors", "[live][model]") {
-    // #7040: only the hardware cpu and dimm rows are written with `\|` escapes at the source.
-    // Any other kind on the escape-aware split would let a trailing backslash swallow the next
-    // separator, so the set is pinned exactly, in both directions.
+TEST_CASE("live kind table: escaped_rows is exactly the five kinds whose writers escape",
+          "[live][model]") {
+    // hw_memory and hw_processors (#7040: the hardware cpu and dimm rows), smart and volumes
+    // (disk_actions' format_*_row) and thermal (power_health's format_thermal_line) write every
+    // free-text field through safe_output_field, which escapes a pipe as `\|`. hw_disks and
+    // hw_drivers write raw text (a Windows model or driver name is not escaped) and battery has
+    // no free text. Any kind on the escape-aware split whose writer does not escape would let a
+    // trailing backslash swallow the next separator, so the set is pinned exactly, in both
+    // directions.
     std::set<std::string> escaped;
     for (const auto& k : all_kinds()) {
         const auto d = live::resolve_dashboard_kind(k);
@@ -126,13 +135,15 @@ TEST_CASE("live kind table: escaped_rows is exactly hw_memory + hw_processors", 
         if (d->escaped_rows)
             escaped.insert(k);
     }
-    CHECK(escaped == std::set<std::string>{"hw_memory", "hw_processors"});
-    // The escape flag never rides along with REST eligibility.
-    for (const char* k : {"hw_memory", "hw_processors"})
-        CHECK_FALSE(live::resolve_dashboard_kind(k)->rest_v1);
+    CHECK(escaped == std::set<std::string>{"hw_memory", "hw_processors", "thermal", "smart",
+                                           "volumes"});
+    // The escape flag is independent of REST eligibility: the kinds that carry it are served
+    // and their rows are split on an unescaped pipe by the shared parser.
+    for (const char* k : {"hw_memory", "hw_processors", "thermal", "smart", "volumes"})
+        CHECK(live::resolve_dashboard_kind(k)->rest_v1);
 }
 
-TEST_CASE("live kind table: REST subset is exactly uptime + processes", "[live][model]") {
+TEST_CASE("live kind table: REST subset is exactly the eleven served kinds", "[live][model]") {
     std::set<std::string> rest;
     for (const auto& k : all_kinds())
         if (live::resolve_rest_kind(k))
@@ -141,9 +152,18 @@ TEST_CASE("live kind table: REST subset is exactly uptime + processes", "[live][
     // (the hazard #8122 raised for `escaped_rows`): a positional `true` after `columns` would
     // silently bind to `rest_v1` and widen the REST surface to a dashboard-only kind, which
     // this check turns into a failure. Do not loosen it to a subset check.
-    CHECK(rest == std::set<std::string>{"uptime", "processes"});
+    CHECK(rest == std::set<std::string>{"uptime", "processes", "disk", "hw_disks", "hw_memory",
+                                        "hw_processors", "hw_drivers", "battery", "thermal", "smart",
+                                        "volumes"});
+    // The token list the surfaces print is the table's own, in table order.
+    CHECK(live::rest_kind_tokens() ==
+          std::vector<std::string>{"uptime", "processes", "disk", "hw_disks", "hw_memory",
+                                   "hw_processors", "hw_drivers", "battery", "thermal", "smart",
+                                   "volumes"});
+    CHECK(live::rest_kind_list("|") ==
+          "uptime|processes|disk|hw_disks|hw_memory|hw_processors|hw_drivers|battery|thermal|smart|volumes");
     // The REST view is the SAME row as the dashboard view, not a second table.
-    for (const char* k : {"uptime", "processes"}) {
+    for (const char* k : {"uptime", "processes", "hw_disks", "volumes"}) {
         const auto d = live::resolve_dashboard_kind(k);
         const auto r = live::resolve_rest_kind(k);
         REQUIRE(d);
@@ -169,9 +189,13 @@ TEST_CASE("live kind table: unknown or malformed tokens resolve to nothing", "[l
         CHECK_FALSE(live::resolve_dashboard_kind(k));
         CHECK_FALSE(live::resolve_rest_kind(k));
     }
-    // process_tree is dashboard-only.
-    CHECK(live::resolve_dashboard_kind("process_tree"));
-    CHECK_FALSE(live::resolve_rest_kind("process_tree"));
+    // The eleven dashboard kinds that are not served yet stay dashboard-only.
+    for (const char* k : {"process_tree", "services", "users", "netconfig", "arp", "dns_cache",
+                          "listening", "connections", "capture_sources", "adapters", "wifi"}) {
+        CAPTURE(k);
+        CHECK(live::resolve_dashboard_kind(k));
+        CHECK_FALSE(live::resolve_rest_kind(k));
+    }
 }
 
 TEST_CASE("live kind table: process_tree carries the secondary connections dispatch",
@@ -462,6 +486,92 @@ TEST_CASE("parse_generic_rows: escaped_rows kinds split on an unescaped pipe, ot
     CHECK(d.rows[0][2] == "120");
 }
 
+// A pipe in a field the plugin escaped must stay inside its cell for the three kinds whose writer
+// is safe_output_field. Before these kinds declared escaped_rows the raw split shifted every cell
+// after the pipe and dropped the tail with no note.
+TEST_CASE("parse_generic_rows: smart, volumes and thermal keep an escaped pipe inside its cell",
+          "[live][model][generic]") {
+    const auto smart = live::resolve_dashboard_kind("smart");
+    REQUIRE(smart);
+    // A model name with a pipe: eight columns, the tail (health, pct_used, detail) not shifted.
+    const auto s = live::parse_generic_rows(
+        *smart, "smart|disk0|Vendor\\|Model X|nvme|ssd|ok|5|100|-\n");
+    REQUIRE(s.rows.size() == 1);
+    REQUIRE(s.rows[0].size() == 8);
+    CHECK(s.rows[0][0] == "disk0");
+    CHECK(s.rows[0][1] == "Vendor|Model X");
+    CHECK(s.rows[0][4] == "ok");
+    CHECK(s.rows[0][5] == "5");
+    CHECK(s.rows[0][7] == "-");
+    // The detail column is last and carries two escaped pipes: no extra cell is created.
+    const auto s2 = live::parse_generic_rows(
+        *smart, "smart|disk1|M|sata|hdd|unknown|-|-|a\\|b\\|c\n");
+    REQUIRE(s2.rows.size() == 1);
+    CHECK(s2.rows[0][7] == "a|b|c");
+
+    const auto vol = live::resolve_dashboard_kind("volumes");
+    REQUIRE(vol);
+    const auto v = live::parse_generic_rows(
+        *vol, "volume|Back\\|up|/Volumes/Back\\|up,/mnt/x|disk2s1|apfs|1000204886016|-\n");
+    REQUIRE(v.rows.size() == 1);
+    REQUIRE(v.rows[0].size() == 6);
+    CHECK(v.rows[0][0] == "Back|up");
+    CHECK(v.rows[0][1] == "/Volumes/Back|up,/mnt/x");
+    CHECK(v.rows[0][2] == "disk2s1");
+    CHECK(v.rows[0][4] == "1000204886016");
+    CHECK(v.rows[0][5] == "-");
+
+    const auto th = live::resolve_dashboard_kind("thermal");
+    REQUIRE(th);
+    const auto t = live::parse_generic_rows(*th, "thermal|ok|zone\\|0|45.5\n");
+    REQUIRE(t.rows.size() == 1);
+    REQUIRE(t.rows[0].size() == 3);
+    CHECK(t.rows[0][1] == "zone|0");
+    CHECK(t.rows[0][2] == "45.5");
+
+    // Extra UNESCAPED pipes (a writer that did not escape, or a forged row) are trimmed to the
+    // declared width exactly as before, never an out-of-range access.
+    const auto extra = live::parse_generic_rows(*th, "thermal|ok|z|1.0|x|y|z\n");
+    REQUIRE(extra.rows.size() == 1);
+    CHECK(extra.rows[0].size() == 3);
+}
+
+// A line of nothing but pipes under a kind's prefix: the split stops at the declared columns, so the
+// work and the memory are bounded by the column count and not by the line (it used to build one
+// string per pipe, ~28 bytes each, for every such line of a multi-MiB answer).
+TEST_CASE("parse_generic_rows: a pipe-only line builds no more cells than the declared columns",
+          "[live][model][generic][security]") {
+    const std::string mib_of_pipes(1024 * 1024, '|');
+    for (const char* k : {"hw_disks", "hw_memory", "smart", "volumes", "thermal", "battery"}) {
+        CAPTURE(k);
+        const auto kind = live::resolve_dashboard_kind(k);
+        REQUIRE(kind);
+        const auto g = live::parse_generic_rows(*kind, kind->row_prefix + mib_of_pipes + "\n");
+        REQUIRE(g.rows.size() == 1);
+        CHECK(g.rows[0].size() == kind->columns.size());
+        // No spare capacity: the vector was reserved for the prefix plus the columns and no more.
+        CHECK(g.rows[0].capacity() <= kind->columns.size() + 1);
+        for (const auto& cell : g.rows[0])
+            CHECK(cell.empty());
+        CHECK(g.raw_rows.empty());
+    }
+    // The kept cells are unchanged by the bound: a row longer than the columns keeps the first ones.
+    const auto th = live::resolve_dashboard_kind("thermal");
+    const auto g = live::parse_generic_rows(*th, "thermal|ok|zone|1.5|x|y|z|w\n");
+    REQUIRE(g.rows.size() == 1);
+    CHECK(g.rows[0] == std::vector<std::string>{"ok", "zone", "1.5"});
+    // pipe_fields: a bound stops the split, unbounded keeps every field.
+    CHECK(live::pipe_fields("a|b|c|d", 2) == std::vector<std::string>{"a", "b"});
+    CHECK(live::pipe_fields("a|b|c|d", 4) == std::vector<std::string>{"a", "b", "c", "d"});
+    CHECK(live::pipe_fields("a|b", 5) == std::vector<std::string>{"a", "b"});
+    CHECK(live::pipe_fields("a|b|c|d") == std::vector<std::string>{"a", "b", "c", "d"});
+    CHECK(live::pipe_fields("").size() == 1);
+    // parse_disk reads five fields and stops there.
+    const auto d = live::parse_disk("disk|/|10|5|50|" + mib_of_pipes + "\n");
+    REQUIRE(d.rows.size() == 1);
+    CHECK(d.rows[0].percent_used == 50);
+}
+
 // What parse_generic_rows ACTUALLY does with its two bounds (the code applies two checks, not
 // one shared cap): a raw (foreign-prefix) line is kept only while rows + raw_rows is below
 // kMaxLiveRows, and a data row is kept until rows alone reaches kMaxLiveRows, then parsing
@@ -505,4 +615,278 @@ TEST_CASE("live parsers: generic rows bound rows and raw rows by two separate ch
         CHECK(g.rows.size() == kCap - 5);
         CHECK(g.raw_rows.size() == 5); // (kCap - 5) + 5 == kCap, the 6th raw line is dropped
     }
+}
+
+// ── Per-kind JSON-surface fields (the kind table's empty / status-row / cap decisions) ───────
+
+TEST_CASE("live kind table: status_rows exist only on generic kinds, and every generic kind's tests are in range",
+          "[live][model][notes]") {
+    for (const auto& k : all_kinds()) {
+        const auto d = live::resolve_dashboard_kind(k);
+        REQUIRE(d);
+        CAPTURE(k);
+        if (d->columns.empty()) {
+            CHECK(d->status_rows.empty());
+            continue;
+        }
+        for (const auto& conj : d->status_rows) {
+            CHECK_FALSE(conj.empty());
+            for (const auto& t : conj)
+                CHECK(t.column < d->columns.size());
+        }
+    }
+    // The kinds that name status rows are exactly these (a new generic kind states its own).
+    std::set<std::string> with;
+    for (const auto& k : all_kinds())
+        if (!live::resolve_dashboard_kind(k)->status_rows.empty())
+            with.insert(k);
+    CHECK(with == std::set<std::string>{"hw_disks", "hw_memory", "hw_processors", "hw_drivers",
+                                        "battery", "thermal", "smart", "volumes"});
+}
+
+TEST_CASE("live kind table: empty_is_normal and the MCP row caps are the recorded per-kind decisions",
+          "[live][model][notes]") {
+    std::set<std::string> normal;
+    for (const auto& k : all_kinds())
+        if (live::resolve_dashboard_kind(k)->empty_is_normal)
+            normal.insert(k);
+    CHECK(normal == std::set<std::string>{"hw_drivers", "battery", "thermal", "smart", "volumes"});
+    const std::map<std::string, std::size_t> caps{
+        {"processes", 1000}, {"hw_drivers", 1000}, {"disk", 16},     {"hw_disks", 256},
+        {"hw_memory", 256},  {"hw_processors", 256}, {"battery", 64}, {"thermal", 256},
+        {"smart", 128},      {"volumes", 256}};
+    for (const auto& [k, cap] : caps) {
+        CAPTURE(k);
+        CHECK(live::resolve_dashboard_kind(k)->mcp_max_rows == cap);
+    }
+}
+
+TEST_CASE("is_status_row: a conjunction needs every test, a negated test means differs, a missing column is empty",
+          "[live][model][notes]") {
+    live::LiveKind k;
+    k.status_rows = {{{0, "a", true}, {1, "b", true}}, {{2, "x", false}}};
+    CHECK(live::is_status_row(k, {"a", "b", "c"}));
+    CHECK_FALSE(live::is_status_row(k, {"a", "z", "x"}));   // first needs both, second needs != x
+    CHECK(live::is_status_row(k, {"q", "q", "y"}));          // second entry: column 2 differs from x
+    CHECK(live::is_status_row(k, {"q", "q"}));               // a missing column reads as "", which differs from x
+    CHECK_FALSE(live::is_status_row(k, {"q", "q", "x"}));
+    live::LiveKind none;
+    CHECK_FALSE(live::is_status_row(none, {"a"}));
+}
+
+TEST_CASE("live parsers: the cap-hit signal is set only when a further row existed", "[live][model][cap]") {
+    const auto lk = live::resolve_dashboard_kind("battery");
+    REQUIRE(lk);
+    const auto rows = [](std::size_t n) {
+        std::string s;
+        for (std::size_t i = 0; i < n; ++i)
+            s += "battery|1|ok|1|-1|-1|-1\n";
+        return s;
+    };
+    CHECK_FALSE(live::parse_generic_rows(*lk, rows(live::kMaxLiveRows - 1)).rows_capped);
+    CHECK_FALSE(live::parse_generic_rows(*lk, rows(live::kMaxLiveRows)).rows_capped);
+    const auto over = live::parse_generic_rows(*lk, rows(live::kMaxLiveRows + 1));
+    CHECK(over.rows_capped);
+    CHECK(over.rows.size() == live::kMaxLiveRows);
+
+    std::string disks;
+    for (std::size_t i = 0; i < live::kMaxLiveRows; ++i)
+        disks += "disk|/|10|5|50\n";
+    CHECK_FALSE(live::parse_disk(disks).rows_capped);
+    CHECK(live::parse_disk(disks + "disk|/|10|5|50\n").rows_capped);
+    // A short (unparsed) row past the bound is not a further row.
+    CHECK_FALSE(live::parse_disk(disks + "disk|/|10\n").rows_capped);
+}
+
+TEST_CASE("live parsers: skipped lines are reported in order and bounded", "[live][model][notes]") {
+    std::vector<std::string> skipped;
+    (void)live::parse_processes("a\nproc|1|x\nproc|2\nb\n", &skipped);
+    CHECK(skipped == std::vector<std::string>{"a", "proc|2", "b"});
+    skipped.clear();
+    (void)live::parse_uptime("uptime_display|1d\nuptime_seconds|zz\nother|1\nplain\n", &skipped);
+    CHECK(skipped == std::vector<std::string>{"uptime_seconds|zz", "other|1", "plain"});
+    skipped.clear();
+    std::string many;
+    for (std::size_t i = 0; i < live::kMaxLiveRows + 10; ++i)
+        many += "z\n";
+    (void)live::parse_processes(many, &skipped);
+    CHECK(skipped.size() == live::kMaxLiveRows);
+    // No sink: the parsers behave as before.
+    CHECK(live::parse_processes("proc|1|x\n").size() == 1);
+}
+
+// C1-CODEX-02 / K5: a skipped (non-data) line past the kMaxLiveRows keep bound is COUNTED, not
+// silently lost, so the note total a renderer reports is the true total.
+TEST_CASE("live parsers: skipped lines dropped at the bound are counted, for every bespoke parser and the generic path",
+          "[live][model][notes]") {
+    constexpr std::size_t kCap = live::kMaxLiveRows;
+    constexpr std::size_t kExtra = 7;
+    const auto repeat = [](const char* line, std::size_t n) {
+        std::string s;
+        for (std::size_t i = 0; i < n; ++i)
+            s += line;
+        return s;
+    };
+    SECTION("processes") {
+        std::vector<std::string> skipped;
+        std::size_t dropped = 0;
+        const auto rows = live::parse_processes(repeat("z\n", kCap + kExtra) + "proc|1|x\n", &skipped, &dropped);
+        CHECK(rows.size() == 1);
+        CHECK(skipped.size() == kCap);
+        CHECK(dropped == kExtra);
+    }
+    SECTION("uptime") {
+        std::vector<std::string> skipped;
+        std::size_t dropped = 0;
+        const auto u = live::parse_uptime(repeat("plain\n", kCap + kExtra) + "uptime_display|1d\n", &skipped, &dropped);
+        CHECK(u.display == "1d");
+        CHECK(skipped.size() == kCap);
+        CHECK(dropped == kExtra);
+    }
+    SECTION("disk") {
+        std::vector<std::string> skipped;
+        std::size_t dropped = 0;
+        const auto d = live::parse_disk(repeat("z\n", kCap + kExtra) + "disk|/|10|5|50\n", &skipped, &dropped);
+        CHECK(d.rows.size() == 1);
+        CHECK(skipped.size() == kCap);
+        CHECK(dropped == kExtra);
+    }
+    SECTION("one line past the bound drops exactly one, and it is counted") {
+        std::vector<std::string> skipped;
+        std::size_t dropped = 0;
+        const auto rows = live::parse_processes(repeat("z\n", kCap + 1) + "proc|1|x\n", &skipped, &dropped);
+        CHECK(rows.size() == 1);
+        CHECK(skipped.size() == kCap);
+        CHECK(dropped == 1);
+        std::vector<std::string> u_skipped;
+        std::size_t u_dropped = 0;
+        (void)live::parse_uptime(repeat("plain\n", kCap + 1) + "uptime_display|1d\n", &u_skipped, &u_dropped);
+        CHECK(u_skipped.size() == kCap);
+        CHECK(u_dropped == 1);
+        std::vector<std::string> d_skipped;
+        std::size_t d_dropped = 0;
+        (void)live::parse_disk(repeat("z\n", kCap + 1) + "disk|/|10|5|50\n", &d_skipped, &d_dropped);
+        CHECK(d_skipped.size() == kCap);
+        CHECK(d_dropped == 1);
+    }
+    SECTION("exactly the bound drops nothing, and no sink counts nothing") {
+        std::vector<std::string> skipped;
+        std::size_t dropped = 0;
+        (void)live::parse_processes(repeat("z\n", kCap), &skipped, &dropped);
+        CHECK(dropped == 0);
+        std::size_t untouched = 0;
+        (void)live::parse_processes(repeat("z\n", kCap + kExtra), nullptr, &untouched);
+        CHECK(untouched == 0); // a caller that keeps nothing counts nothing
+    }
+    SECTION("generic raw lines") {
+        const auto lk = live::resolve_dashboard_kind("battery");
+        REQUIRE(lk);
+        const auto g = live::parse_generic_rows(*lk, repeat("junk\n", kCap + kExtra) + "battery|1|ok|50|-1|-1|-1\n");
+        CHECK(g.rows.size() == 1);
+        CHECK(g.raw_rows.size() == kCap);
+        CHECK(g.raw_rows_capped);
+        CHECK(g.raw_rows_dropped == kExtra);
+        const auto none = live::parse_generic_rows(*lk, repeat("junk\n", kCap));
+        CHECK_FALSE(none.raw_rows_capped);
+        CHECK(none.raw_rows_dropped == 0);
+    }
+}
+
+// ── The published REST contract is pinned to the kind table ──────────────────────────────────
+//
+// The OpenAPI document is a hand-kept literal, so its `kind` enums and the sentence that names the
+// kinds where no data row is normal are checked against the table in both directions: serving
+// another kind, or flipping `empty_is_normal`, fails here until the document follows.
+
+namespace {
+
+// Names in "a, b, c and d" (the prose list the published descriptions use), in order.
+std::vector<std::string> split_name_list(std::string text) {
+    std::vector<std::string> out;
+    std::size_t pos = 0;
+    while (pos < text.size()) {
+        const auto comma = text.find(", ", pos);
+        const auto and_ = text.find(" and ", pos);
+        const auto cut = std::min(comma, and_);
+        if (cut == std::string::npos) {
+            out.push_back(text.substr(pos));
+            break;
+        }
+        out.push_back(text.substr(pos, cut - pos));
+        pos = cut + (cut == comma ? 2 : 5);
+    }
+    return out;
+}
+
+std::vector<std::string> empty_is_normal_tokens_in_table_order() {
+    std::vector<std::string> out;
+    for (const auto& k : live::rest_kind_tokens())
+        if (live::resolve_rest_kind(k)->empty_is_normal)
+            out.push_back(k);
+    return out;
+}
+
+std::vector<std::string> enum_of(const nlohmann::json& schema) {
+    std::vector<std::string> out;
+    for (const auto& v : schema.at("enum"))
+        out.push_back(v.get<std::string>());
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("live kind table: the OpenAPI kind enums and the empty-answer sentence follow the table",
+          "[live][model][openapi]") {
+    const auto spec = nlohmann::json::parse(openapi_spec_json());
+    const auto& post = spec.at("paths").at("/dex/devices/{id}/live").at("post");
+    // The `kind` query parameter.
+    std::vector<std::string> param_enum;
+    for (const auto& prm : post.at("parameters"))
+        if (prm.at("name") == "kind") {
+            CHECK(prm.at("in") == "query");
+            CHECK(prm.at("required") == true);
+            param_enum = enum_of(prm.at("schema"));
+        }
+    CHECK(param_enum == live::rest_kind_tokens());
+    // The `kind` of the response object.
+    const auto& result = spec.at("components").at("schemas").at("DexLiveResult");
+    CHECK(enum_of(result.at("properties").at("kind")) == live::rest_kind_tokens());
+    // result_status: the closed vocabulary, in severity order, and always present.
+    std::vector<std::string> statuses;
+    for (const auto s : live::kAllLiveResultStatuses)
+        statuses.emplace_back(live::to_token(s));
+    CHECK(enum_of(result.at("properties").at("result_status")) == statuses);
+    CHECK(result.at("required") == nlohmann::json::array({"kind", "result_status"}));
+    // The "empty rows mean the read failed" wording names every status that says so (all but
+    // undeclared and ok), in the order of the vocabulary: permission_denied included.
+    std::string failed_statuses;
+    for (std::size_t i = 2; i < statuses.size(); ++i)
+        failed_statuses += (i == 2 ? "" : (i + 1 == statuses.size() ? " or " : ", ")) + statuses[i];
+    CHECK(result.at("properties").at("result_status").at("description").get<std::string>().find(
+              failed_statuses + " with empty rows means the read failed") != std::string::npos);
+    CHECK(post.at("description").get<std::string>().find("a " + failed_statuses +
+                                                         " answer with empty rows is a read that failed") !=
+          std::string::npos);
+    // The operation says which kinds answer 200 with no data row: exactly the table's set.
+    const std::string description = post.at("description").get<std::string>();
+    const std::string lead = "For ";
+    const std::string tail = " an answer with no data row is a 200 with count 0";
+    const auto end = description.find(tail);
+    REQUIRE(end != std::string::npos);
+    const auto start = description.rfind(lead, end);
+    REQUIRE(start != std::string::npos);
+    CHECK(split_name_list(description.substr(start + lead.size(), end - start - lead.size())) ==
+          empty_is_normal_tokens_in_table_order());
+    // The 400 text the route answers lists the same kinds.
+    CHECK(live::rest_kind_list("|") ==
+          "uptime|processes|disk|hw_disks|hw_memory|hw_processors|hw_drivers|battery|thermal|smart|volumes");
+}
+
+TEST_CASE("kAllKindLabels: unknown is the last entry and every other entry is a table token",
+          "[live][model][outcome]") {
+    // Mirrors the static_assert in live_outcome.hpp (kind_label stops one short of the last entry).
+    CHECK(live::kAllKindLabels.back() == "unknown");
+    CHECK(live::kAllKindLabels.size() == all_kinds().size() + 1);
+    for (std::size_t i = 0; i + 1 < live::kAllKindLabels.size(); ++i)
+        CHECK(live::kAllKindLabels[i] != "unknown");
 }

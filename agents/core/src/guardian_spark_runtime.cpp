@@ -2171,7 +2171,8 @@ GuardianSparkRuntime::attach_rule(std::string rule_id, SparkSpec spec, RuleAsser
     };
 
     AttachCoreResult core = attach_core(key, std::move(rule_id), std::move(spec),
-                                       std::move(assertion), emit_compliant_edge, arm_claim);
+                                       std::move(assertion), emit_compliant_edge,
+                                       VerdictResync::No, arm_claim);
     switch (core.state) {
     case AttachCoreState::Armed:
         return core.generation;
@@ -2279,8 +2280,13 @@ GuardianSparkRuntime::ReceiptStatus
 GuardianSparkRuntime::receipt_status(const ArmReceipt& receipt) const {
     if (!receipt.claim)
         return ReceiptStatus::Failed; // nothing to observe
-    std::lock_guard<std::mutex> lk{registry_mu_};
-    return classify_claim_end(receipt.claim->end);
+    std::unique_lock<std::mutex> lk{registry_mu_};
+    const auto out = classify_claim_end(receipt.claim->end);
+    auto hook = take_receipt_read_hook_locked();
+    lk.unlock();
+    if (hook)
+        hook(ReceiptReadSite::Status);
+    return out;
 }
 
 bool GuardianSparkRuntime::is_terminal(const ArmReceipt& receipt) const {
@@ -2387,23 +2393,34 @@ GuardianSparkRuntime::WedgeAwareStatus
 GuardianSparkRuntime::receipt_status_wedge_aware(const ArmReceipt& receipt) const {
     if (!receipt.claim)
         return WedgeAwareStatus{}; // Failed, flags false - nothing to observe
-    std::lock_guard<std::mutex> lk{registry_mu_};
-    const auto& claim = receipt.claim;
     WedgeAwareStatus out;
-    out.status = classify_claim_end(claim->end);
-    if (out.status == ReceiptStatus::Wedged) {
-        const auto episode = wedge_episode_locked(claim);
-        out.wedge_eligible = episode == WedgeEpisode::Eligible;
-        out.compensation_pending = episode == WedgeEpisode::CompensationPending;
+    std::function<void(ReceiptReadSite)> hook;
+    {
+        std::lock_guard<std::mutex> lk{registry_mu_};
+        const auto& claim = receipt.claim;
+        out.status = classify_claim_end(claim->end);
+        if (out.status == ReceiptStatus::Wedged) {
+            const auto episode = wedge_episode_locked(claim);
+            out.wedge_eligible = episode == WedgeEpisode::Eligible;
+            out.compensation_pending = episode == WedgeEpisode::CompensationPending;
+        }
+        hook = take_receipt_read_hook_locked();
     }
+    if (hook)
+        hook(ReceiptReadSite::StatusWedgeAware);
     return out;
 }
 
 bool GuardianSparkRuntime::receipt_recovered(const ArmReceipt& receipt) const {
     if (!receipt.claim)
         return false;
-    std::lock_guard<std::mutex> lk{registry_mu_};
-    return generation_committed_locked(*receipt.claim);
+    std::unique_lock<std::mutex> lk{registry_mu_};
+    const bool out = generation_committed_locked(*receipt.claim);
+    auto hook = take_receipt_read_hook_locked();
+    lk.unlock();
+    if (hook)
+        hook(ReceiptReadSite::Recovered);
+    return out;
 }
 
 bool GuardianSparkRuntime::receipt_wedge_k_eligible(const ArmReceipt& receipt) const {
@@ -2417,10 +2434,19 @@ GuardianSparkRuntime::RecoveryStatus
 GuardianSparkRuntime::receipt_recovery_status(const ArmReceipt& receipt) const {
     if (!receipt.claim)
         return RecoveryStatus::Blocking;
-    std::lock_guard<std::mutex> lk{registry_mu_};
-    const auto& claim = receipt.claim;
-    // Every predicate observes the same instant under this one lock. Recovered keeps
-    // first priority (an adopted claim is never an outstanding wedge).
+    std::unique_lock<std::mutex> lk{registry_mu_};
+    const auto out = recovery_status_locked(receipt.claim);
+    auto hook = take_receipt_read_hook_locked();
+    lk.unlock();
+    if (hook)
+        hook(ReceiptReadSite::RecoveryStatus);
+    return out;
+}
+
+GuardianSparkRuntime::RecoveryStatus
+GuardianSparkRuntime::recovery_status_locked(const std::shared_ptr<KeyClaim>& claim) const noexcept {
+    // Every predicate observes the same instant under the caller's registry_mu_ hold.
+    // Recovered keeps first priority (an adopted claim is never an outstanding wedge).
     if (generation_committed_locked(*claim))
         return RecoveryStatus::Recovered;
     switch (wedge_episode_locked(claim)) {
@@ -2434,9 +2460,20 @@ GuardianSparkRuntime::receipt_recovery_status(const ArmReceipt& receipt) const {
     return RecoveryStatus::Blocking;
 }
 
+std::function<void(GuardianSparkRuntime::ReceiptReadSite)>
+GuardianSparkRuntime::take_receipt_read_hook_locked() const {
+    if (receipt_read_hook_for_test_) {
+        auto h = std::move(receipt_read_hook_for_test_);
+        receipt_read_hook_for_test_ = nullptr;
+        return h;
+    }
+    return {};
+}
+
 std::expected<GuardianSparkRuntime::ArmOutcome, GuardianSparkRuntime::ArmError>
 GuardianSparkRuntime::attach_rule(NonWaiting, std::string rule_id, SparkSpec spec,
-                                  RuleAssertion assertion, bool emit_compliant_edge) {
+                                  RuleAssertion assertion, bool emit_compliant_edge,
+                                  VerdictResync resync) {
     const std::string key = spark_key(spec);
     std::shared_ptr<KeyClaim> arm_claim; // written by attach_core() iff it returns Pending
 
@@ -2469,12 +2506,14 @@ GuardianSparkRuntime::attach_rule(NonWaiting, std::string rule_id, SparkSpec spe
     };
 
     AttachCoreResult core = attach_core(key, std::move(rule_id), std::move(spec),
-                                       std::move(assertion), emit_compliant_edge, arm_claim);
+                                       std::move(assertion), emit_compliant_edge, resync,
+                                       arm_claim);
     switch (core.state) {
     case AttachCoreState::Armed:
         return ArmOutcome{.kind = ArmOutcomeKind::Armed, .generation = core.generation,
                           .receipt = {}, .skipped = core.skipped,
-                          .rebuild_reason = core.rebuild_reason};
+                          .rebuild_reason = core.rebuild_reason,
+                          .verdict_forced = core.verdict_forced};
     case AttachCoreState::Failed:
         // rung 9c PR-5c round 2 (#4221): carry attach_core()'s own
         // prior_state_preserved bit through to the caller - see ArmError's doc
@@ -2511,7 +2550,8 @@ GuardianSparkRuntime::attach_rule(NonWaiting, std::string rule_id, SparkSpec spe
         // rule_id/spec reaching this key.
         return ArmOutcome{.kind = ArmOutcomeKind::Accepted, .generation = 0,
                           .receipt = ArmReceipt{core.claim}, .skipped = core.skipped,
-                          .rebuild_reason = core.rebuild_reason};
+                          .rebuild_reason = core.rebuild_reason,
+                          .verdict_forced = core.verdict_forced};
     }
 
     // Astra opine review, Blocker 1 step 3: "Reacquire registry_mu_ and inspect this
@@ -3174,7 +3214,7 @@ void GuardianSparkRuntime::sweep_key_health(bool report_dead) {
 GuardianSparkRuntime::AttachCoreResult
 GuardianSparkRuntime::attach_core(const std::string& key, std::string rule_id, SparkSpec spec,
                                   RuleAssertion assertion, bool emit_compliant_edge,
-                                  std::shared_ptr<KeyClaim>& arm_claim) {
+                                  VerdictResync resync, std::shared_ptr<KeyClaim>& arm_claim) {
     // #2233 item 3: File/Registry/Service arm off registry_mu_; every other type
     // stays inline (see io_class_for_spark_type's doc).
     const std::optional<IoClass> io_class = io_class_for_spark_type(spec.type);
@@ -3341,6 +3381,42 @@ GuardianSparkRuntime::attach_core(const std::string& key, std::string rule_id, S
         auto reuse = reuse_existing_locked(key, rule_id, spec, *rg, health_probe);
         if (reuse) {
             reuse->skipped = true; // reported up so apply_rules can name the preserved rule
+            // #5718: a push carrying emit_verdicts asks a healthy, unchanged, COMMITTED rule for a
+            // fresh verdict. Only the Armed skip qualifies: a Reobserved skip (this rule's own
+            // identical arm still in flight, or a retained wedge re-observed above) sets no bit,
+            // because that arm's commit reseeds pending_initial and the first Known eval emits
+            // by itself. The bit goes on the LIVE generation in rules_, never on `rg`, which here
+            // is the freshly built pushed generation and is discarded on this return.
+            if (resync == VerdictResync::Yes && reuse->state == AttachCoreState::Armed) {
+                // The waker copy can throw; nothing has been mutated yet, so a throw leaves
+                // nothing behind (the property stated before the first mutation below). The copy
+                // stays first, ahead of the mark; it is invoked below only if a rule was marked.
+                waker = pending_initial_waker_;
+                // Only a generation that can emit a compliant verdict is ever marked: a forced
+                // pass over a generation attached with emit_compliant_edge == false, when it reads
+                // compliant, yields no verdict-bearing entry, so it would clear the bits having
+                // emitted nothing and the request would be consumed with no verdict (#5718).
+                // Refusing here leaves no bit that could be consumed that way and reports
+                // verdict_forced=false, so the caller's marked count stays honest. The refusal
+                // also withholds a drift re-emit for such a generation, deliberately: decide_emit
+                // gates only the compliant edge, so a forced pass over a DRIFTED generation would
+                // still emit drift.detected, but the combination is unreachable in production,
+                // which always passes emit_compliant_edge == true.
+                if (const auto live = rules_.find(rule_id);
+                    live != rules_.end() && live->second->emit_compliant_edge) {
+                    live->second->force_verdict = true;
+                    live->second->force_verdict_deferred = false; // a new request: one more attempt
+                    reuse->verdict_forced = true;
+                }
+                AttachCoreResult skipped_out = std::move(*reuse);
+                lk.unlock();
+                // Wake the drain worker only when this skip marked a rule: a skip that marked
+                // nothing (the refusal above, or a rule that vanished from rules_) leaves it
+                // nothing to serve. This one condition covers both unmarked cases.
+                if (skipped_out.verdict_forced && waker)
+                    waker();
+                return skipped_out;
+            }
             return std::move(*reuse);
         }
         rebuild_reason = reuse.error();
@@ -4499,7 +4575,28 @@ void GuardianSparkRuntime::evaluate_key(const std::string& key, EvalReason reaso
 
             // copy-eval-enqueue-commit: eval mutates a COPY; commit only if what we
             // needed to buffer was accepted, else leave the eval pending for retry.
+            // #5718 freshness contract: a forced-verdict request made at time T (the SET, under
+            // registry_mu_) is satisfied by the FIRST pass for this key whose commit section runs
+            // after T, even when that pass's blocking read started before T. Passes for one key
+            // are serialised by eval_mu, so that read is the newest observation of the key that
+            // exists at commit time; any later change produces its own Event or lane pass and its
+            // own edge, because the forced pass commits last_compliant. The staleness bound is
+            // one read duration. The bit is read HERE, never in the plan snapshot, so a request
+            // that lands during the read is still served by this pass. The scratch copy and the
+            // commit below are one registry_mu_ hold, so the bit cannot change between them.
+            // Resetting the scratch decider makes a compliant read an edge again and lets a drift
+            // re-emit inside its debounce window; `suppressed` is left alone so the forced
+            // drift.detected carries the true collapsed_count, and `in_unknown` is left alone.
+            // A generation with emit_compliant_edge == false cannot produce a compliant verdict
+            // (production always passes true), so attach_core never sets force_verdict on one:
+            // the request is refused at the set site, and this commit can only consume a bit
+            // that a verdict-capable generation was given.
+            const bool forced = rg->force_verdict;
             RuleEvalState scratch = rg->eval;
+            if (forced) {
+                scratch.emit.last_compliant.reset();
+                scratch.emit.last_emit.reset();
+            }
             const EvalOutcome out =
                 eval_rule(spec, rg->assertion, scratch, now, rg->emit_compliant_edge,
                           is_file ? &file_read : nullptr, is_reg ? &reg_read : nullptr,
@@ -4613,11 +4710,17 @@ void GuardianSparkRuntime::evaluate_key(const std::string& key, EvalReason reaso
                 }
             }
 
-            if (!accepted)
+            if (!accepted) {
+                // #5718: the forced pass used this request's priority-lane attempt; the bit stays
+                // set (a pass for another reason still owes the verdict) but the key leaves
+                // keys_with_forced_verdict() until a new request.
+                if (forced)
+                    rg->force_verdict_deferred = true;
                 continue; // outbox full: RuleEvalState scratch stays uncommitted (nothing
                           // written to rg->eval/last_unhealthy_emit), so eval retries the
                           // identical read next pass. The M1 demotion bookkeeping above
                           // already ran on this same read, unaffected by the rejection (#2992).
+            }
             if (had_entries)
                 enqueued_any = true;
 
@@ -4652,6 +4755,21 @@ void GuardianSparkRuntime::evaluate_key(const std::string& key, EvalReason reaso
             }
 
             rg->eval = std::move(scratch); // COMMIT
+            // #5718: any committed pass satisfies the request: a Known compliant read (the
+            // guard.compliant entry), a Known drifted read (drift.detected) or an Unknown edge
+            // (guard.unhealthy, itself a census verdict). Both bits clear together. A REPEAT
+            // Unknown (no edge, refresh not due, so no entry) cannot clear the bit silently:
+            // the bit is only ever SET on a committed generation whose eval.in_unknown is false
+            // (reuse_existing_locked rebuilds an in_unknown rule with UnknownEpisode, so such a
+            // rule is never marked); in_unknown is written only on the scratch copy, which this
+            // section commits in the same registry_mu_ hold that clears the bit; and this is the
+            // only commit of rg->eval. So the first committed pass after a SET always starts
+            // from in_unknown == false, and an Unknown read there is the edge and emits. A pass
+            // whose enqueue is rejected commits nothing and defers the bit instead (above).
+            if (forced) {
+                rg->force_verdict = false;
+                rg->force_verdict_deferred = false;
+            }
             // M1: every committed repeat Unknown is counted on exactly one of these two
             // channels - REFRESHED (put on the wire) or SUPPRESSED (not) - so the
             // edge/refresh split is observable, never silent (Option-A: every loss/
@@ -5703,6 +5821,36 @@ std::vector<std::string> GuardianSparkRuntime::keys_with_pending_initial() const
     return out;
 }
 
+std::vector<std::string> GuardianSparkRuntime::keys_with_forced_verdict(std::size_t max_keys) const {
+    std::lock_guard<std::mutex> lk{registry_mu_};
+    std::vector<std::string> out;
+    for (const auto& entry : keys_) {
+        const std::string& key = entry.first;
+        if (out.size() >= max_keys)
+            break;
+        for (const std::string& rid : index_->rules_for(key)) {
+            const auto rit = rules_.find(rid);
+            if (rit == rules_.end() || !rit->second->active)
+                continue;
+            if (rit->second->force_verdict && !rit->second->force_verdict_deferred) {
+                out.push_back(key);
+                break;
+            }
+        }
+    }
+    return out;
+}
+
+std::optional<GuardianSparkRuntime::ForceVerdictState>
+GuardianSparkRuntime::force_verdict_state_for_test(const std::string& rule_id) const {
+    std::lock_guard<std::mutex> lk{registry_mu_};
+    const auto it = rules_.find(rule_id);
+    if (it == rules_.end())
+        return std::nullopt;
+    return ForceVerdictState{.forced = it->second->force_verdict,
+                             .deferred = it->second->force_verdict_deferred};
+}
+
 void GuardianSparkRuntime::set_drain_fault_point_for_test(int point) noexcept {
     drain_fault_point_for_test_.store(point);
 }
@@ -5736,6 +5884,16 @@ void GuardianSparkRuntime::set_dispatch_entry_hook_for_test(std::function<void()
 void GuardianSparkRuntime::set_attach_resume_hook_for_test(std::function<void()> hook) {
     std::lock_guard<std::mutex> lk{registry_mu_};
     attach_resume_hook_for_test_ = std::move(hook);
+}
+
+void GuardianSparkRuntime::set_receipt_read_hook_for_test(std::function<void(ReceiptReadSite)> hook) {
+    // The swap leaves the previous callable in the by-value parameter `hook`, which
+    // outlives the inner block, so it is destroyed after registry_mu_ is released and a
+    // callable whose destructor re-enters the runtime cannot self-deadlock.
+    {
+        std::lock_guard<std::mutex> lk{registry_mu_};
+        receipt_read_hook_for_test_.swap(hook);
+    }
 }
 
 void GuardianSparkRuntime::set_pending_initial_waker(std::function<void()> waker) {

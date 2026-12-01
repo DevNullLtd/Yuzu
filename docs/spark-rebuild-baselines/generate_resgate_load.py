@@ -272,13 +272,31 @@ def delete_rule(op, rule_id):
         return False
 
 
-def push_full_sync(op):
+def push_full_sync(op, ack_empty=False):
+    """Sends a fleet-wide full_sync push. Returns True when the server accepted it.
+
+    A full_sync that would send no enabled rule of a deployed Baseline converges every agent to
+    zero guards, and the server refuses it with 400 unless acknowledge_empty_rule_set is true. The
+    teardown paths below delete the Baseline and every rule first, so their push is exactly that
+    and passes ack_empty=True. The arm paths do NOT push: the Baseline deploy fires its own
+    fleet-wide full_sync, and a push before the deploy would be refused on a fresh rig (the effective
+    set is empty until a Baseline is deployed). A refusal prints the server's message instead of
+    raising an HTTPError traceback."""
+    body = {"full_sync": True}
+    if ack_empty:
+        body["acknowledge_empty_rule_set"] = True
     req = urllib.request.Request(
         BASE + "/api/v1/guaranteed-state/push",
-        data=json.dumps({"full_sync": True}).encode(),
+        data=json.dumps(body).encode(),
         headers={"Content-Type": "application/json"},
     )
-    op.open(req, timeout=15)
+    try:
+        op.open(req, timeout=15)
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode("utf-8", "replace")[:300]
+        print(f"[resgate-load] full_sync push refused: HTTP {e.code}: {detail}", file=sys.stderr)
+        return False
+    return True
 
 
 # -- Baseline plumbing (shared by both load profiles) ------------------------
@@ -421,17 +439,18 @@ def cmd_arm(op, scratch_dir):
 
     rules = all_rules(scratch_dir)
     failed, reused = _post_all(op, rules)
-    push_full_sync(op)
+    # No full_sync here: the Baseline deploy below fires its own fleet-wide one, and a push before
+    # a Baseline is deployed is refused by the server's empty-rule-set guard.
     try:
         baseline_id = ensure_deployed_baseline(op, BASELINE_NAME, [r["name"] for r in rules])
     except Exception as e:  # noqa: BLE001
-        print(f"[resgate-load] armed {3*N - failed}/{3*N} guards ({reused} reused), pushed "
-              f"full_sync, but BASELINE DEPLOY FAILED: {e} - rules exist but reach NO agent "
+        print(f"[resgate-load] armed {3*N - failed}/{3*N} guards ({reused} reused), "
+              f"but BASELINE DEPLOY FAILED: {e} - rules exist but reach NO agent "
               f"until a Baseline covering them is deployed (see the module docstring)",
               file=sys.stderr)
         return 1
     print(f"[resgate-load] armed {3*N - failed}/{3*N} guards ({reused} reused), deployed "
-          f"baseline '{BASELINE_NAME}' ({baseline_id}), pushed full_sync")
+          f"baseline '{BASELINE_NAME}' ({baseline_id}; the deploy fired the fleet-wide full_sync)")
     return 1 if failed else 0
 
 
@@ -446,10 +465,11 @@ def cmd_teardown(op):
     for rule in all_rules("C:\\YuzuResGate"):
         if not delete_rule(op, rule["rule_id"]):
             failed += 1
-    push_full_sync(op)
-    print(f"[resgate-load] deleted {3*N - failed}/{3*N} guards, pushed full_sync "
+    pushed = push_full_sync(op, ack_empty=True)
+    print(f"[resgate-load] deleted {3*N - failed}/{3*N} guards, "
+          f"{'pushed full_sync' if pushed else 'full_sync push REFUSED (see above)'} "
           f"(scratch dir + registry keys NOT auto-removed - clean up by hand if desired)")
-    return 1 if failed else 0
+    return 1 if (failed or not pushed) else 0
 
 
 def cmd_arm_errored(op, denied_dir, denied_hive_key):
@@ -460,17 +480,17 @@ def cmd_arm_errored(op, denied_dir, denied_hive_key):
     # (a manual read as the agent's own account should fail) before arming.
     rules = all_rules_errored(denied_dir, denied_hive_key)
     failed, reused = _post_all(op, rules)
-    push_full_sync(op)
+    # No full_sync here (see cmd_arm): the Baseline deploy fires its own.
     try:
         baseline_id = ensure_deployed_baseline(op, ERR_BASELINE_NAME, [r["name"] for r in rules])
     except Exception as e:  # noqa: BLE001
         print(f"[resgate-load] armed-errored {2*N - failed}/{2*N} guards ({reused} reused), "
-              f"pushed full_sync, but BASELINE DEPLOY FAILED: {e} - rules exist but reach NO "
+              f"but BASELINE DEPLOY FAILED: {e} - rules exist but reach NO "
               f"agent until a Baseline covering them is deployed (see the module docstring)",
               file=sys.stderr)
         return 1
     print(f"[resgate-load] armed-errored {2*N - failed}/{2*N} guards ({reused} reused), "
-          f"deployed baseline '{ERR_BASELINE_NAME}' ({baseline_id}), pushed full_sync")
+          f"deployed baseline '{ERR_BASELINE_NAME}' ({baseline_id}; the deploy fired the fleet-wide full_sync)")
     return 1 if failed else 0
 
 
@@ -485,10 +505,11 @@ def cmd_teardown_errored(op, denied_dir, denied_hive_key):
     for rule in all_rules_errored(denied_dir, denied_hive_key):
         if not delete_rule(op, rule["rule_id"]):
             failed += 1
-    push_full_sync(op)
-    print(f"[resgate-load] deleted-errored {2*N - failed}/{2*N} guards, pushed full_sync "
+    pushed = push_full_sync(op, ack_empty=True)
+    print(f"[resgate-load] deleted-errored {2*N - failed}/{2*N} guards, "
+          f"{'pushed full_sync' if pushed else 'full_sync push REFUSED (see above)'} "
           f"(deny-ACL dir/key NOT auto-removed - clean up by hand)")
-    return 1 if failed else 0
+    return 1 if (failed or not pushed) else 0
 
 
 def main():

@@ -49,7 +49,7 @@ using yuzu::server::twin_table::kExpectedTwins;
 namespace {
 
 // Registry tools that no ledger row names as its mcp_twin yet. Shrink-only: ledger a tool rather
-// than adding a name here. The set holds four names, for one reason: each has a REST twin that
+// than adding a name here. The set holds five names, for one reason: each has a REST twin that
 // exists only under /api/v1, and the ledger keys rows on fragment/legacy routes (a v1-keyed row is
 // legal only with an `exception:` status, which would be false for a tool that HAS a twin), so no
 // legal row exists yet. #6700 decides the row shape.
@@ -58,11 +58,15 @@ namespace {
 //  - `list_hardware_ci_records` (REST twin GET /api/v1/hardware-ci): the name was added with the
 //    bulk device-CI read, for the same reason. The owner's approval of that exception is
 //    recorded on #6700.
-// The change that lands #6700's row shape deletes all four names and lowers the cap back to 0.
+//  - `list_device_removals` (REST twin GET /api/v1/inventory/removals): the device removals feed,
+//    for the same reason (a v1-only route has no legal ledger row yet). The owner approved this
+//    name on 2026-11-27 (Dave); the ruling is to be posted on #6700 at push time (the hardware
+//    entry's approval does not cover it).
+// The change that lands #6700's row shape deletes all five names and lowers the cap back to 0.
 const std::set<std::string> kLedgerBackfill{"export_crypto_cbom", "list_crypto_widgets",
                                             "set_crypto_dashboard_layout",
-                                            "list_hardware_ci_records"};
-constexpr std::size_t kLedgerBackfillCap = 4;
+                                            "list_hardware_ci_records", "list_device_removals"};
+constexpr std::size_t kLedgerBackfillCap = 5;
 
 // Registry tools with no kExpectedTwins row yet. discover_routes is ledgered (settings.json) but
 // its gate is not pinned in the twin table. Shrink-only: delete the entry when the row lands.
