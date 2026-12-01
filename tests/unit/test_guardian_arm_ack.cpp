@@ -20,7 +20,9 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <cstdio>
+#include <exception>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -30,6 +32,7 @@
 #include <thread>
 #include <tuple>
 #include <variant>
+#include <vector>
 
 using namespace yuzu::agent;
 namespace gpb = ::yuzu::guardian::v1;
@@ -3389,5 +3392,420 @@ TEST_CASE("GuardianArmAckLedger: a late outcome landing BETWEEN two receipt read
         CHECK(f.ledger.failed_receipt_count_for_test() == 0);
         CHECK(f.ledger.failed_id_count_for_test() == 0);
         CHECK(f.ledger.can_advance());
+    }
+}
+
+// ── #5550: the ledger raced against a real late outcome (T2L) ─────────────────────────────
+//
+// Real threads, real scheduling, the runtime's own completion worker. Per iteration a heartbeat
+// actor hammers the ledger (and only the heartbeat touches it while the actors run) and a
+// releaser actor lands the outcome once the heartbeat has seen the pre-state. The case thread
+// builds the pre-state before any thread starts and reads the actors' records only after both
+// joins. No Catch2 macro runs on an actor thread, no actor sleeps, and nothing here hooks the
+// runtime: the deterministic split-read kills live in [5550seam]. What this adds is the
+// per-observation invariants under genuine interleaving, the lock topology, and a body for the
+// ThreadSanitizer run.
+
+namespace {
+
+enum class RaceScenario { AdoptedSuccess, LateFailure, CompensationFinishes };
+enum class RaceLoop { Drain, Decide, Mixed };
+
+/// Cross-thread control flags. Declared BEFORE the rig so they outlive every actor.
+struct RaceShared {
+    std::atomic<bool> abort{false};
+    std::atomic<bool> observed_pre{false};
+    std::atomic<bool> landed{false};
+    std::atomic<bool> land_timed_out{false};
+    std::atomic<bool> heart_done{false};
+};
+
+/// What the heartbeat saw. Owned by the heartbeat while it runs; the case thread reads it only
+/// after the join.
+struct HeartbeatRecord {
+    bool saw_pre = false;
+    bool saw_landed = false;
+    bool timed_out = false;
+    std::uint64_t rounds = 0;
+    std::uint64_t rounds_when_landed = 0;
+    std::uint64_t violations = 0;
+    // The pre-repair snapshot: the state after the promised two post-landing rounds, taken
+    // before any final drain or helper.
+    bool can_advance = false;
+    std::size_t receipts = 0;
+    std::size_t ids = 0;
+    bool decided = false;
+    RD last_decision = RD::Reapply;
+    std::vector<std::string> notes; // capped: the first few violations, for the failure report
+};
+
+constexpr const char* kCompensationClause = "reads compensation_finished while still in flight";
+constexpr std::size_t kMaxRaceNotes = 4;
+
+void note_violation(HeartbeatRecord& rec, const char* what) {
+    ++rec.violations;
+    if (rec.notes.size() < kMaxRaceNotes)
+        rec.notes.emplace_back(std::string{what} + " (round " + std::to_string(rec.rounds + 1) + ")");
+}
+
+/// The heartbeat's tight loop. No sleep, no spin_until, no Catch2 macro, never throws out (the
+/// caller wraps it). Ends two rounds after it sees `landed`, on `abort`, when the releaser gave
+/// up, or at a wall-clock liveness deadline (checked every 1024 rounds so the clock read does
+/// not dilute the loop): never a round-count cap.
+void heartbeat_loop(GuardianArmAckLedger& ledger, RT& rt, const std::string& digest, RaceLoop loop,
+                    RaceShared& sh, HeartbeatRecord& rec) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10} * yuzu::test::kSpinScale;
+    std::uint64_t decisions = 0;
+    const auto round = [&] {
+        std::size_t receipts = 0;
+        std::size_t ids = 0;
+        bool pre_ok = true;
+        switch (loop) {
+        case RaceLoop::Drain: {
+            (void)ledger.drain_locked(rt, 10);
+            const bool can = ledger.can_advance();
+            receipts = ledger.failed_receipt_count_for_test();
+            ids = ledger.failed_id_count_for_test();
+            if (ids != 0)
+                note_violation(rec, "(a)/Drain: a failed id was recorded for an adopted success");
+            if (can && rt.rule_count() != 1)
+                note_violation(rec, "(a)/Drain: can_advance() before the rule was live");
+            rec.can_advance = can;
+            break;
+        }
+        case RaceLoop::Decide: {
+            const auto d = ledger.decide_retry(1, digest, false, rt);
+            rec.decided = true;
+            rec.last_decision = d;
+            if (d != RD::Suppress) {
+                note_violation(rec, "(a)/Decide: an answer other than Suppress while the budget is unspent");
+                pre_ok = false;
+            }
+            // The replacing delta restarts the suppress budget (K1): keep every decision inside
+            // the window where Suppress is mandatory. 8 decisions is below the valve's 10.
+            if (++decisions % 8 == 0)
+                ledger.begin_delta_application(1, digest, 1, NamedRules{});
+            receipts = ledger.failed_receipt_count_for_test();
+            ids = ledger.failed_id_count_for_test();
+            rec.can_advance = ledger.can_advance();
+            break;
+        }
+        case RaceLoop::Mixed: {
+            (void)ledger.drain_locked(rt, 10);
+            rec.last_decision = ledger.decide_retry(1, digest, false, rt);
+            rec.decided = true;
+            const bool can = ledger.can_advance();
+            receipts = ledger.failed_receipt_count_for_test();
+            ids = ledger.failed_id_count_for_test();
+            if (can)
+                note_violation(rec, "(b)/(c): can_advance() while a failure is owed");
+            const auto stats = ledger.arm_stats();
+            if (!stats || static_cast<std::size_t>(stats->failed) != receipts + ids)
+                note_violation(rec, "(b)/(c): resolved_failed != failed_receipts + failed_ids");
+            for (const auto& line : rt.invariant_violations_for_test(/*allow_orphans=*/true))
+                if (line.find(kCompensationClause) != std::string::npos)
+                    note_violation(rec, "(c): a claim reads compensation_finished while in flight");
+            rec.can_advance = can;
+            break;
+        }
+        }
+        rec.receipts = receipts;
+        rec.ids = ids;
+        if (rec.rounds == 0)
+            rec.saw_pre = pre_ok && receipts == 1 && ids == 0;
+    };
+
+    for (;;) {
+        round();
+        ++rec.rounds;
+        if (rec.rounds == 1)
+            sh.observed_pre.store(true);
+        if (sh.abort.load() || sh.land_timed_out.load())
+            break;
+        if (!rec.saw_landed && sh.landed.load()) {
+            rec.saw_landed = true;
+            rec.rounds_when_landed = rec.rounds;
+        }
+        if (rec.saw_landed && rec.rounds >= rec.rounds_when_landed + 2)
+            break;
+        if ((rec.rounds & 1023U) == 0 && std::chrono::steady_clock::now() >= deadline) {
+            rec.timed_out = true;
+            break;
+        }
+    }
+}
+
+/// The releaser: waits for the heartbeat to have seen the pre-state, then lands the outcome with
+/// raw backend calls and waits (liveness bound only) until the runtime shows it. Never calls a
+/// Rig5459 helper, never touches the ledger.
+void releaser_body(FakeBackend& b, RT& rt, const std::string& key, RaceScenario scenario, RaceShared& sh) {
+    while (!sh.observed_pre.load() && !sh.abort.load() && !sh.heart_done.load())
+        std::this_thread::yield();
+    if (!sh.observed_pre.load() || sh.abort.load()) {
+        sh.land_timed_out.store(true);
+        return;
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10} * yuzu::test::kSpinScale;
+    const auto wait_for = [&](auto pred) {
+        while (!pred()) {
+            if (sh.abort.load() || std::chrono::steady_clock::now() >= deadline)
+                return false;
+            std::this_thread::yield();
+        }
+        return true;
+    };
+    bool ok = false;
+    switch (scenario) {
+    case RaceScenario::AdoptedSuccess:
+        b.release_path("/a");
+        ok = wait_for([&] { return rt.rule_count() == 1; });
+        break;
+    case RaceScenario::LateFailure: // fail_arm was set by the case thread before any thread started
+        b.release_path("/a");
+        ok = wait_for([&] { return rt.claim_queue_depth_for_test(key) == 0; });
+        break;
+    case RaceScenario::CompensationFinishes:
+        b.release_disarm();
+        ok = wait_for([&] { return rt.claim_queue_depth_for_test(key) == 0; });
+        break;
+    }
+    (ok ? sh.landed : sh.land_timed_out).store(true);
+}
+
+struct RaceTotals {
+    int iterations = 0;
+    int violating_iterations = 0;
+    std::uint64_t violations = 0;
+    int actor_exceptions = 0;
+    int pre_unobserved = 0;
+    int not_landed = 0;
+    int land_timed_out = 0;
+    int heartbeat_timed_out = 0;
+    int snapshot_bad = 0;
+    int end_bad = 0;
+    std::vector<std::uint64_t> rounds_before_landing; // capped at 64
+    std::vector<std::string> notes;                   // capped
+};
+
+const char* race_name(RaceScenario s, RaceLoop l) {
+    switch (s) {
+    case RaceScenario::AdoptedSuccess:
+        return l == RaceLoop::Drain ? "(a)/Drain" : "(a)/Decide";
+    case RaceScenario::LateFailure:
+        return "(b)/Mixed";
+    case RaceScenario::CompensationFinishes:
+        return "(c)/Mixed";
+    }
+    return "?";
+}
+
+void add_note(RaceTotals& t, std::string s) {
+    if (t.notes.size() < 8)
+        t.notes.push_back(std::move(s));
+}
+
+/// Joins both actors on every exit path. Declared AFTER the rig (so it runs first) and BEFORE
+/// either thread is launched, so a throw from the second thread constructor still unwinds
+/// through a guard that joins the first. Sets abort and releases every gate, then joins.
+struct RaceGuard {
+    RaceShared& sh;
+    FakeBackend& b;
+    std::thread& heart;
+    std::thread& release;
+    ~RaceGuard() {
+        sh.abort.store(true);
+        b.release_disarm();
+        b.release_hang();
+        if (heart.joinable())
+            heart.join();
+        if (release.joinable())
+            release.join();
+    }
+};
+
+RaceTotals run_ledger_race(RaceScenario scenario, RaceLoop loop, int iterations) {
+    RaceTotals t;
+    const bool expect_failure = scenario != RaceScenario::AdoptedSuccess;
+    for (int i = 0; i < iterations; ++i) {
+        RaceShared sh;
+        HeartbeatRecord rec;
+        std::exception_ptr heart_err;
+        std::exception_ptr release_err;
+        Rig5459 f;
+        RT* const rt = f.rt.get(); // taken once, on the case thread
+        const std::string key = Rig5459::key_of("/a");
+
+        // Pre-state, on the case thread, with the REQUIRE-bearing helpers, before any thread.
+        auto w = f.wedge("r1", "/a");
+        f.open_app();
+        f.ledger.add_pending("r1", w);
+        REQUIRE(f.ledger.drain_locked(*rt, 10) == 1);
+        REQUIRE(f.ledger.failed_receipt_count_for_test() == 1);
+        REQUIRE(f.ledger.failed_id_count_for_test() == 0);
+        REQUIRE(f.ledger.obligation_for_test("r1") == OB::FailedReceipt);
+        REQUIRE_FALSE(f.ledger.can_advance());
+        if (scenario == RaceScenario::CompensationFinishes)
+            f.start_compensation("/a");
+        if (scenario == RaceScenario::LateFailure)
+            f.b->fail_arm.store(true); // a fresh rig per iteration, so it never leaks onward
+
+        // Launch through both joins is one bounded exercise: a lock inversion would otherwise
+        // hang to the meson timeout, and a deadline cannot interrupt a blocked mutex.
+        yuzu::test::must_return_within(
+            std::chrono::seconds{60} * yuzu::test::kSpinScale, "T2L ledger race iteration", [&] {
+                std::thread heart;
+                std::thread release;
+                RaceGuard guard{sh, *f.b, heart, release};
+                heart = std::thread([&] {
+                    try {
+                        heartbeat_loop(f.ledger, *rt, f.digest, loop, sh, rec);
+                    } catch (...) {
+                        heart_err = std::current_exception();
+                    }
+                    sh.heart_done.store(true);
+                });
+                release = std::thread([&] {
+                    try {
+                        releaser_body(*f.b, *rt, key, scenario, sh);
+                    } catch (...) {
+                        release_err = std::current_exception();
+                        sh.land_timed_out.store(true);
+                    }
+                });
+                heart.join();
+                release.join();
+            });
+
+        // Join first, then read. A harness failure is never counted as a detector observation.
+        ++t.iterations;
+        const std::string tag = std::string{race_name(scenario, loop)} + " iteration " + std::to_string(i);
+        if (heart_err || release_err) {
+            ++t.actor_exceptions;
+            add_note(t, tag + ": an actor threw");
+        }
+        if (!rec.saw_pre) {
+            ++t.pre_unobserved;
+            add_note(t, tag + ": the first round did not see the pre-state");
+        }
+        if (!rec.saw_landed || !sh.landed.load()) {
+            ++t.not_landed;
+            add_note(t, tag + ": the landing was not seen inside the loop");
+        }
+        if (sh.land_timed_out.load()) {
+            ++t.land_timed_out;
+            add_note(t, tag + ": the releaser's landing wait ran out");
+        }
+        if (rec.timed_out) {
+            ++t.heartbeat_timed_out;
+            add_note(t, tag + ": the heartbeat hit its liveness deadline");
+        }
+        if (rec.violations != 0) {
+            ++t.violating_iterations;
+            t.violations += rec.violations;
+            for (const auto& n : rec.notes)
+                add_note(t, tag + ": " + n);
+        }
+        if (t.rounds_before_landing.size() < 64 && rec.saw_landed)
+            t.rounds_before_landing.push_back(rec.rounds_when_landed);
+
+        // The pre-repair snapshot FIRST: what the loop itself reached, before any final drain.
+        // Decide never drains, so its retained entry is still counted (stale by design) and the
+        // answer it saw is Suppress; the others have reached the settled end state in the loop.
+        const bool snap_ok =
+            loop == RaceLoop::Drain
+                ? (rec.can_advance && rec.receipts == 0 && rec.ids == 0)
+                : loop == RaceLoop::Decide
+                      ? (!rec.can_advance && rec.receipts == 1 && rec.ids == 0 && rec.decided &&
+                         rec.last_decision == RD::Suppress)
+                      : (!rec.can_advance && rec.receipts == 0 && rec.ids == 1 && rec.decided &&
+                         rec.last_decision == RD::Reapply);
+        const std::size_t rules_after = rt->rule_count();
+        const std::size_t depth_after = rt->claim_queue_depth_for_test(key);
+        if (!snap_ok || rules_after != (expect_failure ? 0U : 1U) || depth_after != 0) {
+            ++t.snapshot_bad;
+            add_note(t, tag + ": pre-repair snapshot can_advance=" + std::to_string(rec.can_advance) +
+                            " receipts=" + std::to_string(rec.receipts) + " ids=" + std::to_string(rec.ids) +
+                            " rule_count=" + std::to_string(rules_after) +
+                            " claim_depth=" + std::to_string(depth_after));
+        }
+
+        // Only now one final drain, which confirms the same end state and produces none of it.
+        (void)f.ledger.drain_locked(*rt, 10);
+        const auto stats = f.ledger.arm_stats();
+        const std::size_t receipts = f.ledger.failed_receipt_count_for_test();
+        const std::size_t ids = f.ledger.failed_id_count_for_test();
+        const bool counts_ok = stats && static_cast<std::size_t>(stats->failed) == receipts + ids;
+        const bool end_ok =
+            counts_ok && receipts == 0 &&
+            (expect_failure ? (ids == 1 && !f.ledger.can_advance() && f.retry() == RD::Reapply &&
+                               f.rt->rule_count() == 0)
+                            : (ids == 0 && f.ledger.can_advance() && f.rt->rule_count() == 1 &&
+                               f.b->next.load() == 2));
+        if (!end_ok) {
+            ++t.end_bad;
+            add_note(t, tag + ": end state receipts=" + std::to_string(receipts) + " ids=" + std::to_string(ids) +
+                            " can_advance=" + std::to_string(f.ledger.can_advance()));
+        }
+    }
+    return t;
+}
+
+/// One explicit stderr line per scenario (Catch2 INFO prints only on failure, so it is not a
+/// success-run report), then the assertions. The totals are asserted AFTER the loop so a bad
+/// iteration never stops collection early. No hit-rate figure is asserted anywhere.
+void report_and_check_race(RaceScenario scenario, RaceLoop loop, int iterations) {
+    auto t = run_ledger_race(scenario, loop, iterations);
+    std::sort(t.rounds_before_landing.begin(), t.rounds_before_landing.end());
+    const unsigned long long rmin = t.rounds_before_landing.empty() ? 0 : t.rounds_before_landing.front();
+    const unsigned long long rmed =
+        t.rounds_before_landing.empty() ? 0 : t.rounds_before_landing[t.rounds_before_landing.size() / 2];
+    std::fprintf(stderr,
+                 "[5550race] scenario=%s iterations=%d rounds_before_landing_min=%llu median=%llu "
+                 "violations=%llu violating_iterations=%d actor_exceptions=%d pre_unobserved=%d "
+                 "not_landed=%d land_timed_out=%d heartbeat_timed_out=%d snapshot_bad=%d end_bad=%d\n",
+                 race_name(scenario, loop), t.iterations, rmin, rmed,
+                 static_cast<unsigned long long>(t.violations), t.violating_iterations, t.actor_exceptions,
+                 t.pre_unobserved, t.not_landed, t.land_timed_out, t.heartbeat_timed_out, t.snapshot_bad,
+                 t.end_bad);
+    for (const auto& n : t.notes) {
+        std::fprintf(stderr, "[5550race]   %s\n", n.c_str());
+        UNSCOPED_INFO(n);
+    }
+    CHECK(t.iterations == iterations);
+    CHECK(t.actor_exceptions == 0);
+    CHECK(t.pre_unobserved == 0);
+    CHECK(t.not_landed == 0);
+    CHECK(t.land_timed_out == 0);
+    CHECK(t.heartbeat_timed_out == 0);
+    CHECK(t.violations == 0);
+    CHECK(t.snapshot_bad == 0);
+    CHECK(t.end_bad == 0);
+}
+
+} // namespace
+
+TEST_CASE("GuardianArmAckLedger: the ack ledger raced against a real late outcome keeps its "
+          "per-observation invariants (#5550 light race)",
+          "[spark][ack][5459][5550][5550race]") {
+    // Light case only. Sensitivity lives in (a): a retained entry can read only WedgeEligible
+    // (before) or Recovered (after), so one Blocking reading is a permanent, visible violation.
+    // (b) and (c) are raced for the never-can_advance() invariant, the end state and the
+    // sanitizer exposure (a late failure or a finished compensation reads Blocking either side
+    // of the pop). The Mixed loop also asks the runtime's own invariant accessor for the
+    // compensation clause. (a)/Decide re-opens the application every 8 decisions (a replacing
+    // delta that omits the rule restarts the suppress budget), never ordinary identical retries.
+    // The landing can be at most observed to fall during the loop, not inside a single ledger
+    // call: the deterministic straddle is [5550seam].
+    SECTION("(a) adopted success, Drain loop") {
+        report_and_check_race(RaceScenario::AdoptedSuccess, RaceLoop::Drain, 25);
+    }
+    SECTION("(a) adopted success, Decide loop") {
+        report_and_check_race(RaceScenario::AdoptedSuccess, RaceLoop::Decide, 25);
+    }
+    SECTION("(b) late failure, Mixed loop") {
+        report_and_check_race(RaceScenario::LateFailure, RaceLoop::Mixed, 10);
+    }
+    SECTION("(c) compensation finishes, Mixed loop") {
+        report_and_check_race(RaceScenario::CompensationFinishes, RaceLoop::Mixed, 10);
     }
 }
