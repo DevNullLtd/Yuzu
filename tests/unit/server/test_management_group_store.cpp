@@ -38,9 +38,11 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <future>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 using namespace yuzu::server;
@@ -1662,4 +1664,168 @@ TEST_CASE("ManagementGroupStore: list_groups_checked lists groups and "
     REQUIRE(counts->contains(*full_id));
     CHECK(counts->at(*full_id) == 3);
     CHECK_FALSE(counts->contains(*empty_id));
+}
+
+// ── delete_group_recording_grants: the delete and the list of grants it removes see the same rows ──
+
+namespace {
+GroupRoleAssignment dg_grant(const std::string& group, const std::string& who,
+                             const std::string& role) {
+    GroupRoleAssignment a;
+    a.group_id = group;
+    a.principal_type = "user";
+    a.principal_id = who;
+    a.role_name = role;
+    return a;
+}
+std::string dg_group(ManagementGroupStore& store, const std::string& name,
+                     const std::string& parent = {}) {
+    ManagementGroup g;
+    g.name = name;
+    g.parent_id = parent;
+    g.membership_type = "static";
+    g.created_by = "tester";
+    auto id = store.create_group(g);
+    REQUIRE(id.has_value());
+    return *id;
+}
+} // namespace
+
+TEST_CASE("ManagementGroupStore: delete_group_recording_grants returns the grants of the group "
+          "and every descendant, ordered, and leaves other groups alone",
+          "[pg][management_group][delete_grants]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mgmt_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    ManagementGroupStore store{pool};
+    REQUIRE(store.is_open());
+    const auto parent = dg_group(store, "dg-parent");
+    const auto child = dg_group(store, "dg-child", parent);
+    const auto grandchild = dg_group(store, "dg-grandchild", child);
+    const auto other = dg_group(store, "dg-other");
+    REQUIRE(store.assign_role(dg_grant(parent, "bob", "Viewer")).has_value());
+    REQUIRE(store.assign_role(dg_grant(parent, "alice", "Operator")).has_value());
+    REQUIRE(store.assign_role(dg_grant(grandchild, "carol", "Operator")).has_value());
+    REQUIRE(store.assign_role(dg_grant(other, "dave", "Viewer")).has_value());
+
+    auto res = store.delete_group_recording_grants(parent, 100);
+    REQUIRE(res.has_value());
+    CHECK(res->total == 3);
+    REQUIRE(res->grants.size() == 3);
+    std::vector<std::string> got;
+    for (const auto& g : res->grants)
+        got.push_back(g.group_id + "|" + g.principal_id + "|" + g.role_name);
+    std::vector<std::string> want{parent + "|alice|Operator", parent + "|bob|Viewer",
+                                  grandchild + "|carol|Operator"};
+    std::sort(want.begin(), want.end());
+    // Ordered by group id first, so compare as sets of the same rows in the store's order.
+    auto sorted = got;
+    std::sort(sorted.begin(), sorted.end());
+    CHECK(sorted == want);
+    CHECK(std::is_sorted(res->grants.begin(), res->grants.end(), [](const auto& a, const auto& b) {
+        return std::tie(a.group_id, a.principal_type, a.principal_id, a.role_name) <
+               std::tie(b.group_id, b.principal_type, b.principal_id, b.role_name);
+    }));
+
+    CHECK_FALSE(store.get_group(parent).has_value());
+    CHECK_FALSE(store.get_group(child).has_value());
+    CHECK_FALSE(store.get_group(grandchild).has_value());
+    CHECK(store.get_group(other).has_value());
+    CHECK(store.get_group_roles(other).size() == 1);
+}
+
+TEST_CASE("ManagementGroupStore: delete_group_recording_grants reports the full count when the "
+          "list is cut at the limit",
+          "[pg][management_group][delete_grants]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mgmt_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    ManagementGroupStore store{pool};
+    REQUIRE(store.is_open());
+    const auto gid = dg_group(store, "dg-limit");
+    for (int i = 0; i < 7; ++i)
+        REQUIRE(store.assign_role(dg_grant(gid, "user" + std::to_string(i), "Viewer")).has_value());
+
+    auto res = store.delete_group_recording_grants(gid, 3);
+    REQUIRE(res.has_value());
+    CHECK(res->total == 7);
+    CHECK(res->grants.size() == 3);
+    CHECK_FALSE(store.get_group(gid).has_value()); // all seven grants went with the group
+}
+
+TEST_CASE("ManagementGroupStore: delete_group_recording_grants refuses the root, an unknown group "
+          "and a failed read, and deletes nothing on a failure",
+          "[pg][management_group][delete_grants]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mgmt_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    ManagementGroupStore store{pool};
+    REQUIRE(store.is_open());
+
+    auto root = store.delete_group_recording_grants(ManagementGroupStore::kRootGroupId, 10);
+    REQUIRE_FALSE(root.has_value());
+    CHECK(root.error() == "cannot delete root group");
+    auto missing = store.delete_group_recording_grants("deadbeef0000", 10);
+    REQUIRE_FALSE(missing.has_value());
+    CHECK(missing.error() == "group not found");
+    CHECK_FALSE(mgmt_group_error_is_store_fault(missing.error()));
+
+    const auto gid = dg_group(store, "dg-fail");
+    REQUIRE(store.assign_role(dg_grant(gid, "alice", "Operator")).has_value());
+    {
+        PgConn conn{PQconnectdb(db.dsn().c_str())};
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        PgResult d{PQexec(conn.get(), "ALTER TABLE management_group_store.management_group_roles "
+                                      "RENAME TO mg_roles_renamed")};
+        REQUIRE(d.ok());
+    }
+    auto failed = store.delete_group_recording_grants(gid, 10);
+    REQUIRE_FALSE(failed.has_value());
+    CHECK(mgmt_group_error_is_store_fault(failed.error()));
+    CHECK(failed.error().find("mg_roles_renamed") == std::string::npos);
+    CHECK(failed.error().find("ERROR") == std::string::npos);
+    CHECK(store.get_group(gid).has_value()); // rolled back: nothing deleted
+}
+
+TEST_CASE("ManagementGroupStore: a grant being added while the delete runs is either blocked "
+          "until the delete has read it or refused after it, never removed unlisted",
+          "[pg][management_group][delete_grants]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mgmt_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    ManagementGroupStore store{pool};
+    REQUIRE(store.is_open());
+    const auto gid = dg_group(store, "dg-race");
+    REQUIRE(store.assign_role(dg_grant(gid, "alice", "Operator")).has_value());
+
+    // An uncommitted insert of a grant on the group holds a KEY SHARE lock on the group row. The
+    // delete must wait for it (it locks the group FOR UPDATE), then see and list the grant.
+    PgConn writer{PQconnectdb(db.dsn().c_str())};
+    REQUIRE(PQstatus(writer.get()) == CONNECTION_OK);
+    {
+        PgResult b{PQexec(writer.get(), "BEGIN")};
+        REQUIRE(b.ok());
+        PgResult i{PQexec(writer.get(),
+                          ("INSERT INTO management_group_store.management_group_roles "
+                           "(group_id, principal_type, principal_id, role_name) VALUES ('" +
+                           gid + "', 'user', 'latecomer', 'Viewer')")
+                              .c_str())};
+        REQUIRE(i.ok());
+    }
+    auto fut = std::async(std::launch::async,
+                          [&] { return store.delete_group_recording_grants(gid, 100); });
+    // Blocked behind the open insert: not finished after a generous wait.
+    CHECK(fut.wait_for(std::chrono::milliseconds(400)) == std::future_status::timeout);
+    {
+        PgResult c{PQexec(writer.get(), "COMMIT")};
+        REQUIRE(c.ok());
+    }
+    auto res = fut.get();
+    REQUIRE(res.has_value());
+    CHECK(res->total == 2);
+    bool saw_latecomer = false;
+    for (const auto& g : res->grants)
+        saw_latecomer = saw_latecomer || g.principal_id == "latecomer";
+    CHECK(saw_latecomer);
+    CHECK_FALSE(store.get_group(gid).has_value());
 }

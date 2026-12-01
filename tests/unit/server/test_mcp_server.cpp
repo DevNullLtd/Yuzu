@@ -34504,6 +34504,365 @@ TEST_CASE("MCP update_management_group: RBAC denial (ManagementGroup:Write) bloc
     REQUIRE(res->status == 403);
 }
 
+// ── update_management_group is audit-first (ADR-0033 section 9) ─────────────
+// The same order, rows and tokens as PUT /api/v1/management-groups/{id}
+// (test_rest_mgmt_group_audit_first.cpp): an `attempted` management_group.update row BEFORE the
+// update, refused (kInternalError + retry hint, group unchanged) when it cannot be stored;
+// authority decided again after it; an outcome row with a fixed token; a store fault never
+// echoes the store's text.
+
+namespace {
+
+std::string mg_update_body(const nlohmann::json& arguments, int id = 1) {
+    return nlohmann::json{{"jsonrpc", "2.0"},
+                          {"id", id},
+                          {"method", "tools/call"},
+                          {"params", {{"name", "update_management_group"}, {"arguments", arguments}}}}
+        .dump();
+}
+
+/// The "management_group.update|<result>" rows the tool wrote, in order.
+std::vector<std::string> mg_update_rows(const McpTestServer& ts) {
+    std::vector<std::string> rows;
+    for (const auto& r : ts.audit_log)
+        if (r.starts_with("management_group.update|"))
+            rows.push_back(r);
+    return rows;
+}
+
+/// The `column` entry of the n-th management_group.update row.
+std::string mg_update_row_field(const McpTestServer& ts, const std::vector<std::string>& column,
+                                std::size_t n) {
+    std::size_t seen = 0;
+    for (std::size_t i = 0; i < ts.audit_log.size(); ++i)
+        if (ts.audit_log[i].starts_with("management_group.update|") && seen++ == n)
+            return column.at(i);
+    return "<missing>";
+}
+
+std::string mg_seed_group(yuzu::server::ManagementGroupStore& store, const std::string& name,
+                          const std::string& parent = {}) {
+    yuzu::server::ManagementGroup g;
+    g.name = name;
+    g.parent_id = parent;
+    g.membership_type = "static";
+    g.created_by = "tester";
+    auto id = store.create_group(g);
+    REQUIRE(id.has_value());
+    return *id;
+}
+
+} // namespace
+
+TEST_CASE("MCP update_management_group: an unstorable attempted row refuses the update, retryable, "
+          "and the group is unchanged",
+          "[mcp][pg][management_group][mgmt-audit-first]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_mgmt_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    yuzu::server::ManagementGroupStore store{pool};
+    REQUIRE(store.is_open());
+    const auto old_parent = mg_seed_group(store, "mcp-old-parent");
+    const auto new_parent = mg_seed_group(store, "mcp-new-parent");
+    const auto gid = mg_seed_group(store, "mcp-audit-down", old_parent);
+
+    McpTestServer ts;
+    ts.mgmt_store_for_test = &store;
+    ts.audit_fail_action_result_ = "management_group.update|attempted";
+    ts.start();
+    auto res = ts.call(mg_update_body(
+        {{"group_id", gid}, {"name", "renamed"}, {"parent_id", new_parent}}));
+    REQUIRE(res);
+    auto body = nlohmann::json::parse(res->body);
+    REQUIRE(body.contains("error"));
+    CHECK(body["error"]["code"] == kInternalError);
+    CHECK(body["error"]["message"] == "audit log unavailable; the change was not made");
+    REQUIRE(body["error"]["data"].contains("retry_after_ms"));
+    CHECK(body["error"]["data"]["retry_after_ms"] == mcp::kMcpStoreFaultRetryMs);
+    CHECK_FALSE(body.contains("result"));
+
+    const auto g = store.get_group(gid);
+    REQUIRE(g.has_value());
+    CHECK(g->name == "mcp-audit-down");
+    CHECK(g->parent_id == old_parent);
+    // Only the refused attempt: no outcome row of either kind.
+    CHECK(mg_update_rows(ts) == std::vector<std::string>{"management_group.update|attempted"});
+}
+
+TEST_CASE("MCP update_management_group: refusals decided without a write burn no "
+          "management_group.update row",
+          "[mcp][pg][management_group][mgmt-audit-first]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_mgmt_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    yuzu::server::ManagementGroupStore store{pool};
+    REQUIRE(store.is_open());
+    const auto gid = mg_seed_group(store, "mcp-refused");
+    const auto child = mg_seed_group(store, "mcp-refused-child", gid);
+
+    McpTestServer ts;
+    ts.mgmt_store_for_test = &store;
+
+    SECTION("tier denied") {
+        ts.start("readonly");
+        auto res = ts.call(mg_update_body({{"group_id", gid}, {"name", "x"}}));
+        REQUIRE(res);
+        auto body = nlohmann::json::parse(res->body);
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] == kTierDenied);
+    }
+    SECTION("permission denied") {
+        ts.perm_override_for_test = [](const std::string& securable, const std::string& op) {
+            return !(securable == "ManagementGroup" && op == "Write");
+        };
+        ts.start();
+        auto res = ts.call(mg_update_body({{"group_id", gid}, {"name", "x"}}));
+        REQUIRE(res);
+        CHECK(res->status == 403);
+    }
+    SECTION("unknown group") {
+        ts.start();
+        auto res = ts.call(mg_update_body({{"group_id", "deadbeef0000"}, {"name", "x"}}));
+        REQUIRE(res);
+        auto body = nlohmann::json::parse(res->body);
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] == kInvalidParams);
+    }
+    SECTION("a cycle") {
+        ts.start();
+        auto res = ts.call(mg_update_body({{"group_id", gid}, {"parent_id", child}}));
+        REQUIRE(res);
+        auto body = nlohmann::json::parse(res->body);
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["message"] == "re-parenting would create a cycle");
+    }
+    CHECK(mg_update_rows(ts).empty());
+    CHECK(store.get_group(gid)->name == "mcp-refused");
+}
+
+TEST_CASE("MCP update_management_group: success writes attempted then success naming the group, "
+          "and a re-parent takes effect",
+          "[mcp][pg][management_group][mgmt-audit-first]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_mgmt_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    yuzu::server::ManagementGroupStore store{pool};
+    REQUIRE(store.is_open());
+    const auto old_parent = mg_seed_group(store, "mcp-old-parent");
+    const auto new_parent = mg_seed_group(store, "mcp-new-parent");
+    const auto gid = mg_seed_group(store, "mcp-update-me", old_parent);
+
+    McpTestServer ts;
+    ts.mgmt_store_for_test = &store;
+    ts.start();
+    auto res = ts.call(mg_update_body(
+        {{"group_id", gid}, {"name", "mcp update renamed"}, {"parent_id", new_parent}}));
+    REQUIRE(res);
+    auto body = nlohmann::json::parse(res->body);
+    REQUIRE(body.contains("result"));
+    auto payload = nlohmann::json::parse(body["result"]["content"][0]["text"].get<std::string>());
+    CHECK(payload["updated"] == true);
+    CHECK_FALSE(payload.contains("audit_persisted"));
+
+    const auto g = store.get_group(gid);
+    REQUIRE(g.has_value());
+    CHECK(g->name == "mcp update renamed");
+    CHECK(g->parent_id == new_parent);
+
+    CHECK(mg_update_rows(ts) == std::vector<std::string>{"management_group.update|attempted",
+                                                         "management_group.update|success"});
+    CHECK(mg_update_row_field(ts, ts.audit_target_ids, 0) == gid);
+    CHECK(mg_update_row_field(ts, ts.audit_target_ids, 1) == gid);
+    CHECK(mg_update_row_field(ts, ts.audit_details, 0) == "mcp update renamed");
+    CHECK(mg_update_row_field(ts, ts.audit_details, 1) == "mcp update renamed");
+    CHECK(mg_update_row_field(ts, ts.audit_target_types, 0) == "ManagementGroup");
+}
+
+TEST_CASE("MCP update_management_group: a lost success row keeps the update and reports "
+          "audit_persisted:false",
+          "[mcp][pg][management_group][mgmt-audit-first]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_mgmt_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    yuzu::server::ManagementGroupStore store{pool};
+    REQUIRE(store.is_open());
+    const auto gid = mg_seed_group(store, "mcp-outcome-lost");
+
+    McpTestServer ts;
+    ts.mgmt_store_for_test = &store;
+    ts.audit_fail_action_result_ = "management_group.update|success";
+    ts.start();
+    auto res = ts.call(mg_update_body({{"group_id", gid}, {"description", "changed"}}));
+    REQUIRE(res);
+    auto body = nlohmann::json::parse(res->body);
+    REQUIRE(body.contains("result"));
+    auto payload = nlohmann::json::parse(body["result"]["content"][0]["text"].get<std::string>());
+    REQUIRE(payload.contains("audit_persisted"));
+    CHECK(payload["audit_persisted"] == false);
+    CHECK(store.get_group(gid)->description == "changed");
+}
+
+TEST_CASE("MCP update_management_group: a name another group holds writes attempted then a "
+          "name_conflict failure row and stays a client error",
+          "[mcp][pg][management_group][mgmt-audit-first]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_mgmt_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    yuzu::server::ManagementGroupStore store{pool};
+    REQUIRE(store.is_open());
+    mg_seed_group(store, "mcp-taken");
+    const auto gid = mg_seed_group(store, "mcp-conflict");
+
+    McpTestServer ts;
+    ts.mgmt_store_for_test = &store;
+    ts.start();
+    auto res = ts.call(mg_update_body({{"group_id", gid}, {"name", "mcp-taken"}}));
+    REQUIRE(res);
+    auto body = nlohmann::json::parse(res->body);
+    REQUIRE(body.contains("error"));
+    CHECK(body["error"]["code"] == kInvalidParams);
+    CHECK(body["error"]["message"] == "a group with that name already exists");
+    CHECK(store.get_group(gid)->name == "mcp-conflict");
+    CHECK(mg_update_rows(ts) == std::vector<std::string>{"management_group.update|attempted",
+                                                         "management_group.update|failure"});
+    CHECK(mg_update_row_field(ts, ts.audit_details, 1) == "name_conflict mcp-taken");
+}
+
+TEST_CASE("MCP update_management_group: a store fault on the update answers a fixed retryable "
+          "error, never the store's text",
+          "[mcp][pg][management_group][mgmt-audit-first][security]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_mgmt_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    yuzu::server::ManagementGroupStore store{pool};
+    REQUIRE(store.is_open());
+    const auto gid = mg_seed_group(store, "mcp-store-fault");
+
+    McpTestServer ts;
+    ts.mgmt_store_for_test = &store;
+    // Between the attempted row and the update: make the update itself fail.
+    auto broken = std::make_shared<bool>(false);
+    ts.audit_succeeds_for_action_ = [&pool, broken](const std::string& action) {
+        if (action == "management_group.update" && !*broken) {
+            *broken = true;
+            auto lease = pool.acquire();
+            pg::PgResult r = pg::exec_params(
+                lease.get(),
+                "ALTER TABLE management_group_store.management_groups RENAME TO mg_renamed",
+                std::vector<std::string>{});
+            CHECK(r.status() == PGRES_COMMAND_OK);
+        }
+        return true;
+    };
+    ts.start();
+    yuzu::test::LogCapture cap(spdlog::level::warn);
+    auto res = ts.call(mg_update_body({{"group_id", gid}, {"description", "x"}}));
+    cap.stop();
+    REQUIRE(res);
+    CHECK(cap.text().find("management_group.update store failure: update failed") !=
+          std::string::npos);
+    auto body = nlohmann::json::parse(res->body);
+    REQUIRE(body.contains("error"));
+    CHECK(body["error"]["code"] == kInternalError);
+    CHECK(body["error"]["message"] == "Management group store unavailable");
+    CHECK(body["error"]["data"]["retry_after_ms"] == mcp::kMcpStoreFaultRetryMs);
+    for (const char* leak : {"relation \"", "does not exist", "management_groups", "update failed",
+                             "ERROR"}) {
+        INFO("leak token: " << leak);
+        CHECK(res->body.find(leak) == std::string::npos);
+        for (const auto& d : ts.audit_details)
+            CHECK(d.find(leak) == std::string::npos);
+    }
+    CHECK(mg_update_rows(ts) == std::vector<std::string>{"management_group.update|attempted",
+                                                         "management_group.update|failure"});
+    CHECK(mg_update_row_field(ts, ts.audit_details, 1) == "store_error mcp-store-fault");
+}
+
+TEST_CASE("MCP update_management_group: authority is decided again after the attempted row",
+          "[mcp][pg][management_group][mgmt-audit-first]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_mgmt_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    yuzu::server::ManagementGroupStore store{pool};
+    REQUIRE(store.is_open());
+    const auto old_parent = mg_seed_group(store, "mcp-rv-old");
+    const auto new_parent = mg_seed_group(store, "mcp-rv-new");
+    const auto gid = mg_seed_group(store, "mcp-revoked", old_parent);
+
+    McpTestServer ts;
+    ts.mgmt_store_for_test = &store;
+
+    SECTION("grant revoked while the attempted row was being stored") {
+        ts.perm_override_for_test = [&](const std::string& securable, const std::string& op) {
+            return !(securable == "ManagementGroup" && op == "Write" &&
+                     mg_attempted_stored(ts, "management_group.update|attempted"));
+        };
+        ts.start();
+        auto res = ts.call(mg_update_body({{"group_id", gid}, {"parent_id", new_parent}}));
+        REQUIRE(res);
+        CHECK(res->status == 403); // perm_fn writes its own refusal
+        CHECK(mg_update_rows(ts) == std::vector<std::string>{"management_group.update|attempted",
+                                                             "management_group.update|failure"});
+        CHECK(mg_update_row_field(ts, ts.audit_details, 1) == "permission_revoked mcp-revoked");
+    }
+    SECTION("credential revoked while the attempted row was being stored") {
+        ts.audit_succeeds_for_action_ = [&ts](const std::string& action) {
+            if (action == "management_group.update")
+                ts.mock_auth_enabled = false; // the next auth_fn call answers 401
+            return true;
+        };
+        ts.start();
+        auto res = ts.call(mg_update_body({{"group_id", gid}, {"parent_id", new_parent}}));
+        REQUIRE(res);
+        CHECK(res->status == 401);
+        CHECK(mg_update_rows(ts) == std::vector<std::string>{"management_group.update|attempted",
+                                                             "management_group.update|failure"});
+        CHECK(mg_update_row_field(ts, ts.audit_details, 1) == "session_revoked mcp-revoked");
+    }
+    // The re-parent did not happen in either case.
+    CHECK(store.get_group(gid)->parent_id == old_parent);
+}
+
+TEST_CASE("MCP update_management_group: a throwing audit sink never escapes the handler",
+          "[mcp][pg][management_group][mgmt-audit-first][chaos]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_mgmt_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    yuzu::server::ManagementGroupStore store{pool};
+    REQUIRE(store.is_open());
+    const auto gid = mg_seed_group(store, "mcp-thrown");
+    const bool nonstd = GENERATE(false, true);
+    INFO("non-std exception: " << nonstd);
+
+    McpTestServer ts;
+    ts.mgmt_store_for_test = &store;
+    ts.audit_throw_nonstd_ = nonstd;
+
+    SECTION("the attempted row throws: a refusal, nothing changed") {
+        ts.audit_throw_action_result_ = "management_group.update|attempted";
+        ts.start();
+        auto res = ts.call(mg_update_body({{"group_id", gid}, {"name", "thrown-attempt"}}));
+        REQUIRE(res);
+        auto body = nlohmann::json::parse(res->body);
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] == kInternalError);
+        CHECK(body["error"]["message"] == "audit log unavailable; the change was not made");
+        CHECK(store.get_group(gid)->name == "mcp-thrown");
+    }
+    SECTION("the success row throws: the update stands and the result says the row was lost") {
+        ts.audit_throw_action_result_ = "management_group.update|success";
+        ts.start();
+        auto res = ts.call(mg_update_body({{"group_id", gid}, {"name", "thrown-success"}}));
+        REQUIRE(res);
+        auto body = nlohmann::json::parse(res->body);
+        REQUIRE_FALSE(body.contains("error"));
+        const auto payload =
+            nlohmann::json::parse(body["result"]["content"][0]["text"].get<std::string>());
+        CHECK(payload["audit_persisted"] == false);
+        CHECK(store.get_group(gid)->name == "thrown-success");
+    }
+}
+
 TEST_CASE("MCP add_management_group_member: happy path adds a static member, idempotent",
           "[mcp][pg][management_group]") {
     YUZU_REQUIRE_PG_DB_TPL(db, mcp_mgmt_tpl);

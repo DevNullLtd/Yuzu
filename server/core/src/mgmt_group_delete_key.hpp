@@ -14,10 +14,10 @@
 /// A count that could not be read is `unreadable`, never 0, and a failed count never refuses the
 /// delete.
 ///
-/// The role grants the cascade also removes are NOT counted in the key. They are read CHECKED
-/// before the `attempted` row and recorded one row per grant after the delete, by
-/// mgmt_group_cascade_grants.hpp (`ManagementGroupStore::get_group_roles` is fail-soft, so a count
-/// built on it could read as a false zero, and is not used).
+/// The role grants the cascade also removes are NOT counted in the key. They are read inside the
+/// delete's own transaction (`ManagementGroupStore::delete_group_recording_grants`) and recorded
+/// one row each after the delete, by mgmt_group_cascade_rows.hpp (`get_group_roles` is fail-soft,
+/// so a count built on it could read as a false zero, and is not used).
 ///
 /// The name is last because it can hold spaces (a reader takes the key's counts from the front),
 /// and is `(not recordable)` when it is over the length bound, holds a control byte or is not

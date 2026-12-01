@@ -16290,20 +16290,74 @@ McpServer::HandlerFn McpServer::build_handler(
                     }
                 }
 
+                // Audit-first (ADR-0033 section 9, "no audit row, no mutation"); the REST twin is
+                // PUT /api/v1/management-groups/{id} and the rows, tokens and posture are the
+                // same: a re-parent changes the reach every role granted on an ancestor group
+                // extends to. The key every row carries is the group name the update leaves
+                // (`(not recordable)` when the audit trail cannot carry it); the store's own
+                // fault text (libpq output) is never returned or audited.
+                const std::string update_key = mgmt_group_name_ok(updated.name)
+                                                   ? updated.name
+                                                   : std::string("(not recordable)");
+                if (!mcp_audit_attempted_or_refuse("management_group.update", group_id,
+                                                   update_key,
+                                                   "audit unavailable; group not updated"))
+                    return;
+                // The attempted row can wait on the audit pool: authenticate and authorise
+                // again, so a credential revoked or a grant removed meanwhile changes nothing.
+                // `auth_fn` / `perm_fn` write their own 401 / 403 into `res`.
+                const auto fresh = auth_fn(req, res);
+                if (!fresh || fresh->username != session->username) {
+                    (void)mg_audit_bound("management_group.update", "failure", group_id,
+                                         mgmt_group_failure_detail("session_revoked", update_key));
+                    if (res.status < 400) { // auth_fn writes its own 401; cover one that did not
+                        res.status = 401;
+                        res.set_content(a4_error(kPermissionDenied, "authentication required",
+                                                 "authenticate again and retry the call"),
+                                        "application/json");
+                    }
+                    return;
+                }
+                if (!perm_fn(req, res, "ManagementGroup", "Write")) {
+                    (void)mg_audit_bound(
+                        "management_group.update", "failure", group_id,
+                        mgmt_group_failure_detail("permission_revoked", update_key));
+                    return;
+                }
+
                 auto result = mgmt_store->update_group(updated);
                 if (!result) {
+                    // The attempted row is stored, so it gets an outcome with a FIXED token.
+                    const bool gone = result.error() == "group not found";
+                    const auto token = gone ? std::string_view("group_not_found")
+                                            : create_failure_token(result.error());
+                    const bool fault = !gone && token == kMgmtGroupTokenStoreError;
+                    const bool audit_ok =
+                        mg_audit_bound("management_group.update", "failure", group_id,
+                                       mgmt_group_failure_detail(token, update_key));
+                    mcp_audit("failure", fault ? std::string(kMgmtGroupTokenStoreError)
+                                               : result.error());
+                    if (fault) {
+                        // The cause is logged (sanitised), never returned to the caller or audited.
+                        spdlog::warn("management_group.update store failure: {}",
+                                     ::yuzu::log_key_token(result.error()));
+                        res.set_content(
+                            a4_error(kInternalError, "Management group store unavailable",
+                                     "retry the request",
+                                     /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs),
+                            "application/json");
+                        return;
+                    }
+                    // A name conflict, a missing group or a validation literal: closed text.
                     const auto info = classify_mgmt_group_error(result.error());
-                    const bool audit_ok = audit_fn(req, "management_group.update", "failure",
-                                                   "ManagementGroup", group_id, result.error());
                     res.set_content(
                         a4_error(info.code, result.error(), {}, /*retry_after_ms=*/info.retry_after_ms,
                                  {}, audit_ok),
                         "application/json");
-                    mcp_audit("failure", result.error());
                     return;
                 }
-                const bool audit_ok = audit_fn(req, "management_group.update", "success",
-                                               "ManagementGroup", group_id, updated.name);
+                const bool audit_ok = mg_audit_bound("management_group.update", "success",
+                                                     group_id, update_key);
                 mcp_audit("success", group_id);
                 // Shared builder (management_group_model.hpp) - the REST twin
                 // PUT /api/v1/management-groups/{id} calls the SAME function

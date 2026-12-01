@@ -18,9 +18,8 @@
  * YUZU_TEST_POSTGRES_DSN is unset and FAILs when it is set but broken.
  */
 
-#include "access_review_grant_owner.hpp"
 #include "management_group_store.hpp"
-#include "mgmt_group_cascade_grants.hpp"
+#include "mgmt_group_cascade_rows.hpp"
 #include "mgmt_group_error.hpp"
 #include "rest_api_v1.hpp"
 #include "test_auth_db_pg_helper.hpp" // AuthDbPg: a real AuthDB for the agent-known flag
@@ -30,9 +29,7 @@
 #include "../test_helpers.hpp"
 #include "../test_log_capture.hpp"
 
-#include "pg/pg_pool.hpp"
 #include "pg/pg_raii.hpp"
-#include "rbac_store.hpp"
 
 #include <yuzu/metrics.hpp>
 #include <yuzu/server/auth.hpp>
@@ -68,12 +65,6 @@ struct AuditFirstHarness {
     /// A real AuthDB (its own database), wired as `auth_db` only when the harness is built with
     /// `with_auth_db`; otherwise `auth_db` is null (the "no lookup source" case).
     std::optional<yuzu::test::AuthDbPg> auth_db_pg;
-    /// The group delete reads the grants it removes through the access-review grant owner, whose
-    /// one statement joins rbac_store.principal_roles: the RbacStore on the same database creates
-    /// that schema. Declared before `api`, which borrows the owner (so it outlives the routes).
-    std::optional<yuzu::server::pg::PgPool> grant_pool;
-    std::optional<RbacStore> grant_rbac;
-    std::optional<AccessReviewGrantOwner> grant_owner;
     RestApiV1 api;
     yuzu::server::test::TestRouteSink sink;
 
@@ -162,18 +153,10 @@ struct AuditFirstHarness {
         return false;
     }
 
-    explicit AuditFirstHarness(bool with_auth_db = false, bool wire_grant_owner = true) {
+    explicit AuditFirstHarness(bool with_auth_db = false) {
         mgmt_bundle->set_metrics(&metrics);
         if (with_auth_db)
             auth_db_pg.emplace();
-        grant_pool.emplace(
-            yuzu::server::pg::PgPool::Options{.conninfo = mgmt_bundle.dsn(), .size = 3});
-        REQUIRE(grant_pool->valid());
-        grant_rbac.emplace(*grant_pool);
-        REQUIRE(grant_rbac->is_open());
-        grant_owner.emplace(*grant_pool, &metrics);
-        if (wire_grant_owner)
-            api.set_access_review_grant_owner(&*grant_owner); // before register_routes (captured)
 
         auto auth_fn = [this](const httplib::Request&,
                               httplib::Response& res) -> std::optional<auth::Session> {
@@ -2536,15 +2519,15 @@ TEST_CASE("PUT /management-groups/{id}: a stored name the audit trail cannot car
 
 // ---------------------------------------------------------------------------------------------
 // The delete takes the group's role grants (and every descendant's) with it, so it records ONE
-// `management_group.unassign_role` row per grant (the verb and detail shape of the route that
-// unassigns one grant), after the delete's own success row. The grants are read CHECKED before
-// the `attempted` row: a read that cannot be completed refuses the delete (503, no row, nothing
-// deleted). The same rows are written by the Settings delete
+// `management_group.role_cascade_removed` row per grant, after the delete's own success row. The
+// grants are read INSIDE the delete's transaction (ManagementGroupStore::
+// delete_group_recording_grants), so a read that fails refuses the delete and the rows are exactly
+// the grants removed. The same rows are written by the Settings delete
 // (test_settings_routes_management_groups.cpp).
 // ---------------------------------------------------------------------------------------------
 
 namespace {
-constexpr const char* kUnassign = "management_group.unassign_role";
+constexpr const char* kCascade = "management_group.role_cascade_removed";
 
 void grant(AuditFirstHarness& h, const std::string& group, const std::string& principal,
            const std::string& role) {
@@ -2557,7 +2540,7 @@ void grant(AuditFirstHarness& h, const std::string& group, const std::string& pr
 }
 } // namespace
 
-TEST_CASE("DELETE /management-groups/{id}: one unassign row per cascaded grant, in the deleted "
+TEST_CASE("DELETE /management-groups/{id}: one cascade row per removed grant, in the deleted "
           "group and below it, after the delete's own success row",
           "[pg][rest][mgmt_group][mgmt-audit-first]") {
     AuditFirstHarness h;
@@ -2577,31 +2560,34 @@ TEST_CASE("DELETE /management-groups/{id}: one unassign row per cascaded grant, 
     CHECK_FALSE(h.group_id_exists(child));
     CHECK(h.mgmt_bundle->get_group_roles(other).size() == 1);
 
-    const auto rows = h.rows_of(kUnassign);
+    const auto rows = h.rows_of(kCascade);
     REQUIRE(rows.size() == 3);
-    // Ordered by principal; each row names the group the grant was held on.
-    CHECK(rows[0].detail == "alice:Operator; removed=true");
-    CHECK(rows[0].target_id == parent);
-    CHECK(rows[1].detail == "bob:Viewer; removed=true");
-    CHECK(rows[1].target_id == parent);
-    CHECK(rows[2].detail == "carol:Operator; removed=true");
-    CHECK(rows[2].target_id == child);
+    // Ordered by group id then principal; each row names the group the grant was held on and
+    // the group whose delete removed it.
+    std::set<std::string> details;
     for (const auto& r : rows) {
         CHECK(r.result == "success");
         CHECK(r.target_type == "ManagementGroup");
         CHECK(r.bound);
         CHECK(r.principal == "tester");
+        details.insert(r.target_id + "|" + r.detail);
     }
+    CHECK(details == std::set<std::string>{
+                         parent + "|alice:Operator; cascade_of=" + parent,
+                         parent + "|bob:Viewer; cascade_of=" + parent,
+                         child + "|carol:Operator; cascade_of=" + parent});
+    // Never the verb of a deliberate unassign.
+    CHECK(h.rows_of("management_group.unassign_role").empty());
     // After the delete's own attempted and success rows.
     REQUIRE(h.audits.size() == 5);
     CHECK(h.audits[0].action == kDelete);
     CHECK(h.audits[0].result == "attempted");
     CHECK(h.audits[1].action == kDelete);
     CHECK(h.audits[1].result == "success");
-    CHECK(h.audits[2].action == kUnassign);
+    CHECK(h.audits[2].action == kCascade);
 }
 
-TEST_CASE("DELETE /management-groups/{id}: a group with no grants writes no unassign row",
+TEST_CASE("DELETE /management-groups/{id}: a group with no grants writes no cascade row",
           "[pg][rest][mgmt_group][mgmt-audit-first]") {
     AuditFirstHarness h;
     const std::string gid = make_group(h, "no grants");
@@ -2609,7 +2595,31 @@ TEST_CASE("DELETE /management-groups/{id}: a group with no grants writes no unas
     auto res = h.delete_group(gid);
     REQUIRE(res);
     CHECK(res->status == 200);
-    CHECK(h.rows_of(kUnassign).empty());
+    CHECK(h.rows_of(kCascade).empty());
+}
+
+TEST_CASE("DELETE /management-groups/{id}: a grant added after the attempted row is still removed "
+          "with a row, because the grants are read inside the delete",
+          "[pg][rest][mgmt_group][mgmt-audit-first]") {
+    AuditFirstHarness h;
+    const std::string gid = make_group(h, "late grant");
+    grant(h, gid, "alice", "Operator");
+    h.after_attempted_hook = [&h, gid] {
+        GroupRoleAssignment a;
+        a.group_id = gid;
+        a.principal_type = "user";
+        a.principal_id = "latecomer";
+        a.role_name = "Viewer";
+        CHECK(h.mgmt_bundle->assign_role(a).has_value());
+    };
+
+    auto res = h.delete_group(gid);
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    const auto rows = h.rows_of(kCascade);
+    REQUIRE(rows.size() == 2);
+    CHECK(rows[0].detail == "alice:Operator; cascade_of=" + gid);
+    CHECK(rows[1].detail == "latecomer:Viewer; cascade_of=" + gid);
 }
 
 TEST_CASE("DELETE /management-groups/{id}: grants past the row cap are named in ONE "
@@ -2627,17 +2637,33 @@ TEST_CASE("DELETE /management-groups/{id}: grants past the row cap are named in 
     auto res = h.delete_group(gid);
     REQUIRE(res);
     CHECK(res->status == 200);
-    const auto rows = h.rows_of(kUnassign);
+    const auto rows = h.rows_of(kCascade);
     REQUIRE(rows.size() == kMgmtGroupDeleteGrantRowCap + 1);
-    CHECK(rows.front().detail == "user0000:Viewer; removed=true");
-    CHECK(rows[kMgmtGroupDeleteGrantRowCap - 1].detail == "user0499:Viewer; removed=true");
-    CHECK(rows.back().detail == "roles_truncated=2");
+    CHECK(rows.front().detail == "user0000:Viewer; cascade_of=" + gid);
+    CHECK(rows[kMgmtGroupDeleteGrantRowCap - 1].detail == "user0499:Viewer; cascade_of=" + gid);
+    CHECK(rows.back().detail == "roles_truncated=2; cascade_of=" + gid);
     CHECK(rows.back().target_id == gid);
     CHECK_FALSE(h.group_id_exists(gid));
 }
 
-TEST_CASE("mgmt_group_role_audit_key: the key of the unassign route and of the cascade rows, each "
-          "value cut at its own cap on a character boundary",
+TEST_CASE("DELETE /management-groups/{id}: a caller-controlled principal id cannot forge a field "
+          "or split the cascade row",
+          "[pg][rest][mgmt_group][mgmt-audit-first][security]") {
+    AuditFirstHarness h;
+    const std::string gid = make_group(h, "forge");
+    grant(h, gid, "evil; cascade_of=000000000000 injected", "Op, erator");
+
+    auto res = h.delete_group(gid);
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    const auto rows = h.rows_of(kCascade);
+    REQUIRE(rows.size() == 1);
+    CHECK(rows[0].detail.find('\n') == std::string::npos);
+    CHECK(rows[0].detail == "evil;_cascade_of_000000000000_injected:Op__erator; cascade_of=" + gid);
+}
+
+TEST_CASE("mgmt_group_role_audit_key and mgmt_group_cascade_row_detail: each value cut at its own "
+          "cap on a character boundary",
           "[mgmt_group][mgmt-audit-first]") {
     CHECK(mgmt_group_role_audit_key("alice", "Operator") == "alice:Operator");
     CHECK(mgmt_group_role_audit_key(std::string(kMgmtGroupPrincipalIdMaxBytes, 'a'), "R") ==
@@ -2649,75 +2675,58 @@ TEST_CASE("mgmt_group_role_audit_key: the key of the unassign route and of the c
     straddle += "\xC3\xA9"; // e-acute, bytes 1023 and 1024 (0-based): over the cap
     CHECK(mgmt_group_role_audit_key("p", straddle) ==
           "p:" + std::string(kMgmtGroupRoleNameMaxBytes - 1, 'r') + "~");
+    GroupRoleAssignment g;
+    g.principal_id = "p";
+    g.role_name = straddle;
+    CHECK(mgmt_group_cascade_row_detail(g, "gid") ==
+          "p:" + std::string(kMgmtGroupRoleNameMaxBytes - 1, 'r') + "~; cascade_of=gid");
 }
 
-TEST_CASE("DELETE /management-groups/{id}: a grant read that cannot be completed refuses the "
-          "delete with 503 before any row and deletes nothing",
+TEST_CASE("DELETE /management-groups/{id}: a grant read that fails inside the delete refuses it "
+          "(503, nothing deleted, a store_error row, no cascade row)",
           "[pg][rest][mgmt_group][mgmt-audit-first][security]") {
-    SECTION("the role table cannot be read") {
-        AuditFirstHarness h;
-        const std::string gid = make_group(h, "grants-unreadable");
-        grant(h, gid, "alice", "Operator");
-        // The group table, the member table and the descendant walk still answer; only the grant
-        // read fails, and it fails closed rather than reading as "no grants".
-        yuzu::server::pg::PgConn conn{PQconnectdb(h.mgmt_bundle.dsn().c_str())};
-        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
-        yuzu::server::pg::PgResult d{PQexec(
-            conn.get(), "ALTER TABLE management_group_store.management_group_roles RENAME TO "
-                        "mg_roles_renamed")};
-        REQUIRE(d.ok());
+    AuditFirstHarness h;
+    const std::string gid = make_group(h, "grants-unreadable");
+    grant(h, gid, "alice", "Operator");
+    // The group table, the member table and the descendant walk still answer; only the grant
+    // read inside the delete transaction fails, and it fails the whole transaction.
+    yuzu::server::pg::PgConn conn{PQconnectdb(h.mgmt_bundle.dsn().c_str())};
+    REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+    yuzu::server::pg::PgResult d{PQexec(
+        conn.get(), "ALTER TABLE management_group_store.management_group_roles RENAME TO "
+                    "mg_roles_renamed")};
+    REQUIRE(d.ok());
 
-        auto res = h.delete_group(gid);
-        REQUIRE(res);
-        CHECK(res->status == 503);
-        CHECK(res->body.find("management group store unavailable") != std::string::npos);
-        for (const char* leak : {"management_group_roles", "does not exist", "ERROR", "query failed"})
-            CHECK(res->body.find(leak) == std::string::npos);
-        CHECK(nlohmann::json::parse(res->body)["error"]["retry_after_ms"].is_number());
-        CHECK_FALSE(res->has_header("Sec-Audit-Failed"));
-        CHECK(h.group_id_exists(gid));
-        CHECK(h.audits.empty());
-    }
-    SECTION("no grant owner is wired") {
-        AuditFirstHarness h(/*with_auth_db=*/false, /*wire_grant_owner=*/false);
-        const std::string gid = make_group(h, "grants-unwired");
+    yuzu::test::LogCapture cap;
+    auto res = h.delete_group(gid);
+    cap.stop();
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    CHECK(res->body.find("management group store unavailable") != std::string::npos);
+    for (const char* leak : {"management_group_roles", "does not exist", "ERROR", "query failed",
+                             "delete failed"})
+        CHECK(res->body.find(leak) == std::string::npos);
+    CHECK(nlohmann::json::parse(res->body)["error"]["retry_after_ms"].is_number());
+    CHECK_FALSE(res->has_header("Sec-Audit-Failed"));
+    CHECK(h.group_id_exists(gid)); // rolled back: nothing was deleted
 
-        auto res = h.delete_group(gid);
-        REQUIRE(res);
-        CHECK(res->status == 503);
-        CHECK(h.group_id_exists(gid));
-        CHECK(h.audits.empty());
-    }
-    SECTION("the read budget is spent") {
-        AuditFirstHarness h;
-        const std::string gid = make_group(h, "grants-busy");
-        std::vector<decltype(h.grant_owner->begin_population_build())> held;
-        for (int i = 0; i < AccessReviewGrantOwner::kDefaultMaxInflight; ++i) {
-            held.push_back(h.grant_owner->begin_population_build());
-            REQUIRE(held.back().has_value());
-        }
-
-        auto res = h.delete_group(gid);
-        REQUIRE(res);
-        CHECK(res->status == 503);
-        CHECK(h.group_id_exists(gid));
-        CHECK(h.audits.empty());
-
-        held.clear(); // the slots are released: the same delete now goes through
-        auto again = h.delete_group(gid);
-        REQUIRE(again);
-        CHECK(again->status == 200);
-    }
+    const auto rows = h.rows_of(kDelete);
+    REQUIRE(rows.size() == 2);
+    CHECK(rows[0].result == "attempted");
+    CHECK(rows[1].result == "failure");
+    CHECK(rows[1].detail == "store_error members=0 descendants=0 name=grants-unreadable");
+    CHECK(h.rows_of(kCascade).empty());
+    CHECK(h.audit_count(kDelete, "success") == 0);
 }
 
-TEST_CASE("DELETE /management-groups/{id}: a lost per-grant row keeps the delete and marks the "
+TEST_CASE("DELETE /management-groups/{id}: a lost cascade row keeps the delete and marks the "
           "response Sec-Audit-Failed",
           "[pg][rest][mgmt_group][mgmt-audit-first]") {
     AuditFirstHarness h;
     const std::string gid = make_group(h, "grant-row-lost");
     grant(h, gid, "alice", "Operator");
     grant(h, gid, "bob", "Viewer");
-    h.fail_audit.insert(std::string(kUnassign) + "|success");
+    h.fail_audit.insert(std::string(kCascade) + "|success");
 
     auto res = h.delete_group(gid);
     REQUIRE(res);
@@ -2725,5 +2734,5 @@ TEST_CASE("DELETE /management-groups/{id}: a lost per-grant row keeps the delete
     CHECK(res->has_header("Sec-Audit-Failed"));
     CHECK_FALSE(h.group_id_exists(gid));
     CHECK(h.rows_of(kDelete).size() == 2); // attempted + success
-    CHECK(h.rows_of(kUnassign).empty());
+    CHECK(h.rows_of(kCascade).empty());
 }

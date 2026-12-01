@@ -505,6 +505,107 @@ std::expected<void, std::string> ManagementGroupStore::delete_group(const std::s
     return {};
 }
 
+std::expected<ManagementGroupStore::DeletedGroupGrants, std::string>
+ManagementGroupStore::delete_group_recording_grants(const std::string& id, std::size_t limit) {
+    if (!open_)
+        return std::unexpected("database not open");
+    if (id == kRootGroupId)
+        return std::unexpected("cannot delete root group");
+
+    // The deleted group and every group below it: the cascade removes the grants of all of them.
+    // The `depth` bound terminates the walk on a corrupt parent cycle, as in get_descendant_ids.
+    const std::string subtree =
+        "WITH RECURSIVE sub(id, depth) AS ("
+        "  SELECT id, 0 FROM management_group_store.management_groups WHERE id = $1"
+        "  UNION ALL"
+        "  SELECT g.id, s.depth + 1"
+        "    FROM management_group_store.management_groups g"
+        "    JOIN sub s ON g.parent_id = s.id"
+        "   WHERE s.depth < " +
+        std::to_string(kMaxHierarchyDepth) + ") ";
+
+    DeletedGroupGrants out;
+    bool not_found = false;
+    std::string failure; // the fixed reason of the first failing step (logged, never returned)
+    const bool committed = pool_.with_txn_for(kWriteTimeout, [&](PGconn* c) -> bool {
+        // Lock the subtree's group rows. A concurrent assign_role takes FOR KEY SHARE on its
+        // group row through the foreign key, which FOR UPDATE conflicts with: it waits, and then
+        // fails the key check once the delete has committed, so the grants counted and read
+        // below are exactly the grants the cascade removes.
+        pg::PgResult lock = pg::exec_params(
+            c,
+            (subtree + "SELECT id FROM management_group_store.management_groups "
+                       "WHERE id IN (SELECT id FROM sub) ORDER BY id FOR UPDATE")
+                .c_str(),
+            std::vector<std::string>{id});
+        if (lock.status() != PGRES_TUPLES_OK) {
+            failure = std::string("lock: ") + PQerrorMessage(c);
+            return false;
+        }
+        if (PQntuples(lock.get()) == 0) {
+            not_found = true;
+            return false; // rolls back; nothing was written
+        }
+        pg::PgResult count = pg::exec_params(
+            c,
+            (subtree + "SELECT count(*) FROM management_group_store.management_group_roles "
+                       "WHERE group_id IN (SELECT id FROM sub)")
+                .c_str(),
+            std::vector<std::string>{id});
+        if (count.status() != PGRES_TUPLES_OK || PQntuples(count.get()) != 1) {
+            failure = std::string("count: ") + PQerrorMessage(c);
+            return false;
+        }
+        try {
+            out.total = static_cast<std::size_t>(std::stoull(text_col(count.get(), 0, 0)));
+        } catch (...) {
+            failure = "count: unreadable";
+            return false;
+        }
+        pg::PgResult read = pg::exec_params(
+            c,
+            (subtree + "SELECT group_id, principal_type, principal_id, role_name "
+                       "FROM management_group_store.management_group_roles "
+                       "WHERE group_id IN (SELECT id FROM sub) "
+                       "ORDER BY group_id, principal_type, principal_id, role_name LIMIT $2::bigint")
+                .c_str(),
+            std::vector<std::string>{id, std::to_string(limit)});
+        if (read.status() != PGRES_TUPLES_OK) {
+            failure = std::string("read: ") + PQerrorMessage(c);
+            return false;
+        }
+        out.grants.clear();
+        for (int i = 0; i < PQntuples(read.get()); ++i) {
+            GroupRoleAssignment a;
+            a.group_id = text_col(read.get(), i, 0);
+            a.principal_type = text_col(read.get(), i, 1);
+            a.principal_id = text_col(read.get(), i, 2);
+            a.role_name = text_col(read.get(), i, 3);
+            out.grants.push_back(std::move(a));
+        }
+        pg::PgResult del = pg::exec_params(
+            c, "DELETE FROM management_group_store.management_groups WHERE id = $1",
+            std::vector<std::string>{id});
+        if (del.status() != PGRES_COMMAND_OK) {
+            failure = std::string("delete: ") + PQerrorMessage(c);
+            return false;
+        }
+        if (std::string_view(PQcmdTuples(del.get())) == "0") {
+            not_found = true;
+            return false;
+        }
+        return true;
+    });
+    if (committed)
+        return out;
+    if (not_found)
+        return std::unexpected("group not found");
+    if (!failure.empty())
+        spdlog::warn("ManagementGroupStore::delete_group_recording_grants: {}",
+                     ::yuzu::log_key_token(failure));
+    return std::unexpected("delete failed: the delete transaction did not complete");
+}
+
 // ── Membership ───────────────────────────────────────────────────────────────
 
 std::expected<void, std::string> ManagementGroupStore::add_member(const std::string& group_id,

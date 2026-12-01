@@ -47,7 +47,7 @@
 #include "rest_a4_envelope.hpp"      // #4028 — detail::error_json_a4 for the settings read-twins
 #include "audited_write.hpp"          // detail::audit_attempted — audit-first settings.mcp
 #include "mgmt_group_delete_key.hpp"  // mgmt_group_delete_audit_key (management-group delete)
-#include "mgmt_group_cascade_grants.hpp" // the grants a group delete takes with it, and their rows
+#include "mgmt_group_cascade_rows.hpp" // the rows that record the grants a group delete removed
 #include "mgmt_group_error.hpp"       // mgmt_group_error_is_store_fault (management-group create)
 #include "mgmt_group_limits.hpp"      // name / parent id bounds and the clean-text rule
 #include "auth_routes.hpp"           // AuthRoutes::extract_session_cookie (enrol-confirm proof stamp)
@@ -7352,19 +7352,6 @@ void SettingsRoutes::register_routes(
             }
             const std::string key = mgmt_group_delete_audit_key(*mgmt_group_store_, **existing);
 
-            // The grants the cascade will remove (this group's and every descendant's), read
-            // CHECKED before the `attempted` row: a read that cannot be completed refuses the
-            // delete (a retryable 503 and a toast, no row, nothing deleted). See
-            // mgmt_group_cascade_grants.hpp.
-            const auto cascaded =
-                read_cascaded_group_grants(access_review_grant_owner_, *mgmt_group_store_, id);
-            if (!cascaded) {
-                spdlog::warn("management_group.delete cascaded grant read refused: {}",
-                             ::yuzu::log_key_token(cascaded.error()));
-                store_fault();
-                return;
-            }
-
             const auto session = auth_fn_(req, res); // writes its own 401
             if (!session)
                 return; // no caller to name: no audit row is written and nothing is deleted
@@ -7415,7 +7402,12 @@ void SettingsRoutes::register_routes(
                 return;
             }
 
-            auto result = mgmt_group_store_->delete_group(id);
+            // The delete reads the role grants the cascade removes (this group's and every
+            // descendant's) INSIDE its own transaction, so the list and the delete see the same
+            // rows; a read that fails rolls the delete back (nothing is deleted, a fault below).
+            // See mgmt_group_cascade_rows.hpp.
+            auto result =
+                mgmt_group_store_->delete_group_recording_grants(id, kMgmtGroupDeleteGrantRowCap);
             if (!result) {
                 // The attempted row is stored, so it gets an outcome with a FIXED token, never
                 // the store text (which can carry database error output).
@@ -7442,10 +7434,11 @@ void SettingsRoutes::register_routes(
             bool audit_lost = !detail::emit_behavioral_audit(
                 bound_audit, req, res, "management_group.delete", "success", "ManagementGroup", id,
                 key);
-            // Then one unassign row per grant the cascade removed (the list of who lost access;
-            // the delete's own rows carry counts only), as the REST twin writes them.
+            // Then one `management_group.role_cascade_removed` row per grant the cascade removed
+            // (the list of who lost access; the delete's own rows carry counts only), as the REST
+            // twin writes them.
             if (!emit_cascaded_grant_rows(
-                    *cascaded, id,
+                    *result, id,
                     [&](const std::string& action, const std::string& result,
                         const std::string& target_type, const std::string& target_id,
                         const std::string& row_detail) {

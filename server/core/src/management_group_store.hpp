@@ -145,6 +145,31 @@ public:
     std::expected<void, std::string> update_group(const ManagementGroup& group);
     std::expected<void, std::string> delete_group(const std::string& id);
 
+    /// What `delete_group_recording_grants` removed beyond the group row itself.
+    struct DeletedGroupGrants {
+        /// The role grants held on the deleted group and on every group below it, ordered by
+        /// (group_id, principal_type, principal_id, role_name), at most the caller's `limit` of
+        /// them. Each carries the group it was held on.
+        std::vector<GroupRoleAssignment> grants;
+        /// How many grants the cascade removed in all (`>= grants.size()`); the difference is
+        /// the truncation.
+        std::size_t total{0};
+    };
+    /// `delete_group` that also reports the role grants the cascade removes, read in the SAME
+    /// transaction as the delete so the list and the delete see the same rows. In one
+    /// transaction: lock the group and every group below it (`FOR UPDATE`, in id order, which
+    /// conflicts with the `FOR KEY SHARE` an `assign_role` insert takes on its group, so no grant
+    /// can be added to the subtree between the read and the delete), count the grants, read the
+    /// first `limit` of them, delete the group (the foreign keys cascade), commit. A read or the
+    /// delete that fails rolls the whole transaction back: NOTHING is deleted and the error is a
+    /// store fault (`delete failed: ...`), never "deleted, but the grants are unknown". The
+    /// refusals are those of `delete_group` ("cannot delete root group", "group not found").
+    /// A lost COMMIT acknowledgement reports a fault although the group may be gone, as for every
+    /// transaction in this pool (a caller must not read the fault as proof of no change).
+    /// Extend this, never read the grants in a separate statement before a `delete_group`.
+    std::expected<DeletedGroupGrants, std::string>
+    delete_group_recording_grants(const std::string& id, std::size_t limit);
+
     // ── Membership ───────────────────────────────────────────────────────
     std::expected<void, std::string> add_member(const std::string& group_id,
                                                 const std::string& agent_id);
