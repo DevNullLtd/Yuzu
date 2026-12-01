@@ -2551,8 +2551,8 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
        account needs); upgrade note: `docs/user-manual/upgrading.md`.
      - Rulings 1 to 4 were given by Dave Rae in session on 2026-11-29 and
        rulings 5 to 8 on 2026-11-30; the change author recorded them here.
-       Rulings 1 to 8 are recorded only in this entry until they are posted on
-       #2146; posting is pending the push of this change.
+       Rulings 1 to 8 are also posted on #2146 (issue comment 7316506606,
+       2026-12-01).
        Defaults marked "owner may overrule" above remain the author's.
 
 ## Interim rules (until the named follow-ups ship)
