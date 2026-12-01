@@ -705,8 +705,8 @@
       YuzuDialog.form({
         title: 'Cancel execution',
         body: facts,
-        note: 'Devices that have not started will not run it. Work already running on a device ' +
-              'is not interrupted. Your action is recorded in the audit log.',
+        note: 'This only marks the record cancelled. It sends nothing to devices and does not ' +
+              'stop or recall a command. Your action is recorded in the audit log.',
         danger: true,
         fields: [],
         cancelLabel: 'Go back',

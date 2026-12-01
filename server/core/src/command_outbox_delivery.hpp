@@ -221,8 +221,9 @@ private:
                            ///< unknown) by the time of the check — a benign race with some
                            ///< other terminal writer, not a failure. Never counted/logged as one
                            ///< (governance Gate 8 re-review, Doomgoose PR #5226 round 2).
-        kCancelFailed,      ///< no prior response existed; mark_cancelled_checked itself failed
-                           ///< (already counted/logged by this method).
+        kCancelFailed,      ///< no prior response existed; mark_cancelled_checked reported
+                           ///< failure (already counted/logged by this method). Not
+                           ///< confirmed: the cancel may have been stored (#3844).
         kDeclinedHasResponse, ///< a real agent_exec_status response already exists —
                               ///< the execution row is left 'running', untouched.
         kDeclinedDegraded,    ///< the agent_exec_status check itself degraded — declines

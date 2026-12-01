@@ -640,13 +640,59 @@ than letting them go silent.
   and re-publishes them onto the local in-memory bus, so a subscriber
   sees live progress driven from any replica. The poll cursors on a
   Postgres commit-settle horizon (`w_xid < pg_snapshot_xmin(...)`) — its
-  live forward delivery is gapless, at-least-once, and skips this
-  replica's own already-published rows. Its horizon is initialized at
+  live forward delivery is at-least-once, skips no settled row except as
+  listed below, and skips this replica's own already-published rows. Its horizon is initialized at
   ExecutionTracker CONSTRUCTION (before SSE admission), so events that
   commit during the boot→first-poll window are delivered, not ceded. A
   long-running transaction anywhere on the substrate pins the horizon and
-  DELAYS (never drops) cross-replica delivery until it commits.
-  Single-replica deployments are a no-op here (nothing foreign to deliver).
+  DELAYS cross-replica delivery until it commits (a delay past the 24 h
+  outbox retention loses the reaped rows).
+  On a single replica the only rows written by another process are an earlier
+  server process's. One more exception: if the boot cursor read failed, the
+  first pass only sets the cursor, and rows that settled before it are skipped.
+- **Own events after a failed COMMIT report (#3844).** A COMMIT can land while
+  the writer is told it failed (a lost acknowledgement), and skip-own would
+  then hide the rows for good. Every appending transaction runs through
+  `with_outbox_txn`, which remembers the transaction id in that case. Once the
+  id has settled the poll publishes, from the rows stored under it:
+  - the **`execution-completed`** row, with every run count removed from it. A
+    finished run's status does not change, but a device answer after the finish
+    can move the counts, and a count sent late could arrive after a newer one.
+    The terminal-flagged `execution-progress` row of the same commit carries the
+    counts, so it is not sent. A subscriber reads the run for them; the MCP
+    stream bridge's final result on this path has no `agents_success` or
+    `agents_failure`.
+  - a device's OWN final **`agent-transition`**, only while `agent_exec_status`
+    still stores that status, exit code, completion time, plugin result status
+    and error text (or the reduced form of the stored text), and the run is
+    unfinished. A delivery failure the server or gateway made up is never sent
+    late, because the device's answer may replace it; a device's own final
+    result is never replaced. After a finish it is not sent: a non-terminal
+    publish would recreate a collected bus channel that nothing collects. A
+    subscriber learns of the finish from the finish event and should read the
+    run, as the dashboard's Instructions drawer does 500 ms after
+    `execution-completed`, or when connecting or reconnecting to its stream is refused.
+  Nothing else is re-sent (progress and `running` updates): this publish is
+  late and a subscriber applies what arrives last. The device result is checked
+  just before the publish, so the run can finish in between and the result then
+  arrives after the completion. The memory is per process and bounded (1024 ids, oldest forgotten
+  with an error log), so a restart forgets it, and rows past the 24 h retention
+  are forgotten without a message.
+- **Failover and restore (#3844).** If the database's xmin is below the cursor (a
+  lossy promotion or a restore), the cursor moves down to it
+  (`yuzu_exec_outbox_poll_horizon_rewind_total`) and the poll does not go back
+  for earlier rows: delivering rows a second time would put older state after
+  newer. **This guarantee holds only while every replica uses the same database
+  server; failover to a standby is not covered yet**
+  ([#9106](https://github.com/DevNullLtd/Yuzu/issues/9106)). After a restore into
+  a new database server, a logical copy of the rows, or polls moving between two
+  histories, rows at or above the cursor can still be delivered, again or late.
+  Not delivered: other server processes' rows below the moved cursor, rows under
+  reused transaction ids that lie below a cursor xmin has already passed by the
+  next pass (the §3 residuals of ADR-2002), and rows the failover itself
+  destroyed (their paired state writes are destroyed with them). Recovering the
+  first two is left to the durable replay, which is not built. Stop every server
+  before any restore.
 - **The live bus `id` is the per-channel counter, not the durable id
   (HA WS-2a-2 Option A).** The durable global `event_outbox.event_id`
   (a fleet-wide Postgres IDENTITY) is kept in the outbox — it drives the
@@ -665,10 +711,10 @@ than letting them go silent.
   `Last-Event-ID` that is that replica's LOCAL counter — meaningless on
   the new one. Loss-free cross-replica reconnect needs the durable outbox
   replay, served by `execution_id ORDER BY event_id`, with the durable
-  `event_id` becoming the cross-replica cursor (and delivered in id order
-  to avoid the commit-inversion skip). That is the WS-2a-2 follow-up slice
+  `event_id` becoming the cross-replica cursor. That is the WS-2a-2 follow-up slice
   and a precondition for enabling a second replica (ADR-2002 "no committed
-  event lost across failover"). Until it ships, cross-replica failover
+  event lost across failover"). A bare `event_id` resume is not enough for it
+  (see the ID-ordering contract below). Until it ships, cross-replica failover
   reconnect is not covered.
 
 ## Catastrophic invariants (routed-concern detail)
@@ -734,11 +780,11 @@ This closes the case a principal holding global `Execution:Execute` but only sco
 - **Repair and overdue finish.** A recorded run with `agents_targeted = 0`, no send outstanding, contacted targets and none open takes the count from its targets. A running run past its deadline with no contacted target open, still unfinished by the ordinary rules, is force-finished `completed` (`overdue_clause`): one window past the deadline if no send is outstanding and its saved list has a contacted target; otherwise only 24 h after dispatch and only if it reached somebody (`agents_targeted > 0` or an agent status row). A run that reached nobody is left to the stuck-execution reaper.
 - A run with a pending outbox row is skipped. The sweep writes no `agent_exec_status` row and releases no concurrency claim. A late answer is stored on the agent row and counted as `late`; the run's result does not change.
 - **A re-drive whose list was not saved.** The outbox delivery loop stores `targets_incomplete` (`mark_targets_incomplete`) before it marks such an occurrence sent; while that write fails the occurrence stays `pending`. It covers an attempt that could neither announce itself nor save its list, provided that write succeeds on the same attempt. **Known limit:** the failure is not remembered across re-drives. If the announcement, the list save and this write all fail on one attempt (or the process stops after a failed announcement, before the attempt's outcome is handled) and a later attempt saves cleanly, the run can read `succeeded` without devices that only the failed attempt reached (#8918).
-- Each changed run gets one `execution.deadline_sweep` audit row after the pass returns. The rows are queued in memory (`sweep_audit_queue.hpp`): a failed write stops that check's writing and the rows are retried on later checks; after a failed write every waiting row is logged once; past 1,000 the oldest are dropped, counted and logged; rows still queued at shutdown are logged; a crash loses the queued rows. The sweep logs each run it changes as soon as the change commits (`execution_id`, counts, finish), so a lost audit row normally still has that line; a crash between the commit and the log write loses both.
+- Each changed run gets one `execution.deadline_sweep` audit row after the pass returns. The rows are queued in memory (`sweep_audit_queue.hpp`): a failed write stops that check's writing and the rows are retried on later checks; after a failed write every waiting row is logged once; past 1,000 the oldest are dropped, counted and logged; rows still queued at shutdown are logged; a crash loses the queued rows. The sweep logs each run it changes as soon as the change commits (`execution_id`, counts, finish), so a lost audit row normally still has that line; a crash between the commit and the log write loses both. If only the commit acknowledgement is lost, neither is written for that change: the log has the `sweep not confirmed` warning naming the execution (#3844).
 
 Clock guard, outage hold and caps: [clock-guarded-retention.md](clock-guarded-retention.md).
 
-**Confined callers** receive coverage counted over their visible agents only, with `population` and `deadline_at` null; event payloads carry no coverage data. `overlay_server_outcomes` adds the sweep's `timed_out` and `unknown` targets to the confined counts of the REST list, detail and summary routes (legacy and v1), the dashboard, and MCP `list_executions`, `get_execution_status` and `summarize_working_set`. The v1 detail read and `get_execution_status` then take a recorded run's confined counts from coverage, with `agents_responded` including both made-up gateway outcomes. The `include=agents` rows and KPI (REST v1 and MCP, confined or not) apply the same overlay, so a given-up target is listed as `timed_out` or `unknown`; never-reached targets are not listed.
+**Confined callers** receive coverage counted over their visible agents only, with `population` and `deadline_at` null; event payloads carry no coverage data. `overlay_server_outcomes` adds the sweep's `timed_out` and `unknown` targets to the confined counts of the REST list, detail and summary routes (legacy and v1), the dashboard, and MCP `list_executions`, `get_execution_status` and `summarize_working_set`. The v1 detail read and `get_execution_status` then take a recorded run's confined counts from coverage, with `agents_responded` including both made-up gateway outcomes. The `include=agents` rows and KPI (REST v1 and MCP, confined or not) apply the same overlay, so a given-up target is listed as `timed_out` or `unknown`; never-reached targets are not listed. The Instructions drawer applies it to its summary strip, device grid and table, confined or not: such a target counts as failed and shows no exit code or duration. If that read fails the drawer serves the stored rows under a notice that the figures may be incomplete. Its re-reads are issued from the run's row, so htmx runs them after the row's first load.
 
 ## HA WS-2a — durable event outbox (ADR-2002 §5)
 
@@ -746,16 +792,17 @@ The "Restart loss" characteristic above is what WS-2a closes. `ExecutionTracker`
 gains a durable, append-only `event_outbox` table (migration v4) that shadows
 every event `ExecutionEventBus` fans out in-memory. The bus stays the *local*
 fan-out; the outbox is the durable, cross-replica feed. **2a-1 lands the outbox
-and its atomic write only — there is no consumer yet** (the in-memory bus still
-serves live SSE exactly as before). A later slice (2a-2) drives a
-LISTEN/NOTIFY-plus-cursor-poll loop from it.
+and its atomic write only** (the in-memory bus still serves live SSE). The
+consumer is the 2a-2 cursor poll described above ("Cross-replica live
+delivery"); a LISTEN/NOTIFY hint is not built.
 
 - **Atomic-write invariant (§5 invariant 1).** Each event is appended
   (`append_event_outbox`, `execution_tracker.cpp`) on the **caller's live
-  transaction connection**, inside the same `with_txn_for` as the state
-  mutation that produced it — the `agent_exec_status` upsert
+  transaction connection**, inside the same transaction (`with_outbox_txn`) as
+  the state mutation that produced it — the `agent_exec_status` upsert
   (`upsert_agent_status_once`), the aggregate recompute / terminal transition
-  (`refresh_counts_once`), the cancel (`mark_cancelled`), and (#4982 Part B)
+  (`refresh_counts_once`, and the #2673 deadline sweep), the cancel
+  (`mark_cancelled`), and (#4982 Part B)
   the stuck-execution reap sweep's own atomic cancel UPDATE
   (`reap_stuck_running_executions`), which appends inline inside the SAME
   advisory-lock-held transaction rather than calling `mark_cancelled`. A
@@ -785,11 +832,11 @@ LISTEN/NOTIFY-plus-cursor-poll loop from it.
   id until it is proven committed OR proven rolled back (aborted-txn gaps are
   permanent); or **(b)** a txid/snapshot-horizon cursor — poll only rows whose
   inserting xid is below the database's all-committed xmin horizon
-  (`pg_snapshot_xmin(pg_current_snapshot())`). The per-execution `Last-Event-ID`
-  reconnect replay (`execution_id = $1 AND event_id > $since`) is safe with a
-  bare id cursor — those rows are long-committed by reconnect time; the hazard is
-  the live-edge forward poll. The authoritative statement of this contract lives
-  at `append_event_outbox`.
+  (`pg_snapshot_xmin(pg_current_snapshot())`). A per-execution resume
+  (`execution_id = $1 AND event_id > $since`) is **not** safe on its own either:
+  concurrent transitions on one execution commit out of id order, and a client
+  can reconnect after a failover while a lower id is still in flight. The
+  authoritative statement of this contract lives at `append_event_outbox`.
 - **No FK, deliberately.** `event_outbox` carries no foreign key to
   `executions(id)` and no UNIQUE/CHECK beyond the PK — `execution_id`
   legitimately holds non-`executions` ids (`polchk-`/`preflight-`/…), and a

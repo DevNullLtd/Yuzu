@@ -29,7 +29,7 @@
  * The Windows Registry mechanism does the same per idle, healthy watch of either mode (an
  * Ancestor-mode watch since #7877 item 33; not the empty-subkey root-key watch, which has no
  * path to resolve) (#7836) WHEN ENABLED (off by default; opt-in at boot, floor 5 s): at the
- * operator's interval it re-opens the key's path on its existing probe lane (one
+ * operator's interval it re-opens the key's path on its own verification lane (one
  * short-lived detached worker per watched key per interval; the detection bound is
  * one interval plus a sweep wake plus the probe latency, plus the admission backoff
  * when the lane refused a launch).
@@ -987,6 +987,9 @@ struct RegistryMechanismTestControls {
     /// against the sweeper's own cadence. Null clears it.
     std::function<void()> emit_bookkeeping_hook;
     std::size_t probe_lane_cap{0};
+    /// The cap of the VERIFICATION lane (periodic path checks only; production value 4).
+    /// Zero leaves it unchanged, like `probe_lane_cap`.
+    std::size_t verify_lane_cap{0};
     std::size_t drain_lane_cap{0};
     std::size_t retiring_cap{0};
     std::chrono::milliseconds caller_wait_budget{0};
@@ -1038,6 +1041,11 @@ struct RegistryMechanismTestControls {
     /// (#7877 item 32: the third consecutive undecided result faults the watch). Assigned
     /// (not "leave unchanged") on every control call, so a later call clears it.
     bool verify_fail_duplicate{false};
+    /// Every launch on the VERIFICATION lane answers LaunchFailed (a deterministic refusal
+    /// of a periodic path check, counted in `verify_admission_rejected`; establishments,
+    /// re-arms and retries use the probe lane and are unaffected). Assigned (not "leave
+    /// unchanged") on every control call, so a later call clears it.
+    bool verify_lane_fail_launch{false};
     /// Added to the watch serial recorded in every staged health edge (a Fault action), so a
     /// test can stage an edge for "another incarnation of the same key at the SAME address"
     /// without depending on the allocator reusing one (#8849). Nonzero makes the dispatch-time
@@ -1064,16 +1072,23 @@ struct RegistryMechanismDebugCounters {
     std::uint64_t fault_failed{0};      ///< fault() threw on submit (sweeper path)
     std::uint64_t sweep_pass_failed{0}; ///< sweeper passes that threw and were retried
     std::uint64_t synthetic_fires{0};
+    /// Health edges STAGED by the sweeper (a re-staged failed edge counts again), not
+    /// distinct transitions.
     std::uint64_t health_edges{0};
     std::uint64_t emit_failed{0};    ///< emit() threw on submit (fire callback or sweeper)
     std::uint64_t resync_retries{0}; ///< restored resync debt re-staged by the sweeper
     std::uint64_t established_failed{0}; ///< established() threw when invoked
-    /// Periodic path verification probes actually launched. It also counts a
-    /// verification probe that is converted to the re-arm when a fire lands while the
-    /// verification is still Deferred or Pending (the launch path is shared, and the
-    /// probe is then the re-arm, not a judged verification): a test asserting an exact
-    /// number of opens per key must not run a fire concurrently.
+    /// Periodic path verification probes actually launched on the verification lane. It also
+    /// counts a verification that a fire converts into the re-arm AFTER it launched (a fire
+    /// while its job is Pending or running: the job is still a verification job and its
+    /// result is committed as the re-arm). A verification a fire converts while it is still
+    /// DEFERRED is not counted: it relaunches as an ordinary re-arm on the probe lane. A
+    /// test asserting an exact number of opens per key must not run a fire concurrently.
     std::uint64_t verify_launched{0};
+    /// Verification launches refused, of EITHER status (the lane at its cap, or a launch
+    /// failure), counted here INSTEAD of `probe_admission_rejected` / `probe_launch_failed`,
+    /// which count the refusals of arms, re-arms and retries only.
+    std::uint64_t verify_admission_rejected{0};
     std::uint64_t verify_lost{0};        ///< periodic path verifications that found the path lost
     std::uint64_t verify_undecided{0};   ///< periodic path verifications that could not decide
     /// Name verdicts (#7877 item 31, R1), all test-only like the rest. `verify_lost` and
@@ -1161,6 +1176,7 @@ struct RegistryMechanismDebugCounters {
     /// The effective verification interval in ms (0 = off). Production default 0.
     std::int64_t path_verify_ms{0};
     std::size_t probe_workers_active{0};
+    std::size_t verify_workers_active{0}; ///< workers parked or running on the verification lane
     std::size_t drain_workers_active{0};
     std::size_t live_watches{0};
     std::size_t retiring{0};
@@ -1187,6 +1203,25 @@ registry_debug_counters_for_test(const ISparkMechanism& mech);
 /// std:: types in this header do.)
 [[nodiscard]] YUZU_EXPORT std::optional<std::wstring>
 registry_committed_name_for_test(const ISparkMechanism& mech, const std::string& spark_key);
+
+/// A copy of the scalars that decide how a Registry watch's launch is admitted and retried
+/// (test observer; none of them is reachable through the counters). Taken under the
+/// mechanism's lock on the caller's thread, so it must not be read while a thread parked by
+/// a test hook holds that lock.
+struct RegistryWatchAdmission {
+    enum class Probe : std::uint8_t { Idle, Deferred, Pending };
+    Probe probe{Probe::Idle};
+    bool verify_probe{false};
+    bool armed{false};
+    unsigned admission_attempts{0};
+    unsigned verify_admission_attempts{0};
+    std::chrono::milliseconds next_retry_in{0}; // next_retry_at - now, signed, negative when due
+};
+
+/// `nullopt` if `mech` is not the Windows Registry mechanism (every non-Windows platform
+/// included) or holds no watch for the key.
+[[nodiscard]] YUZU_EXPORT std::optional<RegistryWatchAdmission>
+registry_watch_admission_for_test(const ISparkMechanism& mech, const std::string& spark_key);
 
 /// Test controls for the Windows Service mechanism (#2012/#3840 PR-B3 - the
 /// probe-only `OpenServiceW` establishment restructure; unlike Registry/File
