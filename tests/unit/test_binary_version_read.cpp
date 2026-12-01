@@ -217,13 +217,17 @@ TEST_CASE("real file: a copy of a header capture reads ok and a text file is not
     CHECK(text.facts.outcome == Outcome::not_binary);
 }
 
-TEST_CASE("real file: a missing file is absent and a directory is not a regular file",
+TEST_CASE("real file: a missing file is absent and a directory is refused",
           "[bounded_os_call][agent]") {
     const yuzu::file_search_test::Fixture fx{"yuzu_test_binver_"};
     fs::create_directory(fx.root / "sub");
     CHECK(read(fx.root / "missing.dll").facts.outcome == Outcome::absent);
     CHECK(read(fx.root / "nodir" / "missing.dll").facts.outcome == Outcome::absent);
+#ifdef _WIN32
+    CHECK(read(fx.root / "sub").facts.outcome == Outcome::denied); // see the header banner: THE OPEN
+#else
     CHECK(read(fx.root / "sub").facts.outcome == Outcome::not_regular);
+#endif
 }
 
 #ifndef _WIN32
@@ -332,7 +336,7 @@ TEST_CASE("real file: the same file reads ok through its drive root and through 
     CHECK(viaguid.facts.version == std::vector<std::uint32_t>{1, 2, 3, 4});
 }
 
-TEST_CASE("real file: a directory, a reparse-point leaf and a junction ancestor are not regular files",
+TEST_CASE("real file: a directory is denied, a reparse-point leaf and a junction ancestor are not regular files",
           "[bounded_os_call][agent]") {
     const yuzu::file_search_test::Fixture fx{"yuzu_test_binver_"};
     fs::create_directory(fx.root / "real");
@@ -340,7 +344,7 @@ TEST_CASE("real file: a directory, a reparse-point leaf and a junction ancestor 
     REQUIRE(yuzu::test::create_junction(fx.root / "junc", fx.root / "real"));
     std::error_code ec;
     fs::create_symlink(fx.root / "real" / "pe.dll", fx.root / "leaf_link.dll", ec); // may need a privilege
-    CHECK(read(fx.root / "real").facts.outcome == Outcome::not_regular);
+    CHECK(read(fx.root / "real").facts.outcome == Outcome::denied);
     CHECK(read(fx.root / "junc" / "pe.dll").facts.outcome == Outcome::not_regular);
     if (ec)
         WARN("symlink-leaf case skipped: the account cannot create a symbolic link");

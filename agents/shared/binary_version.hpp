@@ -105,7 +105,7 @@ namespace detail {
     std::vector<std::uint32_t> out;
     std::size_t at = 0;
     while (at <= s.size()) {
-        const std::size_t dot = std::min(s.find('.', at), s.size());
+        const std::size_t dot = (std::min)(s.find('.', at), s.size());
         const std::string_view group = s.substr(at, dot - at);
         if (group.empty() || group.size() > 9 || out.size() == kMaxVersionComponents ||
             !std::ranges::all_of(group, [](char c) { return c >= '0' && c <= '9'; }))

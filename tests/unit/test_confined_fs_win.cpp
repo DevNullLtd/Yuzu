@@ -875,6 +875,7 @@ TEST_CASE("the allow_populated_cloud policy still refuses a junction and a direc
 TEST_CASE("open_file_read_at returns a handle that reads a regular file's bytes, with its attributes, size and time",
           "[confined_fs]") {
     yuzu::test::TempDir tmp{"yuzu_test_confined_win_fileread_"};
+    std::filesystem::create_directories(tmp.path);
     write_file(tmp.path / "a.txt", "hello");
     OpenRootResult opened = open_root(tmp.path);
     REQUIRE(opened.root.has_value());
@@ -919,6 +920,7 @@ TEST_CASE("open_file_read_at refuses a directory, a missing name, a name with a 
 TEST_CASE("open_file_read_at opens a symlink leaf as itself: the reparse attribute shows and no target byte is read",
           "[confined_fs]") {
     yuzu::test::TempDir tmp{"yuzu_test_confined_win_fileread_link_"};
+    std::filesystem::create_directories(tmp.path);
     write_file(tmp.path / "target.txt", "hello");
     // a file symlink needs the unprivileged-create flag (Developer Mode) or a privilege: skipped without
     if (CreateSymbolicLinkW((tmp.path / "link.txt").c_str(), (tmp.path / "target.txt").c_str(),
@@ -942,6 +944,7 @@ TEST_CASE("open_file_read_at opens a symlink leaf as itself: the reparse attribu
 TEST_CASE("open_file_read_at asks for the data right and nothing more, and never sends FILE_OPEN_NO_RECALL",
           "[confined_fs][cloud]") {
     yuzu::test::TempDir tmp{"yuzu_test_confined_win_fileread_spy_"};
+    std::filesystem::create_directories(tmp.path);
     write_file(tmp.path / "a.txt", "x");
     OpenRootResult opened = open_root(tmp.path);
     REQUIRE(opened.root.has_value());

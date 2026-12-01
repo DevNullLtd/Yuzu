@@ -258,14 +258,14 @@
     {
       "grant": "None: no new privilege. Folders protected by the system's privacy controls (TCC, Full Disk Access) are refused to a daemon without that access; how to grant it to the agent is not settled here (`deploy/packaging/macos/README.md`, Privacy permissions, describes a profile that names the agent binary, written for another plugin and not verified for this one)",
       "if_refused": "A directory that cannot be listed is a `permission_denied` gap row; a file that cannot be opened for its facts is a match row with size and time `-` and extents `failed`; the verdict reads `partial`",
-      "measured": "2026-11-21, one macOS 26.6.2 arm64 bare-metal host, as an unprivileged account (euid 501), over a scratch tree only (the sample was recaptured on 2026-11-28 on one macOS 27.2.1 arm64 bare-metal host, as the same kind of account). Not measured as the root LaunchDaemon; the behaviour of a daemon with no Full Disk Access over protected folders is not measured",
+      "measured": "2026-11-21, one macOS 26.6.2 arm64 bare-metal host, as an unprivileged account (euid 501), over a scratch tree only (the sample was recaptured on 2026-11-29 on one macOS 27.2.1 arm64 bare-metal host, as the same kind of account). Not measured as the root LaunchDaemon; the behaviour of a daemon with no Full Disk Access over protected folders is not measured",
       "os": "macOS",
       "runs_as": "agent daemon: a root LaunchDaemon today (`docs/agent-privilege-model.md`)"
     },
     {
       "grant": "None added by this plugin. The packaged unit already holds `CAP_DAC_READ_SEARCH` for every plugin; the search worker thread drops it from its effective set and raises it only around the lookups that need it (hygiene, not a boundary: caveat 5). With a filter, the header read of a matched file runs on an agent-core worker that raises the same capability for the open only and drops it before a byte is read, so it reads header bytes of files the account could not otherwise open, the ones the walk already lists",
       "if_refused": "A directory the account cannot search is a `permission_denied` gap row (`dir_unreadable` for another failure); a file that cannot be opened for its facts is a match row with size and time `-` and extents `failed`; the verdict reads `partial`",
-      "measured": "2026-11-21, one Ubuntu 26.04.1 LTS x86_64 virtual machine, as root (euid 0) over a scratch tree only (the sample was recaptured on 2026-11-24 on the same lane VM, as root); the capability-scope cases ran as root there. Not measured as the packaged unprivileged `yuzu-agent` account holding the ambient capability over another account's directories",
+      "measured": "2026-11-21, one Ubuntu 26.04.1 LTS x86_64 virtual machine, as root (euid 0) over a scratch tree only (the sample was recaptured on 2026-11-30 on a rebuilt Ubuntu 26.04.1 LTS x86_64 lane VM, as root); the capability-scope cases ran as root there. Not measured as the packaged unprivileged `yuzu-agent` account holding the ambient capability over another account's directories",
       "os": "Linux",
       "runs_as": "agent daemon, dedicated unprivileged account (`yuzu-agent` on the packaged unit), never root by design (`docs/agent-privilege-model.md`)"
     }
@@ -321,28 +321,28 @@
         {
           "action": "search",
           "not_captured": null,
-          "params": "root=/tmp/yuzu_test_file_search_sample pattern=yuzu-fs-control-* kinds=both",
+          "params": "root=/tmp/yuzu_test_file_search_sample pattern=yuzu-fs-control-* version=>=1.2",
           "rc": 0,
           "result_status": {
             "completeness": "FULL",
             "provenance": "",
             "status": "OK"
           },
-          "row_count": 8,
+          "row_count": 9,
           "rows": [
-            "match|/tmp/yuzu_test_file_search_sample/n1/n2/n3/n4/n5/n6/n7/n8/n9/n10/n11/yuzu-fs-control-d12.bin|file|0000000000000830:00000000000774c2|8|1795872193|system",
-            "extents|0000000000000830:00000000000774c2|ok|1|0:0:4096:delalloc",
-            "match|/tmp/yuzu_test_file_search_sample/yuzu-fs-control-d1.bin|file|0000000000000830:00000000000774c3|8|1795872193|system",
-            "extents|0000000000000830:00000000000774c3|ok|1|0:0:4096:delalloc",
-            "match|/tmp/yuzu_test_file_search_sample/yuzu-fs-control-dir|directory|0000000000000830:000000000007725c|-|-|system"
+            "match|/tmp/yuzu_test_file_search_sample/n1/yuzu-fs-control-pe.bin|file|0000000000000830:000000000007725d|3072|1796064012|system",
+            "extents|0000000000000830:000000000007725d|ok|1|0:130970386432:4096:-",
+            "version|0000000000000830:000000000007725d|pe_fixed|1.2.3.4|5.6.7.8|Yuzu Fixture|signature=not_checked",
+            "match|/tmp/yuzu_test_file_search_sample/yuzu-fs-control-elf.bin|file|0000000000000830:00000000000774b3|15112|1796064012|system",
+            "extents|0000000000000830:00000000000774b3|ok|1|0:130970390528:16384:-"
           ],
           "truncated": false
         }
       ],
       "stamp": {
-        "date": "2026-11-28",
+        "date": "2026-11-30",
         "host_class": "vm",
-        "leg_hash": "pending",
+        "leg_hash": "fc585d0c5713",
         "os": "linux",
         "os_version": "Ubuntu 26.04.1 LTS x86_64",
         "privilege": "euid 0"

@@ -237,7 +237,7 @@ struct VersionFilter {
                 break;
             }
         for (std::size_t at = 0; at <= text.size();) {
-            const std::size_t dot = std::min(text.find('.', at), text.size());
+            const std::size_t dot = (std::min)(text.find('.', at), text.size());
             const std::string_view group = text.substr(at, dot - at);
             if (group.empty() || f.components.size() == kMaxVersionFilterComponents)
                 return std::nullopt;
@@ -266,7 +266,7 @@ struct VersionFilter {
             return true;
         }
         int order = 0; // declared against the filter, both padded with zeros
-        for (std::size_t i = 0, n = std::max(want.size(), declared.size()); i < n && order == 0; ++i)
+        for (std::size_t i = 0, n = (std::max)(want.size(), declared.size()); i < n && order == 0; ++i)
             if (const std::uint32_t d = at(declared, i), w = at(want, i); d != w)
                 order = d < w ? -1 : 1;
         switch (op) {
