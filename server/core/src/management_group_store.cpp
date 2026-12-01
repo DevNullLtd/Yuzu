@@ -1,4 +1,5 @@
 #include "management_group_store.hpp"
+#include "mgmt_group_limits.hpp" // kMgmtGroupRoleFieldsInvalidText, mgmt_group_role_fields_ok
 
 #include "pg/pg_exec.hpp"
 #include "pg/pg_migration_runner.hpp"
@@ -524,7 +525,7 @@ std::expected<void, std::string> ManagementGroupStore::add_member(const std::str
     return {};
 }
 
-std::expected<void, std::string> ManagementGroupStore::remove_member(const std::string& group_id,
+std::expected<bool, std::string> ManagementGroupStore::remove_member(const std::string& group_id,
                                                                      const std::string& agent_id) {
     if (!open_)
         return std::unexpected("database not open");
@@ -538,7 +539,9 @@ std::expected<void, std::string> ManagementGroupStore::remove_member(const std::
         std::vector<std::string>{group_id, agent_id});
     if (r.status() != PGRES_COMMAND_OK)
         return std::unexpected(std::string("remove_member failed: ") + PQerrorMessage(lease.get()));
-    return {};
+    // true only when a static member row was deleted: an absent member, an absent group and a
+    // dynamic member (never removed by this call) all match nothing and answer false.
+    return std::string_view(PQcmdTuples(r.get())) != "0";
 }
 
 bool ManagementGroupStore::delete_agent(std::string_view agent_id,
@@ -820,6 +823,13 @@ ManagementGroupStore::assign_role(const GroupRoleAssignment& assignment) {
     for (const auto refused : kRefusedGroupScopedRoles)
         if (assignment.role_name == refused)
             return std::unexpected("this role cannot be assigned at management-group scope");
+    // The three key fields are bounded where they are written: the access review freezes this row
+    // and attests it by exactly these fields (kMgmtGroupPrincipalIdMaxBytes), so a longer or empty
+    // one could never be reviewed and would make a campaign impossible to open. A fixed message,
+    // BEFORE validate_assignment (whose messages echo caller text) and the pool acquire.
+    if (!mgmt_group_role_fields_ok(assignment.principal_type, assignment.principal_id,
+                                   assignment.role_name))
+        return std::unexpected(std::string(kMgmtGroupRoleFieldsInvalidText));
     // Shared engine-principal assignment guard — see RbacStore::validate_assignment.
     if (auto v = RbacStore::validate_assignment(assignment.principal_type, assignment.principal_id,
                                                 assignment.role_name);
@@ -842,7 +852,7 @@ ManagementGroupStore::assign_role(const GroupRoleAssignment& assignment) {
     return {};
 }
 
-std::expected<void, std::string>
+std::expected<bool, std::string>
 ManagementGroupStore::unassign_role(const std::string& group_id, const std::string& principal_type,
                                     const std::string& principal_id, const std::string& role_name) {
     if (!open_)
@@ -857,7 +867,9 @@ ManagementGroupStore::unassign_role(const std::string& group_id, const std::stri
         std::vector<std::string>{group_id, principal_type, principal_id, role_name});
     if (r.status() != PGRES_COMMAND_OK)
         return std::unexpected(std::string("unassign_role failed: ") + PQerrorMessage(lease.get()));
-    return {};
+    // true only when a row was actually deleted: a DELETE that matched nothing is still a
+    // success (the call is idempotent) but must not read as a removal.
+    return std::string_view(PQcmdTuples(r.get())) != "0";
 }
 
 std::vector<GroupRoleAssignment>

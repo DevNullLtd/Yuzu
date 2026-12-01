@@ -12,7 +12,7 @@
 /// @file mgmt_group_owner_gate.hpp
 /// THE "caller owns this management group" arm of the group role-assignment gates.
 ///
-/// Seven call sites decide it: the REST routes `GET`/`POST`/`DELETE
+/// These call sites decide it (the post-attempted re-checks of the role writes included): the REST routes `GET`/`POST`/`DELETE
 /// /api/v1/management-groups/{id}/roles` and the REST service-scoped token mint
 /// (`rest_api_v1.cpp`), and the MCP tools `list_management_group_roles` /
 /// `assign_management_group_role` and the MCP service-scoped token mint (`mcp_server.cpp`). Each

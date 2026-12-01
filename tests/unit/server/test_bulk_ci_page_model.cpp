@@ -720,6 +720,48 @@ TEST_CASE("hardware ci page: a degraded store read is an error, never an empty p
     CHECK_FALSE(hcp::read_page(store.reader(), {}, scope, nullptr, nullptr, hcp::kRestRowBudgetBytes).has_value());
 }
 
+// Kills: a statement timeout read as the generic degrade (which advises a retry), and a slot
+// leaked on the timeout path.
+TEST_CASE("hardware ci page: a statement timeout is kStatementTimeout and frees the bulk-read slot",
+          "[hardware_ci_page][degrade][statement_timeout]") {
+    FakeStore store;
+    store.add("a");
+    store.statement_timeout = true;
+    BulkReadSlots slots{1, std::chrono::milliseconds{30}};
+    const auto page = hcp::read_page(store.reader(), {}, std::nullopt, nullptr, &slots, hcp::kRestRowBudgetBytes);
+    REQUIRE_FALSE(page.has_value());
+    CHECK(page.error() == hcp::ReadError::kStatementTimeout);
+    CHECK(slots.in_use() == 0); // released on the failed read
+    CHECK(store.reads == 1);
+
+    // a delta page fails the same way, and the other failure stays the generic degrade
+    hcp::Request delta;
+    delta.changed_since = 1;
+    CHECK(hcp::read_page(store.reader(), delta, std::nullopt, nullptr, &slots, hcp::kRestRowBudgetBytes).error() ==
+          hcp::ReadError::kStatementTimeout);
+    store.statement_timeout = false;
+    store.degraded = true;
+    CHECK(hcp::read_page(store.reader(), {}, std::nullopt, nullptr, &slots, hcp::kRestRowBudgetBytes).error() ==
+          hcp::ReadError::kDegraded);
+    CHECK(slots.in_use() == 0);
+}
+
+// Kills: remediation text that advises a wait or a retry of the same request.
+TEST_CASE("hardware ci page: the statement-timeout answer advises no wait and no identical retry",
+          "[hardware_ci_page][errors][statement_timeout]") {
+    for (const auto surface : {hcp::Surface::kRest, hcp::Surface::kMcp}) {
+        const auto f = hcp::describe_read_error(hcp::ReadError::kStatementTimeout, surface);
+        CHECK(f.unavailable);
+        CHECK(f.retry_after_ms == -1);
+        CHECK_FALSE(f.retry_after_header);
+        const std::string rem{f.remediation};
+        CHECK(rem.find("retry_after") == std::string::npos);
+        CHECK(rem.find("wait") == std::string::npos);
+        CHECK(rem.find("do not repeat the identical request") == 0);
+        CHECK(rem.find("changed_since") != std::string::npos);
+    }
+}
+
 TEST_CASE("hardware ci page: a refused cursor surfaces its reason", "[hardware_ci_page][cursor]") {
     FakeStore store;
     store.add("a");
@@ -873,7 +915,7 @@ TEST_CASE("hardware ci page: every ReadError has one answer on both transports",
         int retry_after_ms; // -1 = none
         bool retry_after_header = false; // REST also sends Retry-After
     };
-    static constexpr std::array<Expect, 7> table = {{
+    static constexpr std::array<Expect, 8> table = {{
         {hcp::ReadError::kDegraded, true, "hardware CI records unavailable", true, "failure",
          "hardware CI records (REST) state=store unreadable",
          "hardware CI records (MCP) state=store unreadable", "", "", 5000},
@@ -929,6 +971,21 @@ TEST_CASE("hardware ci page: every ReadError has one answer on both transports",
          "service-scoped token cannot), or omit changed_since and walk the full set",
          "use a credential holding a fleet-wide Inventory:Read grant (a management-group or "
          "service-scoped token cannot), or omit changed_since and walk the full set",
+         -1},
+        // A statement timeout is deterministic for the request: a 503 with NO retry hint and no
+        // Retry-After (repeating it reads the same way), audited as a failure row of its own.
+        {hcp::ReadError::kStatementTimeout, true,
+         "hardware CI records unavailable: the read exceeded the server's statement time limit", true,
+         "failure", "hardware CI records (REST) state=statement timeout",
+         "hardware CI records (MCP) state=statement timeout",
+         "do not repeat the identical request (the same page is read the same way); if the request "
+         "carried changed_since, drop it and run ONE full walk (once per walk); if a full-walk page "
+         "also fails this way, stop and ask an administrator to check the device CI table indexes "
+         "and size",
+         "do not repeat the identical request (the same page is read the same way); if the request "
+         "carried changed_since, drop it and run ONE full walk (once per walk); if a full-walk page "
+         "also fails this way, stop and ask an administrator to check the device CI table indexes "
+         "and size",
          -1},
     }};
     static_assert(table.size() == static_cast<std::size_t>(hcp::ReadError::kCount),
@@ -1333,6 +1390,34 @@ TEST_CASE("hardware ci page: byte_capped reaches the body and the audit text onl
     rq.cursor = "c";
     CHECK(hcp::audit_detail(page, rq, "MCP", true) ==
           "hardware CI records (MCP): rows=1 page=continuation scope=authority_scoped byte_capped=1");
+}
+
+// The delta marker: a page served for a request that carried changed_since (0 included) ends its
+// detail with " delta=1", after byte_capped; a full page never carries it.
+TEST_CASE("hardware ci page: audit detail marks a delta page with delta=1, last", "[hardware_ci_page][json][delta_audit]") {
+    hcp::Page page;
+    page.rows.push_back(make_record("a"));
+    hcp::Request rq;
+    CHECK(hcp::audit_detail(page, rq, "REST", false) == "hardware CI records (REST): rows=1 scope=fleet");
+    rq.changed_since = 1'699'999'700;
+    CHECK(hcp::audit_detail(page, rq, "REST", false) == "hardware CI records (REST): rows=1 scope=fleet delta=1");
+    CHECK(hcp::audit_detail(page, rq, "MCP", false) == "hardware CI records (MCP): rows=1 scope=fleet delta=1");
+    rq.changed_since = 0; // 0 is a value, not absence
+    CHECK(hcp::audit_detail(page, rq, "REST", false) == "hardware CI records (REST): rows=1 scope=fleet delta=1");
+    page.byte_capped = true;
+    CHECK(hcp::audit_detail(page, rq, "REST", false) ==
+          "hardware CI records (REST): rows=1 scope=fleet byte_capped=1 delta=1");
+    rq.cursor = "c";
+    CHECK(hcp::audit_detail(page, rq, "MCP", true) ==
+          "hardware CI records (MCP): rows=1 page=continuation scope=authority_scoped byte_capped=1 delta=1");
+    page.byte_capped = false;
+    CHECK(hcp::audit_detail(page, rq, "REST", false) ==
+          "hardware CI records (REST): rows=1 page=continuation scope=fleet delta=1");
+    // no filter: no marker, whatever else the page carries
+    rq.changed_since.reset();
+    CHECK(hcp::audit_detail(page, rq, "REST", false).find("delta") == std::string::npos);
+    // a denied target writes the state text, never the marker
+    CHECK(hcp::audit_detail_target_denied("REST").find("delta") == std::string::npos);
 }
 
 // ── changed_since: the delta filter ──────────────────────────────────────────

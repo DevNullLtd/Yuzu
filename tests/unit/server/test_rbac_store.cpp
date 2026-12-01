@@ -1751,8 +1751,8 @@ TEST_CASE("RbacStore: unassign_role's recheck lock wait times out as a store "
     RbacStore short_store{short_pool};
     REQUIRE(short_store.is_open());
     {
-        // Fail fast if `-c lock_timeout` did not reach the session (a DSN carrying
-        // `options`, or PGOPTIONS set): the synchronous call below would otherwise
+        // Fail fast if `-c lock_timeout` did not reach the session (a DSN or PGOPTIONS
+        // that names its own `lock_timeout`): the synchronous call below would otherwise
         // wait on a lock held by this same thread. (The unassign below overrides this value with
         // its own 2000 ms, so this probe checks the pool setting only; it no longer proves the
         // bound of the call.)

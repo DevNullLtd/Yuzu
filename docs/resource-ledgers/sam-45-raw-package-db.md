@@ -1,17 +1,20 @@
 # Resource Ledger: in-process dpkg and rpm package-database readers (SAM-45)
 
 New or modified owned resources in `agents/shared/` (`pkgdb_budget.hpp`, `dpkg_status_parsers.hpp`,
-`rpmdb_parsers.hpp`, `posix_secure_read.hpp`) and `agents/plugins/installed_apps/src/`
-(`installed_apps_pkgdb_read.hpp`, `installed_apps_plugin.cpp`, `installed_apps_inventory.hpp`,
-`installed_apps_parsers.hpp`). Entries name functions, types and members, never line numbers, so a later edit to a
-header cannot leave one stale.
-The whole read runs on one `bounded_call_ex` worker, and every handle below is created and closed on that
-worker. Where a path is not covered, the entry says so.
+`rpmdb_parsers.hpp`, `posix_secure_read.hpp`), in agent-core (`agents/core/include/yuzu/agent/pkgdb_read.hpp`, the
+reader, shared with the file-list reads) and in `agents/plugins/installed_apps/src/`
+(`installed_apps_pkgdb_read.hpp`, which now holds only `read_host_packages_bounded`; `installed_apps_plugin.cpp`,
+`installed_apps_inventory.hpp`, `installed_apps_parsers.hpp`), plus the macOS receipt parser in agent-core
+(`macos_receipt_plist.hpp`, its own section below). Entries name functions, types and members, never
+line numbers, so a later edit to a header cannot leave one stale.
+The whole `read_host_packages_bounded` read runs on one `bounded_call_ex` worker, and every handle of that read
+is created and closed on that worker (the file-list and receipt-parser sections state their own threads). Where
+a path is not covered, the entry says so.
 
 ## Resources
 
 ### Package database descriptor (rpm sqlite / ndb / bdb file)
-- **Site:** `read_rpm_dir` (`installed_apps_pkgdb_read.hpp`); one per candidate file tried (the open is the
+- **Site:** `read_rpm_dir` (`yuzu/agent/pkgdb_read.hpp`); one per candidate file tried (the open is the
   `open_file_no_follow_at` call in its candidate loop).
 - **Allocated by:** `openat_retry` inside `open_file_no_follow_at` (`posix_secure_read.hpp`), flags
   `O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_NOCTTY|O_CLOEXEC` (`kFileFlags`). The regular-file check is an
@@ -27,7 +30,7 @@ worker. Where a path is not covered, the entry says so.
   before/after stamp proves the inode this descriptor opened, not the one sqlite reads. Documented residual.
 
 ### rpm transaction lock file descriptor (`.rpm.lock`), ndb and Berkeley DB only
-- **Site:** `rpm_transaction_refusal` (`installed_apps_pkgdb_read.hpp`), called from `read_rpm_dir`
+- **Site:** `rpm_transaction_refusal` (`yuzu/agent/pkgdb_read.hpp`), called from `read_rpm_dir`
   after the first stamp and before the first read, and only when the candidate has a byte-source reader
   (`c.read_blobs`, that is ndb and Berkeley DB; sqlite is never probed). One per ndb or bdb database read.
 - **Allocated by:** `open_file_no_follow_at(dir_fd, ".rpm.lock")` through the database's own directory
@@ -81,7 +84,7 @@ worker. Where a path is not covered, the entry says so.
   the caller, not the call.
 
 ### sqlite3 connection (`sqlite3*`)
-- **Site:** `read_rpm_sqlite` (`installed_apps_pkgdb_read.hpp`); the open is its `sqlite3_open_v2` call.
+- **Site:** `read_rpm_sqlite` (`yuzu/agent/pkgdb_read.hpp`); the open is its `sqlite3_open_v2` call.
 - **Allocated by:** `sqlite3_open_v2(..., READONLY|URI|NOMUTEX)`.
 - **Owner type:** `std::unique_ptr<sqlite3, SqliteCloser>` (the `db` local in `read_rpm_sqlite`). It owns the
   pointer even when the open failed.
@@ -107,8 +110,9 @@ worker. Where a path is not covered, the entry says so.
 - **Release point:** the handler dies with the connection, which closes inside `read_rpm_sqlite`. It is not
   cleared explicitly; closing the connection is the clearing.
 - **Transfer:** never.
-- **Failure cleanup:** the handler is `noexcept` and only runs `check_time()`. A non-zero return interrupts the
-  query (`timeout`).
+- **Failure cleanup:** the handler is `noexcept` and only runs `check_time()`, which is itself `noexcept`: an
+  `expired` closure that throws is caught inside it. A non-zero return interrupts the query, and the failure then
+  carries the budget's own cause: `timeout` when the deadline passed, `unreadable` when the closure threw.
 
 ### sqlite blob view (`sqlite3_column_blob`) and the header string views
 - **Site:** the step loop in `read_rpm_sqlite` (the `sqlite3_column_blob` read); `RpmHeader::text`
@@ -128,7 +132,7 @@ worker. Where a path is not covered, the entry says so.
   `expired`); `read_dpkg` (shared with status.d and the updates listing by reference); `read_rpm_dir`
   (one per candidate).
 - **Kept-text budget (amended by the governance round 1 fix):** `Limits::rpm_max_kept_bytes = 8 MiB`
-  (`Limits`, `installed_apps_pkgdb_read.hpp`) is set on the rpm budget as `.kept_left` in `read_rpm_dir`. It bounds
+  (`Limits`, `yuzu/agent/pkgdb_read.hpp`) is set on the rpm budget as `.kept_left` in `read_rpm_dir`. It bounds
   the strings the rpm readers KEEP, apart from `bytes_left` (the bytes READ, 1 GiB). Charged by
   `PkgDbBudget::charge_kept` (`pkgdb_budget.hpp`), called once per kept string from `rpm_package_from_header`
   (`rpmdb_parsers.hpp`), before the copy, so six tags naming one stored string are each charged. A refused
@@ -138,7 +142,9 @@ worker. Where a path is not covered, the entry says so.
 - **Release point:** end of the reader's scope.
 - **Transfer:** readers take it by `PkgDbBudget&`. The ndb/bdb callback captures it by reference,
   the sqlite loop passes it to `collect_header`; it is never copied.
-- **Failure cleanup:** a refused charge returns a `PkgDbCause`. No partial result is published.
+- **Failure cleanup:** a refused charge returns a `PkgDbCause`. No partial result is published. A throwing
+  `expired` closure is caught in `check_time()`, which records it in `expired_threw` and answers `unreadable` from
+  then on; nothing propagates to a caller or to sqlite.
 - **Not covered / limitation:** the `expired` closure captures `&stop` and `deadline`. `stop` is a member of the
   worker closure (next entry), so it is valid for the worker's whole life.
 
@@ -187,7 +193,7 @@ worker. Where a path is not covered, the entry says so.
 - **Not covered / limitation:** none.
 
 ### Result vectors (`HostPackages`, `RpmPackage`, `DpkgPackage`)
-- **Site:** `HostPackages` in `installed_apps_pkgdb_read.hpp`; mapped at `installed_apps_plugin.cpp`
+- **Site:** `HostPackages` in `yuzu/agent/pkgdb_read.hpp`; mapped at `installed_apps_plugin.cpp`
   (`get_installed_apps_linux` and the Linux inventory collector).
 - **Owner type:** `std::vector` of owning-string structs. Fields are copied out of the file or blob.
 - **Release point:** `HostPackages` goes out of scope in the collector.
@@ -203,6 +209,143 @@ worker. Where a path is not covered, the entry says so.
   of the kept fields. dpkg kept text is at most the file text, capped at 32 MiB (`dpkg_max_bytes`).
 - **Not covered / limitation:** none.
 
+### File-list reads (`read_package_files`, `yuzu/agent/pkgdb_read.hpp`)
+
+`read_package_files` runs on the caller's thread (it has no bounded wrapper in this change; the consumer binds
+it under ADR-3008) and reuses every handle above for its status read, its rpm walk and its updates listing. It
+queries both databases: dpkg when a stanza is in a state that has files on disk, then the rpm database always (three failed directory
+opens on a host with none). What it adds is below. Every handle is created and closed inside the one call.
+
+#### dpkg info directory (`var/lib/dpkg/info`)
+- **Site:** `dpkg_package_files`, the `info` local; opened only when at least one stanza in a state that has files
+  on disk names the package.
+- **Allocated by:** `open_dir_no_follow` and `finish_dir_open` (`posix_secure_read.hpp`, `fdopendir`).
+- **Owner type:** `ScopedDir` (`info.dir`), move-only.
+- **Release point:** function exit, on every early return and on the normal return.
+- **Transfer:** borrowed. `info.dir.fd()` is the base of the `format` read, the `format-new` stat and each
+  list-file open, for that call only. The directory is never listed: it is opened and used as an `openat` base,
+  nothing more.
+- **Failure cleanup:** RAII. ENOENT is `dpkg_list:unreadable`; a link or any other open error maps through
+  `dir_open_cause`.
+- **Not covered / limitation:** the path open applies `O_NOFOLLOW` to the leaf only (ancestors are followed), as
+  for `status.d`; the open has no deadline of its own.
+
+#### dpkg info format (`info/format`, `info/format-new`)
+- **Site:** `read_infodb_format`, once per call, after the info directory is opened and before the first list.
+- **Allocated by:** `openat_retry` inside `read_file_no_follow_at`, relative to the info descriptor, the same
+  flags as a list file; the regular-file check is an fstat on the descriptor. The `format-new` check is one
+  `fstatat(AT_SYMLINK_NOFOLLOW)` on the info descriptor.
+- **Owner type:** the `ScopedFile` inside the read; only bytes leave it, as the `std::string` in `FileRead`,
+  capped at 64 bytes (`kInfodbFormatCap`). The fstat opens nothing and owns nothing. Not charged to the list
+  budget (a fixed 64-byte cap).
+- **Release point / transfer:** the read's return; `file.data` is lent to `parse_dpkg_infodb_format` as a
+  `string_view` and only the two-valued result is kept.
+- **Failure cleanup:** an absent `format` is the legacy layout; a number other than 0 or 1, or any `format-new`
+  entry, is `dpkg_list:unsupported_format`; text that is not a number is `corrupt`; a link, a non-regular file,
+  a file over the cap or any other read or stat error maps through `cause_of` (`unreadable` for the rest).
+  Any failure clears every instance.
+- **Not covered / limitation:** none.
+
+#### dpkg list file (`info/<package>[:<arch>].list`)
+- **Site:** `dpkg_package_files`, one read per selected package, through the injectable `read_list` (default
+  `read_file_no_follow_at`, `posix_secure_read.hpp`), of the ONE leaf `dpkg_list_leaf` forms (the arch-qualified
+  name only for a Multi-Arch: same package in a format-1 info database, else the bare name; no second try).
+- **Allocated by:** `openat_retry` inside `read_file_no_follow_at`, relative to the info descriptor, flags
+  `O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_NOCTTY|O_CLOEXEC` (`kFileFlags`); the regular-file check is an fstat on the
+  descriptor.
+- **Owner type:** the `ScopedFile` inside the read (`read_open_fd`). The descriptor is closed INSIDE the read; only
+  bytes leave it, as the `std::string` in `FileRead`, capped at `dpkg_max_bytes` per file and then charged to the
+  list budget's bytes (one file over the cap is `oversized`; files that each fit but sum over the budget are
+  `byte_cap`).
+- **Release point:** the read's return.
+- **Transfer:** `file.data` is lent to `parse_dpkg_list` as a `string_view`; every kept line is charged to the
+  list budget (`charge_kept`: its length plus `sizeof(std::string)`) and then copied. The `FileRead` dies at the
+  end of the loop iteration.
+- **Failure cleanup:** a missing leaf for a selected package is `dpkg_list:unreadable`; a leaf that cannot be
+  formed (a name holding '/' or NUL, or an architecture that is not a plain word when it is part of the leaf) is
+  `corrupt` and nothing is opened; a link is `symlink_refused`, a non-regular file `not_regular`, a file over the
+  cap `oversized`, a refused byte charge `byte_cap`. Any failure clears every instance.
+- **Not covered / limitation:** none beyond the info-directory entry.
+
+#### dpkg update journal, second listing
+- **Site:** the closing check of `dpkg_package_files`, a second call of `dpkg_updates_failure`.
+- **Owner type, release, transfer:** the same `ScopedDir` and rules as the "Directory streams" entry: names only,
+  nothing inside `var/lib/dpkg/updates` opened, no name stored; the handle closes when the call returns.
+- **Failure cleanup:** a journal record is `dpkg_updates:locked`, a failed listing is named, and either clears every
+  instance. The deadline is polled per entry on the list-phase budget below.
+
+#### dpkg roster identity stamp
+- **Site:** `stamp_dpkg_roster`, taken in `read_package_files` before the status read and again at the end of
+  `dpkg_package_files`.
+- **Allocated by:** one `fstatat(AT_FDCWD, ..., AT_SYMLINK_NOFOLLOW)` for the status file, then (when
+  `var/lib/dpkg/status.d` exists) ONE directory handle (`open_dir_no_follow`), ONE `fstat` of that handle before
+  the listing (the directory's own stamp, so an entry made or removed between two stamps changes it), the listing
+  through `list_status_d`, the same capped, deadline-polled walk `read_dpkg_status_d` uses (names only, sorted, at
+  most `max_packages`), and one `fstatat(AT_SYMLINK_NOFOLLOW)` per name on that handle. No file inside status.d is
+  opened.
+- **Owner type:** the `ScopedDir` for the directory (closed on return) and a `RosterStamp` value: a `StatusStamp`,
+  the directory's `Stamp` and a vector of (name, `Stamp`), copied by the caller; the names are bounded by
+  `max_packages`.
+- **Failure cleanup:** only ENOENT is an absent file or directory (a valid stamp: a `status.d`-only tree has no
+  status file); any other stat error is `dpkg_status:unreadable` (the status file) or a `dpkg_status_d` cause (a
+  failed `fstat` of the directory handle is `dpkg_status_d:unreadable`). A different status stamp is
+  `dpkg_status:changed_during_read`, a different status.d part (the directory's stamp or any entry's)
+  `dpkg_status_d:changed_during_read`.
+
+#### List-phase budget (a second `PkgDbBudget`)
+- **Site:** the `budget` local in `dpkg_package_files`. The status read's own budget lives inside `read_dpkg` and is
+  gone before the list phase, so one `read_package_files` call reads at most twice `dpkg_max_bytes` of dpkg text:
+  the status text under the first and the list text under the second. This is deliberate (`read_dpkg` is shared
+  unchanged with the `installed_apps` path); the `Limits::dpkg_max_bytes` comment says so. The kept bound of the
+  list text starts from the one `Limits::file_list_max_kept_bytes` (32 MiB) allowance `read_package_files` holds;
+  what the lists leave of it is written back and is the rpm read's kept bound.
+- **Owner type:** a local value (counters plus the `expired` closure).
+- **Release point:** function exit. **Transfer:** by `PkgDbBudget&` to `parse_dpkg_list` and
+  `dpkg_updates_failure`; never copied.
+- **Failure cleanup:** a refused charge returns a `PkgDbCause` and clears every instance.
+
+#### Non-owning rpm array views and directory-name views
+- **Site:** `RpmHeader::int32_array` and `RpmHeader::string_array` (`rpmdb_parsers.hpp`), which return `RpmU32Array`
+  and `RpmStringArray`, and the local `dirs` vector of `string_view`s in `rpm_file_list_from_header`.
+- **Owner type:** none. The views are spans into the header blob, which is the sqlite column buffer or the ndb/bdb
+  reader's scratch buffer (see the blob-view entry).
+- **Release point / transfer:** valid only inside the visitor call that was handed the blob. Every path is copied
+  into an owning `std::string` before the visitor returns; no view is stored. `dirs` holds at most `max_files`
+  views and is sized only after the counts are checked against `max_files`.
+- **Failure cleanup:** a failed check is `corrupt` or `row_cap`, and a failed list is never partial.
+
+#### File-list results (`PackageFiles`, `PackageInstance`)
+- **Site:** `read_package_files` and `PackageFiles` in `yuzu/agent/pkgdb_read.hpp`.
+- **Owner type:** `std::vector<PackageInstance>`, each holding its ecosystem tag, owning `std::string` version,
+  arch and state, and a `std::vector<std::string>` of paths (the database's raw bytes, not validated as UTF-8).
+- **Bound:** at most `max_instances` (64) instances across both databases and `max_files` (100,000) paths per
+  instance. Kept text is under ONE allowance of `Limits::file_list_max_kept_bytes` (32 MiB) for the whole
+  answer, across both databases: each path is charged its length plus `sizeof(std::string)` before it is copied.
+  `dpkg_package_files` spends from it and hands the remainder back (`kept_left`); the rpm read passes
+  `read_rpm_host` a `Limits` copy carrying that remainder as `rpm_max_kept_bytes`; `read_host_packages` keeps
+  8 MiB.
+- **Release point / transfer:** moved to the caller; no consumer is wired in this change.
+- **Failure cleanup:** any failure, in either database, returns no instances and `database_found` clear.
+
+## macOS installer receipt parse (`parse_receipt_plist`, `yuzu/agent/macos_receipt_plist.hpp`)
+
+A pure parse of one receipt's bytes on the caller's thread: no file, thread or handle. The installed-applications
+plugin reads the file and passes the bytes in. Every CoreFoundation object lives inside the one call, and the
+returned `ReceiptInfo` holds only owning `std::string`s.
+
+| Resource | Owner | Acquired | Released | Borrowed lifetime and transfer | Failure path |
+|---|---|---|---|---|---|
+| `CFDataRef data` (a copy of the input bytes) | `ScopedCFRef<CFDataRef>` local | `CFDataCreate` (Create rule) | function exit | lent to `CFPropertyListCreateWithData` for that call; never stored | null: return `nullopt` |
+| `CFPropertyListRef root` | `ScopedCFRef<CFPropertyListRef>` local | `CFPropertyListCreateWithData` (Create rule) | function exit | every borrowed value below is owned by it and used only while it lives | null or not a dictionary: return `nullopt`; the owner releases a non-null wrong type |
+| `CFErrorRef error` | `ScopedCFRef<CFErrorRef>` local, adopted from `raw_error` on the next statement | `CFPropertyListCreateWithData`'s out-parameter (Create rule) | function exit | never read and never leaves the function | owns a null when no error was set |
+| `version_val` (`PackageVersion`) | borrowed from `root` (Get rule) | `CFDictionaryGetValue` | not released | type-checked, then copied into a 512-byte local buffer | absent, wrong type or too long: return `nullopt` |
+| `date_val` (`InstallDate`) | borrowed from `root` (Get rule) | `CFDictionaryGetValue` | not released | type-checked, then converted to a string by value | absent or wrong type: return `nullopt` |
+| `PackageIdentifier` value | borrowed from `root` (Get rule), `v` in `optional_string` | `CFDictionaryGetValue` | not released | type-checked, then copied into an owning `std::string` of at most 1,024 bytes | absent, wrong type or too long: the field stays empty |
+| `InstallPrefixPath` value | borrowed from `root` (Get rule), `v` in `optional_string` | `CFDictionaryGetValue` | not released | as above | as above |
+
+`dict` is `root` seen as a `CFDictionaryRef` after the type check; it is not a second reference. The `CFSTR` keys are
+constants that are never released.
+
 ## Test code
 
 - `tests/unit/test_installed_apps_pkgdb.cpp`: the held-lock cases (Linux only) hold an open-file-description lock
@@ -215,6 +358,12 @@ worker. Where a path is not covered, the entry says so.
 - `tests/unit/test_rpmdb_parsers.cpp`: `blobs_of_sqlite` owns the connection and the statement with `std::unique_ptr`
   (the connection first, before the `REQUIRE` on the open result, so a failed open still closes; the statement
   declared after it so it is finalized first). This closes finding `qe-6-raw-sqlite-handle-in-test`.
+- `tests/unit/test_pkgdb_file_list.cpp`: `double_rows` owns its sqlite connection in a `SqliteDb`
+  (`std::unique_ptr` with `sqlite3_close`), taken before the open result is asserted and released at scope exit on
+  every path, a failed assertion included.
+- `tests/unit/test_pkgdb_file_list.cpp`: `append_rows_of` owns its sqlite connection with a `std::unique_ptr` (declared
+  before the `REQUIRE` on the open result, so a failed open still closes); the roots are `TempDir` with the
+  `yuzu_test_pkgdb_files_` prefix, and the symlink case links only inside its own scratch root.
 
 ## Not introduced
 - No new socket, thread other than the `bounded_call_ex` worker, library handle, allocated C string or `FILE*`.
