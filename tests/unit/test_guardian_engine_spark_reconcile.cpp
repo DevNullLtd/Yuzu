@@ -7489,11 +7489,15 @@ TEST_CASE("#4685 AC3 (Registry, real mechanism): an already-armed rule undergoin
 // drive the real engine + a REAL temp file through the fixture's File-typed fake mechanism
 // (the real File mechanism is Windows-only; GuardianStateReader::read_file is not).
 //
-// ARM-TIME EVAL: an accepted arm evaluates the key once itself (the "T_detect ... via=callback-arm"
-// pass inside apply()), so a target that EXISTS when apply() runs is captured before the test
-// can do anything. The failure-path cases (E2/E3/E5/E8) therefore apply against an ABSENT
-// target, break the KV, and only then create the file and evaluate: the capture lands with the
-// store already failing. The explicit evaluate_key calls elsewhere are redundant but harmless.
+// ARM-TIME EVAL: an accepted arm's commit marks the key pending-initial and wakes the
+// convergence scheduler's priority lane, which evaluates the key once ON ITS OWN THREAD.
+// apply() waits for the commit, not for that evaluation, so it can run after apply() returns,
+// concurrently with whatever the test does next (#9105). A target that EXISTS when apply() runs
+// is therefore captured without the test doing anything. The failure-path cases (E2/E3/E5/E8)
+// apply against an ABSENT target, break the KV, and only then create the file and evaluate:
+// the capture lands with the store already failing. Because the lane can read the target at
+// any moment, Spark4045Target::write replaces the file atomically (see its comment). The
+// explicit evaluate_key calls elsewhere are redundant but harmless.
 //
 // Waiting discipline: a FORCED persist pass (persist_now_4045) and evaluate_key make the flow
 // synchronous. The background drain worker may ALSO persist after an enqueue wake (its backstop
@@ -7509,10 +7513,26 @@ struct Spark4045Target {
     [[nodiscard]] fs::path file(const std::string& name = "target.txt") const {
         return dir.path / name;
     }
+    // Atomic replace (#9105). Writing the target in place lets a concurrent read (the priority
+    // lane's arm-time evaluation, see the ARM-TIME EVAL note) see the EMPTY file std::ofstream
+    // creates before it flushes, and baseline-on-arm then captures the empty file's hash: E8
+    // failed on exactly that in the 2026-11-30 nightly. Writing a sibling and renaming it over
+    // the target means a read sees no file, the previous content, or the whole new content.
+    // The rename does not fail while a read holds the target open: the Windows reader opens
+    // with FILE_SHARE_DELETE, and POSIX rename never minds an open reader.
     static void write(const fs::path& p, const std::string& content) {
-        std::ofstream o(p, std::ios::binary | std::ios::trunc);
-        o << content;
-        REQUIRE(o.good());
+        fs::path staged = p;
+        staged += ".yuzu_test_staged";
+        {
+            std::ofstream o(staged, std::ios::binary | std::ios::trunc);
+            o << content;
+            o.close();
+            REQUIRE_FALSE(o.fail());
+        }
+        std::error_code ec;
+        fs::rename(staged, p, ec);
+        INFO("rename " << staged.string() << " -> " << p.string() << ": " << ec.message());
+        REQUIRE_FALSE(ec);
     }
 };
 
