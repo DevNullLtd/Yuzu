@@ -1478,3 +1478,21 @@ TEST_CASE("Quantified result-set membership requires server-known source complet
           RowMatch::CoverageUnproven);
     CHECK(validate_matcher(R"({"kind":"any_response","where":{"column":"name","op":"exists"}})"));
 }
+
+TEST_CASE("Quantified predicates distinguish the exact Echo row limit from constrained results",
+          "[result_set][matcher][quantified]") {
+    std::string output = "__schema__|name\n";
+    for (std::size_t i = 0; i < kQuantifiedRowLimit; ++i) output += "alpha\n";
+    output += "__total__|10000";
+    const ParsedMatcher count(R"({"kind":"count_where","op":"eq","n":10000,"where":{"column":"name","op":"contains","value":"pha"}})");
+    CHECK(count.evaluate(kOk, output, 0, AnswerSource::EchoSql) == RowMatch::True);
+    CHECK(count.evaluate(kOk, output, kPluginResultConstrained, AnswerSource::EchoSql) == RowMatch::CoverageUnproven);
+    const ParsedMatcher every(R"({"kind":"all","where":{"column":"name","op":"in","value_set":["alpha","beta"]}})");
+    CHECK(every.evaluate(kOk, output, 0, AnswerSource::EchoSql) == RowMatch::True);
+    const nlohmann::json leaf{{"column","name"},{"op","exists"}};
+    auto operands = nlohmann::json::array();
+    for (unsigned i = 0; i < 64; ++i) operands.push_back(leaf);
+    CHECK(validate_matcher_object({{"kind","all"},{"where",{{"or",operands}}}}));
+    for (const auto& value : nlohmann::json::array({-1, 1.5}))
+        CHECK(validate_matcher_object({{"kind","count_where"},{"op","eq"},{"n",value},{"where",leaf}}));
+}

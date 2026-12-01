@@ -11,10 +11,13 @@ A statement elsewhere on this page that a rollback, a mixed fleet or an in-place
 
 Running `dev` between releases? Some entries below describe changes on `dev` that are not in a release yet. For what a `git pull` of `dev` changed, run the repository script `python3 scripts/whats-new.py` (`--versions` for the version bumps, rebuild notes and Docker image bumps); see `changelog.d/README.md`.
 
-## Explicit matchers on asynchronous Echo result sets
+## ⚠️ Breaking: explicit matchers on asynchronous result-set producers (#8608)
 
-The Echo REST and MCP producers now validate an explicit `matcher`. Previously they ignored that field. To keep the previous selection behavior, omit `matcher` and use `include_empty`. An explicit Echo matcher requires a recognized `kind`, including for clients previously sending an empty object. Both producers refuse a `where` clause without a quantified kind and fields beyond `kind` and `n` on `any_response` or `echo_rows_ge`. Invalid matchers return HTTP 400 or MCP invalid params before dispatch. Plain instruction pipe rows without a completeness envelope can prove presence but leave absence unknown. Devices with unknown results drop out of the selected scope.
+This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build, and this page is not a procedure for a rolling or mixed-version upgrade.
 
+An explicit Echo REST or MCP matcher requires a recognized `kind`. Omit the matcher to select responders using `include_empty`. Both producers require a quantified kind for `where` and accept only `kind` and `n` on `any_response` or `echo_rows_ge`. Invalid requests return HTTP 400 or MCP −32602 before dispatch. Unframed instruction outputs can prove presence. An undecidable answer contributes to `agents_failed` and is excluded from the result set.
+
+ResponseStore migration 5 builds the execution/agent/frame index. PostgreSQL holds writes to the responses table during the index build.
 
 ## ⚠️ Breaking: a run is `succeeded` only when every intended device succeeded, silent devices time out, and an empty target answers `422` (#2673, #2650)
 

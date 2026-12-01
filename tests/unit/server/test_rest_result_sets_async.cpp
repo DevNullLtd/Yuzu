@@ -4989,6 +4989,20 @@ TEST_CASE("materialise: the members read pages past the store's default row limi
         CHECK(members == std::vector<std::string>{"agent-0", "agent-1", "agent-2", "agent-3",
                                                   "agent-4", "agent-5"});
     }
+    SECTION("replayed JSON keeps a witnessed instruction result across frame pages") {
+        const std::string output = R"([{"name":"alpha"}])";
+        put_exec_row(responses, exec, "agent-json", 1, output, 100);
+        put_exec_row(responses, exec, "agent-json", 1, output, 100);
+        PendingSet pending;
+        pending.source_execution_id = exec;
+        pending.source_kind = "instruction_result";
+        pending.matcher = R"({"kind":"any","where":{"column":"name","op":"eq","value":"alpha"}})";
+        const auto members = result_set_members(responses, &yuzu::server::test::forensics_plugin_set(), pending, 1, 10);
+        REQUIRE(members);
+        REQUIRE(members->size() == 1);
+        CHECK(members->front() == "agent-json");
+        CHECK(members->agents_failed == 0);
+    }
     SECTION("a quantifier spans all frames for a device across page boundaries") {
         put_exec_row(responses, exec, "alpha", 1, "__schema__|name\nbeta", 100);
         put_exec_row(responses, exec, "beta", 1, "__schema__|name\nbeta\n__total__|1", 100);

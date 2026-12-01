@@ -473,6 +473,7 @@ using QueryRow = std::vector<std::string>;
 struct QueryResult {
     std::vector<std::string> columns; // column names
     std::vector<QueryRow> rows;
+    bool truncated{false}; // execute_user_query observed a row beyond its limit
 };
 
 struct EchoStats {

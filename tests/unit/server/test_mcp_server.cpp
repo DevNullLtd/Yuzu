@@ -45234,6 +45234,9 @@ TEST_CASE("MCP Echo accepts a quantified matcher and preserves it for the fill",
     REQUIRE(set.has_value());
     REQUIRE(set->has_value());
     CHECK(nlohmann::json::parse((*set)->matcher).at("kind") == "all");
+    auto refusal = ts.call(R"({"jsonrpc":"2.0","method":"tools/call","id":12,"params":{"name":"create_result_set_from_echo_query","arguments":{"sql":"SELECT 1","matcher":{"kind":"none","where":{"and":[]}}}}})");
+    REQUIRE(refusal);
+    CHECK(nlohmann::json::parse(refusal->body)["error"]["code"] == kInvalidParams);
     CHECK(calls == 1);
 }
 

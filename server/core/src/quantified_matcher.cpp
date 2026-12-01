@@ -319,8 +319,6 @@ RowMatch QuantifiedMatcher::evaluate(std::string_view output, bool complete, Ans
             return RowMatch::MissingValue;
         if (!echo && !unknown(open_end))
             open_end = RowMatch::CoverageUnproven;
-        if (echo && counts.size() >= kQuantifiedRowLimit)
-            open_end = RowMatch::RowBound;
         if (echo && !total_rows)
             return RowMatch::CoverageUnproven;
         if (source == AnswerSource::EchoSql && !echo)

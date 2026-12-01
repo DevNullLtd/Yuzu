@@ -5247,6 +5247,9 @@ private:
             ctx.write_output(line);
         }
 
+        if (result.truncated)
+            ctx.set_result_status(YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL,
+                                  "echo:sql_row_limit");
         ctx.write_output(std::format("__total__|{}", result.rows.size()));
         return 0;
     }

@@ -21,6 +21,8 @@
 #include <unordered_set>
 #include <vector>
 
+#include <nlohmann/json.hpp>
+
 #include "response_store.hpp"
 #include "response_tier_filter.hpp"
 #include "result_set_matcher.hpp"
@@ -70,7 +72,7 @@ inline constexpr int kResultSetMembersPageRows = 500;
 
 /// Quantified membership tests the agent's entire answer. A RUNNING frame can end in the
 /// middle of its table and the terminal status is backfilled on each stored frame. Walk
-/// by (agent_id, insertion id) across page boundaries, holding only one answer in memory.
+/// by (agent_id, insertion id) across page boundaries, assembling one answer alongside each bounded frame page.
 inline std::optional<ResultSetMembers> quantified_result_set_members(
     ResponseStore& responses, const ResponseTierFilter& tier, const PendingSet& pending,
     const rs_matcher::ParsedMatcher& matcher, int page_rows, int max_rows) {
@@ -99,7 +101,9 @@ inline std::optional<ResultSetMembers> quantified_result_set_members(
             ++members.agents_failed;
     };
     for (int read = 0;;) {
-        page.limit = std::min(page_rows, max_rows - read + 1);
+        // Each stored frame can carry 2 MiB of output plus separately bounded error detail.
+        // Limit each DB page before libpq and the copied result materialize those values.
+        page.limit = std::min({page_rows, max_rows - read + 1, 8});
         auto rows = responses.query_by_execution(pending.source_execution_id, tier, page);
         if (!rows)
             return std::nullopt;
@@ -122,6 +126,14 @@ inline std::optional<ResultSetMembers> quantified_result_set_members(
                 plugin_status = frame.plugin_result_status;
             if (frame.output.empty() || exceeded)
                 continue;
+            // Replayed self-contained JSON answers are a single piece of evidence. Only
+            // coalesce identical, valid documents; partial frames still concatenate normally.
+            if (source == rs_matcher::AnswerSource::UnframedInstruction && output == frame.output) {
+                const auto first = output.find_first_not_of(" \t\r\n");
+                if (first != std::string::npos && (output[first] == '[' || output[first] == '{') &&
+                    nlohmann::json::accept(output))
+                    continue;
+            }
             if (frame.output.size() + !output.empty() > max_answer_bytes - output.size() ||
                 frame.output.find(kResponseIngestTruncation) != std::string::npos ||
                 frame.output.find(kResponseRowsTruncation) != std::string::npos ||
