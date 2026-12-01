@@ -5,7 +5,7 @@ test_instruction_extras_ui.cpp pins the script's text; this runs it. The functio
 `execCssEsc` to `toggleExecDetail` are cut out of server/core/src/instruction_ui.cpp and
 executed under node against a fake DOM, fake timers, a fake EventSource and a recording
 htmx, then asserts what an operator would see: one final re-read after the run completes
-(also with a refresh already pending), one after the server refuses or ends the stream,
+(also with a refresh already pending), one after a stream connect or reconnect is refused,
 none while the browser is reconnecting, and none once the drawer is closed. The re-read is
 issued from the run's row so that htmx orders it after the row's first-load request.
 

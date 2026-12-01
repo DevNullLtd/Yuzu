@@ -3371,6 +3371,58 @@ TEST_CASE("ExecutionTracker: #3844 the late send publishes with no pool connecti
     CHECK(in_use[0] == 0);
 }
 
+TEST_CASE("ExecutionTracker: #3844 a late send that gets no connection keeps its commit "
+          "for the next pass and does not hold back the window",
+          "[pg][execution_tracker][outbox]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::execution_tracker_pg_template);
+    std::optional<pg::PgPool::Lease> first;
+    std::optional<pg::PgPool::Lease> second;
+    bool return_one_on_timeout = false;
+    int timeouts = 0;
+    pg::PgPool::Observer observer;
+    observer.on_acquire_timeout = [&] {
+        ++timeouts;
+        // Hand one connection back as soon as the late send has given up, so the window
+        // read that follows gets it. On another thread, because the hook itself must not
+        // call into the pool.
+        if (return_one_on_timeout)
+            std::thread([&] { first.reset(); }).join();
+    };
+    pg::PgPool pool{{.conninfo = db.dsn(), .size = 2, .observer = observer}};
+    ExecutionTracker tracker(pool);
+    REQUIRE(tracker.is_open());
+    ExecutionEventBus bus;
+    tracker.set_event_bus(&bus);
+
+    auto id = tracker.create_execution(make_execution());
+    REQUIRE(id.has_value());
+    tracker.report_commits_as_failed_for_test(1);
+    CHECK(tracker.mark_cancelled_checked(*id, "admin") ==
+          ExecutionTracker::MarkCancelledOutcome::kFailed);
+    insert_other_replica_event(pool, "exec-window", "other", "agent-transition", "window");
+    wait_until_settled(pool, *id);
+    wait_until_settled(pool, "exec-window");
+
+    first.emplace(pool.acquire());
+    second.emplace(pool.acquire());
+    REQUIRE(*first);
+    REQUIRE(*second);
+    return_one_on_timeout = true;
+    auto got = tracker.poll_event_outbox_once();
+    return_one_on_timeout = false;
+    CHECK(timeouts == 1); // the late send only
+    REQUIRE_FALSE(got.has_value());
+    CHECK(got.error().find("unconfirmed commits") != std::string::npos);
+    CHECK(bus.snapshot("exec-window").size() == 1);
+    CHECK(bus.snapshot(*id).empty());
+
+    second.reset();
+    CHECK(poll_until(tracker, bus, *id, 1) == 1);
+    const auto snap = bus.snapshot(*id);
+    REQUIRE(snap.size() == 1);
+    CHECK(snap[0].event_type == "execution-completed");
+}
+
 TEST_CASE("ExecutionTracker: #3844 an in-progress update whose commits were reported "
           "failed is not published late over a newer one",
           "[pg][execution_tracker][outbox]") {
@@ -3682,8 +3734,15 @@ TEST_CASE("ExecutionTracker: #3844 a late device result is compared with that de
     wait_until_settled(tracker_bundle.pool(), *id);
     const auto before = bus.snapshot(*id).size();
 
-    for (int pass = 0; pass < 2; ++pass) { // the commits are forgotten, not tried again
+    for (int pass = 0; pass < 2; ++pass) {
         INFO("pass " << pass);
+        // Before the second pass the row matches again: a commit that had been kept would
+        // now be sent, so this pass shows the first one forgot it.
+        if (pass == 1)
+            change_stored(tracker_bundle.pool(),
+                          "UPDATE execution_tracker.agent_exec_status SET exit_code = 3 "
+                          "WHERE execution_id = $1 AND agent_id = 'agent-1'",
+                          *id);
         auto got = tracker.poll_event_outbox_once();
         REQUIRE(got.has_value());
         CHECK(*got == 0);

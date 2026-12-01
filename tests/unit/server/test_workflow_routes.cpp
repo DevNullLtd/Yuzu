@@ -1374,13 +1374,15 @@ TEST_CASE("executions drawer: a given-up device sorts as failed, stays out of th
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     ExecHarness h(pool);
     h.make_def("def-D", "D def");
-    const auto eid = h.make_exec("def-D", "completed", 3, 1, 0, 1735689600, "carol");
-    h.agent_status(eid, "agent-ok", "success"); // 60 s
+    const auto eid = h.make_exec("def-D", "completed", 4, 1, 1, 1735689600, "carol");
+    h.agent_status(eid, "agent-ok", "success");                        // 60 s
+    h.agent_status(eid, "agent-failed", "failure", 1, {}, 1735689610); // 10 s
     // Answered an hour after dispatch, after the server had given up on it.
     h.agent_status(eid, "agent-late", "success", 0, {}, 1735693200);
     REQUIRE(h.tracker->record_dispatch_targets(
         eid,
         {{"agent-ok", yuzu::server::TargetDisposition::Contacted},
+         {"agent-failed", yuzu::server::TargetDisposition::Contacted},
          {"agent-late", yuzu::server::TargetDisposition::Contacted},
          {"agent-silent", yuzu::server::TargetDisposition::Contacted}},
         /*connected_only=*/false));
@@ -1400,10 +1402,16 @@ TEST_CASE("executions drawer: a given-up device sorts as failed, stays out of th
     REQUIRE(row("agent-ok") != std::string::npos);
     CHECK(row("agent-late") < row("agent-ok"));
     CHECK(row("agent-silent") < row("agent-ok"));
-    CHECK(body.find("exec-kpi-value\">1m 0s</div><div class=\"exec-kpi-label\">p50 duration") !=
+    // Among the failed, a shown duration sorts ahead of the given-up device's hour.
+    CHECK(row("agent-failed") < row("agent-late"));
+    // Only the 10 s and 60 s rows count: with the hour included both figures would read 1m 0s.
+    CHECK(body.find("exec-kpi-value\">10.0 s</div><div class=\"exec-kpi-label\">p50 duration") !=
           std::string::npos);
-    CHECK(body.find("exec-kpi-value\">1m 0s</div><div class=\"exec-kpi-label\">p95 duration") !=
+    CHECK(body.find("exec-kpi-value\">10.0 s</div><div class=\"exec-kpi-label\">p95 duration") !=
           std::string::npos);
+    // The 60 s row fills the bar scale.
+    CHECK(body.find("duration-bar--succeeded\" style=\"width:100%\" role=\"img\" "
+                    "aria-label=\"60000 ms\"") != std::string::npos);
     CHECK(body.find("title=\"agent-late · timed_out\"") != std::string::npos);
     CHECK(body.find("title=\"agent-ok · success · 60000 ms\"") != std::string::npos);
     CHECK(body.find("Show responses (1)") != std::string::npos);
