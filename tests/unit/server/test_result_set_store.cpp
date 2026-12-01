@@ -2357,6 +2357,50 @@ TEST_CASE("ResultSetStore: GC sweep declines once on an all-expired (would_wipe)
                                  "key = 'last_anomaly_facts'") == "0"); // consumed/cleared
 }
 
+TEST_CASE("ResultSetStore: an expired locked header does not suppress a later clock step",
+          "[pg][result_set][gc][clock_step_locked]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    ResultSetStore store(pool);
+    REQUIRE(store.is_open());
+    auto locked = store.create_materialized(req("alice"), {"a"});
+    REQUIRE(locked.has_value());
+    const auto expire = [&](const std::string& id) {
+        exec_sql(db.dsn(), "UPDATE result_set_store.result_sets SET created_at=1, ttl_at=2 "
+                           "WHERE id='" + id + "'");
+    };
+    const auto facts = [&] {
+        return query_scalar(db.dsn(), "SELECT value FROM result_set_store.gc_meta "
+                                      "WHERE key='last_anomaly_facts'");
+    };
+    expire(locked->id);
+    PgConn writer{PQconnectdb(db.dsn().c_str())};
+    REQUIRE(PQstatus(writer.get()) == CONNECTION_OK);
+    REQUIRE(PgResult{PQexec(writer.get(), "BEGIN")}.ok());
+    const auto lock_sql = "SELECT id FROM result_set_store.result_sets WHERE id='" +
+                          locked->id + "' FOR UPDATE";
+    REQUIRE(PgResult{PQexec(writer.get(), lock_sql.c_str())}.ok());
+
+    REQUIRE(store.gc_sweep() == 0); // all datable rows would be removed
+    REQUIRE(facts() == "ew--");
+    REQUIRE(store.gc_sweep() == 0); // repeated facts, but the only row is locked
+    REQUIRE(facts() == "ew--");
+
+    auto eligible = store.create_materialized(req("alice"), {"b"});
+    REQUIRE(eligible.has_value());
+    expire(eligible->id);
+    exec_sql(db.dsn(), "UPDATE result_set_store.gc_meta SET value="
+                       "(floor(extract(epoch FROM statement_timestamp()))::bigint-172800)::text "
+                       "WHERE key='last_pass_now'");
+    CHECK(store.gc_sweep() == 0);
+    CHECK(facts() == "ews-"); // a distinct report even while the old header remains locked
+    CHECK(get_ok(store, eligible->id).has_value());
+    REQUIRE(PgResult{PQexec(writer.get(), "ROLLBACK")}.ok());
+    CHECK(store.gc_sweep() == 0); // clock stable again, wipe-only facts reported
+    CHECK(facts() == "ew--");
+    CHECK(store.gc_sweep() == 2);
+}
+
 // gc_sweep clock anomaly / prev_unusable (2026-07-29 hardening round): a
 // persisted last_pass_now reading from AHEAD of the current wall clock is
 // sanitised to unusable BEFORE any arithmetic (part 3) and classifies
