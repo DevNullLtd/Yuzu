@@ -705,7 +705,7 @@ std::string read_whole_file(const std::filesystem::path& path) {
     std::ifstream in(path, std::ios::binary | std::ios::ate);
     INFO("file: " << path.string());
     REQUIRE(in.is_open());
-    const auto size = in.tellg();
+    const auto size = static_cast<std::streamsize>(in.tellg());
     REQUIRE(size >= 0);
     std::string out(static_cast<std::size_t>(size), '\0');
     in.seekg(0);
@@ -781,7 +781,10 @@ TEST_CASE("tag_routes: wiring -- no service-group creation is reachable from the
             REQUIRE_FALSE(ec);
             for (const auto& entry : it) {
                 std::error_code file_ec;
-                if (!entry.is_regular_file(file_ec) || file_ec)
+                const bool is_file = entry.is_regular_file(file_ec);
+                INFO("entry: " << entry.path().string() << " (" << file_ec.message() << ")");
+                REQUIRE_FALSE(file_ec); // an unreadable entry is a failure, never a silent skip
+                if (!is_file)
                     continue;
                 const auto ext = entry.path().extension().string();
                 if (ext != ".cpp" && ext != ".hpp" && ext != ".h")

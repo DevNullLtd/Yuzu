@@ -1839,11 +1839,11 @@ TEST_CASE("POST and DELETE members: a different principal at the post-attempted 
 }
 
 // ---------------------------------------------------------------------------------------------
-// DELETE /management-groups/{id} is audit-first (UP-3 of the PR-2 governance run): the docs name
-// this route as the remedy for a leftover `Service:` group, so a delete that leaves no record is
-// not acceptable. The `attempted` row is stored BEFORE the delete and a row that cannot be
-// stored refuses it (503 + Sec-Audit-Failed). The row detail is
-// `members=<n> descendants=<n> name=<group name>` (the delete cascades); target_id is the group.
+// DELETE /management-groups/{id} is audit-first: the docs name this route as the remedy for a
+// leftover `Service:` group, so a delete that leaves no record is not acceptable. The `attempted`
+// row is stored BEFORE the delete and a row that cannot be stored refuses it (503 +
+// Sec-Audit-Failed). The row detail is `members=<n> descendants=<n> roles=<n> name=<group name>`
+// (the delete cascades; the counts are read just before it); target_id is the group.
 // ---------------------------------------------------------------------------------------------
 
 TEST_CASE("DELETE /management-groups/{id}: an unstorable attempted row refuses the delete (503 + "
@@ -1888,12 +1888,12 @@ TEST_CASE("DELETE /management-groups/{id}: a stored attempted row then a success
     CHECK(rows[0].result == "attempted");
     CHECK(rows[0].target_type == "ManagementGroup");
     CHECK(rows[0].target_id == parent);
-    CHECK(rows[0].detail == "members=1 descendants=1 name=delete parent");
+    CHECK(rows[0].detail == "members=1 descendants=1 roles=0 name=delete parent");
     CHECK(rows[0].bound);
     CHECK(rows[0].principal == "tester");
     CHECK(rows[1].result == "success");
     CHECK(rows[1].target_id == parent);
-    CHECK(rows[1].detail == "members=1 descendants=1 name=delete parent");
+    CHECK(rows[1].detail == "members=1 descendants=1 roles=0 name=delete parent");
     CHECK(rows[1].bound);
 }
 
@@ -1915,7 +1915,7 @@ TEST_CASE("DELETE /management-groups/{id}: a lost outcome row keeps the delete a
     CHECK(rows[0].result == "attempted");
 }
 
-TEST_CASE("DELETE /management-groups/{id}: refusals that need no write burn no audit row and "
+TEST_CASE("DELETE /management-groups/{id}: refusals that need no write leave no audit row and "
           "delete nothing",
           "[pg][rest][mgmt_group][mgmt-audit-first]") {
     AuditFirstHarness h;
@@ -1926,17 +1926,21 @@ TEST_CASE("DELETE /management-groups/{id}: refusals that need no write burn no a
         REQUIRE(res);
         CHECK(res->status == 403);
         CHECK(res->body.find("cannot delete root group") != std::string::npos);
+        CHECK(h.group_id_exists(gid));
     }
     SECTION("an unknown group is a 404") {
         auto res = h.delete_group("deadbeef0000");
         REQUIRE(res);
         CHECK(res->status == 404);
         CHECK(res->body.find("group not found") != std::string::npos);
+        CHECK(h.group_id_exists(gid));
     }
     SECTION("a group id over 256 bytes is a 404") {
         auto res = h.delete_group(std::string(257, 'a'));
         REQUIRE(res);
         CHECK(res->status == 404);
+        CHECK(res->body.find("group not found") != std::string::npos);
+        CHECK(h.group_id_exists(gid));
     }
     SECTION("a caller without ManagementGroup:Delete is a 403") {
         h.perm_override = [](const std::string& type, const std::string& op) {
@@ -1945,6 +1949,15 @@ TEST_CASE("DELETE /management-groups/{id}: refusals that need no write burn no a
         auto res = h.delete_group(gid);
         REQUIRE(res);
         CHECK(res->status == 403);
+        CHECK(h.group_id_exists(gid));
+    }
+    SECTION("no session on the first resolution is a 401 before any row") {
+        h.no_session_on_first_auth_call = true;
+        auto res = h.delete_group(gid);
+        REQUIRE(res);
+        CHECK(res->status == 401);
+        CHECK(h.auth_calls == 1); // the route stopped at the first answer
+        CHECK(h.group_id_exists(gid));
     }
     SECTION("an unreadable group is a 503, never a 404") {
         drop_mgmt_table(h, "management_group_store.management_groups");
@@ -1952,11 +1965,94 @@ TEST_CASE("DELETE /management-groups/{id}: refusals that need no write burn no a
         REQUIRE(res);
         CHECK(res->status == 503);
         CHECK(res->body.find("management group store unavailable") != std::string::npos);
+        // The group table is gone, so its existence cannot be asserted here.
     }
 
     CHECK(h.rows_of(kDelete).empty());
-    if (h.mgmt_bundle->get_group(gid).has_value())
-        CHECK(h.group_id_exists(gid));
+}
+
+TEST_CASE("DELETE /management-groups/{id}: the row carries the direct member count, the "
+          "descendant count and the role count read just before the delete",
+          "[pg][rest][mgmt_group][mgmt-audit-first]") {
+    AuditFirstHarness h;
+    const std::string parent = make_group(h, "counted parent");
+    const std::string child = make_group(h, "counted child", parent);
+    REQUIRE(h.mgmt_bundle->add_member(parent, "agent-1").has_value());
+    REQUIRE(h.mgmt_bundle->add_member(parent, "agent-2").has_value());
+    REQUIRE(h.mgmt_bundle->add_member(child, "agent-3").has_value()); // not a direct member
+    GroupRoleAssignment grant;
+    grant.group_id = parent;
+    grant.principal_type = "user";
+    grant.principal_id = "alice";
+    grant.role_name = "Operator";
+    REQUIRE(h.mgmt_bundle->assign_role(grant).has_value());
+    grant.principal_id = "bob";
+    grant.role_name = "Viewer";
+    REQUIRE(h.mgmt_bundle->assign_role(grant).has_value());
+    grant.group_id = child; // a grant on a descendant is not counted
+    REQUIRE(h.mgmt_bundle->assign_role(grant).has_value());
+
+    auto res = h.delete_group(parent);
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    const auto rows = h.rows_of(kDelete);
+    REQUIRE(rows.size() == 2);
+    CHECK(rows[0].detail == "members=2 descendants=1 roles=2 name=counted parent");
+    CHECK(rows[1].detail == rows[0].detail);
+    CHECK_FALSE(h.group_id_exists(child));
+}
+
+TEST_CASE("DELETE /management-groups/{id}: a member count that cannot be read is unreadable and "
+          "the delete still succeeds",
+          "[pg][rest][mgmt_group][mgmt-audit-first]") {
+    AuditFirstHarness h;
+    const std::string gid = make_group(h, "unreadable-members");
+    // Without the members table the checked member read fails; the group, hierarchy and role
+    // tables are untouched, so the delete itself works.
+    drop_mgmt_table(h, "management_group_store.management_group_members");
+
+    auto res = h.delete_group(gid);
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    CHECK_FALSE(res->has_header("Sec-Audit-Failed"));
+    CHECK_FALSE(h.group_id_exists(gid));
+
+    const auto rows = h.rows_of(kDelete);
+    REQUIRE(rows.size() == 2);
+    // A failed count is never rendered as 0, and the role read (which cannot report its own
+    // failure) is `unreadable` whenever a checked read of the same store failed.
+    CHECK(rows[0].detail ==
+          "members=unreadable descendants=0 roles=unreadable name=unreadable-members");
+    CHECK(rows[1].detail == rows[0].detail);
+}
+
+TEST_CASE("DELETE /management-groups/{id}: a name the audit trail cannot carry is recorded as "
+          "(not recordable)",
+          "[pg][rest][mgmt_group][mgmt-audit-first]") {
+    AuditFirstHarness h;
+    const std::string gid = make_group(h, "to-be-corrupted");
+    // The store accepts any non-empty name, so seed one the audit trail must refuse (a control
+    // byte) straight into the table, as a row an older build wrote could be.
+    {
+        yuzu::server::pg::PgConn conn{PQconnectdb(h.mgmt_bundle.dsn().c_str())};
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        yuzu::server::pg::PgResult d{PQexec(
+            conn.get(), ("UPDATE management_group_store.management_groups SET name = E'bad\\nname' "
+                         "WHERE id = '" +
+                         gid + "'")
+                            .c_str())};
+        REQUIRE(d.ok());
+    }
+
+    auto res = h.delete_group(gid);
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    CHECK_FALSE(h.group_id_exists(gid));
+    const auto rows = h.rows_of(kDelete);
+    REQUIRE(rows.size() == 2);
+    CHECK(rows[0].detail == "members=0 descendants=0 roles=0 name=(not recordable)");
+    CHECK(rows[1].detail == rows[0].detail);
+    CHECK(rows[0].detail.find('\n') == std::string::npos);
 }
 
 TEST_CASE("DELETE /management-groups/{id}: a store fault on the delete answers 503 with a "
@@ -1967,11 +2063,11 @@ TEST_CASE("DELETE /management-groups/{id}: a store fault on the delete answers 5
     // Between the attempted row and the delete: make the delete itself fail.
     h.after_attempted_hook = [&h] {
         yuzu::server::pg::PgConn conn{PQconnectdb(h.mgmt_bundle.dsn().c_str())};
-        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        CHECK(PQstatus(conn.get()) == CONNECTION_OK);
         yuzu::server::pg::PgResult d{
             PQexec(conn.get(),
                    "ALTER TABLE management_group_store.management_groups RENAME TO mg_renamed")};
-        REQUIRE(d.ok());
+        CHECK(d.ok());
     };
 
     auto res = h.delete_group(gid);
@@ -1986,7 +2082,7 @@ TEST_CASE("DELETE /management-groups/{id}: a store fault on the delete answers 5
     CHECK(rows[0].result == "attempted");
     CHECK(rows[1].result == "failure");
     CHECK(rows[1].target_id == gid);
-    CHECK(rows[1].detail == "store_error members=0 descendants=0 name=delete-store-fault");
+    CHECK(rows[1].detail == "store_error members=0 descendants=0 roles=0 name=delete-store-fault");
     CHECK(h.audit_count(kDelete, "success") == 0);
 }
 
@@ -1996,7 +2092,7 @@ TEST_CASE("DELETE /management-groups/{id}: a group removed between the read and 
     AuditFirstHarness h;
     const std::string gid = make_group(h, "delete-raced");
     h.after_attempted_hook = [&h, gid] {
-        REQUIRE(h.mgmt_bundle->delete_group(gid).has_value());
+        CHECK(h.mgmt_bundle->delete_group(gid).has_value());
     };
 
     auto res = h.delete_group(gid);
@@ -2007,7 +2103,7 @@ TEST_CASE("DELETE /management-groups/{id}: a group removed between the read and 
     REQUIRE(rows.size() == 2);
     CHECK(rows[0].result == "attempted");
     CHECK(rows[1].result == "failure");
-    CHECK(rows[1].detail == "group_not_found members=0 descendants=0 name=delete-raced");
+    CHECK(rows[1].detail == "group_not_found members=0 descendants=0 roles=0 name=delete-raced");
     CHECK(h.audit_count(kDelete, "success") == 0);
 }
 
@@ -2045,7 +2141,7 @@ TEST_CASE("DELETE /management-groups/{id}: a session, a different principal or a
     CHECK(rows[0].result == "attempted");
     CHECK(rows[1].result == "failure");
     CHECK(rows[1].target_id == gid);
-    CHECK(rows[1].detail == token + " members=0 descendants=0 name=delete-revoked");
+    CHECK(rows[1].detail == token + " members=0 descendants=0 roles=0 name=delete-revoked");
     CHECK(rows[1].bound);
     CHECK(rows[1].principal == "tester");
     CHECK(h.audit_count(kDelete, "success") == 0);

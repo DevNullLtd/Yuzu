@@ -46,6 +46,7 @@
 #include "plugin_signing_helpers.hpp"
 #include "rest_a4_envelope.hpp"      // #4028 — detail::error_json_a4 for the settings read-twins
 #include "audited_write.hpp"          // detail::audit_attempted — audit-first settings.mcp
+#include "mgmt_group_delete_key.hpp"  // mgmt_group_delete_audit_key (management-group delete)
 #include "mgmt_group_error.hpp"       // mgmt_group_error_is_store_fault (management-group create)
 #include "mgmt_group_limits.hpp"      // name / parent id bounds and the clean-text rule
 #include "auth_routes.hpp"           // AuthRoutes::extract_session_cookie (enrol-confirm proof stamp)
@@ -7293,28 +7294,140 @@ void SettingsRoutes::register_routes(
         res.set_content(render_management_groups_fragment(), "text/html; charset=utf-8");
     });
 
+    // Delete is audit-first like create (ADR-0033 section 9, "no audit row, no mutation", #7074);
+    // the twin is DELETE /api/v1/management-groups/{id}, and both write the same rows with the
+    // same key (`mgmt_group_delete_audit_key`: the counts of what the cascade takes with it, as
+    // read just before the delete). Every refusal that needs no write to decide (permission, a
+    // group that does not exist, the root group, a store that cannot answer) answers first and
+    // writes no row; then the `attempted` row; then the session and the permission are decided
+    // again, as create does; then the delete; then the outcome row. A refusal is a 4xx/5xx the
+    // form drops the body of, so each carries an HX-Trigger toast with FIXED text: the store's
+    // own (libpq) message is logged and never shown on the page or audited.
     sink.Delete(
         R"(/api/settings/management-groups/([a-f0-9]+))",
         [this](const httplib::Request& req, httplib::Response& res) {
             if (!perm_fn_(req, res, "ManagementGroup", "Delete"))
                 return;
-            auto id = req.matches[1].str();
-            auto result = mgmt_group_store_->delete_group(id);
-            if (!result) {
-                res.set_content("<span class=\"feedback-error\">" + result.error() + "</span>",
+            const auto set_toast = [&res](const std::string& message, const char* level) {
+                res.set_header(
+                    "HX-Trigger",
+                    nlohmann::json{{"showToast", {{"message", message}, {"level", level}}}}.dump());
+            };
+            const auto refuse = [&](int status, const std::string& text) {
+                res.status = status;
+                set_toast(text, "error");
+                res.set_content("<span class=\"feedback-error\">" + html_escape(text) + "</span>",
                                 "text/html; charset=utf-8");
+            };
+            const auto store_fault = [&]() {
+                refuse(503, "Management group store unavailable, try again");
+            };
+            if (!mgmt_group_store_) { // nothing can be deleted, so nothing is attempted
+                store_fault();
                 return;
             }
-            auto session = auth_fn_(req, res);
-            if (audit_store_) {
-                AuditEvent ae;
-                ae.principal = session ? session->username : "unknown";
-                ae.action = "management_group.delete";
-                ae.target_type = "ManagementGroup";
-                ae.target_id = id;
-                ae.result = "success";
-                (void)audit_store_->log(ae);
+
+            const auto id = req.matches[1].str();
+            if (id.size() > kMgmtGroupIdMaxBytes) { // names no group; no row
+                refuse(404, "group not found");
+                return;
             }
+            if (id == ManagementGroupStore::kRootGroupId) {
+                refuse(403, "cannot delete root group");
+                return;
+            }
+            // A failed read is a store fault, never "absent"; only an authoritative answer that
+            // the group does not exist is the 404.
+            const auto existing = mgmt_group_store_->get_group_checked(id);
+            if (!existing) {
+                spdlog::warn("management_group.delete group read failure: {}",
+                             ::yuzu::log_key_token(existing.error()));
+                store_fault();
+                return;
+            }
+            if (!existing->has_value()) {
+                refuse(404, "group not found");
+                return;
+            }
+            const std::string key = mgmt_group_delete_audit_key(*mgmt_group_store_, **existing);
+
+            const auto session = auth_fn_(req, res); // writes its own 401
+            if (!session)
+                return; // no caller to name: no audit row is written and nothing is deleted
+            // EVERY row of this route that names the caller is stamped from the session resolved
+            // here, as create does (a row can be written after the session is gone). Without a
+            // session writer wired (tests) they use `audit_read_fn_`.
+            const AuditReadFn bound_audit = [&]() -> AuditReadFn {
+                if (!audit_as_session_fn_)
+                    return audit_read_fn_;
+                return [writer = audit_as_session_fn_, who = *session,
+                        role = auth::role_to_string(auth::effective_role(*session))](
+                           const httplib::Request& r, const std::string& action,
+                           const std::string& result, const std::string& target_type,
+                           const std::string& target_id, const std::string& detail_text) {
+                    return writer(r, who, role, action, result, target_type, target_id,
+                                  detail_text);
+                };
+            }();
+
+            if (!detail::audit_attempted(bound_audit, req, res, "management_group.delete",
+                                         "ManagementGroup", id, key)) {
+                // audit_attempted wrote the 503 A4 envelope + Sec-Audit-Failed; the form would
+                // show nothing for it, so add the toast.
+                set_toast("Audit log unavailable: the group was not deleted", "error");
+                return;
+            }
+
+            // The attempted row can wait on the audit pool: authenticate and authorise again, and
+            // compare the principal (see create).
+            const auto fresh_session = auth_fn_(req, res); // writes its own 401 when gone
+            if (!fresh_session || fresh_session->username != session->username) {
+                (void)detail::emit_behavioral_audit(
+                    bound_audit, req, res, "management_group.delete", "failure", "ManagementGroup",
+                    id, mgmt_group_failure_detail("session_revoked", key));
+                if (res.status < 400) { // auth_fn_ writes its own 401; cover one that did not
+                    res.status = 401;
+                    res.set_content(detail::a4_error(res, "authentication required"),
+                                    "application/json");
+                }
+                set_toast("Session no longer valid: the group was not deleted", "error");
+                return;
+            }
+            if (!perm_fn_(req, res, "ManagementGroup", "Delete")) { // writes its own 403
+                (void)detail::emit_behavioral_audit(
+                    bound_audit, req, res, "management_group.delete", "failure", "ManagementGroup",
+                    id, mgmt_group_failure_detail("permission_revoked", key));
+                set_toast("Permission revoked: the group was not deleted", "error");
+                return;
+            }
+
+            auto result = mgmt_group_store_->delete_group(id);
+            if (!result) {
+                // The attempted row is stored, so it gets an outcome with a FIXED token, never
+                // the store text (which can carry database error output).
+                if (result.error() == "group not found") { // removed since the read above
+                    (void)detail::emit_behavioral_audit(
+                        bound_audit, req, res, "management_group.delete", "failure",
+                        "ManagementGroup", id, mgmt_group_failure_detail("group_not_found", key));
+                    refuse(404, "group not found");
+                    return;
+                }
+                // Anything else did not delete and is a fault, never a 404 (the root answer
+                // cannot reach here: it was refused above).
+                spdlog::error("management_group.delete store fault: {}",
+                              ::yuzu::log_key_token(result.error()));
+                (void)detail::emit_behavioral_audit(
+                    bound_audit, req, res, "management_group.delete", "failure", "ManagementGroup",
+                    id, mgmt_group_failure_detail(kMgmtGroupTokenStoreError, key));
+                store_fault();
+                return;
+            }
+            // The group is gone: a lost outcome row keeps the success response, marks it
+            // `Sec-Audit-Failed` and says so in a toast (the `attempted` row stands as "started,
+            // outcome unknown"). Nothing is rolled back.
+            if (!detail::emit_behavioral_audit(bound_audit, req, res, "management_group.delete",
+                                               "success", "ManagementGroup", id, key))
+                set_toast("Group deleted, but its audit record could not be stored", "warning");
             res.set_content(render_management_groups_fragment(), "text/html; charset=utf-8");
         });
 

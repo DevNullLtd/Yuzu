@@ -8,8 +8,9 @@
 /// (update, delete, add and remove member) map store errors on their own and are NOT routed
 /// through it. The create audit token (`create_failure_token`, below) is shared by the same three
 /// create surfaces. The `detail` of every failure audit row of the create, add-member,
-/// remove-member, assign-role and unassign-role writes comes from `mgmt_group_failure_detail`
-/// (below).
+/// remove-member, assign-role, unassign-role and delete writes comes from
+/// `mgmt_group_failure_detail` (below); the REST and Settings deletes also use
+/// `kMgmtGroupTokenStoreError` for their store-fault row.
 ///
 /// The store returns `std::expected<..., std::string>`. A fault of the store itself (not open, no
 /// pool connection, a failed query) carries one of the FIXED messages below, always at the START
@@ -62,7 +63,9 @@ namespace yuzu::server {
 inline constexpr std::string_view kMgmtGroupNameConflict = "a group with that name already exists";
 
 /// The three FIXED audit tokens of a failed group create, named once so a call site compares
-/// against the constant instead of a hand-typed literal.
+/// against the constant instead of a hand-typed literal. `kMgmtGroupTokenStoreError` is also the
+/// store-fault token of the delete rows; the other failure tokens (`group_not_found`,
+/// `session_revoked`, `permission_revoked`) are still spelled at each call site.
 inline constexpr std::string_view kMgmtGroupTokenNameConflict = "name_conflict";
 inline constexpr std::string_view kMgmtGroupTokenStoreError = "store_error";
 inline constexpr std::string_view kMgmtGroupTokenValidationRefused = "validation_refused";
@@ -81,11 +84,13 @@ inline constexpr std::string_view kMgmtGroupTokenValidationRefused = "validation
 }
 
 /// The `detail` of a FAILURE row of a management-group write (create, add member, remove member,
-/// assign role, unassign role), on every surface: `<token> <key>`. The token is one of the fixed
-/// tokens (it holds no space) and the key is the bounded clean-text value the `attempted` row
-/// already carries in its `detail`: the group NAME for create, the AGENT ID for add and remove,
-/// the `principal_id:role_name` pair for assign and unassign role. A failure row can then be
-/// paired with its `attempted` row (a create's `target_id` is empty on both). A reader takes the
+/// assign role, unassign role, delete), on every surface: `<token> <key>`. The token is one of the
+/// fixed tokens (it holds no space) and the key is the bounded clean-text value the `attempted`
+/// row already carries in its `detail`: the group NAME for create, the AGENT ID for add and
+/// remove, the `principal_id:role_name` pair for assign and unassign role, and for delete the
+/// `members=<n> descendants=<n> roles=<n> name=<group name>` key (`mgmt_group_delete_audit_key`,
+/// mgmt_group_delete_key.hpp; the counts are read just before the delete). A failure row can then
+/// be paired with its `attempted` row (a create's `target_id` is empty on both). A reader takes the
 /// first space-delimited word as the token. The key is checked before any row is written
 /// (`mgmt_group_name_ok`, `mgmt_group_agent_id_length_ok` and `mgmt_text_ok`: at most 256 bytes,
 /// no control byte; for a role write the two values are each at most 1024 bytes, or cut to 1024
