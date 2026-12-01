@@ -134,6 +134,7 @@
 #include "plugin_absence_confirmation.hpp"
 #include "pg/pg_collation_check.hpp"
 #include "pg/pg_server_encoding.hpp" // boot-time UTF8 database-encoding check (warn-only)
+#include "pg/pg_server_floor.hpp"    // the ONE PostgreSQL version floor (refuses to start below 16)
 #include "pg/pg_pool.hpp"
 #include "pg/pg_raii.hpp"
 #include "pg/secret_codec.hpp"
@@ -6053,10 +6054,21 @@ public:
                 } else {
                     spdlog::info("[PG] PostgreSQL substrate connected (pool size {})",
                                  pg_pool_->size());
-                    pg_probe_ok = true;
+                    // The ONE version floor (pg/pg_server_floor.hpp), checked before the encoding
+                    // and collation checks and before any store is built: a server below it is a
+                    // refusal to start, with one message naming the floor. Here and not in the
+                    // pool, which could only fail each connect with backoff.
+                    const int pg_server_version = PQserverVersion(probe.get());
+                    if (!pg::pg_server_version_supported(pg_server_version)) {
+                        spdlog::error("[PG] Refusing to start: {}",
+                                      pg::pg_server_floor_message(pg_server_version));
+                        startup_failed_ = true;
+                    } else {
+                        pg_probe_ok = true;
+                    }
                     // WARN-ONLY (owner decision pending on refusing to boot): the strict JSON
                     // dumps and PG's own invalid-UTF-8 rejection assume a UTF8 database.
-                    {
+                    if (pg_probe_ok) {
                         std::string enc;
                         const bool utf8 = pg::report_server_encoding(probe.get(), metrics_, &enc);
                         if (!utf8)
@@ -22449,11 +22461,11 @@ private:
         };
         // The keyset read of the stored CI rows behind GET /api/v1/hardware-ci and the MCP
         // list_hardware_ci_records twin: ONE closure for both, so they page the same table the same
-        // way. An unwired store reads as a degrade (nullopt), never an empty page.
+        // way. An unwired store reads as a degrade (kDegraded), never an empty page.
         auto hw_ci_page_reader =
-            [this](const DeviceCiKeysetQuery& q) -> std::optional<std::vector<DeviceCiRecord>> {
+            [this](const DeviceCiKeysetQuery& q) -> std::expected<std::vector<DeviceCiRecord>, CiReadError> {
             if (!device_inventory_store_)
-                return std::nullopt;
+                return std::unexpected(CiReadError::kDegraded);
             return device_inventory_store_->list_device_ci_after(q);
         };
         // The `changed_since` watermark both bulk-read transports stamp on the FIRST response of a
@@ -22490,6 +22502,15 @@ private:
             if (!device_inventory_store_)
                 return std::nullopt;
             return device_inventory_store_->database_epoch();
+        };
+        // The operator epoch bump (POST /api/v1/inventory/removals/epoch-bump and the MCP tool
+        // bump_device_removals_epoch), through this ONE closure. An unwired store is a closed-store
+        // refusal, never a bump.
+        auto dev_removals_epoch_bump_fn =
+            [this]() -> std::expected<RemovalsEpochBump, EpochBumpError> {
+            if (!device_inventory_store_)
+                return std::unexpected(EpochBumpError::kNotOpen);
+            return device_inventory_store_->bump_removals_epoch();
         };
         // Counts a bulk read refused as busy. The label is chosen here from the closed Surface
         // enum, never from request text.
@@ -22778,6 +22799,25 @@ private:
                              .removals_complete_since_fn = dev_removals_complete_since_fn,
                              .removals_watermark_fn = dev_removals_watermark_fn,
                              .removals_epoch_fn = dev_removals_epoch_fn,
+                             // The operator epoch bump: the durable-administrator gate (kRest, plus the
+                             // regime re-check on a write), INSTEAD OF a securable, and the MFA step-up
+                             // closure the other kRequired routes share.
+                             .removals_epoch_bump_fn = dev_removals_epoch_bump_fn,
+                             .admin_fn =
+                                 [this](const auth::Session& session, bool is_write) {
+                                     return revocation_source::decide_admin(
+                                         session, auth_db_.get(), rbac_store_.get(),
+                                         RbacAdminSurface::kRest, is_write);
+                                 },
+                             .service_scope_denied_fn =
+                                 [this](const std::string& permission) {
+                                     metrics_
+                                         .counter("yuzu_auth_service_scope_default_denied_total",
+                                                  {{"permission", permission},
+                                                   {"path_class", "rest"}})
+                                         .increment();
+                                 },
+                             .step_up_fn = step_up_fn,
                              // Actions lens (generic action runner): the connected
                              // agent's advertised plugins/actions, copied into the
                              // gRPC-free HwPluginActions shape.
@@ -25803,6 +25843,7 @@ private:
             tool_deps.removals_complete_since_fn = dev_removals_complete_since_fn;
             tool_deps.removals_watermark_fn = dev_removals_watermark_fn;
             tool_deps.removals_epoch_fn = dev_removals_epoch_fn;
+            tool_deps.removals_epoch_bump_fn = dev_removals_epoch_bump_fn;
             tool_deps.dex_score_fn = hw_dex_score_fn;
             tool_deps.quarantine_list_fn = hw_quarantine_list_fn;
             // #7624: records an operator ended by force whose device still owes a release, for

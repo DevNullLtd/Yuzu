@@ -179,7 +179,7 @@ struct Twin {
     // server that borrow it, so it is destroyed after them.
     std::unique_ptr<BulkReadSlots> ci_slots;
     // When set, replaces the fake store's read (a concurrency test counts the calls in flight).
-    std::function<std::optional<std::vector<DeviceCiRecord>>(const DeviceCiKeysetQuery&)> ci_read_hook;
+    std::function<std::expected<std::vector<DeviceCiRecord>, CiReadError>(const DeviceCiKeysetQuery&)> ci_read_hook;
     // Surfaces counted by the busy hook, in order.
     std::vector<hardware_ci_page::Surface> busy_seen;
     // Guards the vectors the audit sinks, the gate and the busy hook append to, so a test may
@@ -2473,7 +2473,7 @@ void install_counting_hook(Twin& t, InFlight& f, std::chrono::milliseconds hold)
         while (cur > seen && !f.peak.compare_exchange_weak(seen, cur)) {
         }
         std::this_thread::sleep_for(hold);
-        std::optional<std::vector<DeviceCiRecord>> rows;
+        std::expected<std::vector<DeviceCiRecord>, CiReadError> rows{std::vector<DeviceCiRecord>{}};
         {
             std::lock_guard lk(f.store_mu);
             rows = t.ci_store.read(q);
@@ -3386,12 +3386,14 @@ TEST_CASE("mcp list_hardware_ci_records: the changed_since input, the per-row ch
                                "your own clock", "restart a failed walk from page 1",
                                "never resume a saved cursor across days", "Do NOT send changed_since on an agent_id confirm read",
                                "does NOT mean no records exist",
-                               // the conditional, capped fallback (round 2): never an unconditional loop
-                               "If the same delta page returns the same error (-32603) with retry_after_ms 5000 at least 3 times over at least 60 s while unfiltered pages succeed, drop changed_since and run ONE full walk, at most once per walk and not on every scheduled run",
+                               // the conditional, capped fallback: only the statement-timeout error (no retry hint) drops the delta
+                               "If a delta page fails with the statement-timeout error (-32603, the message says the read exceeded the server's statement time limit, retry_after_ms null), do not repeat it: drop changed_since and run ONE full walk, at most once per walk and not on every scheduled run",
+                               "The generic store-read error (retry_after_ms 5000) stays retryable and is not a reason to fall back",
                                "honour every other hint (2000, 60000, an audit failure) and do not fall back for them",
                                // how to recognise the audit failure: the exact message of answer_audit_withheld
                                "An audit failure is the internal error whose message is \"audit subsystem unavailable, request not served\"",
-                               "If that full walk's first page also fails (it reads the watermark too) or the fallback recurs, stop and alert: the delta plan is slow, raise it with the operator",
+                               "If a full-walk page also fails with the statement-timeout error, or the fallback recurs, stop and alert: the delta plan is slow, raise it with the operator",
+                               "a read cut off by the server's statement time limit is the exception: it carries no retry_after_ms",
                                "Run the first full walk under the SAME global credential that will run the deltas",
                                "first-page next_changed_since is NOT valid for a later global delta",
                                "a replica whose clock is behind the database", "fleet-wide Inventory:Read grant",
@@ -3401,6 +3403,8 @@ TEST_CASE("mcp list_hardware_ci_records: the changed_since input, the per-row ch
         CHECK(desc.find(needle) != std::string::npos);
     }
     CHECK(desc.find("last_seen") != std::string::npos);
+    // the old advice (repeat the same error three times over a minute, then fall back) is gone
+    CHECK(desc.find("at least 3 times over at least 60 s") == std::string::npos);
 }
 
 // Kills: the delta filter not plumbed through MCP, the boundary dropped, and the new row and page
@@ -3426,11 +3430,89 @@ TEST_CASE("mcp list_hardware_ci_records: changed_since returns exactly the rows 
     CHECK(page["devices"][0]["changed_at"] == at);
     REQUIRE(t.ci_store.queries.back().changed_since.has_value());
     CHECK(*t.ci_store.queries.back().changed_since == at);
-    // the audit grammar lists no filter, exactly as for a full page
-    CHECK(t.domain_details.back() == "hardware CI records (MCP): rows=2 scope=fleet");
+    // the audit grammar lists no filter value, only the trailing delta marker
+    CHECK(t.domain_details.back() == "hardware CI records (MCP): rows=2 scope=fleet delta=1");
     CHECK(page == t.rest_data("/api/v1/hardware-ci?changed_since=" + std::to_string(at)));
     // the text copy equals the structured copy (the page is serialised once)
     CHECK(json::parse(r["result"]["content"][0]["text"].get<std::string>()) == page);
+}
+
+// Kills: the delta marker missing on either audit row, present on a full page, or the two
+// transports spelling it differently.
+TEST_CASE("mcp list_hardware_ci_records: a changed_since page ends both audit details with delta=1 and a full page never does",
+          "[mcp][hardware][ci_page][changed_since][delta_audit]") {
+    Twin t;
+    const std::int64_t at = mcp_delta_now() - 1000;
+    seed_changed(t, "d-new", at + 500);
+
+    t.clear_audit();
+    REQUIRE_FALSE(t.call("list_hardware_ci_records", {{"changed_since", at}}).contains("error"));
+    REQUIRE_FALSE(t.domain_details.empty());
+    REQUIRE_FALSE(t.generic_details.empty());
+    CHECK(t.domain_details.back() == "hardware CI records (MCP): rows=1 scope=fleet delta=1");
+    CHECK(t.generic_details.back() == "hardware CI records (MCP): rows=1 scope=fleet delta=1");
+
+    // changed_since=0 is a value: still a delta page
+    t.clear_audit();
+    REQUIRE_FALSE(t.call("list_hardware_ci_records", {{"changed_since", 0}}).contains("error"));
+    CHECK(t.domain_details.back() == "hardware CI records (MCP): rows=1 scope=fleet delta=1");
+
+    // the same detail as REST for the same request, with only the surface name differing
+    t.clear_audit();
+    const json rest_page = t.rest_data("/api/v1/hardware-ci?changed_since=" + std::to_string(at));
+    CHECK(record_ids(rest_page) == std::vector<std::string>{"d-new"});
+    REQUIRE_FALSE(t.domain_details.empty());
+    CHECK(t.domain_details.back() == "hardware CI records (REST): rows=1 scope=fleet delta=1");
+
+    // full pages: no token, at the default limit and at the limit boundary
+    for (const json& args : {json::object(), json{{"limit", 1}}, json{{"limit", 1000}}}) {
+        INFO(args.dump());
+        t.clear_audit();
+        REQUIRE_FALSE(t.call("list_hardware_ci_records", args).contains("error"));
+        REQUIRE_FALSE(t.domain_details.empty());
+        CHECK(t.domain_details.back() == "hardware CI records (MCP): rows=1 scope=fleet");
+        CHECK(t.domain_details.back().find("delta") == std::string::npos);
+        CHECK(t.generic_details.back().find("delta") == std::string::npos);
+    }
+}
+
+// Kills: a statement timeout answered as the generic retryable store fault on MCP, a hint that
+// differs from REST's, or a missing audit row.
+TEST_CASE("mcp list_hardware_ci_records: a statement timeout is -32603 with a null retry hint and agrees with REST",
+          "[mcp][hardware][ci_page][statement_timeout]") {
+    Twin t;
+    seed(t, {"a"});
+    t.ci_store.statement_timeout = true;
+    t.clear_audit();
+    const json r = t.call("list_hardware_ci_records");
+    REQUIRE(r.contains("error"));
+    CHECK_FALSE(r.contains("result"));
+    CHECK(r["error"]["code"] == mcp::kInternalError);
+    CHECK(r["error"]["message"] ==
+          "hardware CI records unavailable: the read exceeded the server's statement time limit");
+    CHECK(r["error"]["data"]["retry_after_ms"].is_null());
+    CHECK(r["error"]["data"]["remediation"] == std::string(hardware_ci_page::kStatementTimeoutRemediation));
+    CHECK(t.domain_rows.back() == "inventory.devices.ci|failure|Inventory|fleet");
+    CHECK(t.domain_details.back() == "hardware CI records (MCP) state=statement timeout");
+    CHECK(has(t.generic_rows, "mcp.list_hardware_ci_records|failure"));
+    CHECK(t.generic_details.back() == "hardware CI records (MCP) state=statement timeout");
+
+    // REST agreement: same status class, same message, same remediation, no hint on either
+    auto rest = t.sink.Get("/api/v1/hardware-ci");
+    REQUIRE(rest);
+    CHECK(rest->status == 503);
+    CHECK_FALSE(rest->has_header("Retry-After"));
+    const json rb = json::parse(rest->body);
+    CHECK(rb["error"]["message"] == r["error"]["message"]);
+    CHECK(rb["error"]["remediation"] == r["error"]["data"]["remediation"]);
+    CHECK(rb["error"]["retry_after_ms"].is_null());
+
+    // the plain degrade on the same Twin keeps its retryable hint
+    t.ci_store.statement_timeout = false;
+    t.ci_store.degraded = true;
+    const json d = t.call("list_hardware_ci_records");
+    REQUIRE(d.contains("error"));
+    CHECK(d["error"]["data"]["retry_after_ms"] == mcp::kMcpStoreFaultRetryMs);
 }
 
 // Kills: a malformed, wrongly typed, negative or future-dated value coerced or ignored.
@@ -3768,6 +3850,11 @@ TEST_CASE("removals REST: argument errors are 400s that read nothing and write n
                                  std::string("?removed_since=99999999999999999999"),
                                  std::string("?removed_since=9999999999999"), // far in the future
                                  since_query(kRemovalsSince, "&limit=abc"),
+                                 since_query(kRemovalsSince, "&limit=0"),
+                                 since_query(kRemovalsSince, "&limit=-5"),
+                                 since_query(kRemovalsSince, "&limit=1001"),
+                                 since_query(kRemovalsSince, "&limit=99999999999999999999"),
+                                 since_query(kRemovalsSince, "&limit=-99999999999999999999"),
                                  since_query(kRemovalsSince, "&cursor=garbage"),
                                  since_query(kRemovalsSince, "&cursor=" + std::string(2049, 'a'))}) {
         INFO(q);
@@ -3787,6 +3874,50 @@ TEST_CASE("removals REST: argument errors are 400s that read nothing and write n
     // The messages are the model's (one spelling for REST and MCP).
     auto missing = t.sink.Get(kRemovalsPath);
     CHECK(json::parse(missing->body)["error"]["message"] == std::string(drp::kRemovedSinceMissingMessage));
+    // A looping caller cannot grow the audit log: 50 bad calls, 0 rows.
+    t.clear_audit();
+    for (int i = 0; i < 50; ++i) {
+        const auto r = t.sink.Get(std::string(kRemovalsPath) + since_query(kRemovalsSince, "&limit=0"));
+        REQUIRE(r);
+        CHECK(r->status == 400);
+    }
+    CHECK(t.domain_rows.empty());
+    CHECK(t.generic_rows.empty());
+}
+
+TEST_CASE("removals twins: an out-of-range limit is refused on REST and MCP with one text (JSON overflow aside), no row on either",
+          "[hardware][route][rest][mcp][removals][parity]") {
+    Twin t;
+    seed_removals(t, 2);
+    const std::string expected = "limit must be between 1 and 1000";
+    for (const std::string bad : {"0", "-5", "1001", "99999999999999999999", "-99999999999999999999"}) {
+        INFO(bad);
+        t.clear_audit();
+        t.removals_store.queries.clear();
+        const auto res = t.sink.Get(std::string(kRemovalsPath) + since_query(kRemovalsSince, "&limit=" + bad));
+        REQUIRE(res);
+        CHECK(res->status == 400);
+        CHECK(json::parse(res->body)["error"]["message"] == expected);
+        // MCP carries the integer as a JSON number. One too large for 64 bits is not an integer to the
+        // JSON parser (it reads as a float), so there MCP says "limit must be a JSON integer": still
+        // -32602 and no row, but not the REST text (REST has no JSON types, so it reads the digits).
+        const bool beyond_64_bits = bad.size() > 18;
+        const json lim = beyond_64_bits ? json::parse(bad) : json(std::stoll(bad));
+        const json r = t.call("list_device_removals", {{"removed_since", kRemovalsSince}, {"limit", lim}});
+        REQUIRE(r.contains("error"));
+        CHECK(r["error"]["code"] == mcp::kInvalidParams);
+        CHECK(r["error"]["message"] == (beyond_64_bits ? std::string("limit must be a JSON integer") : expected));
+        CHECK(t.removals_store.queries.empty());
+        CHECK(t.domain_rows.empty());
+        CHECK(t.generic_rows.empty());
+    }
+    // The in-range edges are served on both.
+    for (const int ok : {1, 1000}) {
+        const auto res = t.sink.Get(std::string(kRemovalsPath) +
+                                    since_query(kRemovalsSince, "&limit=" + std::to_string(ok)));
+        REQUIRE(res);
+        CHECK(res->status == 200);
+    }
 }
 
 TEST_CASE("removals REST: a removed_since older than complete_since is the terminal 400",
@@ -4160,7 +4291,7 @@ TEST_CASE("mcp list_device_removals: the default page is 20 rows",
     CHECK(t.removals_store.queries.back().limit == 21);
 }
 
-TEST_CASE("mcp list_device_removals: argument errors are -32602 and write only the generic denied row",
+TEST_CASE("mcp list_device_removals: argument errors are -32602 and write no audit row at all",
           "[mcp][hardware][removals][security]") {
     Twin t;
     seed_removals(t, 2);
@@ -4184,31 +4315,48 @@ TEST_CASE("mcp list_device_removals: argument errors are -32602 and write only t
         CHECK(r["error"]["code"] == mcp::kInvalidParams);
         CHECK(r["error"]["data"]["retry_after_ms"].is_null()); // terminal
         CHECK(t.removals_store.queries.empty());
-        CHECK(t.domain_rows.empty()); // no inventory.devices.removals row for a refused argument
-        REQUIRE(t.generic_rows.size() == 1);
-        CHECK(t.generic_rows[0] == "mcp.list_device_removals|denied");
-        CHECK(t.generic_details[0].starts_with("invalid arguments: "));
+        // A request refused on its own arguments before any store read writes NO audit row on
+        // either surface (the REST twin writes none): neither the domain row nor the generic one.
+        CHECK(t.domain_rows.empty());
+        CHECK(t.generic_rows.empty());
     }
-    // A refused cursor (malformed, over-long, or issued for another removed_since) is the ONE
-    // message, one remediation and the one fixed audit detail.
+    // A refused cursor is the ONE message and one remediation, and an argument refusal like the rest:
+    // an over-long or non-text cursor is refused by the argument parser, one that does not decode or
+    // was issued for another removed_since by read_page before the slot and any store read. None of
+    // them writes an audit row or reads the store (REST writes none either).
     const std::string good_cursor = [&] {
         const json r = t.call("list_device_removals", {{"removed_since", kRemovalsSince}, {"limit", 1}});
         return r["result"]["structuredContent"]["next_cursor"].get<std::string>();
     }();
-    for (const json& args :
-         {json{{"removed_since", kRemovalsSince}, {"cursor", "garbage"}},
-          json{{"removed_since", kRemovalsSince}, {"cursor", std::string(2049, 'a')}},
-          json{{"removed_since", kRemovalsSince + 1}, {"cursor", good_cursor}}}) {
+    for (const json& args : {json{{"removed_since", kRemovalsSince}, {"cursor", "garbage"}},
+                             json{{"removed_since", kRemovalsSince}, {"cursor", std::string(2049, 'a')}},
+                             json{{"removed_since", kRemovalsSince + 1}, {"cursor", good_cursor}}}) {
         t.clear_audit();
+        t.removals_store.queries.clear();
         const json r = t.call("list_device_removals", args);
         REQUIRE(r.contains("error"));
         CHECK(r["error"]["code"] == mcp::kInvalidParams);
         CHECK(r["error"]["message"] == "invalid cursor; restart from the first page");
         CHECK(r["error"]["data"]["remediation"] == "omit cursor to restart from the first page");
+        CHECK(r["error"]["data"]["retry_after_ms"].is_null());
+        CHECK(t.removals_store.queries.empty());
         CHECK(t.domain_rows.empty());
-        REQUIRE(t.generic_details.size() == 1);
-        CHECK(t.generic_details[0] == "invalid arguments: cursor");
+        CHECK(t.generic_rows.empty());
     }
+    // A caller looping on a bad argument cannot grow the audit log: 50 bad calls, 0 rows.
+    t.clear_audit();
+    for (int i = 0; i < 50; ++i) {
+        const json r = t.call("list_device_removals", {{"removed_since", kRemovalsSince}, {"limit", 0}});
+        REQUIRE(r.contains("error"));
+    }
+    CHECK(t.domain_rows.empty());
+    CHECK(t.generic_rows.empty());
+    // A valid call still writes its two MCP rows (the domain row and the generic one).
+    t.clear_audit();
+    const json ok = t.call("list_device_removals", {{"removed_since", kRemovalsSince}});
+    REQUIRE_FALSE(ok.contains("error"));
+    CHECK(t.domain_rows.size() == 1);
+    CHECK(t.generic_rows.size() == 1);
 }
 
 TEST_CASE("mcp list_device_removals: a removed_since older than complete_since is the terminal -32602",
@@ -4644,9 +4792,10 @@ TEST_CASE("mcp list_device_removals: a malformed epoch argument is -32602 and th
         CHECK(r["error"]["code"] == mcp::kInvalidParams);
         CHECK(r["error"]["message"] == std::string(drp::kEpochInvalidMessage));
         CHECK(t.removals_store.queries.empty());
+        // A malformed epoch is refused on the argument alone, before any read: no audit row (an
+        // epoch MISMATCH is decided after the epoch read and keeps its denied row, above).
         CHECK(t.domain_rows.empty());
-        REQUIRE(t.generic_rows.size() == 1);
-        CHECK(t.generic_rows[0] == "mcp.list_device_removals|denied");
+        CHECK(t.generic_rows.empty());
     }
     // The tool's input pattern is the parser's: a token the parser accepts matches the pattern.
     auto res = t.post(R"({"jsonrpc":"2.0","method":"tools/list","id":1})");

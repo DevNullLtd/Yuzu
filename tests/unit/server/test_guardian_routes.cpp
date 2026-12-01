@@ -458,15 +458,17 @@ TEST_CASE("deploy_baseline on a store degraded AFTER open reports degraded, neve
     // bool cached at construction, never re-probed, so a connection lost
     // AFTER open (not before) reaches a REAL query failure, not the trivial
     // "never opened" guard case. Pattern: test_access_review_model.cpp's R1
-    // (`engine_db.reset()` mid-test, dropping the database out from under an
-    // already-`is_open()==true` store). Also pins the compliance-officer
+    // (`engine_db->drop_now()` mid-test, dropping the database out from under
+    // an already-`is_open()==true` store). Also pins the compliance-officer
     // finding that the "degraded" audit emission on deploy_baseline was
     // itself untested.
     Harness h;
     h.seed_guard("g1", "GuardOne");
     h.seed_baseline("bl1", "BL1", {"g1"}); // genuinely exists before the drop
 
-    h.bl_db_pg.reset(); // DROP DATABASE ... WITH (FORCE) — kills bl_pool's connections
+    // drop_now(), not reset(): the destructor may only QUEUE the drop
+    // (PgDeferredDropper), and the deploy below must find the database gone.
+    h.bl_db_pg->drop_now(); // DROP DATABASE ... WITH (FORCE) — kills bl_pool's connections
 
     auto res = h.sink.dispatch("POST", "/fragments/guardian/baseline/bl1/deploy", "",
                                "application/x-www-form-urlencoded");
@@ -487,8 +489,8 @@ TEST_CASE("deploy_baseline on a store degraded AFTER open reports degraded, neve
 // never a silent empty census indistinguishable from "no devices report
 // this guard/baseline". Sabotages ONLY the census table
 // (guardian_agent_rule_status) via a raw connection — NOT the
-// gs_db_pg.reset()/DROP-DATABASE pattern the deploy_baseline degrade test
-// above uses — because get_rule() (a DIFFERENT table,
+// bl_db_pg->drop_now()/DROP-DATABASE pattern the deploy_baseline degrade
+// test above uses — because get_rule() (a DIFFERENT table,
 // guaranteed_state_rules) must keep succeeding so the page reaches the
 // census read instead of falling through to the earlier, differently-
 // handled "Guard/Baseline not found" placeholder (get_rule's own degrade is

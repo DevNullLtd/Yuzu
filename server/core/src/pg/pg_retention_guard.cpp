@@ -56,9 +56,55 @@ ClockGuardedPruneOutcome run_clock_guarded_prune(PgPool& pool, const ClockGuarde
     int deleted = 0;
     int every_pass_changed = 0;
     audit_retention::Anomaly anomaly = audit_retention::Anomaly::None;
+    // A pass that fails on a held lock (SQLSTATE 55P03) is rolled back whole, anchor stamp included. These
+    // are threaded out so the pass can tell the operator what blocked it and, when the reading it took is
+    // a plausible continuation of the stored one, advance the anchor in a separate best-effort transaction
+    // (see the block after the pass). `classified` is true once the anomaly decision has been made.
+    bool lock_held = false;
+    std::string lock_held_stage;
+    bool anchor_read = false;
+    bool classified = false;
+    std::int64_t seen_now_unit = 0;
+    std::int64_t seen_anchor = 0;
+    bool seen_prev_unusable = false;
 
     const bool ok = pool.with_txn_for(acquire_timeout, [&](PGconn* conn) -> bool {
         every_pass_changed = 0; // a re-run of the body never carries a count from an earlier attempt
+        lock_held = false;      // nor a held-lock verdict, so the anchor advance below reads this attempt only
+        lock_held_stage.clear();
+        anchor_read = false;
+        classified = false;
+        seen_prev_unusable = false;
+        // The effective lock wait of this pass as PostgreSQL reports it ("500ms"), known once the
+        // per-pass bound below has been set; empty when the pass keeps the connection's own bound.
+        std::string lock_wait;
+        // ONE failure path for every statement of the pass (the stage names the statement). A lock wait
+        // that ran out (55P03: a lock_timeout, or NOWAIT) is the operator's to act on, so it gets a
+        // warning naming the stage and the hold, not a bare PostgreSQL error line; every other failure
+        // keeps its error line. `table` is what the statement writes ("" = the statement's own table
+        // is not known here). The pass is rolled back whole either way.
+        const auto fail = [&](std::string_view stage, const pg::PgResult& res,
+                              std::string_view table) -> bool {
+            const char* state = PQresultErrorField(res.get(), PG_DIAG_SQLSTATE);
+            if (state != nullptr && std::strcmp(state, "55P03") == 0) {
+                lock_held = true;
+                lock_held_stage = std::string(stage);
+                spdlog::warn(
+                    "clock_guarded_prune[{}]: blocked at {} by a lock held on {} for over {}; pass "
+                    "rolled back, nothing deleted, retries next pass; look for an open or "
+                    "idle-in-transaction session in pg_stat_activity",
+                    spec.store_label, stage,
+                    table.empty() ? std::string("a table that statement writes") : std::string(table),
+                    lock_wait.empty() ? std::string("the connection's lock_timeout") : lock_wait);
+                return false;
+            }
+            // The failed statement's own text when it has one; the connection's last error otherwise.
+            const char* result_text = PQresultErrorMessage(res.get());
+            spdlog::error("clock_guarded_prune[{}]: {} failed: {}", spec.store_label, stage,
+                          result_text != nullptr && *result_text != '\0' ? result_text
+                                                                         : PQerrorMessage(conn));
+            return false;
+        };
         // SINGLE-WRITER: the advisory lock is the FIRST in-txn statement, so the
         // whole probe-decide-delete is serialised fleet-wide. try-and-skip: a
         // replica that loses the race skips this tick (the winner drains + moves
@@ -66,11 +112,8 @@ ClockGuardedPruneOutcome run_clock_guarded_prune(PgPool& pool, const ClockGuarde
         pg::PgResult lk = pg::exec_params(
             conn, ("SELECT pg_try_advisory_xact_lock(" + q(spec.advisory_lock_key) + ")").c_str(),
             std::vector<std::string>{});
-        if (lk.status() != PGRES_TUPLES_OK || PQntuples(lk.get()) != 1) {
-            spdlog::error("clock_guarded_prune[{}]: advisory-lock query failed: {}", spec.store_label,
-                          PQerrorMessage(conn));
-            return false;
-        }
+        if (lk.status() != PGRES_TUPLES_OK || PQntuples(lk.get()) != 1)
+            return fail("advisory-lock query", lk, {});
         if (std::strcmp(PQgetvalue(lk.get(), 0, 0), "t") != 0) {
             skipped_lock = true;
             return true; // another replica holds the prune lock this tick
@@ -85,28 +128,25 @@ ClockGuardedPruneOutcome run_clock_guarded_prune(PgPool& pool, const ClockGuarde
         // pass for good, so a larger spec value is clamped to the ceiling instead.
         constexpr std::int64_t kMaxPgTimeoutMs = 2'147'483'647;
         const std::int64_t bound_ms = std::min(spec.lock_timeout_ms, kMaxPgTimeoutMs);
-        if (spec.lock_timeout_ms > 0 &&
-            pg::exec_params(
+        if (spec.lock_timeout_ms > 0) {
+            pg::PgResult lt = pg::exec_params(
                 conn,
                 "SELECT set_config('lock_timeout', CASE WHEN s.v = 0 OR s.v > $1::bigint "
                 "THEN $1::text ELSE s.v::text END, true) "
                 "FROM (SELECT setting::bigint AS v FROM pg_settings WHERE name = 'lock_timeout') s",
-                std::vector<std::string>{std::to_string(bound_ms)})
-                    .status() != PGRES_TUPLES_OK) {
-            spdlog::error("clock_guarded_prune[{}]: lock timeout set failed: {}", spec.store_label,
-                          PQerrorMessage(conn));
-            return false;
+                std::vector<std::string>{std::to_string(bound_ms)});
+            if (lt.status() != PGRES_TUPLES_OK)
+                return fail("lock timeout set", lt, {});
+            if (PQntuples(lt.get()) == 1 && PQgetvalue(lt.get(), 0, 0) != nullptr)
+                lock_wait = PQgetvalue(lt.get(), 0, 0);
         }
 
         // Read "now" in the column's unit ONCE from Postgres (the shared clock,
         // #3715 — never a replica's system_clock), and bind it everywhere below.
         pg::PgResult now_res =
             pg::exec_params(conn, ("SELECT " + q(spec.now_expr)).c_str(), std::vector<std::string>{});
-        if (now_res.status() != PGRES_TUPLES_OK || PQntuples(now_res.get()) != 1) {
-            spdlog::error("clock_guarded_prune[{}]: now read failed: {}", spec.store_label,
-                          PQerrorMessage(conn));
-            return false;
-        }
+        if (now_res.status() != PGRES_TUPLES_OK || PQntuples(now_res.get()) != 1)
+            return fail("now read", now_res, {});
         const std::int64_t now_unit = to_i64(PQgetvalue(now_res.get(), 0, 0));
         // A backward clock skew SMALLER than big_step_floor is deliberately left
         // unflagged: it only pushes `cutoff` further into the past, so this pass
@@ -125,11 +165,8 @@ ClockGuardedPruneOutcome run_clock_guarded_prune(PgPool& pool, const ClockGuarde
         pg::PgResult anchor_res = pg::exec_params(
             conn, ("SELECT value FROM " + q(spec.meta_table) + " WHERE key=$1").c_str(),
             std::vector<std::string>{q(spec.anchor_key)});
-        if (anchor_res.status() != PGRES_TUPLES_OK) {
-            spdlog::error("clock_guarded_prune[{}]: anchor read failed: {}", spec.store_label,
-                          PQerrorMessage(conn));
-            return false;
-        }
+        if (anchor_res.status() != PGRES_TUPLES_OK)
+            return fail("anchor read", anchor_res, spec.meta_table);
         const bool have_anchor = PQntuples(anchor_res.get()) > 0;
         const std::int64_t last_pass_now = have_anchor ? to_i64(PQgetvalue(anchor_res.get(), 0, 0)) : 0;
         // Part 3 — SANITISE the reading. Below the plausible floor (negative /
@@ -143,32 +180,32 @@ ClockGuardedPruneOutcome run_clock_guarded_prune(PgPool& pool, const ClockGuarde
         // Comparison is value-only (no arithmetic), so it is overflow-safe.
         const bool prev_unusable =
             have_anchor && (last_pass_now < spec.min_plausible_reading || last_pass_now > now_unit);
+        // What a failed pass on a held lock needs to advance the anchor itself (see after the pass).
+        anchor_read = have_anchor;
+        seen_now_unit = now_unit;
+        seen_anchor = last_pass_now;
+        seen_prev_unusable = prev_unusable;
 
         // Re-anchor BEFORE the probes (rolled back with the whole txn on any
         // later failure) so a decline still advances the comparison point and a
         // poisoned value self-heals — matches the reconciler / audit_store.
-        if (pg::exec_params(conn,
-                            ("INSERT INTO " + q(spec.meta_table) +
-                             " (key, value) VALUES ($1, $2) "
-                             "ON CONFLICT (key) DO UPDATE SET value=excluded.value")
-                                .c_str(),
-                            std::vector<std::string>{q(spec.anchor_key), std::to_string(now_unit)})
-                .status() != PGRES_COMMAND_OK) {
-            spdlog::error("clock_guarded_prune[{}]: anchor stamp failed: {}", spec.store_label,
-                          PQerrorMessage(conn));
-            return false;
-        }
+        pg::PgResult stamp = pg::exec_params(
+            conn,
+            ("INSERT INTO " + q(spec.meta_table) +
+             " (key, value) VALUES ($1, $2) "
+             "ON CONFLICT (key) DO UPDATE SET value=excluded.value")
+                .c_str(),
+            std::vector<std::string>{q(spec.anchor_key), std::to_string(now_unit)});
+        if (stamp.status() != PGRES_COMMAND_OK)
+            return fail("anchor stamp", stamp, spec.meta_table);
 
         // Durable bootstrap-settled marker (part 6 carrier — NOT derived from the
         // anchor, which is stamped every attempt).
         pg::PgResult settled_res = pg::exec_params(
             conn, ("SELECT 1 FROM " + q(spec.meta_table) + " WHERE key=$1").c_str(),
             std::vector<std::string>{q(spec.settled_key)});
-        if (settled_res.status() != PGRES_TUPLES_OK) {
-            spdlog::error("clock_guarded_prune[{}]: settled read failed: {}", spec.store_label,
-                          PQerrorMessage(conn));
-            return false;
-        }
+        if (settled_res.status() != PGRES_TUPLES_OK)
+            return fail("settled read", settled_res, spec.meta_table);
         const bool bootstrap_settled = PQntuples(settled_res.get()) > 0;
 
         // Part 1 — probe by OUTCOME with EXISTS, NOT COUNT(*) FILTER. The guard
@@ -188,11 +225,8 @@ ClockGuardedPruneOutcome run_clock_guarded_prune(PgPool& pool, const ClockGuarde
              q(spec.ts_column) + " >= $1::bigint AND " + q(spec.ts_column) + " <= $2::bigint)")
                 .c_str(),
             std::vector<std::string>{std::to_string(cutoff), std::to_string(future_ceiling)});
-        if (probe.status() != PGRES_TUPLES_OK || PQntuples(probe.get()) != 1) {
-            spdlog::error("clock_guarded_prune[{}]: existence probe failed: {}", spec.store_label,
-                          PQerrorMessage(conn));
-            return false;
-        }
+        if (probe.status() != PGRES_TUPLES_OK || PQntuples(probe.get()) != 1)
+            return fail("existence probe", probe, spec.target_table);
         const bool has_expired = std::strcmp(PQgetvalue(probe.get(), 0, 0), "t") == 0;
         const bool has_survivor = std::strcmp(PQgetvalue(probe.get(), 0, 1), "t") == 0;
         const bool would_wipe = has_expired && !has_survivor;
@@ -209,31 +243,28 @@ ClockGuardedPruneOutcome run_clock_guarded_prune(PgPool& pool, const ClockGuarde
             .no_anchor = spec.missing_anchor == MissingAnchorPolicy::Decline && !bootstrap_settled,
         };
         anomaly = audit_retention::classify(facts);
+        classified = true;
         const std::string facts_str = serialize_facts(facts);
 
         pg::PgResult last_facts_res = pg::exec_params(
             conn, ("SELECT value FROM " + q(spec.meta_table) + " WHERE key=$1").c_str(),
             std::vector<std::string>{q(spec.facts_key)});
-        if (last_facts_res.status() != PGRES_TUPLES_OK) {
-            spdlog::error("clock_guarded_prune[{}]: last-facts read failed: {}", spec.store_label,
-                          PQerrorMessage(conn));
-            return false;
-        }
+        if (last_facts_res.status() != PGRES_TUPLES_OK)
+            return fail("last-facts read", last_facts_res, spec.meta_table);
         const std::string last_facts =
             PQntuples(last_facts_res.get()) > 0 ? PQgetvalue(last_facts_res.get(), 0, 0) : std::string();
 
         // Verdict reached — settle the bootstrap marker HERE (every earlier
         // return false rolls back, leaving the trigger armed for the next pass).
-        if (!bootstrap_settled &&
-            pg::exec_params(conn,
-                            ("INSERT INTO " + q(spec.meta_table) +
-                             " (key, value) VALUES ($1, '1') ON CONFLICT (key) DO NOTHING")
-                                .c_str(),
-                            std::vector<std::string>{q(spec.settled_key)})
-                    .status() != PGRES_COMMAND_OK) {
-            spdlog::error("clock_guarded_prune[{}]: settle failed: {}", spec.store_label,
-                          PQerrorMessage(conn));
-            return false;
+        if (!bootstrap_settled) {
+            pg::PgResult settle = pg::exec_params(
+                conn,
+                ("INSERT INTO " + q(spec.meta_table) +
+                 " (key, value) VALUES ($1, '1') ON CONFLICT (key) DO NOTHING")
+                    .c_str(),
+                std::vector<std::string>{q(spec.settled_key)});
+            if (settle.status() != PGRES_COMMAND_OK)
+                return fail("settle", settle, spec.meta_table);
         }
 
         if (anomaly != audit_retention::Anomaly::None) {
@@ -241,17 +272,15 @@ ClockGuardedPruneOutcome run_clock_guarded_prune(PgPool& pool, const ClockGuarde
             // drains (paced by the cap) so a legitimately all-expired table
             // still ages out.
             if (facts_str != last_facts) {
-                if (pg::exec_params(conn,
-                                    ("INSERT INTO " + q(spec.meta_table) +
-                                     " (key, value) VALUES ($1, $2) "
-                                     "ON CONFLICT (key) DO UPDATE SET value=excluded.value")
-                                        .c_str(),
-                                    std::vector<std::string>{q(spec.facts_key), facts_str})
-                        .status() != PGRES_COMMAND_OK) {
-                    spdlog::error("clock_guarded_prune[{}]: anomaly record failed: {}",
-                                  spec.store_label, PQerrorMessage(conn));
-                    return false;
-                }
+                pg::PgResult rec = pg::exec_params(
+                    conn,
+                    ("INSERT INTO " + q(spec.meta_table) +
+                     " (key, value) VALUES ($1, $2) "
+                     "ON CONFLICT (key) DO UPDATE SET value=excluded.value")
+                        .c_str(),
+                    std::vector<std::string>{q(spec.facts_key), facts_str});
+                if (rec.status() != PGRES_COMMAND_OK)
+                    return fail("anomaly record", rec, spec.meta_table);
                 declined = true;
                 return true; // commit anchor + settle + anomaly record; delete nothing
             }
@@ -259,14 +288,11 @@ ClockGuardedPruneOutcome run_clock_guarded_prune(PgPool& pool, const ClockGuarde
         } else if (!last_facts.empty()) {
             // A clean pass after an anomaly — clear the fact set so the next
             // genuine anomaly is not read as a repeat of this one.
-            if (pg::exec_params(conn,
-                                ("DELETE FROM " + q(spec.meta_table) + " WHERE key=$1").c_str(),
-                                std::vector<std::string>{q(spec.facts_key)})
-                    .status() != PGRES_COMMAND_OK) {
-                spdlog::error("clock_guarded_prune[{}]: anomaly clear failed: {}", spec.store_label,
-                              PQerrorMessage(conn));
-                return false;
-            }
+            pg::PgResult clr = pg::exec_params(
+                conn, ("DELETE FROM " + q(spec.meta_table) + " WHERE key=$1").c_str(),
+                std::vector<std::string>{q(spec.facts_key)});
+            if (clr.status() != PGRES_COMMAND_OK)
+                return fail("anomaly clear", clr, spec.meta_table);
         }
 
         // Optional every-pass repair (spec.every_pass_sql): reached only by a pass that holds
@@ -276,11 +302,8 @@ ClockGuardedPruneOutcome run_clock_guarded_prune(PgPool& pool, const ClockGuarde
         if (!spec.every_pass_sql.empty()) {
             pg::PgResult ep = pg::exec_params(conn, q(spec.every_pass_sql).c_str(),
                                               std::vector<std::string>{std::to_string(now_unit)});
-            if (ep.status() != PGRES_COMMAND_OK) {
-                spdlog::error("clock_guarded_prune[{}]: every-pass statement failed: {}",
-                              spec.store_label, PQerrorMessage(conn));
-                return false;
-            }
+            if (ep.status() != PGRES_COMMAND_OK)
+                return fail("every-pass statement", ep, {});
             every_pass_changed = static_cast<int>(to_i64(PQcmdTuples(ep.get())));
         }
 
@@ -296,28 +319,58 @@ ClockGuardedPruneOutcome run_clock_guarded_prune(PgPool& pool, const ClockGuarde
              " < $1::bigint LIMIT $2::integer) RETURNING 1")
                 .c_str(),
             std::vector<std::string>{std::to_string(cutoff), std::to_string(spec.cap_per_pass)});
-        if (del.status() != PGRES_TUPLES_OK) {
-            spdlog::error("clock_guarded_prune[{}]: capped delete failed: {}", spec.store_label,
-                          PQerrorMessage(conn));
-            return false;
-        }
+        if (del.status() != PGRES_TUPLES_OK)
+            return fail("capped delete", del, spec.target_table);
         deleted = PQntuples(del.get());
         // Optional in-transaction hook (spec.after_delete_sql): same txn, same cutoff the
         // delete used. A failure returns false, which rolls the delete back with it.
-        if (!spec.after_delete_sql.empty() &&
-            pg::exec_params(conn, q(spec.after_delete_sql).c_str(),
-                            std::vector<std::string>{std::to_string(cutoff)})
-                    .status() != PGRES_COMMAND_OK) {
-            spdlog::error("clock_guarded_prune[{}]: after-delete statement failed: {}",
-                          spec.store_label, PQerrorMessage(conn));
-            deleted = 0;
-            return false;
+        if (!spec.after_delete_sql.empty()) {
+            pg::PgResult ad = pg::exec_params(conn, q(spec.after_delete_sql).c_str(),
+                                              std::vector<std::string>{std::to_string(cutoff)});
+            if (ad.status() != PGRES_COMMAND_OK) {
+                deleted = 0;
+                return fail("after-delete statement", ad, {});
+            }
         }
         return true;
     });
 
     if (!ok) {
         out.error = true;
+        out.lock_held = lock_held;
+        out.lock_held_stage = lock_held_stage;
+        // A pass that failed on a HELD LOCK rolled its anchor stamp back with everything else, so a hold
+        // longer than big_step_floor would leave the first pass after the release looking like a clock
+        // step and DECLINING. Advance the anchor here instead, in its own short transaction, but only
+        // when the reading this pass took is the plausible continuation the pass itself would have
+        // stamped: a stored reading that was read and is usable, a step below big_step_floor, and no
+        // anomaly decided yet (a pass that classified an anomaly keeps the rollback, so the decision is
+        // remade next pass). A failed pass that stamped unconditionally would accept a forward clock
+        // jump that no pass committed; this does not, because a jump of big_step_floor or more is never
+        // advanced. Best-effort: a hold on the anchor row itself, or on the whole table, makes this
+        // fail after its own 1 s bound and the next pass may DECLINE once (a recorded residual,
+        // docs/clock-guarded-retention.md). The UPDATE only moves a plain decimal value forward.
+        if (lock_held && anchor_read && !seen_prev_unusable &&
+            (!classified || anomaly == audit_retention::Anomaly::None) &&
+            !audit_retention::moved_at_least(seen_anchor, seen_now_unit, spec.big_step_floor)) {
+            const bool advanced = pool.with_txn_for(acquire_timeout, [&](PGconn* conn) -> bool {
+                if (pg::exec_params(conn, "SET LOCAL lock_timeout = '1s'", std::vector<std::string>{})
+                        .status() != PGRES_COMMAND_OK)
+                    return false;
+                return pg::exec_params(
+                           conn,
+                           ("UPDATE " + q(spec.meta_table) +
+                            " SET value = $2 WHERE key = $1 AND CASE WHEN value ~ '^[0-9]{1,18}$' "
+                            "THEN value::bigint < $2::bigint ELSE false END")
+                               .c_str(),
+                           std::vector<std::string>{q(spec.anchor_key), std::to_string(seen_now_unit)})
+                           .status() == PGRES_COMMAND_OK;
+            });
+            if (!advanced)
+                spdlog::warn("clock_guarded_prune[{}]: could not advance the anchor after the held-lock "
+                             "failure (best effort; the next pass may decline once)",
+                              spec.store_label);
+        }
         return out;
     }
     out.skipped_lock = skipped_lock;

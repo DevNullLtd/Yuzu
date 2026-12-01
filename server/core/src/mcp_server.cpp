@@ -2226,6 +2226,42 @@ static const ToolDef kTools[] = {
      R"j("deployed_baselines":{"type":"integer","minimum":0},"ceiling":{"type":"integer","description":"Largest accepted target_generation"})j"
      R"j(},"required":["previous_generation","generation","raised","rules","deployed_baselines","ceiling"]})j"},
 
+    {"bump_device_removals_epoch",
+     "Bump the device removals feed's database epoch. Mirrors POST "
+     "/api/v1/inventory/removals/epoch-bump. Use it ONLY after a restore that the epoch cannot "
+     "see by itself (two promotions on the same timeline number, a snapshot reverted under a "
+     "stopped primary, a base backup restored without recovery, a data-only restore into the same "
+     "table, TRUNCATE ... RESTART IDENTITY on the removal table), once the database is back. "
+     "Returns the new epoch and the one it replaced. Every consumer of list_device_removals (or "
+     "GET /api/v1/inventory/removals) that holds the old epoch, or a cursor issued under it, is "
+     "refused on its next pull with -32602 and must re-baseline with a full walk, so the call is "
+     "not neutral: acknowledge_consumers_rebaseline must be true to confirm you understand that. "
+     "NOT idempotent: every call produces a further new epoch and refuses every consumer again, "
+     "so do not repeat it to check; read the current epoch from a list_device_removals page "
+     "instead. Requires the caller to hold a durable Administrator role (same dedicated gate as "
+     "raise_guardian_policy_generation, not a plain permission check) and the supervised MCP tier "
+     "(Security:Write, approval-gated: the first call returns an approval ticket, re-call with the "
+     "returned approval_id to consume it; a call refused after the ticket is consumed spends it). "
+     "Denied outright to a service-scoped API token. A tierless credential is refused at /mcp/v1/ "
+     "admission; for a human session use the REST twin, which applies an MFA step-up to an "
+     "enrolled local account whose proof is stale (see the MFA documentation). Every call is "
+     "audited: an 'attempted' row is written before the change and the outcome row after it. If "
+     "the outcome row cannot be stored after the bump took effect, the result carries "
+     "audit_persisted false. Failures: a -32603 with retry_after_ms 5000 means nothing changed "
+     "(the current epoch could not be read, the database was unavailable, or the bump was rolled "
+     "back) and the call may be repeated after the delay; a -32603 with NO retry_after_ms means the "
+     "commit did not confirm and the outcome is unconfirmed, so read the epoch from a "
+     "list_device_removals page before repeating.",
+     R"j({"type":"object","properties":{)j"
+     R"j("acknowledge_consumers_rebaseline":{"type":"boolean","enum":[true],"description":"Must be true: confirms every removals consumer holding the current epoch, or a cursor issued under it, is refused and re-baselines with a full walk"},)j"
+     R"j("approval_id":{"type":"string","maxLength":128,"description":"Approval ticket id from a prior kApprovalRequired response; supply after administrator approval to execute"})j"
+     R"j(},"required":["acknowledge_consumers_rebaseline"],"additionalProperties":false})j",
+     R"j({"type":"object","properties":{)j"
+     R"j("epoch":{"type":"string","description":"The new database epoch (e1: and 16 hex digits); consumers pass it as the epoch parameter of the next pull"},)j"
+     R"j("previous_epoch":{"type":"string","description":"The epoch this bump replaced"},)j"
+     R"j("audit_persisted":{"const":false,"description":"Present (false) only when the bump took effect but its closing audit row could not be stored; the attempted row stands. Do not repeat the call"})j"
+     R"j(},"required":["epoch","previous_epoch"]})j"},
+
     {"get_guardian_agent_status",
      "Per-agent Guaranteed State status rollup: total_rules/errored_rules real and "
      "intersected against the live rule catalogue (compliant_rules/drifted_rules still 0 — "
@@ -5980,6 +6016,9 @@ static const char* const kWriteToolsRaw[] = {
     // Policy-generation raise: Security:Write (see its kToolSecurity row), so it is a
     // write tool and approval-gated at the supervised tier.
     "raise_guardian_policy_generation",
+    // Device removals feed epoch bump: Security:Write (see its kToolSecurity row), so it is a
+    // write tool and approval-gated at the supervised tier.
+    "bump_device_removals_epoch",
     // B4 (#2146 API-parity) — management-group mutations; get_management_group
     // and list_management_group_roles are read-only and deliberately absent.
     "create_management_group", "update_management_group",
@@ -6479,6 +6518,11 @@ static const ToolSecurityEntry kToolSecurityRows[] = {
     // approval-gated tier without adding a new RBAC operation. No ServiceScopeClass,
     // so a service-scoped token is denied outright (the default).
     {"raise_guardian_policy_generation", {"Security", "Write"}},
+    // Device removals feed epoch bump: same shape as the row above. {"Security","Write"} drives the
+    // generic C8 tier/approval gate only (supervised tier, approval ticket); the actual authorization
+    // decision is is_rbac_administrator, run inside the handler. No new securable. No
+    // ServiceScopeClass, so a service-scoped token is denied outright (the default).
+    {"bump_device_removals_epoch", {"Security", "Write"}},
     // Agentic demo/read helpers.
     {"get_fleet_posture_fast", {"Infrastructure", "Read"}},
     {"classify_operational_question", {"Infrastructure", "Read"}},
@@ -7371,6 +7415,10 @@ static const std::unordered_map<std::string, ToolAnnotation> kToolAnnotation = {
     // (raised=false), and re-raising to the same target reaches the same state.
     {"raise_guardian_policy_generation",
      {ToolEffect::Destructive, true, "Raise Guardian policy generation"}},
+    // bump_device_removals_epoch: every removals consumer holding the old epoch or a cursor issued
+    // under it is refused and must re-baseline, so Destructive. NOT idempotent: each call stores a
+    // fresh random nonce and so yields a further new epoch.
+    {"bump_device_removals_epoch", {ToolEffect::Destructive, false, "Bump device removals epoch"}},
     {"open_access_review", {ToolEffect::Additive, false, "Open access review campaign"}},
     // record_attestation: the current decision is replaced and a grant can never return to
     // pending → Destructive. The earlier decision is kept in the grant's history (the read
@@ -7548,6 +7596,10 @@ static_assert(std::is_same_v<decltype(ToolDeps::removals_watermark_fn),
 static_assert(std::is_same_v<decltype(ToolDeps::removals_epoch_fn),
                              decltype(HardwareRoutes::Deps::removals_epoch_fn)>,
               "ToolDeps::removals_epoch_fn drifted from HardwareRoutes::Deps::removals_epoch_fn");
+static_assert(std::is_same_v<decltype(ToolDeps::removals_epoch_bump_fn),
+                             decltype(HardwareRoutes::Deps::removals_epoch_bump_fn)>,
+              "ToolDeps::removals_epoch_bump_fn drifted from "
+              "HardwareRoutes::Deps::removals_epoch_bump_fn");
 static_assert(std::is_same_v<ToolDeps::DexScoreFn, HardwareRoutes::DexScoreFn>,
               "ToolDeps::DexScoreFn drifted from HardwareRoutes::DexScoreFn");
 static_assert(std::is_same_v<ToolDeps::CryptoAccessFn, McpServer::CryptoAccessFn>,
@@ -22125,6 +22177,192 @@ McpServer::HandlerFn McpServer::build_handler(
                 const nlohmann::json payload = yuzu::server::guardian::raise_result_json(
                     raised->previous, raised->resulting, raised->raised, *rules, *baselines);
                 mcp_audit("success");
+                res.set_content(success_response(id, tool_result(payload.dump(), kObjectOutputSchema)),
+                                "application/json");
+                return;
+            }
+
+            if (tool_name == "bump_device_removals_epoch") {
+                // Operator recovery after a restore the removals feed's epoch cannot see by itself.
+                // Gated on is_rbac_administrator (rbac_admin_predicate.hpp), NOT perm_fn, exactly like
+                // raise_guardian_policy_generation: a bump refuses every removals consumer holding
+                // the old epoch, a fleet-wide act that an ordinary Inventory permission must not
+                // unlock. The {"Security","Write"} kToolSecurityRows entry drives the generic C8
+                // tier/approval gate only (supervised tier, approval ticket); the predicate is the
+                // actual authorization decision. The REST twin is
+                // POST /api/v1/inventory/removals/epoch-bump (hardware_routes.cpp); the pure half
+                // (acknowledgement, audit text, result) is device_removals_epoch_bump.hpp, shared.
+                namespace eb = yuzu::server::device_removals_epoch_bump;
+                const std::string bump_action(eb::kAuditAction);
+                const std::string bump_target_type(
+                    yuzu::server::device_removals_page::kAuditTargetType);
+                const std::string bump_target_id(yuzu::server::device_removals_page::kAuditTargetId);
+                if (!tier_allows(tier, "Security", "Write")) {
+                    res.set_content(
+                        a4_error(kTierDenied, "MCP tier does not allow this operation", kTierRemediation),
+                        "application/json"); // retry-hint-exempt: tier denial
+                    return;
+                }
+                if (deny_fleet_wide_service_scoped(
+                        bump_action, bump_target_type,
+                        "device removals epoch bump denied to a service-scoped token (MCP "
+                        "bump_device_removals_epoch)",
+                        "service-scoped tokens may not bump the fleet-wide device removals epoch",
+                        bump_target_id))
+                    return;
+                if (!rbac_store || !rbac_store->is_open()) {
+                    // retry-hint-exempt: the RBAC store was never wired or opened, a
+                    // configuration fault rather than a transient one.
+                    res.set_content(error_response(id, kInternalError, "RBAC store not available"),
+                                    "application/json");
+                    return;
+                }
+                const auto bump_gate = is_rbac_administrator(*session, auth_db, rbac_store,
+                                                             RbacAdminSurface::kMcp);
+                if (deny_unless_rbac_administrator(
+                        bump_gate,
+                        [&] {
+                            spdlog::warn("{}: {} (user={})", bump_action,
+                                         kRbacAdminGateUnavailableAuditReason, session->username);
+                            (void)audit_fn(req, bump_action, "denied", bump_target_type,
+                                           bump_target_id,
+                                           std::string(kRbacAdminGateUnavailableAuditReason));
+                            // retry-hint-exempt: N/A, a4_error below carries retry_after_ms.
+                            res.set_content(
+                                a4_error(kInternalError, kRbacAdminGateUnavailableMessage,
+                                         "retry shortly",
+                                         /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs),
+                                "application/json");
+                        },
+                        [&] {
+                            (void)audit_fn(req, bump_action, "denied", bump_target_type,
+                                           bump_target_id,
+                                           std::string(kRbacAdminGateDeniedAuditReason));
+                            res.set_content(a4_error(kPermissionDenied, kRbacAdminGateDeniedMessage),
+                                            "application/json"); // retry-hint-exempt: permission denial
+                        }))
+                    return;
+                // The predicate's branch selection reads a replica-local cached enforcement view
+                // that can lag a real commit, so the caller is re-verified against the regime that
+                // is durably true right now, as raise_guardian_policy_generation does.
+                {
+                    const auto regime = rbac_store->check_caller_authorized_under_current_regime(
+                        session->username);
+                    if (regime == RbacRegimeAuthority::kUnavailable) {
+                        spdlog::warn("{}: {} (user={})", bump_action,
+                                     kRbacRegimeAuthorityUnavailableAuditReason, session->username);
+                        (void)audit_fn(req, bump_action, "denied", bump_target_type, bump_target_id,
+                                       std::string(kRbacRegimeAuthorityUnavailableAuditReason));
+                        // retry-hint-exempt: N/A, a4_error below carries retry_after_ms.
+                        res.set_content(
+                            a4_error(kInternalError,
+                                     "service unavailable - cannot confirm administrator authority",
+                                     "retry shortly",
+                                     /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs),
+                            "application/json");
+                        return;
+                    }
+                    if (regime != RbacRegimeAuthority::kAuthorized) {
+                        (void)audit_fn(req, bump_action, "denied", bump_target_type, bump_target_id,
+                                       "caller does not hold authority under the regime that is "
+                                       "durably true right now");
+                        res.set_content(a4_error(kPermissionDenied, "administrator role required"),
+                                        "application/json"); // retry-hint-exempt: permission denial
+                        return;
+                    }
+                }
+                // Empty mcp_tier guard (#4309 gap class): such a caller has neither the MFA step-up
+                // the REST twin applies nor an approval ticket.
+                if (session->mcp_tier.empty()) {
+                    (void)audit_fn(req, bump_action, "denied", bump_target_type, bump_target_id,
+                                   "empty mcp_tier, denied outright (auth_source=" +
+                                       session->auth_source + ")");
+                    res.set_content(
+                        a4_error(kPermissionDenied,
+                                 "bump_device_removals_epoch requires an MCP-tier bearer token; use "
+                                 "POST /api/v1/inventory/removals/epoch-bump instead",
+                                 "use the equivalent REST v1 route from an authenticated browser "
+                                 "session, or mint an MCP bearer token with an appropriate tier"),
+                        "application/json"); // retry-hint-exempt: permission denial
+                    return;
+                }
+                if (!tool_deps_.removals_epoch_bump_fn || !tool_deps_.removals_epoch_fn || !audit_fn) {
+                    // retry-hint-exempt: an unwired provider is a configuration fault, not a
+                    // transient one.
+                    res.set_content(error_response(id, kInternalError,
+                                                   "device removals epoch bump unavailable"),
+                                    "application/json");
+                    return;
+                }
+                // The gate's ticket id is not an argument of the request body.
+                nlohmann::json bump_args = args.is_object() ? args : nlohmann::json::object();
+                bump_args.erase("approval_id");
+                if (const auto parsed = eb::parse_request(bump_args); !parsed) {
+                    // Defence in depth: the input-schema check rejects a malformed request before
+                    // this handler runs, so in practice this arm is not reached.
+                    // retry-hint-exempt: a malformed or unacknowledged request is a client-input
+                    // error, not a store fault.
+                    res.set_content(error_response(id, kInvalidParams, parsed.error()),
+                                    "application/json");
+                    return;
+                }
+                // The epoch this replaces, read BEFORE the attempted row: a failed read refuses the
+                // call with no row (nothing was attempted).
+                const auto previous = tool_deps_.removals_epoch_fn();
+                if (!previous) {
+                    res.set_content(
+                        a4_error(kInternalError,
+                                 "the current removals epoch could not be read; the epoch was not "
+                                 "changed",
+                                 "retry once the database is available",
+                                 /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs),
+                        "application/json");
+                    return;
+                }
+                // "No audit row, no mutation": the attempted row is written first, and a failed
+                // write refuses the change. The outcome row follows below.
+                if (!yuzu::server::detail::try_persist_audit(audit_fn, req, bump_action, "attempted",
+                                                             bump_target_type, bump_target_id,
+                                                             eb::attempted_detail(*previous))) {
+                    res.set_content(
+                        a4_error(kInternalError, "audit log unavailable; the change was not made",
+                                 "retry once the audit log is available",
+                                 /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs,
+                                 /*cid_override=*/{}, /*audit_ok=*/false),
+                        "application/json");
+                    return;
+                }
+                const auto bumped = tool_deps_.removals_epoch_bump_fn();
+                if (!bumped) {
+                    const bool failure_audit_ok = yuzu::server::detail::try_persist_audit(
+                        audit_fn, req, bump_action, "failure", bump_target_type, bump_target_id,
+                        eb::failure_detail(*previous, bumped.error()));
+                    // The delay (or none) is the shared classifier's, the one the REST twin uses.
+                    // retry-hint-exempt: no delay is advertised for an unconfirmed outcome (the
+                    // remediation names the read) or a closed store (restart).
+                    res.set_content(
+                        a4_error(kInternalError, eb::failure_message(bumped.error()),
+                                 eb::failure_remediation(bumped.error()),
+                                 /*retry_after_ms=*/eb::retry_after_ms(bumped.error()),
+                                 /*cid_override=*/{}, failure_audit_ok),
+                        "application/json");
+                    return;
+                }
+                const bool persisted = yuzu::server::detail::try_persist_audit(
+                    audit_fn, req, bump_action, "success", bump_target_type, bump_target_id,
+                    eb::success_detail(bumped->previous_epoch, bumped->epoch));
+                nlohmann::json payload = eb::result_json(bumped->previous_epoch, bumped->epoch);
+                // The bump took effect and is not idempotent, so a lost outcome row is reported in
+                // the result, never as an error that would invite a repeat.
+                if (!persisted) {
+                    spdlog::warn("{}: bump succeeded but the outcome audit row did not persist "
+                                 "(user={}, correlation_id={}, previous_epoch={}, epoch={})",
+                                 bump_action, session->username,
+                                 yuzu::server::detail::ensure_correlation_id(res),
+                                 bumped->previous_epoch, bumped->epoch);
+                    payload["audit_persisted"] = false;
+                }
+                mcp_audit(persisted ? "success" : "error", persisted ? "" : "audit_persist_failed");
                 res.set_content(success_response(id, tool_result(payload.dump(), kObjectOutputSchema)),
                                 "application/json");
                 return;

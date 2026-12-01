@@ -28,22 +28,28 @@ std::vector<std::string_view> split_colon(std::string_view s) {
     return model_detail::split(s, ':');
 }
 
-// REST `limit`: an optional leading '-' and decimal digits only. A value of that shape but too large
-// for 64 bits clamps by its sign (the documented rule for an out-of-range integer); any other
-// shape is nullopt (a 400).
-std::optional<int> parse_rest_limit(std::string_view s) {
+// REST `limit`: an optional leading '-' and decimal digits only; anything else is "invalid limit
+// (expected integer)". A value of that shape is judged against [1, kPageMax] and refused outside it
+// (a zero, a negative, one above kPageMax, one too large for 64 bits): the same rule and the same
+// text as the MCP twin, never a clamp. The two refusals are told apart by the caller via the
+// returned status.
+enum class RestLimit { kOk, kNotInteger, kOutOfRange };
+RestLimit parse_rest_limit(std::string_view s, int& out) {
     const bool negative = !s.empty() && s.front() == '-';
     const std::string_view digits = negative ? s.substr(1) : s;
     if (digits.empty() ||
         !std::ranges::all_of(digits, [](char c) { return c >= '0' && c <= '9'; }))
-        return std::nullopt;
+        return RestLimit::kNotInteger;
     std::int64_t v = 0;
     const auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
     if (ec == std::errc::result_out_of_range)
-        return static_cast<int>(negative ? 1 : kPageMax);
+        return RestLimit::kOutOfRange;
     if (ec != std::errc{} || ptr != s.data() + s.size())
-        return std::nullopt;
-    return static_cast<int>(std::clamp<std::int64_t>(v, 1, kPageMax));
+        return RestLimit::kNotInteger;
+    if (v < 1 || v > static_cast<std::int64_t>(kPageMax))
+        return RestLimit::kOutOfRange;
+    out = static_cast<int>(v);
+    return RestLimit::kOk;
 }
 
 // True when `v` is past `now_secs + kRemovedSinceFutureSkewSecs`. The sum saturates at INT64_MAX
@@ -95,10 +101,16 @@ std::expected<Request, std::string> parse_params(const Params& p, std::int64_t n
         return std::unexpected(std::string(kRemovedSinceFutureMessage));
     r.removed_since = *v;
     if (const std::string limit = first("limit"); !limit.empty()) {
-        const auto n = parse_rest_limit(limit);
-        if (!n)
-            return std::unexpected("invalid limit (expected integer)");
-        r.limit = *n;
+        int n = 0;
+        switch (parse_rest_limit(limit, n)) {
+        case RestLimit::kOk:
+            r.limit = n;
+            break;
+        case RestLimit::kNotInteger:
+            return std::unexpected(std::string("invalid limit (expected integer)"));
+        case RestLimit::kOutOfRange:
+            return std::unexpected("limit must be between 1 and " + std::to_string(kPageMax));
+        }
     }
     // epoch is OPTIONAL, but a key that is present must carry a well-formed token: an empty value (a
     // client that interpolated an empty variable) is refused, never read as "send no epoch", so a
@@ -278,13 +290,13 @@ ReadFailure describe_read_error(const ReadFault& fault, Surface surface) {
         return f;
     case ReadError::kCursorMalformed:
     case ReadError::kCursorFilterMismatch:
-        // The same refusal as an over-long or non-text cursor. Only MCP audits it, as its generic
-        // row; REST writes no row and sends no hint.
+        // The same refusal as an over-long or non-text cursor, decided on the argument alone before
+        // the slot and before any store read (read_page decodes the cursor first). An argument
+        // refusal writes NO audit row on either surface (the -32602 or 400 answer is its evidence);
+        // MCP also carries the remediation, REST sends no hint.
         f.audit_outcome = "denied";
-        if (surface == Surface::kMcp) {
+        if (surface == Surface::kMcp)
             f.remediation = hardware_ci_page::kCursorRefusedRemediation;
-            f.audit_detail = std::string(hardware_ci_page::kCursorRefusedAuditDetail);
-        }
         return f;
     case ReadError::kBusy:
         // The store is fine and nothing was read or served: NO audit row on either transport (a
