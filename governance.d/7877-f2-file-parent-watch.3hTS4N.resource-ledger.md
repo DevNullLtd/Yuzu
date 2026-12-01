@@ -39,3 +39,11 @@ Windows only (the File spark mechanism); not enabled in production (`prefer_spar
 ## Table 3 — tests
 
 Windows File cases use `F2Tree` (`unique_temp_path` with the `yuzu_test_f2_` prefix, `TempDir` RAII) and the mechanism's test controls (hooks capture by value, state in `shared_ptr`). The Linux pure cases (`[f2sentinel]`) allocate only standard containers.
+
+Added after the governance run (test code, `tests/unit/test_spark_mechanism.cpp`):
+
+| Owner | Resource | Acquired | Released | Notes |
+|---|---|---|---|---|
+| `f2_volume_accepts_extended_read` | a directory `HANDLE` (`CreateFileW`, overlapped) and a manual-reset event `HANDLE` (`CreateEventW`) | at the top of the helper | two `UniqueHandle` owners (the file's existing test-side owner), event closed first, directory second | one `ReadDirectoryChangesExW` is issued on the directory handle with a 4096-byte stack buffer and a stack `OVERLAPPED`. When it is accepted it is cancelled (`CancelIoEx`) and waited for (`GetOverlappedResult`, wait) before the buffer and the `OVERLAPPED` leave scope, and both handles close after that wait, so no I/O is outstanding at release. A `CancelIoEx` failure other than `ERROR_NOT_FOUND` stops the process (the kernel would still own the buffer); a refusal at issue queues nothing. A failed `CreateFileW` or `CreateEventW` fails the calling case. |
+| `F2Tree("ext_probe")` (temporary) | a temp directory tree | in the call's condition | `remove_all` at the end of the full expression, after the helper has closed its handles | salted by `unique_temp_path` with the `yuzu_test_f2_` prefix |
+
