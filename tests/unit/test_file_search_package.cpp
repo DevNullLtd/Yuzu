@@ -313,7 +313,7 @@ TEST_CASE("package_files: an accepted alias is rewritten under /usr and found",
 
 TEST_CASE("package_files: any other alias target is counted as a link and nothing is opened",
           "[file_search][file_search_package]") {
-    for (const std::optional<std::string> target :
+    for (const std::optional<std::string>& target :
          {std::optional<std::string>("/opt/x"), std::optional<std::string>("usr/sbin"),
           std::optional<std::string>("usr/bin/more"), std::optional<std::string>()}) {
         Rig rig;
