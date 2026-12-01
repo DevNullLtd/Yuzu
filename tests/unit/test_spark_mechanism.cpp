@@ -26078,4 +26078,132 @@ TEST_CASE("Registry mechanism (Windows): a fault edge whose submission throws is
     CHECK(eventually([&] { return counters().probe_workers_active == 0; }, kDeafBound));
 }
 
+// ── #7877 R3 commit A0-1 (UP-11, idle): the owed edge of an IDLE watch wakes the sweeper ─────────
+//
+// What it pins. The sibling case above covers a PENDING watch, which the sweeper revisits every
+// cadence anyway. Here the edge whose submission throws is the RECOVERY edge (faulted == false) of a
+// watch that has meanwhile committed: it is Idle and armed. publish_locked() un-marks the Failed
+// edge (`faulted_reported = !faulted_now`), so an edge is owed again, but only a later PASS re-stages
+// it, and a pass runs only when the sweeper is woken. next_wake_locked()'s Idle arm contributes no
+// wake of its own (it `continue`s: restored resync debt and the periodic path verification are its
+// only terms), so the sweeper would sleep to the 1 h ceiling and the consumer would keep believing
+// the watch is faulted.
+//
+// Mutation pinned (RED under it): delete the `faulted_now != faulted_reported` wake clause in
+// next_wake_locked() (the `wake = std::min(wake, now + cadence)` before the `switch (w->probe)`).
+// Then, after the throw, the watch is Idle and armed, no other term applies (path_verify_interval is
+// 86400 s, so its wake is a day away; no resync debt; no coverage report; no drain; no other watch),
+// the next wake is the 1 h ceiling, and the SECOND faulted == false submission never arrives within
+// kDeafBound: the `fault_false_calls >= 2` wait times out. With the clause the next wake is one
+// sweep cadence (10 ms) away, the pass re-stages the edge and the second submission succeeds.
+//
+// Recipe (mechanism-direct, as the sibling): the initial probe is parked in a ProbeGate off-lock, so
+// watch() returns success-with-pending; the short health_grace trips grace_check_locked() and the
+// faulted == true edge is DELIVERED NORMALLY (the sink does not throw for it). Only then is the gate
+// released: the probe commits, the watch becomes Idle and armed, `faulted_now` flips false, and the
+// recovery edge is staged; the sink throws on the FIRST faulted == false call only. Parking rules: the
+// probe worker is parked off mu_, so the counters may be read while it is parked; the gate is released
+// by an RAII guard declared AFTER the mechanism; no Catch assertion runs inside the sink or on a
+// worker thread (atomics only).
+//
+// Idle is asserted, not assumed: once the throw is observed the probe worker is no longer parked, so
+// registry_watch_admission_for_test() (which takes mu_) is safe, and it must report probe == Idle and
+// armed == true. That observation is not racy: the commit that makes the watch Idle and armed
+// precedes the staging of the recovery edge whose submission threw, and nothing later changes either
+// (no verification is due, nothing writes the scratch key).
+TEST_CASE("Registry mechanism (Windows): a recovery edge whose submission throws on an Idle watch "
+          "is re-sent, the sweeper is woken for it (#7877 R3 A0-1, UP-11 idle)",
+          "[spark][mechanism][windows][5719][7877]") {
+    ScratchRegKey a("a01_fault_resend_idle");
+    REQUIRE(a.h != nullptr);
+    const auto spec = registry_spec("HKCU", a.sub);
+    const std::string key = spark_key(spec);
+    // Everything the hook and the sinks capture is declared BEFORE the mechanism, so it outlives
+    // the sweeper and the probe worker (the guard below opens the gate first).
+    ProbeGate gate; // parks A's initial probe; closed until the recovery step
+    std::atomic<int> fault_true_calls{0};  // calls carrying faulted == true (never throw)
+    std::atomic<int> fault_false_calls{0}; // calls carrying faulted == false, the throwing one included
+    std::atomic<bool> false_threw{false};  // the first faulted == false call is about to throw
+    std::atomic<int> foreign_key_calls{0}; // a call for any other key: a defect of the case
+
+    auto mech = make_registry_mechanism();
+    REQUIRE(mech != nullptr);
+    yuzu::test::ScopeExit open_gate{[&gate] { gate.release(); }}; // after `mech`: unwinds first
+    {
+        RegistryMechanismTestControls ctl;
+        ctl.probe_hook = gate.hook_for(a.sub);
+        ctl.caller_wait_budget = 40ms; // watch() returns pending while the probe is parked
+        ctl.health_grace = 100ms;      // short: the parked probe WILL cross grace -> Faulted
+        ctl.sweep_cadence = 10ms;
+        ctl.path_verify_interval = 86400s; // the verify wake is a day away: not a wake source here
+        REQUIRE(set_registry_test_controls_for_test(*mech, std::move(ctl)));
+    }
+    mech->start(
+        [](const std::string&, SparkData) {},
+        [&](const std::string& k, bool faulted, std::string_view) {
+            if (k != key) {
+                foreign_key_calls.fetch_add(1, std::memory_order_acq_rel);
+                return;
+            }
+            if (faulted) {
+                fault_true_calls.fetch_add(1, std::memory_order_acq_rel);
+                return;
+            }
+            const int n = fault_false_calls.fetch_add(1, std::memory_order_acq_rel) + 1;
+            if (n == 1) {
+                false_threw.store(true, std::memory_order_release);
+                throw std::runtime_error("injected fault-submission failure (first recovery call)");
+            }
+        });
+    const auto counters = [&] {
+        return registry_debug_counters_for_test(*mech).value_or(RegistryMechanismDebugCounters{});
+    };
+    const auto base_failed = counters().fault_failed;
+
+    REQUIRE(mech->watch(key, spec.params).has_value()); // success-with-pending
+    REQUIRE(eventually([&] { return gate.parked.load() == 1; }, 2000ms));
+
+    // (1) The grace fault edge (faulted == true) is delivered normally: no throw, nothing counted
+    // as failed, and no recovery edge yet (the probe is still parked, so the watch is Pending).
+    REQUIRE(eventually([&] { return fault_true_calls.load(std::memory_order_acquire) >= 1; },
+                       kDeafBound));
+    CHECK(fault_false_calls.load() == 0);
+    CHECK_FALSE(false_threw.load());
+    CHECK(counters().fault_failed == base_failed);
+
+    // (2) Release the probe: the watch commits (Idle, armed), `faulted_now` flips false, and the
+    // recovery edge's first submission throws and is counted.
+    gate.release();
+    REQUIRE(eventually([&] { return false_threw.load(std::memory_order_acquire); }, kDeafBound));
+    REQUIRE(eventually([&] { return counters().fault_failed == base_failed + 1; }, kDeafBound));
+
+    // (3) The watch really is Idle and armed when the edge is owed again (see the header).
+    {
+        const auto adm = registry_watch_admission_for_test(*mech, key); // takes mu_: the probe
+                                                                         // worker is not parked
+        REQUIRE(adm.has_value());
+        CHECK(adm->probe == RegistryWatchAdmission::Probe::Idle);
+        CHECK(adm->armed);
+    }
+
+    // (4) The recovery edge arrives AGAIN, with no other event in between: only the owed-edge wake
+    // can run the pass that re-stages it. This is the wait that times out without that wake.
+    REQUIRE(eventually([&] { return fault_false_calls.load(std::memory_order_acquire) >= 2; },
+                       kDeafBound));
+
+    // (5) No unbounded re-send: the successful second submission stands. (Precisely two is
+    // expected; one extra is tolerated, a count that keeps climbing is the defect.)
+    std::this_thread::sleep_for(300ms);
+    CHECK(fault_false_calls.load() >= 2);
+    CHECK(fault_false_calls.load() <= 3);
+    CHECK(stable_for([&] { return fault_false_calls.load(std::memory_order_acquire); }, 300ms,
+                     kDeafBound));
+    CHECK(fault_true_calls.load() == 1); // the faulted edge was neither re-sent nor re-raised
+    CHECK(foreign_key_calls.load() == 0);
+    CHECK(counters().fault_failed == base_failed + 1); // only the injected throw was counted
+
+    mech->stop();
+    CHECK(eventually([&] { return counters().probe_workers_active == 0; }, kDeafBound));
+}
+
 #endif // _WIN32

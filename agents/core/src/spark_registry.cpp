@@ -3120,6 +3120,14 @@ private:
             // past everything that follows the switch.
             if (w->coverage_report_due)
                 wake = std::min(wake, now);
+            // A health edge that is owed (faulted_now differs from faulted_reported) is staged
+            // by the next pass. A Failed or never-attempted edge is un-marked reported by
+            // publish_locked()/unwind_pass_locked() exactly so that this holds; without a wake
+            // here an Idle watch (whose case `continue`s below) sleeps to the 1 h ceiling with
+            // the consumer still holding the old state. Paced at the sweep cadence, the rate a
+            // Pending watch already wakes at; the same rule as the File mechanism's wake.
+            if (w->faulted_now != w->faulted_reported)
+                wake = std::min(wake, now + cadence);
             switch (w->probe) {
             case ProbeState::Pending:
                 wake = std::min(wake, now + cadence);
@@ -3591,16 +3599,22 @@ private:
             }
         }
         drain_outcomes_.clear();
-        // LAST, so a throw above (park_lost_locked() formats a log line) reaches
-        // unwind_pass_locked() with every action still carrying its outcome. The walk
-        // allocates nothing and cannot throw (an enum compare, map::find on a
+        // LAST, so that any throw earlier in this function reaches unwind_pass_locked()
+        // with every action still carrying its outcome (the point of the order). The drain
+        // loop above cannot throw: park_lost_locked() guards its log call as a whole. The
+        // walk allocates nothing and cannot throw either (an enum compare, map::find on a
         // const std::string&, scalar writes); the log lines come after it, each guarded.
         for (const auto& a : work.actions) {
             if (a.kind != SweepWork::Action::Kind::Emit) {
                 // A Fault edge whose fault_() threw is counted (fault_failed_) AND un-marked
-                // reported, so the next pass re-stages it (the engine dedups a repeat). Same
-                // pointer-and-serial identity test as fault_action_still_current(): the key
-                // may have been re-created while the pass ran off mu_.
+                // reported, so it is re-staged by a later pass, which the sweeper is woken for
+                // within about one sweep cadence (next_wake_locked()). This restore is
+                // defensive in production: SparkEngine::report_fault swallows its own submit
+                // failures, so fault_() normally does not throw. A sink that keeps throwing is
+                // re-sent every cadence, with no backoff and no log line (only fault_failed_
+                // counts it). Same pointer-and-serial identity test as
+                // fault_action_still_current(): the key may have been re-created while the
+                // pass ran off mu_.
                 if (a.outcome == SweepWork::Action::Outcome::Failed) {
                     auto fit = watches_.find(a.key);
                     if (fit != watches_.end() && fit->second.get() == a.watch &&
@@ -3665,8 +3679,11 @@ private:
     /// on it: an Emit still Unattempted or Failed gets its resync debt back (the
     /// same restore publish_locked() makes, epoch-checked so a re-created key is
     /// not handed a stale one), and a Fault edge still Unattempted or recorded Failed
-    /// is un-marked reported so the next pass re-stages it (pointer and serial
-    /// checked; the engine dedups repeats). A Submitted or Stale action is never
+    /// is un-marked reported so a later pass re-stages it (pointer and serial
+    /// checked), the sweeper being woken for it at the sweep cadence. The Fault
+    /// restore is defensive in production (SparkEngine::report_fault swallows submit
+    /// failures and ignores a repeat of the same state); a persistently throwing sink
+    /// is re-sent every cadence with no backoff. A Submitted or Stale action is never
     /// touched: restoring a Submitted Emit would deliver it twice.
     void unwind_pass_locked(SweepWork& work) noexcept {
         for (auto& dj : work.drain_launches) {
@@ -3728,6 +3745,8 @@ private:
                 // serial): this arm is reachable for a throw inside run_off_lock(), which
                 // runs off mu_, so the key may have been re-created since staging. A Failed
                 // edge (fault_() threw) is restored the same way as publish_locked() does.
+                // "Next pass" below means a later pass the sweeper is woken for at the sweep
+                // cadence (next_wake_locked()); defensive in production, as documented above.
                 w.faulted_reported = !w.faulted_now; // re-stage the edge next pass
             }
         }
@@ -4010,6 +4029,8 @@ private:
     std::atomic<std::uint64_t> drains_admission_rejected_{0};
     std::atomic<std::uint64_t> drains_untracked_{0}; ///< launched, tracking alloc failed (sg-2)
     std::atomic<std::uint64_t> synthetic_fires_{0};
+    /// Health edges STAGED by sweep_locked(): an edge re-staged after a failed submission
+    /// counts again, so this is not a count of distinct health transitions.
     std::atomic<std::uint64_t> health_edges_{0};
     std::atomic<std::uint64_t> emit_failed_{0};    ///< an emit() submit threw (either path)
     std::atomic<std::uint64_t> resync_retries_{0}; ///< restored debt re-staged by the sweeper

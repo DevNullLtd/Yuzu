@@ -900,6 +900,8 @@ struct RegistryMechanismDebugCounters {
     std::uint64_t fault_failed{0};      ///< fault() threw on submit (sweeper path)
     std::uint64_t sweep_pass_failed{0}; ///< sweeper passes that threw and were retried
     std::uint64_t synthetic_fires{0};
+    /// Health edges STAGED by the sweeper (a re-staged failed edge counts again), not
+    /// distinct transitions.
     std::uint64_t health_edges{0};
     std::uint64_t emit_failed{0};    ///< emit() threw on submit (fire callback or sweeper)
     std::uint64_t resync_retries{0}; ///< restored resync debt re-staged by the sweeper
