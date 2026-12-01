@@ -1242,36 +1242,44 @@ server log when its change commits, failed audit writes are retried and logged, 
 leaves only those rows. Accepted by fjarvis (maintainer; not the change's author) on 2026-11-27 on pull
 request #8914. Follow-up: #8916.
 
-**Accepted risk: a leftover `Service: <value>` management group keeps a stale-snapshot standing
-grant until it is deleted (CC6.2), 2026-11-16.** Risk-register entry. A `service` tag write no
-longer creates or refreshes a `Service: <value>` group, so a group an older build created is an
-ordinary group whose dynamic members are at most the snapshot written then, plus any static member
-an operator added, and a role assignment on it keeps reaching those members until an operator
-deletes the group. Likelihood: not measured; the owner's stated position is that no real install
-relies on such groups, so the exposure is a dev or UAT stack built earlier. No purge, migration or
-boot reconcile exists (ruled out by the owner). Compensating control: the periodic access review
-export and campaign list group grants (`docs/user-manual/management-groups.md`, "Group role
-assignments in the access review"), so a grant on a group named `Service: *` is reviewable. The
-remedy, `DELETE /api/v1/management-groups/{id}` (and the Settings page group delete, which writes the
-same rows), is audit-first (an `attempted` `management_group.delete` row naming the group, its direct
-member count and its descendant-group count, each as read just before the
-delete, is stored before the delete; if it cannot be stored the call answers `503` and deletes
-nothing). This describes what a dev or UAT stack built earlier may contain; it is not an upgrade
-procedure. Group update (REST `PUT /api/v1/management-groups/{id}` and the MCP tool
-`update_management_group`) is audit-first too (an `attempted` `management_group.update` row is stored
-before anything changes, so a re-parent is never unrecorded). The role grants the cascade removes (on
-the group and on every group below it) are read inside the delete's own transaction, with the subtree
-locked first, so the list is exactly what was removed and a read that fails rolls the delete back; they
-are recorded one `management_group.role_cascade_removed` row per grant after the delete (a verb distinct
-from a deliberate `management_group.unassign_role`), at most 500 and then a `roles_truncated=<n>` row.
-Remaining gap in the revocation evidence: the update row names the group and not the old or new parent
-(a re-parent leaves its destination readable only with `GET`). Dave Rae
-accepted the stale-snapshot reach on 2026-11-16; that ruling covers the reach only, and the remaining
-evidence gap above was recorded by the author afterwards and has not been separately accepted by
-anyone. Dave Rae is the project owner and the author of this change, so this is NOT an
-independent acceptance. Record of the acceptance: a retrievable record (for example a comment on the
-pull request) must be pointed at here when the change is pushed;
-none is linked yet. No review date and no follow-up issue number is set.
+**Risk register entry (acceptance not yet independently recorded): a leftover `Service: <value>`
+management group keeps a stale-snapshot standing grant until it is deleted (CC6.2).** A `service`
+tag write no longer creates or refreshes a `Service: <value>` group, so a group an older build
+created is an ordinary group whose dynamic members are at most the snapshot written then, plus any
+static member an operator added, and a role assignment on it keeps reaching those members until an
+operator deletes the group. Likelihood: not measured; the owner's stated position is that no real
+install relies on such groups, so the exposure is a dev or UAT stack built earlier. No purge,
+migration or boot reconcile exists (ruled out by the owner). Compensating control: the periodic
+access review export and campaign list group grants (`docs/user-manual/management-groups.md`,
+"Group role assignments in the access review"), so a grant on a group named `Service: *` is
+reviewable. The remedy, `DELETE /api/v1/management-groups/{id}` (and the Settings page group delete,
+which writes the same rows), is audit-first (an `attempted` `management_group.delete` row naming the
+group, its direct member count and its descendant-group count, each as read just before the delete,
+is stored before the delete; if it cannot be stored the call answers `503` and deletes nothing).
+This describes what a dev or UAT stack built earlier may contain; it is not an upgrade procedure.
+Group update (REST `PUT /api/v1/management-groups/{id}` and the MCP tool `update_management_group`)
+is audit-first too: an `attempted` `management_group.update` row is stored before anything changes,
+and the `success` row records the parent, membership type and scope expression that changed, old to
+new (a description records only that it changed). The role grants a delete's cascade removes (on the
+group and on every group below it) are read inside the delete's own transaction after those groups
+are locked, and recorded one `management_group.role_cascade_removed` row per grant after the delete
+(a verb distinct from a deliberate `management_group.unassign_role`), at most 500 and then a
+`roles_truncated=<n>` row; the delete's `success` row carries `roles_removed=<n>`. Remaining gaps, not
+closed by this change: the member and descendant counts on the `attempted` row are read before the
+delete and are point-in-time; the groups below a deleted group are counted, not named; a delete whose
+commit is not acknowledged and cannot be read back is recorded `outcome_unknown` and is resolved by
+the operator reading the group; the audit store refusing a row part way through a delete leaves the
+remaining grants unrecorded in the audit trail (they are written to the server log, at most 20 named
+per delete); a group delete with more than 500 grants records the first 500 and the number of the
+rest, not their identities; the cascade row does not record the principal type; and the delete-time
+lock cannot be shown to be deadlock-free against a concurrent re-parent (one side gets a `503`).
+The stale-snapshot reach was ruled on by the project owner, relayed to the change's author as
+2026-11-16 (no retrievable record is linked); that ruling covers the reach only, and the gaps above
+were recorded by the change's author afterwards and have not been separately accepted by anyone. The
+project owner is also the author of this change, so this is NOT an independent acceptance. A
+retrievable record (for example a comment on the pull request) must be pointed at here when the
+change is pushed; none is linked yet. No review date, no follow-up issue number and no pull request
+number is set.
 
 ---
 
