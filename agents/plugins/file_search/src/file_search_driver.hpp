@@ -392,7 +392,10 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
                 // the version first (and the extents only for a match) is the upgrade if a filtered walk over
                 // a large tree measures the extra opens.
                 if (filtering) {
-                    // Discarded result: take no read slot. Never on a stop or yield, whose cursor passes this entry.
+                    // Given up on (the bound passed): nobody reads this result, so take no
+                    // read slot. A stop and a yield do not return here: their rows are
+                    // reported (and a yield's cursor passes this entry), so the file is
+                    // still judged.
                     if (in.given_up->load())
                         return false;
                     const VersionFacts v = leg.version(dir, e, m.id);

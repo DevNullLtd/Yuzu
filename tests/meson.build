@@ -4408,7 +4408,7 @@ test('process_introspect no-task-port lexical gate',
 
 # file_search's definition contract (content/definitions/file_search.yaml): the row_kind-first
 # field_1..field_6 columns pinned to the wire rows the plugin and the shared coverage header emit
-# (nine row kinds, plus the planned-leg status row), the root/pattern/kinds/cursor parameter grammar
+# (ten row kinds), the root/pattern/kinds/cursor/version/product parameter grammar
 # and its bounds, the approval mode against the catalogue gate and the never-disclosed wording.
 test('file_search definition columns',
   _python3_test,
