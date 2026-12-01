@@ -99,6 +99,47 @@ rpm fixtures: REAL databases, trimmed by real rpm
   sidecars (rpm removed them when it closed the database). The sqlite cases copy it into a yuzu_test_
   temporary directory before opening it, so no sidecar is ever created in this tree.
 
+rpm file lists: files.tsv beside each rpm capture (loaded by test_rpmdb_parsers.cpp and test_pkgdb_file_list.cpp)
+  Format: one line per file of a packaged header, `<NAME>\t<path>`, packages in name order and each
+  package's paths in header order (the order of rpm's `[%{NAME}\t%{FILENAMES}\n]`); a package that owns
+  no file (gpg-pubkey) has no line. Intended capture, per capture, in the same image and with the same
+  trimmed database as above (--network none):
+    rpm --dbpath <scratch> -qa --queryformat '[%{NAME}\t%{FILENAMES}\n]'   (sorted by name, stable)
+  REAL (rpm), byte for byte, captured 2026-11-28 on braga (Docker 29.7.2, arm64 host), one container per
+  capture, `docker run --rm --network none`, the committed database directory mounted read-only (-v
+  <dir>:/db:ro) and copied inside the container to /tmp/db (rpm writes index files), image pulled by the
+  digest in the table above, removed afterwards. Command (the one deviation from the intended format:
+  %{=NAME} instead of %{NAME}, because rpm 4.14 to 4.20 reject a scalar tag beside an array tag with
+  "array iterator used with different sized arrays"; =NAME repeats the name per file):
+    sh -c "rpm --dbpath /tmp/db -qa --queryformat '[%{=NAME}\t%{FILENAMES}\n]' | LC_ALL=C sort -s -t <TAB> -k1,1"
+  Each output is identical to the committed files.tsv (18, 26, 49, 23, 73 and 73 lines for fedora41, alma9,
+  leap156, tumbleweed, alma8, alma8-s390x). alma8-s390x: the big-endian Berkeley DB was read by the
+  arm64 alma8 image (rpm 4.14.3 handles the foreign byte order), so no s390x image was run.
+
+dpkg file lists: lists/libacl1_arm64.list and lists/format under debian12 and ubuntu2404 (loaded by test_pkgdb_file_list.cpp)
+  Stored name vs on-host name: the file is info/libacl1:arm64.list on the host, but NTFS cannot hold a ':'
+  in a file name, so it is committed as libacl1_arm64.list (same bytes); the test copies it to
+  var/lib/dpkg/info/libacl1:arm64.list in its scratch root (a POSIX-only test).
+  REAL, byte for byte, captured 2026-11-28 on braga (Docker 29.7.2) without starting a container, from the
+  pinned arm64 platform manifests above (debian@sha256:268fb24c..., ubuntu@sha256:73b99939...):
+    docker pull <image>@<digest>
+    docker create <image>@<digest> /nonexistent          -> prints the container id
+    docker cp "<container id>:/var/lib/dpkg/info/libacl1:arm64.list" <scratch>/libacl1_arm64.list
+    docker cp <container id>:/var/lib/dpkg/status <scratch>/   (the ten committed stanzas were checked
+                                                                 to appear verbatim in it)
+    docker rm <container id>; docker rmi <image>@<digest>
+  sha256: debian12 91961fc0e9f00fdf8a70d82e1ebee3d27300edec6cdc85564fdd8a62359fd679
+          ubuntu2404 ecfbdaa7de02c32b940ae6bcdfe1434c26c6314918a02bf8939d1c0bd13abbfc
+  The two lists differ (libacl.so.1.1.2301 vs 1.1.2302; debian also lists changelog.gz). Only libacl1 is
+  committed: the other tests' packages are hand-built, and the tzdata list is 49 KB.
+  lists/format (both captures, 2 bytes, "1" and a newline): the info database's format file, REAL, byte for
+  byte, captured 2026-11-29 on braga (Docker 29.7.2) the same way, from the same pinned images
+  (docker create <image>@<digest> /nonexistent; docker cp <container id>:/var/lib/dpkg/info/format
+  <scratch>/format; docker rm <container id>; docker rmi <image>@<digest>). Both images are a format-1
+  (multiarch) info database, which is why libacl1 (Multi-Arch: same) is stored as info/libacl1:arm64.list.
+  sha256 of both: 4355a46b19d348dc2f57c046f8ef63d4538ebb936000f3c9ee954a27460dd865. The test copies it to
+  var/lib/dpkg/info/format in its scratch root.
+
 The full, untrimmed captures
   The same parity case runs over the full S-7 captures when YUZU_TEST_PKGDB_FIXTURE_ROOT points at a
   tree of <capture>/{status|rpmdb.sqlite|Packages.db|Packages}, inventory.tsv and list.txt. For that run
@@ -134,6 +175,13 @@ Which test cases edit a real input (each says "edited" in its case name or comme
                                  written to by a second connection while it is being read; other
                                  hostile inputs (not sqlite, no Packages table, a TEXT blob, a symlink,
                                  a directory, an oversized file, too many files) are built from scratch.
+  test_pkgdb_file_list.cpp       a copy of the real fedora41 rpmdb.sqlite gets every header row of the real
+                                 alma9 one (a package installed in two versions) or one HAND-BUILT header
+                                 row (no NAME, or an empty NAME); the Status line of the real debian12
+                                 libacl1 stanza is replaced (each state that has files on disk, and
+                                 config-files) and a second libacl1 stanza with another Architecture is
+                                 added. Every .list but libacl1's and every info format value but the
+                                 real "1" is hand-built in the case that uses it.
   SYNTHETIC inputs (hand-built, not taken from any capture): the tm with a single-digit day of month
   in the date-formatter case (test_rpmdb_parsers.cpp), for the space-padded %e; the hostile dpkg
   strings in test_dpkg_status_parsers.cpp (NUL byte, missing colon, duplicate field, wrong Status

@@ -8,23 +8,27 @@
 /// filter/paginate/JSON logic in hardware_list_model.{hpp,cpp}.
 
 #include "hardware_routes.hpp"
+#include "rest_admin_session_denials.hpp" // deny_service_scoped_token / deny_engine_session / deny_mcp_token_session
 #include "query_int_parse.hpp" // parse_query_int / strict_stoi / strict_stoll (#4644)
 
 #include "app_shell.hpp"
 #include "execution_scope_rules.hpp" // execution_owner_key (the sync status route)
 #include "forensics_read_audit.hpp" // #4990: response.forensics.read
 #include "authz_model.hpp"          // authz::in_scope
+#include "device_removals_epoch_bump.hpp"
 #include "device_removals_page_model.hpp"
 #include "hardware_ci_page_model.hpp"
 #include "http_route_sink.hpp"
 #include "model_param_helpers.hpp" // model_detail::to_params
 #include "rest_a4_envelope_http.hpp" // detail::a4_error, ensure_correlation_id
 #include "rest_audit.hpp"            // detail::emit_behavioral_audit, try_persist_audit
+#include "body_cap_policy.hpp"        // resolve_body_cap (the pre-routing twin of kBodyMaxBytes)
 
 #include <yuzu/protective_actions.hpp> // protective::is_firewall_control_plugin
 #include <yuzu/server/auth.hpp> // auth::kMaxAgentIdLength
 
 #include <nlohmann/json.hpp>
+#include <spdlog/spdlog.h>
 
 #include <algorithm>
 #include <chrono>
@@ -43,6 +47,13 @@ extern const char* const kGuardianDetailPageHtml;
 namespace yuzu::server {
 
 namespace {
+
+// The handler's own body bound and the pre-routing cap table must agree (the revocation-source
+// precedent): this assert IS the enforcement of the pair, a change to either fails the build.
+static_assert(resolve_body_cap("POST", "/api/v1/inventory/removals/epoch-bump").max_body_bytes ==
+                  device_removals_epoch_bump::kBodyMaxBytes,
+              "body_cap_policy.hpp's /api/v1/inventory/removals/epoch-bump row must mirror "
+              "device_removals_epoch_bump::kBodyMaxBytes");
 
 void send_html(httplib::Response& res, std::string body) {
     res.set_content(std::move(body), "text/html; charset=utf-8");
@@ -1017,6 +1028,165 @@ void HardwareRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
         out["data"] = device_removals_page::page_json(page);
         // `agent_id` is stored text: a byte that is not valid UTF-8 must not throw out of dump() AFTER
         // the access audit row persisted.
+        res.set_content(out.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace),
+                        "application/json");
+    });
+
+    // -- REST v1: POST /api/v1/inventory/removals/epoch-bump: the operator epoch bump --
+    // Stores a fresh random nonce the database epoch digests, so every removals consumer holding the
+    // old epoch (or a cursor issued under it) is refused and re-baselines. The supported recovery
+    // after a restore the epoch's other inputs cannot see (device_inventory_store.hpp), and not
+    // neutral: the body must acknowledge the consequence. The pure half (body, audit text, result) is
+    // device_removals_epoch_bump.hpp, shared with the MCP twin bump_device_removals_epoch.
+    //
+    // Gated like the Guardian policy-generation raise, not like a read: a durable
+    // is_rbac_administrator check INSTEAD OF a securable, then the MFA step-up. The service-scoped,
+    // engine and MCP-tier refusals run first (`rest_admin_session_denials.hpp`), each with its own
+    // audit reason; then `deps_.admin_fn` (kRest, plus the regime re-check). A group-held
+    // Administrator grant and a JIT elevation do not pass.
+    // Audit order is "no audit row, no mutation": the epoch it replaces is read FIRST (a failed read
+    // is a 503 with no row), an `attempted` row follows and a failure to store it refuses the bump,
+    // then the outcome row. A bump is NOT idempotent (each one yields a further new epoch), so an
+    // outcome row that does not persist after the bump took effect answers 200 with
+    // `audit_persisted: false`, never a 503 that invites a repeat.
+    sink.Post("/api/v1/inventory/removals/epoch-bump", [this](const httplib::Request& req,
+                                                                httplib::Response& res) {
+        namespace eb = device_removals_epoch_bump;
+        const std::string action(eb::kAuditAction);
+        const std::string target_type(device_removals_page::kAuditTargetType);
+        const std::string target_id(device_removals_page::kAuditTargetId);
+        detail::ensure_correlation_id(res);
+        res.set_header("Cache-Control", "no-store, private");
+        res.set_header("Vary", "Authorization, Cookie, X-Yuzu-Token");
+        const auto unavailable = [&](const std::string& message, std::int64_t retry_after_ms = 5000,
+                                     const std::string& remediation = {}) {
+            res.status = 503;
+            detail::A4ErrorOpts opts;
+            if (retry_after_ms >= 0)
+                opts.retry_after_ms = retry_after_ms;
+            opts.remediation = remediation;
+            res.set_content(detail::a4_error(res, message, opts), "application/json");
+        };
+        if (!deps_.auth_fn || !deps_.admin_fn || !deps_.step_up_fn ||
+            !deps_.removals_epoch_bump_fn || !deps_.removals_epoch_fn) {
+            // An unwired dependency lasts until a restart: no retry hint.
+            unavailable("service unavailable", -1);
+            return;
+        }
+        auto session = deps_.auth_fn(req, res);
+        if (!session)
+            return;
+        // 1: the credential classes that must never reach a REST admin action, each refused with its
+        // own specific audit reason BEFORE the predicate (the Guardian policy-generation raise's
+        // order; the ONE shared copy of each in rest_admin_session_denials.hpp): a service-scoped
+        // token, an engine session, an MCP-tier bearer (whose MCP twin is the supervised-ticket tool).
+        if (detail::deny_service_scoped_token(
+                *session, req, res, deps_.audit_fn, deps_.service_scope_denied_fn, action,
+                target_type, "service-scoped token blocked from the removals feed epoch bump",
+                "service-scoped tokens cannot bump the fleet-wide removals feed epoch", target_id,
+                ""))
+            return;
+        if (detail::deny_engine_session(*session, req, res, deps_.audit_fn, action.c_str(),
+                                        target_type.c_str(), target_id.c_str()))
+            return;
+        if (detail::deny_mcp_token_session(*session, req, res, deps_.audit_fn, action.c_str(),
+                                           target_type.c_str(), "bump_device_removals_epoch",
+                                           target_id.c_str()))
+            return;
+        // 2 + 3: the durable administrator, then the regime that is durably true right now (both
+        // inside the shared decision, `is_write` selects the re-check). Denied: 403 and a `denied`
+        // row. A caller the store cannot confirm: 503, never a guess.
+        const auto decision = deps_.admin_fn(*session, /*is_write=*/true);
+        if (decision.outcome != revocation_source::AdminDecision::Outcome::kAdmin) {
+            const bool gate_unavailable =
+                decision.outcome == revocation_source::AdminDecision::Outcome::kUnavailable;
+            if (gate_unavailable)
+                spdlog::warn("{}: {} (user={})", action, decision.audit_reason, session->username);
+            (void)detail::emit_behavioral_audit(deps_.audit_fn, req, res, action, "denied",
+                                                target_type, target_id, decision.audit_reason);
+            if (gate_unavailable) {
+                unavailable(decision.message);
+            } else {
+                res.status = 403;
+                res.set_content(detail::a4_error(res, decision.message), "application/json");
+            }
+            return;
+        }
+        // 4: MFA step-up (the pre-routing chokepoint evaluates the same table row first). The label
+        // is the kStepUpPolicy row's, byte for byte (test_step_up_route_inventory.cpp).
+        if (!deps_.step_up_fn(req, res, *session, "POST /api/v1/inventory/removals/epoch-bump"))
+            return;
+        // 5: a cookie session must name this site (the central pre-routing gate decides first; this
+        // copy is defence in depth). After the administrator gate and step-up, before the body.
+        if (deps_.write_gate.refuse_cross_site(deps_.audit_fn, req, res, action))
+            return;
+        // 6: the body, size-bounded (the pre-routing cap is the first bound) and strict.
+        if (req.body.size() > eb::kBodyMaxBytes) {
+            res.status = 413;
+            res.set_content(detail::a4_error(res, "request body too large"), "application/json");
+            return;
+        }
+        const auto body = nlohmann::json::parse(req.body, nullptr, /*allow_exceptions=*/false);
+        if (body.is_discarded()) {
+            (void)detail::emit_behavioral_audit(deps_.audit_fn, req, res, action, "denied",
+                                                target_type, target_id,
+                                                "invalid request: body is not valid JSON");
+            res.status = 400;
+            res.set_content(detail::a4_error(res, "invalid JSON"), "application/json");
+            return;
+        }
+        if (const auto parsed = eb::parse_request(body); !parsed) {
+            // The parser's messages are fixed text that never echoes a request value.
+            (void)detail::emit_behavioral_audit(deps_.audit_fn, req, res, action, "denied",
+                                                target_type, target_id,
+                                                "invalid request: " + parsed.error());
+            res.status = 400;
+            res.set_content(detail::a4_error(res, parsed.error()), "application/json");
+            return;
+        }
+        // 7: the epoch this replaces, read BEFORE the attempted row. A failed read is a 503 and NO
+        // row: nothing was attempted, and a row naming no previous epoch would be a guess.
+        const auto previous = deps_.removals_epoch_fn();
+        if (!previous) {
+            spdlog::warn("{}: the current removals epoch could not be read; nothing was attempted "
+                         "(user={}, correlation_id={})",
+                         action, session->username, res.get_header_value("X-Correlation-Id"));
+            unavailable("the current removals epoch could not be read; the epoch was not changed", 5000,
+                        "retry once the database is available");
+            return;
+        }
+        // 8: "no audit row, no mutation".
+        if (!detail::audit_attempted(deps_.audit_fn, req, res, action, target_type, target_id,
+                                     eb::attempted_detail(*previous)))
+            return;
+        // 9: the bump.
+        const auto bumped = deps_.removals_epoch_bump_fn();
+        if (!bumped) {
+            (void)detail::emit_behavioral_audit(deps_.audit_fn, req, res, action, "failure",
+                                                target_type, target_id,
+                                                eb::failure_detail(*previous, bumped.error()));
+            // The delay (or none) is the shared classifier's, the one the MCP twin uses.
+            unavailable(eb::failure_message(bumped.error()), eb::retry_after_ms(bumped.error()),
+                        eb::failure_remediation(bumped.error()));
+            return;
+        }
+        // 10: the outcome row. The bump took effect, so a row that does not persist is reported in the
+        // 200 (and by Sec-Audit-Failed), never as a 503 that would invite a repeat.
+        const bool persisted = detail::emit_behavioral_audit(
+            deps_.audit_fn, req, res, action, "success", target_type, target_id,
+            eb::success_detail(bumped->previous_epoch, bumped->epoch));
+        nlohmann::json data = eb::result_json(bumped->previous_epoch, bumped->epoch);
+        if (!persisted) {
+            // The epoch changed and the outcome row did not persist: the server log carries the
+            // evidence (the tokens are validated epoch tokens, never secrets).
+            spdlog::warn("{}: bump succeeded but the outcome audit row did not persist "
+                         "(user={}, correlation_id={}, previous_epoch={}, epoch={})",
+                         action, session->username, res.get_header_value("X-Correlation-Id"),
+                         bumped->previous_epoch, bumped->epoch);
+            data["audit_persisted"] = false;
+        }
+        nlohmann::json out = {{"meta", {{"api_version", "v1"}}}};
+        out["data"] = std::move(data);
         res.set_content(out.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace),
                         "application/json");
     });

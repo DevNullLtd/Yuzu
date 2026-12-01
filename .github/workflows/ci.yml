@@ -1440,9 +1440,18 @@ jobs:
       # (`yuzu-ci-postgres-<n>` on 127.0.0.1:15440+<n>, #2094; the shared
       # `yuzu-ci-postgres` on :15432 remains for single-agent boxes) — and
       # exports YUZU_TEST_POSTGRES_DSN via GITHUB_ENV — one-time cost per
-      # runner, no per-run install. Required since #1320 PR 1 (SOFT_EXIT=1):
-      # a missing Postgres fails the job here, before the test step.
+      # runner, no per-run install (plus a ~1 s restart per job on the
+      # per-agent containers, to reset DROP DATABASE aging). Required since
+      # #1320 PR 1 (SOFT_EXIT=1): a missing Postgres fails the job here,
+      # before the test step.
       - name: Ensure Postgres (server tests)
+        # The script bounds its per-job container restart itself; this bounds
+        # the rest (docker inspect/start/run and the image pull have no limit).
+        timeout-minutes: 15
+        env:
+          # Kill switch for the per-job restart: repository variable
+          # YUZU_CI_PG_RESTART_PER_JOB=0 (docs/ci-architecture.md).
+          YUZU_CI_PG_RESTART_PER_JOB_VAR: ${{ vars.YUZU_CI_PG_RESTART_PER_JOB }}
         run: bash scripts/ci/ensure-postgres.sh
 
       # #3443 Phase 2: fail fast on a broken DSN or an unrecognized pg_mode
