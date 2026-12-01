@@ -42,6 +42,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace yuzu {
@@ -152,23 +153,57 @@ public:
         /// them. Each carries the group it was held on.
         std::vector<GroupRoleAssignment> grants;
         /// How many grants the cascade removed in all (`>= grants.size()`); the difference is
-        /// the truncation.
+        /// the truncation. Counted in the same statement as the rows, so the two agree.
         std::size_t total{0};
+        /// True when the transaction reached COMMIT and the COMMIT was NOT acknowledged: the
+        /// group MAY be deleted (a lost acknowledgement) or MAY NOT (the commit failed). `grants`
+        /// and `total` are what the transaction read; they describe a delete that is not
+        /// confirmed. A caller MUST read the group back (a checked read) before it records
+        /// anything: absent means the delete took effect, present means nothing was deleted.
+        bool commit_unconfirmed{false};
     };
     /// `delete_group` that also reports the role grants the cascade removes, read in the SAME
-    /// transaction as the delete so the list and the delete see the same rows. In one
-    /// transaction: lock the group and every group below it (`FOR UPDATE`, in id order, which
-    /// conflicts with the `FOR KEY SHARE` an `assign_role` insert takes on its group, so no grant
-    /// can be added to the subtree between the read and the delete), count the grants, read the
-    /// first `limit` of them, delete the group (the foreign keys cascade), commit. A read or the
-    /// delete that fails rolls the whole transaction back: NOTHING is deleted and the error is a
-    /// store fault (`delete failed: ...`), never "deleted, but the grants are unknown". The
-    /// refusals are those of `delete_group` ("cannot delete root group", "group not found").
-    /// A lost COMMIT acknowledgement reports a fault although the group may be gone, as for every
-    /// transaction in this pool (a caller must not read the fault as proof of no change).
-    /// Extend this, never read the grants in a separate statement before a `delete_group`.
+    /// transaction as the delete, so the list is the grants of the groups this transaction
+    /// locked and deleted. In one transaction:
+    ///  1. Lock the group and every group below it (`SELECT ... FOR UPDATE`, in id order). A
+    ///     concurrent `assign_role` insert on a locked group, and a group created or re-parented
+    ///     under one, takes `FOR KEY SHARE` on that row through its foreign key, which conflicts
+    ///     with the lock: it waits, then fails its key check once this delete has committed.
+    ///  2. The lock statement runs again (a fresh snapshot, because under READ COMMITTED a
+    ///     statement that waited for a lock does not see a group committed after the statement
+    ///     began) until two consecutive passes lock the same set, at most `kMaxSubtreeLockPasses`
+    ///     passes; a set that has not settled by then aborts the delete with the fault below.
+    ///     What this settles is the set of groups below the group AT THE LAST PASS: a group that
+    ///     committed under the subtree before the last pass's snapshot is locked; one that
+    ///     commits later has to wait for a locked parent.
+    ///  3. Read the first `limit` grants of the locked set with their total (one statement),
+    ///     delete the group (the foreign keys cascade), commit.
+    /// A read or the delete that fails, or a lock set that does not settle, rolls the whole
+    /// transaction back: NOTHING is deleted and the error is a store fault (`delete failed:
+    /// ...`), never "deleted, but the grants are unknown". An exception thrown inside the
+    /// transaction rolls it back (RAII) and is reported the same way. The refusals are those of
+    /// `delete_group` ("cannot delete root group", "group not found"). A lost COMMIT
+    /// acknowledgement is NOT reported as that fault: it is `commit_unconfirmed` on the value.
+    /// A concurrent re-parent of a group in the subtree can deadlock with this transaction; the
+    /// database aborts one of the two, and this call then answers the fixed fault. `limit` 0 is read as 1. Extend this, never read the grants
+    /// in a separate statement before a `delete_group`.
+    static constexpr int kMaxSubtreeLockPasses = 4;
     std::expected<DeletedGroupGrants, std::string>
     delete_group_recording_grants(const std::string& id, std::size_t limit);
+
+    /// TEST-ONLY fault injection into `delete_group_recording_grants`, off by default
+    /// (`kNone`), so a test can reach the `commit_unconfirmed` outcomes, which the pool gives no
+    /// other way to produce on demand. `kRollBackAfterDelete`: do everything, then roll back and
+    /// report `commit_unconfirmed` (the group is still there). `kReportUnconfirmedAfterCommit`:
+    /// really commit, then report `commit_unconfirmed` (the group is gone: a lost
+    /// acknowledgement). `on_fault`, when set, runs once at the point of the report, so a test
+    /// can break the next read. Set before the call, from the test's own thread; not
+    /// synchronised. No production code calls this.
+    enum class CommitFaultForTest { kNone, kRollBackAfterDelete, kReportUnconfirmedAfterCommit };
+    void set_commit_fault_for_test(CommitFaultForTest fault, std::function<void()> on_fault = {}) {
+        commit_fault_ = fault;
+        commit_fault_hook_ = std::move(on_fault);
+    }
 
     // ── Membership ───────────────────────────────────────────────────────
     std::expected<void, std::string> add_member(const std::string& group_id,
@@ -365,6 +400,9 @@ private:
     // Reports whether RBAC enforcement is globally enabled (see
     // set_rbac_enabled_probe). Set once at startup before any request.
     std::function<bool()> rbac_enabled_probe_;
+    // Test-only commit fault for delete_group_recording_grants; kNone in production.
+    CommitFaultForTest commit_fault_{CommitFaultForTest::kNone};
+    std::function<void()> commit_fault_hook_;
 
     std::string generate_id() const;
     // Full enrolled set: every agent that is a member of any management group.

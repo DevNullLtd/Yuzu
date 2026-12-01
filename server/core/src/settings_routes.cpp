@@ -7403,15 +7403,35 @@ void SettingsRoutes::register_routes(
             }
 
             // The delete reads the role grants the cascade removes (this group's and every
-            // descendant's) INSIDE its own transaction, so the list and the delete see the same
-            // rows; a read that fails rolls the delete back (nothing is deleted, a fault below).
-            // See mgmt_group_cascade_rows.hpp.
-            auto result =
+            // descendant's) INSIDE its own transaction, after locking them; a read that fails
+            // rolls the delete back (nothing is deleted, a fault below). The store logs its own
+            // faults, once. See mgmt_group_cascade_rows.hpp.
+            auto deleted =
                 mgmt_group_store_->delete_group_recording_grants(id, kMgmtGroupDeleteGrantRowCap);
-            if (!result) {
+            if (deleted && deleted->commit_unconfirmed) {
+                // The COMMIT was not acknowledged: the group may be gone. Read it back, checked.
+                switch (confirm_group_gone(*mgmt_group_store_, id)) {
+                case DeleteConfirm::kGone:
+                    break; // the delete took effect: record it below
+                case DeleteConfirm::kPresent:
+                    (void)detail::emit_behavioral_audit(
+                        bound_audit, req, res, "management_group.delete", "failure",
+                        "ManagementGroup", id,
+                        mgmt_group_failure_detail(kMgmtGroupTokenStoreError, key));
+                    store_fault();
+                    return;
+                case DeleteConfirm::kUnknown:
+                    (void)detail::emit_behavioral_audit(
+                        bound_audit, req, res, "management_group.delete", "failure",
+                        "ManagementGroup", id,
+                        mgmt_group_failure_detail(kMgmtGroupTokenOutcomeUnknown, key));
+                    store_fault();
+                    return;
+                }
+            } else if (!deleted) {
                 // The attempted row is stored, so it gets an outcome with a FIXED token, never
                 // the store text (which can carry database error output).
-                if (result.error() == "group not found") { // removed since the read above
+                if (deleted.error() == "group not found") { // removed since the read above
                     (void)detail::emit_behavioral_audit(
                         bound_audit, req, res, "management_group.delete", "failure",
                         "ManagementGroup", id, mgmt_group_failure_detail("group_not_found", key));
@@ -7420,8 +7440,6 @@ void SettingsRoutes::register_routes(
                 }
                 // Anything else did not delete and is a fault, never a 404 (the root answer
                 // cannot reach here: it was refused above).
-                spdlog::error("management_group.delete store fault: {}",
-                              ::yuzu::log_key_token(result.error()));
                 (void)detail::emit_behavioral_audit(
                     bound_audit, req, res, "management_group.delete", "failure", "ManagementGroup",
                     id, mgmt_group_failure_detail(kMgmtGroupTokenStoreError, key));
@@ -7430,20 +7448,22 @@ void SettingsRoutes::register_routes(
             }
             // The group is gone: a lost outcome row keeps the success response, marks it
             // `Sec-Audit-Failed` and says so in a toast (the `attempted` row stands as "started,
-            // outcome unknown"). Nothing is rolled back.
+            // outcome unknown"). Nothing is rolled back. The success row also carries the
+            // number of grants removed.
             bool audit_lost = !detail::emit_behavioral_audit(
                 bound_audit, req, res, "management_group.delete", "success", "ManagementGroup", id,
-                key);
+                mgmt_group_delete_success_key(key, deleted->total));
             // Then one `management_group.role_cascade_removed` row per grant the cascade removed
             // (the list of who lost access; the delete's own rows carry counts only), as the REST
-            // twin writes them.
+            // twin writes them; what is left unrecorded goes to the server log.
             if (!emit_cascaded_grant_rows(
-                    *result, id,
-                    [&](const std::string& action, const std::string& result,
+                    *deleted, id,
+                    [&](const std::string& action, const std::string& outcome,
                         const std::string& target_type, const std::string& target_id,
                         const std::string& row_detail) {
-                        return detail::emit_behavioral_audit(bound_audit, req, res, action, result,
-                                                             target_type, target_id, row_detail);
+                        return detail::emit_behavioral_audit(bound_audit, req, res, action,
+                                                             outcome, target_type, target_id,
+                                                             row_detail);
                     }))
                 audit_lost = true;
             if (audit_lost)

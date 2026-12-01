@@ -75,6 +75,7 @@
 #include "mgmt_group_agent_known.hpp" // lookup_agent_known: the add-member `agent_known` audit flag, REST and MCP
 #include "mgmt_group_error.hpp"            // mgmt_group_error_is_store_fault: one classifier for REST and MCP
 #include "mgmt_group_limits.hpp"           // name / group id bounds and the clean-text rule (REST, MCP, Settings)
+#include "mgmt_group_update_detail.hpp" // the detail of the management_group.update rows (REST and MCP)
 #include "rbac_text.hpp"                  // rbac_text_is_clean — identifier check shared with the owner
 #include "service_scope_policy.hpp"       // authz::kServiceScopeGlobalSafe (#2298 PR 3 §3c boot cross-check)
 // ADR-0031 operator surface (PR1.6c, p14) — mint/list/revoke_upload_grant.
@@ -16296,9 +16297,11 @@ McpServer::HandlerFn McpServer::build_handler(
                 // extends to. The key every row carries is the group name the update leaves
                 // (`(not recordable)` when the audit trail cannot carry it); the store's own
                 // fault text (libpq output) is never returned or audited.
-                const std::string update_key = mgmt_group_name_ok(updated.name)
-                                                   ? updated.name
-                                                   : std::string("(not recordable)");
+                // The `attempted` row and the revoked rows carry the name key; the outcome rows
+                // written after the store call carry the change key (what changed, old to new),
+                // the same builders as the REST twin (mgmt_group_update_detail.hpp).
+                const std::string update_key = mgmt_group_update_name_key(updated.name);
+                const std::string change_key = mgmt_group_update_change_key(*existing, updated);
                 if (!mcp_audit_attempted_or_refuse("management_group.update", group_id,
                                                    update_key,
                                                    "audit unavailable; group not updated"))
@@ -16334,7 +16337,7 @@ McpServer::HandlerFn McpServer::build_handler(
                     const bool fault = !gone && token == kMgmtGroupTokenStoreError;
                     const bool audit_ok =
                         mg_audit_bound("management_group.update", "failure", group_id,
-                                       mgmt_group_failure_detail(token, update_key));
+                                       mgmt_group_failure_detail(token, change_key));
                     mcp_audit("failure", fault ? std::string(kMgmtGroupTokenStoreError)
                                                : result.error());
                     if (fault) {
@@ -16357,7 +16360,7 @@ McpServer::HandlerFn McpServer::build_handler(
                     return;
                 }
                 const bool audit_ok = mg_audit_bound("management_group.update", "success",
-                                                     group_id, update_key);
+                                                     group_id, change_key);
                 mcp_audit("success", group_id);
                 // Shared builder (management_group_model.hpp) - the REST twin
                 // PUT /api/v1/management-groups/{id} calls the SAME function

@@ -21,12 +21,21 @@
 ///
 /// The name is last because it can hold spaces (a reader takes the key's counts from the front),
 /// and is `(not recordable)` when it is over the length bound, holds a control byte or is not
-/// valid UTF-8 (`mgmt_group_name_ok`), so no unclean text reaches the audit trail.
+/// valid UTF-8 (`mgmt_group_name_ok`), so no unclean text reaches the audit trail. A name that
+/// passes that test is also passed through `log_key_token`, which folds the Unicode line breaks
+/// `mgmt_group_name_ok` lets through (NEL and the other C1 controls, U+2028, U+2029) to `_`.
+///
+/// The `success` row of a delete carries the same key with `roles_removed=<n>` inserted before
+/// the name (`mgmt_group_delete_success_key`): the number of role grants the cascade removed
+/// (this group's and every descendant's), so "no per-grant rows" can be told from "the rows were
+/// lost". The `attempted` and failure rows do not carry it (the grants are not known until the
+/// delete's own transaction has read them).
 
 #include "management_group_store.hpp"
 #include "mgmt_group_limits.hpp"
 
 #include <string>
+#include <yuzu/log_token.hpp> // log_key_token
 
 namespace yuzu::server {
 
@@ -40,7 +49,20 @@ namespace yuzu::server {
     const auto members = store.get_members_checked(group.id);
     const auto descendants = store.get_descendant_ids(group.id);
     return "members=" + count_text(members) + " descendants=" + count_text(descendants) +
-           " name=" + (mgmt_group_name_ok(group.name) ? group.name : "(not recordable)");
+           " name=" +
+           (mgmt_group_name_ok(group.name) ? ::yuzu::log_key_token(group.name)
+                                           : std::string("(not recordable)"));
+}
+
+/// The key of a delete's `success` row: `key` (from `mgmt_group_delete_audit_key`) with
+/// ` roles_removed=<n>` inserted before the ` name=` field.
+[[nodiscard]] inline std::string mgmt_group_delete_success_key(const std::string& key,
+                                                               std::size_t roles_removed) {
+    const auto at = key.find(" name=");
+    const std::string field = " roles_removed=" + std::to_string(roles_removed);
+    if (at == std::string::npos)
+        return key + field;
+    return key.substr(0, at) + field + key.substr(at);
 }
 
 } // namespace yuzu::server

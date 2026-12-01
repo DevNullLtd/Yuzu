@@ -69,6 +69,9 @@ inline constexpr std::string_view kMgmtGroupNameConflict = "a group with that na
 inline constexpr std::string_view kMgmtGroupTokenNameConflict = "name_conflict";
 inline constexpr std::string_view kMgmtGroupTokenStoreError = "store_error";
 inline constexpr std::string_view kMgmtGroupTokenValidationRefused = "validation_refused";
+/// The delete's COMMIT was not acknowledged and the group could not be read back afterwards, so
+/// whether the delete took effect is unknown (a delete failure row only; the caller answers 503).
+inline constexpr std::string_view kMgmtGroupTokenOutcomeUnknown = "outcome_unknown";
 
 /// The FIXED audit token for a failed group create: `name_conflict` (a duplicate name),
 /// `store_error` (a store fault) or `validation_refused` (any other store answer, e.g. a parent
@@ -84,20 +87,21 @@ inline constexpr std::string_view kMgmtGroupTokenValidationRefused = "validation
 }
 
 /// The `detail` of a FAILURE row of a management-group write (create, update, add member, remove
-/// member, assign role, unassign role, delete), on every surface: `<token> <key>`. The token is one of the
-/// fixed tokens (it holds no space) and the key is the bounded clean-text value the `attempted`
-/// row already carries in its `detail`: the group NAME for create, the AGENT ID for add and
-/// remove, the `principal_id:role_name` pair for assign and unassign role, for update the group
-/// NAME as the update would leave it, and for delete the `members=<n> descendants=<n> name=<group
-/// name>` key (`mgmt_group_delete_audit_key`, mgmt_group_delete_key.hpp; the counts are read just
-/// before the delete). A failure row can then
-/// be paired with its `attempted` row (a create's `target_id` is empty on both). A reader takes the
-/// first space-delimited word as the token. The key is checked before any row is written
-/// (`mgmt_group_name_ok`, `mgmt_group_agent_id_length_ok` and `mgmt_text_ok`: at most 256 bytes,
-/// no control byte; for a role write the two values are each at most 1024 bytes, or cut to 1024
-/// with a `~` marker on a removal, so the key is at most about 2 KB) and holds no control byte;
-/// store text is never part of it. An empty key leaves the bare token. Extend this, never
-/// concatenate the two at a call site.
+/// member, assign role, unassign role, delete), on every surface: `<token> <key>`. The token is
+/// one of the fixed tokens (it holds no space) and the key is the bounded clean-text value the
+/// `attempted` row already carries in its `detail`: the group NAME for create, the AGENT ID for
+/// add and remove, the `principal_id:role_name` pair for assign and unassign role, for update the
+/// group NAME as the update leaves it (the rows written after the store call carry the update
+/// key of mgmt_group_update_detail.hpp instead), and for delete the `members=<n> descendants=<n>
+/// name=<group name>` key (`mgmt_group_delete_audit_key`, mgmt_group_delete_key.hpp; the counts
+/// are read just before the delete). A failure row can then be paired with its `attempted` row
+/// (a create's `target_id` is empty on both). A reader takes the first space-delimited word as
+/// the token. The key is checked before any row is written (`mgmt_group_name_ok`,
+/// `mgmt_group_agent_id_length_ok` and `mgmt_text_ok`: at most 256 bytes, no control byte; for a
+/// role write the two values are each at most 1024 bytes, or cut to 1024 with a `~` marker on a
+/// removal, so the key is at most about 2 KB) and holds no control byte; store text is never
+/// part of it. An empty key leaves the bare token. Extend this, never concatenate the two at a
+/// call site.
 [[nodiscard]] inline std::string mgmt_group_failure_detail(std::string_view token,
                                                            std::string_view key) {
     std::string d(token);

@@ -511,6 +511,8 @@ ManagementGroupStore::delete_group_recording_grants(const std::string& id, std::
         return std::unexpected("database not open");
     if (id == kRootGroupId)
         return std::unexpected("cannot delete root group");
+    if (limit == 0)
+        limit = 1;
 
     // The deleted group and every group below it: the cascade removes the grants of all of them.
     // The `depth` bound terminates the walk on a corrupt parent cycle, as in get_descendant_ids.
@@ -523,86 +525,122 @@ ManagementGroupStore::delete_group_recording_grants(const std::string& id, std::
         "    JOIN sub s ON g.parent_id = s.id"
         "   WHERE s.depth < " +
         std::to_string(kMaxHierarchyDepth) + ") ";
+    const std::string lock_sql = subtree +
+                                 "SELECT id FROM management_group_store.management_groups "
+                                 "WHERE id IN (SELECT id FROM sub) ORDER BY id FOR UPDATE";
+    const std::string read_sql =
+        subtree + "SELECT group_id, principal_type, principal_id, role_name, count(*) OVER () "
+                  "FROM management_group_store.management_group_roles "
+                  "WHERE group_id IN (SELECT id FROM sub) "
+                  "ORDER BY group_id, principal_type, principal_id, role_name LIMIT $2::bigint";
 
     DeletedGroupGrants out;
+    bool entered = false;     // the transaction began and the callback ran
+    bool callback_ok = false; // the callback got through the delete and asked to commit
     bool not_found = false;
-    std::string failure; // the fixed reason of the first failing step (logged, never returned)
-    const bool committed = pool_.with_txn_for(kWriteTimeout, [&](PGconn* c) -> bool {
-        // Lock the subtree's group rows. A concurrent assign_role takes FOR KEY SHARE on its
-        // group row through the foreign key, which FOR UPDATE conflicts with: it waits, and then
-        // fails the key check once the delete has committed, so the grants counted and read
-        // below are exactly the grants the cascade removes.
-        pg::PgResult lock = pg::exec_params(
-            c,
-            (subtree + "SELECT id FROM management_group_store.management_groups "
-                       "WHERE id IN (SELECT id FROM sub) ORDER BY id FOR UPDATE")
-                .c_str(),
-            std::vector<std::string>{id});
-        if (lock.status() != PGRES_TUPLES_OK) {
-            failure = std::string("lock: ") + PQerrorMessage(c);
-            return false;
-        }
-        if (PQntuples(lock.get()) == 0) {
-            not_found = true;
-            return false; // rolls back; nothing was written
-        }
-        pg::PgResult count = pg::exec_params(
-            c,
-            (subtree + "SELECT count(*) FROM management_group_store.management_group_roles "
-                       "WHERE group_id IN (SELECT id FROM sub)")
-                .c_str(),
-            std::vector<std::string>{id});
-        if (count.status() != PGRES_TUPLES_OK || PQntuples(count.get()) != 1) {
-            failure = std::string("count: ") + PQerrorMessage(c);
-            return false;
-        }
-        try {
-            out.total = static_cast<std::size_t>(std::stoull(text_col(count.get(), 0, 0)));
-        } catch (...) {
-            failure = "count: unreadable";
-            return false;
-        }
-        pg::PgResult read = pg::exec_params(
-            c,
-            (subtree + "SELECT group_id, principal_type, principal_id, role_name "
-                       "FROM management_group_store.management_group_roles "
-                       "WHERE group_id IN (SELECT id FROM sub) "
-                       "ORDER BY group_id, principal_type, principal_id, role_name LIMIT $2::bigint")
-                .c_str(),
-            std::vector<std::string>{id, std::to_string(limit)});
-        if (read.status() != PGRES_TUPLES_OK) {
-            failure = std::string("read: ") + PQerrorMessage(c);
-            return false;
-        }
-        out.grants.clear();
-        for (int i = 0; i < PQntuples(read.get()); ++i) {
-            GroupRoleAssignment a;
-            a.group_id = text_col(read.get(), i, 0);
-            a.principal_type = text_col(read.get(), i, 1);
-            a.principal_id = text_col(read.get(), i, 2);
-            a.role_name = text_col(read.get(), i, 3);
-            out.grants.push_back(std::move(a));
-        }
-        pg::PgResult del = pg::exec_params(
-            c, "DELETE FROM management_group_store.management_groups WHERE id = $1",
-            std::vector<std::string>{id});
-        if (del.status() != PGRES_COMMAND_OK) {
-            failure = std::string("delete: ") + PQerrorMessage(c);
-            return false;
-        }
-        if (std::string_view(PQcmdTuples(del.get())) == "0") {
-            not_found = true;
-            return false;
-        }
-        return true;
-    });
+    std::string failure; // the first failing step (logged here, never returned)
+    bool committed = false;
+    try {
+        committed = pool_.with_txn_for(kWriteTimeout, [&](PGconn* c) -> bool {
+            entered = true;
+            // Lock the subtree until two consecutive passes lock the same set. Each pass is its
+            // own statement and so has its own snapshot: a group that committed under the
+            // subtree while the previous pass waited for a lock is first seen (and locked) by
+            // the next. A locked group row makes every later grant insert, child insert and
+            // re-parent under it wait (their foreign key takes FOR KEY SHARE on it).
+            std::vector<std::string> locked;
+            std::vector<std::string> previous;
+            bool settled = false;
+            for (int pass = 0; pass < kMaxSubtreeLockPasses && !settled; ++pass) {
+                pg::PgResult lock = pg::exec_params(c, lock_sql.c_str(), std::vector<std::string>{id});
+                if (lock.status() != PGRES_TUPLES_OK) {
+                    failure = std::string("lock: ") + PQerrorMessage(c);
+                    return false;
+                }
+                if (PQntuples(lock.get()) == 0) {
+                    not_found = true;
+                    return false; // rolls back; nothing was written
+                }
+                locked.clear();
+                for (int i = 0; i < PQntuples(lock.get()); ++i)
+                    locked.push_back(text_col(lock.get(), i, 0));
+                settled = (locked == previous);
+                previous = locked;
+            }
+            if (!settled) {
+                failure = "lock: the set of groups below the group did not settle";
+                return false;
+            }
+            pg::PgResult read = pg::exec_params(
+                c, read_sql.c_str(), std::vector<std::string>{id, std::to_string(limit)});
+            if (read.status() != PGRES_TUPLES_OK) {
+                failure = std::string("read: ") + PQerrorMessage(c);
+                return false;
+            }
+            out.grants.clear();
+            out.total = 0;
+            for (int i = 0; i < PQntuples(read.get()); ++i) {
+                GroupRoleAssignment a;
+                a.group_id = text_col(read.get(), i, 0);
+                a.principal_type = text_col(read.get(), i, 1);
+                a.principal_id = text_col(read.get(), i, 2);
+                a.role_name = text_col(read.get(), i, 3);
+                out.grants.push_back(std::move(a));
+                if (i == 0) {
+                    try {
+                        out.total = static_cast<std::size_t>(std::stoull(text_col(read.get(), 0, 4)));
+                    } catch (...) {
+                        failure = "read: the grant count is unreadable";
+                        return false;
+                    }
+                }
+            }
+            pg::PgResult del = pg::exec_params(
+                c, "DELETE FROM management_group_store.management_groups WHERE id = $1",
+                std::vector<std::string>{id});
+            if (del.status() != PGRES_COMMAND_OK) {
+                failure = std::string("delete: ") + PQerrorMessage(c);
+                return false;
+            }
+            if (std::string_view(PQcmdTuples(del.get())) == "0") {
+                not_found = true;
+                return false;
+            }
+            callback_ok = true;
+            // Test-only: end the transaction without committing, as a commit that failed.
+            return commit_fault_ != CommitFaultForTest::kRollBackAfterDelete;
+        });
+    } catch (...) {
+        // The transaction object rolled back while unwinding (RAII), so nothing was committed.
+        committed = false;
+        callback_ok = false;
+        failure = "an exception was thrown inside the delete transaction";
+    }
+    if (committed && commit_fault_ == CommitFaultForTest::kReportUnconfirmedAfterCommit)
+        committed = false; // test-only: the group IS gone; report the acknowledgement as lost
     if (committed)
-        return out;
+        return std::move(out);
     if (not_found)
         return std::unexpected("group not found");
-    if (!failure.empty())
-        spdlog::warn("ManagementGroupStore::delete_group_recording_grants: {}",
-                     ::yuzu::log_key_token(failure));
+    if (callback_ok) {
+        // Reached COMMIT and it was not acknowledged: the group may or may not be deleted. The
+        // ONE log line of this fault (the callers log nothing more about it).
+        spdlog::error("ManagementGroupStore::delete_group_recording_grants: COMMIT not "
+                      "acknowledged; group {} may be deleted",
+                      ::yuzu::log_id_token(id));
+        out.commit_unconfirmed = true;
+        if (commit_fault_hook_)
+            commit_fault_hook_();
+        return std::move(out);
+    }
+    if (!entered)
+        spdlog::warn("ManagementGroupStore::delete_group_recording_grants: the transaction did "
+                     "not start (no connection or BEGIN failed); group {} not deleted",
+                     ::yuzu::log_id_token(id));
+    else
+        spdlog::error("ManagementGroupStore::delete_group_recording_grants: group {} not "
+                      "deleted, rolled back: {}",
+                      ::yuzu::log_id_token(id), ::yuzu::log_key_token(failure));
     return std::unexpected("delete failed: the delete transaction did not complete");
 }
 
