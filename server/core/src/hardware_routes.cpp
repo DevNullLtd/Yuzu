@@ -1067,8 +1067,8 @@ void HardwareRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             opts.remediation = remediation;
             res.set_content(detail::a4_error(res, message, opts), "application/json");
         };
-        if (!deps_.auth_fn || !deps_.admin_fn || !deps_.removals_epoch_bump_fn ||
-            !deps_.removals_epoch_fn) {
+        if (!deps_.auth_fn || !deps_.admin_fn || !deps_.step_up_fn ||
+            !deps_.removals_epoch_bump_fn || !deps_.removals_epoch_fn) {
             // An unwired dependency lasts until a restart: no retry hint.
             unavailable("service unavailable", -1);
             return;
@@ -1114,8 +1114,7 @@ void HardwareRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
         }
         // 4: MFA step-up (the pre-routing chokepoint evaluates the same table row first). The label
         // is the kStepUpPolicy row's, byte for byte (test_step_up_route_inventory.cpp).
-        if (deps_.step_up_fn &&
-            !deps_.step_up_fn(req, res, *session, "POST /api/v1/inventory/removals/epoch-bump"))
+        if (!deps_.step_up_fn(req, res, *session, "POST /api/v1/inventory/removals/epoch-bump"))
             return;
         // 5: a cookie session must name this site (the central pre-routing gate decides first; this
         // copy is defence in depth). After the administrator gate and step-up, before the body.
@@ -1149,6 +1148,9 @@ void HardwareRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
         // row: nothing was attempted, and a row naming no previous epoch would be a guess.
         const auto previous = deps_.removals_epoch_fn();
         if (!previous) {
+            spdlog::warn("{}: the current removals epoch could not be read; nothing was attempted "
+                         "(user={}, correlation_id={})",
+                         action, session->username, res.get_header_value("X-Correlation-Id"));
             unavailable("the current removals epoch could not be read; the epoch was not changed", 5000,
                         "retry once the database is available");
             return;
@@ -1163,11 +1165,8 @@ void HardwareRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             (void)detail::emit_behavioral_audit(deps_.audit_fn, req, res, action, "failure",
                                                 target_type, target_id,
                                                 eb::failure_detail(*previous, bumped.error()));
-            // kFailed (a refused or unreadable bump) and kNotOpen (a closed store lasts until a
-            // restart) are not retryable: no hint. A pool timeout or a rolled-back txn is.
-            const bool retryable = bumped.error() == EpochBumpError::kPoolTimeout ||
-                                   bumped.error() == EpochBumpError::kRolledBack;
-            unavailable(eb::failure_message(bumped.error()), retryable ? 5000 : -1,
+            // The delay (or none) is the shared classifier's, the one the MCP twin uses.
+            unavailable(eb::failure_message(bumped.error()), eb::retry_after_ms(bumped.error()),
                         eb::failure_remediation(bumped.error()));
             return;
         }
@@ -1177,8 +1176,15 @@ void HardwareRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             deps_.audit_fn, req, res, action, "success", target_type, target_id,
             eb::success_detail(*previous, bumped->epoch));
         nlohmann::json data = eb::result_json(*previous, bumped->epoch);
-        if (!persisted)
+        if (!persisted) {
+            // The epoch changed and the outcome row did not persist: the server log carries the
+            // evidence (the tokens are validated epoch tokens, never secrets).
+            spdlog::warn("{}: bump succeeded but the outcome audit row did not persist "
+                         "(user={}, correlation_id={}, previous_epoch={}, epoch={})",
+                         action, session->username, res.get_header_value("X-Correlation-Id"),
+                         *previous, bumped->epoch);
             data["audit_persisted"] = false;
+        }
         nlohmann::json out = {{"meta", {{"api_version", "v1"}}}};
         out["data"] = std::move(data);
         res.set_content(out.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace),

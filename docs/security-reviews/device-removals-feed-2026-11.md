@@ -139,10 +139,12 @@ tombstone, so there is nothing further to redact.
    any store read, so a request with bad arguments gets only the argument `400` and no `denied` row.
     The two surfaces follow one audit rule and one `limit` rule (#9100). A request refused on its own arguments before any
     store read writes NO audit row on either surface (REST `400`, MCP `-32602`: neither the `inventory.devices.removals` row
-    nor the generic `mcp.list_device_removals` row), so a caller looping on a bad argument cannot grow the audit log. A
-    refusal decided after the read keeps the row it had (the confined caller and the failed store read on both surfaces; a
-    `removed_since` older than `complete_since`, an epoch mismatch and a cursor that does not decode or was issued for another `removed_since` as the
-    generic `mcp.list_device_removals` row on MCP only, REST writes none for them). An out-of-range `limit` (zero, a negative, above `1000`, too large for 64 bits)
+    nor the generic `mcp.list_device_removals` row), so a caller looping on a bad argument cannot grow the audit log. The
+    cursor arguments are among them: `read_page` decodes the cursor before it takes a slot or reads the store, so a cursor that
+    does not decode and a cursor issued for another `removed_since` write no row either. A refusal decided against the
+    caller's authority or stored state keeps the row it had (the confined caller and the failed store read on both surfaces; a
+    `removed_since` older than `complete_since` and an epoch mismatch as the
+    generic `mcp.list_device_removals` row on MCP only, REST writes none for them). Owner ruling 2026-11-30: argument refusals decided before any store read write no audit row on either surface; the evidence for such a refusal is the `-32602` (MCP) or `400` (REST) answer; there is no refusal counter; the sibling `list_hardware_ci_records` keeps auditing its refusals. An out-of-range `limit` (zero, a negative, above `1000`, too large for 64 bits)
     is refused on both surfaces with `limit must be between 1 and 1000`; nothing is clamped.
 10. **Route name `inventory/removals`, not `hardware-ci/removals`.** The feed erases the installed software too, and a
     `hardware` name would invite a consumer to run a hardware-only erase and leave the software behind.

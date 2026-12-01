@@ -28,6 +28,7 @@
 #include <nlohmann/json.hpp>
 
 #include <cstddef>
+#include <cstdint>
 #include <expected>
 #include <functional>
 #include <string>
@@ -106,10 +107,28 @@ inline constexpr std::string_view kAckRefusal =
     return "the removals epoch was not changed: the database is unavailable";
 }
 [[nodiscard]] inline std::string failure_remediation(EpochBumpError e) {
-    return e == EpochBumpError::kFailed
-               ? "read the feed's epoch (a removals page names it) to see whether the bump took "
-                 "effect before repeating the request: each repeat produces a further new epoch"
-               : "retry once the database is available";
+    switch (e) {
+    case EpochBumpError::kFailed:
+        return "read the feed's epoch (a removals page names it) to see whether the bump took "
+               "effect before repeating the request: each repeat produces a further new epoch";
+    case EpochBumpError::kNotOpen:
+        return "the removals store is closed; the server must be restarted";
+    case EpochBumpError::kPoolTimeout:
+    case EpochBumpError::kRolledBack:
+        break;
+    }
+    return "retry once the database is available";
+}
+
+/// The retry delay a failed bump advertises, in milliseconds, or -1 for none; the ONE classifier
+/// the REST route and the MCP tool both use. A pool timeout and a rolled-back transaction changed
+/// nothing and may be repeated after the delay. `kFailed` (a COMMIT that did not confirm) may have
+/// changed the epoch, so a blind repeat would produce a further new epoch: no delay, the
+/// remediation names the read that finds out. `kNotOpen` (a closed store) lasts until a restart.
+inline constexpr std::int64_t kRetryAfterMs = 5000;
+[[nodiscard]] inline std::int64_t retry_after_ms(EpochBumpError e) noexcept {
+    return e == EpochBumpError::kPoolTimeout || e == EpochBumpError::kRolledBack ? kRetryAfterMs
+                                                                                 : -1;
 }
 
 /// Response body shared by the REST route and the MCP tool: the new epoch and the one it replaced.

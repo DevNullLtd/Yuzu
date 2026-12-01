@@ -1146,7 +1146,8 @@ TEST_CASE("retention guard: a held-lock failure does not advance an anchor that 
 // The anchor is advanced only when it was READ this pass. With no stored anchor (PROCEED policy: the
 // pass runs anyway and stamps one), a held-lock failure rolls the stamp back and the advance has no
 // reading to continue from, so no anchor appears: the next pass bootstraps as it would have.
-// Kills: an advance that inserts or stamps an anchor the pass never read.
+// Kills: a first-run stamp committed outside the transaction (it would survive the rollback), and an
+// advance turned into an upsert that creates an anchor the pass never read.
 TEST_CASE("retention guard: a held-lock failure does not write an anchor the pass never read",
           "[pg][store][retention-guard][lock-held]") {
     YUZU_REQUIRE_PG_DB(db);

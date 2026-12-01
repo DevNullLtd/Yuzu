@@ -3578,7 +3578,7 @@ TEST_CASE("route: GET /api/v1/hardware-ci changed_since returns exactly the rows
 
 // A delta read is audited exactly like a full one: one fail-closed row per page.
 TEST_CASE("route: GET /api/v1/hardware-ci changed_since page is audited like a full page and fails closed",
-          "[hardware][route][rest][ci_page][changed_since][security]") {
+          "[hardware][route][rest][ci_page][changed_since][security][delta_audit]") {
     HwHarness h;
     const std::int64_t t = delta_now() - 100;
     seed_ci_changed(h, "withheld-dev", t);

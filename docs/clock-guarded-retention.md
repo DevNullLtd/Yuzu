@@ -161,7 +161,7 @@ bound (`UPDATE meta SET value = $now WHERE key = anchor AND value is a plain num
 insert, never a decrease), and ONLY when the reading is a plausible continuation: the anchor was read, it was
 usable (`!prev_unusable`), the step from it is below `big_step_floor`, and no anomaly had been decided. A failed
 pass must not stamp unconditionally: it would accept a forward clock jump of the floor or more that no
-committed pass accepted. The advance runs outside the advisory lock, and is safe only because it is forward-only (the stored value is below the new reading), stays below `big_step_floor` and is skipped when an anomaly was classified. A failure of the advance itself is logged at warning (`could not advance the anchor after the held-lock failure`) and is otherwise unobserved, so one later pass may decline once. A hold on the anchor row itself, or a table-level lock, blocks the advance too, and the
+committed pass accepted. The advance runs outside the advisory lock, so a concurrent replica's pass may commit between the failed pass's lock release and the advance; that is harmless, because the advance only moves the anchor forward (the stored value is below the new reading), stays below `big_step_floor` and is skipped when an anomaly was classified. A failure of the advance itself is logged at warning (`could not advance the anchor after the held-lock failure`) and is otherwise unobserved, so one later pass may decline once. A hold on the anchor row itself, or a table-level lock, blocks the advance too, and the
 first pass after the release can then DECLINE once and drain (the recorded residual, `DEVREM-CLAIM-ROW-LOCK` in
 `docs/security-reviews/device-removals-feed-2026-11.md`). A hold on rows the hook or the delete write blocks after
 the anomaly classification, so a Step decline that is owed fires DURING the hold on the first affected pass.
@@ -178,6 +178,8 @@ operator-reachable row inside the pass should set the field.
 ## Per-store adoption register
 
 Siblings become compliant store-by-store as they migrate to Postgres.
+
+Every adopter of the shared `pg::run_clock_guarded_prune` (the `app_perf_fleet_store`, `preflight_run_store`, `deployment_run_store`, `offline_endpoint_store`, `software_inventory_store` and `device_inventory_store` rows below) shares the held-lock warning and the forward-only anchor advance described above; a store that hand-writes the shape does not.
 
 ### Using the guarded shape
 

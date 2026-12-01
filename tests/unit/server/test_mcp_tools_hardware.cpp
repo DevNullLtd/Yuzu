@@ -4320,10 +4320,10 @@ TEST_CASE("mcp list_device_removals: argument errors are -32602 and write no aud
         CHECK(t.domain_rows.empty());
         CHECK(t.generic_rows.empty());
     }
-    // A refused cursor is the ONE message and one remediation. An over-long (or non-text) cursor is refused
-    // on the argument alone: no audit row. One that does not decode, or was issued for another removed_since,
-    // is only known to be wrong once the page model has taken the slot and read the epoch, so it keeps the
-    // generic denied row, as an epoch mismatch does (REST writes no row for any of them).
+    // A refused cursor is the ONE message and one remediation, and an argument refusal like the rest:
+    // an over-long or non-text cursor is refused by the argument parser, one that does not decode or
+    // was issued for another removed_since by read_page before the slot and any store read. None of
+    // them writes an audit row or reads the store (REST writes none either).
     const std::string good_cursor = [&] {
         const json r = t.call("list_device_removals", {{"removed_since", kRemovalsSince}, {"limit", 1}});
         return r["result"]["structuredContent"]["next_cursor"].get<std::string>();
@@ -4331,21 +4331,17 @@ TEST_CASE("mcp list_device_removals: argument errors are -32602 and write no aud
     for (const json& args : {json{{"removed_since", kRemovalsSince}, {"cursor", "garbage"}},
                              json{{"removed_since", kRemovalsSince}, {"cursor", std::string(2049, 'a')}},
                              json{{"removed_since", kRemovalsSince + 1}, {"cursor", good_cursor}}}) {
-        const bool decided_after_the_read = !(args["cursor"].get<std::string>().size() > 2048);
         t.clear_audit();
+        t.removals_store.queries.clear();
         const json r = t.call("list_device_removals", args);
         REQUIRE(r.contains("error"));
         CHECK(r["error"]["code"] == mcp::kInvalidParams);
         CHECK(r["error"]["message"] == "invalid cursor; restart from the first page");
         CHECK(r["error"]["data"]["remediation"] == "omit cursor to restart from the first page");
+        CHECK(r["error"]["data"]["retry_after_ms"].is_null());
+        CHECK(t.removals_store.queries.empty());
         CHECK(t.domain_rows.empty());
-        if (decided_after_the_read) {
-            REQUIRE(t.generic_rows.size() == 1);
-            CHECK(t.generic_rows[0] == "mcp.list_device_removals|denied");
-            CHECK(t.generic_details[0] == "invalid arguments: cursor");
-        } else {
-            CHECK(t.generic_rows.empty());
-        }
+        CHECK(t.generic_rows.empty());
     }
     // A caller looping on a bad argument cannot grow the audit log: 50 bad calls, 0 rows.
     t.clear_audit();

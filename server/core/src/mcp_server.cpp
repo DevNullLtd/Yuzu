@@ -2243,10 +2243,14 @@ static const ToolDef kTools[] = {
      "enrolled local account whose proof is stale (see the MFA documentation). Every call is "
      "audited: an 'attempted' row is written before the change and the outcome row after it. If "
      "the outcome row cannot be stored after the bump took effect, the result carries "
-     "audit_persisted false.",
+     "audit_persisted false. Failures: a -32603 with retry_after_ms 5000 means nothing changed "
+     "(the current epoch could not be read, the database was unavailable, or the bump was rolled "
+     "back) and the call may be repeated after the delay; a -32603 with NO retry_after_ms means the "
+     "commit did not confirm and the outcome is unconfirmed, so read the epoch from a "
+     "list_device_removals page before repeating.",
      R"j({"type":"object","properties":{)j"
      R"j("acknowledge_consumers_rebaseline":{"type":"boolean","enum":[true],"description":"Must be true: confirms every removals consumer holding the current epoch, or a cursor issued under it, is refused and re-baselines with a full walk"},)j"
-     R"j("approval_id":{"type":"string","description":"Approval ticket id from a prior kApprovalRequired response; supply after administrator approval to execute"})j"
+     R"j("approval_id":{"type":"string","maxLength":128,"description":"Approval ticket id from a prior kApprovalRequired response; supply after administrator approval to execute"})j"
      R"j(},"required":["acknowledge_consumers_rebaseline"],"additionalProperties":false})j",
      R"j({"type":"object","properties":{)j"
      R"j("epoch":{"type":"string","description":"The new database epoch (e1: and 16 hex digits); consumers pass it as the epoch parameter of the next pull"},)j"
@@ -22195,17 +22199,13 @@ McpServer::HandlerFn McpServer::build_handler(
                     const bool failure_audit_ok = yuzu::server::detail::try_persist_audit(
                         audit_fn, req, bump_action, "failure", bump_target_type, bump_target_id,
                         eb::failure_detail(*previous, bumped.error()));
-                    // kFailed: unconfirmed, a blind repeat produces a further new epoch. kNotOpen: a
-                    // closed store lasts until a restart. Neither advertises a delay.
-                    const bool no_retry_hint =
-                        bumped.error() == yuzu::server::EpochBumpError::kFailed ||
-                        bumped.error() == yuzu::server::EpochBumpError::kNotOpen;
+                    // The delay (or none) is the shared classifier's, the one the REST twin uses.
                     // retry-hint-exempt: no delay is advertised for an unconfirmed outcome (the
                     // remediation names the read) or a closed store (restart).
                     res.set_content(
                         a4_error(kInternalError, eb::failure_message(bumped.error()),
                                  eb::failure_remediation(bumped.error()),
-                                 /*retry_after_ms=*/no_retry_hint ? -1 : mcp::kMcpStoreFaultRetryMs,
+                                 /*retry_after_ms=*/eb::retry_after_ms(bumped.error()),
                                  /*cid_override=*/{}, failure_audit_ok),
                         "application/json");
                     return;
@@ -22216,8 +22216,14 @@ McpServer::HandlerFn McpServer::build_handler(
                 nlohmann::json payload = eb::result_json(*previous, bumped->epoch);
                 // The bump took effect and is not idempotent, so a lost outcome row is reported in
                 // the result, never as an error that would invite a repeat.
-                if (!persisted)
+                if (!persisted) {
+                    spdlog::warn("{}: bump succeeded but the outcome audit row did not persist "
+                                 "(user={}, correlation_id={}, previous_epoch={}, epoch={})",
+                                 bump_action, session->username,
+                                 yuzu::server::detail::ensure_correlation_id(res), *previous,
+                                 bumped->epoch);
                     payload["audit_persisted"] = false;
+                }
                 mcp_audit(persisted ? "success" : "error", persisted ? "" : "audit_persist_failed");
                 res.set_content(success_response(id, tool_result(payload.dump(), kObjectOutputSchema)),
                                 "application/json");

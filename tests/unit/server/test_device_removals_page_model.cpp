@@ -845,8 +845,9 @@ TEST_CASE("removals page model: describe_read_error answers every enumerator, on
     CHECK(drp::describe_read_error(E::kCursorMalformed, drp::Surface::kRest).remediation.empty());
     CHECK(drp::describe_read_error(E::kCursorMalformed, drp::Surface::kMcp).remediation ==
           "omit cursor to restart from the first page");
-    CHECK(drp::describe_read_error(E::kCursorFilterMismatch, drp::Surface::kMcp).audit_detail ==
-          "invalid arguments: cursor");
+    // An argument refusal decided before any store read: no audit detail on either surface.
+    CHECK(drp::describe_read_error(E::kCursorFilterMismatch, drp::Surface::kMcp).audit_detail.empty());
+    CHECK(drp::describe_read_error(E::kCursorMalformed, drp::Surface::kRest).audit_detail.empty());
 }
 
 // ───────────────────────── JSON and audit text ───────────────────────────────

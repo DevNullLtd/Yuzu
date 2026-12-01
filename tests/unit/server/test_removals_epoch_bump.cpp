@@ -62,6 +62,8 @@ struct BumpHarness : RbacRoleHarness {
     RbacStore* gate_rbac{nullptr};
     std::function<std::expected<RemovalsEpochBump, EpochBumpError>()> bump_override;
     std::function<std::optional<std::string>()> epoch_override;
+    // The service-scoped refusal's counter hook (the optional Dep): every call is recorded.
+    std::vector<std::string> service_scope_denied_calls;
 
     BumpHarness() : RbacRoleHarness(GuardianStores::kNone), store(auth_db.pool()) {
         REQUIRE(store.is_open());
@@ -90,6 +92,9 @@ struct BumpHarness : RbacRoleHarness {
         };
         d.removals_epoch_fn = epoch_fn;
         d.removals_epoch_bump_fn = bump_fn;
+        d.service_scope_denied_fn = [this](const std::string& permission) {
+            service_scope_denied_calls.push_back(permission);
+        };
         d.admin_fn = [this](const auth::Session& session, bool is_write) {
             return revocation_source::decide_admin(session, auth_db.get(), gate_rbac,
                                                    RbacAdminSurface::kRest, is_write);
@@ -212,6 +217,20 @@ TEST_CASE("epoch bump result and audit text carry only epoch tokens and fixed wo
     CHECK(eb::failure_detail(prev, EpochBumpError::kRolledBack).find("unconfirmed") == std::string::npos);
     CHECK(eb::failure_remediation(EpochBumpError::kFailed).find("read the feed's epoch") !=
           std::string::npos);
+}
+
+TEST_CASE("epoch bump failures: ONE retry classifier, shared by REST and MCP",
+          "[removals][epoch-bump][parse]") {
+    // A pool timeout and a rolled-back transaction changed nothing: retry after 5 s. An unconfirmed
+    // commit and a closed store advertise no delay.
+    CHECK(eb::retry_after_ms(EpochBumpError::kPoolTimeout) == 5000);
+    CHECK(eb::retry_after_ms(EpochBumpError::kRolledBack) == 5000);
+    CHECK(eb::retry_after_ms(EpochBumpError::kFailed) == -1);
+    CHECK(eb::retry_after_ms(EpochBumpError::kNotOpen) == -1);
+    // A closed store lasts until a restart: the remediation does not promise it will come back.
+    const std::string closed = eb::failure_remediation(EpochBumpError::kNotOpen);
+    CHECK(closed.find("restart") != std::string::npos);
+    CHECK(closed.find("retry once") == std::string::npos);
 }
 
 // -- the store method ---------------------------------------------------------------------
@@ -353,6 +372,11 @@ TEST_CASE("epoch bump REST: a caller who is not a durable administrator is refus
         h.rbac->set_rbac_enabled(true);
         REQUIRE(h.auth_db->upsert_user("groupmember", "hash", "salt", auth::Role::user).has_value());
         REQUIRE(h.rbac->assign_role({"group", "admins-group", "Administrator"}).has_value());
+        // The user really is a member of the group, so the refusal is the predicate's, not the
+        // absence of a membership.
+        REQUIRE(h.rbac->create_group({.name = "admins-group", .description = "d", .source = "local"})
+                    .has_value());
+        REQUIRE(h.rbac->add_group_member("admins-group", "groupmember").has_value());
         h.session_user = "groupmember";
     }
     SECTION("a service-scoped token held by an administrator") {
@@ -380,6 +404,10 @@ TEST_CASE("epoch bump REST: a caller who is not a durable administrator is refus
     CHECK_FALSE(h.has_row("attempted"));
     CHECK_FALSE(h.has_row("success"));
     CHECK(h.step_up_actions.empty()); // refused before the step-up
+    // The default-denied counter hook fires exactly once for the service-scoped refusal and for no
+    // other credential class.
+    CHECK(h.service_scope_denied_calls.size() ==
+          (reason_prefix.rfind("service-scoped token blocked", 0) == 0 ? 1u : 0u));
     // Exactly one row, and its detail is the credential class's own reason, not the generic one.
     const auto rows = h.bump_rows();
     REQUIRE(rows.size() == 1);
@@ -759,14 +787,40 @@ TEST_CASE("MCP bump_device_removals_epoch: a failed read of the current epoch re
         CHECK(h.bump_calls == 0);
         CHECK(h.bump_rows().empty());
     }
-    SECTION("the bump fails") {
+    SECTION("the bump fails and its outcome is unconfirmed: no retry hint") {
         h.bump_override = []() -> std::expected<RemovalsEpochBump, EpochBumpError> {
             return std::unexpected(EpochBumpError::kFailed);
         };
         const auto res = h.mcp_call_tool_approved(kTool, ack_body());
         REQUIRE(res);
-        CHECK(json::parse(res->body).contains("error"));
+        const auto body = json::parse(res->body);
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["data"]["retry_after_ms"].is_null());
         CHECK(h.has_row("attempted"));
+        CHECK(h.has_row("failure"));
+        CHECK_FALSE(h.has_row("success"));
+    }
+    SECTION("a pool timeout changed nothing: retry after 5000 ms") {
+        h.bump_override = []() -> std::expected<RemovalsEpochBump, EpochBumpError> {
+            return std::unexpected(EpochBumpError::kPoolTimeout);
+        };
+        const auto res = h.mcp_call_tool_approved(kTool, ack_body());
+        REQUIRE(res);
+        const auto body = json::parse(res->body);
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["data"]["retry_after_ms"] == 5000);
+        CHECK(h.has_row("failure"));
+        CHECK_FALSE(h.has_row("success"));
+    }
+    SECTION("a rolled-back transaction changed nothing: retry after 5000 ms") {
+        h.bump_override = []() -> std::expected<RemovalsEpochBump, EpochBumpError> {
+            return std::unexpected(EpochBumpError::kRolledBack);
+        };
+        const auto res = h.mcp_call_tool_approved(kTool, ack_body());
+        REQUIRE(res);
+        const auto body = json::parse(res->body);
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["data"]["retry_after_ms"] == 5000);
         CHECK(h.has_row("failure"));
         CHECK_FALSE(h.has_row("success"));
     }
@@ -799,6 +853,11 @@ TEST_CASE("MCP bump_device_removals_epoch: advertised in tools/list as a destruc
     CHECK(out.at("required") == json::array({"epoch", "previous_epoch"}));
     const std::string description = tool->at("description").get<std::string>();
     CHECK(description.find("NOT idempotent") != std::string::npos);
+    // The description says which failures are retryable and which are an unconfirmed commit.
+    CHECK(description.find("retry_after_ms 5000 means nothing changed") != std::string::npos);
+    CHECK(description.find("NO retry_after_ms means the commit did not confirm") != std::string::npos);
+    // The ticket id is a bounded string, like the other supervised tools'.
+    CHECK(schema.at("properties").at("approval_id").at("maxLength") == 128);
 }
 
 TEST_CASE("MCP bump_device_removals_epoch: a missing or false acknowledgement is refused by the input "
@@ -816,4 +875,35 @@ TEST_CASE("MCP bump_device_removals_epoch: a missing or false acknowledgement is
     }
     CHECK(h.appr->pending_count() == 0);
     CHECK(h.bump_calls == 0);
+}
+
+TEST_CASE("epoch bump REST: an unwired step-up closure refuses the route, it never skips the step-up",
+          "[removals][epoch-bump][rest]") {
+    yuzu::server::test::TestRouteSink sink;
+    sink.default_headers = {{"Host", "yuzu.test"}, {"Origin", "https://yuzu.test"}};
+    int bump_calls = 0;
+    HardwareRoutes routes;
+    HardwareRoutes::Deps d;
+    d.auth_fn = [](const httplib::Request&, httplib::Response&) -> std::optional<auth::Session> {
+        auth::Session s;
+        s.username = "admin1";
+        return s;
+    };
+    d.audit_fn = [](const httplib::Request&, const std::string&, const std::string&,
+                    const std::string&, const std::string&, const std::string&) { return true; };
+    d.removals_epoch_fn = []() -> std::optional<std::string> { return "e1:0123456789abcdef"; };
+    d.removals_epoch_bump_fn = [&bump_calls]() -> std::expected<RemovalsEpochBump, EpochBumpError> {
+        ++bump_calls;
+        return std::unexpected(EpochBumpError::kFailed);
+    };
+    d.admin_fn = [](const auth::Session&, bool) {
+        return revocation_source::AdminDecision{revocation_source::AdminDecision::Outcome::kAdmin, {}, {}};
+    };
+    // step_up_fn deliberately left empty.
+    routes.register_routes(sink, std::move(d));
+
+    const auto res = sink.Post(kRoute, ack_body().dump());
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    CHECK(bump_calls == 0);
 }

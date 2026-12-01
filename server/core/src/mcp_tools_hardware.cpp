@@ -330,9 +330,11 @@ void handle_list_device_removals(const ToolCallContext& ctx) {
 
     // Input is judged before the store is read. A request refused on its own arguments writes NO
     // audit row, exactly as the REST twin (parse_params, 400): a caller looping on a bad argument
-    // cannot grow the audit log. A refusal decided after the read (confined caller, complete_since,
-    // epoch mismatch, store failure) keeps its row. The sibling list_hardware_ci_records still audits
-    // its argument refusals.
+    // cannot grow the audit log. A cursor that does not decode or was issued for another
+    // removed_since is refused the same way, by read_page before the slot and any store read. A
+    // refusal decided against the caller's authority or stored state (confined caller,
+    // complete_since, epoch mismatch, store failure) keeps its row. The sibling
+    // list_hardware_ci_records still audits its argument refusals.
     const auto rq = drp::request_from_args(ctx.args);
     if (!rq) {
         const bool cursor_refused = rq.error().fault == drp::ArgFault::kCursorRefused;
@@ -375,6 +377,16 @@ void handle_list_device_removals(const ToolCallContext& ctx) {
                                      f.retry_after_ms, {}, generic_ok));
             return;
         }
+        if (read.error().kind == drp::ReadError::kCursorMalformed ||
+            read.error().kind == drp::ReadError::kCursorFilterMismatch) {
+            // An argument refusal decided before the slot and before any store read (read_page
+            // decodes the cursor first): NO audit row, exactly as the REST twin and as the
+            // argument refusals above.
+            // retry-hint-exempt: caller-input rejection
+            answer(ctx, ctx.a4_error(kInvalidParams, std::string(f.message),
+                                     std::string(f.remediation), -1, {}, /*audit_ok=*/true));
+            return;
+        }
         if (f.unavailable) {
             // A failed store read is never an empty page.
             answer_store_unreadable(ctx, std::string(f.message).c_str(), "inventory.devices.removals",
@@ -383,10 +395,11 @@ void handle_list_device_removals(const ToolCallContext& ctx) {
                                     f.remediation.empty() ? "retry the request" : f.remediation);
             return;
         }
-        // A refusal: a confined caller (refused before any store read), a too-old removed_since
-        // (judged after the rows were read, which are then discarded), an epoch mismatch (judged
-        // before any row was read), or a refused cursor. Only a confined caller also writes the domain
-        // `denied` row; the others write only the generic row. No row carries a count or a device.
+        // A refusal decided against stored state or the caller's authority: a confined caller
+        // (refused before any store read), a too-old removed_since (judged after the rows were read,
+        // which are then discarded) or an epoch mismatch (judged after the epoch read, before any
+        // row). Only a confined caller also writes the domain `denied` row; the others write only the
+        // generic row. No row carries a count or a device.
         const bool domain_ok =
             !f.domain_audit_row ||
             yuzu::server::detail::try_persist_audit(

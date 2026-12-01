@@ -290,13 +290,13 @@ ReadFailure describe_read_error(const ReadFault& fault, Surface surface) {
         return f;
     case ReadError::kCursorMalformed:
     case ReadError::kCursorFilterMismatch:
-        // The same refusal as an over-long or non-text cursor. Only MCP audits it, as its generic
-        // row; REST writes no row and sends no hint.
+        // The same refusal as an over-long or non-text cursor, decided on the argument alone before
+        // the slot and before any store read (read_page decodes the cursor first). An argument
+        // refusal writes NO audit row on either surface (the -32602 or 400 answer is its evidence);
+        // MCP also carries the remediation, REST sends no hint.
         f.audit_outcome = "denied";
-        if (surface == Surface::kMcp) {
+        if (surface == Surface::kMcp)
             f.remediation = hardware_ci_page::kCursorRefusedRemediation;
-            f.audit_detail = std::string(hardware_ci_page::kCursorRefusedAuditDetail);
-        }
         return f;
     case ReadError::kBusy:
         // The store is fine and nothing was read or served: NO audit row on either transport (a

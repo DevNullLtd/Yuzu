@@ -118,6 +118,9 @@ struct Feed {
         deps.admin_fn = [](const auth::Session&, bool) {
             return revocation_source::AdminDecision{revocation_source::AdminDecision::Outcome::kAdmin, {}, {}};
         };
+        // The step-up closure is required (a null one refuses): an always-satisfied one here.
+        deps.step_up_fn = [](const httplib::Request&, httplib::Response&, const auth::Session&,
+                             const std::string&) { return true; };
         sink.default_headers = {{"Host", "yuzu.test"}, {"Origin", "https://yuzu.test"}};
         routes.register_routes(sink, deps);
     }

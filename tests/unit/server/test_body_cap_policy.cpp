@@ -205,7 +205,7 @@ constexpr ExpectedResolution kExpected[] = {
     {"GET",    "/api/v1/inventory/removals",              4u * 1024 * 1024,   false, "default"},
     // body_cap_policy.hpp removals_epoch_bump row: the operator epoch bump, a SPECIFIC prefix so the feed
     // read above stays on the catch-all. ANY method; a lookalike is the default.
-    {"POST",   "/api/v1/inventory/removals/epoch-bump",   1u * 1024,          false, "removals_epoch_bump"},
+    {"POST",   "/api/v1/inventory/removals/epoch-bump",   1u * 1024,          true,  "removals_epoch_bump"},
     {"POST",   "/api/v1/inventory/removals/epoch-bumpevil", 4u * 1024 * 1024, false, "default"},
     {"POST",   "/api/v1/hardware/agent-1/sync",           4u * 1024,          true,  "hardware"},
     {"POST",   "/api/v1/hardware/sync",                   4u * 1024,          true,  "hardware"},
@@ -611,7 +611,7 @@ TEST_CASE("resolve_body_cap: the largest legitimate Scoring form fits under its 
 // regression on the upload_session opt-in would have shipped with this
 // test green.
 TEST_CASE("resolve_body_cap: requires_measurable is ON for /mcp/ and upload_session and "
-         "upload_commit and hardware and dex_score_policy and dex_score_policy_form and OFF for every other named class",
+         "upload_commit and hardware and dex_score_policy and dex_score_policy_form and removals_epoch_bump and OFF for every other named class",
          "[body_cap]") {
     CHECK(resolve_body_cap("POST", "/mcp/v1/").requires_measurable);
     CHECK(resolve_body_cap("GET", "/mcp/v1/").requires_measurable);
@@ -624,6 +624,9 @@ TEST_CASE("resolve_body_cap: requires_measurable is ON for /mcp/ and upload_sess
     CHECK(resolve_body_cap("PUT", "/api/v1/dex/score-policy").requires_measurable);
     CHECK(resolve_body_cap("GET", "/api/v1/dex/score-policy").requires_measurable);
     CHECK(resolve_body_cap("POST", "/api/settings/dex-scoring/save").requires_measurable);
+    CHECK(resolve_body_cap("POST", "/api/v1/inventory/removals/epoch-bump").requires_measurable);
+    // The bodyless feed read stays on the catch-all, which does not require one.
+    CHECK_FALSE(resolve_body_cap("GET", "/api/v1/inventory/removals").requires_measurable);
 
     // Public REST (bundles), SCIM, certificate import (REST + dashboard),
     // product-pack/workflow authoring, OTA upload, and plugin-config all
