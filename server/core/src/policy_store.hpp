@@ -94,8 +94,12 @@ public:
     [[nodiscard]] bool is_open() const noexcept { return open_; }
 
     // ── Fragments ────────────────────────────────────────────────────────
+    /// WP06 F4: `instruction_pairs` is REQUIRED and has no default, so a new storing path cannot
+    /// forget to say what its author was authorised for. It is the JSON snapshot described on
+    /// `PolicyFragment::instruction_pairs`; "" stores no snapshot. This step only records it; the
+    /// coverage rule (every named instruction has an entry) arrives with the shape check.
     [[nodiscard]] std::expected<std::string, std::string>
-    create_fragment(const std::string& yaml_source);
+    create_fragment(const std::string& yaml_source, const std::string& instruction_pairs);
     [[nodiscard]] std::expected<std::vector<PolicyFragment>, PolicyReadError>
     query_fragments(const FragmentQuery& q = {}) const;
     [[nodiscard]] std::expected<std::optional<PolicyFragment>, PolicyReadError>

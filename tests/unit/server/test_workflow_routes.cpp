@@ -54,6 +54,7 @@
 #include <nlohmann/json.hpp>
 
 #include "../test_helpers.hpp"
+#include "test_policy_fragment_helper.hpp"
 
 #include <algorithm>
 #include <array>
@@ -7105,7 +7106,7 @@ TEST_CASE("M2-2: a pack's own policy fragment still used by a policy blocks the 
                 def_id = *id;
             return id;
         }
-        return policies.create_fragment(fragment_naming(def_id, "own-frag-used"));
+        return yuzu::test::create_fragment_for_test(policies, fragment_naming(def_id, "own-frag-used"));
     };
     auto installed = h.product_pack_store->install(bundle.yaml, install_fn);
     REQUIRE(installed.has_value());
@@ -7175,7 +7176,7 @@ std::string install_def_fragment_pack(ExecHarness& h, PolicyStore& policies,
             return id;
         }
         if (kind == "PolicyFragment")
-            return policies.create_fragment(fragment_naming(def_id, fragment_id));
+            return yuzu::test::create_fragment_for_test(policies, fragment_naming(def_id, fragment_id));
         auto pid = policies.create_policy(policy_using(fragment_id));
         if (pid)
             policy_id = *pid;
@@ -7441,7 +7442,7 @@ TEST_CASE("N4-2: a policy-held fragment of a pack with no definition is still to
                                "name: held-frag\n";
     auto install_fn = [&](const std::string&,
                           const std::string&) -> std::expected<std::string, std::string> {
-        return policies.create_fragment(fragment_naming("no-such-definition", "held-frag"));
+        return yuzu::test::create_fragment_for_test(policies, fragment_naming("no-such-definition", "held-frag"));
     };
     auto installed = h.product_pack_store->install(bundle, install_fn);
     REQUIRE(installed.has_value());
@@ -7471,7 +7472,7 @@ TEST_CASE("N4-2b: a failed delete of a pack's own policy aborts the uninstall an
     REQUIRE(policies.is_open());
     ExecHarness h(pool, true, nullptr, true, /*with_workflow_engine=*/true, true,
                   /*with_product_pack_store=*/true, {}, {}, false, {}, {}, {}, {}, {}, &policies);
-    REQUIRE(policies.create_fragment(fragment_naming("no-such-definition", "frag-for-pol"))
+    REQUIRE(yuzu::test::create_fragment_for_test(policies, fragment_naming("no-such-definition", "frag-for-pol"))
                 .has_value());
     std::string policy_id;
     const std::string bundle = "apiVersion: yuzu.io/v1alpha1\nkind: ProductPack\nname: policy-only\n"
@@ -8156,7 +8157,7 @@ TEST_CASE("7921: sixty own fragments: the used one names its first three policie
                 def_id = *id;
             return id;
         }
-        return policies.create_fragment(fragment_naming(def_id, "frag-" + std::to_string(fragment_n++)));
+        return yuzu::test::create_fragment_for_test(policies, fragment_naming(def_id, "frag-" + std::to_string(fragment_n++)));
     };
     auto installed = h.product_pack_store->install(yaml, install_fn);
     REQUIRE(installed.has_value());
@@ -8212,11 +8213,11 @@ TEST_CASE("7921: the batched referrer reads match any id of the list, once, and 
     auto w_o = workflows.create_workflow(workflow_naming("def-other", "w-other"));
     REQUIRE((w_ab && w_c && w_o));
     // a fragment naming "a" and "b" (check and fix), one naming "c"
-    auto f_ab = policies.create_fragment(
+    auto f_ab = yuzu::test::create_fragment_for_test(policies,
         "apiVersion: yuzu.io/v1alpha1\nkind: PolicyFragment\nid: frag-ab\ndisplayName: frag-ab\n"
         "spec:\n  check:\n    instruction: def-a\n    compliance: \"true\"\n"
         "  fix:\n    instruction: def-b\n");
-    auto f_c = policies.create_fragment(fragment_naming("def-c", "frag-c"));
+    auto f_c = yuzu::test::create_fragment_for_test(policies, fragment_naming("def-c", "frag-c"));
     REQUIRE((f_ab && f_c));
 
     const std::vector<std::string> ids{"def-a", "def-b", "def-c"};
@@ -8489,13 +8490,13 @@ TEST_CASE("7921: hostile definition ids are matched exactly by the batched reads
     const std::string hostile = "a b\"c,d{e}f\\g";
     auto s = schedules.create_schedule(schedule_naming(hostile));
     auto w = workflows.create_workflow(workflow_naming_quoted(hostile, "hostile-wf"));
-    auto f = policies.create_fragment(fragment_naming_quoted(hostile, "frag-hostile"));
+    auto f = yuzu::test::create_fragment_for_test(policies, fragment_naming_quoted(hostile, "frag-hostile"));
     REQUIRE((s && w && f));
     // decoys: the pieces a naive split would produce
     REQUIRE(schedules.create_schedule(schedule_naming("a b")).has_value());
     REQUIRE(schedules.create_schedule(schedule_naming("c")).has_value());
     REQUIRE(workflows.create_workflow(workflow_naming_quoted("d{e}f\\g", "decoy-wf")).has_value());
-    REQUIRE(policies.create_fragment(fragment_naming_quoted("c,d", "frag-decoy")).has_value());
+    REQUIRE(yuzu::test::create_fragment_for_test(policies, fragment_naming_quoted("c,d", "frag-decoy")).has_value());
 
     auto many = fn.lookup_many({hostile, "plain-id"}, {}, 100);
     CHECK(referrer_keys(many) == ReferrerKey{{"schedule", *s}, {"workflow", *w},
@@ -8528,8 +8529,8 @@ TEST_CASE("7921: the one-id and batch forms of the production closure answer the
     auto s2 = schedules.create_schedule(schedule_naming("def-a"));
     auto w1 = workflows.create_workflow(workflow_naming("def-a", "wf-a"));
     auto w2 = workflows.create_workflow(workflow_naming("def-b", "wf-b"));
-    auto f1 = policies.create_fragment(fragment_naming("def-a", "frag-a"));
-    auto f2 = policies.create_fragment(fragment_naming("def-b", "frag-b"));
+    auto f1 = yuzu::test::create_fragment_for_test(policies, fragment_naming("def-a", "frag-a"));
+    auto f2 = yuzu::test::create_fragment_for_test(policies, fragment_naming("def-b", "frag-b"));
     REQUIRE((s1 && s2 && w1 && w2 && f1 && f2));
 
     yuzu::server::DefinitionReferrerExclusions none, exclude_some;
@@ -8672,7 +8673,7 @@ TEST_CASE("7921: the blocked DELETE costs the same leases for 5 and for 60 own f
                     def_id = *id;
                 return id;
             }
-            return policies.create_fragment(
+            return yuzu::test::create_fragment_for_test(policies,
                 fragment_naming(def_id, prefix + "frag-" + std::to_string(n++)));
         };
         auto installed = h.product_pack_store->install(yaml, install_fn);
@@ -8772,7 +8773,7 @@ TEST_CASE("7921: the batch route lists schedule, then workflow, then policy frag
                   yuzu::server::make_definition_referrers_fn(&schedules, &workflows, &policies),
                   &policies);
     const auto [pack_id, def_id] = install_one_definition_pack(h);
-    auto frag = policies.create_fragment(fragment_naming(def_id, "foreign-frag"));
+    auto frag = yuzu::test::create_fragment_for_test(policies, fragment_naming(def_id, "foreign-frag"));
     auto wf = workflows.create_workflow(workflow_naming(def_id, "foreign-wf"));
     auto sched = schedules.create_schedule(schedule_naming(def_id));
     REQUIRE((frag && wf && sched));

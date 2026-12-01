@@ -28,6 +28,7 @@
 
 #include "../test_helpers.hpp"
 #include "../test_log_capture.hpp"
+#include "test_policy_fragment_helper.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
@@ -182,7 +183,7 @@ TEST_CASE("PolicyStore: create fragment from YAML", "[policy_store][pg][fragment
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     PolicyStore store{pool};
 
-    auto result = store.create_fragment(kCheckOnlyFragment);
+    auto result = yuzu::test::create_fragment_for_test(store, kCheckOnlyFragment);
     REQUIRE(result.has_value());
     CHECK(!result.value().empty());
 
@@ -202,7 +203,7 @@ TEST_CASE("PolicyStore: create fragment with explicit ID", "[policy_store][pg][f
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     PolicyStore store{pool};
 
-    auto result = store.create_fragment(kFullFragment);
+    auto result = yuzu::test::create_fragment_for_test(store, kFullFragment);
     REQUIRE(result.has_value());
     CHECK(result.value() == "frag-full-001");
 
@@ -217,9 +218,9 @@ TEST_CASE("PolicyStore: query fragments", "[policy_store][pg][fragment]") {
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     PolicyStore store{pool};
 
-    (void)store.create_fragment(kCheckOnlyFragment);
-    (void)store.create_fragment(kFullFragment);
-    (void)store.create_fragment(kCheckOnlyNoFix);
+    (void)yuzu::test::create_fragment_for_test(store, kCheckOnlyFragment);
+    (void)yuzu::test::create_fragment_for_test(store, kFullFragment);
+    (void)yuzu::test::create_fragment_for_test(store, kCheckOnlyNoFix);
 
     auto all = store.query_fragments();
     REQUIRE(all.has_value());
@@ -243,7 +244,7 @@ TEST_CASE("PolicyStore: delete fragment", "[policy_store][pg][fragment]") {
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     PolicyStore store{pool};
 
-    auto result = store.create_fragment(kCheckOnlyFragment);
+    auto result = yuzu::test::create_fragment_for_test(store, kCheckOnlyFragment);
     REQUIRE(result.has_value());
 
     CHECK(store.delete_fragment(result.value()) == true);
@@ -260,7 +261,7 @@ TEST_CASE("PolicyStore: create fragment with duplicate ID", "[policy_store][pg][
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     PolicyStore store{pool};
 
-    auto r1 = store.create_fragment(kFullFragment);
+    auto r1 = yuzu::test::create_fragment_for_test(store, kFullFragment);
     REQUIRE(r1.has_value());
     CHECK(r1.value() == "frag-full-001");
 
@@ -268,7 +269,7 @@ TEST_CASE("PolicyStore: create fragment with duplicate ID", "[policy_store][pg][
     // displayName. The #396 name guard fires first (and is more informative
     // than the id PK-conflict), so the error carries the "conflict:" prefix
     // routes use to map to HTTP 409.
-    auto r2 = store.create_fragment(kFullFragment);
+    auto r2 = yuzu::test::create_fragment_for_test(store, kFullFragment);
     REQUIRE(!r2.has_value());
     CHECK(is_conflict_error(r2.error()));
 }
@@ -278,7 +279,7 @@ TEST_CASE("PolicyStore: create fragment with empty YAML", "[policy_store][pg][fr
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     PolicyStore store{pool};
 
-    auto result = store.create_fragment("");
+    auto result = yuzu::test::create_fragment_for_test(store, "");
     REQUIRE(!result.has_value());
     CHECK(result.error() == "yaml_source is required");
 }
@@ -288,7 +289,7 @@ TEST_CASE("PolicyStore: create fragment with wrong kind", "[policy_store][pg][fr
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     PolicyStore store{pool};
 
-    auto result = store.create_fragment("kind: Policy\nname: oops\n");
+    auto result = yuzu::test::create_fragment_for_test(store, "kind: Policy\nname: oops\n");
     REQUIRE(!result.has_value());
     CHECK_THAT(result.error(), ContainsSubstring("kind must be 'PolicyFragment'"));
     // Issue #621: error must include a worked example so operators sending
@@ -307,7 +308,7 @@ TEST_CASE("PolicyStore: create fragment with missing kind", "[policy_store][pg][
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     PolicyStore store{pool};
 
-    auto result = store.create_fragment("name: no-kind\ndescription: missing kind field\n");
+    auto result = yuzu::test::create_fragment_for_test(store, "name: no-kind\ndescription: missing kind field\n");
     REQUIRE(!result.has_value());
     CHECK_THAT(result.error(), ContainsSubstring("kind must be 'PolicyFragment'"));
     CHECK_THAT(result.error(), ContainsSubstring("apiVersion: yuzu.io/v1alpha1"));
@@ -326,7 +327,7 @@ TEST_CASE("PolicyStore: fragment with check only (no fix, no postCheck)",
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     PolicyStore store{pool};
 
-    auto result = store.create_fragment(kCheckOnlyNoFix);
+    auto result = yuzu::test::create_fragment_for_test(store, kCheckOnlyNoFix);
     REQUIRE(result.has_value());
 
     auto frag = store.get_fragment(result.value());
@@ -345,7 +346,7 @@ TEST_CASE("PolicyStore: fragment with all three sections", "[policy_store][pg][f
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     PolicyStore store{pool};
 
-    auto result = store.create_fragment(kFullFragment);
+    auto result = yuzu::test::create_fragment_for_test(store, kFullFragment);
     REQUIRE(result.has_value());
 
     auto frag = store.get_fragment("frag-full-001");
@@ -364,7 +365,7 @@ TEST_CASE("PolicyStore: cannot delete fragment referenced by a policy",
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     PolicyStore store{pool};
 
-    auto frag_result = store.create_fragment(kFullFragment);
+    auto frag_result = yuzu::test::create_fragment_for_test(store, kFullFragment);
     REQUIRE(frag_result.has_value());
 
     auto yaml = make_policy_yaml(frag_result.value());
@@ -387,7 +388,7 @@ TEST_CASE("PolicyStore: create policy from YAML", "[policy_store][pg][policy]") 
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     PolicyStore store{pool};
 
-    auto frag = store.create_fragment(kFullFragment);
+    auto frag = yuzu::test::create_fragment_for_test(store, kFullFragment);
     REQUIRE(frag.has_value());
 
     auto yaml = make_policy_yaml(frag.value(), "My Service Policy");
@@ -429,7 +430,7 @@ TEST_CASE("PolicyStore: scope.selector mapping lowers to an expression (PR-E)",
     YUZU_REQUIRE_PG_DB_TPL(db, policy_store_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     PolicyStore store{pool};
-    auto frag = store.create_fragment(kFullFragment);
+    auto frag = yuzu::test::create_fragment_for_test(store, kFullFragment);
     REQUIRE(frag.has_value());
 
     std::string yaml = R"(
@@ -463,7 +464,7 @@ TEST_CASE("PolicyStore: scope selector survives blank/comment lines and any line
     YUZU_REQUIRE_PG_DB_TPL(db, policy_store_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     PolicyStore store{pool};
-    auto frag = store.create_fragment(kFullFragment);
+    auto frag = yuzu::test::create_fragment_for_test(store, kFullFragment);
     REQUIRE(frag.has_value());
 
     const std::string lf = "apiVersion: yuzu.io/v1alpha1\n"
@@ -527,7 +528,7 @@ TEST_CASE("PolicyStore: list extent never widens groups or drops tags (#2123)",
     YUZU_REQUIRE_PG_DB_TPL(db, policy_store_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     PolicyStore store{pool};
-    auto frag = store.create_fragment(kFullFragment);
+    auto frag = yuzu::test::create_fragment_for_test(store, kFullFragment);
     REQUIRE(frag.has_value());
     const std::string head = "apiVersion: yuzu.io/v1alpha1\n"
                              "kind: Policy\n"
@@ -643,7 +644,7 @@ TEST_CASE("PolicyStore: scope.fromResultSet is rejected for policies (deferred t
     YUZU_REQUIRE_PG_DB_TPL(db, policy_store_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     PolicyStore store{pool};
-    auto frag = store.create_fragment(kFullFragment);
+    auto frag = yuzu::test::create_fragment_for_test(store, kFullFragment);
     REQUIRE(frag.has_value());
 
     std::string yaml = R"(
@@ -665,7 +666,7 @@ TEST_CASE("PolicyStore: scalar scope.fromResultSet is also rejected (#1221 MEDIU
     YUZU_REQUIRE_PG_DB_TPL(db, policy_store_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     PolicyStore store{pool};
-    auto frag = store.create_fragment(kFullFragment);
+    auto frag = yuzu::test::create_fragment_for_test(store, kFullFragment);
     REQUIRE(frag.has_value());
 
     std::string yaml = R"(
@@ -698,7 +699,7 @@ TEST_CASE("PolicyStore: inline flow-mapping scope is rejected (UP-6)",
     YUZU_REQUIRE_PG_DB_TPL(db, policy_store_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     PolicyStore store{pool};
-    auto frag = store.create_fragment(kFullFragment);
+    auto frag = yuzu::test::create_fragment_for_test(store, kFullFragment);
     REQUIRE(frag.has_value());
 
     std::string yaml = R"(
@@ -719,7 +720,7 @@ TEST_CASE("PolicyStore: query policies with filters", "[policy_store][pg][policy
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     PolicyStore store{pool};
 
-    auto frag = store.create_fragment(kFullFragment);
+    auto frag = yuzu::test::create_fragment_for_test(store, kFullFragment);
     REQUIRE(frag.has_value());
 
     (void)store.create_policy(make_policy_yaml(frag.value(), "Alpha Policy"));
@@ -755,7 +756,7 @@ TEST_CASE("PolicyStore: enable and disable policy", "[policy_store][pg][policy]"
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     PolicyStore store{pool};
 
-    auto frag = store.create_fragment(kFullFragment);
+    auto frag = yuzu::test::create_fragment_for_test(store, kFullFragment);
     REQUIRE(frag.has_value());
 
     auto pol_result = store.create_policy(make_policy_yaml(frag.value()));
@@ -808,7 +809,7 @@ TEST_CASE("PolicyStore: delete policy cascades", "[policy_store][pg][policy]") {
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     PolicyStore store{pool};
 
-    auto frag = store.create_fragment(kFullFragment);
+    auto frag = yuzu::test::create_fragment_for_test(store, kFullFragment);
     REQUIRE(frag.has_value());
 
     auto pol_result = store.create_policy(make_policy_yaml(frag.value()));
@@ -849,7 +850,7 @@ TEST_CASE("PolicyStore: delete policy invalidates the fleet compliance cache "
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     PolicyStore store{pool};
 
-    auto frag = store.create_fragment(kFullFragment);
+    auto frag = yuzu::test::create_fragment_for_test(store, kFullFragment);
     REQUIRE(frag.has_value());
     auto pol = store.create_policy(make_policy_yaml(frag.value()));
     REQUIRE(pol.has_value());
@@ -945,7 +946,7 @@ TEST_CASE("PolicyStore: get_policy/query_policies degrade on a detail-table fail
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     PolicyStore store{pool};
 
-    auto frag = store.create_fragment(kFullFragment);
+    auto frag = yuzu::test::create_fragment_for_test(store, kFullFragment);
     REQUIRE(frag.has_value());
     auto yaml = make_policy_yaml(frag.value(), "Detail-Degrade Policy");
     auto pol = store.create_policy(yaml);
@@ -980,7 +981,7 @@ TEST_CASE("PolicyStore: update and get agent status", "[policy_store][pg][compli
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     PolicyStore store{pool};
 
-    auto frag = store.create_fragment(kFullFragment);
+    auto frag = yuzu::test::create_fragment_for_test(store, kFullFragment);
     REQUIRE(frag.has_value());
     auto pol = store.create_policy(make_policy_yaml(frag.value()));
     REQUIRE(pol.has_value());
@@ -1003,7 +1004,7 @@ TEST_CASE("PolicyStore: update agent status overwrites", "[policy_store][pg][com
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     PolicyStore store{pool};
 
-    auto frag = store.create_fragment(kFullFragment);
+    auto frag = yuzu::test::create_fragment_for_test(store, kFullFragment);
     REQUIRE(frag.has_value());
     auto pol = store.create_policy(make_policy_yaml(frag.value()));
     REQUIRE(pol.has_value());
@@ -1048,7 +1049,7 @@ TEST_CASE("PolicyStore: fix retry cap forces error after 3 fixing transitions",
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     PolicyStore store{pool};
 
-    auto frag = store.create_fragment(kFullFragment);
+    auto frag = yuzu::test::create_fragment_for_test(store, kFullFragment);
     REQUIRE(frag.has_value());
     auto pol = store.create_policy(make_policy_yaml(frag.value()));
     REQUIRE(pol.has_value());
@@ -1090,7 +1091,7 @@ TEST_CASE("PolicyStore: get compliance summary", "[policy_store][pg][compliance]
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     PolicyStore store{pool};
 
-    auto frag = store.create_fragment(kFullFragment);
+    auto frag = yuzu::test::create_fragment_for_test(store, kFullFragment);
     REQUIRE(frag.has_value());
     auto pol = store.create_policy(make_policy_yaml(frag.value()));
     REQUIRE(pol.has_value());
@@ -1131,7 +1132,7 @@ TEST_CASE("PolicyStore: get fleet compliance", "[policy_store][pg][compliance]")
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     PolicyStore store{pool};
 
-    auto frag = store.create_fragment(kFullFragment);
+    auto frag = yuzu::test::create_fragment_for_test(store, kFullFragment);
     REQUIRE(frag.has_value());
     auto pol = store.create_policy(make_policy_yaml(frag.value()));
     REQUIRE(pol.has_value());
@@ -1177,7 +1178,7 @@ TEST_CASE("PolicyStore: fleet compliance cache is invalidated on the store's "
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     PolicyStore store{pool};
 
-    auto frag = store.create_fragment(kFullFragment);
+    auto frag = yuzu::test::create_fragment_for_test(store, kFullFragment);
     REQUIRE(frag.has_value());
     auto pol = store.create_policy(make_policy_yaml(frag.value()));
     REQUIRE(pol.has_value());
@@ -1207,7 +1208,7 @@ TEST_CASE("PolicyStore: compliance_by_policy_checked groups per policy, agrees w
     PolicyStore store{pool};
     REQUIRE(store.is_open());
 
-    auto frag = store.create_fragment(kFullFragment);
+    auto frag = yuzu::test::create_fragment_for_test(store, kFullFragment);
     REQUIRE(frag.has_value());
     auto p1 = store.create_policy(make_policy_yaml(frag.value()));
     REQUIRE(p1.has_value());
@@ -1271,7 +1272,7 @@ TEST_CASE("PolicyStore: compliance_by_policy_checked shape, all five statuses, a
     REQUIRE(none.has_value());
     CHECK(none->empty());
 
-    auto frag = store.create_fragment(kFullFragment);
+    auto frag = yuzu::test::create_fragment_for_test(store, kFullFragment);
     REQUIRE(frag.has_value());
     auto p1 = store.create_policy(make_policy_yaml(frag.value()));
     REQUIRE(p1.has_value());
@@ -1342,7 +1343,7 @@ TEST_CASE("PolicyStore: get policy agent statuses", "[policy_store][pg][complian
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     PolicyStore store{pool};
 
-    auto frag = store.create_fragment(kFullFragment);
+    auto frag = yuzu::test::create_fragment_for_test(store, kFullFragment);
     REQUIRE(frag.has_value());
     auto pol = store.create_policy(make_policy_yaml(frag.value()));
     REQUIRE(pol.has_value());
@@ -1364,7 +1365,7 @@ TEST_CASE("PolicyStore: fixing status updates last_fix_at", "[policy_store][pg][
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     PolicyStore store{pool};
 
-    auto frag = store.create_fragment(kFullFragment);
+    auto frag = yuzu::test::create_fragment_for_test(store, kFullFragment);
     REQUIRE(frag.has_value());
     auto pol = store.create_policy(make_policy_yaml(frag.value()));
     REQUIRE(pol.has_value());
@@ -1391,7 +1392,7 @@ TEST_CASE("PolicyStore: invalidate policy resets statuses", "[policy_store][pg][
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     PolicyStore store{pool};
 
-    auto frag = store.create_fragment(kFullFragment);
+    auto frag = yuzu::test::create_fragment_for_test(store, kFullFragment);
     REQUIRE(frag.has_value());
     auto pol = store.create_policy(make_policy_yaml(frag.value()));
     REQUIRE(pol.has_value());
@@ -1426,7 +1427,7 @@ TEST_CASE("PolicyStore: invalidate policy clears a capped fix_attempt_count "
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     PolicyStore store{pool};
 
-    auto frag = store.create_fragment(kFullFragment);
+    auto frag = yuzu::test::create_fragment_for_test(store, kFullFragment);
     REQUIRE(frag.has_value());
     auto pol = store.create_policy(make_policy_yaml(frag.value()));
     REQUIRE(pol.has_value());
@@ -1486,7 +1487,7 @@ TEST_CASE("PolicyStore: invalidate all policies", "[policy_store][pg][invalidati
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     PolicyStore store{pool};
 
-    auto frag = store.create_fragment(kFullFragment);
+    auto frag = yuzu::test::create_fragment_for_test(store, kFullFragment);
     REQUIRE(frag.has_value());
 
     auto pol1 = store.create_policy(make_policy_yaml(frag.value(), "Policy A"));
@@ -1534,7 +1535,7 @@ TEST_CASE("PolicyStore: policy with multiple triggers and groups",
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     PolicyStore store{pool};
 
-    auto frag = store.create_fragment(kFullFragment);
+    auto frag = yuzu::test::create_fragment_for_test(store, kFullFragment);
     REQUIRE(frag.has_value());
 
     std::string yaml = R"(
@@ -1610,10 +1611,10 @@ TEST_CASE("PolicyStore: duplicate fragment name rejected with conflict prefix",
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     PolicyStore store{pool};
 
-    auto first = store.create_fragment(kCheckOnlyNoFix);
+    auto first = yuzu::test::create_fragment_for_test(store, kCheckOnlyNoFix);
     REQUIRE(first.has_value());
 
-    auto second = store.create_fragment(kCheckOnlyNoFix);
+    auto second = yuzu::test::create_fragment_for_test(store, kCheckOnlyNoFix);
     REQUIRE_FALSE(second.has_value());
     CHECK(is_conflict_error(second.error()));
 
@@ -1636,7 +1637,7 @@ TEST_CASE("claim_due_policies claims a due policy once, then not again within th
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     PolicyStore store{pool};
 
-    auto frag = store.create_fragment(kFullFragment);
+    auto frag = yuzu::test::create_fragment_for_test(store, kFullFragment);
     REQUIRE(frag.has_value());
     std::string yaml = R"(
 apiVersion: yuzu.io/v1alpha1
@@ -1675,7 +1676,7 @@ TEST_CASE("claim_due_policies does not claim a disabled policy",
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     PolicyStore store{pool};
 
-    auto frag = store.create_fragment(kFullFragment);
+    auto frag = yuzu::test::create_fragment_for_test(store, kFullFragment);
     REQUIRE(frag.has_value());
     auto pol = store.create_policy(make_policy_yaml(frag.value()));
     REQUIRE(pol.has_value());
@@ -1700,7 +1701,7 @@ TEST_CASE("claim_due_policies sweeps a stale 'fixing' row back to 'unknown'",
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     PolicyStore store{pool};
 
-    auto frag = store.create_fragment(kFullFragment);
+    auto frag = yuzu::test::create_fragment_for_test(store, kFullFragment);
     REQUIRE(frag.has_value());
     auto pol = store.create_policy(make_policy_yaml(frag.value()));
     REQUIRE(pol.has_value());
@@ -1754,7 +1755,7 @@ TEST_CASE("claim_due_policies sweep does NOT erase a FRESH reclaim of a stranded
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     PolicyStore store{pool};
 
-    auto frag = store.create_fragment(kFullFragment);
+    auto frag = yuzu::test::create_fragment_for_test(store, kFullFragment);
     REQUIRE(frag.has_value());
     auto pol = store.create_policy(make_policy_yaml(frag.value()));
     REQUIRE(pol.has_value());
@@ -1834,7 +1835,7 @@ TEST_CASE("claim_remediation claims a fresh target with no pre-existing policy_s
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     PolicyStore store{pool};
 
-    auto frag = store.create_fragment(kFullFragment);
+    auto frag = yuzu::test::create_fragment_for_test(store, kFullFragment);
     REQUIRE(frag.has_value());
     auto pol = store.create_policy(make_policy_yaml(frag.value()));
     REQUIRE(pol.has_value());
@@ -1865,7 +1866,7 @@ TEST_CASE("claim_remediation dedups a duplicate agent id in the input list",
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     PolicyStore store{pool};
 
-    auto frag = store.create_fragment(kFullFragment);
+    auto frag = yuzu::test::create_fragment_for_test(store, kFullFragment);
     REQUIRE(frag.has_value());
     auto pol = store.create_policy(make_policy_yaml(frag.value()));
     REQUIRE(pol.has_value());
@@ -1882,7 +1883,7 @@ TEST_CASE("claim_remediation refuses a second concurrent claim of the same targe
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     PolicyStore store{pool};
 
-    auto frag = store.create_fragment(kFullFragment);
+    auto frag = yuzu::test::create_fragment_for_test(store, kFullFragment);
     REQUIRE(frag.has_value());
     auto pol = store.create_policy(make_policy_yaml(frag.value()));
     REQUIRE(pol.has_value());
@@ -1906,7 +1907,7 @@ TEST_CASE("claim_remediation refuses a target that has already exhausted the fix
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     PolicyStore store{pool};
 
-    auto frag = store.create_fragment(kFullFragment);
+    auto frag = yuzu::test::create_fragment_for_test(store, kFullFragment);
     REQUIRE(frag.has_value());
     auto pol = store.create_policy(make_policy_yaml(frag.value()));
     REQUIRE(pol.has_value());
@@ -1933,7 +1934,7 @@ TEST_CASE("claim_remediation re-claims a stale claim past the staleness window",
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     PolicyStore store{pool};
 
-    auto frag = store.create_fragment(kFullFragment);
+    auto frag = yuzu::test::create_fragment_for_test(store, kFullFragment);
     REQUIRE(frag.has_value());
     auto pol = store.create_policy(make_policy_yaml(frag.value()));
     REQUIRE(pol.has_value());
@@ -1964,7 +1965,7 @@ TEST_CASE("release_remediation_claim frees a claim so it can be re-claimed immed
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     PolicyStore store{pool};
 
-    auto frag = store.create_fragment(kFullFragment);
+    auto frag = yuzu::test::create_fragment_for_test(store, kFullFragment);
     REQUIRE(frag.has_value());
     auto pol = store.create_policy(make_policy_yaml(frag.value()));
     REQUIRE(pol.has_value());
@@ -1999,7 +2000,7 @@ TEST_CASE("release_remediation_claim with a stale generation is a fenced no-op t
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     PolicyStore store{pool};
 
-    auto frag = store.create_fragment(kFullFragment);
+    auto frag = yuzu::test::create_fragment_for_test(store, kFullFragment);
     REQUIRE(frag.has_value());
     auto pol = store.create_policy(make_policy_yaml(frag.value()));
     REQUIRE(pol.has_value());
@@ -2048,7 +2049,7 @@ TEST_CASE("update_agent_status with expected_gen is a fenced write: the owning g
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     PolicyStore store{pool};
 
-    auto frag = store.create_fragment(kFullFragment);
+    auto frag = yuzu::test::create_fragment_for_test(store, kFullFragment);
     REQUIRE(frag.has_value());
     auto pol = store.create_policy(make_policy_yaml(frag.value()));
     REQUIRE(pol.has_value());
@@ -2106,7 +2107,7 @@ TEST_CASE("PolicyStore: an explicit policy or fragment id must be a safe path se
     YUZU_REQUIRE_PG_DB_TPL(db, policy_store_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     PolicyStore store{pool};
-    auto frag = store.create_fragment(kFullFragment);
+    auto frag = yuzu::test::create_fragment_for_test(store, kFullFragment);
     REQUIRE(frag.has_value());
 
     const std::vector<std::string> bad = {"..", ".", "a/b", "../x", "a?b", "a b",
@@ -2115,7 +2116,7 @@ TEST_CASE("PolicyStore: an explicit policy or fragment id must be a safe path se
         INFO("id=" << id);
         auto p = store.create_policy(with_id_line(make_policy_yaml(frag.value()), id));
         CHECK_FALSE(p.has_value());
-        auto f = store.create_fragment(with_id_line(kCheckOnlyFragment, id));
+        auto f = yuzu::test::create_fragment_for_test(store, with_id_line(kCheckOnlyFragment, id));
         CHECK_FALSE(f.has_value());
     }
 
@@ -2169,7 +2170,7 @@ TEST_CASE("PolicyStore: update_agent_status still rejects blocked, only mark_blo
     YUZU_REQUIRE_PG_DB_TPL(db, policy_store_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     PolicyStore store{pool};
-    auto frag = store.create_fragment(kFullFragment);
+    auto frag = yuzu::test::create_fragment_for_test(store, kFullFragment);
     REQUIRE(frag.has_value());
     auto pol = store.create_policy(make_policy_yaml(frag.value()));
     REQUIRE(pol.has_value());
@@ -2185,7 +2186,7 @@ TEST_CASE("PolicyStore: mark_blocked writes on change and reports the changed ro
     YUZU_REQUIRE_PG_DB_TPL(db, policy_store_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     PolicyStore store{pool};
-    auto frag = store.create_fragment(kFullFragment);
+    auto frag = yuzu::test::create_fragment_for_test(store, kFullFragment);
     REQUIRE(frag.has_value());
     auto pol = store.create_policy(make_policy_yaml(frag.value()));
     REQUIRE(pol.has_value());
@@ -2239,7 +2240,7 @@ TEST_CASE("PolicyStore: mark_blocked takes a row over from another status withou
     YUZU_REQUIRE_PG_DB_TPL(db, policy_store_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     PolicyStore store{pool};
-    auto frag = store.create_fragment(kFullFragment);
+    auto frag = yuzu::test::create_fragment_for_test(store, kFullFragment);
     REQUIRE(frag.has_value());
     auto pol = store.create_policy(make_policy_yaml(frag.value()));
     REQUIRE(pol.has_value());
@@ -2283,7 +2284,7 @@ TEST_CASE("PolicyStore: mark_blocked writes in chunks and counts distinct ids",
     YUZU_REQUIRE_PG_DB_TPL(db, policy_store_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     PolicyStore store{pool};
-    auto frag = store.create_fragment(kFullFragment);
+    auto frag = yuzu::test::create_fragment_for_test(store, kFullFragment);
     REQUIRE(frag.has_value());
     auto pol = store.create_policy(make_policy_yaml(frag.value()));
     REQUIRE(pol.has_value());
@@ -2317,7 +2318,7 @@ TEST_CASE("PolicyStore: mark_blocked takes its pool lease once per chunk and hol
     opts.observer.on_acquire_wait_seconds = [&acquires](double) { ++acquires; };
     PgPool pool{opts};
     PolicyStore store{pool};
-    auto frag = store.create_fragment(kFullFragment);
+    auto frag = yuzu::test::create_fragment_for_test(store, kFullFragment);
     REQUIRE(frag.has_value());
     auto pol = store.create_policy(make_policy_yaml(frag.value()));
     REQUIRE(pol.has_value());
@@ -2348,7 +2349,7 @@ TEST_CASE("PolicyStore: mark_blocked logs at info when a run covers more than 50
     YUZU_REQUIRE_PG_DB_TPL(db, policy_store_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     PolicyStore store{pool};
-    auto frag = store.create_fragment(kFullFragment);
+    auto frag = yuzu::test::create_fragment_for_test(store, kFullFragment);
     REQUIRE(frag.has_value());
     auto pol = store.create_policy(make_policy_yaml(frag.value()));
     REQUIRE(pol.has_value());
@@ -2384,7 +2385,7 @@ TEST_CASE("PolicyStore: mark_blocked never stores an identifier authoring would 
     YUZU_REQUIRE_PG_DB_TPL(db, policy_store_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     PolicyStore store{pool};
-    auto frag = store.create_fragment(kFullFragment);
+    auto frag = yuzu::test::create_fragment_for_test(store, kFullFragment);
     REQUIRE(frag.has_value());
     auto pol = store.create_policy(make_policy_yaml(frag.value()));
     REQUIRE(pol.has_value());
@@ -2428,7 +2429,7 @@ TEST_CASE("PolicyStore: mark_blocked refuses bad arguments", "[policy_store][pg]
     YUZU_REQUIRE_PG_DB_TPL(db, policy_store_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     PolicyStore store{pool};
-    auto frag = store.create_fragment(kFullFragment);
+    auto frag = yuzu::test::create_fragment_for_test(store, kFullFragment);
     REQUIRE(frag.has_value());
     auto pol = store.create_policy(make_policy_yaml(frag.value()));
     REQUIRE(pol.has_value());
@@ -2451,7 +2452,7 @@ TEST_CASE("PolicyStore: a fenced mark_blocked never overwrites a row a sibling r
     YUZU_REQUIRE_PG_DB_TPL(db, policy_store_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     PolicyStore store{pool};
-    auto frag = store.create_fragment(kFullFragment);
+    auto frag = yuzu::test::create_fragment_for_test(store, kFullFragment);
     REQUIRE(frag.has_value());
     auto pol = store.create_policy(make_policy_yaml(frag.value()));
     REQUIRE(pol.has_value());
@@ -2519,7 +2520,7 @@ TEST_CASE("PolicyStore: blocked has its own bucket in every compliance summary",
     YUZU_REQUIRE_PG_DB_TPL(db, policy_store_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     PolicyStore store{pool};
-    auto frag = store.create_fragment(kFullFragment);
+    auto frag = yuzu::test::create_fragment_for_test(store, kFullFragment);
     REQUIRE(frag.has_value());
     auto p1 = store.create_policy(make_policy_yaml(frag.value(), "Policy One"));
     auto p2 = store.create_policy(make_policy_yaml(frag.value(), "Policy Two"));
@@ -2570,7 +2571,7 @@ TEST_CASE("PolicyStore: mark_blocked invalidates the fleet compliance cache",
     YUZU_REQUIRE_PG_DB_TPL(db, policy_store_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     PolicyStore store{pool};
-    auto frag = store.create_fragment(kFullFragment);
+    auto frag = yuzu::test::create_fragment_for_test(store, kFullFragment);
     REQUIRE(frag.has_value());
     auto pol = store.create_policy(make_policy_yaml(frag.value()));
     REQUIRE(pol.has_value());
@@ -2631,7 +2632,7 @@ TEST_CASE("PolicyStore: a refusal that changes nothing still refreshes last_chec
     YUZU_REQUIRE_PG_DB_TPL(db, policy_store_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     PolicyStore store{pool};
-    auto frag = store.create_fragment(kFullFragment);
+    auto frag = yuzu::test::create_fragment_for_test(store, kFullFragment);
     REQUIRE(frag.has_value());
     auto pol = store.create_policy(make_policy_yaml(frag.value()));
     REQUIRE(pol.has_value());
@@ -2669,7 +2670,7 @@ TEST_CASE("PolicyStore: a fenced refusal that changes nothing refreshes only the
     YUZU_REQUIRE_PG_DB_TPL(db, policy_store_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     PolicyStore store{pool};
-    auto frag = store.create_fragment(kFullFragment);
+    auto frag = yuzu::test::create_fragment_for_test(store, kFullFragment);
     REQUIRE(frag.has_value());
     auto pol = store.create_policy(make_policy_yaml(frag.value()));
     REQUIRE(pol.has_value());
@@ -2719,7 +2720,7 @@ TEST_CASE("PolicyStore: a live refusal stays in the fleet figure and an unrefres
     YUZU_REQUIRE_PG_DB_TPL(db, policy_store_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     PolicyStore store{pool};
-    auto frag = store.create_fragment(kFullFragment);
+    auto frag = yuzu::test::create_fragment_for_test(store, kFullFragment);
     REQUIRE(frag.has_value());
     auto live = store.create_policy(make_policy_yaml(frag.value(), "Live Refusal"));
     auto gone = store.create_policy(make_policy_yaml(frag.value(), "Refusal Nothing Refreshes"));
@@ -2776,7 +2777,7 @@ TEST_CASE("PolicyStore: a failed chunk leaves earlier chunks written and later o
     YUZU_REQUIRE_PG_DB_TPL(db, policy_store_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     PolicyStore store{pool};
-    auto frag = store.create_fragment(kFullFragment);
+    auto frag = yuzu::test::create_fragment_for_test(store, kFullFragment);
     REQUIRE(frag.has_value());
     auto pol = store.create_policy(make_policy_yaml(frag.value()));
     REQUIRE(pol.has_value());
@@ -2858,7 +2859,7 @@ TEST_CASE("PolicyStore: create fragment refuses a parameter key with a control b
     const auto pos = yaml.find("service_name");
     REQUIRE(pos != std::string::npos);
     yaml.replace(pos, std::string("service_name").size(), std::string("bad\x07key"));
-    auto result = store.create_fragment(yaml);
+    auto result = yuzu::test::create_fragment_for_test(store, yaml);
     REQUIRE_FALSE(result.has_value());
     CHECK(result.error().find("param_key_invalid") != std::string::npos);
 }

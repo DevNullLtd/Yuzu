@@ -220,7 +220,9 @@ void PolicyAdminRoutes::register_routes(HttpRouteSink& sink,
                                              PolicyStore::peek_fragment_name(yaml_source)))
                 return;
 
-            auto result = policy_store_->create_fragment(yaml_source);
+            // WP06 F4, interim: no authorisation snapshot is taken here yet (it arrives with the
+            // authoring-time check); "" stores none. Until then this is today's behaviour.
+            auto result = policy_store_->create_fragment(yaml_source, /*instruction_pairs=*/"");
             if (!result) {
                 // #396: store-level kConflictPrefix maps to HTTP 409. Strip
                 // the internal prefix from the operator-facing JSON body

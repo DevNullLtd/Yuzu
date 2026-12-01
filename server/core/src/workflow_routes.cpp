@@ -4500,7 +4500,9 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             } else if (kind == "PolicyFragment") {
                 if (!policy_store || !policy_store->is_open())
                     return std::unexpected("policy store not available");
-                return policy_store->create_fragment(yaml_source);
+                // WP06 F4, interim: no authorisation snapshot yet (it arrives with the pack
+                // authoring-time check); "" stores none. Until then this is today's behaviour.
+                return policy_store->create_fragment(yaml_source, /*instruction_pairs=*/"");
             } else if (kind == "Policy") {
                 if (!policy_store || !policy_store->is_open())
                     return std::unexpected("policy store not available");

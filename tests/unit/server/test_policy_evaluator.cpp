@@ -38,6 +38,7 @@
 
 #include "../test_helpers.hpp"
 #include "../test_log_capture.hpp"
+#include "test_policy_fragment_helper.hpp"
 
 #include <yuzu/metrics.hpp>
 
@@ -305,7 +306,7 @@ struct Harness {
             frag += "  postCheck:\n    instruction: test.verify\n    compliance: \"result.fixed "
                     "== 'yes'\"\n";
         }
-        auto fid = ps.create_fragment(frag);
+        auto fid = yuzu::test::create_fragment_for_test(ps, frag, &is);
         REQUIRE(fid.has_value());
 
         std::string pol = std::string("apiVersion: yuzu.io/v1alpha1\nkind: Policy\n") + "spec:\n  fragment: " +
@@ -1454,7 +1455,7 @@ TEST_CASE("policy evaluator: dispatch_due() processes every claimed policy "
     const std::string frag_b = "apiVersion: yuzu.io/v1alpha1\nkind: PolicyFragment\n"
                                "spec:\n  check:\n    instruction: test.check2\n    compliance: "
                                "\"result.hostname != ''\"\n";
-    auto fid_b = h.ps.create_fragment(frag_b);
+    auto fid_b = yuzu::test::create_fragment_for_test(h.ps, frag_b, &h.is);
     REQUIRE(fid_b.has_value());
     const std::string pol_b = "apiVersion: yuzu.io/v1alpha1\nkind: Policy\n"
                               "spec:\n  fragment: " +
@@ -1621,7 +1622,7 @@ TEST_CASE("policy evaluator: a scope-expression policy's target resolution repor
     // reaches d_.registry->evaluate_scope inside resolve_targets. Defines a
     // fix_instruction so remediate() below reaches its own resolve_targets
     // call rather than short-circuiting on "no remediation pathway".
-    auto fid = h.ps.create_fragment("apiVersion: yuzu.io/v1alpha1\nkind: PolicyFragment\n"
+    auto fid = yuzu::test::create_fragment_for_test(h.ps, "apiVersion: yuzu.io/v1alpha1\nkind: PolicyFragment\n"
                                     "spec:\n  check:\n    instruction: test.check\n"
                                     "    compliance: \"result.hostname != ''\"\n"
                                     "  fix:\n    instruction: test.fix\n");
@@ -1791,7 +1792,7 @@ std::string author_real_pairs(Harness& h, const std::string& check_instruction,
         frag += "  postCheck:\n    instruction: " + verify_instruction +
                 "\n    compliance: \"result.hostname != ''\"\n";
     }
-    auto fid = h.ps.create_fragment(frag);
+    auto fid = yuzu::test::create_fragment_for_test(h.ps, frag, &h.is);
     REQUIRE(fid.has_value());
     const std::string pol = std::string("apiVersion: yuzu.io/v1alpha1\nkind: Policy\n") +
                             "spec:\n  fragment: " + *fid + "\n  managementGroups:\n    - " +
