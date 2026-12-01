@@ -532,10 +532,16 @@ ExecMutationMcpError exec_mutation_mcp_error(ExecutionMutation what,
     case S::kAlreadyFinished:
         return {kInvalidParams, "execution already finished (nothing was changed)", {}, -1};
     case S::kStoreFailed:
+        // Not confirmed: the write is stored if only the COMMIT acknowledgement was lost.
         return {kInternalError,
-                cancel ? "cancel failed; execution store degraded"
-                       : "rerun record could not be created; execution store degraded",
-                "retry once the server reports ready", mcp::kMcpStoreFaultRetryMs};
+                cancel ? "cancel could not be confirmed; execution store degraded"
+                       : "rerun record could not be confirmed; execution store degraded",
+                cancel ? "once the server reports ready, call get_execution_status before "
+                         "retrying: the cancel may have been stored"
+                       : "once the server reports ready, call get_execution_children on the "
+                         "original before retrying: a record may have been stored, and another "
+                         "call creates a second one",
+                mcp::kMcpStoreFaultRetryMs};
     case S::kEffectThrew:
         // The effect threw: whether it landed is unknown, so no retry hint on the wire and none
         // in the prose (a blind retry could repeat a write that already happened).
@@ -544,8 +550,10 @@ ExecMutationMcpError exec_mutation_mcp_error(ExecutionMutation what,
                          "cancelled"
                        : "rerun failed unexpectedly; a rerun record may or may not have been "
                          "created",
-                "read the execution to see its current state before issuing another call", -1,
-                /*envelope=*/true};
+                cancel ? "read the execution to see its current state before issuing another call"
+                       : "call get_execution_children on the original to see whether a record was "
+                         "created before issuing another call",
+                -1, /*envelope=*/true};
     case S::kDone:
         break;
     }
@@ -3053,6 +3061,8 @@ static const ToolDef kTools[] = {
      "SCOPE: a caller whose Execution:Read is limited to a management group (or absent, or "
      "unresolvable) receives no progress notifications and a final result without "
      "agents_success/agents_failure; poll get_execution_status for the counts it may see. "
+     "A final result that follows a database write reported failed but committed also carries "
+     "neither count, whoever the caller is; read them with get_execution_status. "
      "FALLBACK when not streaming: poll query_responses with the "
      "returned execution_id - an EMPTY result means the run is still in flight, so wait ~2-5s "
      "and retry a few times (or call get_execution_status to confirm a terminal state), or "

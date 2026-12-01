@@ -4300,14 +4300,22 @@ public:
                           "counter");
         metrics_.counter("yuzu_exec_outbox_store_degrade_total");
         // HA WS-2a-2 (ADR-2002 §5): events re-published onto this replica's
-        // in-memory bus by the cross-replica delivery poll — i.e. events that
-        // ORIGINATED on another replica and were fanned out to this replica's
-        // live SSE subscribers. Zero on a single-replica deployment.
+        // in-memory bus by the delivery poll — events that ORIGINATED on another
+        // process, plus some of this process's own (completion events and device
+        // results) after a COMMIT reported failed. A single replica also sees an
+        // earlier process's rows after a restart.
         metrics_.describe("yuzu_exec_outbox_poll_published_total",
-                          "Durable event_outbox rows re-published cross-replica onto this "
-                          "replica's in-memory SSE bus by the WS-2a-2 delivery poll",
+                          "Durable event_outbox rows re-published onto this replica's in-memory "
+                          "SSE bus by the delivery poll: other server processes' rows, and own "
+                          "completion events and standing device results of unfinished runs after "
+                          "a commit reported failed",
                           "counter");
         metrics_.counter("yuzu_exec_outbox_poll_published_total");
+        metrics_.describe("yuzu_exec_outbox_poll_horizon_rewind_total",
+                          "Times the delivery poll moved its cursor down because the database's "
+                          "transaction horizon went backwards (a lossy failover or restore)",
+                          "counter");
+        metrics_.counter("yuzu_exec_outbox_poll_horizon_rewind_total");
         // HA WS-4 4.2a governance fold: the reap-decline observability gap.
         // gateway_route_store.hpp's clock-guarded-retention header previously
         // claimed the parts-1/4 carve-out (no would-wipe probe, no fact-set
@@ -21394,18 +21402,18 @@ private:
                         // ~tick latency. (A LISTEN/NOTIFY hint to cut that to
                         // near-zero is a deferred optimization; the durable
                         // outbox + horizon poll is the correctness substrate.) A
-                        // degrade does NOT advance the in-memory horizon, so the
-                        // window is re-read next tick (a duplicate, never a gap).
+                        // failed window read does NOT advance the in-memory horizon,
+                        // so the window is re-read next tick (a duplicate, not a gap,
+                        // unless the failures outlast the outbox's 24 h retention). A
+                        // failed late publish does not hold the window back (#3844).
                         if (execution_tracker_ && execution_tracker_->is_open()) {
                             // WS-10 ReplicaSafe — MUST run per-replica (ADR-2002 §5); never leader-gate.
                             YUZU_ASSERT_BACKGROUND_JOB("execution_tracker.poll_event_outbox_once");
-                            if (auto published = execution_tracker_->poll_event_outbox_once()) {
-                                if (*published > 0)
-                                    metrics_.counter("yuzu_exec_outbox_poll_published_total")
-                                        .increment(static_cast<double>(*published));
-                            } else {
+                            // The poll counts what it publishes itself.
+                            if (auto polled = execution_tracker_->poll_event_outbox_once();
+                                !polled) {
                                 spdlog::warn("event_outbox cross-replica poll failed: {}",
-                                             published.error());
+                                             polled.error());
                                 metrics_.counter("yuzu_exec_outbox_store_degrade_total")
                                     .increment();
                             }

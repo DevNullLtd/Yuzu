@@ -65,6 +65,19 @@ constexpr std::size_t kYamlEnvelopeMaxJsonValues = 1'000;
 constexpr const char* kParamRejectRoute = "instruction_execute";
 constexpr const char* kParamRejectReasons[] = {"shape", "violation", "schema_invalid"};
 
+// A status the server decided itself when it gave up on a device (#2673), even if an answer
+// arrived later. Only `ExecutionTracker::overlay_server_outcomes` puts one in a list; the
+// drawer shows no exit code or duration for it.
+[[nodiscard]] bool drawer_server_outcome(std::string_view status) {
+    return status == "timed_out" || status == "unknown";
+}
+
+// What the executions drawer colours and counts as failed.
+[[nodiscard]] bool drawer_counts_as_failed(std::string_view status) {
+    return status == "failure" || status == "timeout" || status == "rejected" ||
+           drawer_server_outcome(status);
+}
+
 // The Workflows page fragments answer every refusal and degrade as a 200 note (htmx drops
 // 4xx/5xx bodies); nothing from the gate's own body reaches the fragment.
 void fragment_note(httplib::Response& res, const char* attr, std::string_view text) {
@@ -674,7 +687,7 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                     "\" "
                     "onclick=\"toggleExecDetail(this)\" "
                     "onkeydown=\"if(event.key==='Enter'||event.key===' ')"
-                    "{event.preventDefault();toggleExecDetail(this);}\" "
+                    "{event.preventDefault();this.click();}\" "
                     "hx-get=\"/fragments/executions/" +
                     html_escape(e.id) +
                     "/detail\" "
@@ -985,16 +998,32 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                 return;
             }
 
+            // #2673/#3844: the deadline sweep writes no agent row for a device it gave up on.
+            // Add those outcomes before counting, as the include=agents reads do, or the
+            // re-read that follows `execution-completed` drops them. `agents` keeps the stored
+            // rows for the responses section below.
+            auto shown = agents;
+            bool given_up_unread = false;
+            {
+                std::optional<std::vector<std::string>> visible;
+                if (gate.scope)
+                    visible.emplace(gate.scope->begin(), gate.scope->end());
+                // On failure `shown` keeps the stored rows and the drawer says so. A 503 here
+                // would not be swapped in, and the row's one-time load would stay "Loading…".
+                given_up_unread =
+                    !execution_tracker->overlay_server_outcomes(exec.id, shown, visible);
+            }
+
             // -- Per-agent metrics: bucket counts + duration vector ----------
             int succeeded = 0, failed = 0, running = 0, pending = 0;
             int64_t max_dur_ms = 0;
             std::vector<int64_t> durations_ms;
-            durations_ms.reserve(agents.size());
+            durations_ms.reserve(shown.size());
             bool any_running = false;
-            for (const auto& a : agents) {
+            for (const auto& a : shown) {
                 if (a.status == "success")
                     ++succeeded;
-                else if (a.status == "failure" || a.status == "timeout" || a.status == "rejected")
+                else if (drawer_counts_as_failed(a.status))
                     ++failed;
                 else if (a.status == "running") {
                     ++running;
@@ -1002,9 +1031,11 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                 } else
                     ++pending;
 
+                // A given-up device may have answered later; its row shows no duration, so
+                // it feeds no duration figure either.
                 int64_t dispatched = a.dispatched_at;
                 int64_t completed = a.completed_at;
-                if (dispatched > 0 && completed > dispatched) {
+                if (!drawer_server_outcome(a.status) && dispatched > 0 && completed > dispatched) {
                     int64_t dur = (completed - dispatched) * 1000; // → ms
                     durations_ms.push_back(dur);
                     if (dur > max_dur_ms)
@@ -1037,6 +1068,12 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
 
             std::string html;
             html.reserve(8192);
+            if (given_up_unread)
+                html += "<div class=\"empty-state result-degrade-banner\" "
+                        "data-given-up-unread=\"true\"><b>Figures may be incomplete.</b> "
+                        "The outcomes for the devices the server gave up on could not be "
+                        "read, so only stored device results are counted. Reload the page and "
+                        "open the run again.</div>";
             html += "<div class=\"exec-detail-grid\">";
 
             // KPI strip — id-tagged for the SSE drawer (#exec-kpi-{id}). PR 3
@@ -1056,7 +1093,8 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             // guards against by recomputing total_agent_count post-filter.
             html += std::format("<div class=\"exec-kpi\"><div class=\"exec-kpi-value\">{}</div>"
                                 "<div class=\"exec-kpi-label\">Total</div></div>",
-                                gate.scope ? agents.size() : static_cast<std::size_t>(exec.agents_targeted));
+                                gate.scope ? shown.size()
+                                           : static_cast<std::size_t>(exec.agents_targeted));
             html += std::format(
                 "<div class=\"exec-kpi\"><div class=\"exec-kpi-value exec-kpi-value--ok\">{}</div>"
                 "<div class=\"exec-kpi-label\">Succeeded</div></div>",
@@ -1079,7 +1117,7 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             html += "<div class=\"agent-grid\" id=\"agent-grid-" + html_escape(exec.id) + "\">";
 
             constexpr std::size_t kBucketThreshold = 1024;
-            if (agents.size() > kBucketThreshold) {
+            if (shown.size() > kBucketThreshold) {
                 // Decile bucketing — render 10 buckets per status.
                 // Keeps DOM bounded for huge fan-outs while preserving the
                 // proportional-area read.
@@ -1087,15 +1125,14 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                     int succeeded{0}, failed{0}, running{0}, pending{0};
                 };
                 Bucket buckets[10] = {};
-                for (std::size_t i = 0; i < agents.size(); ++i) {
-                    std::size_t b = i * 10 / agents.size();
+                for (std::size_t i = 0; i < shown.size(); ++i) {
+                    std::size_t b = i * 10 / shown.size();
                     if (b >= 10)
                         b = 9;
-                    const auto& a = agents[i];
+                    const auto& a = shown[i];
                     if (a.status == "success")
                         ++buckets[b].succeeded;
-                    else if (a.status == "failure" || a.status == "timeout" ||
-                             a.status == "rejected")
+                    else if (drawer_counts_as_failed(a.status))
                         ++buckets[b].failed;
                     else if (a.status == "running")
                         ++buckets[b].running;
@@ -1118,12 +1155,11 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                                     dom_status, html_escape(label), html_escape(label), total);
                 }
             } else {
-                for (const auto& a : agents) {
+                for (const auto& a : shown) {
                     std::string dom_status;
                     if (a.status == "success")
                         dom_status = "succeeded";
-                    else if (a.status == "failure" || a.status == "timeout" ||
-                             a.status == "rejected")
+                    else if (drawer_counts_as_failed(a.status))
                         dom_status = "failed";
                     else if (a.status == "running")
                         dom_status = "running";
@@ -1134,7 +1170,10 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                     if (a.dispatched_at > 0 && a.completed_at > a.dispatched_at) {
                         dur_ms = (a.completed_at - a.dispatched_at) * 1000;
                     }
-                    auto title = std::format("{} · {} · {} ms", a.agent_id, a.status, dur_ms);
+                    const auto title =
+                        drawer_server_outcome(a.status)
+                            ? std::format("{} · {}", a.agent_id, a.status)
+                            : std::format("{} · {} · {} ms", a.agent_id, a.status, dur_ms);
                     // Bind agent_id and exec_id via data-* attributes rather
                     // than interpolating into a JS string literal in an
                     // onclick handler. html_escape converts ' to &#39; which
@@ -1161,11 +1200,11 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                     "<th>Agent</th><th>Status</th><th>Exit</th><th>Duration</th>"
                     "<th>Error</th></tr></thead><tbody>";
 
-            std::vector<AgentExecStatus> sorted_agents = agents;
+            std::vector<AgentExecStatus> sorted_agents = shown;
             std::sort(sorted_agents.begin(), sorted_agents.end(),
                       [](const AgentExecStatus& l, const AgentExecStatus& r) {
                           auto rank = [](const std::string& s) {
-                              if (s == "failure" || s == "timeout" || s == "rejected")
+                              if (drawer_counts_as_failed(s))
                                   return 0;
                               if (s == "running")
                                   return 1;
@@ -1176,18 +1215,18 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                           int rl = rank(l.status), rr = rank(r.status);
                           if (rl != rr)
                               return rl < rr;
-                          int64_t dl = (l.dispatched_at > 0 && l.completed_at > l.dispatched_at)
-                                           ? (l.completed_at - l.dispatched_at)
-                                           : -1;
-                          int64_t dr = (r.dispatched_at > 0 && r.completed_at > r.dispatched_at)
-                                           ? (r.completed_at - r.dispatched_at)
-                                           : -1;
-                          return dl > dr;
+                          auto shown_duration = [](const AgentExecStatus& a) -> int64_t {
+                              return !drawer_server_outcome(a.status) && a.dispatched_at > 0 &&
+                                             a.completed_at > a.dispatched_at
+                                         ? a.completed_at - a.dispatched_at
+                                         : -1;
+                          };
+                          return shown_duration(l) > shown_duration(r);
                       });
 
             for (const auto& a : sorted_agents) {
-                // Wire vocabulary for `a.status`: success / failure /
-                // timeout / rejected / running / pending. DOM/CSS
+                // Wire vocabulary for `a.status`: success / failure / timeout / rejected /
+                // running / pending, plus the server's own timed_out / unknown. DOM/CSS
                 // vocabulary is a separate set: succeeded / failed /
                 // running / pending. Previous code emitted
                 // `"status-" + a.status` — producing `.status-success` /
@@ -1205,7 +1244,7 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                 std::string dom_status;
                 if (a.status == "success")
                     dom_status = "succeeded";
-                else if (a.status == "failure" || a.status == "timeout" || a.status == "rejected")
+                else if (drawer_counts_as_failed(a.status))
                     dom_status = "failed";
                 else if (a.status == "running")
                     dom_status = "running";
@@ -1235,11 +1274,17 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                 // status-class on this span without re-rendering the row.
                 html += "<td><span class=\"status-badge per-agent-status " + status_cls + "\">" +
                         html_escape(a.status) + "</span></td>";
-                html +=
-                    "<td class=\"per-agent-exit-code\">" + std::to_string(a.exit_code) + "</td>";
-                html += "<td>" + render_duration_bar_html(dur_ms, max_dur_ms, dom_status) +
-                        std::format(" <span class=\"duration-text\">{} ms</span>", dur_ms) +
-                        "</td>";
+                // No exit code or duration for a server-decided outcome, even if an answer
+                // arrived later: with none, a "0" would read as a clean exit.
+                if (drawer_server_outcome(a.status)) {
+                    html += "<td class=\"per-agent-exit-code\">—</td><td>—</td>";
+                } else {
+                    html += "<td class=\"per-agent-exit-code\">" + std::to_string(a.exit_code) +
+                            "</td>";
+                    html += "<td>" + render_duration_bar_html(dur_ms, max_dur_ms, dom_status) +
+                            std::format(" <span class=\"duration-text\">{} ms</span>", dur_ms) +
+                            "</td>";
+                }
                 html += "<td title=\"" + html_escape(a.error_detail) + "\">" +
                         html_escape(err_short) + "</td></tr>";
             }
