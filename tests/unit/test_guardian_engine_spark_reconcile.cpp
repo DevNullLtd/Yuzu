@@ -35,6 +35,7 @@
 
 #include "test_bounded_return.hpp" // must_return_within (#5551: the stop() under test must RETURN)
 #include "test_helpers.hpp"
+#include "test_log_capture.hpp" // LogCapture (#5551: the tick's persist-failure warning)
 
 #include <catch2/catch_test_macros.hpp>
 #include <nlohmann/json.hpp> // #4045: the persisted baseline record
@@ -168,6 +169,46 @@ void recreate_kv_store_table_for_test(const std::filesystem::path& db_path) {
                                 "    updated_at INTEGER,"
                                 "    PRIMARY KEY(plugin, key)"
                                 ")",
+                                nullptr, nullptr, &err);
+    if (err)
+        sqlite3_free(err);
+    REQUIRE(rc == SQLITE_OK);
+}
+
+/// #5551 gap 2: veto every write of the ONE generation key (`__guardian__` /
+/// `meta:policy_generation`), and nothing else, so a persist of the generation fails while the
+/// rest of the store (the lifecycle journal, the rule rows) keeps working. drop_kv_store_table_for_test
+/// cannot do this: it fails every write, so the tick would fail at the journal persist before it
+/// reached the generation. KvStore::set is an upsert, and SQLite fires BEFORE INSERT for the insert
+/// arm and BEFORE UPDATE only when the row exists, so both triggers are needed (settled empirically
+/// on SQLite 3.46.1: either alone leaves a hole). The trigger names carry the yuzu_test_ prefix;
+/// each test has its own database file, so they need no further salt.
+void veto_generation_writes_for_test(const std::filesystem::path& db_path) {
+    ScopedTestSqlite3 db;
+    REQUIRE(sqlite3_open(db_path.string().c_str(), &db.raw) == SQLITE_OK);
+    sqlite3_busy_timeout(db.raw, 5000); // the engine's own connection holds this file open (WAL)
+    char* err = nullptr;
+    const int rc = sqlite3_exec(
+        db.raw,
+        "CREATE TRIGGER yuzu_test_gen_veto_ins BEFORE INSERT ON kv_store "
+        "WHEN NEW.plugin = '__guardian__' AND NEW.key = 'meta:policy_generation' "
+        "BEGIN SELECT RAISE(ABORT, 'yuzu_test injected generation write failure'); END;"
+        "CREATE TRIGGER yuzu_test_gen_veto_upd BEFORE UPDATE ON kv_store "
+        "WHEN NEW.plugin = '__guardian__' AND NEW.key = 'meta:policy_generation' "
+        "BEGIN SELECT RAISE(ABORT, 'yuzu_test injected generation write failure'); END;",
+        nullptr, nullptr, &err);
+    if (err)
+        sqlite3_free(err);
+    REQUIRE(rc == SQLITE_OK);
+}
+void allow_generation_writes_for_test(const std::filesystem::path& db_path) {
+    ScopedTestSqlite3 db;
+    REQUIRE(sqlite3_open(db_path.string().c_str(), &db.raw) == SQLITE_OK);
+    sqlite3_busy_timeout(db.raw, 5000);
+    char* err = nullptr;
+    const int rc = sqlite3_exec(db.raw,
+                                "DROP TRIGGER IF EXISTS yuzu_test_gen_veto_ins;"
+                                "DROP TRIGGER IF EXISTS yuzu_test_gen_veto_upd;",
                                 nullptr, nullptr, &err);
     if (err)
         sqlite3_free(err);
@@ -6832,6 +6873,155 @@ TEST_CASE("#5551 stop() with a retained, unreleased wedge: the ledger is retired
     CHECK(mech.unwatch_completed_count() == 1); // the late subscription WAS made, then disarmed
     CHECK(rt.claim_queue_depth_for_test(r.key) == 0);
     r.require_generation_held();
+}
+
+namespace {
+
+std::size_t count_of(const std::string& haystack, const std::string& needle) {
+    std::size_t n = 0;
+    for (auto at = haystack.find(needle); at != std::string::npos;
+         at = haystack.find(needle, at + needle.size()))
+        ++n;
+    return n;
+}
+
+/// #5551 gap 2, the shared setup: a wedge is parked, expired and retained; the late success lands
+/// and is ADOPTED (a live subscription), and NO tick has run, so the ledger still holds the
+/// retained receipt and the generation is held at 0.
+void land_adopted_success_before_any_tick_5551(LateFailureRig5459& r) {
+    r.park_and_wedge();
+    r.f.mechanism->release_hang();
+    r.await_late_result_landed();
+    REQUIRE(r.f.engine->ack_failed_receipt_count_for_test() == 1);
+    REQUIRE(r.has_live_subscription());
+}
+
+/// The veto proof: the one generation key refuses a write, an unrelated key (a different plugin
+/// namespace, so the guardian namespace gains no stray key) does not. Neither is the tick's own
+/// persist; together they show the veto is scoped to the generation key.
+void install_generation_veto_5551(LateFailureRig5459& r) {
+    veto_generation_writes_for_test(r.f.db_.path);
+    REQUIRE_FALSE(r.f.kv->set("__guardian__", "meta:policy_generation", "999"));
+    REQUIRE(r.f.kv->set("yuzu_test_probe", "k", "1"));
+}
+
+/// ONE tick under the veto, then the state the failed persist must leave: the recovery scan ran
+/// (retained receipt gone, nothing pending, no failed arm), so the tick reached the persist; the
+/// generation is held in memory and on disk (the durable value is compared with the one recorded
+/// before the veto), and the rule stays armed with no teardown.
+void require_held_after_failed_persist_5551(LateFailureRig5459& r,
+                                            const std::optional<std::uint64_t>& durable_before) {
+    r.f.engine->journal_maintenance_tick();
+    REQUIRE(r.f.engine->ack_failed_receipt_count_for_test() == 0);
+    REQUIRE(r.f.engine->ack_pending_count_for_test() == 0);
+    const auto stats = r.f.engine->arm_stats();
+    REQUIRE(stats.has_value());
+    REQUIRE(stats->failed == 0);
+    CHECK(r.f.engine->policy_generation() == 0);
+    CHECK(r.persisted_generation() == durable_before);
+    CHECK(r.has_live_subscription());
+    CHECK(r.f.mechanism->watch_call_count() == 1);
+    CHECK(r.f.mechanism->unwatch_completed_count() == 0);
+    CHECK(r.f.mechanism->watched_snapshot() == std::set<std::string>{r.key});
+}
+
+} // namespace
+
+// #5551 gap 2: the tick's persist FAILS at the Recovered-to-ack step. A wedged arm is retained,
+// its late success lands and is adopted, and the next tick's recovery scan resolves the receipt
+// (so can_advance() is true) and then tries to persist generation 5. A vetoed write must leave the
+// generation HELD at 0 (memory and disk), must not tear the adopted rule down, must keep retrying
+// on every tick, and must acknowledge on the FIRST tick after the store heals, then stay put. A
+// delete-the-table fault cannot stand in: it would fail the journal persist first. The veto is a
+// pair of triggers scoped to the one generation key. The tick-after-heal assertion is "the first
+// tick acknowledges and nothing changes afterwards", not "exactly one physical write": a stable
+// generation does not prove the write count.
+TEST_CASE("#5551 a persist failure at the Recovered-to-ack tick holds the generation without a "
+          "teardown, and the first tick after the store heals acknowledges",
+          "[spark][guardian][reconcile][ack][5459][5551][5551persist]") {
+    LateFailureRig5459 r;
+    land_adopted_success_before_any_tick_5551(r);
+    const auto durable_before = r.persisted_generation();
+    install_generation_veto_5551(r);
+
+    require_held_after_failed_persist_5551(r, durable_before); // ONE tick, then the held state
+    for (int i = 0; i < 5; ++i)                                // still failing, still held
+        require_held_after_failed_persist_5551(r, durable_before);
+
+    allow_generation_writes_for_test(r.f.db_.path);
+    r.f.engine->journal_maintenance_tick(); // the FIRST tick after the heal acknowledges
+    CHECK(r.f.engine->policy_generation() == kHeldGeneration5459);
+    CHECK(r.persisted_generation() == std::optional<std::uint64_t>{kHeldGeneration5459});
+    for (int i = 0; i < 5; ++i) {
+        r.f.engine->journal_maintenance_tick();
+        CHECK(r.f.engine->policy_generation() == kHeldGeneration5459);
+        CHECK(r.persisted_generation() == std::optional<std::uint64_t>{kHeldGeneration5459});
+    }
+    CHECK(r.has_live_subscription());
+    CHECK(r.f.mechanism->watch_call_count() == 1);
+    CHECK(r.f.mechanism->unwatch_completed_count() == 0);
+}
+
+// #5551 gap 2, supplemental: an identical server re-push BETWEEN the failed persist and the retry.
+// This case RECORDS what the code does; it does not presuppose it. The push is a real Reapply (the
+// application fence's detach epoch advances), the healthy rule is skipped rather than torn down
+// and re-armed (#4415: one watch, no unwatch), the held generation does not move in memory or on
+// disk while the veto stands, and once the veto lifts a further push acknowledges and persists it.
+// SKIPs on a host that reads the Service rule Unknown (no system bus), where the rule is
+// deliberately rebuilt and the recorded behaviour would not apply.
+TEST_CASE("#5551 an identical push between the failed persist and the retry: recorded behaviour",
+          "[spark][guardian][reconcile][ack][5459][5551][5551persist2]") {
+    LateFailureRig5459 r;
+    land_adopted_success_before_any_tick_5551(r);
+    r.require_rule_has_known_verdict("r1"); // SKIPs on a host with no system bus
+    const auto durable_before = r.persisted_generation();
+    install_generation_veto_5551(r);
+    require_held_after_failed_persist_5551(r, durable_before);
+
+    const auto fence_before = r.runtime().application_fence_for_test();
+    r.push();
+    // A real Reapply: the full_sync detach bumped the detach epoch exactly once.
+    CHECK(r.runtime().application_fence_for_test().first == fence_before.first + 1);
+    // The healthy rule is skipped, not torn down and re-armed.
+    CHECK(r.f.mechanism->watch_call_count() == 1);
+    CHECK(r.f.mechanism->unwatch_completed_count() == 0);
+    CHECK(r.has_live_subscription());
+    // The held generation did not move, in memory or durably, while the store refuses it.
+    CHECK(r.f.engine->policy_generation() == 0);
+    CHECK(r.persisted_generation() == durable_before);
+
+    allow_generation_writes_for_test(r.f.db_.path);
+    r.push();
+    CHECK(r.f.engine->policy_generation() == kHeldGeneration5459);
+    CHECK(r.persisted_generation() == std::optional<std::uint64_t>{kHeldGeneration5459});
+    CHECK(r.f.mechanism->watch_call_count() == 1);
+    CHECK(r.f.mechanism->unwatch_completed_count() == 0);
+}
+
+// #5551 gap 2: the warning the tick logs when the persist fails. Every assertion above reads
+// engine state, which a deleted spdlog::warn leaves untouched. A LogCapture swap does not reach
+// code in a separate shared library on every toolchain (test_log_capture.hpp, #3355), so the
+// assertion is guarded by an in-band probe: the proof-of-veto write inside the engine's own
+// KvStore logs `KvStore::set step failed` through the same library, and if that is absent from the
+// capture the capture cannot see the agent library and the case SKIPs rather than passing
+// vacuously. Where the probe is present (Linux), the tick's own wording must be there exactly once.
+// The rig is destroyed before the capture stops, so no worker logs through it afterwards.
+TEST_CASE("#5551 the tick's persist-failure warning is logged once",
+          "[spark][guardian][reconcile][ack][5459][5551][5551persistlog]") {
+    yuzu::test::LogCapture cap;
+    {
+        LateFailureRig5459 r;
+        land_adopted_success_before_any_tick_5551(r);
+        const auto durable_before = r.persisted_generation();
+        install_generation_veto_5551(r);
+        require_held_after_failed_persist_5551(r, durable_before); // exactly ONE tick under the veto
+    }
+    cap.stop();
+    const std::string logged = cap.text();
+    if (count_of(logged, "KvStore::set step failed") == 0)
+        SKIP("the log capture does not reach the agent library's spdlog registry on this toolchain "
+             "(#3355): the KvStore::set failure probe is absent");
+    CHECK(count_of(logged, "from the ack-drain tick (kv write returned false)") == 1);
 }
 
 
