@@ -3285,7 +3285,10 @@ static const ToolDef kTools[] = {
      "(no _meta.progressToken support in the 2f scope; polling is the contract here). Use "
      "this instead of N execute_instruction calls when refreshing a device "
      "(cut N round-trips to 1). Each step is {plugin, action, params?}; 1-32 steps, distinct "
-     "(plugin,action). Mirrors POST /api/v1/bundles. Requires Execution:Execute.",
+     "(plugin,action). Mirrors POST /api/v1/bundles. Requires Execution:Execute. A "
+     "service-scoped token is also held to its ITServiceOwner ceiling for Execution:Execute and for every "
+     "step; one step outside it refuses the whole call before anything is sent (-32003), so this "
+     "tool is not a way around a token's ceiling.",
      R"j({"type":"object","properties":{)j"
      R"j("agent_id":{"type":"string","minLength":1,"description":"The single target device — a bundle targets one device"},)j"
      R"j("steps":{"type":"array","minItems":1,"maxItems":32,"description":"1-32 plugin actions to fan out","items":{"type":"object","properties":{)j"
@@ -28039,12 +28042,19 @@ McpServer::HandlerFn McpServer::build_handler(
                 // to add the ceiling. Both fail closed: an unwired ceiling function or an
                 // unreadable ceiling refuses the call, nothing is sent.
                 caller.service_scoped = !session->token_scope_service.empty();
+                if (caller.service_scoped && !service_ceiling_fn_) {
+                    // An unwired function is a permanent misconfiguration, not an outage (the
+                    // same non-retryable answer get_device_live gives); never an admit.
+                    mcp_audit("denied", "service-scoped token blocked: ceiling function not "
+                                        "configured");
+                    res.set_content(a4_error(kInternalError, "service-token ceiling not configured"),
+                                    "application/json");
+                    return;
+                }
                 if (caller.service_scoped) {
                     const auto exec_ceiling =
-                        service_ceiling_fn_
-                            ? service_ceiling_fn_(req, res, *session, "Execution", "Execute",
-                                                  live::CeilingWrite::kWriteResponse)
-                            : ScopedGateOutcome::Unavailable;
+                        service_ceiling_fn_(req, res, *session, "Execution", "Execute",
+                                            live::CeilingWrite::kWriteResponse);
                     if (exec_ceiling != ScopedGateOutcome::Admitted) {
                         mcp_audit("denied", "service-scoped token blocked: Execution:Execute "
                                             "ceiling not admitted");
@@ -28119,12 +28129,14 @@ McpServer::HandlerFn McpServer::build_handler(
                             deny_dispatch_authorization(
                                 step.plugin, step.action, authz_decision.error(),
                                 std::make_pair(
-                                    std::string("service-scoped token does not grant this step; "
-                                                "nothing was sent"),
+                                    std::string("service-scoped token does not grant this step, or "
+                                                "its ceiling could not be read; nothing was sent"),
                                     std::string("the pair must be inside the token's "
                                                 "ITServiceOwner ceiling as well as held by its "
-                                                "minter; ask an administrator to change the "
-                                                "ceiling or use a token without a service scope")));
+                                                "minter; if the authorization store is "
+                                                "unavailable retry shortly, otherwise ask an "
+                                                "administrator to change the ceiling or use a "
+                                                "token without a service scope")));
                         else
                             deny_dispatch_authorization(step.plugin, step.action,
                                                         authz_decision.error());

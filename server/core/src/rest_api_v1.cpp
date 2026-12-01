@@ -4408,8 +4408,8 @@ void RestApiV1::register_routes(
     // POST /api/v1/bundles — dispatch (async). Returns the correlation id; poll
     // GET /api/v1/bundles/{id} for the collated result.
     sink.Post("/api/v1/bundles",
-              [auth_fn, scoped_perm_fn, audit_fn, bundle_orch, exec_visible_fn,
-               metrics_registry](const httplib::Request& req, httplib::Response& res) {
+              [auth_fn, scoped_perm_fn, audit_fn, bundle_orch, exec_visible_fn, metrics_registry,
+               authorize_dispatch_fn](const httplib::Request& req, httplib::Response& res) {
                   // K-R6-01/CDX-R5-02: a bundle targets ONE device, so
                   // authorization is the per-target scoped gate on agent_id
                   // (below, once parsed) -- NOT the targetless global
@@ -4507,6 +4507,93 @@ void RestApiV1::register_routes(
                   }
                   if (!scoped_perm_fn(req, res, "Execution", "Execute", agent_id))
                       return;
+                  // ALL-OR-NOTHING pre-check (#9164 review, UP-2), the MCP twin's dry run: every
+                  // step goes through the shared dispatch authorizer with the caller the dispatch
+                  // will carry BEFORE any step is sent, so one refused step (a missing grant, a
+                  // service-scoped token's ITServiceOwner ceiling, a kill switch) refuses the
+                  // whole bundle instead of fanning out the steps that happened to be admitted.
+                  // The send path still decides each step at the chokepoint (it also sees the
+                  // param-escalated securable, which this dry run does not), so a step that
+                  // passes here can still be refused there and reads `denied` in its audit row.
+                  // Fails CLOSED when the authorizer is unwired.
+                  const bool service_scoped = session && !session->token_scope_service.empty();
+                  {
+                      if (!authorize_dispatch_fn) {
+                          res.status = 500;
+                          res.set_content(detail::a4_error(res, "dispatch authorizer not configured"),
+                                          "application/json");
+                          audit_fn(req, "bundle.dispatch", "failure", "Execution", "",
+                                   std::string("agent=") + agent_id +
+                                       " dispatch authorizer not configured");
+                          return;
+                      }
+                      const yuzu::server::DispatchCaller pre_caller{
+                          .principal = principal,
+                          .exec_visible = exec_visible_fn && session
+                                              ? exec_visible_fn(*session)
+                                              : yuzu::server::authz::deny_all(),
+                          .principal_is_admin = principal_is_admin,
+                          .service_scoped = service_scoped};
+                      for (const auto& step : *specs) {
+                          const auto decision =
+                              authorize_dispatch_fn(pre_caller, step.plugin, step.action);
+                          if (decision)
+                              continue;
+                          const auto& denial = decision.error();
+                          auto text = describe_dispatch_denial(denial.reason, step.plugin,
+                                                               step.action, denial,
+                                                               DenialSurface::kRest);
+                          // A service-scoped token's refusal may be its ceiling, which granting the
+                          // minter the pair does not cure (or an unreadable ceiling): say so, and
+                          // never name a grant.
+                          if (service_scoped &&
+                              denial.reason == yuzu::server::detail::DispatchDenialReason::Forbidden) {
+                              text.message = "service-scoped token does not grant this step, or its "
+                                             "ceiling could not be read; nothing was sent";
+                              text.remediation =
+                                  "the pair must be inside the token's ITServiceOwner ceiling as "
+                                  "well as held by its minter; if the authorization store is "
+                                  "unavailable retry shortly, otherwise change the ceiling or use "
+                                  "a token without a service scope";
+                          }
+                          res.status = 500;
+                          switch (text.cls) {
+                          case DispatchDenialClass::kInvalidParams:
+                              res.status = 400;
+                              break;
+                          case DispatchDenialClass::kPermissionDenied:
+                              res.status = 403;
+                              break;
+                          case DispatchDenialClass::kInternal:
+                              res.status = 500;
+                              break;
+                          }
+                          const std::string_view reason_label = detail::to_string(denial.reason);
+                          spdlog::warn("dispatch denied: {}:{} reason={} securable={} caller={}",
+                                       step.plugin, step.action, reason_label,
+                                       detail::sanitize_detail_value(denial.securable),
+                                       detail::sanitize_detail_value(principal));
+                          if (metrics_registry) {
+                              try {
+                                  metrics_registry
+                                      ->counter("yuzu_server_dispatch_denied_total",
+                                                {{"reason", std::string(reason_label)}})
+                                      .increment();
+                              } catch (...) { // NOLINT(bugprone-empty-catch)
+                                  // observability must never fail the request
+                              }
+                          }
+                          res.set_content(
+                              detail::a4_error(res, text.message, {.remediation = text.remediation}),
+                              "application/json");
+                          (void)audit_fn(req, "bundle.dispatch", "denied", "Execution", "",
+                                         "agent=" + agent_id + " reason=" + std::string(reason_label) +
+                                             " " + detail::sanitize_detail_value(step.plugin) + ":" +
+                                             detail::sanitize_detail_value(step.action) +
+                                             (service_scoped ? " service_scoped=true" : ""));
+                          return;
+                      }
+                  }
                   // Per-step audit bound to this request; the orchestrator stays req-free.
                   auto audit = [&audit_fn, &req](const std::string& verb, const std::string& result,
                                                  const std::string& type, const std::string& id,
@@ -4552,7 +4639,7 @@ void RestApiV1::register_routes(
                       r = bundle_orch->dispatch(agent_id, *specs, principal, audit, exec_visible,
                                                 principal_is_admin,
                                                 yuzu::server::ApprovalProvenance::None,
-                                                session && !session->token_scope_service.empty());
+                                                service_scoped);
                   } catch (const std::exception& e) {
                       audit_fn(req, "bundle.dispatch", "failure", "Execution", "",
                                std::string("agent=") + agent_id + " error=" + e.what());

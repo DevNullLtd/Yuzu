@@ -15456,11 +15456,29 @@ private:
     [[nodiscard]] bool dispatch_has_permission(std::string_view principal,
                                                std::string_view securable,
                                                yuzu::server::authz::Operation op,
-                                               bool service_scoped) const {
+                                               bool service_scoped) {
         // #9162: a service-scoped caller (`DispatchCaller::service_scoped`, stamped by the bundle
         // surfaces) also clears the ITServiceOwner ceiling; every other caller is unchanged.
-        return yuzu::server::visibility::dispatch_permission_for_caller(
-            rbac_store_.get(), principal, securable, op, service_scoped);
+        const char* degraded = nullptr;
+        const bool admitted = yuzu::server::visibility::dispatch_permission_for_caller(
+            rbac_store_.get(), principal, securable, op, service_scoped, &degraded);
+        if (degraded != nullptr) {
+            // An unreadable ceiling refuses the step (fail CLOSED) but is an outage, not a policy
+            // answer: count it under the closed degrade label and say so in the log, which the
+            // chokepoint's own `forbidden` line does not.
+            try {
+                metrics_.counter("yuzu_server_rbac_read_degrade_total", {{"reason", degraded}})
+                    .increment();
+            } catch (...) { // NOLINT(bugprone-empty-catch)
+                // observability must never fail the dispatch
+            }
+            spdlog::warn("dispatch ceiling unreadable (reason={}): refusing {}:{} for a "
+                         "service-scoped caller {}",
+                         degraded, yuzu::server::detail::sanitize_detail_value(securable),
+                         yuzu::server::authz::to_string(op),
+                         yuzu::server::detail::sanitize_detail_value(principal));
+        }
+        return admitted;
     }
 
     std::expected<detail::ClassifiedCommand, detail::DispatchDenial> build_classified_command(

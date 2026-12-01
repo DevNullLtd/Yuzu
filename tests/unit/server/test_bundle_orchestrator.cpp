@@ -204,6 +204,14 @@ TEST_CASE("orchestrator audits a step the dispatch chokepoint refused as denied,
     REQUIRE(rows.size() == 2);
     CHECK(rows[0].second.rfind("denied|", 0) == 0);
     CHECK(rows[0].second.find("reason=forbidden") != std::string::npos);
+    CHECK(rows[0].second.find("service_scoped") == std::string::npos); // an ordinary caller's refusal
+    // The same refusal for a service-scoped token says so: the cause may be the ceiling.
+    rows.clear();
+    (void)orch.dispatch("agent-1", two_steps(), "alice", sink, std::nullopt, false,
+                        yuzu::server::ApprovalProvenance::None, /*service_scoped=*/true);
+    REQUIRE(rows.size() == 2);
+    CHECK(rows[0].second.find("service_scoped=true") != std::string::npos);
+    CHECK(rows[1].second.find("service_scoped") == std::string::npos); // no denial, no marker
     CHECK(rows[1].second.rfind("no_agents|", 0) == 0);
     CHECK(rows[1].second.find("reason=") == std::string::npos);
 }

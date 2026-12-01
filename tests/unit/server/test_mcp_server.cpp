@@ -66851,6 +66851,27 @@ TEST_CASE("MCP get_device_live process_tree: the connections pair is optional da
         CHECK(p["connections_omitted_reason"] == "gate_unreadable");
         CHECK(t.f.probe.all_calls.size() == 1);
     }
+    SECTION("the second pair revoked BETWEEN the two decisions: the re-decision omits the connections, one dispatch (#9164 review)") {
+        TreeMcp t{db.dsn()};
+        t.f.ts.mock_token_scope_service = "A";
+        int infra_asks = 0;
+        t.f.ceiling_answer = [&](const std::string& pair) {
+            // Admitted at the first decision (before the requested row), refused at the re-decision.
+            if (pair == "Infrastructure:Read" && ++infra_asks >= 2)
+                return yuzu::server::ScopedGateOutcome::Denied;
+            return yuzu::server::ScopedGateOutcome::Admitted;
+        };
+        t.answer("WS-win", kMcpTreeRows, nullptr);
+        t.f.start();
+        const auto p = live_payload(t.f.call("WS-win", "process_tree"));
+        CHECK(infra_asks == 2);
+        CHECK(p["count"] == 3);
+        CHECK(p["connections_omitted"] == true);
+        CHECK(p["connections_omitted_reason"] == "dispatch_denied");
+        REQUIRE(t.f.probe.all_calls.size() == 1); // the second command was never sent
+        CHECK(t.f.probe.all_calls[0].plugin == "processes");
+        CHECK(mcp_lease_returned(t.f));
+    }
     SECTION("the tree's own pair refused: the call is refused, nothing is dispatched, the second is not asked") {
         TreeMcp t{db.dsn()};
         t.f.ts.mock_token_scope_service = "A";

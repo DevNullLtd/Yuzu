@@ -74,6 +74,12 @@ struct BundleHarness {
     bool is_admin = true;
     /// #9162: non-empty makes the harness session a service-scoped API token.
     std::string token_scope_service;
+    /// The dry-run authorizer the route runs on every step before it sends any (#9164 review). A
+    /// step whose `plugin.action` equals `deny_step` is refused Forbidden (a missing grant or the
+    /// ceiling); `wire_authorizer=false` leaves it unwired (the route then fails CLOSED).
+    std::string deny_step;
+    bool wire_authorizer = true; ///< set by the constructor (routes are registered there)
+    std::vector<std::string> authorized; ///< every `plugin.action` the authorizer was asked about
     int dispatch_sent = 1;
     bool wire_dispatch = true;
     // K-R6-01: the REST bundle route now gates per-target on scoped_perm_fn.
@@ -96,8 +102,9 @@ struct BundleHarness {
     bool wire_exec_visible{true};
 
     explicit BundleHarness(pg::PgPool& pool, bool with_dispatch = true, bool with_scope = true,
-                           bool with_exec_visible = true)
-        : store(pool), wire_dispatch(with_dispatch), wire_exec_visible(with_exec_visible) {
+                           bool with_exec_visible = true, bool with_authorizer = true)
+        : store(pool), wire_dispatch(with_dispatch), wire_exec_visible(with_exec_visible),
+          wire_authorizer(with_authorizer) {
         REQUIRE(store.is_open());
 
         auto auth_fn = [this](const httplib::Request&,
@@ -169,8 +176,38 @@ struct BundleHarness {
                                                                -> yuzu::server::authz::VisibleSet {
                                       return exec_visible_override;
                                   }}
-                                : RestApiV1::ExecVisibleFn{});
+                                : RestApiV1::ExecVisibleFn{},
+                            /*list_read_fn=*/{}, /*fleet_read_fn=*/{}, /*agents_fn=*/{},
+                            /*response_visible_set_fn=*/{}, /*verify_api=*/nullptr,
+                            /*device_api=*/nullptr, /*dex_api=*/nullptr, /*dex_perf_api=*/nullptr,
+                            /*guardian_api=*/nullptr, /*tier_policy_fn=*/{},
+                            wire_authorizer
+                                ? RestApiV1::AuthorizeDispatchFn{[this](
+                                      const yuzu::server::DispatchCaller& caller,
+                                      std::string_view plugin, std::string_view action)
+                                      -> std::expected<yuzu::server::CommandCapability,
+                                                       yuzu::server::detail::DispatchDenial> {
+                                      authorized.push_back(std::string(plugin) + "." +
+                                                           std::string(action));
+                                      last_pre_caller = caller;
+                                      if (!deny_step.empty() && authorized.back() == deny_step)
+                                          return std::unexpected(yuzu::server::detail::DispatchDenial{
+                                              yuzu::server::detail::DispatchDenialReason::Forbidden,
+                                              "UserManagement", yuzu::server::authz::Operation::Read});
+                                      return yuzu::server::CommandCapability{
+                                          .plugin = "unused",
+                                          .action = "unused",
+                                          .dispatch_class = yuzu::server::DispatchClass::ReadOnly,
+                                          .mutability = yuzu::server::Mutability::None,
+                                          .securable = "Execution",
+                                          .operation = yuzu::server::authz::Operation::Read,
+                                          .risk_tier = yuzu::server::authz::RiskTier::Low,
+                                          .system_reserved = false,
+                                          .execute_gate = yuzu::server::ExecuteGate::None};
+                                  }}
+                                : RestApiV1::AuthorizeDispatchFn{});
     }
+    yuzu::server::DispatchCaller last_pre_caller; ///< the caller the pre-check was given
 
     nlohmann::json post(const std::string& path, const std::string& body, int& status) {
         auto res = sink.dispatch("POST", path, body);
@@ -317,6 +354,62 @@ TEST_CASE("POST /api/v1/bundles stamps service_scoped on every step of a service
         REQUIRE(status == 202);
         REQUIRE(h.calls.size() == 1);
         CHECK_FALSE(h.calls[0].caller.service_scoped);
+    }
+}
+
+TEST_CASE("POST /api/v1/bundles refuses the WHOLE bundle when the dry run refuses any step: nothing is sent (#9164 review)",
+          "[pg][bundle][rest][9162]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    const std::string body =
+        R"({"agent_id":"agent-1","steps":[{"plugin":"os_info","action":"uptime"},{"plugin":"users","action":"logged_on"}]})";
+    SECTION("an admitted bundle asks the authorizer about every step with the caller the dispatch carries") {
+        BundleHarness h(pool);
+        h.token_scope_service = "payments";
+        int status = 0;
+        h.post("/api/v1/bundles", body, status);
+        CHECK(status == 202);
+        CHECK(h.authorized == std::vector<std::string>{"os_info.uptime", "users.logged_on"});
+        CHECK(h.last_pre_caller.service_scoped);
+        CHECK(h.last_pre_caller.principal == "alice");
+        CHECK(h.calls.size() == 2);
+    }
+    SECTION("the second step refused: 403, no step sent, one denied audit row naming the pair") {
+        BundleHarness h(pool);
+        h.deny_step = "users.logged_on";
+        int status = 0;
+        auto j = h.post("/api/v1/bundles", body, status);
+        CHECK(status == 403);
+        CHECK(h.calls.empty()); // the first, admitted step was NOT sent either
+        REQUIRE(h.audits.size() == 1);
+        CHECK(h.audits[0].verb == "bundle.dispatch");
+        CHECK(h.audits[0].result == "denied");
+        CHECK(h.audits[0].detail.find("reason=forbidden users:logged_on") != std::string::npos);
+        CHECK(h.audits[0].detail.find("service_scoped") == std::string::npos);
+        (void)j;
+    }
+    SECTION("a service-scoped token's refusal names the ceiling and no grant") {
+        BundleHarness h(pool);
+        h.token_scope_service = "payments";
+        h.deny_step = "users.logged_on";
+        int status = 0;
+        auto j = h.post("/api/v1/bundles", body, status);
+        CHECK(status == 403);
+        CHECK(h.calls.empty());
+        REQUIRE(h.audits.size() == 1);
+        CHECK(h.audits[0].detail.find("service_scoped=true") != std::string::npos);
+        const std::string dumped = j.dump();
+        CHECK(dumped.find("ITServiceOwner ceiling") != std::string::npos);
+        CHECK(dumped.find("\"permission\"") == std::string::npos); // clause 5: no grant is named
+    }
+    SECTION("an unwired authorizer fails CLOSED: 500, nothing sent") {
+        // The routes are registered at construction, so the authorizer is left empty there.
+        BundleHarness unwired(pool, /*with_dispatch=*/true, /*with_scope=*/true,
+                              /*with_exec_visible=*/true, /*with_authorizer=*/false);
+        int status = 0;
+        unwired.post("/api/v1/bundles", body, status);
+        CHECK(status == 500);
+        CHECK(unwired.calls.empty());
     }
 }
 

@@ -11,6 +11,7 @@
  */
 
 #include "engine_aware_visibility.hpp"
+#include "pg/pg_pool.hpp" // PgPool: an unreachable store for the degrade-reason case
 
 #include "agent_registry.hpp"          // classify_and_authorize_dispatch: the REAL chokepoint decision
 #include "capability_fragments.hpp"    // the SHIPPED composed catalogue
@@ -531,5 +532,33 @@ TEST_CASE("service-scoped caller: the dispatch binder adds the ITServiceOwner ce
     SECTION("an unavailable store refuses a service-scoped caller (fail closed)") {
         CHECK_FALSE(vis::dispatch_permission_for_caller(nullptr, "admin-9162", "Infrastructure",
                                                         authz::Operation::Read, true));
+    }
+    SECTION("an unreadable ceiling refuses and reports the degrade reason; a denial reports none (#9164 review)") {
+        const char* reason = nullptr;
+        // A definitive deny (UserManagement is outside the ceiling): no degrade reason.
+        CHECK_FALSE(vis::dispatch_permission_for_caller(&r.rbac, "admin-9162", "UserManagement",
+                                                        authz::Operation::Read, true, &reason));
+        CHECK(reason == nullptr);
+        // An admit reports none either.
+        CHECK(vis::dispatch_permission_for_caller(&r.rbac, "admin-9162", "Infrastructure",
+                                                  authz::Operation::Read, true, &reason));
+        CHECK(reason == nullptr);
+        // A store whose database cannot be reached: the ceiling read is Degraded, which refuses
+        // and says why (the caller counts it under yuzu_server_rbac_read_degrade_total).
+        const char* env = yuzu::test::pg_admin_dsn_env();
+        if (env == nullptr)
+            SKIP("YUZU_TEST_POSTGRES_DSN not set");
+        std::string bad_dsn = env;
+        const auto slash = bad_dsn.rfind('/');
+        REQUIRE(slash != std::string::npos);
+        bad_dsn = bad_dsn.substr(0, slash + 1) + "yuzu_test_definitely_nonexistent_db";
+        yuzu::server::pg::PgPool bad_pool{{.conninfo = bad_dsn, .size = 1}};
+        RbacStore bad_rbac{bad_pool};
+        REQUIRE_FALSE(bad_rbac.is_open());
+        CHECK_FALSE(vis::dispatch_permission_for_caller(&bad_rbac, "admin-9162", "Infrastructure",
+                                                        authz::Operation::Read, true, &reason));
+        REQUIRE(reason != nullptr);
+        CHECK((std::string_view(reason) == "query_error" ||
+               std::string_view(reason) == "pool_acquire_timeout"));
     }
 }

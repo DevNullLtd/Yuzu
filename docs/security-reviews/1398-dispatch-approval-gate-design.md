@@ -176,8 +176,10 @@ meaning would corrupt audit rows.
 API token's session) joins these two as a field the orchestrator must thread to every
 step. It is not an approval field and only narrows: the permission binder adds the
 ITServiceOwner ceiling for a flagged caller, so a bundle step cannot exceed the token's
-ceiling on its minter's grant. It is stamped by `derive_dispatch_caller`; a NEW
-construction site that rebuilds a caller for a session must carry it.
+ceiling on its minter's grant. It is stamped by `derive_dispatch_caller`, so every
+session-derived caller carries it; a hand-built caller (the REST `caller_from_session`
+helpers, MCP `quarantine_caller`, `DeploymentRoutes::caller_from_session`) does not, and a
+NEW construction site that rebuilds a caller for a session must carry it.
 
 **F-fix (security, Decision 5 requirement 1) — provenance is typed, not a bare
 bool.** The original `bool approval_satisfied` would read, on a deployment

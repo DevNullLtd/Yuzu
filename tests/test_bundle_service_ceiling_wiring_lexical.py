@@ -15,7 +15,8 @@ TRIPWIRE, not proof. Pinned, on comment-stripped text with string contents blank
      `visibility::dispatch_permission_for_caller(`; `derive_dispatch_caller` stamps
      `.service_scoped = !sess.token_scope_service.empty()`;
   2. bundle_orchestrator.cpp threads `.service_scoped = service_scoped` into the per-step caller;
-  3. rest_api_v1.cpp has exactly one `bundle_orch->dispatch(` and it passes `token_scope_service`;
+  3. rest_api_v1.cpp has exactly one `bundle_orch->dispatch(`, passing `service_scoped` (derived once from
+     `session->token_scope_service`), and runs the all-or-nothing `authorize_dispatch_fn(pre_caller` pre-check;
   4. mcp_server.cpp has exactly one `bundle_orch->dispatch(`, passing `caller.service_scoped`, the
      handler stamps `caller.service_scoped = ...token_scope_service.empty()`, and the
      Execution:Execute ceiling call (`service_ceiling_fn_(`) sits before the per-step pre-check
@@ -80,8 +81,13 @@ def rest_problems(src: str) -> list[str]:
     calls = _dispatch_calls(lexh.code_only(src))
     if len(calls) != 1:
         return [f"rest_api_v1.cpp: expected exactly 1 bundle_orch->dispatch(, found {len(calls)}"]
-    if "token_scope_service" not in calls[0]:
-        return ["rest_api_v1.cpp: bundle_orch->dispatch( must pass the session's token_scope_service state"]
+    t = lexh.code_only(src)
+    if not re.search(r"\bservice_scoped\b", calls[0]):
+        return ["rest_api_v1.cpp: bundle_orch->dispatch( must pass the service_scoped flag"]
+    if len(re.findall(r"const\s+bool\s+service_scoped\s*=\s*session\s*&&\s*!session->token_scope_service\.empty\(\)", t)) != 1:
+        return ["rest_api_v1.cpp: service_scoped must be derived once from session->token_scope_service"]
+    if "authorize_dispatch_fn(pre_caller" not in t:
+        return ["rest_api_v1.cpp: the bundle route must run the all-or-nothing authorizer pre-check"]
     return []
 
 
@@ -136,7 +142,10 @@ def self_test(server: str, orch: str, rest: str, mcp: str) -> list[str]:
     expect_fail("an orchestrator that drops the flag", orch_problems,
                 orch.replace(".service_scoped = service_scoped", ".service_scoped = false", 1))
     expect_fail("a REST dispatch without the flag", rest_problems,
-                rest.replace("session && !session->token_scope_service.empty()", "false", 1))
+                rest.replace("yuzu::server::ApprovalProvenance::None,\n                                                service_scoped);",
+                             "yuzu::server::ApprovalProvenance::None,\n                                                false);", 1))
+    expect_fail("a REST bundle route without the pre-check", rest_problems,
+                rest.replace("authorize_dispatch_fn(pre_caller", "other_fn(pre_caller", 1))
     expect_fail("an MCP dispatch without the flag", mcp_problems,
                 mcp.replace("                        caller.service_scoped);", "                        false);", 1))
     expect_fail("a missing MCP ceiling check", mcp_problems, mcp.replace("service_ceiling_fn_(req, res, *session", "other_fn_(req, res, *session", 1))

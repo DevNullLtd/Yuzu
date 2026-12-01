@@ -134,6 +134,12 @@ BundleOrchestrator::dispatch(const std::string& agent_id, const std::vector<Bund
                          s.action, correlation, e.what());
             ok = false;
             command_id.clear();
+        } catch (...) { // same isolation for a non-standard throw: the manifest is ALWAYS stored
+            spdlog::warn("BundleOrchestrator: dispatch threw a non-standard exception for step "
+                         "{}.{} ({})",
+                         s.plugin, s.action, correlation);
+            ok = false;
+            command_id.clear();
         }
         if (ok)
             ++ok_count;
@@ -153,10 +159,18 @@ BundleOrchestrator::dispatch(const std::string& agent_id, const std::vector<Bund
                       ok ? "dispatched" : (denial_label.empty() ? "no_agents" : "denied"), "Agent",
                       agent_id,
                       "correlation_id=" + correlation +
-                          (denial_label.empty() ? std::string{} : " reason=" + denial_label));
+                          (denial_label.empty() ? std::string{} : " reason=" + denial_label) +
+                          // The caller was a service-scoped token: the refusal may be its
+                          // ITServiceOwner ceiling rather than the minter's grant (#9162).
+                          (denial_label.empty() || !service_scoped ? std::string{}
+                                                                   : std::string(" service_scoped=true")));
             } catch (const std::exception& e) {
                 spdlog::warn("BundleOrchestrator: audit sink threw for step {}.{} ({}): {}",
                              s.plugin, s.action, correlation, e.what());
+            } catch (...) { // a non-standard throw must not skip the manifest store below
+                spdlog::warn("BundleOrchestrator: audit sink threw a non-standard exception for "
+                             "step {}.{} ({})",
+                             s.plugin, s.action, correlation);
             }
         }
     }

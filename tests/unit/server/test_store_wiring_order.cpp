@@ -926,9 +926,11 @@ TEST_CASE("server.cpp: every username-keyed resolver seam delegates to the engin
         CHECK(seam("dispatch_has_permission(",
                    R"(dispatch_has_permission\(\s*std::string_view principal,)"
                    R"(\s*std::string_view securable,\s*yuzu::server::authz::Operation op,)"
-                   R"(\s*bool service_scoped\s*\)\s*const\s*\{)"
-                   R"(\s*[^;]*?return yuzu::server::visibility::dispatch_permission_for_caller\()"
-                   R"(\s*rbac_store_\.get\(\),\s*principal,\s*securable,\s*op,\s*service_scoped\s*\);)") == 1);
+                   R"(\s*bool service_scoped\s*\)\s*\{)"
+                   R"(\s*const char\* degraded = nullptr;)"
+                   R"(\s*const bool admitted = yuzu::server::visibility::dispatch_permission_for_caller\()"
+                   R"(\s*rbac_store_\.get\(\),\s*principal,\s*securable,\s*op,\s*service_scoped,)"
+                   R"(\s*&degraded\s*\);)") == 1);
     }
     {
         INFO("seam: response_agent_in_scope");
