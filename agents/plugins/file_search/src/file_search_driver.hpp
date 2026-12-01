@@ -328,7 +328,8 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
             return in.pattern.evaluate(name);
         };
         // A path the NTFS source resolved was never walked: the walk's outcome for the folders on its way is
-        // applied here, once per folder per slice.
+        // applied here, once per folder per slice. Each such label is the unit's mount point plus the resolved
+        // path, so what lies below the volume is what follows the mount point.
         const bool from_records = in.unit.source == UnitSource::ntfs_enum;
         std::set<std::string> refused_folders;
         const auto refuse_folder = [&](std::string folder, fsr::GapCause cause) {
@@ -341,7 +342,7 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
         const auto first_dataless = [&](const std::string& dir) {
             ci::DirEntry hops_only;
             hops_only.type = Type::dir;
-            for (std::size_t at = dir.find('/', in.unit.walk_root.size() + 1); at != std::string::npos;
+            for (std::size_t at = dir.find('/', in.unit.mount_point.size() + 1); at != std::string::npos;
                  at = dir.find('/', at + 1)) {
                 const std::string prefix = dir.substr(0, at);
                 if (leg.facts(prefix, hops_only).extents.note == win_rules::kNoteDatalessFolder)
@@ -355,8 +356,8 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
             const bool is_dir = e.type == Type::dir;
             // The walk never enters a folder deeper than a Position names, and the leg cannot hop that far.
             if (from_records && static_cast<std::size_t>(std::count(
-                                    dir.begin() + static_cast<std::ptrdiff_t>(in.unit.walk_root.size()), dir.end(), '/')) >
-                                    fsr::kMaxPositionDepth)
+                                    dir.begin() + static_cast<std::ptrdiff_t>(in.unit.mount_point.size()), dir.end(),
+                                    '/')) > fsr::kMaxPositionDepth)
                 return refuse_folder(dir, fsr::GapCause::depth);
             const std::string full = ci::walk_detail::join(dir, e.name);
             DirTally& tally = per_dir[dir];
