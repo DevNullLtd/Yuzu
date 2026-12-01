@@ -22,7 +22,8 @@ namespace yuzu::test {
 inline std::string authorized_pairs_for(const std::string& yaml,
                                         yuzu::server::InstructionStore* instructions = nullptr) {
     nlohmann::json pairs = nlohmann::json::object();
-    for (const auto& id : yuzu::server::PolicyStore::peek_fragment_instructions(yaml)) {
+    for (const auto& named : yuzu::server::PolicyStore::peek_fragment_instructions(yaml)) {
+        const auto& id = named.id;
         std::string plugin = "test";
         std::string action = "pair";
         if (instructions) {

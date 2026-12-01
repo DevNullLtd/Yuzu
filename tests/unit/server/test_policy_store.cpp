@@ -2157,10 +2157,16 @@ std::string status_of(PolicyStore& store, const std::string& policy_id, const st
 
 TEST_CASE("PolicyStore: peek_fragment_instructions names the check, fix and postCheck instructions",
           "[policy_store][blocked]") {
-    CHECK(PolicyStore::peek_fragment_instructions(kFullFragment) ==
+    // The dispatch seam ignores the role, so this existing check compares the ids only.
+    const auto ids_of = [](const std::string& yaml) {
+        std::vector<std::string> ids;
+        for (const auto& named : PolicyStore::peek_fragment_instructions(yaml))
+            ids.push_back(named.id);
+        return ids;
+    };
+    CHECK(ids_of(kFullFragment) ==
           std::vector<std::string>{"get_service_status", "start_service", "get_service_status"});
-    CHECK(PolicyStore::peek_fragment_instructions(kCheckOnlyNoFix) ==
-          std::vector<std::string>{"check_disk_space"});
+    CHECK(ids_of(kCheckOnlyNoFix) == std::vector<std::string>{"check_disk_space"});
     CHECK(PolicyStore::peek_fragment_instructions("kind: PolicyFragment\n").empty());
     CHECK(PolicyStore::peek_fragment_instructions("").empty());
 }

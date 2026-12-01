@@ -141,12 +141,21 @@ public:
     /// helper because route layers should not own YAML parsing themselves.
     static std::string peek_fragment_name(const std::string& yaml_source);
 
-    /// The instruction ids a fragment's YAML names, in the order check, fix, postCheck,
-    /// empty ones skipped, without parsing or validating the whole fragment. Used by the
-    /// authoring routes to ask the evaluator whether a pair may be dispatched before the
-    /// fragment is accepted. Defined here, beside `peek_fragment_name`, for the same
-    /// reason: route layers should not own YAML parsing.
-    static std::vector<std::string> peek_fragment_instructions(const std::string& yaml_source);
+    /// One instruction id a fragment's YAML names, with the section that names it. Two strings,
+    /// so a named struct and not a pair: a swapped (role, id) must not compile quietly.
+    struct PeekedInstruction {
+        std::string role; ///< "check", "fix" or "postCheck"
+        std::string id;
+    };
+
+    /// The instructions a fragment's YAML names, in the order check, fix, postCheck, empty ones
+    /// skipped, without parsing or validating the whole fragment. Used by the authoring routes
+    /// to ask the evaluator whether a pair may be dispatched, and to authorise the author for
+    /// each pair, before the fragment is accepted. `role` names the section for an operator-facing
+    /// refusal; callers that only need the ids (the dispatch seam ignores the role) read `.id`.
+    /// Defined here, beside `peek_fragment_name`, for the same reason: route layers should not
+    /// own YAML parsing.
+    static std::vector<PeekedInstruction> peek_fragment_instructions(const std::string& yaml_source);
 
     /// The fragment a policy's YAML names (the `fragment:` value `create_policy` reads), or ""
     /// when it names none. Lets the authoring routes look the fragment up before the policy is

@@ -437,14 +437,20 @@ std::string PolicyStore::peek_policy_fragment(const std::string& yaml_source) {
     return extract_yaml_value(yaml_source, "fragment");
 }
 
-std::vector<std::string> PolicyStore::peek_fragment_instructions(const std::string& yaml_source) {
-    std::vector<std::string> out;
+std::vector<PolicyStore::PeekedInstruction>
+PolicyStore::peek_fragment_instructions(const std::string& yaml_source) {
+    std::vector<PeekedInstruction> out;
     // The same section paths `create_fragment` reads, so the two cannot disagree on which
     // instructions a fragment names.
-    for (const char* section : {"spec.check", "spec.fix", "spec.postCheck"}) {
-        auto id = extract_yaml_value(extract_yaml_section(yaml_source, section), "instruction");
+    struct Section {
+        const char* role;
+        const char* path;
+    };
+    for (const Section s : {Section{"check", "spec.check"}, Section{"fix", "spec.fix"},
+                            Section{"postCheck", "spec.postCheck"}}) {
+        auto id = extract_yaml_value(extract_yaml_section(yaml_source, s.path), "instruction");
         if (!id.empty())
-            out.push_back(std::move(id));
+            out.push_back({s.role, std::move(id)});
     }
     return out;
 }

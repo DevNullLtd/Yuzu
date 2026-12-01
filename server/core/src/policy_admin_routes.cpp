@@ -214,9 +214,11 @@ void PolicyAdminRoutes::register_routes(HttpRouteSink& sink,
 
             // G01: refuse early a fragment that names an instruction policy evaluation will not
             // dispatch. Advisory: the dispatch check is the control.
-            if (refuse_unusable_instructions(req, res,
-                                             PolicyStore::peek_fragment_instructions(yaml_source),
-                                             "policy_fragment.create", "policy_fragment",
+            std::vector<std::string> named_ids; // the dispatch seam ignores the role
+            for (const auto& named : PolicyStore::peek_fragment_instructions(yaml_source))
+                named_ids.push_back(named.id);
+            if (refuse_unusable_instructions(req, res, named_ids, "policy_fragment.create",
+                                             "policy_fragment",
                                              PolicyStore::peek_fragment_name(yaml_source)))
                 return;
 
