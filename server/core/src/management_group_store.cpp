@@ -439,29 +439,10 @@ ManagementGroupStore::get_children(const std::string& parent_id) const {
 std::expected<void, std::string> ManagementGroupStore::update_group(const ManagementGroup& group) {
     if (!open_)
         return std::unexpected("database not open");
+    if (!group.parent_id.empty() && group.parent_id == group.id)
+        return std::unexpected("group cannot be its own parent");
 
-    // Validate parent_id at the store layer so no direct caller can introduce a
-    // cycle (the REST handler has its own checks).
-    if (!group.parent_id.empty()) {
-        if (group.parent_id == group.id)
-            return std::unexpected("group cannot be its own parent");
-        auto parent = get_group(group.parent_id);
-        if (!parent)
-            return std::unexpected("parent group not found");
-        auto ancestors = get_ancestor_ids(group.parent_id);
-        if (!ancestors)
-            return std::unexpected("failed to resolve ancestor chain (store degraded)");
-        if (std::find(ancestors->begin(), ancestors->end(), group.id) != ancestors->end())
-            return std::unexpected("re-parenting would create a cycle");
-        // +1 because `group` itself becomes a new level below `parent`.
-        if (ancestors->size() + 1 >= 5)
-            return std::unexpected("maximum hierarchy depth (5) exceeded");
-    }
-
-    auto lease = pool_.try_acquire_for(kWriteTimeout);
-    if (!lease)
-        return std::unexpected("pool acquire timed out");
-    std::vector<std::optional<std::string>> params{
+    const std::vector<std::optional<std::string>> params{
         sanitize_pg_text(group.name),
         sanitize_pg_text(group.description),
         group.parent_id.empty() ? std::nullopt
@@ -472,20 +453,152 @@ std::expected<void, std::string> ManagementGroupStore::update_group(const Manage
             : std::optional<std::string>(sanitize_pg_text(group.scope_expression)),
         std::to_string(now_secs()),
         sanitize_pg_text(group.id)};
-    pg::PgResult r = pg::exec_params(
-        lease.get(),
+    constexpr const char* kUpdateSql =
         "UPDATE management_group_store.management_groups SET name = $1, description = $2, "
         "parent_id = $3, membership_type = $4, scope_expression = $5, updated_at = $6::bigint "
-        "WHERE id = $7",
-        params);
-    if (r.status() != PGRES_COMMAND_OK) {
-        if (is_group_name_conflict(r.get()))
-            return std::unexpected("a group with that name already exists");
-        return std::unexpected(std::string("update failed: ") + PQerrorMessage(lease.get()));
+        "WHERE id = $7";
+    // The UPDATE and its answers, on the connection `c` (a lease or a transaction): the existing
+    // error texts, unchanged.
+    const auto run_update = [&](PGconn* c) -> std::expected<void, std::string> {
+        pg::PgResult r = pg::exec_params(c, kUpdateSql, params);
+        if (r.status() != PGRES_COMMAND_OK) {
+            if (is_group_name_conflict(r.get()))
+                return std::unexpected("a group with that name already exists");
+            return std::unexpected(std::string("update failed: ") + PQerrorMessage(c));
+        }
+        if (std::string_view(PQcmdTuples(r.get())) == "0")
+            return std::unexpected("group not found");
+        return {};
+    };
+
+    if (group.parent_id.empty()) {
+        // No new parent: nothing to check for a cycle, one statement.
+        auto lease = pool_.try_acquire_for(kWriteTimeout);
+        if (!lease)
+            return std::unexpected("pool acquire timed out");
+        return run_update(lease.get());
     }
-    if (std::string_view(PQcmdTuples(r.get())) == "0")
-        return std::unexpected("group not found");
-    return {};
+
+    // A new parent: the cycle and depth checks and the UPDATE run in ONE transaction that holds
+    // row locks on the group and on the new parent's ancestor chain (the parent included). Another
+    // re-parent changes a parent pointer only while holding that row's lock, so the chain read
+    // after the locks are taken is the chain the UPDATE lands on: two concurrent re-parents that
+    // would form a cycle together queue on the shared rows, and the second one then sees the
+    // first one's pointer and is refused.
+    //
+    // Lock order: ids ascending within one statement (`ORDER BY id FOR UPDATE`), the same
+    // order the subtree lock of `delete_group_recording_grants` takes in its first pass, so the
+    // two cannot wait on each other in a cycle. Like that function, the statement repeats (a
+    // fresh snapshot each time) until two consecutive passes lock the same set, at most
+    // kMaxSubtreeLockPasses; a group first seen on a later pass is locked after the rows already
+    // held, which is not id order, so a deadlock with a delete or another re-parent remains
+    // possible when a pass after the first is needed (the database aborts one side, which
+    // answers the store fault below). The answers of every refusal are the ones this function
+    // always gave.
+    const std::string anc_cte =
+        "WITH RECURSIVE anc(id, parent_id, depth) AS ("
+        "  SELECT id, parent_id, 0 FROM management_group_store.management_groups WHERE id = $1"
+        "  UNION ALL"
+        "  SELECT g.id, g.parent_id, a.depth + 1"
+        "    FROM management_group_store.management_groups g"
+        "    JOIN anc a ON g.id = a.parent_id"
+        "   WHERE a.depth < " +
+        std::to_string(kMaxHierarchyDepth) + ") ";
+    const std::string lock_sql =
+        anc_cte + "SELECT id FROM management_group_store.management_groups "
+                  "WHERE id IN (SELECT id FROM anc) OR id = $2 ORDER BY id FOR UPDATE";
+    const std::string chain_sql =
+        anc_cte + "SELECT DISTINCT id FROM anc WHERE id <> $1"; // as get_ancestor_ids
+    const std::string parent = sanitize_pg_text(group.parent_id);
+    const std::string self = sanitize_pg_text(group.id);
+    const CommitFaultForTest fault = commit_fault_.load();
+
+    bool entered = false;
+    std::string answer;  // the refusal or fault to return when the callback returns false
+    std::string failure; // the failing step, logged here
+    bool committed = false;
+    try {
+        committed = pool_.with_txn_for(kWriteTimeout, [&](PGconn* c) -> bool {
+            entered = true;
+            std::vector<std::string> locked;
+            std::vector<std::string> previous;
+            bool settled = false;
+            for (int pass = 0; pass < kMaxSubtreeLockPasses && !settled; ++pass) {
+                pg::PgResult lock = pg::exec_params(c, lock_sql.c_str(),
+                                                    std::vector<std::string>{parent, self});
+                if (lock.status() != PGRES_TUPLES_OK) {
+                    failure = std::string("lock: ") + PQerrorMessage(c);
+                    answer = "update failed: could not lock the groups";
+                    return false;
+                }
+                locked.clear();
+                for (int i = 0; i < PQntuples(lock.get()); ++i)
+                    locked.push_back(text_col(lock.get(), i, 0));
+                settled = (locked == previous) && fault != CommitFaultForTest::kNeverSettle;
+                previous = locked;
+            }
+            if (!settled) {
+                failure = "lock: the set of groups to lock did not settle";
+                answer = "update failed: could not lock the groups";
+                return false;
+            }
+            const auto held = [&locked](const std::string& gid) {
+                return std::find(locked.begin(), locked.end(), gid) != locked.end();
+            };
+            if (!held(parent)) {
+                answer = "parent group not found";
+                return false;
+            }
+            pg::PgResult chain =
+                pg::exec_params(c, chain_sql.c_str(), std::vector<std::string>{parent});
+            if (chain.status() != PGRES_TUPLES_OK) {
+                failure = std::string("ancestors: ") + PQerrorMessage(c);
+                answer = "failed to resolve ancestor chain (store degraded)";
+                return false;
+            }
+            std::size_t chain_size = 0;
+            for (int i = 0; i < PQntuples(chain.get()); ++i) {
+                ++chain_size;
+                if (text_col(chain.get(), i, 0) == self) {
+                    answer = "re-parenting would create a cycle";
+                    return false;
+                }
+            }
+            // +1 because `group` itself becomes a new level below the parent.
+            if (chain_size + 1 >= 5) {
+                answer = "maximum hierarchy depth (5) exceeded";
+                return false;
+            }
+            auto updated = run_update(c);
+            if (!updated) {
+                answer = updated.error();
+                if (answer.starts_with("update failed: "))
+                    failure = "update: " + answer;
+                return false;
+            }
+            return true;
+        });
+    } catch (const std::exception& e) {
+        committed = false;
+        failure = std::string("an exception was thrown inside the update transaction: ") + e.what();
+        answer = "update failed: the update transaction did not complete";
+    } catch (...) {
+        committed = false;
+        failure = "a non-standard exception was thrown inside the update transaction";
+        answer = "update failed: the update transaction did not complete";
+    }
+    if (committed)
+        return {};
+    if (!entered)
+        return std::unexpected("pool acquire timed out");
+    if (!failure.empty())
+        spdlog::warn("ManagementGroupStore::update_group: group {} not updated, rolled back: {}",
+                     ::yuzu::log_id_token(group.id), ::yuzu::log_key_token(failure));
+    // The callback returned true but the COMMIT was not acknowledged: the update may or may not
+    // have landed, and the answer is the store fault, as before (a lost acknowledgement is not
+    // resolved here).
+    return std::unexpected(answer.empty() ? "update failed: the update transaction did not complete"
+                                          : answer);
 }
 
 std::expected<void, std::string> ManagementGroupStore::delete_group(const std::string& id) {

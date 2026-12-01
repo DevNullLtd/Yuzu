@@ -2150,3 +2150,140 @@ TEST_CASE("ManagementGroupStore: a limit of 0 is read as 1 and the total is stil
     CHECK(res->grants.size() == 1);
     CHECK(res->total == 4);
 }
+
+// ── update_group: the cycle check and the UPDATE run in one transaction with the rows locked ──
+
+namespace {
+std::string row_lock_sql(const std::string& id) {
+    return "SELECT 1 FROM management_group_store.management_groups WHERE id = '" + id +
+           "' FOR UPDATE";
+}
+ManagementGroup with_parent(ManagementGroupStore& store, const std::string& id,
+                            const std::string& parent) {
+    auto g = store.get_group(id);
+    REQUIRE(g.has_value());
+    g->parent_id = parent;
+    return *g;
+}
+} // namespace
+
+TEST_CASE("ManagementGroupStore: two concurrent re-parents that would form a cycle together leave "
+          "exactly one committed and the tree acyclic",
+          "[pg][management_group][update_group_race]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mgmt_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 8}};
+    REQUIRE(pool.valid());
+    ManagementGroupStore store{pool};
+    REQUIRE(store.is_open());
+    const auto a = dg_group(store, "ug-a");
+    const auto b = dg_group(store, "ug-b");
+    // Each update needs both rows (the group it moves and the new parent), locked in id order.
+    // A holder on the LOWER id parks both updates on the same row until it commits.
+    const std::string lower = std::min(a, b);
+    OpenTxn holder(pool, row_lock_sql(lower));
+    std::expected<void, std::string> a_under_b, b_under_a;
+    yuzu::test::Workers workers([&] { holder.rollback(); });
+    workers.add([&] { a_under_b = store.update_group(with_parent(store, a, b)); });
+    workers.add([&] { b_under_a = store.update_group(with_parent(store, b, a)); });
+    REQUIRE(wait_for_transaction_waiters(pool, 2));
+    holder.commit();
+    workers.join_all();
+
+    // Exactly one committed; the other was refused as a cycle (never a store fault).
+    CHECK(a_under_b.has_value() != b_under_a.has_value());
+    const auto& loser = a_under_b.has_value() ? b_under_a : a_under_b;
+    REQUIRE_FALSE(loser.has_value());
+    CHECK(loser.error() == "re-parenting would create a cycle");
+    // The tree is acyclic: not both pointers set, and one of them holds.
+    const auto ga = store.get_group(a);
+    const auto gb = store.get_group(b);
+    REQUIRE((ga.has_value() && gb.has_value()));
+    const bool a_in_b = ga->parent_id == b;
+    const bool b_in_a = gb->parent_id == a;
+    CHECK((a_in_b != b_in_a));
+}
+
+TEST_CASE("ManagementGroupStore: a re-parent racing the delete of its old parent ends in one "
+          "consistent state with no store fault",
+          "[pg][management_group][update_group_race]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mgmt_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 8}};
+    REQUIRE(pool.valid());
+    ManagementGroupStore store{pool};
+    REQUIRE(store.is_open());
+    const auto parent = dg_group(store, "ug-old-parent");
+    const auto x = dg_group(store, "ug-x", parent);
+    const auto y = dg_group(store, "ug-y");
+    REQUIRE(store.assign_role(dg_grant(x, "alice", "Viewer")).has_value());
+    // Both need x's row (the delete locks the subtree, the update locks the moved group):
+    // park both behind a holder on x.
+    OpenTxn holder(pool, row_lock_sql(x));
+    std::expected<void, std::string> moved;
+    std::expected<ManagementGroupStore::DeletedGroupGrants, std::string> deleted;
+    yuzu::test::Workers workers([&] { holder.rollback(); });
+    workers.add([&] { moved = store.update_group(with_parent(store, x, y)); });
+    workers.add([&] { deleted = store.delete_group_recording_grants(parent, 100); });
+    REQUIRE(wait_for_transaction_waiters(pool, 2));
+    holder.commit();
+    workers.join_all();
+
+    // Neither side was aborted by the database (no deadlock, no fault).
+    if (!moved.has_value())
+        CHECK(moved.error() == "group not found"); // the delete removed x first
+    REQUIRE(deleted.has_value());
+    CHECK_FALSE(store.get_group(parent).has_value());
+    if (moved.has_value()) {
+        // The move won: x survives under y, and the delete did not remove it or its grant.
+        const auto gx = store.get_group(x);
+        REQUIRE(gx.has_value());
+        CHECK(gx->parent_id == y);
+        CHECK(store.get_group_roles(x).size() == 1);
+        CHECK(deleted->total == 0);
+    } else {
+        CHECK_FALSE(store.get_group(x).has_value());
+        CHECK(deleted->total == 1); // the delete removed x's grant and listed it
+    }
+}
+
+TEST_CASE("ManagementGroupStore: update_group keeps its answers, and a lock set that never "
+          "settles is the store fault with nothing changed",
+          "[pg][management_group][update_group_race]") {
+    using Fault = ManagementGroupStore::CommitFaultForTest;
+    YUZU_REQUIRE_PG_DB_TPL(db, mgmt_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    ManagementGroupStore store{pool};
+    REQUIRE(store.is_open());
+    const auto p = dg_group(store, "ug-p");
+    const auto c = dg_group(store, "ug-c", p);
+    const auto other = dg_group(store, "ug-other");
+
+    SECTION("the existing refusals") {
+        auto self = store.update_group(with_parent(store, p, p));
+        REQUIRE_FALSE(self.has_value());
+        CHECK(self.error() == "group cannot be its own parent");
+        auto cycle = store.update_group(with_parent(store, p, c));
+        REQUIRE_FALSE(cycle.has_value());
+        CHECK(cycle.error() == "re-parenting would create a cycle");
+        auto missing = store.update_group(with_parent(store, other, "deadbeef0000"));
+        REQUIRE_FALSE(missing.has_value());
+        CHECK(missing.error() == "parent group not found");
+        auto gone = with_parent(store, other, p);
+        gone.id = "deadbeef0001";
+        auto no_group = store.update_group(gone);
+        REQUIRE_FALSE(no_group.has_value());
+        CHECK(no_group.error() == "group not found");
+        CHECK(store.update_group(with_parent(store, other, p)).has_value());
+        CHECK(store.get_group(other)->parent_id == p);
+        // Un-parenting is the single-statement path.
+        CHECK(store.update_group(with_parent(store, other, "")).has_value());
+        CHECK(store.get_group(other)->parent_id.empty());
+    }
+    SECTION("the lock set never settles") {
+        store.set_commit_fault_for_test(Fault::kNeverSettle);
+        auto res = store.update_group(with_parent(store, other, p));
+        REQUIRE_FALSE(res.has_value());
+        CHECK(mgmt_group_error_is_store_fault(res.error()));
+        CHECK(store.get_group(other)->parent_id.empty());
+    }
+}
