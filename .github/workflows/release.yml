@@ -949,9 +949,10 @@ jobs:
           # vcpkg profile regressed. The patterns cover the nine DLLs that a full x64-windows vcpkg
           # tree has and an agent-only one lacks (measured on a real tree): drogon, jsoncpp,
           # libecpg, libecpg_compat, libpgtypes, libpq, libxmlsec1, libxmlsec1-openssl, trantor.
-          # UNVERIFIED on a release: this check ran in the ADR-0035 step-3 Windows rehearsal (not a
-          # release) and has not yet run on a real release tag; until then it is lexically pinned and
-          # rehearsed, not operationally proven.
+          # First run on a release tag: v0.16.0-rc1 (run 46161076715, #7597), where a clean archive
+          # passed. The refusal branch has never fired on a release: a real server DLL is never
+          # planted in a public release. Docs Lint runs the refusal under pwsh against planted DLLs,
+          # with mutants (tests/test_release_agent_only.py).
           $serverDlls = @(Get-ChildItem -Path $top.FullName -Recurse -File -Include "libpq*.dll", "libecpg*.dll", "libpgtypes*.dll", "drogon*.dll", "trantor*.dll", "jsoncpp*.dll", "*xmlsec*.dll" | ForEach-Object { $_.Name })
           if ($serverDlls.Count -gt 0) { Write-Error "server-only DLLs in the agent archive: $($serverDlls -join ', ')"; exit 1 }
           $built = @(Get-ChildItem -Path build-windows/agents/plugins -Filter "*.dll" -Recurse).Count
@@ -1626,6 +1627,12 @@ jobs:
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}},enable=${{ !contains(github.ref_name, '-') }}
             type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
+          # latest=false: the raw line above is the one source of :latest. The
+          # action's default (latest=auto) adds a second :latest on a stable tag,
+          # which image-publish.sh's distinct-tags check refuses (v0.16.0 run 46326352497).
+          # Pinned for every metadata-action step by tests/test_metadata_action_flavor.py (#9074).
+          flavor: |
+            latest=false
           labels: |
             org.opencontainers.image.title=yuzu-${{ matrix.image }}
             org.opencontainers.image.description=Yuzu ${{ matrix.image }} component
@@ -2079,6 +2086,12 @@ jobs:
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}},enable=${{ !contains(github.ref_name, '-') }}
             type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
+          # latest=false: the raw line above is the one source of :latest. The
+          # action's default (latest=auto) adds a second :latest on a stable tag,
+          # which image-publish.sh's distinct-tags check refuses (v0.16.0 run 46326352497).
+          # Pinned for every metadata-action step by tests/test_metadata_action_flavor.py (#9074).
+          flavor: |
+            latest=false
           labels: |
             org.opencontainers.image.title=yuzu-postgres
             org.opencontainers.image.description=Yuzu server storage substrate — PostgreSQL 18 + pgvector (ADR-0006)
@@ -2487,6 +2500,12 @@ jobs:
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}},enable=${{ !contains(github.ref_name, '-') }}
             type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
+          # latest=false: the raw line above is the one source of :latest. The
+          # action's default (latest=auto) adds a second :latest on a stable tag,
+          # which image-publish.sh's distinct-tags check refuses (v0.16.0 run 46326352497).
+          # Pinned for every metadata-action step by tests/test_metadata_action_flavor.py (#9074).
+          flavor: |
+            latest=false
           labels: |
             org.opencontainers.image.title=yuzu-${{ matrix.image }}-chisel
             org.opencontainers.image.description=Yuzu ${{ matrix.image }} chiselled demo image

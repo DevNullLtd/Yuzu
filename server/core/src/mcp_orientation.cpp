@@ -56,7 +56,7 @@ std::string_view operating_model_text() {
 
 namespace {
 
-constexpr std::string_view kFleet[] = {"list_agents", "get_agent_details"};
+constexpr std::string_view kFleet[] = {"list_agents", "get_agent_details", "get_device_live"};
 constexpr std::string_view kTags[] = {"get_tags", "search_agents_by_tag", "set_tag", "delete_tag"};
 // #4029: export_definition joins the family — same domain, same securable.
 // #2146 batch C: the nine authoring twins (definition create/update/delete/import/YAML save and
@@ -86,6 +86,7 @@ constexpr std::string_view kInventory[] = {"query_inventory", "list_inventory_ta
                                            "get_crypto_libraries", "list_crypto_library_devices",
                                            "export_crypto_cbom", "list_hardware_ci",
                                            "get_hardware_ci", "list_hardware_ci_records",
+                                           "list_device_removals",
                                            // SAM-35: the installed-software v3 reads and the
                                            // collection settings (read, set, per-device effective).
                                            "list_software_hosts", "get_software_host",
@@ -469,7 +470,8 @@ constexpr std::array<ToolFamily, 43> kFamilies{{
                             "roles to a human user, and switch RBAC enforcement on/off "
                             "(Administrator-gated, not a plain permission check)",
      kRbacAdministration},
-    {"RBAC role assignments", "fleet-wide listing of every current RBAC role assignment -- "
+    {"RBAC role assignments", "fleet-wide listing of the RBAC role assignments held fleet-wide (not roles held "
+                              "through a management group; the access review export lists those) -- "
                               "who currently holds which role, across every principal type",
      kRbacAssignmentsList},
     {"Account lockout", "clear a local account's failed-login lockout and its MFA failure lock (SOC 2 CC6.3)",

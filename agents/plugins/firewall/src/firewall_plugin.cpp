@@ -42,7 +42,7 @@
  *               root snapshot broker: rung 1, an AF_UNIX connection to the
  *                 root-owned systemd socket yuzu-fw-snapshot.socket (the
  *                 agent spawns nothing and sends nothing; ADR-3007). The
- *                 packaged unit (NoNewPrivileges, one capability) can read
+ *                 packaged unit (NoNewPrivileges, no CAP_NET_ADMIN) can read
  *                 neither nftables nor iptables itself, so the broker's
  *                 fixed read-only script does, and the pure parsers frame
  *                 and decide its reply (parse_fw_snapshot,

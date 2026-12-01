@@ -1,6 +1,6 @@
 # yuzu-fw-snapshot.socket: the root-owned socket the Yuzu agent reads the host firewall through.
 #
-# The agent unit (NoNewPrivileges, one capability) can read neither the nftables ruleset nor
+# The agent unit (NoNewPrivileges, no CAP_NET_ADMIN) can read neither the nftables ruleset nor
 # iptables, and sudo cannot elevate under it. systemd, as root, owns this socket and starts one
 # yuzu-fw-snapshot@.service per connection; that service runs one fixed read-only script
 # (yuzu-fw-snapshot.sh) and writes its listing to the connection. The contract is

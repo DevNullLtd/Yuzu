@@ -815,6 +815,7 @@ yuzu_server_core_lib = static_library(
     'src/management_group_store.cpp',
     'src/api_token_store.cpp',
     'src/engine_principal_store.cpp',
+    'src/access_review_grant_owner.cpp',
     'src/access_review_model.cpp',
     'src/access_review_store.cpp',
     'src/session_store.cpp',
@@ -872,6 +873,8 @@ yuzu_server_core_lib = static_library(
     'src/software_deployment_model.cpp', # #2146 Batch B5 -- shared REST+MCP builder (Rule 1)
     'src/dex_perf_model.cpp',
     'src/live_model.cpp', # #2146 -- live-read kind table + parsers hoisted out of device_routes.cpp (pure, device seam family)
+    'src/live_result_json.cpp', # per-device live read: the ONE `data` JSON builder shared by REST and MCP (pure, device seam family)
+    'src/live_read_poll.cpp', # per-device live read: the shared response-store poll + the pure row reducer (REST and MCP)
     'src/dex_app_perf_model.cpp',
     'src/network_perf_model.cpp',
     'src/network_api.cpp', # ADR-0031 WS-A4: the first per-family in-process API seam pilot
@@ -883,6 +886,7 @@ yuzu_server_core_lib = static_library(
     'src/hardware_list_model.cpp',
     'src/hardware_section_integrity.cpp', # #7159: section-integrity counter + sampled WARN (the pure model stays metrics-free)
     'src/hardware_ci_page_model.cpp', # bulk device-CI keyset page (GET /api/v1/hardware-ci + MCP twin)
+    'src/device_removals_page_model.cpp', # device removals keyset page (GET /api/v1/inventory/removals + MCP twin)
     'src/device_containment_render.cpp',
     'src/device_estate_render.cpp',
     'src/software_catalog_rollup.cpp',

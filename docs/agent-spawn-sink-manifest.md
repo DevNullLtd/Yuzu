@@ -256,7 +256,7 @@ grandfather-list entry is removed and will not return).
 pacman/apk and macOS system_profiler/pkgutil all moved
 from popen()/command_exists() to the shared bounded argv runner + probe_tool_path,
 rung 2 — see Registered sites above; Linux dpkg and rpm spawn nothing since SAM-45:
-their databases are read in-process by `installed_apps_pkgdb_read.hpp`, so
+their databases are read in-process by the agent-core reader `pkgdb_read.hpp`, so
 `get_installed_apps_linux#1`/`#2` and `get_inventory_linux#1`/`#2` are retired
 and the remaining Linux sinks keep their ids `#3` (pacman) and `#4` (apk), a sink
 id never being renumbered; the macOS `system_profiler | grep`

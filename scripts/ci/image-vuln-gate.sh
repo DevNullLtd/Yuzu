@@ -720,8 +720,15 @@ run_grype() {
         GRYPE_DB_VALIDATE_AGE=true GRYPE_DB_MAX_ALLOWED_BUILT_AGE=72h GRYPE_DB_REQUIRE_UPDATE_CHECK=false \
         GRYPE_CHECK_FOR_APP_UPDATE=false "$GRYPE" "$@"
 }
-run_grype "$RESOLVE_DEADLINE" --version > "$WORK/grype-version" 2>/dev/null || true
-grep -qx "grype ${GRYPE_VERSION}" "$WORK/grype-version" || die "$GRYPE is not grype ${GRYPE_VERSION}"
+gstatus=0
+run_grype "$RESOLVE_DEADLINE" --version > "$WORK/grype-version" 2>"$WORK/grype-version.err" || gstatus=$?
+if ! grep -qx "grype ${GRYPE_VERSION}" "$WORK/grype-version"; then
+    # LC_ALL=C: in a UTF-8 locale a BSD tr exits 1 on an invalid byte or a character `head -c` cut,
+    # which under set -e would end the script before die reports.
+    gcause="$(head -c 300 "$WORK/grype-version.err" | LC_ALL=C tr -c '[:print:]' ' ')"
+    [[ "$gcause" =~ [^[:space:]] ]] || gcause="it printed no error"
+    die "$GRYPE is not grype ${GRYPE_VERSION} (exit ${gstatus}; ${gcause})"
+fi
 
 # The DB and layer cache: always a fresh, empty directory of this run.
 CACHE="$WORK/cache"
@@ -925,8 +932,12 @@ grype_scan() {
     ignored="$(printf '%s\n' "$ginfo" | sed -n 's/^ignored=//p')"
     fcrit="$(printf '%s\n' "$ginfo" | sed -n 's/^fixable_critical=//p')"
     fcrit_acc="$(printf '%s\n' "$ginfo" | sed -n 's/^fixable_critical_accepted=//p')"
-    local dver
+    local dver gos="?"
     dver="$(printf '%s\n' "$ginfo" | sed -n 's/^distro_version=//p')"
+    # OS packages grype catalogued (CycloneDX of the same scan). Read for every
+    # image; judged only where Trivy scanned OS packages (want_family set).
+    gos="$("${CHECKS[@]}" grype-os-packages "$gcdx" 2>"$WORK/grype-os.err" | sed -n 's/^os_packages=//p')" || gos="?"
+    [ -n "$gos" ] || gos="?"
     # The components grype must have catalogued in this image (see
     # GRYPE_REQUIRED_COMPONENTS), from its CycloneDX output of the same scan.
     comps="${GRYPE_REQUIRED_COMPONENTS[$n]:-}"
@@ -1000,6 +1011,15 @@ grype_scan() {
                err "$img: grype did not detect the OS ($want_family): it detected distro '${distro:-none}', so it matched none of the OS packages Trivy scanned (treated as a failure)"
                gres="FAIL: grype did not detect the OS ($want_family)"
                failed=1
+           elif [ -n "$want_family" ] && [ "$gos" != "?" ] && [ "$gos" -eq 0 ]; then
+               err "$img: grype catalogued no OS package, though Trivy scanned OS packages ($want_family): a grype or package-database change stopped it reading them, so it matched none (treated as a failure)"
+               gres="FAIL: grype catalogued no OS package"
+               failed=1
+           elif [ -n "$want_family" ] && [ "$gos" = "?" ]; then
+               cat "$WORK/grype-os.err" >&2 || true
+               err "$img: grype's CycloneDX output could not be read for its OS packages (treated as a failure)"
+               gres="FAIL: grype OS packages unreadable"
+               failed=1
            else
                gres="pass"
                echo "    grype pass: no fixable CRITICAL vulnerability"
@@ -1044,6 +1064,7 @@ grype_scan() {
             "distro: ${distro:-none} ${dver}" \
             "matches: $matches not accepted, of them fixable CRITICAL: $fcrit (the gate's verdict is its own scan below)" \
             "accepted (ignoredMatches): $ignored, of them fixable CRITICAL: $fcrit_acc" \
+            "os packages catalogued (grype): $gos" \
             "required components: $comps_desc"
     fi
     grype_reported[$n]=1

@@ -263,8 +263,9 @@ FRAGMENT_FILES = [
 # SAM-49 component_inventory python and node: +2 (ReadOnly/None, Inventory:Read, Low, gate None) on top of 255
 # = 257, re-derived by running this test. Both ship enabled: no kill-switch seed.
 # SAM-46 msi_packages.installer_records: +1 (ReadOnly/None, Inventory:Read, Low, gate None) on top of 257 = 258, re-derived by running this test (parse_fragment_gate_rows over FRAGMENT_FILES).
-# interaction.survey_result and interaction.survey_cancel: +2 (survey_result ReadOnly/None, Infrastructure:Read, gate None; survey_cancel Mutating/Irreversible, Infrastructure:Write, gate None; both StoredRowTier::ForensicsRead) on top of 258 = 260, re-derived by running this test (parse_fragment_gate_rows over FRAGMENT_FILES). The five existing interaction rows moved from fragment d to their own fragment unchanged in count.
-EXPECTED_TOTAL_ROWS = 260
+# component_inventory.sweep: +1 core (ReadOnly/None, Inventory:Read, Low, system_reserved, gate None) on top of 258 = 259, re-derived by running this test (parse_fragment_gate_rows over FRAGMENT_FILES).
+# interaction.survey_result and interaction.survey_cancel: +2 (survey_result ReadOnly/None, Infrastructure:Read, gate None; survey_cancel Mutating/Irreversible, Infrastructure:Write, gate None; both StoredRowTier::ForensicsRead) on top of 259 = 261, re-derived by running this test (parse_fragment_gate_rows over FRAGMENT_FILES). The five existing interaction rows moved from fragment d to their own fragment unchanged in count.
+EXPECTED_TOTAL_ROWS = 261
 
 # Decision 1 (#1398 design doc): the ONLY prefixes a content-declared pair
 # with no catalogue row may carry — server-side handlers with no

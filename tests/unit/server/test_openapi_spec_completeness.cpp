@@ -41,6 +41,7 @@
 #include "body_cap_policy.hpp" // the request-size row the score-policy text restates
 #include "content_etag.hpp"
 #include "crypto_library_model.hpp"
+#include "device_removals_page_model.hpp" // the epoch message constants the 400 text mirrors
 #include "device_token_store.hpp"
 #include "dex_read_model.hpp" // the scope tokens and the basis/coverage the builder can emit
 #include "dex_score_policy_json.hpp" // the serializer the DexScorePolicyDocument schema mirrors
@@ -403,6 +404,333 @@ TEST_CASE("openapi_spec_json(): GET /hardware-ci and DELETE /sle/agents state th
             .get<std::string>();
     CHECK(r500.find("error.details.write_paused") != std::string::npos);
     CHECK(r500.find("retry_after_ms is 60000") != std::string::npos);
+}
+
+TEST_CASE("openapi_spec_json(): POST /guaranteed-state/push documents emit_verdicts in the request "
+          "and both flags in the 202 body",
+          "[openapi][5718]") {
+    json spec = json::parse(yuzu::server::openapi_spec_json(), nullptr, /*allow_exceptions=*/false);
+    REQUIRE_FALSE(spec.is_discarded());
+    const json& op = spec["paths"]["/guaranteed-state/push"]["post"];
+
+    const json& req_props =
+        op["requestBody"]["content"]["application/json"]["schema"]["properties"];
+    REQUIRE(req_props.contains("emit_verdicts"));
+    CHECK(req_props["emit_verdicts"]["type"] == "boolean");
+    CHECK(req_props["emit_verdicts"]["default"] == false);
+    const std::string desc = req_props["emit_verdicts"]["description"].get<std::string>();
+    // The cost, the never-automatic rule and the verification read are the operator-facing
+    // parts: a description that drops them reads as a free retry button.
+    CHECK(desc.find("one event per healthy rule per agent") != std::string::npos);
+    CHECK(desc.find("never sent automatically") != std::string::npos);
+    CHECK(desc.find("GET /guaranteed-state/rules/{rule_id}/status") != std::string::npos);
+    CHECK(desc.find("refused with 400") != std::string::npos);
+    // The Spark-only caveat travels with the property: a reader of the OpenAPI document alone
+    // must not take "written again" as a promise any released agent keeps.
+    CHECK(desc.find("Effective only on agents that run the Spark detection path, which no "
+                    "released agent does today; other agents ignore it.") != std::string::npos);
+    // Pacing is the absence of a mechanism, stated as such, never a promise of one.
+    CHECK(desc.find("The server does not pace the burst; send about 1,000 agents per push (an "
+                    "estimate; scope by tag) and watch the ingest signals in the Guaranteed State "
+                    "manual, section Cost and pacing.") != std::string::npos);
+    // The read it names exists in the same document.
+    CHECK(spec["paths"].contains("/guaranteed-state/rules/{rule_id}/status"));
+
+    // #5718 (UP-103, UP-10): the two acknowledgements are named, optional booleans that default to
+    // false, the property that triggers the empty-set refusal says so, and the 400 text names both
+    // refusals. A rename, a type change or a dropped sentence must fail here.
+    for (const char* ack : {"acknowledge_fleet_wide", "acknowledge_empty_rule_set"}) {
+        INFO(ack);
+        REQUIRE(req_props.contains(ack));
+        CHECK(req_props[ack]["type"] == "boolean");
+        CHECK(req_props[ack]["default"] == false);
+        CHECK(req_props[ack]["description"].get<std::string>().find("refused with 400") !=
+              std::string::npos);
+    }
+    const json& req_schema = op["requestBody"]["content"]["application/json"]["schema"];
+    CHECK_FALSE(req_schema.contains("required")); // both are optional
+    CHECK(req_props["full_sync"]["description"].get<std::string>().find(
+              "acknowledge_empty_rule_set") != std::string::npos);
+    // The condition counts members with a structured spec only (a header-only member arms
+    // nothing), in the property text and the 400 text.
+    CHECK(req_props["full_sync"]["description"].get<std::string>().find("structured spec") !=
+          std::string::npos);
+    CHECK(req_props["acknowledge_empty_rule_set"]["description"].get<std::string>().find(
+              "structured spec") != std::string::npos);
+    // #5718: the causes include the members the push SENDS but an agent cannot arm, so the text
+    // must not describe every cause as a member the push drops.
+    {
+        const std::string ack_text =
+            req_props["acknowledge_empty_rule_set"]["description"].get<std::string>();
+        for (const char* cause : {"no rule row", "no deployed Baseline", "malformed Baseline snapshot",
+                                  "every member disabled", "nested too deeply",
+                                  "unrecognised spark or assertion type",
+                                  "a spark and assertion that do not fit", "arms nothing on an agent",
+                                  "members"}) {
+            INFO(cause);
+            CHECK(ack_text.find(cause) != std::string::npos);
+        }
+        CHECK(ack_text.find("only members the push drops") == std::string::npos);
+    }
+    const std::string r400 = op["responses"]["400"]["description"].get<std::string>();
+    CHECK(r400.find("acknowledge_fleet_wide") != std::string::npos);
+    CHECK(r400.find("acknowledge_empty_rule_set") != std::string::npos);
+    CHECK(r400.find("member of a deployed Baseline") != std::string::npos);
+    CHECK(r400.find("structured spec") != std::string::npos);
+    CHECK(r400.find("recognised spark and assertion types that fit") != std::string::npos);
+
+    const json& data =
+        op["responses"]["202"]["content"]["application/json"]["schema"]["properties"]["data"];
+    // `agents` counts dispatches: neither a delivery receipt nor a count of honoured requests.
+    CHECK(data["properties"]["agents"]["description"].get<std::string>() ==
+          "Agents the push was dispatched to, not a delivery receipt and not a count of agents "
+          "that honoured the request; 0 when nothing was dispatched.");
+    CHECK(data["properties"]["agents"]["description"].get<std::string>().find("delivered to") ==
+          std::string::npos);
+    for (const char* field : {"full_sync", "emit_verdicts"}) {
+        INFO(field);
+        REQUIRE(data["properties"].contains(field));
+        CHECK(data["properties"][field]["type"] == "boolean");
+        const auto& required = data["required"];
+        CHECK(std::find(required.begin(), required.end(), json(field)) != required.end());
+    }
+    CHECK(op["responses"]["400"]["description"].get<std::string>().find("emit_verdicts") !=
+          std::string::npos);
+    // The 503 names BOTH refusals: a degraded store and an unavailable audit log (the latter
+    // sends nothing and carries Sec-Audit-Failed), so a client can tell them apart.
+    const std::string r503 = op["responses"]["503"]["description"].get<std::string>();
+    CHECK(r503.find("nothing dispatched") != std::string::npos);
+    CHECK(r503.find("degraded") != std::string::npos);
+    CHECK(r503.find("audit log unavailable; the change was not made") != std::string::npos);
+    CHECK(r503.find("Sec-Audit-Failed: true") != std::string::npos);
+
+    // The additive `note` (present in the 202 body only when emit_verdicts was true) is
+    // documented, and is OPTIONAL: listing it in `required` would make the schema lie for every
+    // unflagged push.
+    REQUIRE(data["properties"].contains("note"));
+    CHECK(data["properties"]["note"]["type"] == "string");
+    const auto& required_fields = data["required"];
+    CHECK(std::find(required_fields.begin(), required_fields.end(), json("note")) ==
+          required_fields.end());
+    const std::string note_desc = data["properties"]["note"]["description"].get<std::string>();
+    CHECK(note_desc.find("emit_verdicts") != std::string::npos);
+    CHECK(note_desc.find("Spark") != std::string::npos);
+}
+
+TEST_CASE("openapi_spec_json(): POST /guaranteed-state/push documents push_id in the 202 body "
+          "with the intent-not-receipt wording",
+          "[openapi][5718]") {
+    json spec = json::parse(yuzu::server::openapi_spec_json(), nullptr, /*allow_exceptions=*/false);
+    REQUIRE_FALSE(spec.is_discarded());
+    const json& op = spec["paths"]["/guaranteed-state/push"]["post"];
+    const json& data =
+        op["responses"]["202"]["content"]["application/json"]["schema"]["properties"]["data"];
+
+    REQUIRE(data["properties"].contains("push_id"));
+    CHECK(data["properties"]["push_id"]["type"] == "string");
+    // Always present (minted before the fan-out), so it is required, unlike the optional `note`.
+    const auto& required = data["required"];
+    CHECK(std::find(required.begin(), required.end(), json("push_id")) != required.end());
+
+    const std::string desc = data["properties"]["push_id"]["description"].get<std::string>();
+    // The audit keys the id correlates, so a reader of the schema alone can find the rows.
+    CHECK(desc.find("push_id=") != std::string::npos);
+    CHECK(desc.find("targets=") != std::string::npos);
+    CHECK(desc.find("targets_sha256=") != std::string::npos);
+    CHECK(desc.find("reached=") != std::string::npos);
+    // INTENT, not receipt: the digest names no agent, and neither value proves delivery.
+    CHECK(desc.find("intended target set") != std::string::npos);
+    CHECK(desc.find("no agent is named") != std::string::npos);
+    CHECK(desc.find("Neither the digest nor reached is a delivery receipt.") != std::string::npos);
+    // The recovery rule for an attempted row with no closing row.
+    CHECK(desc.find("attempted row with no closing row for the same push_id") !=
+          std::string::npos);
+    CHECK(desc.find("possibly reached") != std::string::npos);
+    CHECK(desc.find("an agent that already holds the pushed rule set is left in the same state, "
+                    "but a push with emit_verdicts sends a fresh verdict burst every time") !=
+          std::string::npos);
+
+    // The 503 also names the new id/digest refusal, with nothing dispatched.
+    const std::string r503 = op["responses"]["503"]["description"].get<std::string>();
+    CHECK(r503.find("push id or the target digest could not be produced") != std::string::npos);
+}
+
+// The `changed_since` delta pull is in the spec, not only the manual: the query parameter, the
+// per-row `changed_at` (required on every row), the first-response-only `next_changed_since` (NOT
+// required: the key is absent on cursor pages and agent_id reads), the terminal 400 for a
+// scope-confined caller and the recipe. Kills a spec edit that drops the parameter, makes the row
+// field optional, makes the watermark required again (a generated client would then fail every
+// cursor page), or loses the refusal.
+TEST_CASE("openapi_spec_json(): GET /hardware-ci documents changed_since, changed_at and next_changed_since",
+          "[openapi][changed_since]") {
+    json spec = json::parse(yuzu::server::openapi_spec_json(), nullptr, /*allow_exceptions=*/false);
+    REQUIRE_FALSE(spec.is_discarded());
+    const json& get = spec["paths"]["/hardware-ci"]["get"];
+    const json* param = nullptr;
+    for (const auto& p : get["parameters"])
+        if (p["name"] == "changed_since")
+            param = &p;
+    REQUIRE(param != nullptr);
+    CHECK((*param)["in"] == "query");
+    CHECK((*param)["required"] == false);
+    CHECK((*param)["schema"]["type"] == "integer");
+    CHECK((*param)["schema"]["minimum"] == 0);
+
+    const std::string d = get["description"].get<std::string>();
+    for (const char* needle : {"changed_since", "next_changed_since", "FIRST response", "at-least-once",
+                               "upsert by agent_id", "removal signal", "GET /inventory/removals", "full walk",
+                               "never derive it from max(changed_at), a later page or your own clock",
+                               "never resume a saved cursor across days",
+                               "do NOT send changed_since on a confirm read",
+                               "If the same delta page returns a 503 with retry_after_ms 5000 and no Sec-Audit-Failed header at least 3 times over at least 60 s while unfiltered pages succeed, drop changed_since and run ONE full walk, at most once per walk and not on every scheduled run",
+                               "honour every other hint (2000, 60000, or an audit failure) and do not fall back for them",
+                               "If that full walk's first page also fails (it reads the watermark too) or the fallback recurs, stop and alert: the delta plan is slow, raise it with the operator",
+                               "Run the first full walk under the SAME global credential that will run the deltas",
+                               "first-page next_changed_since is NOT valid for a later global delta",
+                               "a replica whose clock is behind the database clock can refuse a value the server issued",
+                               "fleet-wide Inventory:Read grant"}) {
+        INFO(needle);
+        CHECK(d.find(needle) != std::string::npos);
+    }
+    const std::string r400 = get["responses"]["400"]["description"].get<std::string>();
+    CHECK(r400.find("changed_since was sent by a caller whose read is confined to a scope") !=
+          std::string::npos);
+    CHECK(r400.find("terminal") != std::string::npos);
+    CHECK(r400.find("invalid changed_since (expected epoch seconds as a non-negative integer)") !=
+          std::string::npos);
+    CHECK(r400.find("invalid changed_since (it is in the future, or this server's clock is behind the "
+                    "database clock)") != std::string::npos);
+
+    const auto& schemas = spec["components"]["schemas"];
+    const json& row = schemas["HardwareCiPageRow"];
+    CHECK(row["properties"]["changed_at"]["type"] == "integer");
+    CHECK(std::find(row["required"].begin(), row["required"].end(), "changed_at") != row["required"].end());
+    const json& data = schemas["HardwareCiPageResponse"]["properties"]["data"];
+    CHECK(data["properties"]["next_changed_since"]["type"] == "integer");
+    CHECK(std::find(data["required"].begin(), data["required"].end(), "next_changed_since") ==
+          data["required"].end()); // first response only: never required
+    CHECK(data["required"] == json::array({"devices", "next_cursor"}));
+    CHECK(data["properties"]["next_changed_since"]["description"].get<std::string>().find("ABSENT on cursor pages") !=
+          std::string::npos);
+}
+
+// The device removals feed is in the spec, not only the manual: the REQUIRED removed_since, the
+// first-response-only next_removed_since (NOT required: absent on cursor pages), the always-present
+// complete_since, the terminal 400s and the consumer recipe. Kills a spec edit that makes
+// removed_since optional, makes the watermark required (a generated client would then fail every
+// cursor page), or loses the too-old refusal or the confined-caller refusal.
+TEST_CASE("openapi_spec_json(): GET /inventory/removals documents the removals feed",
+          "[openapi][removals]") {
+    json spec = json::parse(yuzu::server::openapi_spec_json(), nullptr, /*allow_exceptions=*/false);
+    REQUIRE_FALSE(spec.is_discarded());
+    REQUIRE(spec["paths"].contains("/inventory/removals"));
+    const json& get = spec["paths"]["/inventory/removals"]["get"];
+    CHECK(get["operationId"] == "getInventoryRemovals");
+    const json* since = nullptr;
+    for (const auto& p : get["parameters"])
+        if (p["name"] == "removed_since")
+            since = &p;
+    REQUIRE(since != nullptr);
+    CHECK((*since)["in"] == "query");
+    CHECK((*since)["required"] == true);
+    CHECK((*since)["schema"]["type"] == "integer");
+    CHECK((*since)["schema"]["minimum"] == 0);
+
+    const std::string d = get["description"].get<std::string>();
+    for (const char* needle :
+         {"fleet-wide Inventory:Read grant", "next_removed_since", "FIRST response", "at-least-once",
+          "erase the hardware CI and the installed software you hold", "UNLESS the device registered again after removed_at",
+          "AT OR AFTER removed_at, compared with >=, so a same-second registration keeps the row", "a gap under 300 seconds means keep it and verify on the next full walk", "make the erase idempotent", "complete_since", "full walk", "never derive it from max(removed_at)",
+          "never resume a saved cursor across runs", "inventory.devices.removals", "no-store",
+          "does not block re-ingest"}) {
+        INFO(needle);
+        CHECK(d.find(needle) != std::string::npos);
+    }
+    CHECK(d.find("newer than removed_at") == std::string::npos); // the keep-test is >=, never strict
+    const std::string r400 = get["responses"]["400"]["description"].get<std::string>();
+    CHECK(r400.find("removed_since is older than this server's removal history (complete_since=<epoch>): "
+                    "keep next_removed_since from a first page requested with removed_since set to the "
+                    "current time, then run a full walk of GET /api/v1/hardware-ci and of the "
+                    "installed-software inventory, reconcile, and continue from the kept value") !=
+          std::string::npos);
+    // The confined 400 writes a `denied` audit row, so the 400 text must not claim "no audit row".
+    CHECK(r400.find("A 400 writes no audit row") == std::string::npos);
+    CHECK(d.find("Every response this route produces carries Cache-Control: no-store") !=
+          std::string::npos);
+    CHECK(r400.find("confined to a scope") != std::string::npos);
+    // The claim is a stored value, and a first page's watermark is the clock term, never below it: a
+    // first page that would be (the claim was repaired to the clock a moment ago) is a retryable 503.
+    CHECK(d.find("STORED epoch second") != std::string::npos);
+    CHECK(d.find("never moves backward") == std::string::npos);
+    CHECK(d.find("is the database clock minus 300 seconds and is never below it") != std::string::npos);
+    CHECK(d.find("is a retryable 503 with Retry-After") != std::string::npos);
+    // REST service-scoped split: 403 when RBAC is off or the ceiling lacks Inventory:Read, terminal 400
+    // when RBAC is on and the ceiling admits it.
+    CHECK(d.find("a service-scoped token is refused with a 403 instead when RBAC enforcement is off or its "
+                 "ceiling lacks Inventory:Read") != std::string::npos);
+    const std::string r403 = get["responses"]["403"]["description"].get<std::string>();
+    CHECK(r403.find("service-scoped token while RBAC enforcement is off") != std::string::npos);
+    CHECK(r403.find("ITServiceOwner ceiling lacks Inventory:Read") != std::string::npos);
+    CHECK(r400.find("terminal") != std::string::npos);
+
+    const auto& schemas = spec["components"]["schemas"];
+    const json& row = schemas["DeviceRemovalRow"];
+    CHECK(row["required"] == json::array({"agent_id", "removed_at"}));
+    CHECK(row["properties"].size() == 2); // a tombstone holds nothing else
+    const json& data = schemas["DeviceRemovalsPageResponse"]["properties"]["data"];
+    CHECK(data["required"] == json::array({"removals", "next_cursor", "complete_since", "epoch"}));
+    CHECK(data["properties"]["next_removed_since"]["type"] == "integer");
+    CHECK(data["properties"]["next_removed_since"]["description"].get<std::string>().find(
+              "ABSENT on cursor pages") != std::string::npos);
+    CHECK(data["properties"]["next_cursor"]["nullable"] == true);
+}
+
+// The restore / failover detector is in the spec: the optional `epoch` query parameter, the `epoch`
+// property of every 200 (required: every page names it), the exact shared mismatch text in the 400 and
+// the honest limits of detection. Kills a spec edit that drops the parameter, makes the response
+// property optional, or lets the 400 text drift from the constant the routes and tools answer with.
+TEST_CASE("openapi_spec_json(): GET /inventory/removals documents the database epoch",
+          "[openapi][removals][epoch]") {
+    json spec = json::parse(yuzu::server::openapi_spec_json(), nullptr, /*allow_exceptions=*/false);
+    REQUIRE_FALSE(spec.is_discarded());
+    const json& get = spec["paths"]["/inventory/removals"]["get"];
+    const json* epoch = nullptr;
+    for (const auto& p : get["parameters"])
+        if (p["name"] == "epoch")
+            epoch = &p;
+    REQUIRE(epoch != nullptr);
+    CHECK((*epoch)["in"] == "query");
+    CHECK((*epoch)["required"] == false); // optional: a consumer that omits it is unprotected
+    CHECK((*epoch)["schema"]["type"] == "string");
+    CHECK((*epoch)["schema"]["pattern"] == "^e1:[0-9a-f]{16}$");
+
+    const json& data = spec["components"]["schemas"]["DeviceRemovalsPageResponse"]["properties"]["data"];
+    REQUIRE(data["properties"].contains("epoch"));
+    CHECK(data["properties"]["epoch"]["type"] == "string");
+    CHECK(data["properties"]["epoch"]["pattern"] == "^e1:[0-9a-f]{16}$");
+    // It is required: every 200 names it, cursor pages included.
+    CHECK(std::ranges::find(data["required"], "epoch") != data["required"].end());
+
+    const std::string r400 = get["responses"]["400"]["description"].get<std::string>();
+    CHECK(r400.find(std::string(yuzu::server::device_removals_page::kEpochMismatchMessage)) !=
+          std::string::npos);
+    CHECK(r400.find(std::string(yuzu::server::device_removals_page::kEpochInvalidMessage)) !=
+          std::string::npos);
+    CHECK(r400.find("write no audit row") != std::string::npos);
+
+    const std::string d = get["description"].get<std::string>();
+    for (const char* needle :
+         {"every 200 carries data.epoch", "store it together with next_removed_since",
+          "on every pull, cursor pages included", "a cursor also carries the epoch",
+          "Without the parameter a restore is NOT detected", "false positive",
+          "A filesystem or VM snapshot reverted under a stopped primary",
+          "a base backup restored without recovery", "a data-only restore into the same table"}) {
+        INFO(needle);
+        CHECK(d.find(needle) != std::string::npos);
+    }
+    // The 503 names the epoch read.
+    CHECK(get["responses"]["503"]["description"].get<std::string>().find("the epoch read of every request") !=
+          std::string::npos);
 }
 
 TEST_CASE("openapi_spec_json(): the strict instruction create requests are closed schemas",
@@ -2069,7 +2397,7 @@ TEST_CASE("openapi documents: every operation has a unique, well-formed and pinn
     // docs/user-manual/upgrading.md and in the change's changelog fragment. The count is
     // derived from the document (it is the number of operations); the one hand-kept number
     // for it lives in the typed-response test's exclusion list, not here.
-    static const std::string kOperationIdChecksum = "\"99bd30518cc89f26\"";
+    static const std::string kOperationIdChecksum = "\"893cd9a09e444b4e\"";
     static const std::regex kShape("^[a-z][A-Za-z0-9]*$");
     for (const bool with_guides : {false, true}) {
         INFO("form: " << form_name(with_guides));

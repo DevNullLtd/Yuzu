@@ -9,9 +9,11 @@
  * `server.cpp` involvement.
  */
 
+#include "agent_registry.hpp" // classify_and_authorize_dispatch
 #include "capability_decls/core_dispatch_capabilities.hpp"
 #include "command_capability.hpp"
 #include "command_capability_parsers.hpp"
+#include "dispatch_caller.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -22,6 +24,8 @@
 #include <string>
 
 using namespace yuzu::server;
+using yuzu::server::detail::classify_and_authorize_dispatch;
+using yuzu::server::detail::DispatchDenialReason;
 
 // ── CommandCapabilityRegistry::classify ──────────────────────────────────
 
@@ -187,11 +191,11 @@ TEST_CASE("CommandCapabilityRegistry: exactly kMaxSources sources construct and 
 
 // ── core_dispatch_capabilities() ─────────────────────────────────────────
 
-TEST_CASE("capdecls::core_dispatch_capabilities: exactly the five system-initiated dispatches, "
+TEST_CASE("capdecls::core_dispatch_capabilities: exactly the six system-initiated dispatches, "
           "all system_reserved",
           "[server][dispatch][capability]") {
     auto rows = capdecls::core_dispatch_capabilities();
-    REQUIRE(rows.size() == 5);
+    REQUIRE(rows.size() == 6);
     for (const auto& row : rows)
         CHECK(row.system_reserved);
 
@@ -233,6 +237,38 @@ TEST_CASE("capdecls::core_dispatch_capabilities: exactly the five system-initiat
     CHECK(settings->risk_tier == authz::RiskTier::Medium); // the Write floor
     CHECK(settings->system_reserved);
     CHECK(settings->execute_gate == ExecuteGate::None);
+
+    // The one walk for all component kinds: called by the agent, never sent by an operator.
+    auto sweep = registry.classify("component_inventory", "sweep");
+    REQUIRE(sweep.has_value());
+    CHECK(sweep->dispatch_class == DispatchClass::ReadOnly);
+    CHECK(sweep->mutability == Mutability::None);
+    CHECK(sweep->securable == "Inventory");
+    CHECK(sweep->operation == authz::Operation::Read);
+    CHECK(sweep->risk_tier == authz::RiskTier::Low);
+    CHECK(sweep->system_reserved);
+    CHECK(sweep->execute_gate == ExecuteGate::None);
+}
+
+TEST_CASE("capdecls::core_dispatch_capabilities: an operator holding Inventory:Read is refused "
+          "component_inventory.sweep; a system caller is admitted",
+          "[server][dispatch][capability]") {
+    CommandCapabilityRegistry registry{capdecls::core_dispatch_capabilities()};
+    const auto holds_inventory_read = [](std::string_view, std::string_view securable,
+                                         authz::Operation operation) {
+        return securable == "Inventory" && operation == authz::Operation::Read;
+    };
+
+    const DispatchCaller operator_caller{.principal = "alice"};
+    const auto refused = classify_and_authorize_dispatch(registry, operator_caller, "component_inventory",
+                                                         "sweep", holds_inventory_read);
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error().reason == DispatchDenialReason::Forbidden);
+
+    const DispatchCaller system_caller{.system = true};
+    CHECK(classify_and_authorize_dispatch(registry, system_caller, "component_inventory", "sweep",
+                                          holds_inventory_read)
+              .has_value());
 }
 
 // ── normalize_action_key ─────────────────────────────────────────────────

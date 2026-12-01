@@ -186,6 +186,9 @@ GRYPE_STUB = textwrap.dedent(
                             "tmpdir": os.environ.get("TMPDIR", "")}) + "\\n")
     mode = os.environ.get("STUB_GRYPE_MODE", "clean")
     if args == ["--version"]:
+        if mode == "version-error":
+            sys.stderr.write("env: 'timeout\\x1b[31m': No such file or directory\\n::error::injected\\n")
+            sys.exit(127)
         print("grype " + ("0.120.0" if mode == "wrong-version" else "0.121.3"))
         sys.exit(0)
     cache = os.environ.get("GRYPE_DB_CACHE_DIR", "")
@@ -256,7 +259,8 @@ GRYPE_STUB = textwrap.dedent(
     match = {"vulnerability": {"id": fid, "severity": "Critical", "fix": {"state": "fixed"}},
              "artifact": {"name": "erlang", "version": "28.5.0.2", "type": "binary"}}
     rep = {"descriptor": {"name": "grype", "version": "0.121.3"},
-           "source": {"type": "image", "target": {"imageID": "sha256:" + "9" * 64}},
+           "source": {"type": "image",
+                      "target": {"imageID": "sha256:" + "9" * 64}},
            "distro": {"name": fam, "version": ver} if fam else {},
            "matches": [match] if mode in ("findings", "disagree") and not suppressed else [],
            "ignoredMatches": [match] if mode == "findings" and suppressed else []}
@@ -268,13 +272,30 @@ GRYPE_STUB = textwrap.dedent(
               "purl": "pkg:generic/erlang@28.5.0.8"}]
     if mode == "no-erlang":
         comps = []
+    if mode == "two-erlangs":  # the pinned runtime and an older copy of it
+        comps.append({"name": "erlang", "version": "27.3.4", "purl": "pkg:generic/erlang@27.3.4"})
+    if mode == "qualified-erlang":  # a second copy whose purl carries qualifiers
+        comps.append({"name": "erlang", "version": "27.3.4", "purl": "pkg:generic/erlang@27.3.4?arch=x86_64"})
     if mode == "erlang-misread":  # grype reads the ERTS version instead of OTP's
         comps = [{"name": "erlang", "version": "16.4.0.7", "purl": "pkg:generic/erlang@16.4.0.7"}]
     if mode == "os-erlang":  # an OS package of the same name is not the runtime
         # Same name AND the expected version: only the purl tells it apart.
         comps = [{"name": "erlang", "version": "28.5.0.8", "purl": "pkg:apk/alpine/erlang@28.5.0.8"}]
+    if mode != "no-os-pkgs":  # grype's own cataloguing of an OS package, from the dpkg database
+        comps.append({"name": "libc6", "version": "2.36", "purl": "pkg:deb/debian/libc6@2.36",
+                      "properties": [{"name": "syft:package:foundBy", "value": "dpkg-db-cataloger"}]})
+    if mode == "elf-note-only":  # a deb read from an ELF note is not a database package
+        comps = [{"name": "busybox", "version": "1.36", "purl": "pkg:deb/ubuntu/busybox@1.36",
+                  "properties": [{"name": "syft:package:foundBy", "value": "elf-binary-package-cataloger"}]}]
+    if mode == "cdx-unreadable":
+        comps = None
+    if mode == "cdx-no-components-key":
+        comps = False
     if "cyclonedx-json" in outs:
-        open(outs["cyclonedx-json"], "w").write(json.dumps({"bomFormat": "CycloneDX", "components": comps}))
+        cdx = {"bomFormat": "CycloneDX"}
+        if comps is not False:
+            cdx["components"] = comps
+        open(outs["cyclonedx-json"], "w").write(json.dumps(cdx))
     sys.exit(0)
     """
 )
@@ -665,6 +686,11 @@ class GateBehaviour(unittest.TestCase):
                 self.assertIn("NOT COVERED by OS package scanning", r.stdout)
         self.assertIn("coverage: not-covered",
                       (rep / "trivy-yuzu-server-chisel.gate.txt").read_text(encoding="utf-8"))
+
+    def test_grype_os_package_count_is_not_judged_on_a_not_covered_image(self):
+        r = self.run_gate("yuzu-server-chisel=img:1", os_pkgs="0", grype_mode="no-os-pkgs",
+                          gate=self.listed_gate("yuzu-server-chisel"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
     def test_listed_image_that_has_packages_warns_but_passes(self):
         r = self.run_gate("yuzu-server-chisel=img:1", os_pkgs="3", gate=self.listed_gate("yuzu-server-chisel"))
@@ -1326,9 +1352,71 @@ class GateBehaviour(unittest.TestCase):
         r = self.run_gate("yuzu-gateway=img:1", grype_mode="erlang-misread")
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("erlang 16.4.0.7 (expected 28.5.0.8)", r.stdout + r.stderr)
+        # A second, older runtime beside the pinned one is not a pass.
+        r = self.run_gate("yuzu-gateway=img:1", grype_mode="two-erlangs")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("erlang 27.3.4, 28.5.0.8 (expected 28.5.0.8)", r.stdout + r.stderr)
+        # The same, when that copy's purl carries qualifiers.
+        r = self.run_gate("yuzu-gateway=img:1", grype_mode="qualified-erlang")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("erlang 27.3.4, 28.5.0.8 (expected 28.5.0.8)", r.stdout + r.stderr)
         # An image with no required component is not held to it.
         r = self.run_gate("yuzu-server=img:1", grype_mode="no-erlang")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_every_required_component_key_is_a_published_image_name(self):
+        """GRYPE_REQUIRED_COMPONENTS is keyed on the NAME the workflows pass; a renamed leg
+        would silently skip the requirement (#8415, UP2-4). Checked against the image loops of
+        the pre-release `security-scan` job and the image names release.yml's matrices publish."""
+        gate = GATE.read_text(encoding="utf-8")
+        body = re.search(r"GRYPE_REQUIRED_COMPONENTS=\((.*?)\n\)", gate, re.S).group(1)
+        keys = re.findall(r"\[([a-z0-9-]+)\]=", body)
+        self.assertTrue(keys)
+        pre = PRE_RELEASE.read_text(encoding="utf-8")
+        job = re.search(r"\n  security-scan:\n(.*?)\n  [a-z][a-z0-9-]*:\n", pre, re.S)
+        self.assertIsNotNone(job, "no security-scan job in pre-release.yml")
+        loops = re.findall(r"for img in ((?:[^;]|\\\n)*?); do", job.group(1))
+        self.assertGreaterEqual(len(loops), 2, "expected the pull loop and the scan loop")
+        rel = RELEASE.read_text(encoding="utf-8")
+
+        def matrix_images(job_name):
+            j = re.search(r"\n  " + job_name + r":\n(.*?)\n  [a-z][a-z0-9-]*:\n", rel, re.S)
+            self.assertIsNotNone(j, job_name)
+            return re.findall(r"- image: ([a-z0-9-]+)", j.group(1))
+        released = {"yuzu-" + i for i in matrix_images("docker-publish")}
+        released |= {"yuzu-" + i + "-chisel" for i in matrix_images("docker-publish-chisel")}
+        for k in keys:
+            self.assertIn(k, PUBLISHED, k)
+            for loop in loops:
+                self.assertIn(k, loop.replace("\\", " ").split(), f"{k} not in a security-scan image loop")
+            self.assertIn(k, released, f"{k} is not an image release.yml publishes")
+
+    def test_grype_must_catalogue_os_packages_where_trivy_did(self):
+        rep = self.tmp / "rep-ospkgs"
+        r = self.run_gate("yuzu-server=img:1", extra=("--report-dir", str(rep)))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("os packages catalogued (grype): 1",
+                      (rep / "grype-yuzu-server.gate.txt").read_text(encoding="utf-8"))
+        rep = self.tmp / "rep-noospkgs"
+        r = self.run_gate("yuzu-server=img:1", grype_mode="no-os-pkgs", extra=("--report-dir", str(rep)))
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("gate: FAIL: grype catalogued no OS package",
+                      (rep / "grype-yuzu-server.gate.txt").read_text(encoding="utf-8"))
+        rep = self.tmp / "rep-elfonly"
+        r = self.run_gate("yuzu-server=img:1", grype_mode="elf-note-only", extra=("--report-dir", str(rep)))
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("gate: FAIL: grype catalogued no OS package",
+                      (rep / "grype-yuzu-server.gate.txt").read_text(encoding="utf-8"))
+        rep = self.tmp / "rep-nokey"
+        r = self.run_gate("yuzu-server=img:1", grype_mode="cdx-no-components-key", extra=("--report-dir", str(rep)))
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("gate: FAIL: grype catalogued no OS package",
+                      (rep / "grype-yuzu-server.gate.txt").read_text(encoding="utf-8"))
+        rep = self.tmp / "rep-cdxbad"
+        r = self.run_gate("yuzu-server=img:1", grype_mode="cdx-unreadable", extra=("--report-dir", str(rep)))
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("gate: FAIL: grype OS packages unreadable",
+                      (rep / "grype-yuzu-server.gate.txt").read_text(encoding="utf-8"))
 
     def test_a_stale_os_provider_refuses_only_images_on_that_os(self):
         rep = self.tmp / "rep-deb"
@@ -1390,6 +1478,16 @@ class GateBehaviour(unittest.TestCase):
         r = self.run_gate("a=img:1", "b=img:2", env_extra={"STUB_DOCKER_NO_STALE_ARCHIVE": "1"})
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(len([c for c in self.dcalls() if c.startswith("save ")]), 2, self.dcalls())
+
+    def test_a_failing_grype_version_probe_shows_its_cause_without_control_characters(self):
+        r = self.run_gate("img:1", grype_mode="version-error")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("is not grype 0.121.3 (exit 127; env: 'timeout", r.stderr)
+        self.assertNotIn("\n::error::injected", r.stderr)
+        self.assertIn("No such file or directory", r.stderr)
+        self.assertNotIn("\x1b", r.stderr)
+        r = self.run_gate("img:1", grype_mode="wrong-version")
+        self.assertIn("(exit 0; it printed no error)", r.stderr)
 
     def test_a_trivy_failure_still_runs_grype_for_the_record(self):
         rep = self.tmp / "rep"
@@ -2259,6 +2357,79 @@ class PublishNeedsBothScanners(unittest.TestCase):
         r, opened = self.open_with(("trivy", "grype"), verdict="gate: FAIL: fixable CRITICAL")
         self.assertNotEqual(r.returncode, 0)
         self.assertFalse(opened)
+
+
+class ResolveDigestRedirect(unittest.TestCase):
+    """The registry bearer token is sent only to the scheme and host it was issued for."""
+
+    @classmethod
+    def setUpClass(cls):
+        import importlib.util
+        path = Path(__file__).resolve().parent.parent / "scripts" / "ci" / "image-vuln-gate-checks.py"
+        spec = importlib.util.spec_from_file_location("image_vuln_gate_checks_redirect", path)
+        cls.mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.mod)
+
+    def redirect(self, location):
+        import urllib.request
+        req = urllib.request.Request("https://ghcr.io/v2/o/i/manifests/1", headers={"Authorization": "Bearer t"})
+        return self.mod._DropAuthOnRedirectAway().redirect_request(req, None, 307, "Redirect", {}, location)
+
+    def test_cross_host_and_downgrade_redirects_drop_the_token(self):
+        import contextlib
+        import io
+        for loc in ("https://pkg-containers.githubusercontent.com/blob", "http://ghcr.io/v2/other"):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                new = self.redirect(loc)
+            self.assertFalse(new.has_header("Authorization"), loc)
+            self.assertEqual(err.getvalue(), "registry redirect to another scheme or host: bearer token not forwarded\n", loc)
+
+    def test_same_origin_redirect_keeps_the_token(self):
+        self.assertEqual(self.redirect("https://ghcr.io/v2/other").get_header("Authorization"), "Bearer t")
+
+    def test_resolve_digest_fetches_the_manifest_through_the_handler(self):
+        import io
+        import unittest.mock as mock
+
+        class Resp(io.BytesIO):
+            headers = {}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        seen = {}
+        opener = mock.Mock()
+        opener.open.side_effect = lambda req, timeout=None: Resp(b"{}")
+
+        def build(*handlers):
+            seen["handlers"] = handlers
+            return opener
+
+        with mock.patch.object(self.mod.urllib.request, "build_opener", build), \
+                mock.patch.object(self.mod.urllib.request, "urlopen", side_effect=AssertionError("bypassed")):
+            rc = self.mod._resolve_digest("ghcr.io/o/i:1", 5)
+        self.assertEqual(rc, 0)
+        self.assertEqual(seen["handlers"], (self.mod._DropAuthOnRedirectAway,))
+        self.assertEqual(opener.open.call_count, 1)
+
+    def test_a_purl_with_a_subpath_still_counts(self):
+        import contextlib
+        import io
+        import json
+        import tempfile
+        with tempfile.TemporaryDirectory(prefix="yuzu_test_") as d:
+            f = Path(d) / "c.json"
+            f.write_text(json.dumps({"components": [
+                {"name": "erlang", "version": "28.5.0.8", "purl": "pkg:generic/erlang@28.5.0.8#sub"}]}))
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = self.mod.cmd_grype_components(str(f), ["erlang=28.5.0.8"])
+        self.assertEqual(rc, 0)
+        self.assertIn("component_erlang=28.5.0.8", out.getvalue())
 
 
 @unittest.skipUnless(have_bash(), "uses the gate's checker the same way the gate does")

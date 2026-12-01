@@ -1374,6 +1374,49 @@ groups:
             Caveat: an occurrence in the ~1h window right after this
             process started may be missed (increase() startup-window gap).
 
+      # HA WS-13 slice 13.7 (#7062) — the server could not deliver a command to a
+      # gateway's management plane. The spike (docs/ha-spikes/ws13-0-gateway-failover.md,
+      # finding 5) showed that behind a dead `--gateway-command-addr` node no probe was
+      # delivered and the only server-side signal was this counter rising: the
+      # execution row records `gateway_unavailable` after the command was audited
+      # as sent (about six seconds for a refused connection; up to about two
+      # minutes for a node that goes silent, 3 attempts of about 40 s each), so an
+      # operator sees "sent" first.
+      - alert: YuzuGatewayForwardUnavailable
+        expr: |
+          increase(yuzu_server_gateway_forward_total{status="unavailable"}[10m]) > 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Commands to gateway-connected agents are not being delivered ({{ $value }} in 10m, cluster {{ $labels.cluster_id }}, server {{ $labels.instance }})"
+          description: >-
+            SendCommand to the gateway management plane failed UNAVAILABLE on
+            every one of its 3 attempts, or the forwarding pool is configured
+            but unusable (cluster_id="unknown"). The command was not confirmed
+            delivered (its outcome is recorded as undetermined) and is not
+            retried by the outbox: its execution row ends
+            `gateway_unavailable`, a missed scheduled occurrence does not run
+            again, and a protective command (quarantine, release) is among
+            them. The quarantine reconciler runs only on the current leader
+            server and re-drives a stored quarantine once that server's
+            management address reaches a live node (it may not be able to
+            while the address is unreachable), and also re-drives a pending
+            release after a status read; if the device still shows contained
+            once the address is healthy, re-issue the release by hand. Most often the node behind `--gateway-command-addr` is down
+            or silently dropping traffic, or the one name in front of the
+            gateway nodes resolves to a dead node (HA WS-13 slice 13.7, #7062;
+            the keepalive finds a silent node in about 40 s per attempt). Check the
+            management address, then the gateway nodes behind it (for
+            cluster_id="unknown" the pool is configured but unusable: check the
+            server's gateway flags and certificates first; a connection flood
+            on :50063 also counts here, see "Connection ceilings and the unauthenticated ports" in gateway.md). On the device
+            page only "Confirmed on device at the last status read" is evidence
+            that a quarantine applied. See docs/user-manual/gateway.md
+            "Management address" and ADR-2002 §7f (f).
+            Caveat: an occurrence in the ~10m window right after this process
+            started may be missed (increase() startup-window gap).
+
       # HA WS-4 #4555 — gateway multi-node cluster FORMATION (ADR-2002 §7b).
       # Fail-open boot semantics (a node that resolves zero peers still boots
       # and serves its own agents fine) mean a misconfigured seed name fails
@@ -3565,17 +3608,20 @@ groups:
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/server-admin.md#server-cli-flags"
           description: >-
             yuzu_http_held_open_responses is above 80% of yuzu_http_held_open_capacity
-            on {{ $labels.instance }} for 5 minutes. Every streaming surface and every
-            synchronous workflow run leases from this ONE budget (MCP GET and streamed
-            POST, /api/v1/events, the dashboard executions drawer, the legacy /events
-            stream, and POST /api/v1/workflows/{id}/execute, MCP execute_workflow and the
-            legacy POST /api/workflows/{id}/execute), and each lease pins one HTTP worker
-            thread. At 100% the next stream or workflow run is refused with a 429
+            on {{ $labels.instance }} for 5 minutes. Every streaming surface, every
+            synchronous workflow run and every synchronous live device read leases from
+            this ONE budget (MCP GET and streamed POST, /api/v1/events, the dashboard
+            executions drawer, the legacy /events stream, POST /api/v1/workflows/{id}/execute,
+            MCP execute_workflow and the legacy POST /api/workflows/{id}/execute, and for
+            live reads POST /api/v1/dex/devices/{id}/live, MCP get_device_live and the
+            confirmation wait of DELETE /api/v1/quarantine/{agent_id}), and each lease pins
+            one HTTP worker thread. At 100% the next stream or workflow run is refused with a 429
             (yuzu_server_workflow_run_refused_total{reason="global_stream_cap"} for a
             workflow run). Read yuzu_server_workflow_runs_in_flight for the workflow
-            share (a run holds its slot for up to 60 seconds, at most 2 per caller), and
-            yuzu_mcp_streams_active / yuzu_mcp_post_streams_active for the MCP share.
-            Both gauges are sampled on the server's maintenance tick (about every 15
+            share (a run holds its slot for up to 60 seconds, at most 2 per caller),
+            yuzu_server_live_in_flight for the live read share (at most 4 per server
+            process, 2 per caller), and yuzu_mcp_streams_active /
+            yuzu_mcp_post_streams_active for the MCP share. These gauges are sampled on the server's maintenance tick (about every 15
             seconds), so a burst shorter than that can be missed; the 5 minute window is
             a level, not a count. The remedy is a higher --max-sse-streams (the worker
             pool follows it; see docs/adr/0034) or fewer concurrent clients, not a
@@ -5953,7 +5999,7 @@ groups:
             yuzu_server_audit_emit_failed_total is rising. The REST routes that use
             fail-closed audit-on-open (guardian.device.view, dex.device.view,
             dex.signal.view, dex.perf.device.view, network.device.view, inventory.devices,
-            inventory.device.ci, inventory.devices.ci, plus
+            inventory.device.ci, inventory.devices.ci, inventory.devices.removals, plus
             response.read on the v1 query, aggregate and export routes and on the
             legacy get, aggregate and export routes, plus response.forensics.read (written
             only when the rows served include a Forensics-tier plugin's) on the v1
@@ -5968,6 +6014,8 @@ groups:
             fragments set the Sec-Audit-Failed header, their MCP tools set audit_persisted:false
             (the hardware CI tools list_hardware_ci, get_hardware_ci and list_hardware_ci_records,
             which audit as inventory.devices, inventory.device.ci and inventory.devices.ci,
+            and the device removals tool list_device_removals, which audits as
+            inventory.devices.removals,
             fail closed instead: they withhold the data and answer a retryable -32603), and only the /crypto (crypto.libraries.*) pages
             also show an on-page "Audit not recorded" notice.
             The Settings MFA disable (mfa.disabled) answers 503 with Sec-Audit-Failed
@@ -7744,7 +7792,7 @@ groups:
   #           a drop is a silent compliance failure. Check consumer throughput + queue cap.
   #         runbook_url: "https://docs.yuzu.io/runbooks/spark-queued-dropped"
 
-  # ── yuzu-fleet-spark-rung1 — ACTIVE (the one live-actionable spark signal today) ──
+  # ── yuzu-fleet-spark-rung1: ACTIVE (boot failure and baseline persistence) ──
   # yuzu_fleet_spark_failed is NOT one of the latching counter-sums above: it is a STATE
   # gauge recomputed and cleared on every 15s sweep (an agent that recovers or restarts
   # leaves it within one sweep), and it carries real signal at rung 1 — boot-time
@@ -7860,6 +7908,84 @@ groups:
   #           sweep stopped. Correlate with yuzu_fleet_net_*/agent-online gauges before
   #           reading this as a spark problem.
 
+  # ── yuzu-fleet-spark-mechanism: ACTIVE, Windows File and Registry only (#2084) ──
+  # A fleet CAPABILITY DEFICIT: agents reporting the Spark engine running, minus agents listing
+  # the mechanism in yuzu.spark_mechs (an agent leaves out a mechanism that is inert or was
+  # never registered). Both are server gauges rebuilt each sweep on each core replica.
+  #
+  # WHY THIS QUERY SHAPE (cases SM1 to SM23b in tests/prometheus/yuzu-alerts.test.yml):
+  #  - The deficit is computed from one evaluation instant, THEN carried. A max_over_time on
+  #    each operand instead subtracts peaks taken at different times: while one inert agent's
+  #    counts move between two replicas it reads 0 and the alert does not fire (SM10).
+  #  - A bare instant subtraction returns nothing when no reporting series is visible, which
+  #    restarts `for:` (SM9). last_over_time over a subquery with a 1m step carries the last
+  #    COMPUTED value across such a gap, for under 5 minutes. A computed 0 replaces the carried
+  #    value at the next step, so recovery is not held back by the window (SM5).
+  #  - It does NOT bridge a partial gap, because what is left still computes and can be 0. A
+  #    failed scrape or restart of one replica can therefore restart `for:` (SM21). After a
+  #    server restart, even with only one server, the counts rebuild as agents report back one
+  #    at a time, so healthy agents counted first compute a 0 that resolves a firing alert
+  #    (SM23a) or resets the hold (SM23b); it fires again after the hold once the affected agent
+  #    reports. An accepted limit of this query.
+  #  - The 1m subquery step samples the deficit once a minute whatever the rule interval is, so a
+  #    change shorter than that can be missed, or read as lasting the whole minute.
+  #  - `sum by (job, os)` drops `instance`: a failover in which the affected agent stays counted
+  #    keeps one alert and its `for:` (SM12).
+  #  - `or ... * 0`: the mechanisms series is absent, not 0, when no agent lists the
+  #    mechanism, and a subtraction against an absent series returns nothing (SM7).
+  #  - `mechanism` is a static label: the aggregation yields no `mechanism` label.
+  #
+  # severity=warning: both inputs are agent-self-reported inside the heartbeat trust boundary.
+  # The threshold, window and hold are not derived from fleet data.
+  - name: yuzu-fleet-spark-mechanism
+    rules:
+      - alert: YuzuSparkFileMechanismInert
+        expr: |
+          last_over_time((
+            sum by (job, os) (yuzu_fleet_spark_reporting{os="windows"})
+            - (
+              sum by (job, os) (yuzu_fleet_spark_mechanisms{os="windows",mechanism="file"})
+              or sum by (job, os) (yuzu_fleet_spark_reporting{os="windows"}) * 0
+            )
+          )[5m:1m]) > 0
+        for: 10m
+        labels:
+          severity: warning
+          mechanism: file
+        annotations:
+          summary: "SparkEngine file mechanism missing on about {{ $value }} {{ $labels.os }} agent(s) in job {{ $labels.job }} (last computed)"
+          description: >-
+            As last computed, about {{ $value }} agent(s) reported SparkEngine running without listing
+            the file mechanism. That can include a double count or a value carried after reporting
+            stops. No endpoint is named: check the {{ $labels.os }} agent logs (the runbook lists
+            the log lines and the limits). Legacy Guardian detection is unaffected
+            by this (prefer_spark is off). A resolved alert is not proof of repair: a server restart, even
+            with only one server, can reset the 10 minute hold or resolve the alert.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/guaranteed-state.md#diagnosing-an-inert-file-worker-or-registry-sweeper-windows"
+      - alert: YuzuSparkRegistryMechanismInert
+        expr: |
+          last_over_time((
+            sum by (job, os) (yuzu_fleet_spark_reporting{os="windows"})
+            - (
+              sum by (job, os) (yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry"})
+              or sum by (job, os) (yuzu_fleet_spark_reporting{os="windows"}) * 0
+            )
+          )[5m:1m]) > 0
+        for: 10m
+        labels:
+          severity: warning
+          mechanism: registry
+        annotations:
+          summary: "SparkEngine registry mechanism missing on about {{ $value }} {{ $labels.os }} agent(s) in job {{ $labels.job }} (last computed)"
+          description: >-
+            As last computed, about {{ $value }} agent(s) reported SparkEngine running without listing
+            the registry mechanism. That can include a double count or a value carried after reporting
+            stops. No endpoint is named: check the {{ $labels.os }} agent logs (the runbook lists
+            the log lines and the limits). Legacy Guardian detection is unaffected
+            by this (prefer_spark is off). A resolved alert is not proof of repair: a server restart, even
+            with only one server, can reset the 10 minute hold or resolve the alert.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/guaranteed-state.md#diagnosing-an-inert-file-worker-or-registry-sweeper-windows"
+
   # ── yuzu-guardian-journal - DISABLED, and not only because the journal is inert ──
   #
   # #2298 gate 3. Two independent reasons this group is commented out; BOTH must clear
@@ -7868,7 +7994,7 @@ groups:
   # REASON 1 - inert. The durable lifecycle-audit journal does not run until the
   # prefer_spark cutover, so every yuzu_fleet_guardian_journal_* counter is provably 0
   # in production today and an enabled rule could only fire on a FORGED heartbeat.
-  # (Same reason the spark group above is commented out at rung 1.)
+  # (Same reason the yuzu-fleet-spark counter group above is commented out at rung 1.)
   #
   # REASON 2 - NO CHURN-ROBUST NEW-INCREMENT ALERT EXISTS OVER THIS SHAPE. This one does
   # not clear at the cutover. It clears only when a per-agent axis exists for the

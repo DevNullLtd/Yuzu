@@ -80,3 +80,6 @@ build_target fuzz_file_search_volume_cursor \
   "-I$SRC_DIR/agents/plugins/file_search/src" \
   "-I$SRC_DIR/agents/plugins/component_inventory/src" \
   "$SRC_DIR/tests/fuzz/fuzz_file_search_volume_cursor.cpp"
+
+build_target fuzz_ntfs_usn \
+  "$SRC_DIR/tests/fuzz/fuzz_ntfs_usn.cpp"
