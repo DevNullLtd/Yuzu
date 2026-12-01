@@ -24,9 +24,11 @@
  * opens ONLY, so no byte is read or parsed with it. The reader writes that one bit only: any other capability
  * the thread inherits (on the packaged unit CAP_SYS_PTRACE, ADR-3009) is left as it is, so that capability
  * stays effective while the header is read and parsed (the capability scope is hygiene, not a boundary).
- * macOS: dataless materialisation off and the throttled disk class. Windows: hard-error dialogs off,
- * background mode and the exposed cloud-files view (without which the worker's handles hide the recall and
- * offline bits it must refuse on).
+ * macOS: dataless materialisation off and the throttled disk class. Windows: hard-error dialogs off and the
+ * exposed cloud-files view (without which the worker's handles hide the recall and offline bits it must refuse
+ * on). The Windows worker does NOT enter background mode, as the search worker does: its reads must finish
+ * inside kBinaryVersionDeadline, and background I/O priority was measured to hold cold reads past it under a
+ * saturating disk load.
  *
  * THE OPEN. POSIX: from "/", one no-follow directory open per component, then the leaf, O_NONBLOCK, regular
  * files only. Windows: the volume root, then each directory parent-handle-relative with the populated-cloud

@@ -65,7 +65,8 @@ constexpr std::size_t kMaxComponents = 128;
 /// What the worker thread sets up before it opens anything, and keeps for the whole read. Linux's idle I/O
 /// class dies with the thread; its capability bit is dropped from the effective set here (whatever the caller's
 /// thread held, so no byte is read or parsed with it), raised around the opens only (open_posix) and checked
-/// clear again before the first read (read_os). On macOS the dataless guard must have taken (ok()).
+/// clear again before the first read (read_os). On macOS the dataless guard must have taken (ok()). Windows
+/// enters no background mode (see the banner of binary_version_read.hpp).
 class ReaderEnvironment {
 public:
     ReaderEnvironment() noexcept {
@@ -75,14 +76,6 @@ public:
         (void)::syscall(SYS_ioprio_set, 1, 0, 3 << 13);
 #elif defined(__APPLE__)
         (void)::setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD, IOPOL_THROTTLE);
-#elif defined(_WIN32)
-        background_ = ::SetThreadPriority(::GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) != 0;
-#endif
-    }
-    ~ReaderEnvironment() {
-#if defined(_WIN32)
-        if (background_)
-            (void)::SetThreadPriority(::GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
 #endif
     }
     ReaderEnvironment(const ReaderEnvironment&) = delete;
@@ -103,7 +96,6 @@ private:
     yuzu::shared::DatalessMaterializationOff dataless_off_;
 #elif defined(_WIN32)
     yuzu::win::ThreadErrorModeGuard errors_{SEM_FAILCRITICALERRORS};
-    bool background_{false};
     yuzu::win::ScopedExposedPlaceholderView view_;
 #endif
 };
