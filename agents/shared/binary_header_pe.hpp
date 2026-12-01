@@ -281,8 +281,10 @@ private:
     // wLength. wValueLength is not consulted for the text: toolchains disagree on bytes versus
     // units. The terminating NUL must lie inside the node: text running to the node end is
     // malformed. An empty string is a lone NUL, or the form Microsoft's resource compiler writes:
-    // wValueLength 0 and no value bytes at all. A node that claims a value length with no bytes is
-    // still malformed. head() guarantees value_off <= end.
+    // wValueLength 0 and no value bytes. That form is accepted when wValueLength is 0 and fewer
+    // than 2 bytes (no whole UTF-16 unit) remain in the node, so one stray byte reads as empty
+    // too. A node that claims a value length with no bytes is still malformed. head() guarantees
+    // value_off <= end.
     [[nodiscard]] Result string_value(const Node& s, PeStringTable& table) {
         if (s.value_len == 0 && s.end - s.value_off < 2) {
             table.strings.emplace_back(utf16_to_utf8(s.key), std::string{});

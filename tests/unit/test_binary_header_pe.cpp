@@ -461,8 +461,8 @@ TEST_CASE("binary_header_pe: not a PE, and an MZ file cut before its PE header",
     CHECK(error_of(parse(bad_magic.bytes)) == ParseError::malformed);
 }
 
-TEST_CASE("binary_header_pe: a String's wValueLength is ignored: the value is the NUL-terminated "
-          "text inside wLength",
+TEST_CASE("binary_header_pe: a String's wValueLength is ignored for the text: the value is the "
+          "NUL-terminated text inside wLength",
           "[binary_header][pe]") {
     const std::string blob = build_version(canonical_spec());
     ImageSpec base;
