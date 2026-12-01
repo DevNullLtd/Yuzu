@@ -18254,36 +18254,44 @@ struct F2Tree {
 /// runner's volume answered error 1, ERROR_INVALID_FUNCTION, to every arm) makes every slot read
 /// names only, so a case that injects a resource-class refusal and then expects the REAL
 /// extended read to be issued and accepted cannot be run there: the slot downgrades for a reason
-/// the case did not inject. Such a case skips, saying so, exactly as the alias case does.
+/// the case did not inject. Such a case skips, saying so, and a companion case that runs ONLY on
+/// such a volume asserts the natural downgrade, so exactly one of each pair runs on any volume.
+/// False means "refused, or the export is missing"; a probe that could not be set up (the
+/// directory or event handle) FAILS the calling case instead, so it never skips for a wrong cause.
 inline bool f2_volume_accepts_extended_read(const std::filesystem::path& dir) {
+    // The type and the cast are the product's own (ReadDirChangesExFn, spark_file.cpp).
     using Fn = BOOL(WINAPI*)(HANDLE, LPVOID, DWORD, BOOL, DWORD, LPDWORD, LPOVERLAPPED,
                              LPOVERLAPPED_COMPLETION_ROUTINE, int);
     const auto fn = reinterpret_cast<Fn>(reinterpret_cast<void*>(
         ::GetProcAddress(::GetModuleHandleW(L"kernel32.dll"), "ReadDirectoryChangesExW")));
     if (fn == nullptr)
         return false;
-    HANDLE h = ::CreateFileW(dir.c_str(), FILE_LIST_DIRECTORY,
-                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                             OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
-                             nullptr);
-    if (h == INVALID_HANDLE_VALUE)
-        return false;
+    UniqueHandle h(::CreateFileW(dir.c_str(), FILE_LIST_DIRECTORY,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                 OPEN_EXISTING,
+                                 FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, nullptr));
+    REQUIRE(h.valid());
+    UniqueHandle ev(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    REQUIRE(ev.valid());
     alignas(DWORD) unsigned char buf[4096] = {};
     OVERLAPPED ov{};
-    ov.hEvent = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    bool accepted = false;
-    if (ov.hEvent != nullptr) {
-        const BOOL r = fn(h, buf, static_cast<DWORD>(sizeof buf), FALSE,
-                          FILE_NOTIFY_CHANGE_DIR_NAME, nullptr, &ov, nullptr, 2);
-        accepted = r != 0 || ::GetLastError() == ERROR_IO_PENDING;
-        if (accepted) {
-            ::CancelIoEx(h, &ov);
-            DWORD n = 0;
-            ::GetOverlappedResult(h, &ov, &n, TRUE);
+    ov.hEvent = ev.h;
+    const BOOL r = fn(h.h, buf, static_cast<DWORD>(sizeof buf), FALSE, FILE_NOTIFY_CHANGE_DIR_NAME,
+                      nullptr, &ov, nullptr, 2);
+    const bool accepted = r != 0 || ::GetLastError() == ERROR_IO_PENDING;
+    if (accepted) {
+        // The read must be finished before `buf` and `ov` leave scope, and the handles close
+        // only after that. ERROR_NOT_FOUND means nothing was pending: the event is already
+        // signalled and the wait below returns. Any other failure leaves the kernel owning
+        // `buf`, and no safe path out exists, so stop here rather than unwind past it.
+        if (!::CancelIoEx(h.h, &ov) && ::GetLastError() != ERROR_NOT_FOUND) {
+            std::fprintf(stderr, "f2_volume_accepts_extended_read: CancelIoEx failed (err=%lu)\n",
+                         static_cast<unsigned long>(::GetLastError()));
+            std::abort();
         }
-        ::CloseHandle(ov.hEvent);
+        DWORD n = 0;
+        ::GetOverlappedResult(h.h, &ov, &n, TRUE);
     }
-    ::CloseHandle(h);
     return accepted;
 }
 
@@ -18527,6 +18535,12 @@ TEST_CASE("File spark (real mechanism): the parent watch reads directory-name re
                        base2.sentinel_records_matched + 2;
             },
             kDeafBound));
+    }
+    if (!volume_reports_case_rename) {
+        // Nothing arrived for the case-only rename: the watch must at least still be intact, so
+        // a stopped read chain is not hidden behind the skip.
+        CHECK(f2_counters(*raw).live_sentinels == 1);
+        CHECK(f2_counters(*raw).sentinel_completion_failed == 0);
     }
     engine.disarm(*sub);
     engine.stop();
@@ -19936,8 +19950,8 @@ TEST_CASE("File spark (real mechanism): a rename made through the directory's sh
         },
         kDeafBound));
     if (f2_counters(*raw).sentinel_name_only != 0) {
-        SKIP("ReadDirectoryChangesExW is not available: the slot matches by name only, and "
-             "matching by file id is NOT covered by this run");
+        SKIP("the slot matches by name only (the extended directory read was refused or is not "
+             "available on this volume): matching by file id is NOT covered by this run");
     }
     const auto d0 = f2_counters(*raw);
     // One way, THROUGH THE ALIAS: the parent's record for the old name carries the alias only
@@ -20582,9 +20596,10 @@ TEST_CASE("File spark (real mechanism): a resource-class refusal of the extended
     // this must be an ordinary failed arm: the member is unarmed with that error, and the timed
     // retry asks for the extended read again and gets it.
     if (!f2_volume_accepts_extended_read(F2Tree("ext_probe").p)) {
-        SKIP("this volume refuses the extended directory read itself: the slot downgrades to names "
-             "only for that reason, so the injected refusal cannot be told apart and the retry "
-             "to an accepted extended read is NOT covered by this run");
+        SKIP("this volume does not accept the extended directory read itself: the slot downgrades "
+             "to names only for that reason, so the injected refusal cannot be told apart and the "
+             "retry to an accepted extended read is NOT covered by this run (the companion case "
+             "asserts the natural downgrade here)");
     }
     auto ctl = f2_controls();
     ctl.backend_retry_base = 100ms;
@@ -20640,6 +20655,39 @@ TEST_CASE("File spark (real mechanism): another refusal of the extended read dow
     CHECK(rig.d().sentinel_extended_downgraded == 1); // once per slot, not per record
 }
 
+TEST_CASE("File spark (real mechanism): on a volume that does not accept the extended read the "
+          "slot downgrades to names only by itself, and a rename is still heard by name "
+          "(#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    // The companion of the cases that SKIP on such a volume (the injected resource-class
+    // refusal, then an accepted extended read): it runs ONLY where the volume itself does not
+    // accept the extended read (ReFS and the Windows CI runner's volume answered error 1), and
+    // asserts the downgrade with nothing injected. Exactly one of each pair runs on any volume,
+    // so a leg on such a volume still asserts the natural downgrade, and a probe that wrongly
+    // says "not accepted" on NTFS fails here instead of silently skipping the injected cases.
+    if (f2_volume_accepts_extended_read(F2Tree("ext_probe").p)) {
+        SKIP("this volume accepts the extended directory read: the natural downgrade cannot be "
+             "observed here (the injected downgrade cases cover the engine's handling)");
+    }
+    F2Rig rig("ext_natural", f2_controls());
+    rig.settle();
+    {
+        const auto d = rig.d();
+        CHECK(d.sentinel_extended_downgraded == 1);
+        CHECK(d.sentinel_name_only == 1);
+        CHECK(d.sentinel_extended_transient == 0);
+        CHECK(d.sentinel_unarmed[static_cast<std::size_t>(file_sentinel::UnarmedReason::Error)] == 0);
+        CHECK(d.sentinel_armed == 1);
+        CHECK(d.live_sentinels == 1);
+        CHECK(d.pass_failed == 0);
+    }
+    // Name matching still hears a rename of the directory itself.
+    const auto fired0 = rig.fired();
+    f2_round_trip(rig.tree.watched);
+    CHECK(eventually([&] { return rig.fired() >= fired0 + 1; }, kDeafBound));
+    CHECK(rig.d().sentinel_extended_downgraded == 1); // once per slot, not per record
+}
+
 TEST_CASE("File spark (real mechanism): a persistent resource-class refusal of the extended read "
           "is retried three times, then the slot downgrades to names only, once (#7877 F2)",
           "[spark][mechanism][windows][5719][f2sentinel]") {
@@ -20682,9 +20730,10 @@ TEST_CASE("File spark (real mechanism): three resource-class refusals then succe
     // SG-G8-3, the boundary: exactly the bound's worth of refusals, then the real extended read
     // is issued and accepted, so the slot is NOT downgraded.
     if (!f2_volume_accepts_extended_read(F2Tree("ext_probe").p)) {
-        SKIP("this volume refuses the extended directory read itself: the slot downgrades to names "
-             "only for that reason, so the boundary of the strike bound cannot be observed and "
-             "the accepted extended read after it is NOT covered by this run");
+        SKIP("this volume does not accept the extended directory read itself: the slot downgrades "
+             "to names only for that reason, so the boundary of the strike bound cannot be observed "
+             "and the accepted extended read after it is NOT covered by this run (the companion "
+             "case asserts the natural downgrade here)");
     }
     auto ctl = f2_controls();
     ctl.backend_retry_base = 100ms;
@@ -20867,9 +20916,13 @@ TEST_CASE("File spark (real mechanism): a failed ancestor re-arm plus a failing 
     // the ancestor live, and the commit arms the shelter's sentinel, which owes one confirming
     // probe (#7877 F2). If the injections land between that probe's worker finishing and its
     // commit being taken, the forced re-arm failure tears the ancestor down first and the
-    // commit then creates a new one, so the oracle below reads 1 (measured: under 1 ms apart,
-    // 9 of 10 runs failed that way with a slow enough test thread, 10 of 10 passed with 300 ms
-    // of quiet first). The bounded quiet wait makes the starting point the one the case means.
+    // commit then creates a new one, so the oracle below reads 1. Measured on one rig: that gap
+    // is under 1 ms, the case failed 8 of 8 runs started through PowerShell Start-Process (whose
+    // test thread is slower) and passed from cmd, bash or a direct call; with this 150 ms quiet
+    // wait it passed 15 of 15 (10 Start-Process, 5 direct) on an otherwise idle rig. NOT
+    // measured: a runner that stalls the engine or a probe worker for more than 150 ms between
+    // that probe's launch and its commit, which would reopen the window and make the case
+    // flaky (a red, never a false green). The wait is a time bound, not a commit signal.
     REQUIRE(stable_for(
         [&] {
             const auto d = file_debug_counters_for_test(*raw);
