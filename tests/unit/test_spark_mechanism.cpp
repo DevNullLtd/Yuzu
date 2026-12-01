@@ -25642,8 +25642,9 @@ TEST_CASE("Registry mechanism (Windows): a fire converts a verification that has
 // it would copy the F3 counter AFTER it was moved into the drain lane, and its workers would
 // never be counted.
 // Section 1: a verification worker still parked when the engine stops is counted on the shared F3
-// counter, and uncounted once it exits; under the mutation the counter reads 0 at the check that
-// follows the park (the one commented below). Section 2
+// counter, and uncounted once it exits; the mutation is expected to leave the counter at 0 at the
+// check that follows the park (the one commented below). That mutation was reasoned from the
+// declaration order, not run on Windows; the lexical gate pins the order. Section 2
 // is the positive control: a PROBE-lane worker (a re-arm) parked at stop is counted the same way,
 // so section 1's expectation is the established behaviour, not an artefact of the harness. The
 // lexical gate (pin 7 of tests/test_registry_root_guard_lexical.py) is the cross-platform second
