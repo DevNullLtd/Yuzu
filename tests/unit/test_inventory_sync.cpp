@@ -7522,6 +7522,9 @@ TEST_CASE("component facet: a comp row that is not nine tokens of a requested ki
         {"eight tokens", "comp|java|x|1.0|manifest|/opt/acme/java/x|100|200", "java=part"},
         {"ten tokens", "comp|java|x|1.0|manifest|/opt/acme/java/x|100|200|acme|extra", "java=part"},
         {"an empty name", "comp|java||1.0|manifest|/opt/acme/java/x|100|200|acme", "java=part"},
+        {"neither a comp row nor a status row",
+         "Comp|java|x|1.0|manifest|/opt/acme/java/x|100|200|acme",
+         "java=part,python=part,node=part,native=part"},
         {"a kind that was not requested", kLib.line(), "java=part,python=part,node=part,native=off"},
     };
     for (const auto& k : cases) {

@@ -779,10 +779,11 @@ ComponentSweepRead parse_component_sweep_output(const std::string& captured,
                 return true;
             }
         }
-        if (tok[0] != "comp")
-            return true;
+        if (yuzu::shared::is_status_line(tok))
+            return true; // another action's status row: never offered as a data row
+        // Only a comp row names a kind; any other line here is dropped as one that names none.
         std::optional<std::size_t> kind;
-        for (std::size_t i = 0; tok.size() > 1 && i < kComponentKindCount; ++i)
+        for (std::size_t i = 0; tok[0] == "comp" && tok.size() > 1 && i < kComponentKindCount; ++i)
             if (tok[1] == kComponentKinds[i].kind)
                 kind = i;
         if (kind && requested[*kind] && tok.size() == 9 && !tok[2].empty()) {
