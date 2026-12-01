@@ -1752,11 +1752,15 @@ public:
         CallbackAdopt,   ///< on_arm_complete: a retained wedge's late success adopted (PR-5d)
     };
 
-    /// registry_mu_ taken internally (short critical section, allocation-free). A
+    /// registry_mu_ taken internally (short critical section, allocation-free while
+    /// no test hook is set; a set receipt-read hook is moved out under that lock and
+    /// run after it is released, see set_receipt_read_hook_for_test()). A
     /// default-constructed (empty) receipt reports Failed - there is nothing to
-    /// observe.
+    /// observe (and consumes no hook).
     ReceiptStatus receipt_status(const ArmReceipt& receipt) const;
-    /// Convenience: receipt_status(receipt) != ReceiptStatus::Pending.
+    /// Convenience: receipt_status(receipt) != ReceiptStatus::Pending. Reads through
+    /// receipt_status(), so it consumes the receipt-read test hook the same way
+    /// (ReceiptReadSite::Status).
     bool is_terminal(const ArmReceipt& receipt) const;
 
     /// rung 9c PR-5e (#4221 - adversarial-review-class finding,
@@ -1792,6 +1796,9 @@ public:
         bool wedge_eligible{false};
         bool compensation_pending{false};
     };
+    /// Like receipt_status(), a set receipt-read hook is moved out under the lock and
+    /// run after it is released (ReceiptReadSite::StatusWedgeAware); the returned value
+    /// is the one read before the hook ran.
     [[nodiscard]] WedgeAwareStatus receipt_status_wedge_aware(const ArmReceipt& receipt) const;
     /// rung 9c PR-5d (concern 2, arm-recovery): true iff `receipt`'s own claim has
     /// been ADOPTED - i.e. rules_ currently carries a live generation for that
@@ -1810,7 +1817,9 @@ public:
     /// accessor stays live standalone API, currently with no production caller.
     /// False for a default-constructed / empty receipt (nothing to recover) and
     /// false for any receipt whose claim was never adopted. registry_mu_ taken
-    /// internally.
+    /// internally; a set receipt-read hook is moved out under it and run after it is
+    /// released (ReceiptReadSite::Recovered), the returned value being the one read
+    /// before the hook ran.
     [[nodiscard]] bool receipt_recovered(const ArmReceipt& receipt) const;
 
     /// rung 9c PR-5e (#4221), reframed by #5459 (option D): true iff `receipt`'s own
@@ -1884,7 +1893,9 @@ public:
     /// reachable). `Blocking` covers every other case: an empty receipt, a claim
     /// neither recovered nor currently wedge-eligible (settled to a genuine
     /// refusal/rejection/withdrawal, or already popped by a resolution nobody
-    /// adopted). registry_mu_ taken ONCE, internally; never mutates state.
+    /// adopted). registry_mu_ taken ONCE, internally; never mutates runtime state (it
+    /// may move out the test hook, see set_receipt_read_hook_for_test(), and run it
+    /// after the lock is released, the returned value being the one read before it ran).
     ///
     /// #5459 (option D): `CompensationPending` is the #4472 case that used to read as
     /// Blocking - the claim is still the key's Dispatched front with a compensating
@@ -1895,6 +1906,27 @@ public:
     /// Blocking.
     enum class RecoveryStatus { Recovered, WedgeEligible, CompensationPending, Blocking };
     [[nodiscard]] RecoveryStatus receipt_recovery_status(const ArmReceipt& receipt) const;
+
+    /// #5550 test seam: which hooked receipt accessor reported to the receipt-read hook.
+    /// receipt_wedge_k_eligible() is deliberately not hooked; is_terminal() reports
+    /// through receipt_status() as Status.
+    enum class ReceiptReadSite { RecoveryStatus, Recovered, Status, StatusWedgeAware };
+    /// #5550 test seam (AC4): fires at most once, in the first call of a hooked receipt
+    /// accessor (receipt_recovery_status, receipt_recovered, receipt_status,
+    /// receipt_status_wedge_aware) made with a non-empty receipt after the set (an empty
+    /// receipt reads nothing and consumes nothing). It runs on the caller's thread after
+    /// the read was taken and registry_mu_ RELEASED, before the accessor returns; the
+    /// returned value is the one read before the hook ran, never re-read. It runs with
+    /// whatever locks the caller holds (the engine's mtx_ on the tick), so it must not
+    /// hold registry_mu_ across a wait, call the ledger or the engine, wait on anything
+    /// that needs mtx_, or throw; it may call non-receipt runtime accessors that take
+    /// registry_mu_ briefly (rule_count(), claim_queue_depth_for_test()). A call of ANY
+    /// hooked accessor by the test itself between arming and the operation consumes the
+    /// hook. Empty by default; no production caller of this setter. Cost when unset: one
+    /// empty std::function test inside a critical section already held. Same
+    /// consume-once, lock-released contract as set_attach_resume_hook_for_test().
+    /// Set before the operation; stored and consumed (moved out) under registry_mu_.
+    void set_receipt_read_hook_for_test(std::function<void(ReceiptReadSite)> hook);
 
     enum class ArmOutcomeKind { Armed, Accepted };
     /// The non-waiting attach_rule() overload's success result. Never encodes
@@ -2318,6 +2350,14 @@ private:
 
     /// registry_mu_ held. Exact generation ownership, including unpublished commits.
     [[nodiscard]] bool generation_committed_locked(const KeyClaim& claim) const noexcept;
+
+    /// registry_mu_ held. The body of receipt_recovery_status() after its empty-receipt
+    /// check: Recovered first, then the wedge episode, then Blocking.
+    [[nodiscard]] RecoveryStatus recovery_status_locked(const std::shared_ptr<KeyClaim>& claim) const noexcept;
+
+    /// registry_mu_ held. Moves the receipt-read test hook out (and resets it) so the
+    /// caller can run it after releasing the lock; empty when none is set.
+    [[nodiscard]] std::function<void(ReceiptReadSite)> take_receipt_read_hook_locked() const;
     /// registry_mu_ held. W0 excludes rg shared with a committed generation.
     [[nodiscard]] bool is_wedge_candidate_locked(const KeyClaim& claim) const noexcept;
     /// registry_mu_ held. nullopt selects all rules; except preserves one claim.
@@ -3221,6 +3261,8 @@ private:
     std::function<void()> drain_gap_hook_for_test_; ///< registry_mu_-guarded; see the setter
     std::function<void()> dispatch_entry_hook_for_test_; ///< registry_mu_-guarded; see the setter
     std::function<void()> attach_resume_hook_for_test_; ///< registry_mu_-guarded; see the setter
+    /// registry_mu_-guarded; see the setter. mutable: the hooked accessors are const.
+    mutable std::function<void(ReceiptReadSite)> receipt_read_hook_for_test_;
     std::atomic<int> drain_fault_point_for_test_{0};  ///< see the setter
     std::atomic<bool> detach_fault_for_test_{false};  ///< see the setter
     std::atomic<std::uint64_t> tombstones_released_by_reaper_{0}; ///< #5322: runtime-only, incremented by reap_stranded_claims_locked

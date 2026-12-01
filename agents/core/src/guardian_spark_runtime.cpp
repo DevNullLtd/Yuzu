@@ -2280,8 +2280,13 @@ GuardianSparkRuntime::ReceiptStatus
 GuardianSparkRuntime::receipt_status(const ArmReceipt& receipt) const {
     if (!receipt.claim)
         return ReceiptStatus::Failed; // nothing to observe
-    std::lock_guard<std::mutex> lk{registry_mu_};
-    return classify_claim_end(receipt.claim->end);
+    std::unique_lock<std::mutex> lk{registry_mu_};
+    const auto out = classify_claim_end(receipt.claim->end);
+    auto hook = take_receipt_read_hook_locked();
+    lk.unlock();
+    if (hook)
+        hook(ReceiptReadSite::Status);
+    return out;
 }
 
 bool GuardianSparkRuntime::is_terminal(const ArmReceipt& receipt) const {
@@ -2388,23 +2393,34 @@ GuardianSparkRuntime::WedgeAwareStatus
 GuardianSparkRuntime::receipt_status_wedge_aware(const ArmReceipt& receipt) const {
     if (!receipt.claim)
         return WedgeAwareStatus{}; // Failed, flags false - nothing to observe
-    std::lock_guard<std::mutex> lk{registry_mu_};
-    const auto& claim = receipt.claim;
     WedgeAwareStatus out;
-    out.status = classify_claim_end(claim->end);
-    if (out.status == ReceiptStatus::Wedged) {
-        const auto episode = wedge_episode_locked(claim);
-        out.wedge_eligible = episode == WedgeEpisode::Eligible;
-        out.compensation_pending = episode == WedgeEpisode::CompensationPending;
+    std::function<void(ReceiptReadSite)> hook;
+    {
+        std::lock_guard<std::mutex> lk{registry_mu_};
+        const auto& claim = receipt.claim;
+        out.status = classify_claim_end(claim->end);
+        if (out.status == ReceiptStatus::Wedged) {
+            const auto episode = wedge_episode_locked(claim);
+            out.wedge_eligible = episode == WedgeEpisode::Eligible;
+            out.compensation_pending = episode == WedgeEpisode::CompensationPending;
+        }
+        hook = take_receipt_read_hook_locked();
     }
+    if (hook)
+        hook(ReceiptReadSite::StatusWedgeAware);
     return out;
 }
 
 bool GuardianSparkRuntime::receipt_recovered(const ArmReceipt& receipt) const {
     if (!receipt.claim)
         return false;
-    std::lock_guard<std::mutex> lk{registry_mu_};
-    return generation_committed_locked(*receipt.claim);
+    std::unique_lock<std::mutex> lk{registry_mu_};
+    const bool out = generation_committed_locked(*receipt.claim);
+    auto hook = take_receipt_read_hook_locked();
+    lk.unlock();
+    if (hook)
+        hook(ReceiptReadSite::Recovered);
+    return out;
 }
 
 bool GuardianSparkRuntime::receipt_wedge_k_eligible(const ArmReceipt& receipt) const {
@@ -2418,8 +2434,17 @@ GuardianSparkRuntime::RecoveryStatus
 GuardianSparkRuntime::receipt_recovery_status(const ArmReceipt& receipt) const {
     if (!receipt.claim)
         return RecoveryStatus::Blocking;
-    std::lock_guard<std::mutex> lk{registry_mu_};
-    const auto& claim = receipt.claim;
+    std::unique_lock<std::mutex> lk{registry_mu_};
+    const auto out = recovery_status_locked(receipt.claim);
+    auto hook = take_receipt_read_hook_locked();
+    lk.unlock();
+    if (hook)
+        hook(ReceiptReadSite::RecoveryStatus);
+    return out;
+}
+
+GuardianSparkRuntime::RecoveryStatus
+GuardianSparkRuntime::recovery_status_locked(const std::shared_ptr<KeyClaim>& claim) const noexcept {
     // Every predicate observes the same instant under this one lock. Recovered keeps
     // first priority (an adopted claim is never an outstanding wedge).
     if (generation_committed_locked(*claim))
@@ -2433,6 +2458,16 @@ GuardianSparkRuntime::receipt_recovery_status(const ArmReceipt& receipt) const {
         break;
     }
     return RecoveryStatus::Blocking;
+}
+
+std::function<void(GuardianSparkRuntime::ReceiptReadSite)>
+GuardianSparkRuntime::take_receipt_read_hook_locked() const {
+    if (receipt_read_hook_for_test_) {
+        auto h = std::move(receipt_read_hook_for_test_);
+        receipt_read_hook_for_test_ = nullptr;
+        return h;
+    }
+    return {};
 }
 
 std::expected<GuardianSparkRuntime::ArmOutcome, GuardianSparkRuntime::ArmError>
@@ -5849,6 +5884,11 @@ void GuardianSparkRuntime::set_dispatch_entry_hook_for_test(std::function<void()
 void GuardianSparkRuntime::set_attach_resume_hook_for_test(std::function<void()> hook) {
     std::lock_guard<std::mutex> lk{registry_mu_};
     attach_resume_hook_for_test_ = std::move(hook);
+}
+
+void GuardianSparkRuntime::set_receipt_read_hook_for_test(std::function<void(ReceiptReadSite)> hook) {
+    std::lock_guard<std::mutex> lk{registry_mu_};
+    receipt_read_hook_for_test_ = std::move(hook);
 }
 
 void GuardianSparkRuntime::set_pending_initial_waker(std::function<void()> waker) {
