@@ -7,7 +7,7 @@
 #include "../command_capability.hpp"
 
 /// @file plugin_action_catalogue_file_search.hpp
-/// One fragment of the command capability catalogue: `file_search`'s single action
+/// One fragment of the command capability catalogue: `file_search`'s two actions
 /// (`agents/plugins/file_search/src/file_search_plugin.cpp`). Classified by reading the
 /// implementation.
 ///
@@ -17,8 +17,13 @@
 /// file is opened and never read, and no file content is read or hashed. One call is one slice of the
 /// search; the caller loops on the cursor.
 ///
-/// ONE row covers the action at the top tier: data above this contract (file contents, hashes)
-/// is a NEW action with its own row here, never a new mode of this one.
+/// `package_files` is ReadOnly/None too: it reads the dpkg and rpm databases for one package name and
+/// reports the size, time and extents of each listed file (Linux only; the same contract, nothing is
+/// read). Its row is the `search` row's but for CONTINUATION, below: the same securable, risk tier, gate
+/// and stored-row tier, so what it names is withheld exactly as a search's results are.
+///
+/// ONE row covers each action at the top tier: data above this contract (file contents, hashes)
+/// is a NEW action with its own row here, never a new mode of one of these.
 ///
 /// DISPATCH securable: `FileRetrieval`, the securable the filesystem plugin's file operations
 /// already use (`rbac_store.cpp`'s seeded `types[]` entry; the string below MUST equal that seed
@@ -42,12 +47,14 @@
 /// approval covers every slice of one search (`approval_continuation.hpp`): the first slice
 /// spends the approval as for any other action, and later slices that carry a cursor, from the
 /// same principal with the same arguments, ride it for a bounded window. The agent answers
-/// `bad_cursor`, before any read, for a cursor it did not issue for the same arguments.
+/// `bad_cursor`, before any read, for a cursor it did not issue for the same arguments. That is
+/// `search` only: `package_files` declares NO continuation (its `offset` is not an agent-authenticated
+/// token), so each of its calls is approved on its own.
 namespace yuzu::server::capdecls {
 
 namespace detail {
 
-inline constexpr std::array<CommandCapability, 1> kPluginActionCatalogueFileSearch{{
+inline constexpr std::array<CommandCapability, 2> kPluginActionCatalogueFileSearch{{
     {
         .plugin = "file_search",
         .action = "search",
@@ -61,6 +68,18 @@ inline constexpr std::array<CommandCapability, 1> kPluginActionCatalogueFileSear
         .stored_rows = StoredRowTier::ForensicsRead,
         .continuation_param = "cursor",
     },
+    {
+        .plugin = "file_search",
+        .action = "package_files",
+        .dispatch_class = DispatchClass::ReadOnly,
+        .mutability = Mutability::None,
+        .securable = "FileRetrieval",
+        .operation = authz::Operation::Read,
+        .risk_tier = authz::RiskTier::High,
+        .system_reserved = false,
+        .execute_gate = ExecuteGate::AdminOrApproval,
+        .stored_rows = StoredRowTier::ForensicsRead,
+    },
 }};
 
 // Every row must author .execute_gate -- an omission would value-initialize to
@@ -73,6 +92,9 @@ static_assert(::yuzu::server::detail::all_gates_specified(kPluginActionCatalogue
 // would silently put the cost back at one approval per slice, so it is a build failure instead.
 static_assert(kPluginActionCatalogueFileSearch[0].continuation_param == "cursor",
               "the search row must declare its resume parameter (.continuation_param = \"cursor\")");
+// Declaring one here would let a single approval admit calls with any offset: a security decision.
+static_assert(kPluginActionCatalogueFileSearch[1].continuation_param.empty(),
+              "the package_files row must declare no continuation parameter");
 
 } // namespace detail
 

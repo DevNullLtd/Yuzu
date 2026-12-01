@@ -1090,6 +1090,17 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
          "for the whole search (the first slice spends it, later slices that carry the cursor "
          "ride it for 24 hours, or until the approval's 7-day lifetime ends, whichever comes "
          "first)"},
+        {"file_search.package_files",
+         "Where the files of one installed package are, from the dpkg and rpm databases of one "
+         "device: the package's instances, then the size, time and extents of each listed regular "
+         "file; files are opened and never read and no file content is read or hashed; links are "
+         "counted, never followed (the verified merged-usr alias aside). One package name per call; "
+         "Linux only, macOS and Windows answer unsupported. A cut answer names next_offset: repeat "
+         "with offset and the answer's list digest (list_changed: restart at offset 0). Read the "
+         "coverage row; each answer's verdict is its own. Read-only, on by default, "
+         "AdminOrApproval, one approval per call; stored results are readable only with "
+         "Forensics:Read; busy, device_busy, timed_out, rejected and pkgdb:timeout, pkgdb:busy are "
+         "retryable"},
         // status
         {"status.version", "Agent version, build number, and git commit hash"},
         {"status.info", "Platform OS, architecture, and hostname"},
