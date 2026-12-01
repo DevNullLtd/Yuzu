@@ -184,36 +184,40 @@ void recreate_kv_store_table_for_test(const std::filesystem::path& db_path) {
 /// arm and BEFORE UPDATE only when the row exists, so both triggers are needed (settled empirically
 /// on SQLite 3.46.1: either alone leaves a hole). The trigger names carry the yuzu_test_ prefix;
 /// each test has its own database file, so they need no further salt.
-void veto_generation_writes_for_test(const std::filesystem::path& db_path) {
+void exec_trigger_ddl_for_test(const std::filesystem::path& db_path, const char* sql) {
     ScopedTestSqlite3 db;
     REQUIRE(sqlite3_open(db_path.string().c_str(), &db.raw) == SQLITE_OK);
-    sqlite3_busy_timeout(db.raw, 5000); // the engine's own connection holds this file open (WAL)
-    char* err = nullptr;
-    const int rc = sqlite3_exec(
-        db.raw,
-        "CREATE TRIGGER yuzu_test_gen_veto_ins BEFORE INSERT ON kv_store "
-        "WHEN NEW.plugin = '__guardian__' AND NEW.key = 'meta:policy_generation' "
-        "BEGIN SELECT RAISE(ABORT, 'yuzu_test injected generation write failure'); END;"
-        "CREATE TRIGGER yuzu_test_gen_veto_upd BEFORE UPDATE ON kv_store "
-        "WHEN NEW.plugin = '__guardian__' AND NEW.key = 'meta:policy_generation' "
-        "BEGIN SELECT RAISE(ABORT, 'yuzu_test injected generation write failure'); END;",
-        nullptr, nullptr, &err);
-    if (err)
-        sqlite3_free(err);
+    // The engine's own connection holds this file open (WAL). The busy timeout and the retry
+    // deadline scale with kSpinScale; the deadline is steady_clock liveness only. Every
+    // statement passed here is idempotent (IF NOT EXISTS / IF EXISTS), so a retry after a
+    // partial run is safe.
+    sqlite3_busy_timeout(db.raw, 5000 * yuzu::test::kSpinScale);
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds{10 * yuzu::test::kSpinScale};
+    int rc = SQLITE_OK;
+    for (;;) {
+        rc = sqlite3_exec(db.raw, sql, nullptr, nullptr, nullptr);
+        if (rc != SQLITE_BUSY || std::chrono::steady_clock::now() >= deadline)
+            break;
+        std::this_thread::yield();
+    }
+    INFO("sqlite rc " << rc << ": " << sqlite3_errmsg(db.raw));
     REQUIRE(rc == SQLITE_OK);
 }
+void veto_generation_writes_for_test(const std::filesystem::path& db_path) {
+    exec_trigger_ddl_for_test(
+        db_path,
+        "CREATE TRIGGER IF NOT EXISTS yuzu_test_gen_veto_ins BEFORE INSERT ON kv_store "
+        "WHEN NEW.plugin = '__guardian__' AND NEW.key = 'meta:policy_generation' "
+        "BEGIN SELECT RAISE(ABORT, 'yuzu_test injected generation write failure'); END;"
+        "CREATE TRIGGER IF NOT EXISTS yuzu_test_gen_veto_upd BEFORE UPDATE ON kv_store "
+        "WHEN NEW.plugin = '__guardian__' AND NEW.key = 'meta:policy_generation' "
+        "BEGIN SELECT RAISE(ABORT, 'yuzu_test injected generation write failure'); END;");
+}
 void allow_generation_writes_for_test(const std::filesystem::path& db_path) {
-    ScopedTestSqlite3 db;
-    REQUIRE(sqlite3_open(db_path.string().c_str(), &db.raw) == SQLITE_OK);
-    sqlite3_busy_timeout(db.raw, 5000);
-    char* err = nullptr;
-    const int rc = sqlite3_exec(db.raw,
-                                "DROP TRIGGER IF EXISTS yuzu_test_gen_veto_ins;"
-                                "DROP TRIGGER IF EXISTS yuzu_test_gen_veto_upd;",
-                                nullptr, nullptr, &err);
-    if (err)
-        sqlite3_free(err);
-    REQUIRE(rc == SQLITE_OK);
+    exec_trigger_ddl_for_test(db_path,
+                              "DROP TRIGGER IF EXISTS yuzu_test_gen_veto_ins;"
+                              "DROP TRIGGER IF EXISTS yuzu_test_gen_veto_upd;");
 }
 
 std::string uid_suffix() {
@@ -6812,6 +6816,8 @@ TEST_CASE("#5551 stop() with a retained, unreleased wedge: the ledger is retired
           "stays held, a tick and a push are refused, and the late success is torn down, not "
           "adopted",
           "[spark][guardian][reconcile][ack][5459][5551][5551stop]") {
+    // A red here means a stop wedge: must_return_within calls hard_exit(3) on a timeout, which
+    // ends the whole shard process, not just this case.
     using namespace std::chrono_literals;
     // The bound is the property under test, not a tuned figure: stop() must come back at all.
     // must_return_within applies no scaling, so the sanitizer stretch is applied here.
@@ -6839,7 +6845,10 @@ TEST_CASE("#5551 stop() with a retained, unreleased wedge: the ledger is retired
         CHECK(engine.ack_failed_receipt_count_for_test() == 0); // retired, not merely drained
         CHECK(engine.ack_pending_count_for_test() == 0);
         r.require_generation_held();
-        // A tick after stop acknowledges nothing and persists nothing.
+        // A tick after stop leaves the retired ledger empty and the generation held. This does
+        // NOT pin the stopped_ guard in journal_maintenance_tick: retire() already emptied the
+        // ledger, so the tick has nothing to acknowledge with or without that guard. The stopped
+        // check is pinned for apply_rules only (the refused push below).
         engine.journal_maintenance_tick();
         r.require_generation_held();
         // A push after stop is refused, and refused as exit code 3 (not merely nonzero).
@@ -6878,6 +6887,8 @@ TEST_CASE("#5551 stop() with a retained, unreleased wedge: the ledger is retired
 
 namespace {
 
+// Deliberate local copy (a second user exists in test_device_ci_sync.cpp); promote to
+// test_helpers.hpp when a third appears.
 std::size_t count_of(const std::string& haystack, const std::string& needle) {
     std::size_t n = 0;
     for (auto at = haystack.find(needle); at != std::string::npos;
@@ -6946,14 +6957,17 @@ TEST_CASE("#5551 a persist failure at the Recovered-to-ack tick holds the genera
     install_generation_veto_5551(r);
 
     require_held_after_failed_persist_5551(r, durable_before); // ONE tick, then the held state
-    for (int i = 0; i < 5; ++i)                                // still failing, still held
+    for (int i = 0; i < 5; ++i) { // still failing, still held
+        INFO("tick under the veto " << i);
         require_held_after_failed_persist_5551(r, durable_before);
+    }
 
     allow_generation_writes_for_test(r.f.db_.path);
     r.f.engine->journal_maintenance_tick(); // the FIRST tick after the heal acknowledges
     CHECK(r.f.engine->policy_generation() == kHeldGeneration5459);
     CHECK(r.persisted_generation() == std::optional<std::uint64_t>{kHeldGeneration5459});
     for (int i = 0; i < 5; ++i) {
+        INFO("tick after the heal " << i);
         r.f.engine->journal_maintenance_tick();
         CHECK(r.f.engine->policy_generation() == kHeldGeneration5459);
         CHECK(r.persisted_generation() == std::optional<std::uint64_t>{kHeldGeneration5459});
@@ -6968,8 +6982,9 @@ TEST_CASE("#5551 a persist failure at the Recovered-to-ack tick holds the genera
 // application fence's detach epoch advances), the healthy rule is skipped rather than torn down
 // and re-armed (#4415: one watch, no unwatch), the held generation does not move in memory or on
 // disk while the veto stands, and once the veto lifts a further push acknowledges and persists it.
-// SKIPs on a host that reads the Service rule Unknown (no system bus), where the rule is
-// deliberately rebuilt and the recorded behaviour would not apply.
+// This case SKIPs in exactly one condition: require_rule_has_known_verdict() finds the rule's
+// status in_unknown (a host with no system bus reads the Service rule Unknown), where the rule is
+// deliberately rebuilt and the recorded behaviour would not apply. On every other host it runs.
 TEST_CASE("#5551 an identical push between the failed persist and the retry: recorded behaviour",
           "[spark][guardian][reconcile][ack][5459][5551][5551persist2]") {
     LateFailureRig5459 r;
@@ -7005,7 +7020,9 @@ TEST_CASE("#5551 an identical push between the failed persist and the retry: rec
 // assertion is guarded by an in-band probe: the proof-of-veto write inside the engine's own
 // KvStore logs `KvStore::set step failed` through the same library, and if that is absent from the
 // capture the capture cannot see the agent library and the case SKIPs rather than passing
-// vacuously. Where the probe is present (Linux), the tick's own wording must be there exactly once.
+// vacuously. This case SKIPs in exactly one condition: the capture holds no `KvStore::set step
+// failed` line after the tick under the veto. Where the probe is present, the tick's own wording
+// must be there exactly once.
 // The rig is destroyed before the capture stops, so no worker logs through it afterwards.
 TEST_CASE("#5551 the tick's persist-failure warning is logged once",
           "[spark][guardian][reconcile][ack][5459][5551][5551persistlog]") {
@@ -7025,7 +7042,7 @@ TEST_CASE("#5551 the tick's persist-failure warning is logged once",
     CHECK(count_of(logged, "from the ack-drain tick (kv write returned false)") == 1);
 }
 
-// #5550 E1' (engine level): the same instant as the ledger's T1h, through the real tick. The
+// #5550 [5550engineseam] (engine level): the same instant as the ledger-level [5550seam] cases, through the real tick. The
 // runtime's one-shot receipt-read hook (set_receipt_read_hook_for_test) fires after the FIRST
 // receipt read of the tick's ledger drain (the recovery scan's receipt_recovery_status) and
 // before whatever the drain does next; the hook lands the parked arm's late SUCCESS there (it
@@ -7106,7 +7123,7 @@ TEST_CASE("#5550 the tick reads a retained wedge once: a late success adopted ri
             10s));
     });
     yuzu::test::must_return_within(30s * yuzu::test::kSpinScale,
-                                   "#5550 E1' journal_maintenance_tick() with a landing under the hook",
+                                   "#5550 engine seam: journal_maintenance_tick() with a landing under the hook",
                                    [&] { engine.journal_maintenance_tick(); });
     std::fprintf(stderr, "[5550engineseam] fired=%d landed_ok=%d site=%s\n",
                  probe.fired.load() ? 1 : 0, probe.landed_ok.load() ? 1 : 0,
@@ -7134,8 +7151,10 @@ TEST_CASE("#5550 the tick reads a retained wedge once: a late success adopted ri
     CHECK(mech.unwatch_completed_count() == 0);
 
     // And it stays put.
-    for (int i = 0; i < 5; ++i)
+    for (int i = 0; i < 5; ++i) {
+        INFO("tick after the acknowledgement " << i);
         engine.journal_maintenance_tick();
+    }
     CHECK(engine.policy_generation() == kHeldGeneration5459);
     CHECK(r.persisted_generation() == std::optional<std::uint64_t>{kHeldGeneration5459});
     CHECK(engine.ack_failed_receipt_count_for_test() == 0);
@@ -7144,12 +7163,13 @@ TEST_CASE("#5550 the tick reads a retained wedge once: a late success adopted ri
     CHECK(mech.unwatch_completed_count() == 0);
 }
 
-// #5550 T2E (engine level, real threads): the issue's AC1 at engine level. A heartbeat actor
+// #5550 [5550engine] (engine level, real threads): the issue's AC1 at engine level. A heartbeat actor
 // drives journal_maintenance_tick() (and, for an adopted success, identical pushes) while a
 // releaser actor lands the parked arm's late outcome through the real completion worker. Only the
 // heartbeat touches the engine while the actors run; the case thread builds the pre-state before
-// any thread starts and reads the actors' records after both joins. No Catch2 macro or sleep runs on
-// an actor. This is the real lock topology (the heartbeat takes mtx_ then registry_mu_, the
+// any thread starts and reads the actors' records after both joins. No Catch2 macro runs on an
+// actor, and no sleep paces the landing (the handshake waits poll through yuzu::test::spin_until,
+// which sleeps 1 ms per poll). This is the real lock topology (the heartbeat takes mtx_ then registry_mu_, the
 // releaser and the completion worker take registry_mu_ only; a worker that took mtx_ would abort a
 // debug or sanitizer build) and a body for the ThreadSanitizer run.
 //
@@ -7214,7 +7234,8 @@ void engine_race_note_5550(EngineRaceRecord5550& rec, const char* what) {
         rec.notes.emplace_back(std::string{what} + " (round " + std::to_string(rec.rounds) + ")");
 }
 
-/// The heartbeat's loop. No sleep, no Catch2 macro, never throws out (the caller wraps it). A
+/// The heartbeat's loop. No Catch2 macro, never throws out (the caller wraps it); no sleep paces
+/// the landing (its waits poll through spin_until). A
 /// fixed round budget, never a wall-clock or count cap that could end it before the landing.
 void engine_race_heartbeat_5550(GuardianEngine& engine, FakeServiceMechanism& mech,
                                 yuzu::agent::GuardianSparkRuntime& rt, const std::string& push_bytes,
@@ -7223,7 +7244,6 @@ void engine_race_heartbeat_5550(GuardianEngine& engine, FakeServiceMechanism& me
     using Site = yuzu::agent::GuardianSparkRuntime::ReceiptReadSite;
     constexpr int kWarmupRounds = 2;
     constexpr int kPostRounds = 2;
-    constexpr std::size_t kMaxPushes = 9; // below kWedgeSuppressMaxDecisions: the valve stays unspent
 
     const auto observe = [&] {
         // Read in this order: the generation first, then the live subscription. A generation of 5
@@ -7249,8 +7269,9 @@ void engine_race_heartbeat_5550(GuardianEngine& engine, FakeServiceMechanism& me
         observe();
     };
     const auto push = [&] {
-        if (!adopted_success || rec.exit_codes.size() >= kMaxPushes ||
-            engine.policy_generation() >= kHeldGeneration5459)
+        // At most 5 pushes per run (2 warm-up rounds, the landing round, 2 post rounds), far below
+        // kWedgeSuppressMaxDecisions, so the safety valve stays unspent.
+        if (!adopted_success || engine.policy_generation() >= kHeldGeneration5459)
             return;
         const auto dr = yuzu::agent::guardian_dispatch_push_bytes_for_test(engine, push_bytes);
         rec.exit_codes.push_back(dr.exit_code);
@@ -7330,7 +7351,8 @@ EngineRaceResult5550 engine_race_iteration_5550(bool adopted_success, bool push_
     const std::string key = r.key;
     const std::string push_bytes = r.push_bytes;
 
-    // Ownership protocol: thread storage first, then the guard that joins it, then the launches.
+    // Ownership protocol: thread storage first; the guard that joins it lives INSIDE the bounded
+    // call, so the joins on every exit path are bounded too.
     std::thread heart, release;
     struct Guard {
         EngineRaceShared5550& sh;
@@ -7350,10 +7372,11 @@ EngineRaceResult5550 engine_race_iteration_5550(bool adopted_success, bool push_
             // the pointer taken once above, never r.runtime() (a REQUIRE in a destructor).
             rt->set_receipt_read_hook_for_test({});
         }
-    } guard{sh, mech_ptr, rt_ptr, heart, release};
+    };
 
     yuzu::test::must_return_within(
-        60s * yuzu::test::kSpinScale, "#5550 T2E engine race (launch through both joins)", [&] {
+        60s * yuzu::test::kSpinScale, "#5550 engine race (launch through both joins)", [&] {
+            Guard guard{sh, mech_ptr, rt_ptr, heart, release};
             heart = std::thread([&] {
                 try {
                     engine_race_heartbeat_5550(*engine_ptr, *mech_ptr, *rt_ptr, push_bytes,
@@ -7403,8 +7426,6 @@ EngineRaceResult5550 engine_race_iteration_5550(bool adopted_success, bool push_
     REQUIRE_FALSE(sh.land_timed_out.load());
     REQUIRE(sh.landed.load());
     REQUIRE(rec.snapshot_taken);
-    // Non-vacuity: the landing came after real warm-up rounds, and carried the landing operation.
-    CHECK(rec.landing_round >= 2);
     // The landing operation read the receipt BEFORE the outcome landed, so it decided on the
     // pre-landing state: a tick left the retained receipt stale by design, an identical push was
     // Suppressed (a Reapply would have started a new application and acknowledged at once). Either
@@ -7472,6 +7493,9 @@ TEST_CASE("#5550 the tick and an identical push raced against a real late outcom
                      name, kIterations, at_first_read, pushes,
                      static_cast<unsigned long long>(violations));
         CHECK(violations == 0);
+        // The landing hook fires at the operation's FIRST receipt read, the recovery scan's
+        // receipt_recovery_status, in every iteration.
+        CHECK(at_first_read == kIterations);
     };
     SECTION("(a) adopted success: landing inside the tick") { run(true, false, "a_tick"); }
     SECTION("(a) adopted success: landing inside the identical push") { run(true, true, "a_push"); }

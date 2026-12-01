@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <exception>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -3145,6 +3146,9 @@ TEST_CASE("GuardianArmAckLedger::begin_delta_application(): a late outcome landi
     std::atomic<bool> fired{false};
     std::atomic<bool> landed_ok{false};
     Rig5459 f;
+    // Declared after the rig, so it runs first on every exit path: the hook captures this case's
+    // locals by reference and must not outlive a failing REQUIRE.
+    const yuzu::test::ScopeExit clear_hook{[&f] { f.ledger.set_begin_fault_hook_for_test({}); }};
     auto w = f.wedge("r1", "/a");
     f.open_app();
     f.ledger.add_pending("r1", w);
@@ -3180,7 +3184,7 @@ TEST_CASE("GuardianArmAckLedger::begin_delta_application(): a late outcome landi
     }
     SECTION("late failure") {
         run_carry(Landing::LateFailure);
-        CHECK(f.retry() == RD::Reapply); // read live BEFORE any drain: Blocking (kills M4)
+        CHECK(f.retry() == RD::Reapply); // read live BEFORE any drain: Blocking (a Blocking read here is permanent)
         CHECK(f.ledger.drain_locked(*f.rt, 10) == 0);
         CHECK(f.ledger.failed_receipt_count_for_test() == 0);
         CHECK(f.ledger.failed_id_count_for_test() == 1);
@@ -3214,6 +3218,8 @@ TEST_CASE("GuardianArmAckLedger::drain_locked(): a retained wedge's late success
     std::atomic<bool> fired{false};
     std::atomic<bool> landed_ok{false};
     Rig5459 f;
+    // Declared after the rig, so it runs first on every exit path (see [5550carry]).
+    const yuzu::test::ScopeExit clear_hook{[&f] { f.ledger.set_drain_fault_hook_for_test({}); }};
     auto w1 = f.wedge("r1", "/a");
     f.open_app();
     f.ledger.add_pending("r1", w1);
@@ -3260,7 +3266,7 @@ TEST_CASE("GuardianArmAckLedger: a late outcome landing BETWEEN two receipt read
     // a ledger that splits a classification into two reads sees a state that never existed.
     // The hook runs on the case thread, outside registry_mu_ and outside every ledger lock (the
     // rig has no engine): the landing needs only registry_mu_ and the backend gate the hook
-    // itself releases, so it cannot deadlock. T1h proves tolerance of this instant, not how
+    // itself releases, so it cannot deadlock. This case proves tolerance of this instant, not how
     // often production lands there.
     SeamProbe probe;
     Rig5459 f;
@@ -3292,10 +3298,12 @@ TEST_CASE("GuardianArmAckLedger: a late outcome landing BETWEEN two receipt read
         retain_wedge(false);
         std::size_t drained = 99;
         arm_landing(f, probe, Landing::AdoptedSuccess); // ARM LAST
-        under_bound("T1h S1 drain_locked", [&] { drained = f.ledger.drain_locked(*f.rt, 10); });
+        under_bound("[5550seam] S1 drain_locked", [&] { drained = f.ledger.drain_locked(*f.rt, 10); });
         report("S1");
         REQUIRE(probe.fired.load());
         REQUIRE(probe.landed_ok.load());
+        // The first hooked read of this operation is the one the hook consumed.
+        CHECK(std::string{site_name(probe.site.load())} == "RecoveryStatus");
         CHECK(drained == 0);
         // The scan read the PRE-landing state (WedgeEligible): retained, stale by design.
         CHECK(f.ledger.failed_id_count_for_test() == 0);
@@ -3313,12 +3321,14 @@ TEST_CASE("GuardianArmAckLedger: a late outcome landing BETWEEN two receipt read
         retain_wedge(false);
         RD decision = RD::Reapply;
         arm_landing(f, probe, Landing::AdoptedSuccess); // ARM LAST
-        under_bound("T1h S2 decide_retry", [&] { decision = f.retry(); });
+        under_bound("[5550seam] S2 decide_retry", [&] { decision = f.retry(); });
         report("S2");
         REQUIRE(probe.fired.load());
         REQUIRE(probe.landed_ok.load());
+        // The first hooked read of this operation is the one the hook consumed.
+        CHECK(std::string{site_name(probe.site.load())} == "RecoveryStatus");
         // Suppress holds whichever side of the landing the read is on, so this section does not
-        // pin read ORDER (H3 is silent here); it pins that one read is one decision.
+        // pin read ORDER (a split read also answers Suppress here); it pins that one read is one decision.
         CHECK(decision == RD::Suppress);
         CHECK(f.ledger.wedge_suppress_count_for_test() == 1);
         CHECK(f.ledger.drain_locked(*f.rt, 10) == 0);
@@ -3329,14 +3339,17 @@ TEST_CASE("GuardianArmAckLedger: a late outcome landing BETWEEN two receipt read
     SECTION("S3 recovery scan, late failure") {
         retain_wedge(false);
         arm_landing(f, probe, Landing::LateFailure); // ARM LAST
-        under_bound("T1h S3 drain_locked", [&] { (void)f.ledger.drain_locked(*f.rt, 10); });
+        under_bound("[5550seam] S3 drain_locked", [&] { (void)f.ledger.drain_locked(*f.rt, 10); });
         report("S3");
         REQUIRE(probe.fired.load());
         REQUIRE(probe.landed_ok.load());
-        // Timing-agnostic first drain: the stale read retains the entry (1, 0), a read that
-        // already saw the pop has moved it (0, 1); either way exactly one obligation is held.
+        // The first hooked read of this operation is the one the hook consumed.
+        CHECK(std::string{site_name(probe.site.load())} == "RecoveryStatus");
+        // The hook fires after the scan's first read (WedgeEligible), so the first drain
+        // retains the entry: (1, 0), never the (0, 1) a read that already saw the pop would give.
         CHECK_FALSE(f.ledger.can_advance());
-        CHECK(f.ledger.failed_receipt_count_for_test() + f.ledger.failed_id_count_for_test() == 1);
+        CHECK(f.ledger.failed_receipt_count_for_test() == 1);
+        CHECK(f.ledger.failed_id_count_for_test() == 0);
         CHECK(f.counts_consistent());
         CHECK(f.ledger.drain_locked(*f.rt, 10) == 0);
         CHECK(f.ledger.failed_id_count_for_test() == 1);
@@ -3348,12 +3361,17 @@ TEST_CASE("GuardianArmAckLedger: a late outcome landing BETWEEN two receipt read
     SECTION("S4 recovery scan, compensation finishes") {
         retain_wedge(true);
         arm_landing(f, probe, Landing::CompensationFinishes); // ARM LAST
-        under_bound("T1h S4 drain_locked", [&] { (void)f.ledger.drain_locked(*f.rt, 10); });
+        under_bound("[5550seam] S4 drain_locked", [&] { (void)f.ledger.drain_locked(*f.rt, 10); });
         report("S4");
         REQUIRE(probe.fired.load());
         REQUIRE(probe.landed_ok.load());
+        // The first hooked read of this operation is the one the hook consumed.
+        CHECK(std::string{site_name(probe.site.load())} == "RecoveryStatus");
+        // The hook fires after the scan's first read (WedgeEligible), so the first drain
+        // retains the entry: (1, 0), never the (0, 1) a read that already saw the pop would give.
         CHECK_FALSE(f.ledger.can_advance());
-        CHECK(f.ledger.failed_receipt_count_for_test() + f.ledger.failed_id_count_for_test() == 1);
+        CHECK(f.ledger.failed_receipt_count_for_test() == 1);
+        CHECK(f.ledger.failed_id_count_for_test() == 0);
         CHECK(f.counts_consistent());
         CHECK(f.ledger.drain_locked(*f.rt, 10) == 0);
         CHECK(f.ledger.failed_id_count_for_test() == 1);
@@ -3373,10 +3391,12 @@ TEST_CASE("GuardianArmAckLedger: a late outcome landing BETWEEN two receipt read
         REQUIRE(f.ledger.failed_id_count_for_test() == 0);
         std::size_t drained = 99;
         arm_landing(f, probe, Landing::AdoptedSuccess); // ARM LAST
-        under_bound("T1h S5 drain_locked", [&] { drained = f.ledger.drain_locked(*f.rt, 10); });
+        under_bound("[5550seam] S5 drain_locked", [&] { drained = f.ledger.drain_locked(*f.rt, 10); });
         report("S5");
         REQUIRE(probe.fired.load());
         REQUIRE(probe.landed_ok.load());
+        // The first hooked read of this operation is the one the hook consumed.
+        CHECK(std::string{site_name(probe.site.load())} == "StatusWedgeAware");
         CHECK(drained == 1);
         // The loop read the PRE-landing state (Wedged and eligible, both flags from one read):
         // retained, never a failed id. A split that took the flags from a later read would
@@ -3395,13 +3415,184 @@ TEST_CASE("GuardianArmAckLedger: a late outcome landing BETWEEN two receipt read
     }
 }
 
-// ── #5550: the ledger raced against a real late outcome (T2L) ─────────────────────────────
+// ── #5550: the receipt-read seam's own contract ([5550seamcontract]) ──────────────────────
+//
+// What the seam promises, per hooked accessor, independent of the ledger: the hook fires exactly
+// once, reports the site that consumed it, runs with registry_mu_ already released, and the call
+// returns the value read BEFORE the hook ran; a second call fires nothing; an empty receipt
+// consumes nothing; a hook that throws is consumed and its exception reaches the caller; a hook
+// that calls a receipt accessor sees the hook already consumed. Each phase has its own rig. The
+// hooks call only atomics, runtime accessors and (in the nested phase) receipt accessors, never
+// the ledger or a Catch2 macro.
+
+namespace {
+
+/// What a contract hook records. Declared BEFORE the rig so it outlives the hook.
+struct ContractProbe {
+    std::atomic<int> count{0};
+    std::atomic<int> site{-1};
+    std::atomic<int> rule_count_in_hook{-1};
+    std::atomic<bool> landed_ok{false};
+    std::atomic<int> nested_calls{0};
+};
+
+/// One hooked accessor. `call` returns the accessor's value encoded as an int.
+struct SeamContractSite {
+    const char* name;
+    RT::ReceiptReadSite site;
+    bool pending_receipt;  // the receipt of a Pending arm (is_terminal needs a value that changes)
+    bool second_differs;   // the accessor's own value differs once the late success has landed
+    std::function<int(RT&, const RT::ArmReceipt&)> call;
+};
+
+const std::vector<SeamContractSite>& seam_contract_sites() {
+    static const std::vector<SeamContractSite> sites = {
+        {"receipt_recovery_status", RT::ReceiptReadSite::RecoveryStatus, false, true,
+         [](RT& rt, const RT::ArmReceipt& r) { return static_cast<int>(rt.receipt_recovery_status(r)); }},
+        {"receipt_recovered", RT::ReceiptReadSite::Recovered, false, true,
+         [](RT& rt, const RT::ArmReceipt& r) { return rt.receipt_recovered(r) ? 1 : 0; }},
+        // receipt_status() stays Wedged after the adoption (the claim's end is unchanged), so its
+        // own second value does not differ: the landing is proven by rule_count() instead.
+        {"receipt_status", RT::ReceiptReadSite::Status, false, false,
+         [](RT& rt, const RT::ArmReceipt& r) { return static_cast<int>(rt.receipt_status(r)); }},
+        {"is_terminal", RT::ReceiptReadSite::Status, true, true,
+         [](RT& rt, const RT::ArmReceipt& r) { return rt.is_terminal(r) ? 1 : 0; }},
+        {"receipt_status_wedge_aware", RT::ReceiptReadSite::StatusWedgeAware, false, true,
+         [](RT& rt, const RT::ArmReceipt& r) {
+             const auto st = rt.receipt_status_wedge_aware(r);
+             return static_cast<int>(st.status) * 4 + (st.wedge_eligible ? 2 : 0) +
+                    (st.compensation_pending ? 1 : 0);
+         }},
+    };
+    return sites;
+}
+
+RT::ArmReceipt contract_receipt(Rig5459& f, const SeamContractSite& sc) {
+    return sc.pending_receipt ? f.hang("r1", "/a") : f.wedge("r1", "/a");
+}
+
+/// Landing phase: the hook fires once, at the right site, with registry_mu_ released, and the
+/// call returns the pre-hook value although the late success landed inside the hook.
+void contract_landing(const SeamContractSite& sc) {
+    ContractProbe probe;
+    Rig5459 f;
+    RT* const rt = f.rt.get();
+    const yuzu::test::ScopeExit clear_hook{[rt] { rt->set_receipt_read_hook_for_test({}); }};
+    const auto w = contract_receipt(f, sc);
+    const int before = sc.call(*rt, w); // no hook armed yet: the no-hook baseline
+    // ARM LAST: the next hooked accessor call is the one under test.
+    rt->set_receipt_read_hook_for_test([&f, &probe, rt](RT::ReceiptReadSite s) {
+        probe.count.fetch_add(1);
+        probe.site.store(static_cast<int>(s));
+        // rule_count() takes registry_mu_: it would self-deadlock if the accessor still held it.
+        probe.rule_count_in_hook.store(static_cast<int>(rt->rule_count()));
+        probe.landed_ok.store(land_late_outcome(f, Landing::AdoptedSuccess));
+    });
+    int got = -1;
+    under_bound("[5550seamcontract] landing call", [&] { got = sc.call(*rt, w); });
+    REQUIRE(probe.count.load() == 1);
+    CHECK(std::string{site_name(probe.site.load())} == site_name(static_cast<int>(sc.site)));
+    CHECK(probe.rule_count_in_hook.load() == 0); // read before the landing, so before the adoption
+    REQUIRE(probe.landed_ok.load());
+    CHECK(got == before); // the value read BEFORE the hook ran, never re-read
+    CHECK(rt->rule_count() == 1); // the landing took effect after that read
+    const int after = sc.call(*rt, w);
+    CHECK(probe.count.load() == 1); // a second call fires nothing
+    if (sc.second_differs)
+        CHECK(after != before);
+}
+
+/// Empty-receipt phase: an empty receipt reads nothing and consumes nothing, on every accessor.
+void contract_empty_receipt(const SeamContractSite& sc) {
+    ContractProbe probe;
+    Rig5459 f;
+    RT* const rt = f.rt.get();
+    const yuzu::test::ScopeExit clear_hook{[rt] { rt->set_receipt_read_hook_for_test({}); }};
+    const auto w = contract_receipt(f, sc);
+    // ARM LAST for the real call; the empty-receipt calls below must not consume it.
+    rt->set_receipt_read_hook_for_test([&probe](RT::ReceiptReadSite s) {
+        probe.count.fetch_add(1);
+        probe.site.store(static_cast<int>(s));
+    });
+    const RT::ArmReceipt empty{};
+    for (const auto& other : seam_contract_sites()) {
+        INFO("empty receipt on " << other.name);
+        (void)other.call(*rt, empty);
+        CHECK(probe.count.load() == 0);
+    }
+    under_bound("[5550seamcontract] real call after the empty ones", [&] { (void)sc.call(*rt, w); });
+    CHECK(probe.count.load() == 1); // still armed: the real call fires it
+    CHECK(std::string{site_name(probe.site.load())} == site_name(static_cast<int>(sc.site)));
+}
+
+/// Throwing phase: the exception reaches the caller, the hook is consumed, and the runtime
+/// is still usable (registry_mu_ is not left held).
+void contract_throwing_hook(const SeamContractSite& sc) {
+    ContractProbe probe;
+    Rig5459 f;
+    RT* const rt = f.rt.get();
+    const yuzu::test::ScopeExit clear_hook{[rt] { rt->set_receipt_read_hook_for_test({}); }};
+    const auto w = contract_receipt(f, sc);
+    rt->set_receipt_read_hook_for_test([&probe](RT::ReceiptReadSite s) {
+        probe.count.fetch_add(1);
+        probe.site.store(static_cast<int>(s));
+        throw std::runtime_error("yuzu_test receipt-read hook failure");
+    });
+    const auto throwing_call = [&] {
+        under_bound("[5550seamcontract] throwing hook call", [&] { (void)sc.call(*rt, w); });
+    };
+    REQUIRE_THROWS_AS(throwing_call(), std::runtime_error);
+    CHECK(probe.count.load() == 1);
+    CHECK(rt->rule_count() == 0); // callable: the lock was released before the hook ran
+    under_bound("[5550seamcontract] call after the throwing hook", [&] { (void)sc.call(*rt, w); });
+    CHECK(probe.count.load() == 1); // consumed: a further call fires nothing
+}
+
+/// Nested phase: a hook that calls a receipt accessor (every one of them) does not recurse; it
+/// sees the hook already consumed.
+void contract_nested_accessor(const SeamContractSite& sc) {
+    ContractProbe probe;
+    Rig5459 f;
+    RT* const rt = f.rt.get();
+    const yuzu::test::ScopeExit clear_hook{[rt] { rt->set_receipt_read_hook_for_test({}); }};
+    const auto w = contract_receipt(f, sc);
+    rt->set_receipt_read_hook_for_test([&probe, rt, &w](RT::ReceiptReadSite s) {
+        probe.count.fetch_add(1);
+        probe.site.store(static_cast<int>(s));
+        for (const auto& other : seam_contract_sites()) {
+            (void)other.call(*rt, w);
+            probe.nested_calls.fetch_add(1);
+        }
+    });
+    under_bound("[5550seamcontract] nested accessor call", [&] { (void)sc.call(*rt, w); });
+    CHECK(probe.count.load() == 1);
+    CHECK(probe.nested_calls.load() == static_cast<int>(seam_contract_sites().size()));
+}
+
+} // namespace
+
+TEST_CASE("GuardianSparkRuntime: the receipt-read hook fires once per accessor, after the lock is "
+          "released, and returns the value read before it (#5550 seam contract)",
+          "[spark][ack][5459][5550][5550seamcontract]") {
+    for (const auto& sc : seam_contract_sites()) {
+        SECTION(sc.name) {
+            INFO("accessor " << sc.name);
+            contract_landing(sc);
+            contract_empty_receipt(sc);
+            contract_throwing_hook(sc);
+            contract_nested_accessor(sc);
+        }
+    }
+}
+
+// ── #5550: the ledger raced against a real late outcome ([5550race]) ─────────────────────────────
 //
 // Real threads, real scheduling, the runtime's own completion worker. Per iteration a heartbeat
 // actor hammers the ledger (and only the heartbeat touches it while the actors run) and a
 // releaser actor lands the outcome once the heartbeat has seen the pre-state. The case thread
 // builds the pre-state before any thread starts and reads the actors' records only after both
-// joins. No Catch2 macro runs on an actor thread, no actor sleeps, and nothing here hooks the
+// joins. No Catch2 macro runs on an actor thread, no actor sleeps (the waits yield, they never
+// call spin_until), and nothing here hooks the
 // runtime: the deterministic split-read kills live in [5550seam]. What this adds is the
 // per-observation invariants under genuine interleaving, the lock topology, and a body for the
 // ThreadSanitizer run.
@@ -3481,8 +3672,8 @@ void heartbeat_loop(GuardianArmAckLedger& ledger, RT& rt, const std::string& dig
                 note_violation(rec, "(a)/Decide: an answer other than Suppress while the budget is unspent");
                 pre_ok = false;
             }
-            // The replacing delta restarts the suppress budget (K1): keep every decision inside
-            // the window where Suppress is mandatory. 8 decisions is below the valve's 10.
+            // The replacing delta restarts the suppress budget: keep every decision inside
+            // the window where Suppress is mandatory. 8 decisions is below kWedgeSuppressMaxDecisions.
             if (++decisions % 8 == 0)
                 ledger.begin_delta_application(1, digest, 1, NamedRules{});
             receipts = ledger.failed_receipt_count_for_test();
@@ -3583,6 +3774,10 @@ struct RaceTotals {
     int heartbeat_timed_out = 0;
     int snapshot_bad = 0;
     int end_bad = 0;
+    // The first iteration whose landing or loop stalled ends the whole run (-1: none stalled): a
+    // stall costs a 10 s liveness wait per iteration, so continuing would run for minutes.
+    int stalled_at = -1;
+    std::string stalled_why;
     std::vector<std::uint64_t> rounds_before_landing; // capped at 64
     std::vector<std::string> notes;                   // capped
 };
@@ -3627,6 +3822,7 @@ RaceTotals run_ledger_race(RaceScenario scenario, RaceLoop loop, int iterations)
     RaceTotals t;
     const bool expect_failure = scenario != RaceScenario::AdoptedSuccess;
     for (int i = 0; i < iterations; ++i) {
+        INFO("scenario " << race_name(scenario, loop) << " iteration " << i);
         RaceShared sh;
         HeartbeatRecord rec;
         std::exception_ptr heart_err;
@@ -3652,7 +3848,7 @@ RaceTotals run_ledger_race(RaceScenario scenario, RaceLoop loop, int iterations)
         // Launch through both joins is one bounded exercise: a lock inversion would otherwise
         // hang to the meson timeout, and a deadline cannot interrupt a blocked mutex.
         yuzu::test::must_return_within(
-            std::chrono::seconds{60} * yuzu::test::kSpinScale, "T2L ledger race iteration", [&] {
+            std::chrono::seconds{60} * yuzu::test::kSpinScale, "#5550 ledger race iteration", [&] {
                 std::thread heart;
                 std::thread release;
                 RaceGuard guard{sh, *f.b, heart, release};
@@ -3707,6 +3903,13 @@ RaceTotals run_ledger_race(RaceScenario scenario, RaceLoop loop, int iterations)
         }
         if (t.rounds_before_landing.size() < 64 && rec.saw_landed)
             t.rounds_before_landing.push_back(rec.rounds_when_landed);
+        if (rec.timed_out || sh.land_timed_out.load() || !rec.saw_landed || !sh.landed.load()) {
+            t.stalled_at = i;
+            t.stalled_why = std::string{rec.timed_out ? "heartbeat_timed_out " : ""} +
+                            (sh.land_timed_out.load() ? "land_timed_out " : "") +
+                            (!rec.saw_landed || !sh.landed.load() ? "not_landed" : "");
+            break; // fail fast: the repair and end-state checks below add nothing to a stall
+        }
 
         // The pre-repair snapshot FIRST: what the loop itself reached, before any final drain.
         // Decide never drains, so its retained entry is still counted (stale by design) and the
@@ -3770,6 +3973,12 @@ void report_and_check_race(RaceScenario scenario, RaceLoop loop, int iterations)
     for (const auto& n : t.notes) {
         std::fprintf(stderr, "[5550race]   %s\n", n.c_str());
         UNSCOPED_INFO(n);
+    }
+    if (t.stalled_at >= 0) {
+        INFO("scenario " << race_name(scenario, loop) << " stalled at iteration " << t.stalled_at
+                         << " of " << iterations << ": " << t.stalled_why);
+        FAIL("#5550 ledger race stalled (the late outcome never landed or the heartbeat hit its "
+             "liveness deadline); the run stopped at the first stalled iteration");
     }
     CHECK(t.iterations == iterations);
     CHECK(t.actor_exceptions == 0);

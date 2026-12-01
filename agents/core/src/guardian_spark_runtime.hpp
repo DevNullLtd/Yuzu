@@ -1914,18 +1914,21 @@ public:
     /// #5550 test seam (AC4): fires at most once, in the first call of a hooked receipt
     /// accessor (receipt_recovery_status, receipt_recovered, receipt_status,
     /// receipt_status_wedge_aware) made with a non-empty receipt after the set (an empty
-    /// receipt reads nothing and consumes nothing). It runs on the caller's thread after
-    /// the read was taken and registry_mu_ RELEASED, before the accessor returns; the
-    /// returned value is the one read before the hook ran, never re-read. It runs with
-    /// whatever locks the caller holds (the engine's mtx_ on the tick), so it must not
-    /// hold registry_mu_ across a wait, call the ledger or the engine, wait on anything
-    /// that needs mtx_, or throw; it may call non-receipt runtime accessors that take
-    /// registry_mu_ briefly (rule_count(), claim_queue_depth_for_test()). A call of ANY
-    /// hooked accessor by the test itself between arming and the operation consumes the
-    /// hook. Empty by default; no production caller of this setter. Cost when unset: one
-    /// empty std::function test inside a critical section already held. Same
-    /// consume-once, lock-released contract as set_attach_resume_hook_for_test().
-    /// Set before the operation; stored and consumed (moved out) under registry_mu_.
+    /// receipt reads nothing and consumes nothing). It runs on the thread that made the
+    /// consuming call (not necessarily the test's), after the read was taken and
+    /// registry_mu_ RELEASED, before the accessor returns; the returned value is the one
+    /// read before the hook ran, never re-read. It runs with whatever locks the caller
+    /// holds (the engine's mtx_ on the tick) and with registry_mu_ already released, so it
+    /// must not call the ledger or the engine, wait on anything that needs the engine's
+    /// mtx_, or throw; it may call non-receipt runtime accessors that take registry_mu_
+    /// briefly (rule_count(), claim_queue_depth_for_test()). A call of ANY hooked accessor
+    /// by the test itself between arming and the operation consumes the hook. Empty by
+    /// default; no production caller of this setter. Cost when unset: two empty
+    /// std::function tests (one on the member under the lock, one on the local after the
+    /// unlock) and no allocation. Same consume-once, lock-released contract as
+    /// set_attach_resume_hook_for_test(). Set before the operation; stored and consumed
+    /// (moved out) under registry_mu_. A previously set callable is destroyed after
+    /// registry_mu_ is released.
     void set_receipt_read_hook_for_test(std::function<void(ReceiptReadSite)> hook);
 
     enum class ArmOutcomeKind { Armed, Accepted };

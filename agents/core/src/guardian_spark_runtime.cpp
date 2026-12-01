@@ -2445,8 +2445,8 @@ GuardianSparkRuntime::receipt_recovery_status(const ArmReceipt& receipt) const {
 
 GuardianSparkRuntime::RecoveryStatus
 GuardianSparkRuntime::recovery_status_locked(const std::shared_ptr<KeyClaim>& claim) const noexcept {
-    // Every predicate observes the same instant under this one lock. Recovered keeps
-    // first priority (an adopted claim is never an outstanding wedge).
+    // Every predicate observes the same instant under the caller's registry_mu_ hold.
+    // Recovered keeps first priority (an adopted claim is never an outstanding wedge).
     if (generation_committed_locked(*claim))
         return RecoveryStatus::Recovered;
     switch (wedge_episode_locked(claim)) {
@@ -5887,8 +5887,15 @@ void GuardianSparkRuntime::set_attach_resume_hook_for_test(std::function<void()>
 }
 
 void GuardianSparkRuntime::set_receipt_read_hook_for_test(std::function<void(ReceiptReadSite)> hook) {
-    std::lock_guard<std::mutex> lk{registry_mu_};
-    receipt_read_hook_for_test_ = std::move(hook);
+    // The previous callable is swapped out under registry_mu_ and destroyed after the
+    // lock is released, so a callable whose destructor re-enters the runtime cannot
+    // self-deadlock.
+    std::function<void(ReceiptReadSite)> previous;
+    {
+        std::lock_guard<std::mutex> lk{registry_mu_};
+        previous = std::move(receipt_read_hook_for_test_);
+        receipt_read_hook_for_test_ = std::move(hook);
+    }
 }
 
 void GuardianSparkRuntime::set_pending_initial_waker(std::function<void()> waker) {
