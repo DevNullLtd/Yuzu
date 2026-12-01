@@ -55,6 +55,14 @@ message GuaranteedStatePush {
   repeated GuaranteedStateRule rules = 1;
   bool full_sync = 2;           // true = replace active set; false = delta merge
   uint64 policy_generation = 3;
+  // Census resync (#5718). Per push, never persisted. true asks the agent to emit a
+  // fresh verdict event for every healthy, unchanged rule this push would otherwise
+  // leave untouched, so a server census row lost with the server's state is rewritten.
+  // Set only by the operator push twins (REST and MCP); never by the heartbeat
+  // reconcile or a Baseline deploy or delete.
+  // The flag has no effect on an agent that does not run the Spark detection path (every
+  // released agent today).
+  bool emit_verdicts = 4;
 }
 
 message GuaranteedStateEvent {

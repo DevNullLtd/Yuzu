@@ -1,9 +1,16 @@
 # Unit tests for docs/prometheus/yuzu-alerts.yml, run with promtool.
 #
 # WHERE THESE RUN. CI runs them in the `docs-lint` workflow's own
-# `prometheus-rules` job (its own job deliberately -- it is the only Docker Hub
+# Prometheus jobs (their own jobs deliberately -- they are the only Docker Hub
 # dependency in that workflow, and a registry outage must report under a
-# name that says so). `meson test --suite docs` runs them too, via
+# name that says so): each `prometheus-rules-slice` leg runs every Nth case,
+# and the `prometheus-rules` job checks the legs together ran every case.
+# Slicing cuts this file's bytes case by case, so CI fails at once on a shape
+# it cannot cut exactly: a YAML anchor or alias, a merge key, a repeated key,
+# or a flow-style `tests:` list (a file of one case or none is not cut at all,
+# and only the anchor/alias and repeated-key refusals apply to it). Keep each
+# case a plain block entry.
+# `meson test --suite docs` runs them too, via
 # `tests/prometheus/run_promtool_tests.py`, but ONLY where a promtool is
 # actually available: that harness needs a native promtool of the pinned major,
 # or an explicit `YUZU_TEST_ENABLE_PROMTOOL_DOCKER=1` opt-in, and skips
@@ -8505,6 +8512,1137 @@ tests:
           - labels: 'ALERTS{alertname="YuzuGuardianBaselineUnpersisted", alertstate="firing", job="yuzu", severity="warning"}'
             value: 1
 
+  # ── YuzuSparkFileMechanismInert / YuzuSparkRegistryMechanismInert (#2084) ──────
+  #
+  # yuzu_fleet_spark_reporting{os} and yuzu_fleet_spark_mechanisms{os,mechanism} are server-owned
+  # gauges, cleared and rebuilt each sweep and exported PER core replica, so these cases feed them
+  # directly. A mechanism nobody lists has NO series. Both rules are
+  #   last_over_time((sum by (job, os) (reporting) - (sum by (job, os) (mechanisms) or
+  #                   sum by (job, os) (reporting) * 0))[5m:1m]) > 0,   for: 10m
+  # over os="windows". Unless a case isolates one mechanism, it feeds `file` and `registry` the
+  # same series and selects both alerts at once, so each case pins both rules.
+  #
+  # Every boundary below was measured with promtool 3.13.1 (the digest-pinned image) at a 1m
+  # sample and evaluation interval, by evaluating every minute of each case. Left-open ranges
+  # (Prometheus 3.x) set them. The cases do not cover a 15s or 30s rule interval.
+  #
+  # Mutation-checked, each case run alone against each mutant of the rules' own text. RED cases
+  # listed are for the mutation applied to BOTH rules; every mutation with a red case here was
+  # also red with only the File rule mutated and with only the Registry rule mutated:
+  #   `> 0` -> `>= 0`                 -> SM2 SM3 SM4a SM4b SM5 SM6 SM6b SM8 SM13 SM15a SM15b SM16
+  #                                      SM18 SM19 SM20 SM21 SM23a SM23b
+  #   `> 0` -> `== 1`                 -> SM7 SM8 SM12
+  #   `for: 9m`                       -> SM1 SM3 SM4a SM4b SM7 SM8 SM9 SM9b SM9d SM9e SM10 SM10b
+  #                                      SM11 SM12 SM14a SM14b SM20 SM21 SM22 SM23a SM23b
+  #   `for: 11m`                      -> SM1 SM3 SM4b SM7 SM8 SM9 SM9b SM9c SM9d SM9e SM10 SM10b
+  #                                      SM11 SM12 SM14a SM15a SM15b SM17 SM18 SM20 SM21 SM22 SM23a
+  #                                      SM23b
+  #   `for:` removed                  -> SM1 SM3 SM4a SM4b SM7 SM8 SM9 SM9b SM9c SM9d SM9e SM10
+  #                                      SM10b SM11 SM12 SM14a SM14b SM19 SM20 SM21 SM22 SM23a
+  #                                      SM23b
+  #   subquery window [4m:1m]         -> SM9c SM9e SM14a SM14c
+  #   subquery window [6m:1m]         -> SM9d SM9e SM14a SM14b SM14c
+  #   subquery window [1m:1m]         -> SM9 SM9b SM9c SM9e SM14a SM14c SM23a SM23b
+  #   subquery step [5m:2m]           -> SM3 SM4b SM8 SM9c SM14c SM20 SM21
+  #   last_over_time -> max_over_time -> SM4a SM4b SM5 SM6 SM6b SM20 SM21 SM23a SM23b
+  #   subquery removed (instant)      -> SM9 SM9b SM9c SM9e SM14a SM14c SM23a SM23b
+  #   max_over_time[5m] per operand,  -> SM3 SM4b SM6 SM6b SM8 SM10 SM20 SM21 SM22 SM23a SM23b
+  #   no subquery                        (measured: SM10 never fires; SM3 and SM8 fire at
+  #                                      25m, not 21m; SM21 fires at 10m, not 18m, because it
+  #                                      does bridge one replica's failed scrape)
+  #   `or` fallback removed           -> SM7 SM8 SM10b
+  #   fallback `* 0` removed          -> SM7 SM8 SM10b
+  #   `sum by (job, os)` removed      -> every case except SM14b
+  #   -> `sum`, `sum by (os)`, or     -> SM1 SM3 SM4b SM5 SM6 SM6b SM7 SM8 SM9 SM9b SM9c SM9d SM9e
+  #      `sum by (job, os, instance)`    SM10 SM10b SM11 SM12 SM14a SM14c SM15a SM15b SM17 SM18
+  #                                      SM20 SM21 SM22 SM23a SM23b
+  #   all os="windows" removed        -> SM16
+  #   mechanism selector swapped      -> SM15a SM15b
+  #   mechanism selector removed      -> SM1 SM3 SM4b SM5 SM6 SM6b SM9 SM9b SM9c SM9d SM9e SM10
+  #                                      SM11 SM12 SM14a SM14c SM15a SM15b SM17 SM18 SM20 SM21 SM22
+  #                                      SM23a SM23b
+  #   static `mechanism` label gone   -> SM1 SM3 SM4b SM5 SM6 SM6b SM7 SM8 SM9 SM9b SM9c SM9d SM9e
+  #                                      SM10 SM10b SM11 SM12 SM14a SM14c SM15a SM15b SM17 SM18
+  #                                      SM20 SM21 SM22 SM23a SM23b
+  # NOT caught, and not expected to be: removing os="windows" from only ONE of the three selectors
+  # (reporting left side, mechanisms, or fallback) leaves every case green, because the other
+  # windows-only selectors drop the extra operating systems again through vector matching.
+  # Also NOT caught: changing the subquery from [5m:1m] to [5m:] (no step) in both rules leaves
+  # every case green.
+  # Must-fail-before: against the rules file as it stood before these rules (origin/dev
+  # 23c175e505) every case that expects a firing alert is RED (28); SM2, SM4a, SM13, SM14b, SM16
+  # and SM19 expect silence only and pass vacuously there.
+
+  # CASE SM1 -- a deficit present from the first evaluation fires after the 10 minute hold and not
+  # before. The label set is asserted exactly: job, os, mechanism, severity, no instance.
+  - interval: 1m
+    name: spark mechanism inert - hold boundary
+    input_series:
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s1"}'
+        values: "10x40"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="yuzu",instance="s1"}'
+        values: "9x40"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry",job="yuzu",instance="s1"}'
+        values: "9x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 9m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 11m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 35m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+
+  # CASE SM2 -- every reporting agent lists both mechanisms: quiet, checked past the hold.
+  - interval: 1m
+    name: spark mechanism inert - healthy fleet stays quiet
+    input_series:
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s1"}'
+        values: "10x40"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="yuzu",instance="s1"}'
+        values: "10x40"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry",job="yuzu",instance="s1"}'
+        values: "10x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 0m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 11m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples: []
+
+  # CASE SM3 -- healthy history first, then one agent drops the mechanism (first deficit sample at
+  # minute 11): no extra delay from the history, firing at minute 21.
+  - interval: 1m
+    name: spark mechanism inert - onset after healthy history
+    input_series:
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s1"}'
+        values: "10x40"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="yuzu",instance="s1"}'
+        values: "10x10 9x29"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry",job="yuzu",instance="s1"}'
+        values: "10x10 9x29"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 11m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 20m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 21m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+
+  # CASE SM4a -- healthy history, a deficit on 10 consecutive samples (minutes 11 to 20), healthy again:
+  # the longest episode on this series that never fires.
+  - interval: 1m
+    name: spark mechanism inert - an episode of 10 samples never fires
+    input_series:
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s1"}'
+        values: "10x45"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="yuzu",instance="s1"}'
+        values: "10x10 9x9 10x24"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry",job="yuzu",instance="s1"}'
+        values: "10x10 9x9 10x24"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 20m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 21m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 22m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples: []
+
+  # CASE SM4b -- one sample longer (minutes 11 to 21): fires at minute 21, gone at minute 22.
+  - interval: 1m
+    name: spark mechanism inert - an episode of 11 samples fires once
+    input_series:
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s1"}'
+        values: "10x45"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="yuzu",instance="s1"}'
+        values: "10x10 9x10 10x23"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry",job="yuzu",instance="s1"}'
+        values: "10x10 9x10 10x23"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 20m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 21m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 22m
+        exp_samples: []
+
+  # CASE SM5 -- recovery is a measured zero and clears at the next evaluation: the last deficit
+  # sample is minute 15, quiet at minute 16.
+  - interval: 1m
+    name: spark mechanism inert - recovery clears at once
+    input_series:
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s1"}'
+        values: "10x40"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="yuzu",instance="s1"}'
+        values: "9x15 10x24"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry",job="yuzu",instance="s1"}'
+        values: "9x15 10x24"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 15m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 16m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples: []
+
+  # CASE SM6 -- the affected agent leaves (reporting falls from 10 to 9, the mechanism count stays 9):
+  # a measured zero, so it clears at once although the population shrank.
+  - interval: 1m
+    name: spark mechanism inert - recovery by the affected agent leaving
+    input_series:
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s1"}'
+        values: "10x15 9x24"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="yuzu",instance="s1"}'
+        values: "9x40"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry",job="yuzu",instance="s1"}'
+        values: "9x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 15m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 16m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples: []
+
+  # CASE SM6b -- recovery in the same sample as a large population drop (10 reporting, 9 listing, to 5
+  # and 5): clears at once, the earlier larger counts are not carried.
+  - interval: 1m
+    name: spark mechanism inert - recovery with population shrinkage
+    input_series:
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s1"}'
+        values: "10x15 5x24"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="yuzu",instance="s1"}'
+        values: "9x15 5x24"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry",job="yuzu",instance="s1"}'
+        values: "9x15 5x24"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 15m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 16m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples: []
+
+  # CASE SM7 -- no agent anywhere lists the mechanism, so the mechanism series does not exist. A bare
+  # subtraction would return nothing; the `or ... * 0` fallback reads it as zero.
+  - interval: 1m
+    name: spark mechanism inert - mechanism series absent everywhere
+    input_series:
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s1"}'
+        values: "10x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 9m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+
+  # CASE SM8 -- the mechanism series goes stale mid run (the last agent listing it drops it) while
+  # reporting stays: the fallback takes over at the first stale sample (minute 11).
+  - interval: 1m
+    name: spark mechanism inert - mechanism series going stale mid run
+    input_series:
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s1"}'
+        values: "10x45"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="yuzu",instance="s1"}'
+        values: "10x10 stale _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry",job="yuzu",instance="s1"}'
+        values: "10x10 stale _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 11m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 20m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 21m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 35m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+
+  # CASE SM9 -- a one sample gap in BOTH families (for example one failed scrape of the only replica)
+  # does not reset the hold. `stale`, not `_`, for the reason given at T24.
+  - interval: 1m
+    name: spark mechanism inert - a one sample gap in both families is bridged
+    input_series:
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s1"}'
+        values: "10x6 stale 10x32"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="yuzu",instance="s1"}'
+        values: "9x6 stale 9x32"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry",job="yuzu",instance="s1"}'
+        values: "9x6 stale 9x32"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 9m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 11m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+
+  # CASE SM9b -- the same gap repeated: 3 samples present, 2 stale, over and over.
+  - interval: 1m
+    name: spark mechanism inert - repeated two sample gaps are bridged
+    input_series:
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s1"}'
+        values: "10x2 stale stale 10x2 stale stale 10x2 stale stale 10x2 stale stale 10x2 stale stale 10x2 stale stale 10x2 stale stale 10x2 stale stale 10x2 stale stale"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="yuzu",instance="s1"}'
+        values: "9x2 stale stale 9x2 stale stale 9x2 stale stale 9x2 stale stale 9x2 stale stale 9x2 stale stale 9x2 stale stale 9x2 stale stale 9x2 stale stale"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry",job="yuzu",instance="s1"}'
+        values: "9x2 stale stale 9x2 stale stale 9x2 stale stale 9x2 stale stale 9x2 stale stale 9x2 stale stale 9x2 stale stale 9x2 stale stale 9x2 stale stale"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 9m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 18m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+
+  # CASE SM9c -- the longest bridged gap: 4 consecutive stale samples (minutes 5 to 8).
+  - interval: 1m
+    name: spark mechanism inert - a gap of 4 samples is bridged
+    input_series:
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s1"}'
+        values: "10x4 stale stale stale stale 10x31"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="yuzu",instance="s1"}'
+        values: "9x4 stale stale stale stale 9x31"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry",job="yuzu",instance="s1"}'
+        values: "9x4 stale stale stale stale 9x31"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 8m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 11m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+
+  # CASE SM9d -- 5 consecutive stale samples (minutes 5 to 9) reset the hold: the deficit is seen again
+  # at minute 10 and fires at minute 20.
+  - interval: 1m
+    name: spark mechanism inert - a gap of 5 samples resets the hold
+    input_series:
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s1"}'
+        values: "10x4 stale stale stale stale stale 10x30"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="yuzu",instance="s1"}'
+        values: "9x4 stale stale stale stale stale 9x30"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry",job="yuzu",instance="s1"}'
+        values: "9x4 stale stale stale stale stale 9x30"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 11m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 19m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 20m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+
+  # CASE SM9e -- a gap longer than 5 minutes while firing: carried for 4 more evaluations (last sample
+  # minute 12, still firing at 16), resolved at 17, and a full new hold after return (back
+  # at minute 20, firing at 30).
+  - interval: 1m
+    name: spark mechanism inert - a long gap resolves the alert and restarts the hold
+    input_series:
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s1"}'
+        values: "10x12 stale stale stale stale stale stale stale 10x20"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="yuzu",instance="s1"}'
+        values: "9x12 stale stale stale stale stale stale stale 9x20"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry",job="yuzu",instance="s1"}'
+        values: "9x12 stale stale stale stale stale stale stale 9x20"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 12m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 16m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 17m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 20m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 29m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+
+  # CASE SM10 -- one inert agent and one healthy agent swap between two replicas every minute, so each
+  # replica series alternates while the fleet deficit is 1 throughout. A form that takes a
+  # per operand max_over_time reads 0 here and never fires.
+  - interval: 1m
+    name: spark mechanism inert - inert agent swapping between replicas every minute
+    input_series:
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s1"}'
+        values: "1x39"
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s2"}'
+        values: "1x39"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="yuzu",instance="s1"}'
+        values: "stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry",job="yuzu",instance="s1"}'
+        values: "stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="yuzu",instance="s2"}'
+        values: "1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry",job="yuzu",instance="s2"}'
+        values: "1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 9m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 25m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+
+  # CASE SM10b -- the only agent, inert, moves between replicas every minute with no overlap and no
+  # mechanism series anywhere.
+  - interval: 1m
+    name: spark mechanism inert - lone inert agent moving between replicas
+    input_series:
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s1"}'
+        values: "1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale"
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s2"}'
+        values: "stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1 stale 1"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 9m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 25m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+
+  # CASE SM11 -- partial absence: replica s1 holds 5 healthy agents, s2 holds one inert agent and so
+  # exports no mechanism series at all. One alert per mechanism.
+  - interval: 1m
+    name: spark mechanism inert - mechanism series absent on one replica only
+    input_series:
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s1"}'
+        values: "5x40"
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s2"}'
+        values: "1x40"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="yuzu",instance="s1"}'
+        values: "5x40"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry",job="yuzu",instance="s1"}'
+        values: "5x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 9m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+
+  # CASE SM12 -- failover with overlap (the agents are counted on both replicas for minutes 6 and 7):
+  # one alert per mechanism, no reset, no instance label.
+  - interval: 1m
+    name: spark mechanism inert - replica failover keeps one alert and its hold
+    input_series:
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s1"}'
+        values: "10x7 stale _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _"
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s2"}'
+        values: "_ _ _ _ _ _ 10x34"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="yuzu",instance="s1"}'
+        values: "9x7 stale _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry",job="yuzu",instance="s1"}'
+        values: "9x7 stale _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="yuzu",instance="s2"}'
+        values: "_ _ _ _ _ _ 9x34"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry",job="yuzu",instance="s2"}'
+        values: "_ _ _ _ _ _ 9x34"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 9m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+
+  # CASE SM13 -- healthy fleet churn: agents leave and join and the population on s1 changes almost every
+  # minute, plus agents counted on two replicas for a while. Reporting and the mechanism
+  # counts move together, so the deficit is 0 throughout.
+  - interval: 1m
+    name: spark mechanism inert - healthy churn stays quiet
+    input_series:
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s1"}'
+        values: "20x1 19x1 18x1 17 15 12x2 16 20 25x1 18 10x1 9 8 7 6 5x1 9 14x1 13 12 11 10x5"
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s2"}'
+        values: "_ _ _ _ _ _ _ _ 3x11 stale _ _ _ _ _ _ _ _ _ _ _ _ _ _ _"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="yuzu",instance="s1"}'
+        values: "20x1 19x1 18x1 17 15 12x2 16 20 25x1 18 10x1 9 8 7 6 5x1 9 14x1 13 12 11 10x5"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry",job="yuzu",instance="s1"}'
+        values: "20x1 19x1 18x1 17 15 12x2 16 20 25x1 18 10x1 9 8 7 6 5x1 9 14x1 13 12 11 10x5"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="yuzu",instance="s2"}'
+        values: "_ _ _ _ _ _ _ _ 3x11 stale _ _ _ _ _ _ _ _ _ _ _ _ _ _ _"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry",job="yuzu",instance="s2"}'
+        values: "_ _ _ _ _ _ _ _ 3x11 stale _ _ _ _ _ _ _ _ _ _ _ _ _ _ _"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 12m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 20m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 25m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 35m
+        exp_samples: []
+
+  # CASE SM14a -- all reporting stops just before the hold completes (last sample minute 6): the value is
+  # still carried at minute 10, so the alert FIRES with no live series, then resolves.
+  - interval: 1m
+    name: spark mechanism inert - reporting lost late in the hold still fires once
+    input_series:
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s1"}'
+        values: "10x6 stale _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="yuzu",instance="s1"}'
+        values: "9x6 stale _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry",job="yuzu",instance="s1"}'
+        values: "9x6 stale _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 9m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 11m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 15m
+        exp_samples: []
+
+  # CASE SM14b -- one sample earlier (last sample minute 5): the carry ends before the hold does.
+  - interval: 1m
+    name: spark mechanism inert - reporting lost earlier in the hold never fires
+    input_series:
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s1"}'
+        values: "10x5 stale _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="yuzu",instance="s1"}'
+        values: "9x5 stale _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry",job="yuzu",instance="s1"}'
+        values: "9x5 stale _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 9m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 11m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 15m
+        exp_samples: []
+
+  # CASE SM14c -- all reporting stops while firing (last sample minute 15): still firing at 19, resolved
+  # at 20. With no Windows agent reporting, the rule is silent from then on.
+  - interval: 1m
+    name: spark mechanism inert - a firing alert resolves after reporting stops
+    input_series:
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s1"}'
+        values: "10x15 stale _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="yuzu",instance="s1"}'
+        values: "9x15 stale _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry",job="yuzu",instance="s1"}'
+        values: "9x15 stale _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 15m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 19m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 20m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 35m
+        exp_samples: []
+
+  # CASE SM15a -- isolation (and the rendered annotations, verbatim): only the File count is short.
+  - interval: 1m
+    name: spark mechanism inert - file deficit raises only the file alert
+    input_series:
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s1"}'
+        values: "10x40"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="yuzu",instance="s1"}'
+        values: "9x40"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry",job="yuzu",instance="s1"}'
+        values: "10x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: YuzuSparkFileMechanismInert
+        exp_alerts:
+          - exp_labels: {job: yuzu, mechanism: file, os: windows, severity: warning}
+            exp_annotations:
+              summary: "SparkEngine file mechanism missing on about 1 windows agent(s) in job yuzu (last computed)"
+              description: >-
+                As last computed, about 1 agent(s) reported SparkEngine running without listing the file mechanism.
+                That can include a double count or a value carried after reporting stops. No
+                endpoint is named: check the windows agent logs (the runbook lists the log lines and the limits).
+                Legacy Guardian detection is unaffected by this (prefer_spark is off). A resolved alert is not proof of
+                repair: a server restart, even with only one server, can reset the 10 minute hold or resolve the
+                alert.
+              runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/guaranteed-state.md#diagnosing-an-inert-file-worker-or-registry-sweeper-windows"
+
+  # CASE SM15b -- isolation (and the rendered annotations, verbatim): only the Registry count is short.
+  - interval: 1m
+    name: spark mechanism inert - registry deficit raises only the registry alert
+    input_series:
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s1"}'
+        values: "10x40"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="yuzu",instance="s1"}'
+        values: "10x40"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry",job="yuzu",instance="s1"}'
+        values: "9x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: YuzuSparkRegistryMechanismInert
+        exp_alerts:
+          - exp_labels: {job: yuzu, mechanism: registry, os: windows, severity: warning}
+            exp_annotations:
+              summary: "SparkEngine registry mechanism missing on about 1 windows agent(s) in job yuzu (last computed)"
+              description: >-
+                As last computed, about 1 agent(s) reported SparkEngine running without listing the registry mechanism.
+                That can include a double count or a value carried after reporting stops. No
+                endpoint is named: check the windows agent logs (the runbook lists the log lines and the limits).
+                Legacy Guardian detection is unaffected by this (prefer_spark is off). A resolved alert is not proof of
+                repair: a server restart, even with only one server, can reset the 10 minute hold or resolve the
+                alert.
+              runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/guaranteed-state.md#diagnosing-an-inert-file-worker-or-registry-sweeper-windows"
+
+  # CASE SM16 -- cross OS: Windows healthy; Linux agents list only service and macOS agents list no
+  # mechanism at all. Neither is a File or Registry deficit.
+  - interval: 1m
+    name: spark mechanism inert - linux and darwin stay quiet
+    input_series:
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s1"}'
+        values: "10x40"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="yuzu",instance="s1"}'
+        values: "10x40"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry",job="yuzu",instance="s1"}'
+        values: "10x40"
+      - series: 'yuzu_fleet_spark_reporting{os="linux",job="yuzu",instance="s1"}'
+        values: "50x40"
+      - series: 'yuzu_fleet_spark_mechanisms{os="linux",mechanism="service",job="yuzu",instance="s1"}'
+        values: "50x40"
+      - series: 'yuzu_fleet_spark_reporting{os="darwin",job="yuzu",instance="s1"}'
+        values: "5x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 11m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples: []
+
+  # CASE SM17 -- an extra target label on both families is aggregated away: one alert per mechanism
+  # with no component or instance label.
+  - interval: 1m
+    name: spark mechanism inert - extra target label
+    input_series:
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s1",component="server"}'
+        values: "10x40"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="yuzu",instance="s1",component="server"}'
+        values: "9x40"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry",job="yuzu",instance="s1",component="server"}'
+        values: "9x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+
+  # CASE SM18 -- two scrape jobs: only the job with the deficit alerts, and a healthy job with the same
+  # counts does not cancel it.
+  - interval: 1m
+    name: spark mechanism inert - jobs are kept apart
+    input_series:
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s1"}'
+        values: "10x40"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="yuzu",instance="s1"}'
+        values: "9x40"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry",job="yuzu",instance="s1"}'
+        values: "9x40"
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="other",instance="s1"}'
+        values: "10x40"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="other",instance="s1"}'
+        values: "10x40"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry",job="other",instance="s1"}'
+        values: "10x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+
+  # CASE SM19 -- one scrape that has reporting but no mechanism series (what a scrape landing between the
+  # two server writes would look like; inferred from the code, not reproduced) reads as a
+  # full deficit for one evaluation on a healthy fleet. It does not fire, also
+  # when both families then go stale for 4 samples and the spike is carried.
+  - interval: 1m
+    name: spark mechanism inert - a one sample spike never fires
+    input_series:
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s1"}'
+        values: "10x7 stale stale stale stale 10x28"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="yuzu",instance="s1"}'
+        values: "10x6 stale stale stale stale stale 10x28"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry",job="yuzu",instance="s1"}'
+        values: "10x6 stale stale stale stale stale 10x28"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 7m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 11m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 12m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 17m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples: []
+
+  # CASE SM20 -- CHARACTERISATION of a limit: one measured zero (minute 7) restarts the hold, so the
+  # deficit that returns at minute 8 fires at minute 18, not 10.
+  - interval: 1m
+    name: spark mechanism inert - one measured zero restarts the hold (documented limit)
+    input_series:
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s1"}'
+        values: "10x40"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="yuzu",instance="s1"}'
+        values: "9x6 10 9x32"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry",job="yuzu",instance="s1"}'
+        values: "9x6 10 9x32"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 17m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 18m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+
+  # CASE SM21 -- CHARACTERISATION of a limit: with two replicas, one failed scrape (minute 7) of the
+  # replica that holds the inert agent leaves a healthy remainder, which is a measured
+  # zero, not a gap. The hold restarts and fires at minute 18.
+  - interval: 1m
+    name: spark mechanism inert - one failed scrape of the affected replica restarts the hold (documented limit)
+    input_series:
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s1"}'
+        values: "5x40"
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s2"}'
+        values: "3x6 stale 3x32"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="yuzu",instance="s1"}'
+        values: "5x40"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry",job="yuzu",instance="s1"}'
+        values: "5x40"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="yuzu",instance="s2"}'
+        values: "2x6 stale 2x32"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry",job="yuzu",instance="s2"}'
+        values: "2x6 stale 2x32"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 17m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 18m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+
+  # CASE SM22 -- CHARACTERISATION of a limit: the figure is a fleet count, so a deficit handed from one
+  # agent to another with no healthy evaluation between them reads as one long deficit
+  # (here 1 on s1 for minutes 0 to 5, then 1 on s2): it fires at minute 10, when neither
+  # replica has shown it for more than 6 samples.
+  - interval: 1m
+    name: spark mechanism inert - successive deficits on different replicas add up (documented limit)
+    input_series:
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s1"}'
+        values: "5x40"
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s2"}'
+        values: "5x40"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="yuzu",instance="s1"}'
+        values: "4x5 5x34"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry",job="yuzu",instance="s1"}'
+        values: "4x5 5x34"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="yuzu",instance="s2"}'
+        values: "5x5 4x34"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry",job="yuzu",instance="s2"}'
+        values: "5x5 4x34"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 9m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+
+  # CASE SM23a -- CHARACTERISATION of a limit: ONE server restarts while firing. Minute 15 has no
+  # series; the agents then report back one at a time, healthy ones first (4 of 4 at minute 16, 9 of
+  # 9 at minute 17, which compute 0 and resolve the alert), and the affected agent at minute 18. The
+  # alert is pending again from minute 18 and fires at minute 28.
+  - interval: 1m
+    name: spark mechanism inert - a single server restart resolves a firing alert (documented limit)
+    input_series:
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s1"}'
+        values: "10x14 stale 4 9 10x22"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="yuzu",instance="s1"}'
+        values: "9x14 stale 4 9 9x22"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry",job="yuzu",instance="s1"}'
+        values: "9x14 stale 4 9 9x22"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 14m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 15m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 16m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 17m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 18m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="pending"}'
+        eval_time: 18m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="pending", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="pending", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 27m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 28m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+
+  # CASE SM23b -- CHARACTERISATION of a limit: the same restart during the hold (no series at
+  # minute 7, healthy agents back at minutes 8 and 9, the affected one at minute 10). The hold
+  # restarts: quiet at minute 10, when it would otherwise have fired, and firing at minute 20.
+  - interval: 1m
+    name: spark mechanism inert - a single server restart resets the hold (documented limit)
+    input_series:
+      - series: 'yuzu_fleet_spark_reporting{os="windows",job="yuzu",instance="s1"}'
+        values: "10x6 stale 4 9 10x30"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="file",job="yuzu",instance="s1"}'
+        values: "9x6 stale 4 9 9x30"
+      - series: 'yuzu_fleet_spark_mechanisms{os="windows",mechanism="registry",job="yuzu",instance="s1"}'
+        values: "9x6 stale 4 9 9x30"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="pending"}'
+        eval_time: 7m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="pending", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="pending", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="pending"}'
+        eval_time: 8m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 19m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuSpark(File|Registry)MechanismInert", alertstate="firing"}'
+        eval_time: 20m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuSparkFileMechanismInert", alertstate="firing", job="yuzu", mechanism="file", os="windows", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuSparkRegistryMechanismInert", alertstate="firing", job="yuzu", mechanism="registry", os="windows", severity="warning"}'
+            value: 1
+
   # -- Workflow-run saturation and integrity (group yuzu-dispatch, #2146) -----------------------
   #
   # Four rules, four metric families, every series pre-seeded to 0 at boot by
@@ -11571,3 +12709,53 @@ tests:
         exp_samples:
           - labels: 'ALERTS{alertname="YuzuPgServerEncodingNotUtf8", alertstate="firing", job="yuzu", severity="warning"}'
             value: 1
+
+  # -- HA WS-13 slice 13.7 (#7062): commands that never reached the gateway
+  #    management plane. Behind a dead `--gateway-command-addr` node the
+  #    only server-side signal was this counter rising (spike finding 5). ------
+
+  # CASE 13.7-A -- the counter is pre-seeded at 0, then 3 forwards drop after their
+  # third attempt at t = 6m. The rule is pending for its 2 m hold and fires from 8m.
+  - interval: 1m
+    name: gateway forward unavailable - a dropped forward fires after the hold
+    input_series:
+      - series: 'yuzu_server_gateway_forward_total{job="yuzu",instance="s1",cluster_id="default",status="unavailable"}'
+        values: "0x5 3x30"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuGatewayForwardUnavailable", alertstate="firing"}'
+        eval_time: 5m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuGatewayForwardUnavailable", alertstate="pending"}'
+        eval_time: 7m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGatewayForwardUnavailable", alertstate="pending", cluster_id="default", instance="s1", job="yuzu", severity="warning", status="unavailable"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuGatewayForwardUnavailable", alertstate="firing"}'
+        eval_time: 9m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGatewayForwardUnavailable", alertstate="firing", cluster_id="default", instance="s1", job="yuzu", severity="warning", status="unavailable"}'
+            value: 1
+
+  # CASE 13.7-B -- a healthy server (series pre-seeded at 0, never moving) never alerts,
+  # and neither does an old total that stopped rising: the rule reads the increase over
+  # the last 10 m, so it resolves once the drops are 10 m old.
+  - interval: 1m
+    name: gateway forward unavailable - flat zero and an old stopped total stay quiet
+    input_series:
+      - series: 'yuzu_server_gateway_forward_total{job="yuzu",instance="s1",cluster_id="default",status="unavailable"}'
+        values: "0x40"
+      - series: 'yuzu_server_gateway_forward_total{job="yuzu",instance="s2",cluster_id="default",status="unavailable"}'
+        values: "0x2 3x40"
+      # a different status rising (here a forward that succeeded) is not this alert
+      - series: 'yuzu_server_gateway_forward_total{job="yuzu",instance="s3",cluster_id="default",status="ok"}'
+        values: "0+3x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuGatewayForwardUnavailable", instance="s3"}'
+        eval_time: 30m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuGatewayForwardUnavailable", instance="s1"}'
+        eval_time: 30m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuGatewayForwardUnavailable", instance="s2"}'
+        eval_time: 30m
+        exp_samples: []

@@ -1317,7 +1317,8 @@ after Trivy:
   the reason grype runs, the image fails unless grype itself identified `erlang` (purl
   `pkg:generic/erlang@<version>`, not an OS package of that name) at exactly the OTP version the
   image's Dockerfile pins (`grype did not catalogue erlang`, or `erlang <version> (expected ...)`
-  for a version grype misread). Both images were checked to show `erlang 28.5.0.8` on 2026-11-20.
+  for a version grype misread, or any other catalogued copy of `erlang` at a different version).
+  On 2026-11-20 the only distinct `erlang` version catalogued in each image was `28.5.0.8`.
   The table is `GRYPE_REQUIRED_COMPONENTS` in the script; `tests/test_image_vuln_gate.py` fails when
   its versions differ from the OTP that `Dockerfile.gateway` and `Dockerfile.gateway.chisel` pin, so
   a builder bump updates the table in the same change (and runs the real gate, "grype" below).
@@ -1798,8 +1799,8 @@ shape, statement, expiry and approval rules; only the scope differs, because gry
 package rather than a path or a purl: `package_name` and `package_version` are both required
 (exactly as grype reports them, the NAME and INSTALLED columns of its table), `package_type` is
 optional, and none may hold whitespace or a glob character, so an entry never hides a
-vulnerability in every package or in every version of one. grype reads the package NAME as an
-anchored regular expression (checked with grype 0.121.3: `er+lang`, `erl[a]ng` and `erlang|zzz`
+vulnerability in every package or in every version of one. grype compares the package NAME by equality, and as an
+anchored regular expression when it holds regular-expression syntax (checked with grype 0.121.3: `er+lang`, `erl[a]ng` and `erlang|zzz`
 each suppressed package `erlang`), so a name may also hold no regular-expression character: no
 `+`, brackets, `|`, `\`, `^`, `$`, `*`, `?`, parentheses or braces (`.` is read literally). A
 package whose name needs one, such as `libstdc++`, cannot be accepted: its finding fails the gate
@@ -2013,9 +2014,12 @@ except the agent bundle:
   the pinned grype does not recognise; a newer grype or a supported OS release is a commit, so re-tag.
 - **grype did not catalogue erlang** (`grype did not catalogue erlang`, or `erlang <version>
   (expected ...)`): grype no longer recognises the gateway's bundled OTP runtime, or reads another
-  version than the table pins (a grype bump, a builder change that moved or stripped `beam.smp`, or
-  a builder bump without the table). Find which change did it; a fix is a commit, so re-tag. Do not drop the requirement
+  version than the table pins (a grype bump, a builder change that moved or stripped `beam.smp`,
+  a builder bump without the table, or a second copy of the runtime at another version in the image). Find which change did it; a fix is a commit, so re-tag. Do not drop the requirement
   to pass: without it the runtime ships unscanned.
+- **grype is not the pinned version** (`<grype> is not grype <version> (exit N; <cause>)`): the
+  binary the gate runs is not the pinned grype, or could not run. `exit N` is the probe's status and
+  the cause is its first 300 bytes of stderr; fix the install or the pin, so re-tag.
 - **grype's record and gate scans disagree** (`grype's record and gate scans disagree`): the gate
   scan passed while the record lists a fixable CRITICAL no acceptance covers. Treat it as a
   finding: read the record (`grype-<image>.attempt-<N>.txt`), and fix or accept it.
@@ -2375,6 +2379,19 @@ above, which carry the acknowledgement. The decision record,
 [Gateway peer authorization (minimal), 2026-10-07](security-reviews/gateway-peer-authz-minimal-2026-10-07.md),
 states what none of these cover.
 
+**`/metrics` pre-routing live test.** The `linux` job's step "/metrics pre-routing live test"
+(`tests/shell/test_metrics_preauth_live.sh`) boots the built server three times against the job's
+Postgres and requests `/metrics` through the real pre-routing handler, the only place the
+decision is made. Default configuration: no credential, a wrong bearer token and a peer at
+`127.0.0.2` all get 401 with the JSON error body, and a signed-in cookie session and a valid
+API bearer token (minted with that session) both get 200.
+`--metrics-trust-loopback`: a direct `127.0.0.1` peer gets 200, any of the six forwarding-evidence
+headers gets 401, and a peer at `127.0.0.2` gets 401. `--metrics-no-auth`: `127.0.0.1` and
+`127.0.0.2` both get 200, the former also with a forwarding header. The `127.0.0.2` peer is
+sourced with `curl --interface`, so the server stays bound to `127.0.0.1`. Like the gateway peer
+test, it needs `psql` (`YUZU_REQUIRE_PSQL=1` makes a missing one a failure) and skips on a
+developer box that lacks a prerequisite.
+
 ### Local coverage gate: fast harness subset (#5803, #6116)
 
 `scripts/test/coverage-gate.sh` is the local `/test` Phase 7b coverage gate: developer
@@ -2703,12 +2720,12 @@ label still fails loud.
 cannot write `HKLM`) fails instead. The flag is honoured by `test_registry_win_internals.cpp` and, for the Spark
 Registry `[7877]` cases (the HKCR pair, the link case, the deny-ACE cases, the deep-name case, the log-capture cases and the
 root-key case), by `test_spark_mechanism.cpp` through its `skip_or_fail_registry` helper; a leg whose token cannot write
-`HKLM\SOFTWARE\Classes`, create a registry link or set a DACL therefore FAILS those cases rather than skipping them. The one exception is the Echo bam live case (#6898): a runner account can be refused
+`HKLM\SOFTWARE\Classes`, create a registry link or set a DACL therefore FAILS those cases rather than skipping them. There are three exceptions. The first is the Echo bam live case (#6898): a runner account can be refused
 (error 5) creating its scratch keys under `HKLM\SYSTEM\CurrentControlSet\Services\bam` (measured on one test host as an elevated non-SYSTEM
 user: a key directly under `bam` was allowed, `bam\State\UserSettings` was refused; LOCAL SYSTEM could write both on that host; the Windows CI leg's own account is not LOCAL SYSTEM and was refused at `bam\State\UserSettings` in CI run 43294719354, #7637), and then
 the case SKIPs even with the flag set. The exclusion is proven live only where the account may write (e.g. a LOCAL SYSTEM
 host), so while the Windows runner's account stays refused CI does not run it (#7637; the missing test of the skip
-decision is #7638). Any other failure of that case still fails the job, including a refusal to open `bam\State` for reading, which has not been measured (#7637). The job-level
+decision is #7638). Any other failure of that case still fails the job, including a refusal to open `bam\State` for reading, which has not been measured (#7637). The other two are deliberate bare SKIPs in the Spark Registry `[7877]` cases (`test_spark_mechanism.cpp`, header of the `[7877]` helpers): `skip_hkcr_case_under_local_system` (a LocalSystem token has no per-user class view) and `skip_unless_root_serial_host`, which skips cases N15 and N15m unless `YUZU_REGISTRY_ROOT_SERIAL=1` is set. No workflow sets that variable (it is a property of a host that runs one job at a time), so N15 and N15m never run in CI, and N14's exact-count half is gated by `root_serial_host()` (a query, not a skip: the rest of N14 runs in CI): the exact-count proof of the predefined-root guards is rig-only, and CI covers the guards through N15c (a bounded count) and `tests/test_registry_root_guard_lexical.py`. The job-level
 `YUZU_TEST_REGISTRY_SCOPE` (`<run id>-<attempt>-<build type>`) puts every scratch key under
 `YuzuTest-<scope>-`, so two test phases sharing a box through the 2-slot gate judge only their own keys. The script
 scans only the direct children named `YuzuTest-*` of `HKLM\SOFTWARE`, its `Wow6432Node`, `HKCU\Software` and (for the
@@ -3858,13 +3875,15 @@ triggers. A `priority:` on `gateway eunit` is a separate, later axis (Push 2b be
   half" table.
 - Per-entry times: `gh run view --repo DevNullLtd/Yuzu --job <id> --log`, then
   take the lines matching `[0-9]+/[0-9]+ .* - yuzu:` up to the first `Ok:` line
-  (that is the first invocation, 105 entries today; the second prints `N/8`).
+  (that is the first invocation, 105 entries when this was measured, before agent shard D
+  (#8852) and the Registry guard lexical gate (#7877 R2, suite `agent`) added two; the second
+  prints `N/8`).
   Do not filter by step name (some logs show `UNKNOWN STEP`). The time is the
   last column, except on SKIP lines, which end in `exit status 77`. The counts are
   the `Ok:`, `Fail:` and `Skipped:` lines: Ok 100, Fail 0, Skipped 5 for the first
   invocation and Ok 8 for the second.
 - Timeouts are not in the log: read `timeout:` in `tests/meson.build`. The ones
-  that matter: agent shard C 480 s (shards A and B 240 s), `blocked log sink
+  that matter: agent shard C 480 s (shards A, B and D 240 s), `blocked log sink
   SIGTERM harness` 300 s, echo 180 s (`echo unit tests`; `echo fold sizing` and `echo v10 migration` are 300 s), `gateway eunit` and `gateway ct` 600 s. (Shard
   C was 240 s until #7135, a deliberate, temporary raise: see the sizing comment in
   `tests/meson.build`, and #7177 for the split that brings C back down. Echo was 90 s
@@ -3873,7 +3892,7 @@ triggers. A `priority:` on `gateway eunit` is a separate, later axis (Push 2b be
   192 s and 72 s 80% thresholds for them in the decision rule are against those old
   values; the current marks are 384 s for shard C and 144 s for echo, so while the
   raise stands neither warns as early as it did. Shards A and B are unchanged at
-  240 s and a 192 s mark.)
+  240 s and a 192 s mark, and shard D (#8852) has the same 240 s and 192 s mark.)
 - Not usable: the step summaries are not exposed by the jobs API, the meson-logs
   artifact uploads only on failure, and the runner telemetry database does not
   carry these entries (the junit import runs once at job end and reads the last
@@ -3890,9 +3909,10 @@ applied to this step (now the non-pg half, timed as above): (a) the `Test (non-p
 more (about 40 s); (b) no entry of 5 s or more at np=2 takes more than 1.5x the
 mean of its two np=2 times (shorter entries have no stable ratio); (c) no entry
 reaches 80% of its own meson timeout (480 s for `gateway eunit` and `gateway ct`,
-240 s for the harness, 192 s for agent shards A and B, 192 s for shard C before #7135
+240 s for the harness, 192 s for agent shards A, B and D, 192 s for shard C before #7135
 and 384 s now, 72 s for echo before #7135 and 144 s now); and the entry
-count (105) and skip count (5) are unchanged. Revert at once on any of: a spark or
+count (105 when this rule was written; agent shard D, #8852, and the Registry guard lexical gate, #7877 R2, add two to the first invocation, so
+compare with a contemporaneous baseline, not the literal) and skip count (5) are unchanged. Revert at once on any of: a spark or
 guardian case failing (a `spin_until` that never resolves, an
 `ArmOutcomeKind`/`ReceiptStatus` mismatch), even if a manual re-run is green
 (`tests/known-flaky.json` is empty, so flake-retry retries nothing); the
@@ -4733,10 +4753,12 @@ Resolution order inside the script:
    `::warning` — no flag day. Runners without a `-<n>` suffix use the DSN
    as-is. **The DSN must not set `options=`, and `PGOPTIONS` must be unset
    in the job environment** (checked unconditionally, before path
-   selection) — either silently disables PgPool's `statement_timeout`/
-   `lock_timeout` safety-bound GUCs (`pg_pool.cpp`'s `conninfo_has_options_`
-   gate), caught by the `[pg][hardening]` test "PgPool injects
-   statement_timeout and lock_timeout GUCs". Put durability tuning in
+   selection): either could name `statement_timeout` or `lock_timeout` and so replace
+   PgPool's safety-bound value for that setting (the pool puts its own
+   timeouts before the operator's `options` text, so a timeout the options name
+   wins; `pg_pool.cpp`), so the rule is kept as a simple guard that the CI database runs under the pool's bounds. The `[pg][hardening]` test "PgPool injects
+   statement_timeout and lock_timeout GUCs" and `[options-merge]` cover the
+   injection. Put durability tuning in
    `postgresql.conf` via `ALTER SYSTEM` instead (#2167).
 2. **Docker** (self-hosted Linux) — idempotent persistent container
    (`docker start` || `docker run --restart unless-stopped`, image pinned
@@ -4749,6 +4771,68 @@ Resolution order inside the script:
    15432 avoid colliding with native clusters (5432), the dev pg-canary
    (5433), and the UAT sidecar (15433). Lifecycle is `flock`-serialized
    per container name.
+
+   **Restart per job (2026-11-30).** A per-agent container that is already
+   running is restarted (`docker restart -t 30`) at every job's `Ensure
+   Postgres (server tests)` step, while the script holds the per-container
+   lock; without `flock` it is not restarted. `DROP DATABASE ... WITH (FORCE)`
+   waits on `IPC:ProcSignalBarrier`, and that wait grows with the
+   postmaster's age and churn. Big Tam's host maintenance timer (outside this
+   repo; it restarts each container at 01:00 and 13:00 UTC) logged 185
+   restarts in November 2026. Median DROP time was 30 ms at 6-14 h of uptime,
+   58 ms at 14-30 h and 85 ms at 30-60 h, against 3.4 ms right after a
+   restart. The timer skips a container that is busy for its whole window (34
+   skipped windows that month), so a busy agent could age past the measured
+   60 h range. Three back-to-back CI-sized server-pg runs on one container,
+   with no restart between them, took 486 s, 537 s and 528 s: the later runs
+   were about 9% slower than the first. That sample is small, so it is a
+   pointer rather than proof. A restart takes about a second (0.4 s locally).
+   It runs under `timeout --foreground -k 5 90`, because the docker CLI
+   itself waits without a limit (`-t 30` only bounds the daemon's
+   SIGTERM-to-SIGKILL), and with the lock fd closed, so a docker child that
+   outlives the script cannot hold the lock. The step itself has
+   `timeout-minutes: 15` in all four callers (the worst legitimate case, a
+   first container on an agent with a slow image pull behind a 120 s lock
+   wait and a 120 s readiness wait, is about 8 minutes).
+
+   *Why it is safe.* An agent runs one job at a time, so no other job's tests
+   use its container, and any connection still open was left by an earlier
+   job. Nothing in the job connects before the Ensure step. Two things do
+   exec into every container: the weekly `sweep-test-databases.sh` and the
+   footprint probe below. A restart that races either one fails that one
+   read, and the sweep reports it by exiting 1 at the end. A restart that
+   fails is a `::warning`: the start/run step that follows brings the
+   container up either way, and fails the job with a named `::error` if it
+   cannot. A restart that TIMES OUT fails the job with a named `::error`,
+   because the daemon may still complete it later and drop the database
+   under the tests after the DSN was emitted. Every `::error` on the Docker
+   path prints the tail of the container's log, indented so that no replayed
+   line can act as a workflow command. Single-agent boxes (the shared
+   `yuzu-ci-postgres`) are not restarted. Known residuals (the weekly sweep
+   race, orphan database directories after a SIGKILLed stop, a port taken in
+   the restart gap) are tracked in #9123.
+
+   *Kill switch.* Set the repository variable `YUZU_CI_PG_RESTART_PER_JOB` to
+   `0`; no code change or runner login is needed. The four Ensure steps pass
+   it in as `YUZU_CI_PG_RESTART_PER_JOB_VAR`; the runner environment's
+   `YUZU_CI_PG_RESTART_PER_JOB` is read too. `0` in either source turns the
+   restart off; the other source cannot override it. Only the exact value `0`
+   turns it off; `1` or empty leaves it on, and any other value warns and is
+   ignored. Before turning it off after a restart timed
+   out, confirm with `docker ps` that no restart of that container is still
+   pending, or the next job can lose its database mid-test the same way.
+   Flipping it changes CI behaviour without a commit, so record the reason in
+   the PR or issue that prompted it. Revert by removing the block in
+   `ensure-postgres.sh`; no container needs recreating.
+
+   The step log line `restarted yuzu-ci-postgres-<n> (up since ..., N
+   leftover client connection(s))` gives the uptime the job would otherwise
+   have inherited and how many connections an earlier job left open. Neither
+   it nor the failure lines are persisted outside the job log, so after a
+   change here, check a few days of Linux job logs per agent for `restarted
+   yuzu-ci-postgres-` against `restart of ... failed` and `timed out after
+   90 s`. The host timer reads the same lock path
+   (`/tmp/yuzu-ci-postgres-<n>.lock`), so renaming it ends the timer's skip.
 
    **Footprint probe and the tmpfs PGDATA experiment (2026-10-21).** The
    Linux full-pg job ends with a `Postgres container footprint (tmpfs sizing
@@ -4766,7 +4850,10 @@ Resolution order inside the script:
    otherwise tmpfs is not applied and the result is recorded here instead. A
    tmpfs cluster is empty after any container restart; the entrypoint then runs
    initdb and creates the database, the same path a brand-new container takes,
-   and the script's 120 s `pg_isready` wait covers it. The change is kept only
+   and the script's 120 s `pg_isready` wait covers it. Since restart per job
+   (above), a per-agent container restarts at every job's Ensure step, so a
+   tmpfs cluster would also run initdb on every job. That cost belongs in the
+   tmpfs push's measurement. The change is kept only
    if the pg step's two samples show a gain; reverting is dropping the flag and
    bumping the label again. Docker Linux path only. Probe output and the
    decision: pending — filled by the push that applies or declines it.
@@ -4954,10 +5041,14 @@ Big Tam cutover the legacy shared `yuzu-ci-postgres` container on
 with run-lifetime shared clones (one clone and persistent pool for each
 instantiated eligible high-volume test file) and per-process **template** databases
 (`yuzu_test_tpl_<epoch>_<salt>_<key>`, built once by `PgTestTemplate` and
-dropped at `testRunEnded`). At run end the listener invokes one ordered shared
-cleanup primitive: it drains every persistent pool first, drops those clones,
-then drops the templates, all before libpq/OpenSSL teardown. The active footprint
-is therefore the per-case databases currently in flight, one clone per
+dropped at `testRunEnded`). Per-case drops are deferred to one background thread
+per test process (`PgDeferredDropper`, at most 16 databases waiting or being
+dropped; `docs/testing/unit-test-conventions.md`, "Deferred drops"). At run end
+the listener invokes one ordered shared cleanup primitive: it drains every
+persistent pool first, drops those clones, then drops the templates, and finally
+drains the deferred per-case drops, all before libpq/OpenSSL teardown. The active
+footprint is therefore the per-case databases currently in flight plus up to 16
+more per test process awaiting their drop, one clone per
 instantiated shared-fixture file, and up to ~a dozen templates for each of the
 box's 4 runner agents. A pile-up is NOT
 automatically "teardown is failing": names embed their creation epoch, and
@@ -5141,9 +5232,9 @@ one file is one PG-instance event, not a test bug.
 ## Agent unit-test shards (#5073)
 
 The agent suite's single `agent unit tests` entry (one serial Catch2 process,
-240 s budget) is three entries over the same `yuzu_agent_tests` binary:
-`agent unit tests shard A`, `shard B`, `shard C`, each `suite: ['agent',
-'agent-shard']`, one positional tag spec, a per-shard `timeout:` (A and B 240 s;
+240 s budget) is four entries over the same `yuzu_agent_tests` binary:
+`agent unit tests shard A`, `shard B`, `shard C`, `shard D`, each `suite: ['agent',
+'agent-shard']`, one positional tag spec, a per-shard `timeout:` (A, B and D 240 s;
 C 480 s, raised from the old single entry's 240 s by #7135 as a deliberate,
 temporary exception to the 50% budget rule in `docs/testing/unit-test-conventions.md`,
 to come back down with the split tracked as #7177). #7135 measured shard C at
@@ -5157,23 +5248,34 @@ also take
 `--allow-running-no-tests`. That flag is what stops the zero-match shard C from
 failing when `meson test --suite agent --test-args '[tag]'` appends a second
 positional spec. It does not make that a targeted run: Catch2 binds the extra
-spec to the LAST comma-separated OR term only, so it is exact only for shard C,
-it widens shards A and B, and a mistyped tag is no longer loud. Run the binary
+spec to the LAST comma-separated OR term only, so it is exact only for the
+comma-free shards C and D, it widens shards A and B, and a mistyped tag is no longer loud. Run the binary
 directly for a targeted run (`build-*/tests/yuzu_agent_tests '[tag]'`, see
 `docs/build-guide.md` "Direct binary invocation"). Repro (2026-10-01, Linux
 `build-linux/tests/yuzu_agent_tests`, `<shard spec> '[nonexistent_zzz]'
 --list-tests --allow-running-no-tests`): shard A lists 319 cases, B 437, C 0 (B's count changed in
-the 2026-10-04 re-balance; A's did not).
+the 2026-10-04 re-balance; A's did not; D did not exist yet).
+Shard D (#8852) is the dedicated `[7877]` shard: the Spark Registry verification cases
+(#7877 items 31 to 33: rename-plus-recreate, the undecided-check strike gate and the
+walk-level cases), 84 of them at the last rig run (91 once the File cases merged from dev joined, not yet measured), mostly Windows-only but compiled on every
+platform, so D is non-empty on Linux and macOS and the checker's `matched ZERO cases` guard
+holds there. They took about 105 s of case time on the Windows rig, 44% of D's 240 s, against 189 s
+for shard A with them in (140 s standalone before R2's cases; 80% of A's limit, past
+`flake-retry.py`'s 192 s mark in one of five standalone samples). With `[7877]` out, A is
+about 98 s over 987 cases. All figures are one rig, standalone or 3-wide, author-reported, not a CI
+run; the CI figure is the #8852 acceptance criterion and is not yet measured.
 Every CI leg selects the shards by `--suite agent` (ci.yml Linux step and Windows step,
 nightly.yml windows-asan) or runs `meson test` unfiltered (macOS, nightly and
 sanitizer legs); none selects the old entry name. `agent tsan-heavy checkpoints`
 is unsharded and unchanged. `component_inventory windows host walk` (Windows only, suite `agent`,
-240 s) is a separate entry too: it runs the one hidden `[.][component_inventory_host_walk]` case, which
-walks the host's real Program Files twice (one walk per action, 45 s each at most) and has no room in a shard.
+300 s) is a separate entry too: it runs the one hidden `[.][component_inventory_host_walk]` case, which
+walks the host's real Program Files three times (`scan`, `native` and `sweep`, 45 s each at most) and has no room in a shard.
 
 Partition rule and measured balance live in the comment above the entries in
 `tests/meson.build`: a case runs in the lowest-numbered shard holding any of its
-tags, shard C is the AND-NOT complement so new tests land there, and every
+tags (except shard D, which is carved first: every other shard carries `~[7877]`, so
+a `[7877]` case runs in D whatever other tags it has), shard C is the AND-NOT
+complement so new tests land there, and every
 inclusion term ends `~[.]~[tsan-heavy]~[flaky-4086]` because an inclusion term
 does not drop hidden cases by itself. `'agent shard partition invariant'`
 (`suite: ['agent', 'agent-checks']`, defined outside `if build_server`) runs

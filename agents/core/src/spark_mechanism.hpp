@@ -18,11 +18,13 @@
  * identity-verification thread per watched directory per path_verify_interval),
  * so its steady-state CPU and thread-creation cost is not O(mechanism). That
  * verification is deadline-driven, not notification-driven: each watched
- * directory is sampled on its own 5 s schedule (path_verify_interval), run by the
+ * directory is sampled on its own schedule (5 s by default, operator-settable at
+ * boot, 0 = off; path_verify_interval), run by the
  * File mechanism itself and NOT coalesced onto the SparkEngine's timer wheel.
- * The Windows Registry mechanism does the same per idle, healthy Target-mode watch
- * (#7836) WHEN ENABLED (off by default; opt-in at boot, floor 5 s): at the operator's
- * interval it re-opens the key's path on its existing probe lane (one
+ * The Windows Registry mechanism does the same per idle, healthy watch of either mode (an
+ * Ancestor-mode watch since #7877 item 33; not the empty-subkey root-key watch, which has no
+ * path to resolve) (#7836) WHEN ENABLED (off by default; opt-in at boot, floor 5 s): at the
+ * operator's interval it re-opens the key's path on its own verification lane (one
  * short-lived detached worker per watched key per interval; the detection bound is
  * one interval plus a sweep wake plus the probe latency, plus the admission backoff
  * when the lane refused a launch).
@@ -327,6 +329,36 @@ public:
     [[nodiscard]] virtual bool set_established_sink(SparkEstablishedFn /*sink*/) { return false; }
 };
 
+/// The File mechanism's periodic directory-identity verification (#5719 item 5) is ON
+/// by default, every 5 s, and the operator can set the interval at boot with
+/// --spark-file-path-verify-interval SECONDS (#7877 item 48); the value reaches the
+/// factory below through this pure helper. The default does NOT change here: 5 s.
+/// Zero is OFF, with no verification of any kind: a renamed, moved or replaced watched
+/// directory stays healthy with no fault reported, and a directory that cannot be verified
+/// is no longer faulted. A value of 1..4 is raised to the 5 s floor, a value above the ceiling
+/// is lowered to it. A NEGATIVE value maps to the default (verification stays ON): that
+/// is defence for a direct caller of this helper, because the command-line check refuses
+/// a negative value before it can reach here. Unlike the Registry helper below, where a
+/// negative value means off, a mistaken negative here must not silently remove
+/// detection.
+inline constexpr std::chrono::milliseconds kFilePathVerifyDefault{5'000};
+inline constexpr std::chrono::milliseconds kFilePathVerifyFloor{5'000};
+inline constexpr std::int64_t kFilePathVerifyMaxSeconds = 86'400;
+
+[[nodiscard]] constexpr std::chrono::milliseconds
+clamp_file_path_verify(std::int64_t seconds) noexcept {
+    if (seconds == 0)
+        return std::chrono::milliseconds{0};
+    if (seconds < 0)
+        return kFilePathVerifyDefault;
+    if (seconds > kFilePathVerifyMaxSeconds)
+        seconds = kFilePathVerifyMaxSeconds;
+    const std::chrono::milliseconds requested{seconds * 1000};
+    return requested < kFilePathVerifyFloor ? kFilePathVerifyFloor : requested;
+}
+static_assert(clamp_file_path_verify(5) == kFilePathVerifyDefault,
+              "an operator who sets 5 s gets exactly the default, so the default is expressible");
+
 /// Platform factory: a real IOCP + ReadDirectoryChangesW file-change mechanism
 /// on Windows, `nullptr` on every other platform. This zero-argument form
 /// constructs the mechanism with NO shared F3 counter (its detached discovery
@@ -341,10 +373,15 @@ public:
 /// that guardian_active_io_workers() sums, so a probe still parked at
 /// shutdown is visible to the F3 hard-exit decision (spark_detached_call.hpp,
 /// "F3 / §24"). Same platform contract as the zero-argument form: real on
-/// Windows, `nullptr` elsewhere (the argument is ignored off Windows). A null
+/// Windows, `nullptr` elsewhere (the arguments are ignored off Windows). A null
 /// counter is accepted and behaves like the zero-argument form.
+/// `path_verify` (#7877 item 48) is the directory-identity verification interval,
+/// normally clamp_file_path_verify(cfg seconds): zero is OFF. The default argument is
+/// the 5 s default and must NEVER be zero, so a caller that passes only the counter
+/// keeps verification on; production passes the clamped operator value explicitly.
 [[nodiscard]] YUZU_EXPORT std::unique_ptr<ISparkMechanism>
-make_file_mechanism(std::shared_ptr<std::atomic<std::size_t>> f3_counter);
+make_file_mechanism(std::shared_ptr<std::atomic<std::size_t>> f3_counter,
+                    std::chrono::milliseconds path_verify = kFilePathVerifyDefault);
 
 /// The Registry mechanism's periodic path verification (#5719 item 5, #7836) is OFF
 /// by default: each verification opens the watched key by path, which on a key
@@ -638,9 +675,12 @@ struct FileMechanismTestControls {
     /// How often an idle, healthy watch re-opens its directory PATH and compares
     /// the identity of what it finds with the identity its handle was opened on
     /// (#5719 item 5: a renamed or replaced parent directory is otherwise silent).
-    /// Production default 5 s. Zero leaves the current value unchanged; a
-    /// shortened value takes effect at the next wake (the control call nudges the
-    /// worker), so a test can hold it long, change the world, then shorten it.
+    /// Production default 5 s (operator-settable at boot, #7877 item 48). Zero leaves
+    /// the current value unchanged: it can NOT switch verification off (a mechanism
+    /// built with an interval of zero, via make_file_mechanism's second argument, is
+    /// off, and a positive value here turns it on). A shortened value takes effect at
+    /// the next wake (the control call nudges the worker), so a test can hold it long,
+    /// change the world, then shorten it.
     std::chrono::milliseconds path_verify_interval{0};
     /// How long a lost path may wait for its cancelled read's completion before
     /// the stuck-drain observation (a counter and one warn) is made. Production
@@ -718,6 +758,9 @@ struct FileMechanismDebugCounters {
     std::uint64_t verify_same{0};
     std::uint64_t verify_lost{0};
     std::uint64_t verify_unverifiable{0};
+    std::uint64_t verify_launched{0};      ///< verify launches that started a worker (stays 0 with the
+                                           ///< interval off; counted before the publish-or-stale decision)
+    std::int64_t path_verify_ms{0};        ///< the effective verification interval, ms; 0 = off
     std::uint64_t verify_refused{0};       ///< verify launches refused by a full lane (expected 0:
                                            ///< admission is room-aware, so a nonzero value is a tripwire)
     std::uint64_t verify_launch_failed{0}; ///< verify launches attempted and failed to start a thread
@@ -772,6 +815,9 @@ struct RegistryMechanismTestControls {
     /// against the sweeper's own cadence. Null clears it.
     std::function<void()> emit_bookkeeping_hook;
     std::size_t probe_lane_cap{0};
+    /// The cap of the VERIFICATION lane (periodic path checks only; production value 4).
+    /// Zero leaves it unchanged, like `probe_lane_cap`.
+    std::size_t verify_lane_cap{0};
     std::size_t drain_lane_cap{0};
     std::size_t retiring_cap{0};
     std::chrono::milliseconds caller_wait_budget{0};
@@ -779,8 +825,9 @@ struct RegistryMechanismTestControls {
     std::chrono::milliseconds backend_retry_base{0};
     std::chrono::milliseconds admission_backoff_seed{0};
     std::chrono::milliseconds sweep_cadence{0};
-    /// How often an idle, healthy Target-mode watch re-opens its registered path
-    /// and checks it still resolves to a key (#5719 item 5, #7836: a renamed
+    /// How often an idle, healthy watch re-opens its registered path and checks it still
+    /// resolves as it did (#5719 item 5, #7836; an Ancestor-mode watch, whose target does not
+    /// exist, re-walks the path to its shelter since #7877 item 33: a renamed
     /// parent key is otherwise silent; since #7877 item 31 R1 the check also compares the
     /// held handle's canonical name with the name recorded at commit, and the fresh
     /// open's name with the held one - see resolve_verify_locked in spark_registry.cpp).
@@ -818,9 +865,21 @@ struct RegistryMechanismTestControls {
     std::function<std::optional<std::pair<long, std::wstring>>(std::string_view subkey, bool held)>
         name_hook;
     /// The sweeper treats DuplicateHandle of the held key as failed for every verification
-    /// it stages: the path check still runs, the name check is undecided, no fault. Assigned
+    /// it stages: the path check still runs and the name check is undecided, which is a strike
+    /// (#7877 item 32: the third consecutive undecided result faults the watch). Assigned
     /// (not "leave unchanged") on every control call, so a later call clears it.
     bool verify_fail_duplicate{false};
+    /// Every launch on the VERIFICATION lane answers LaunchFailed (a deterministic refusal
+    /// of a periodic path check, counted in `verify_admission_rejected`; establishments,
+    /// re-arms and retries use the probe lane and are unaffected). Assigned (not "leave
+    /// unchanged") on every control call, so a later call clears it.
+    bool verify_lane_fail_launch{false};
+    /// Added to the watch serial recorded in every staged health edge (a Fault action), so a
+    /// test can stage an edge for "another incarnation of the same key at the SAME address"
+    /// without depending on the allocator reusing one (#8849). Nonzero makes the dispatch-time
+    /// check in fault_action_still_current judge the edge stale although the pointer matches.
+    /// Assigned (not "leave unchanged") on every control call, so a later call clears it.
+    std::uint64_t staged_fault_serial_skew{0};
 };
 
 /// Mechanism-internal counters the public SparkMechanismStats does not carry
@@ -841,33 +900,45 @@ struct RegistryMechanismDebugCounters {
     std::uint64_t fault_failed{0};      ///< fault() threw on submit (sweeper path)
     std::uint64_t sweep_pass_failed{0}; ///< sweeper passes that threw and were retried
     std::uint64_t synthetic_fires{0};
+    /// Health edges STAGED by the sweeper (a re-staged failed edge counts again), not
+    /// distinct transitions.
     std::uint64_t health_edges{0};
     std::uint64_t emit_failed{0};    ///< emit() threw on submit (fire callback or sweeper)
     std::uint64_t resync_retries{0}; ///< restored resync debt re-staged by the sweeper
     std::uint64_t established_failed{0}; ///< established() threw when invoked
-    /// Periodic path verification probes actually launched. It also counts a
-    /// verification probe that is converted to the re-arm when a fire lands while the
-    /// verification is still Deferred or Pending (the launch path is shared, and the
-    /// probe is then the re-arm, not a judged verification): a test asserting an exact
-    /// number of opens per key must not run a fire concurrently.
+    /// Periodic path verification probes actually launched on the verification lane. It also
+    /// counts a verification that a fire converts into the re-arm AFTER it launched (a fire
+    /// while its job is Pending or running: the job is still a verification job and its
+    /// result is committed as the re-arm). A verification a fire converts while it is still
+    /// DEFERRED is not counted: it relaunches as an ordinary re-arm on the probe lane. A
+    /// test asserting an exact number of opens per key must not run a fire concurrently.
     std::uint64_t verify_launched{0};
+    /// Verification launches refused, of EITHER status (the lane at its cap, or a launch
+    /// failure), counted here INSTEAD of `probe_admission_rejected` / `probe_launch_failed`,
+    /// which count the refusals of arms, re-arms and retries only.
+    std::uint64_t verify_admission_rejected{0};
     std::uint64_t verify_lost{0};        ///< periodic path verifications that found the path lost
     std::uint64_t verify_undecided{0};   ///< periodic path verifications that could not decide
     /// Name verdicts (#7877 item 31, R1), all test-only like the rest. `verify_lost` and
     /// `verify_undecided` keep their PATH-level meaning: `verify_undecided` is counted for
     /// every verification whose probe did not produce an `ok` result, BEFORE the name verdict,
-    /// so it is also counted when that verdict then faults. `verify_name_lost` counts the
-    /// held-versus-commit-time verdict, the fresh-versus-held verdict and the hive-unloaded
-    /// verdict. `verify_name_undecided` counts a verification where a name query (or the
+    /// so it is also counted when that verdict then faults. `verify_name_lost` counts the name
+    /// verdicts that FAULT: the held-versus-commit-time verdict, the fresh-versus-held verdict
+    /// and the hive-unloaded verdict of a Target watch, and an Ancestor watch's proven loss with
+    /// nothing committable, a shallower or unrelated fresh shelter, and a walk that reaches the
+    /// hive root while the held shelter is still readable (the path no longer reaches the held
+    /// key at all: the table's Held::Readable x FAr cell, FaultRepointed). It never counts an
+    /// Ancestor re-commit (`verify_ancestor_recommitted` does). `verify_name_undecided` counts a verification where a name query (or the
     /// duplicate it needs) was attempted and could not yield a comparable pair; equal names,
     /// a root-key (empty subkey) watch, and a held name that reads fine against an EMPTY
     /// committed name (the held-versus-commit-time compare is disabled for that watch, and
     /// `commit_name_missing` is its discriminator) increment nothing.
     std::uint64_t verify_name_lost{0};
     std::uint64_t verify_name_undecided{0};
-    /// Commits that recorded a non-empty canonical name on the watch, and Target commits of a
-    /// non-root watch that could not (capture failed: the held-versus-commit-time compare is
-    /// then disabled for that watch until a later commit records a name).
+    /// Commits that recorded a non-empty canonical name on the watch, and commits of a non-root
+    /// watch that could not (a Target key, or an Ancestor shelter that is not a predefined hive
+    /// root: capture failed, and the held-versus-commit-time compare is then disabled for that
+    /// watch until a later commit records a name).
     std::uint64_t commit_name_recorded{0};
     std::uint64_t commit_name_missing{0};
     /// DuplicateHandle of the held key failed (or `verify_fail_duplicate`) for a verification.
@@ -896,9 +967,44 @@ struct RegistryMechanismDebugCounters {
     std::uint64_t warns_claimed_undecided{0};
     std::uint64_t warns_claimed_dup_failed{0};
     std::uint64_t warns_claimed_commit_unconfirmed{0};
+    /// Registry R2 (#7877 items 32 and 33), all test-only like the rest. None of these is a
+    /// resolution fence: several are launch-time or staging-time milestones, so a test that needs
+    /// "exactly this many results were judged" proves it per watch (a Faulted or Recovered event, a
+    /// committed name, a `warns_claimed_*` edge) and not from a mechanism-wide count.
+    /// Threshold-triggered fault transitions: a watch whose third consecutive undecided
+    /// verification result was turned into a fault. Counted when the transition is decided, so a
+    /// fault whose dispatch later fails is still counted (see `fault_failed`).
+    std::uint64_t verify_strike_faults{0};
+    /// Verification results excused because the held key answered "deleted" and that was the only
+    /// indecision, once per installed handle (a second such answer on the same handle is a strike).
+    std::uint64_t verify_deleted_excused{0};
+    /// Ancestor-mode verifications that found a better shelter (the held one moved, or a deeper
+    /// intermediate appeared) and re-committed it through the ordinary commit path.
+    std::uint64_t verify_ancestor_recommitted{0};
+    /// Ancestor-mode verifications that found the target itself present and staged an ordinary
+    /// confirmed re-arm to pick it up. A staging-time milestone, not a resolution; it never
+    /// counts toward `commit_capture_retry`.
+    std::uint64_t verify_ancestor_appeared{0};
+    /// Verification results whose fresh walk was refused at an ancestor (access denied or any
+    /// other open error that is not "absent"): both the steady-state case (the shelter was already
+    /// constrained when it was committed) and the case that counts as a strike.
+    std::uint64_t verify_walk_constrained{0};
+    /// Commits that installed a shelter after the ancestor walk had been refused at a level
+    /// (the shelter is then possibly shallower than the path allows).
+    std::uint64_t commit_shelter_constrained{0};
+    /// The warning for such a constrained shelter (at most once per commit),
+    /// counted when the per-watch flag was claimed and the log call returned without throwing
+    /// (as the other `warns_claimed_*`).
+    std::uint64_t warns_claimed_shelter_constrained{0};
+    /// Change notifications consumed by the mechanism: every fire callback that reached the point
+    /// where the watch is marked disarmed. A fence for "how many times did the notify fire", and
+    /// the primary oracle for a root-sheltered watch looping on a shared hive handle. It misses a
+    /// fire whose handler threw on an allocation failure before that point.
+    std::uint64_t notifications_consumed{0};
     /// The effective verification interval in ms (0 = off). Production default 0.
     std::int64_t path_verify_ms{0};
     std::size_t probe_workers_active{0};
+    std::size_t verify_workers_active{0}; ///< workers parked or running on the verification lane
     std::size_t drain_workers_active{0};
     std::size_t live_watches{0};
     std::size_t retiring{0};
@@ -925,6 +1031,25 @@ registry_debug_counters_for_test(const ISparkMechanism& mech);
 /// std:: types in this header do.)
 [[nodiscard]] YUZU_EXPORT std::optional<std::wstring>
 registry_committed_name_for_test(const ISparkMechanism& mech, const std::string& spark_key);
+
+/// A copy of the scalars that decide how a Registry watch's launch is admitted and retried
+/// (test observer; none of them is reachable through the counters). Taken under the
+/// mechanism's lock on the caller's thread, so it must not be read while a thread parked by
+/// a test hook holds that lock.
+struct RegistryWatchAdmission {
+    enum class Probe : std::uint8_t { Idle, Deferred, Pending };
+    Probe probe{Probe::Idle};
+    bool verify_probe{false};
+    bool armed{false};
+    unsigned admission_attempts{0};
+    unsigned verify_admission_attempts{0};
+    std::chrono::milliseconds next_retry_in{0}; // next_retry_at - now, signed, negative when due
+};
+
+/// `nullopt` if `mech` is not the Windows Registry mechanism (every non-Windows platform
+/// included) or holds no watch for the key.
+[[nodiscard]] YUZU_EXPORT std::optional<RegistryWatchAdmission>
+registry_watch_admission_for_test(const ISparkMechanism& mech, const std::string& spark_key);
 
 /// Test controls for the Windows Service mechanism (#2012/#3840 PR-B3 - the
 /// probe-only `OpenServiceW` establishment restructure; unlike Registry/File

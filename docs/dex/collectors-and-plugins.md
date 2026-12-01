@@ -185,7 +185,7 @@ Reference: [plugin README](../../agents/plugins/app_usage/README.md).
 ## Plugins a DEX drill dispatches
 
 On the REST route and the MCP tool `get_device_live`, "Get live info" sends a read-only instruction through the
-normal dispatch path and waits for the answer. The route supports the two kinds
+normal dispatch path and waits for the answer. The route supports the eleven kinds
 below; the device page offers more, described in
 [device management](../user-manual/device-management.md#get-live-info). DEX
 keeps no copy of its own, but the device's reply is held in the response store
@@ -197,13 +197,24 @@ same way, so their replies are held there too.
 |---|---|---|---|
 | Uptime | `os_info`, `uptime` (definition `device.os_info.uptime`) | `Inventory:Read` | Windows, macOS, Linux |
 | Running processes | `processes`, `list_hashed` | `Inventory:Read` | Windows, macOS, Linux |
+| Root volume capacity (`disk`) | `disk_space`, `free` | `Inventory:Read` | Windows, macOS, Linux |
+| Disks (`hw_disks`) | `hardware`, `disks` | `Inventory:Read` | Windows, macOS, Linux |
+| Memory modules (`hw_memory`) | `hardware`, `memory` | `Inventory:Read` | Windows, macOS, Linux (macOS and an agent without dmidecode access report the total only) |
+| Processors (`hw_processors`) | `hardware`, `processors` | `Inventory:Read` | Windows, macOS, Linux |
+| Drivers (`hw_drivers`) | `hardware`, `drivers` | `Inventory:Read` | Windows, Linux |
+| Battery (`battery`) | `power_health`, `battery` | `Inventory:Read` | Windows, macOS, Linux |
+| Thermal (`thermal`) | `power_health`, `thermal` | `Inventory:Read` | Windows, macOS, Linux |
+| Disk health (`smart`) | `disk_actions`, `smart` | `Inventory:Read` | Windows, macOS |
+| Volumes (`volumes`) | `disk_actions`, `volumes` | `Inventory:Read` | Windows, macOS |
 
 Operators also need `Execution:Execute` and `GuaranteedState:Read` on the target
-device to use the DEX live route; see [signals](signals.md).
+device, plus a global `Inventory:Read` for the dispatched pair, to use the DEX live route; see
+[signals](signals.md) and the `POST /api/v1/dex/devices/{id}/live` entry in the
+[REST reference](../user-manual/rest-api.md).
 
 Plugin READMEs: [os_info](../../agents/plugins/os_info/README.md) and
-[processes](../../agents/plugins/processes/README.md). Other plugins, including
-`power_health`, do not feed a DEX view.
+[processes](../../agents/plugins/processes/README.md). The other plugins in the table
+are read only by the live route and the device page; they do not feed a DEX view.
 
 ## What is kept and for how long
 

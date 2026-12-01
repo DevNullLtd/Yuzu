@@ -333,21 +333,22 @@ public:
     /// attempt) or displaced a capture (a retarget that replaced a still-unpersisted capture;
     /// GuardianSparkRuntime::staged_baseline_drops), and passes that found a capture staged
     /// with no KV store to write it to (defence in depth: production cannot reach it, because
-    /// an engine without a store arms no rule, so nothing is staged). A stop-time loss that is
-    /// not a failed write (the stop flush ran out of wall budget, or was skipped because it
-    /// started late AND this stop had shown a slow store) is logged, NOT counted here. A
-    /// capture that could not be staged again at stop IS counted (per failed attempt, like any
-    /// staging failure) and logged, but the count dies with the exiting process, so the log
-    /// line is the evidence; the same holds for a flush cut short by a firewalled throw
-    /// (counted in the persister's firewalled-exception count, and logged). A stop cut off by
-    /// the shutdown watchdog leaves not even a log line (exit code 4). Zero while
+    /// an engine without a store arms no rule, so nothing is staged). A stop-time shortfall
+    /// that is not a failed write (a stop flush ran out of wall budget, which a later stop()
+    /// call may make up, or was skipped because it started late AND there was evidence of a
+    /// slow store) is logged, NOT counted here. A capture that could not be staged again at stop IS
+    /// counted (per failed attempt, like any staging failure) and logged, but the count dies
+    /// with the exiting process, so the log line is the evidence; the same holds for a flush cut
+    /// short by a firewalled throw (counted in the persister's firewalled-exception count, and
+    /// logged). A stop cut off by the shutdown watchdog leaves not even a log line (exit
+    /// code 4). Zero while
     /// healthy, quiescent, or inert (prefer_spark off). Surfaced SPARSELY as
     /// `yuzu.guardian_baseline_persist_failures` via emit_guardian_baseline_persist_heartbeat_tags.
     /// Spark path ONLY: a legacy FileGuard persist failure is logged, not counted. Because it
     /// is cumulative, a non-zero value says a failure or loss HAPPENED in this process, not
     /// that one is still open; a failed capture stays staged and is retried (a crash, a
-    /// displaced capture and the stop-time losses above lose one), and the rule keeps
-    /// enforcing on its in-memory baseline meanwhile.
+    /// displaced capture, and a stop-time failure or skip that no later stop() call makes up
+    /// lose one), and the rule keeps enforcing on its in-memory baseline meanwhile.
     /// This accessor takes no lock (atomics only, never mtx_). The heartbeat thread's other
     /// GuardianEngine getters (policy_generation(), journal_stats(), ...) DO take mtx_, so the
     /// tick as a whole can still wait behind apply_rules; only this read cannot.
@@ -362,10 +363,11 @@ public:
     /// or a wiring that failed before the persister was published, or failed after it and was
     /// rolled back (rollback_spark_wiring_locked unpublishes it). A present 0 means "no capture
     /// waiting at this persister", NOT "Spark is healthy". After stop() the persister stays
-    /// published, so a heartbeat tick before the thread joins reads the residual the Stop pass
-    /// could not write (captures this process will lose). A capture that could not even be staged
-    /// is not counted here (see baseline_persist_failures()), and a legacy FileGuard persist
-    /// failure is counted nowhere. Lock-free (never mtx_), like baseline_persist_failures().
+    /// published, so a heartbeat tick before the thread joins reads what the Stop passes have
+    /// not written yet (lost to this process unless a later stop() call saves it). A capture
+    /// that could not even be staged is not counted here (see baseline_persist_failures()), and
+    /// a legacy FileGuard persist failure is counted nowhere. Lock-free (never mtx_), like
+    /// baseline_persist_failures().
     [[nodiscard]] std::optional<std::uint64_t> baseline_unpersisted() const;
     /// #5605: the number of `file-hash-equals` rules with no authored expected_hash whose boot
     /// re-arm seed lookup (start_local's walk over the cached rules) found NO persisted baseline
@@ -375,12 +377,41 @@ public:
     /// is NOT proof that a capture was lost: a rule never captured, a prior failed arm, a
     /// platform whose file mechanism cannot arm (the seed read runs before placement is decided,
     /// so nothing is re-captured there) and a genuinely lost capture all read the same. A read
-    /// error, a malformed record, a fingerprint mismatch (a retarget), a disabled rule and any
-    /// apply_rules after boot are not counted. Written only under mtx_ during the one start_local
-    /// walk (a second start_local is a no-op), so it is a per-boot constant afterwards; read
-    /// lock-free.
+    /// error on the baseline key of a rule whose row was read in the same walk (counted by
+    /// baseline_unreadable_at_boot() instead; a store-wide read failure is counted by no tally), a
+    /// malformed record (counted by baseline_malformed_at_boot() instead), a fingerprint mismatch (a retarget), a disabled
+    /// rule and any apply_rules after boot are not counted. Written only under mtx_ during the
+    /// one start_local walk (a second start_local is a no-op), so it is a per-boot constant
+    /// afterwards; read lock-free.
     /// Live on every agent today (not gated on prefer_spark_).
     [[nodiscard]] std::uint64_t baseline_rebaselined_at_boot() const noexcept;
+    /// #8019: the same boot-time count for the other half of "boot seed found no usable
+    /// baseline": rules whose boot re-arm seed lookup found a record that was PRESENT but
+    /// malformed (bad JSON, a wrong schema version or an invalid hash). Such a rule is
+    /// discarded and re-armed as if no baseline were on record, exactly like an Absent one, but
+    /// is counted here and NOT in baseline_rebaselined_at_boot(): the two are disjoint. A
+    /// read error (counted by baseline_unreadable_at_boot() only for a rule whose row was read
+    /// in the same walk; a store-wide read failure is counted by no tally), a fingerprint
+    /// mismatch (a retarget), a disabled rule and any apply_rules after boot are not counted. Same lifetime
+    /// and locking as baseline_rebaselined_at_boot() (written only under mtx_ during the one
+    /// start_local walk, read lock-free) and also live on every agent, not gated on
+    /// prefer_spark_. NOT proof that a capture was lost.
+    [[nodiscard]] std::uint64_t baseline_malformed_at_boot() const noexcept;
+    /// #5718: the same boot-time count for the third kind of unusable boot seed: rules whose
+    /// boot re-arm seed lookup could not READ that rule's baseline record (the local KV store
+    /// returned a read error for it), for a rule whose row the same boot walk had already read.
+    /// The record may be perfectly good; the lookup could not tell. Such a rule is re-armed as
+    /// if no baseline were on record, exactly like an Absent or Malformed one, but is counted
+    /// here and in neither of the other two: the three are disjoint (bad data is Malformed, a
+    /// failed read is this one). NOT counted: a store-wide fault (the walk lists the cached
+    /// rules through KvStore::list(), which returns an empty list on an error, so an unreadable
+    /// store presents zero rules and no seed lookup runs), a read error on a later push re-arm
+    /// (boot_rearm_walk_ is false then), a fingerprint mismatch (a retarget) and a disabled
+    /// rule. Same lifetime and locking as baseline_malformed_at_boot() (written only under mtx_
+    /// during the one start_local walk, read lock-free), live on every agent, not gated on
+    /// prefer_spark_. A per-boot count, not retained: it is not persisted, and the next boot
+    /// reports only what that boot's walk found. NOT proof that a capture was lost.
+    [[nodiscard]] std::uint64_t baseline_unreadable_at_boot() const noexcept;
     /// #4045: cumulative count of staged captures the #4021 overwrite guard REFUSED to write
     /// because a same-target record already existed (first capture wins). Not a failure and not
     /// part of baseline_persist_failures(). DIAGNOSTIC accessor with no production consumer and
@@ -390,19 +421,24 @@ public:
     /// intact), and a benign duplicate (an erase threw after a successful write, so the next
     /// pass re-wrote the same capture and the guard refused it). Lock-free.
     [[nodiscard]] std::uint64_t baseline_persist_refusals() const;
-    /// TEST-ONLY: how many times stop() logged that its final Spark baseline flush was
-    /// incomplete (the ERROR line docs/user-manual/metrics.md names). No production caller.
+    /// How many times stop() logged that its final Spark baseline flush was incomplete (the
+    /// ERROR line docs/user-manual/metrics.md names), 0 or 1. The counter is that line's
+    /// once-only latch (stop() reads the member itself); tests read it here to count the line.
+    /// No production caller.
     [[nodiscard]] std::uint64_t baseline_stop_incomplete_logs_for_test() const noexcept {
         return baseline_stop_incomplete_logs_.load(std::memory_order_relaxed);
     }
-    /// TEST-ONLY: how many times stop() logged that committed captures could not be staged again
-    /// at stop (the ERROR line docs/user-manual/metrics.md names). No production caller.
+    /// How many times stop() logged that committed captures could not be staged again at stop
+    /// (the ERROR line docs/user-manual/metrics.md names), 0 or 1. The counter is that line's
+    /// once-only latch (stop() reads the member itself); tests read it here to count the line.
+    /// No production caller.
     [[nodiscard]] std::uint64_t baseline_stop_unstaged_logs_for_test() const noexcept {
         return baseline_stop_unstaged_logs_.load(std::memory_order_relaxed);
     }
-    /// TEST-ONLY: how many times stop() logged that its Stop pass threw before writing, or that
-    /// its staging sweep threw (the firewalled catches docs/user-manual/metrics.md names). No
-    /// production caller.
+    /// How many times stop() logged that its Stop pass threw, or that its staging sweep threw
+    /// (the firewalled catches docs/user-manual/metrics.md names), each 0 or 1. Each counter is
+    /// its line's once-only latch (stop() reads the members themselves); tests read them here to
+    /// count the lines. No production caller.
     [[nodiscard]] std::uint64_t baseline_stop_flush_threw_logs_for_test() const noexcept {
         return baseline_stop_flush_threw_logs_.load(std::memory_order_relaxed);
     }
@@ -410,8 +446,8 @@ public:
         return baseline_stop_sweep_threw_logs_.load(std::memory_order_relaxed);
     }
     /// How many times stop() logged that lifecycle-journal records were still unpersisted after
-    /// its final journal flush (0 or 1). stop() reads it as the once-only latch for that line;
-    /// tests read it to count the line. No other production caller.
+    /// its final journal flush (0 or 1). The counter is that line's once-only latch (stop()
+    /// reads the member itself); tests read it here to count the line. No production caller.
     [[nodiscard]] std::uint64_t journal_stop_pending_logs_for_test() const noexcept {
         return journal_stop_pending_logs_.load(std::memory_order_relaxed);
     }
@@ -796,6 +832,15 @@ public:
         test_spark_backend_op_deadline_ = deadline;
     }
 
+    /// TEST-ONLY (#5718): set GuardianSparkRuntime::Config::outbox_capacity (production 4096; the
+    /// runtime floors it at its own minimum of 2) so a case can fill the Spark outbox with a handful
+    /// of rules instead of thousands. Same ordering constraint and same ABI-boundary reason as
+    /// set_spark_backend_op_deadline_for_test above: MUST be called BEFORE wire_spark_engine(), a
+    /// call afterward is silently inert. No production caller.
+    void set_spark_outbox_capacity_for_test(std::size_t capacity) {
+        test_spark_outbox_capacity_ = capacity;
+    }
+
     /// Spread this agent's journal-maintenance phase and its forced pages over their
     /// intervals (C0 flip-checklist item 12). MUST be called BEFORE wire_spark_engine(),
     /// which is what constructs the worker.
@@ -989,6 +1034,23 @@ public:
     /// recent full_sync apply_rules emitted (empty before the first). Same contract as
     /// last_full_sync_preserved_line_for_test(). Locked, returned by value. No production caller.
     [[nodiscard]] std::string last_full_sync_rebuild_line_for_test() const;
+
+    /// TEST-ONLY (#5718): how many rules the most recent apply_rules marked for a forced verdict
+    /// (an Armed skip taken with emit_verdicts set; GuardianSparkRuntime::VerdictResync::Yes). Reset
+    /// at the start of every apply_rules' rule loop, so it reads 0 after an unflagged push.
+    /// Locked. No production caller.
+    [[nodiscard]] std::size_t last_verdict_resync_marked_for_test() const;
+
+    /// TEST-ONLY (#5718): the exact `Guardian: census resync requested (marked=N, full_sync=B,
+    /// path=P)` line the most recent FLAGGED apply_rules emitted (empty before the first). Recorded
+    /// at the point of emission, like last_full_sync_rebuild_line_for_test(). Locked, returned by
+    /// value. No production caller.
+    [[nodiscard]] std::string last_census_resync_line_for_test() const;
+
+    /// TEST-ONLY (#5718): how many census resync lines have been emitted, so "no line" (an
+    /// unflagged or refused push) is distinguishable from a line that reads marked=0. Locked. No
+    /// production caller.
+    [[nodiscard]] std::uint64_t census_resync_line_count_for_test() const;
 
     /// #4021: the `expected_hash` a file-hash-equals rule's most recent legacy arm
     /// attempt ended up with — empty if never armed as file-hash-equals, the
@@ -1225,11 +1287,12 @@ private:
     /// prefer_spark_=false. FIREWALLED (noexcept): reached from stop(), which the
     /// destructor calls; a throw is counted by the persister (note_firewalled_exception).
     /// Called ONLY from apply_rules (before any teardown/re-arm, so the new generation's seed
-    /// read observes the prior capture; `at_stop` false, Trigger::Forced) and stop() (after the
-    /// worker join; `at_stop` true, Trigger::Stop: tighter budget, skipped only when it starts
-    /// late AND this stop has shown a slow store); the third persister caller is the drain
-    /// worker (Trigger::Worker). NOT from journal_maintenance_tick: it runs only on a live
-    /// connection and could not cover a pre-network boot re-arm.
+    /// read observes the prior capture; `at_stop` false, Trigger::Forced) and stop() (on every
+    /// call, after the worker join; `at_stop` true: the staging sweep, then Trigger::Stop with
+    /// its tighter budget, skipped only when it starts late AND there is evidence of a slow
+    /// store; each stop-time loss line is logged at most once); the third persister caller is
+    /// the drain worker (Trigger::Worker). NOT from journal_maintenance_tick: it runs only on a
+    /// live connection and could not cover a pre-network boot re-arm.
     void persist_staged_baselines_locked(bool at_stop) noexcept;
 
     /// Step 4: arm (or re-arm) the on-box guard for a rule. Reads the rule's
@@ -1300,7 +1363,13 @@ private:
     /// whichever path was attempted is errored, NEVER a silent fallback to
     /// the other. Called under mtx_. See ReconcileOutcome for what each value
     /// means and why Failed is narrower than "not Armed".
-    ReconcileOutcome reconcile_rule_locked(const yuzu::guardian::v1::GuaranteedStateRule& rule);
+    ///
+    /// #5718: `emit_verdicts` is the push's census-resync flag. It reaches only the Spark attach (as
+    /// GuardianSparkRuntime::VerdictResync); the legacy path ignores it. apply_rules passes the push's
+    /// own flag, the boot re-arm walk always passes false (it replays cached rules, never a server
+    /// request). It is the only bool parameter, so there is no argument-swap hazard.
+    ReconcileOutcome reconcile_rule_locked(const yuzu::guardian::v1::GuaranteedStateRule& rule,
+                                           bool emit_verdicts);
 
     /// Unwind a partially-completed wire_spark_engine() attempt, in the
     /// reverse order construction attempted the steps (each step is
@@ -1501,6 +1570,14 @@ private:
     /// baseline_rebaselined_at_boot()). Incremented only at reconcile_rule_locked's shared seed
     /// block with boot_rearm_walk_ set (mtx_ held); atomic so the heartbeat reads it lock-free.
     std::atomic<std::uint64_t> boot_rebaselined_{0};
+    /// #8019: rules whose boot seed lookup found a PRESENT but malformed baseline record (see
+    /// baseline_malformed_at_boot()). Same discipline as boot_rebaselined_ above, and disjoint
+    /// from it: the seed block bumps at most one of the two per rule.
+    std::atomic<std::uint64_t> boot_malformed_{0};
+    /// #5718: rules whose boot seed lookup got a READ ERROR from the KV store (see
+    /// baseline_unreadable_at_boot()). Same discipline as boot_rebaselined_, and disjoint from
+    /// it and from boot_malformed_: the seed block bumps at most one of the three per rule.
+    std::atomic<std::uint64_t> boot_unreadable_{0};
     /// TEST-ONLY (#4045): see set_apply_post_drain_hook_for_test / set_seed_read_hook_for_test.
     /// mtx_-guarded; null = no-op.
     std::function<void()> apply_post_drain_hook_for_test_;
@@ -1519,6 +1596,8 @@ private:
     std::chrono::milliseconds test_prune_interval_{0};
     /// TEST-ONLY (see set_spark_backend_op_deadline_for_test); nullopt = production default.
     std::optional<std::chrono::milliseconds> test_spark_backend_op_deadline_;
+    /// TEST-ONLY (see set_spark_outbox_capacity_for_test); nullopt = production default.
+    std::optional<std::size_t> test_spark_outbox_capacity_;
     /// Maintenance phase/forced-page jitter (see set_maintenance_jitter). OFF unless the
     /// production wiring turns it on, so every test's cadence stays deterministic.
     bool maintenance_jitter_{false};
@@ -1547,6 +1626,14 @@ private:
     std::unordered_map<std::string, ForcedRebuildEntry> forced_rebuilds_;
     /// TEST-ONLY (see last_full_sync_rebuild_line_for_test); empty = none emitted yet.
     std::string last_full_sync_rebuild_line_for_test_;
+    /// #5718: rules the current apply_rules marked for a forced verdict (mtx_-guarded; reset beside
+    /// preserved_tally_ at the start of each apply_rules' rule loop, incremented by
+    /// reconcile_rule_locked when attach_rule reports an Armed skip it marked).
+    std::size_t verdict_resync_marked_{0};
+    /// TEST-ONLY (see last_census_resync_line_for_test); empty = none emitted yet.
+    std::string last_census_resync_line_for_test_;
+    /// TEST-ONLY (see census_resync_line_count_for_test).
+    std::uint64_t census_resync_line_count_for_test_{0};
     /// TEST-ONLY (see last_file_expected_hash_for_test); empty = no file-hash-equals
     /// arm attempt has run yet.
     std::string last_file_expected_hash_for_test_;
@@ -1610,18 +1697,16 @@ private:
     /// no longer load-bearing.
     std::shared_ptr<GuardianLifecycleJournal> lifecycle_journal_;
     std::shared_ptr<GuardianBaselinePersister> baseline_persister_; ///< #4045; borrows kv_
-    /// #4045: stop()'s final baseline flush has run once (mtx_-guarded): the destructor's second
-    /// stop() must not flush, or log the skip, again.
-    bool baseline_stop_flush_done_{false};
-    /// TEST-ONLY: "final flush incomplete" ERROR lines emitted by stop() (the log has no
-    /// cross-image capture), see baseline_stop_incomplete_logs_for_test().
+    /// The "final flush incomplete" ERROR line of stop(), see
+    /// baseline_stop_incomplete_logs_for_test(). This counter and the three below are each the
+    /// once-only latch for one line (mtx_-guarded), so each reads 0 or 1. Atomic so a test may
+    /// read them without mtx_.
     std::atomic<std::uint64_t> baseline_stop_incomplete_logs_{0};
-    /// TEST-ONLY: "could not be staged at stop" ERROR lines, see
-    /// baseline_stop_unstaged_logs_for_test().
+    /// The "could not be staged at stop" ERROR line, see baseline_stop_unstaged_logs_for_test().
     std::atomic<std::uint64_t> baseline_stop_unstaged_logs_{0};
-    /// TEST-ONLY: the two firewalled-throw ERROR lines of stop() (the Stop pass threw before
-    /// its first write; the staging sweep threw from its lock), see
-    /// baseline_stop_flush_threw_logs_for_test() / baseline_stop_sweep_threw_logs_for_test().
+    /// The two firewalled-throw ERROR lines of stop() (the Stop pass threw; the staging sweep
+    /// threw from its lock), see baseline_stop_flush_threw_logs_for_test() /
+    /// baseline_stop_sweep_threw_logs_for_test().
     std::atomic<std::uint64_t> baseline_stop_flush_threw_logs_{0};
     std::atomic<std::uint64_t> baseline_stop_sweep_threw_logs_{0};
     /// The "journal records pending after the stop flush" ERROR line, see
