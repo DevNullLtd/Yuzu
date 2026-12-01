@@ -16297,9 +16297,11 @@ McpServer::HandlerFn McpServer::build_handler(
                 // extends to. The key every row carries is the group name the update leaves
                 // (`(not recordable)` when the audit trail cannot carry it); the store's own
                 // fault text (libpq output) is never returned or audited.
-                // The `attempted` row and the revoked rows carry the name key; the outcome rows
-                // written after the store call carry the change key (what changed, old to new),
-                // the same builders as the REST twin (mgmt_group_update_detail.hpp).
+                // Only the `attempted` row and the `session_revoked` / `permission_revoked` rows
+                // carry the name key; the `success` row and the failure rows written after the
+                // store call carry the change key (what changed, old to new). The old values are
+                // the ones read before the `attempted` row. Same builders as the REST twin
+                // (mgmt_group_update_detail.hpp).
                 const std::string update_key = mgmt_group_update_name_key(updated.name);
                 const std::string change_key = mgmt_group_update_change_key(*existing, updated);
                 if (!mcp_audit_attempted_or_refuse("management_group.update", group_id,

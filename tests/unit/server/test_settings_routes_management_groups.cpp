@@ -1502,13 +1502,13 @@ TEST_CASE("Settings group delete: a lost cascade row keeps the delete and marks 
 // Round 6: the delete's COMMIT not acknowledged, and the shortfall evidence.
 // ---------------------------------------------------------------------------------------------
 
-TEST_CASE("Settings group delete: a COMMIT that was not acknowledged is read back: gone is a "
-          "delete with its cascade rows, still there is store_error, unreadable is outcome_unknown",
+TEST_CASE("Settings group delete: an unacknowledged COMMIT is resolved by the transaction status: "
+          "committed is a delete, aborted is store_error, unsettled is outcome_unknown",
           "[pg][settings][management-groups][mgmt-audit-first]") {
     YUZU_REQUIRE_PG_DB_TPL(db, mgmt_routes_tpl);
     MgmtGroupsHarness h(db.dsn());
 
-    SECTION("it did commit: the group is gone") {
+    SECTION("it did commit: the group is gone, with its cascade rows") {
         const auto gid = make_group(h, "Lost Ack");
         grant(h, gid, "alice", "Operator");
         h.mgmt_group_store.set_commit_fault_for_test(
@@ -1523,7 +1523,7 @@ TEST_CASE("Settings group delete: a COMMIT that was not acknowledged is read bac
         CHECK(rows[1].detail == "members=0 descendants=0 roles_removed=1 name=Lost Ack");
         CHECK(cascade_rows(h).size() == 1);
     }
-    SECTION("it did not commit: the group is still there") {
+    SECTION("the database says it aborted: the group is still there") {
         const auto gid = make_group(h, "Failed Commit");
         grant(h, gid, "alice", "Operator");
         h.mgmt_group_store.set_commit_fault_for_test(
@@ -1537,22 +1537,28 @@ TEST_CASE("Settings group delete: a COMMIT that was not acknowledged is read bac
         CHECK(rows[1].detail == "store_error members=0 descendants=0 name=Failed Commit");
         CHECK(cascade_rows(h).empty());
     }
-    SECTION("the read-back fails too") {
+    SECTION("nothing settles it: outcome_unknown, with its own text and the grants in the log") {
         const auto gid = make_group(h, "Unknown Outcome");
         grant(h, gid, "alice", "Operator");
         h.mgmt_group_store.set_commit_fault_for_test(
-            ManagementGroupStore::CommitFaultForTest::kRollBackAfterDelete, [&db] {
-                exec_sql_in_hook(db.dsn(), "ALTER TABLE management_group_store.management_groups "
-                                           "RENAME TO mg_renamed");
-            });
+            ManagementGroupStore::CommitFaultForTest::kRollBackAfterDelete, {}, true);
+        yuzu::test::LogCapture cap(spdlog::level::err);
         auto res = h.del(gid);
+        cap.stop();
         REQUIRE(res);
         CHECK(res->status == 503);
+        CHECK(h.group_id_exists(gid));
+        // Not "try again": check first.
+        CHECK(toast_of(*res).value("message", "").find("outcome of the delete is unknown") !=
+              std::string::npos);
+        CHECK(toast_of(*res).value("message", "").find("try again, ") == std::string::npos);
         const auto rows = h.delete_rows();
         REQUIRE(rows.size() == 2);
         CHECK(rows[1].detail == "outcome_unknown members=0 descendants=0 name=Unknown Outcome");
         expect_no_database_text(*res, rows);
         CHECK(cascade_rows(h).empty());
+        CHECK(cap.text().find(gid + ":alice:Operator") != std::string::npos);
+        CHECK(cap.text().find("0 audit row(s) written") != std::string::npos);
     }
 }
 
@@ -1576,7 +1582,9 @@ TEST_CASE("Settings group delete: a cascade row lost part way stops the writer, 
     CHECK_FALSE(h.group_id_exists(gid));
     CHECK(cascade_rows(h).size() == 2);
     CHECK(h.cascade_attempts == 3); // the writer stopped at the first refusal
-    CHECK(h.delete_rows()[1].detail == "members=0 descendants=0 roles_removed=5 name=Midstream");
+    const auto drows = h.delete_rows();
+    REQUIRE(drows.size() == 2);
+    CHECK(drows[1].detail == "members=0 descendants=0 roles_removed=5 name=Midstream");
     const auto log = cap.text();
     CHECK(log.find("3 grant(s) not recorded") != std::string::npos);
     CHECK(log.find(gid + ":u3:Viewer") != std::string::npos);

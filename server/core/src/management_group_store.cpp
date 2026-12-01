@@ -20,9 +20,11 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <exception>
 #include <functional>
 #include <optional>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -505,6 +507,34 @@ std::expected<void, std::string> ManagementGroupStore::delete_group(const std::s
     return {};
 }
 
+ManagementGroupStore::DeleteOutcome
+ManagementGroupStore::resolve_unconfirmed_delete(const std::string& id,
+                                                 const std::string& xact_id) {
+    // 1. Ask the database how the transaction ended, on a fresh lease: a fresh read of the group
+    //    cannot tell "aborted" from "not committed YET" after a client-observed connection
+    //    failure (pg_pool.hpp, with_txn_on, CHAOS-1b), the transaction status can.
+    if (!skip_xact_status_.load() && !xact_id.empty()) {
+        if (auto lease = pool_.try_acquire_for(kReadTimeout)) {
+            pg::PgResult res = pg::exec_params(lease.get(), "SELECT pg_xact_status($1::xid8)",
+                                               std::vector<std::string>{xact_id});
+            if (res.status() == PGRES_TUPLES_OK && PQntuples(res.get()) == 1 &&
+                !PQgetisnull(res.get(), 0, 0)) {
+                const std::string status = text_col(res.get(), 0, 0);
+                if (status == "committed")
+                    return DeleteOutcome::kCommitted;
+                if (status == "aborted")
+                    return DeleteOutcome::kRolledBack;
+            }
+        }
+    }
+    // 2. Still open ("in progress"), too old for the commit log, or the call failed. A group that
+    //    is GONE means a delete committed; a group that is still there settles nothing.
+    const auto read = get_group_checked(id);
+    if (read && !read->has_value())
+        return DeleteOutcome::kCommitted;
+    return DeleteOutcome::kUnknown;
+}
+
 std::expected<ManagementGroupStore::DeletedGroupGrants, std::string>
 ManagementGroupStore::delete_group_recording_grants(const std::string& id, std::size_t limit) {
     if (!open_)
@@ -534,25 +564,37 @@ ManagementGroupStore::delete_group_recording_grants(const std::string& id, std::
                   "WHERE group_id IN (SELECT id FROM sub) "
                   "ORDER BY group_id, principal_type, principal_id, role_name LIMIT $2::bigint";
 
+    const CommitFaultForTest fault = commit_fault_.load();
     DeletedGroupGrants out;
     bool entered = false;     // the transaction began and the callback ran
     bool callback_ok = false; // the callback got through the delete and asked to commit
     bool not_found = false;
+    std::string xact_id;  // the transaction id, to confirm the outcome of an unacknowledged COMMIT
     std::string failure; // the first failing step (logged here, never returned)
     bool committed = false;
     try {
         committed = pool_.with_txn_for(kWriteTimeout, [&](PGconn* c) -> bool {
             entered = true;
+            // The transaction id first: without it an unacknowledged COMMIT could not be
+            // confirmed, so a delete that cannot take it does not start.
+            pg::PgResult xid = pg::exec_params(c, "SELECT pg_current_xact_id()::text",
+                                               std::vector<std::string>{});
+            if (xid.status() != PGRES_TUPLES_OK || PQntuples(xid.get()) != 1) {
+                failure = std::string("xid: ") + PQerrorMessage(c);
+                return false;
+            }
+            xact_id = text_col(xid.get(), 0, 0);
             // Lock the subtree until two consecutive passes lock the same set. Each pass is its
             // own statement and so has its own snapshot: a group that committed under the
             // subtree while the previous pass waited for a lock is first seen (and locked) by
             // the next. A locked group row makes every later grant insert, child insert and
-            // re-parent under it wait (their foreign key takes FOR KEY SHARE on it).
+            // re-parent under it wait (the foreign key check needs FOR KEY SHARE on it).
             std::vector<std::string> locked;
             std::vector<std::string> previous;
             bool settled = false;
             for (int pass = 0; pass < kMaxSubtreeLockPasses && !settled; ++pass) {
-                pg::PgResult lock = pg::exec_params(c, lock_sql.c_str(), std::vector<std::string>{id});
+                pg::PgResult lock =
+                    pg::exec_params(c, lock_sql.c_str(), std::vector<std::string>{id});
                 if (lock.status() != PGRES_TUPLES_OK) {
                     failure = std::string("lock: ") + PQerrorMessage(c);
                     return false;
@@ -564,7 +606,7 @@ ManagementGroupStore::delete_group_recording_grants(const std::string& id, std::
                 locked.clear();
                 for (int i = 0; i < PQntuples(lock.get()); ++i)
                     locked.push_back(text_col(lock.get(), i, 0));
-                settled = (locked == previous);
+                settled = (locked == previous) && fault != CommitFaultForTest::kNeverSettle;
                 previous = locked;
             }
             if (!settled) {
@@ -588,7 +630,8 @@ ManagementGroupStore::delete_group_recording_grants(const std::string& id, std::
                 out.grants.push_back(std::move(a));
                 if (i == 0) {
                     try {
-                        out.total = static_cast<std::size_t>(std::stoull(text_col(read.get(), 0, 4)));
+                        out.total =
+                            static_cast<std::size_t>(std::stoull(text_col(read.get(), 0, 4)));
                     } catch (...) {
                         failure = "read: the grant count is unreadable";
                         return false;
@@ -606,32 +649,47 @@ ManagementGroupStore::delete_group_recording_grants(const std::string& id, std::
                 not_found = true;
                 return false;
             }
+            if (fault == CommitFaultForTest::kThrowAfterDelete)
+                throw std::runtime_error("test fault: thrown inside the delete transaction");
             callback_ok = true;
             // Test-only: end the transaction without committing, as a commit that failed.
-            return commit_fault_ != CommitFaultForTest::kRollBackAfterDelete;
+            return fault != CommitFaultForTest::kRollBackAfterDelete;
         });
-    } catch (...) {
-        // The transaction object rolled back while unwinding (RAII), so nothing was committed.
+    } catch (const std::exception& e) {
+        // The transaction object rolled back while unwinding (RAII). `callback_ok` is left as it
+        // is: an exception after the callback asked to commit (the commit itself) is an
+        // unconfirmed COMMIT, resolved below; one inside the callback is a plain fault.
         committed = false;
-        callback_ok = false;
-        failure = "an exception was thrown inside the delete transaction";
+        failure = std::string("an exception was thrown inside the delete transaction: ") + e.what();
+    } catch (...) {
+        committed = false;
+        failure = "a non-standard exception was thrown inside the delete transaction";
     }
-    if (committed && commit_fault_ == CommitFaultForTest::kReportUnconfirmedAfterCommit)
+    if (committed && fault == CommitFaultForTest::kReportUnconfirmedAfterCommit)
         committed = false; // test-only: the group IS gone; report the acknowledgement as lost
     if (committed)
-        return std::move(out);
+        return out;
     if (not_found)
         return std::unexpected("group not found");
     if (callback_ok) {
-        // Reached COMMIT and it was not acknowledged: the group may or may not be deleted. The
-        // ONE log line of this fault (the callers log nothing more about it).
-        spdlog::error("ManagementGroupStore::delete_group_recording_grants: COMMIT not "
-                      "acknowledged; group {} may be deleted",
-                      ::yuzu::log_id_token(id));
-        out.commit_unconfirmed = true;
-        if (commit_fault_hook_)
-            commit_fault_hook_();
-        return std::move(out);
+        // The transaction reached COMMIT and no acknowledgement came back. Ask the database how
+        // it ended. The ONE log line of this fault (the callers log nothing more about it).
+        std::function<void()> hook; // test-only: runs first, so a test can break the lookups
+        {
+            std::lock_guard lk{commit_fault_mu_};
+            hook = commit_fault_hook_;
+        }
+        if (hook)
+            hook();
+        out.outcome = resolve_unconfirmed_delete(id, xact_id);
+        const char* resolved = out.outcome == DeleteOutcome::kCommitted    ? "committed"
+                               : out.outcome == DeleteOutcome::kRolledBack ? "rolled back"
+                                                                           : "unknown";
+        spdlog::error("ManagementGroupStore::delete_group_recording_grants: the transaction for "
+                      "group {} did not confirm its COMMIT; resolved as {}{}",
+                      ::yuzu::log_id_token(id), resolved,
+                      failure.empty() ? "" : " (" + ::yuzu::log_key_token(failure) + ")");
+        return out;
     }
     if (!entered)
         spdlog::warn("ManagementGroupStore::delete_group_recording_grants: the transaction did "

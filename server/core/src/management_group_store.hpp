@@ -38,6 +38,7 @@
 #include <cstdint>
 #include <expected>
 #include <functional>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -146,6 +147,25 @@ public:
     std::expected<void, std::string> update_group(const ManagementGroup& group);
     std::expected<void, std::string> delete_group(const std::string& id);
 
+    /// Most passes the delete's subtree lock statement may take before the delete is refused.
+    static constexpr int kMaxSubtreeLockPasses = 4;
+
+    /// How a `delete_group_recording_grants` whose transaction reached COMMIT ended.
+    enum class DeleteOutcome {
+        /// The group is deleted and the grants below are what the cascade removed: COMMIT was
+        /// acknowledged, or was not and the database (or a read that found the group gone) says
+        /// it committed.
+        kCommitted,
+        /// COMMIT was not acknowledged and the database says the transaction ABORTED
+        /// (`pg_xact_status`): nothing was deleted, definitively.
+        kRolledBack,
+        /// COMMIT was not acknowledged and neither `pg_xact_status` (in progress, too old, or the
+        /// call failed) nor a read of the group settles it (the group is still there, which a
+        /// transaction that has not landed YET also looks like, or the read failed): the group
+        /// may be deleted, now or later. `grants` and `total` are what the transaction read.
+        kUnknown,
+    };
+
     /// What `delete_group_recording_grants` removed beyond the group row itself.
     struct DeletedGroupGrants {
         /// The role grants held on the deleted group and on every group below it, ordered by
@@ -155,54 +175,75 @@ public:
         /// How many grants the cascade removed in all (`>= grants.size()`); the difference is
         /// the truncation. Counted in the same statement as the rows, so the two agree.
         std::size_t total{0};
-        /// True when the transaction reached COMMIT and the COMMIT was NOT acknowledged: the
-        /// group MAY be deleted (a lost acknowledgement) or MAY NOT (the commit failed). `grants`
-        /// and `total` are what the transaction read; they describe a delete that is not
-        /// confirmed. A caller MUST read the group back (a checked read) before it records
-        /// anything: absent means the delete took effect, present means nothing was deleted.
-        bool commit_unconfirmed{false};
+        /// How the transaction ended. A caller MUST check it: `grants` and `total` describe a
+        /// delete only for `kCommitted`.
+        DeleteOutcome outcome{DeleteOutcome::kCommitted};
     };
     /// `delete_group` that also reports the role grants the cascade removes, read in the SAME
     /// transaction as the delete, so the list is the grants of the groups this transaction
     /// locked and deleted. In one transaction:
-    ///  1. Lock the group and every group below it (`SELECT ... FOR UPDATE`, in id order). A
+    ///  1. Take the transaction id (`pg_current_xact_id`), kept to confirm the outcome later.
+    ///  2. Lock the group and every group below it (`SELECT ... FOR UPDATE`, in id order). A
     ///     concurrent `assign_role` insert on a locked group, and a group created or re-parented
-    ///     under one, takes `FOR KEY SHARE` on that row through its foreign key, which conflicts
-    ///     with the lock: it waits, then fails its key check once this delete has committed.
-    ///  2. The lock statement runs again (a fresh snapshot, because under READ COMMITTED a
+    ///     under one, needs `FOR KEY SHARE` on that row for its foreign-key check (a check that
+    ///     runs when that transaction commits, the key being deferrable), which conflicts with
+    ///     the lock: it waits, then fails its key check once this delete has committed.
+    ///  3. The lock statement runs again (a fresh snapshot, because under READ COMMITTED a
     ///     statement that waited for a lock does not see a group committed after the statement
     ///     began) until two consecutive passes lock the same set, at most `kMaxSubtreeLockPasses`
     ///     passes; a set that has not settled by then aborts the delete with the fault below.
     ///     What this settles is the set of groups below the group AT THE LAST PASS: a group that
     ///     committed under the subtree before the last pass's snapshot is locked; one that
-    ///     commits later has to wait for a locked parent.
-    ///  3. Read the first `limit` grants of the locked set with their total (one statement),
+    ///     commits later has to wait for a locked parent. Rows are locked in id order within a
+    ///     pass; a group first seen on a later pass is locked after the rows already held, which
+    ///     is not id order, so the ordering `update_group` shares with this function holds for
+    ///     the first pass only (a deadlock between the two stays possible, and fail-safe: the
+    ///     database aborts one side, which answers the fixed fault).
+    ///  4. Read the first `limit` grants of the locked set with their total (one statement),
     ///     delete the group (the foreign keys cascade), commit.
-    /// A read or the delete that fails, or a lock set that does not settle, rolls the whole
-    /// transaction back: NOTHING is deleted and the error is a store fault (`delete failed:
-    /// ...`), never "deleted, but the grants are unknown". An exception thrown inside the
-    /// transaction rolls it back (RAII) and is reported the same way. The refusals are those of
-    /// `delete_group` ("cannot delete root group", "group not found"). A lost COMMIT
-    /// acknowledgement is NOT reported as that fault: it is `commit_unconfirmed` on the value.
-    /// A concurrent re-parent of a group in the subtree can deadlock with this transaction; the
-    /// database aborts one of the two, and this call then answers the fixed fault. `limit` 0 is read as 1. Extend this, never read the grants
-    /// in a separate statement before a `delete_group`.
-    static constexpr int kMaxSubtreeLockPasses = 4;
+    /// The locks are held for the whole transaction, up to the pool's statement and lock
+    /// timeouts when another transaction is slow. A read or the delete that fails, or a lock set
+    /// that does not settle, rolls the whole transaction back: NOTHING is deleted and the error
+    /// is a store fault (`delete failed: ...`), never "deleted, but the grants are unknown". An
+    /// exception thrown inside the transaction rolls it back (RAII) and is reported the same
+    /// way. The refusals are those of `delete_group` ("cannot delete root group", "group not
+    /// found"). A COMMIT that is not acknowledged is NOT the fault: the value comes back with an
+    /// `outcome` resolved by `pg_xact_status` on the transaction id (committed or aborted: a
+    /// definitive answer), else by a checked read of the group (gone means it committed;
+    /// present is NOT proof of anything, because a transaction that lands later also looks like
+    /// that, so it is `kUnknown`). `limit` 0 is read as 1. Extend this, never read the grants in
+    /// a separate statement before a `delete_group`.
     std::expected<DeletedGroupGrants, std::string>
     delete_group_recording_grants(const std::string& id, std::size_t limit);
 
-    /// TEST-ONLY fault injection into `delete_group_recording_grants`, off by default
-    /// (`kNone`), so a test can reach the `commit_unconfirmed` outcomes, which the pool gives no
-    /// other way to produce on demand. `kRollBackAfterDelete`: do everything, then roll back and
-    /// report `commit_unconfirmed` (the group is still there). `kReportUnconfirmedAfterCommit`:
-    /// really commit, then report `commit_unconfirmed` (the group is gone: a lost
-    /// acknowledgement). `on_fault`, when set, runs once at the point of the report, so a test
-    /// can break the next read. Set before the call, from the test's own thread; not
-    /// synchronised. No production code calls this.
-    enum class CommitFaultForTest { kNone, kRollBackAfterDelete, kReportUnconfirmedAfterCommit };
-    void set_commit_fault_for_test(CommitFaultForTest fault, std::function<void()> on_fault = {}) {
-        commit_fault_ = fault;
-        commit_fault_hook_ = std::move(on_fault);
+    /// TEST-ONLY fault injection into `delete_group_recording_grants` and `update_group`, off by
+    /// default (`kNone`), so a test can reach outcomes the pool gives no way to produce on
+    /// demand. `kRollBackAfterDelete`: do everything, then roll back and report the COMMIT as
+    /// not acknowledged (the group is still there, the transaction aborted).
+    /// `kReportUnconfirmedAfterCommit`: really commit, then report the COMMIT as not
+    /// acknowledged (the group is gone). `kThrowAfterDelete`: throw inside the transaction after
+    /// the delete. `kNeverSettle`: report the lock set as never settling (the delete and the
+    /// re-parent in `update_group`). With
+    /// `skip_xact_status`, `pg_xact_status` is treated as unavailable (it stands in for "in
+    /// progress" and "too old"), so the group read decides. `on_fault`, when set, runs once at
+    /// the point of the report, so a test can break the next read. The settings are atomics and
+    /// the hook is guarded by a mutex, so a call racing a request is defined; no production code
+    /// calls this (tests/test_commit_fault_hook_callers_lexical.py pins that).
+    enum class CommitFaultForTest {
+        kNone,
+        kRollBackAfterDelete,
+        kReportUnconfirmedAfterCommit,
+        kThrowAfterDelete,
+        kNeverSettle,
+    };
+    void set_commit_fault_for_test(CommitFaultForTest fault, std::function<void()> on_fault = {},
+                                   bool skip_xact_status = false) {
+        {
+            std::lock_guard lk{commit_fault_mu_};
+            commit_fault_hook_ = std::move(on_fault);
+        }
+        skip_xact_status_.store(skip_xact_status);
+        commit_fault_.store(fault);
     }
 
     // ── Membership ───────────────────────────────────────────────────────
@@ -401,8 +442,13 @@ private:
     // set_rbac_enabled_probe). Set once at startup before any request.
     std::function<bool()> rbac_enabled_probe_;
     // Test-only commit fault for delete_group_recording_grants; kNone in production.
-    CommitFaultForTest commit_fault_{CommitFaultForTest::kNone};
-    std::function<void()> commit_fault_hook_;
+    std::atomic<CommitFaultForTest> commit_fault_{CommitFaultForTest::kNone};
+    std::atomic<bool> skip_xact_status_{false};
+    std::mutex commit_fault_mu_;
+    std::function<void()> commit_fault_hook_; // guarded by commit_fault_mu_
+
+    /// How an unacknowledged COMMIT of the delete transaction `xact_id` for group `id` ended.
+    DeleteOutcome resolve_unconfirmed_delete(const std::string& id, const std::string& xact_id);
 
     std::string generate_id() const;
     // Full enrolled set: every agent that is a member of any management group.

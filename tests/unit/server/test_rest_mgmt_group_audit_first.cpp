@@ -311,6 +311,14 @@ std::string make_group(AuditFirstHarness& h, const std::string& name,
     return *id;
 }
 
+/// How many times `needle` occurs in `hay`.
+std::size_t count_occurrences(const std::string& hay, const std::string& needle) {
+    std::size_t n = 0;
+    for (auto at = hay.find(needle); at != std::string::npos; at = hay.find(needle, at + 1))
+        ++n;
+    return n;
+}
+
 /// The stored group as the store now holds it.
 ManagementGroup stored_group(AuditFirstHarness& h, const std::string& gid) {
     auto g = h.mgmt_bundle->get_group(gid);
@@ -2058,7 +2066,7 @@ TEST_CASE("DELETE /management-groups/{id}: a name the audit trail cannot carry i
     AuditFirstHarness h;
     const std::string gid = make_group(h, "to-be-corrupted");
     // The store accepts any non-empty name, so seed one the audit trail must refuse (a control
-    // byte) straight into the table, as a row an older build wrote could be.
+    // byte) straight into the table, as a direct database change could be.
     {
         yuzu::server::pg::PgConn conn{PQconnectdb(h.mgmt_bundle.dsn().c_str())};
         REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
@@ -2770,7 +2778,9 @@ TEST_CASE("DELETE /management-groups/{id}: a COMMIT that was not acknowledged bu
     CHECK(res->status == 200);
     CHECK_FALSE(res->has_header("Sec-Audit-Failed"));
     CHECK_FALSE(h.group_id_exists(gid));
-    CHECK(cap.text().find("COMMIT not acknowledged") != std::string::npos); // logged once, by the store
+    // Logged once, by the store, with how it was resolved.
+    CHECK(count_occurrences(cap.text(), "did not confirm its COMMIT") == 1);
+    CHECK(cap.text().find("resolved as committed") != std::string::npos);
     const auto rows = h.rows_of(kDelete);
     REQUIRE(rows.size() == 2);
     CHECK(rows[1].result == "success");
@@ -2778,8 +2788,8 @@ TEST_CASE("DELETE /management-groups/{id}: a COMMIT that was not acknowledged bu
     CHECK(h.rows_of(kCascade).size() == 2);
 }
 
-TEST_CASE("DELETE /management-groups/{id}: a COMMIT that did not happen leaves the group and is a "
-          "store_error with no cascade row",
+TEST_CASE("DELETE /management-groups/{id}: a COMMIT that the database says aborted leaves the group "
+          "and is a store_error with no cascade row",
           "[pg][rest][mgmt_group][mgmt-audit-first]") {
     AuditFirstHarness h;
     const std::string gid = make_group(h, "failed-commit");
@@ -2787,11 +2797,14 @@ TEST_CASE("DELETE /management-groups/{id}: a COMMIT that did not happen leaves t
     h.mgmt_bundle->set_commit_fault_for_test(
         ManagementGroupStore::CommitFaultForTest::kRollBackAfterDelete);
 
+    yuzu::test::LogCapture cap(spdlog::level::err);
     auto res = h.delete_group(gid);
+    cap.stop();
     REQUIRE(res);
     CHECK(res->status == 503);
     CHECK(h.group_id_exists(gid));
     CHECK(h.mgmt_bundle->get_group_roles(gid).size() == 1);
+    CHECK(count_occurrences(cap.text(), "did not confirm its COMMIT") == 1);
     const auto rows = h.rows_of(kDelete);
     REQUIRE(rows.size() == 2);
     CHECK(rows[1].result == "failure");
@@ -2799,34 +2812,56 @@ TEST_CASE("DELETE /management-groups/{id}: a COMMIT that did not happen leaves t
     CHECK(h.rows_of(kCascade).empty());
 }
 
-TEST_CASE("DELETE /management-groups/{id}: an unacknowledged COMMIT whose read-back also fails is "
-          "outcome_unknown (503, no success row, no cascade row)",
+TEST_CASE("DELETE /management-groups/{id}: an unacknowledged COMMIT that nothing can settle is "
+          "outcome_unknown, never store_error, with its own answer and the grants in the log",
           "[pg][rest][mgmt_group][mgmt-audit-first]") {
     AuditFirstHarness h;
     const std::string gid = make_group(h, "unknown-outcome");
     grant(h, gid, "alice", "Operator");
-    h.mgmt_bundle->set_commit_fault_for_test(
-        ManagementGroupStore::CommitFaultForTest::kRollBackAfterDelete, [&h] {
-            // The read-back that follows now fails.
-            yuzu::server::pg::PgConn conn{PQconnectdb(h.mgmt_bundle.dsn().c_str())};
-            CHECK(PQstatus(conn.get()) == CONNECTION_OK);
-            yuzu::server::pg::PgResult d{PQexec(
-                conn.get(),
-                "ALTER TABLE management_group_store.management_groups RENAME TO mg_renamed")};
-            CHECK(d.ok());
-        });
+    grant(h, gid, "bob", "Viewer");
 
+    SECTION("the status is unavailable and the group is still there (it may land later)") {
+        h.mgmt_bundle->set_commit_fault_for_test(
+            ManagementGroupStore::CommitFaultForTest::kRollBackAfterDelete, {}, true);
+    }
+    SECTION("the status is unavailable and the read-back fails too") {
+        h.mgmt_bundle->set_commit_fault_for_test(
+            ManagementGroupStore::CommitFaultForTest::kRollBackAfterDelete,
+            [&h] {
+                yuzu::server::pg::PgConn conn{PQconnectdb(h.mgmt_bundle.dsn().c_str())};
+                CHECK(PQstatus(conn.get()) == CONNECTION_OK);
+                yuzu::server::pg::PgResult d{PQexec(
+                    conn.get(),
+                    "ALTER TABLE management_group_store.management_groups RENAME TO mg_renamed")};
+                CHECK(d.ok());
+            },
+            true);
+    }
+
+    yuzu::test::LogCapture cap(spdlog::level::err);
     auto res = h.delete_group(gid);
+    cap.stop();
     REQUIRE(res);
     CHECK(res->status == 503);
     for (const char* leak : {"management_groups", "does not exist", "ERROR", "mg_renamed"})
         CHECK(res->body.find(leak) == std::string::npos);
+    // Its own answer: check before any retry, no retry_after_ms (a blind retry is not advised).
+    const auto body = nlohmann::json::parse(res->body);
+    CHECK(body["error"]["message"] == "the outcome of the group delete is unknown");
+    CHECK(body["error"]["remediation"].get<std::string>().find("GET") != std::string::npos);
+    CHECK(body["error"]["retry_after_ms"].is_null());
     const auto rows = h.rows_of(kDelete);
     REQUIRE(rows.size() == 2);
     CHECK(rows[1].result == "failure");
     CHECK(rows[1].detail == "outcome_unknown members=0 descendants=0 name=unknown-outcome");
     CHECK(h.audit_count(kDelete, "success") == 0);
     CHECK(h.rows_of(kCascade).empty());
+    // The grants the transaction read are in the log, since no row names them.
+    const auto log = cap.text();
+    CHECK(log.find("2 role grant(s)") != std::string::npos);
+    CHECK(log.find("0 audit row(s) written") != std::string::npos);
+    CHECK(log.find(gid + ":alice:Operator") != std::string::npos);
+    CHECK(log.find("outcome is not confirmed") != std::string::npos);
 }
 
 TEST_CASE("DELETE /management-groups/{id}: a cascade row lost part way stops the writer, marks the "
@@ -2848,7 +2883,9 @@ TEST_CASE("DELETE /management-groups/{id}: a cascade row lost part way stops the
     CHECK(h.rows_of(kCascade).size() == 2);
     CHECK(h.cascade_attempts == 3); // the writer stopped at the first refusal
     // The success row says how many grants went, so the shortfall is visible.
-    CHECK(h.rows_of(kDelete)[1].detail == "members=0 descendants=0 roles_removed=5 name=midstream");
+    const auto delete_rows = h.rows_of(kDelete);
+    REQUIRE(delete_rows.size() == 2);
+    CHECK(delete_rows[1].detail == "members=0 descendants=0 roles_removed=5 name=midstream");
     // What has no row is in the log: the group, the counts and the unrecorded grants.
     const auto log = cap.text();
     CHECK(log.find(gid) != std::string::npos);
@@ -2872,13 +2909,15 @@ TEST_CASE("DELETE /management-groups/{id}: past the row cap the success row stil
         grant(h, gid, who, "Viewer");
     }
 
-    yuzu::test::LogCapture cap(spdlog::level::err);
+    yuzu::test::LogCapture cap(spdlog::level::warn); // the cap alone is a WARN: counts only
     auto res = h.delete_group(gid);
     cap.stop();
     REQUIRE(res);
     CHECK(res->status == 200);
-    CHECK(h.rows_of(kDelete)[1].detail ==
-          "members=0 descendants=0 roles_removed=503 name=capped");
+    const auto delete_rows = h.rows_of(kDelete);
+    REQUIRE(delete_rows.size() == 2);
+    CHECK(delete_rows[1].detail == "members=0 descendants=0 roles_removed=503 name=capped");
+    CHECK(cap.text().find("first ") == std::string::npos); // no identities named, no "first 0"
     CHECK(cap.text().find("503 role grant(s)") != std::string::npos);
     CHECK(cap.text().find("3 grant(s) not recorded") != std::string::npos);
     CHECK(cap.text().find("past the row cap") != std::string::npos);

@@ -34,8 +34,10 @@
 #include "management_group_store.hpp"
 #include "mgmt_group_limits.hpp"
 
-#include <string>
 #include <yuzu/log_token.hpp> // log_key_token
+
+#include <cstddef>
+#include <string>
 
 namespace yuzu::server {
 

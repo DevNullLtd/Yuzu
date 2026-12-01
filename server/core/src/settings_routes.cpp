@@ -7408,26 +7408,27 @@ void SettingsRoutes::register_routes(
             // faults, once. See mgmt_group_cascade_rows.hpp.
             auto deleted =
                 mgmt_group_store_->delete_group_recording_grants(id, kMgmtGroupDeleteGrantRowCap);
-            if (deleted && deleted->commit_unconfirmed) {
-                // The COMMIT was not acknowledged: the group may be gone. Read it back, checked.
-                switch (confirm_group_gone(*mgmt_group_store_, id)) {
-                case DeleteConfirm::kGone:
-                    break; // the delete took effect: record it below
-                case DeleteConfirm::kPresent:
-                    (void)detail::emit_behavioral_audit(
-                        bound_audit, req, res, "management_group.delete", "failure",
-                        "ManagementGroup", id,
-                        mgmt_group_failure_detail(kMgmtGroupTokenStoreError, key));
-                    store_fault();
-                    return;
-                case DeleteConfirm::kUnknown:
-                    (void)detail::emit_behavioral_audit(
-                        bound_audit, req, res, "management_group.delete", "failure",
-                        "ManagementGroup", id,
-                        mgmt_group_failure_detail(kMgmtGroupTokenOutcomeUnknown, key));
-                    store_fault();
-                    return;
-                }
+            if (deleted && deleted->outcome == ManagementGroupStore::DeleteOutcome::kRolledBack) {
+                // The COMMIT was not acknowledged and the database says the transaction aborted:
+                // nothing was deleted, definitively.
+                (void)detail::emit_behavioral_audit(
+                    bound_audit, req, res, "management_group.delete", "failure", "ManagementGroup",
+                    id, mgmt_group_failure_detail(kMgmtGroupTokenStoreError, key));
+                store_fault();
+                return;
+            }
+            if (deleted && deleted->outcome == ManagementGroupStore::DeleteOutcome::kUnknown) {
+                // The COMMIT was not acknowledged and nothing settles whether the delete landed
+                // (or will): the group may be gone. No success row, no cascade rows (the grants
+                // are not confirmed removed), so the grants go to the log, and the answer says to
+                // check before any retry.
+                (void)detail::emit_behavioral_audit(
+                    bound_audit, req, res, "management_group.delete", "failure", "ManagementGroup",
+                    id, mgmt_group_failure_detail(kMgmtGroupTokenOutcomeUnknown, key));
+                log_unrecorded_cascade(*deleted, id, 0, CascadeLogReason::kOutcomeUnknown);
+                refuse(503, "The outcome of the delete is unknown: check the group and its roles "
+                            "before trying again, it may have been deleted");
+                return;
             } else if (!deleted) {
                 // The attempted row is stored, so it gets an outcome with a FIXED token, never
                 // the store text (which can carry database error output).
