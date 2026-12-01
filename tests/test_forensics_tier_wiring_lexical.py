@@ -23,6 +23,10 @@ Required statements (each is one requirement id below):
     workflow routes, REST v1 and MCP, and is built with every dependency it needs
     (auth routes, metrics; it deliberately holds NO RBAC or management-group store, so a definitive
     global denial performs no group lookup: there is no scoped Forensics read tier);
+  * the file search job tick, which has no request, asks the stored-principal resolver with the
+    RBAC store and the metrics registry, and reads stored rows only through read_slice_chunks with
+    the plugin set and the resolver's own answer; the legacy-admin read is one fail-closed lambda
+    shared with the administrator check;
   * the withheld-read counter family is pre-seeded (seed_forensics_tier_metrics);
   * the drawer's Response:Read probe is the QUIET draw-time fleet-read probe, and the drawer's
     audit row is persisted through a real audit sink;
@@ -222,6 +226,28 @@ REQUIRED: list[tuple[str, str, str]] = [
     ("materializer",
      r"(?P<k>result_set_members\(\*response_store_," + _FP + r",p\))",
      "the result-set materializer must read through result_set_members with the plugin set"),
+    ("file-search-job-admin-read",
+     r"(?P<k>const auto creator_is_admin=\[this\]\(const std::string&username\)->"
+     r"yuzu::server::ArmingResult\{"
+     r"if\(!auth_db_\|\|username\.empty\(\)\)return false;"
+     r"auto creator=auth_db_->get_user\(username\);"
+     r"if\(creator\)return creator->role==auth::Role::admin;"
+     r"return yuzu::server::legacy_admin_lookup_failure\(creator\.error\(\)\);\};)",
+     "the file search job tick must read the creator's CURRENT legacy admin role fresh, in one "
+     "fail-closed lambda shared by the visibility and the administrator checks"),
+    ("file-search-job-visibility",
+     r"FileSearchJobRunner::Deps\{.{0,900}?(?P<k>\.forensics_for=\[this,creator_is_admin\]"
+     r"\(const std::string&username\)\{"
+     r"return yuzu::server::resolve_forensics_visible_stored\(rbac_store_\.get\(\),&metrics_,username,"
+     r"\[&creator_is_admin,&username\]\{return creator_is_admin\(username\);\}\);\})",
+     "the file search job tick must ask the stored-principal resolver for the job's creator, with "
+     "the RBAC store, the metrics registry and the creator's CURRENT legacy admin role"),
+    ("file-search-job-read",
+     r"FileSearchJobRunner::Deps\{.{0,2000}?\.read_chunks=\[this\].{0,300}?"
+     r"(?P<k>return yuzu::server::read_slice_chunks\(\*response_store_," + _FP +
+     r",execution_id,agent_id,visible\);)",
+     "the file search job's stored-answer read must be read_slice_chunks with the plugin set and "
+     "the resolver's answer (never a stub or a literal visibility)"),
 ]
 
 # Lifetime orderings. Each row's key statement must appear BEFORE its anchor in the file; the

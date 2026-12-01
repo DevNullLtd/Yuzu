@@ -911,6 +911,7 @@ yuzu_server_core_lib = static_library(
     'src/preflight_run_store.cpp',
     'src/preflight_runner.cpp',
     'src/file_search_job_store.cpp',
+    'src/file_search_job_runner.cpp',
     'src/verify_api.cpp', # ADR-0031 WS-A4: the second per-family in-process API seam
     'src/dex_api.cpp', # ADR-0031 WS-A4: the fifth per-family in-process API seam (DEX signals)
     'src/dex_perf_api.cpp', # ADR-0031 WS-A4: the sixth per-family in-process API seam (DEX app-perf-over-time)
