@@ -391,7 +391,8 @@ public:
         device_removals_page::EpochProvider removals_epoch_fn;
         /// POST /api/v1/inventory/removals/epoch-bump: the operator bump (production binds
         /// `DeviceInventoryStore::bump_removals_epoch`). Empty answers 503. `removals_epoch_fn` above
-        /// reads the epoch it replaces (the `previous_epoch` of the audit rows and the response).
+        /// reads the epoch the `attempted` and `failure` rows name; the `success` row and the
+        /// response take `previous_epoch` from the bump itself (read inside its transaction).
         device_removals_epoch_bump::EpochBumpFn removals_epoch_bump_fn;
         /// The durable-administrator gate of the bump, INSTEAD OF a securable (the Guardian policy
         /// generation raise's shape). Empty answers 503.
