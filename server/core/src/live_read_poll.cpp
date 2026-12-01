@@ -411,8 +411,14 @@ LivePairOutcome poll_live_pair(const LiveRowsFn& read_primary, const LiveRowsFn&
             if (primary.decided && primary.decided->outcome != LiveOutcome::kOk)
                 return finish_pair(false); // a failure of the tree is the answer; the secondary is dropped
         }
-        if (!secondary.decided)
+        if (!secondary.decided) {
+            // The primary read above may have spent the rest of the budget; a second read must not
+            // START past the deadline (the single-command loop never does). The loop ends here, and
+            // an undecided secondary is reported as the timeout it is.
+            if (now() >= deadline)
+                break;
             step(secondary, read_secondary, secondary_limits);
+        }
         if (primary.decided) {
             if (secondary.decided)
                 return finish_pair(false);

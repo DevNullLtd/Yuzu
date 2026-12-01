@@ -1872,6 +1872,28 @@ TEST_CASE("poll_live_pair: an ok primary keeps reading the secondary for the gra
     }
 }
 
+TEST_CASE("poll_live_pair: the secondary read never starts past the wall deadline", "[live][poll][pair]") {
+    PairClock clk;
+    const auto sleep = [&](std::chrono::milliseconds d) { clk.t += d; };
+    const auto now = [&]() { return clk.now(); };
+    // The first iteration answers nothing for either command. In the second the primary read is slow:
+    // it answers, but only after the 25 s budget is spent, so the secondary must not be read again.
+    int rp = 0, rs = 0;
+    const auto pair = live::poll_live_pair(
+        [&]() -> Rows {
+            if (++rp == 1)
+                return nothing();
+            clk.t += std::chrono::seconds(30);
+            return done("proc|1|0|a\n");
+        },
+        [&]() -> Rows { ++rs; return nothing(); }, "agent-1", pair_limits(), sleep, {}, now);
+    CHECK(pair.primary.outcome == live::LiveOutcome::kOk);
+    REQUIRE(pair.secondary);
+    CHECK(pair.secondary->outcome == live::LiveOutcome::kTimeout);
+    CHECK(rp == 2);
+    CHECK(rs == 1);
+}
+
 TEST_CASE("poll_live_pair: the secondary's own failures are its outcome and never the request's",
           "[live][poll][pair]") {
     const auto tree = [&]() -> Rows { return done("proc|1|0|a\n"); };
@@ -2015,7 +2037,9 @@ TEST_CASE("poll_live_pair: one wall deadline and one poll count cover both comma
         pair_limits(), sleep, {}, now);
     CHECK(pair.primary.outcome == live::LiveOutcome::kTimeout);
     CHECK(rp == 2);
-    CHECK(rs == 2);
+    // The second iteration's primary read ends past the deadline, so the secondary is not read again
+    // (a read never STARTS past the wall deadline; #9164 review).
+    CHECK(rs == 1);
     // The poll count is shared too: max_polls bounds iterations, not reads per command.
     int a = 0, b = 0;
     (void)live::poll_live_pair([&]() -> Rows { ++a; return nothing(); },
