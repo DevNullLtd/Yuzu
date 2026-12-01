@@ -550,8 +550,10 @@ agent_test_exe = executable(
     'unit/test_installed_apps_parsers.cpp',   # Wave 4 PR4.3a: pure dpkg/rpm/pacman/system_profiler/
                                                 # brew/pkgutil parsers (installed_apps_parsers.hpp)
     'unit/test_dpkg_status_parsers.cpp',      # SAM-45: dpkg status text parser (agents/shared/dpkg_status_parsers.hpp) over real captures, [dpkg][pkgdb], portable
+    'unit/test_dpkg_list_parsers.cpp',        # dpkg package file-list parser + package/arch name rules (agents/shared/dpkg_list_parsers.hpp), [dpkg][pkgdb], portable
     'unit/test_rpmdb_parsers.cpp',            # SAM-45: rpm header blob + ndb + Berkeley DB hash readers (agents/shared/rpmdb_parsers.hpp) over real captures, [rpmdb][pkgdb], portable
     'unit/test_installed_apps_pkgdb.cpp',     # SAM-45: installed_apps package-database shell, detection, limits, status.d, row-set parity with the old path, [installed_apps][pkgdb] (POSIX; no-op TU on Windows)
+    'unit/test_pkgdb_file_list.cpp',          # read_package_files over scratch roots + the dpkg before-and-after consistency check (agents/core/include/yuzu/agent/pkgdb_read.hpp), [pkgdb][file_list] (POSIX; no-op TU on Windows)
     'unit/test_installed_apps_actions.cpp',   # Wave 4 PR4.3a remediation: real installed_apps.dylib/.so
                                                 # driven end to end via LocalDispatcher (POSIX-only; a
                                                 # no-op TU on Windows via the file's own #ifndef _WIN32 guard)
@@ -1913,6 +1915,7 @@ if build_server
       'unit/server/test_rotation_confirm_state.cpp',
       'unit/server/test_access_review_model.cpp',
       'unit/server/test_access_review_store.cpp',
+      'unit/server/test_access_review_grant_owner.cpp',
       'unit/server/test_session_store.cpp',
       'unit/server/test_session_dbclock.cpp',
       'unit/server/test_auth_session_store.cpp',
@@ -1979,6 +1982,8 @@ if build_server
       'unit/server/test_device_lens_routes.cpp', # ADR-0031 WS-A4 wave 2: DEX/Guardian device lenses (no public twin — outside the seam)
       'unit/server/test_hardware_list_model.cpp', # round-3: Hardware CI list/record pure model
       'unit/server/test_bulk_ci_page_model.cpp', # bulk device-CI keyset page: params, cursor, scope walk, JSON
+      'unit/server/test_device_removals_page_model.cpp', # device removals feed page model: params, cursor, page walk, refusals, JSON
+      'unit/server/test_device_removals_feed_pg.cpp', # [pg] the removals feed over a real store: decommission, then read it back
       'unit/server/test_hardware_ci_read_cap_pg.cpp', # #7949: [pg] the cap keeps pool connections free for authz + audit
       'unit/server/test_bulk_read_slots.cpp', # #7949/#7951: bulk device-CI read concurrency cap (slots, boot arithmetic, read_page)
       'unit/server/test_quarantine_read_model.cpp', # Seam PR2: shared quarantine list JSON builder (key order, escaping)
@@ -3833,6 +3838,21 @@ test('agent-only release lint',
   timeout: 30,
 )
 
+# docker/metadata-action latest flavor (#9074): every metadata-action step in
+# every workflow and composite action sets `flavor: latest=false`, so the
+# explicit raw rule stays the one source of :latest. Parses with PyYAML, with a
+# mutation self-test; exits 77 (SKIP) where PyYAML is absent. A server build
+# already requires PyYAML at configure (server/core/meson.build), so the SKIP is
+# reached only where the server is not built, or where PyYAML was removed after
+# configure. Docs Lint runs it with
+# YUZU_REQUIRE_PYYAML=1, so the gating copy cannot skip.
+test('metadata-action latest flavor lint',
+  _python3_test,
+  args: [files('test_metadata_action_flavor.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
 # Agent-bundle release verification (#7529): build-agent-bundle.sh must verify
 # SHA256SUMS' cosign signature (exact identity per signing era) before use and
 # match each file to its OWN line. Runs `--verify-only` against stub gh/cosign,
@@ -5480,6 +5500,15 @@ test('access reviews production wiring lexical gate',
 test('presence departure wiring lexical gate (#5678)',
   _python3_test,
   args: [files('test_presence_departure_wiring_lexical.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
+# The operator repair statement of the device removals feed is printed once in the review record and
+# copied into the [clock-repair] unit case; a C++ test cannot read docs/, so this pins the two together.
+test('removals repair statement pin (#8842)',
+  _python3_test,
+  args: [files('test_removals_repair_statement_pin.py')],
   suite: 'docs',
   timeout: 30,
 )

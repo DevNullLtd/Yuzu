@@ -6,6 +6,7 @@
 #include <libpq-fe.h>
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
 #include <charconv>
 #include <cstdint>
 #include <cstring>
@@ -53,9 +54,11 @@ ClockGuardedPruneOutcome run_clock_guarded_prune(PgPool& pool, const ClockGuarde
     bool skipped_lock = false;
     bool declined = false;
     int deleted = 0;
+    int every_pass_changed = 0;
     audit_retention::Anomaly anomaly = audit_retention::Anomaly::None;
 
     const bool ok = pool.with_txn_for(acquire_timeout, [&](PGconn* conn) -> bool {
+        every_pass_changed = 0; // a re-run of the body never carries a count from an earlier attempt
         // SINGLE-WRITER: the advisory lock is the FIRST in-txn statement, so the
         // whole probe-decide-delete is serialised fleet-wide. try-and-skip: a
         // replica that loses the race skips this tick (the winner drains + moves
@@ -71,6 +74,28 @@ ClockGuardedPruneOutcome run_clock_guarded_prune(PgPool& pool, const ClockGuarde
         if (std::strcmp(PQgetvalue(lk.get(), 0, 0), "t") != 0) {
             skipped_lock = true;
             return true; // another replica holds the prune lock this tick
+        }
+
+        // Optional per-wait lock bound (spec.lock_timeout_ms): the transaction-local setting lasts
+        // until this transaction ends, so it cannot leak to the next lease. It takes the SMALLER
+        // of the connection's own lock_timeout (pg_settings.setting is in milliseconds, 0 = none)
+        // and the spec's, so a stricter bound the operator set is never loosened. The value is a
+        // bind parameter. Placed after the lock decision: a lock-skipped pass runs nothing extra.
+        // PostgreSQL rejects a lock_timeout above INT32 max (milliseconds), which would fail every
+        // pass for good, so a larger spec value is clamped to the ceiling instead.
+        constexpr std::int64_t kMaxPgTimeoutMs = 2'147'483'647;
+        const std::int64_t bound_ms = std::min(spec.lock_timeout_ms, kMaxPgTimeoutMs);
+        if (spec.lock_timeout_ms > 0 &&
+            pg::exec_params(
+                conn,
+                "SELECT set_config('lock_timeout', CASE WHEN s.v = 0 OR s.v > $1::bigint "
+                "THEN $1::text ELSE s.v::text END, true) "
+                "FROM (SELECT setting::bigint AS v FROM pg_settings WHERE name = 'lock_timeout') s",
+                std::vector<std::string>{std::to_string(bound_ms)})
+                    .status() != PGRES_TUPLES_OK) {
+            spdlog::error("clock_guarded_prune[{}]: lock timeout set failed: {}", spec.store_label,
+                          PQerrorMessage(conn));
+            return false;
         }
 
         // Read "now" in the column's unit ONCE from Postgres (the shared clock,
@@ -244,6 +269,21 @@ ClockGuardedPruneOutcome run_clock_guarded_prune(PgPool& pool, const ClockGuarde
             }
         }
 
+        // Optional every-pass repair (spec.every_pass_sql): reached only by a pass that holds
+        // the lock and was not declined (the decline above returned), and BEFORE the
+        // nothing-expired return so it also runs when nothing is due. Same txn: a failure
+        // rolls the whole pass back.
+        if (!spec.every_pass_sql.empty()) {
+            pg::PgResult ep = pg::exec_params(conn, q(spec.every_pass_sql).c_str(),
+                                              std::vector<std::string>{std::to_string(now_unit)});
+            if (ep.status() != PGRES_COMMAND_OK) {
+                spdlog::error("clock_guarded_prune[{}]: every-pass statement failed: {}",
+                              spec.store_label, PQerrorMessage(conn));
+                return false;
+            }
+            every_pass_changed = static_cast<int>(to_i64(PQcmdTuples(ep.get())));
+        }
+
         if (!has_expired)
             return true; // nothing to delete — commit the anchor/settle above
 
@@ -262,6 +302,17 @@ ClockGuardedPruneOutcome run_clock_guarded_prune(PgPool& pool, const ClockGuarde
             return false;
         }
         deleted = PQntuples(del.get());
+        // Optional in-transaction hook (spec.after_delete_sql): same txn, same cutoff the
+        // delete used. A failure returns false, which rolls the delete back with it.
+        if (!spec.after_delete_sql.empty() &&
+            pg::exec_params(conn, q(spec.after_delete_sql).c_str(),
+                            std::vector<std::string>{std::to_string(cutoff)})
+                    .status() != PGRES_COMMAND_OK) {
+            spdlog::error("clock_guarded_prune[{}]: after-delete statement failed: {}",
+                          spec.store_label, PQerrorMessage(conn));
+            deleted = 0;
+            return false;
+        }
         return true;
     });
 
@@ -273,6 +324,11 @@ ClockGuardedPruneOutcome run_clock_guarded_prune(PgPool& pool, const ClockGuarde
     out.declined = declined;
     out.anomaly = anomaly;
     out.deleted = deleted;
+    out.every_pass_changed = every_pass_changed;
+    // Logged after the commit so a pass that rolled back never reports a repair it did not make.
+    if (every_pass_changed > 0)
+        spdlog::warn("clock_guarded_prune[{}]: every-pass statement changed {} row(s)",
+                     spec.store_label, every_pass_changed);
 
     // Outcome visibility (sibling convention: every clock-guarded retention pass
     // surfaces a decline, not just a hard failure). A DECLINE means retention is

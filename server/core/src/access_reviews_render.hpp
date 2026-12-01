@@ -87,6 +87,9 @@ std::string render_campaign_unselected();
 struct GrantsView {
     std::vector<AccessReviewRow> rows;
     std::string rbac_enforcement; ///< "enabled" | "disabled" | "degraded" at read time
+    /// The population's in-flight slot (#6969), kept for as long as the view holds the rows.
+    /// Empty in a view built by hand (tests).
+    AccessReviewInflightBudget::Lease lease{};
 };
 
 /// The current-grants panel interior (live population, not a campaign).

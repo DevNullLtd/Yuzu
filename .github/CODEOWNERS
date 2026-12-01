@@ -55,7 +55,8 @@
 /.grype.yaml                                           @fjarvis @Tr3kkR
 /.grypeignore.yaml                                     @fjarvis @Tr3kkR
 /scripts/ci/image-vuln-gate*                           @fjarvis @Tr3kkR
-/deploy/docker/Dockerfile.gateway*                   @fjarvis @Tr3kkR
+/deploy/docker/Dockerfile.gateway*                     @fjarvis @Tr3kkR
+/deploy/docker/Dockerfile.ci-gateway                   @fjarvis @Tr3kkR
 /scripts/ci/check-gateway-base-index.py                @fjarvis @Tr3kkR
 /tests/test_image_vuln_gate.py                         @fjarvis @Tr3kkR
 /tests/test_gateway_base_index.py                      @fjarvis @Tr3kkR
