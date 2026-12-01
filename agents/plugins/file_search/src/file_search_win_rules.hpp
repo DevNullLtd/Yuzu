@@ -55,9 +55,11 @@
 #include "component_walk.hpp"
 
 #include <file_search_position.hpp>
+#include <ntfs_usn_parsers.hpp> // valid_volume_name
 #include <wire_utf8.hpp>
 
 #include <yuzu/agent/confined_fs_rules.hpp> // Reason, ReparseDirs and the cloud tag family: one definition
+#include <yuzu/agent/win_ntfs_enum.hpp>     // NtfsVolume: the facts the source rule reads (no OS header)
 
 #include <cstddef>
 #include <cstdint>
@@ -630,6 +632,52 @@ inline constexpr std::uint32_t kDriveRamdisk = 6;
     default:
         return "unknown";
     }
+}
+
+// ---- the source of a unit ----
+
+// STORAGE_BUS_TYPE values refused for the NTFS source: unknown (not answered), and the buses a device is
+// plugged and unplugged on, which can report a fixed drive with no seek penalty (a USB solid-state disk does).
+inline constexpr std::uint32_t kBusUnknown = 0;
+inline constexpr std::uint32_t kBus1394 = 4;
+inline constexpr std::uint32_t kBusUsb = 7;
+inline constexpr std::uint32_t kBusSd = 12;
+inline constexpr std::uint32_t kBusMmc = 13;
+
+/// Whether the volume's NTFS facts are worth asking: a whole-volume search of a fixed drive whose filesystem
+/// answered NTFS (`fs_name` is empty when it did not answer).
+[[nodiscard]] constexpr bool ntfs_source_candidate(std::uint32_t drive_type, std::string_view fs_name,
+                                                   bool root_is_volume_root) noexcept {
+    return root_is_volume_root && drive_type == kDriveFixed && fs_name == "NTFS";
+}
+
+/// The ONE rule that picks a unit's source: kNtfsEnumSource, or empty for the walk. A candidate whose facts
+/// read completed with no error (an agent that may not open the volume device answers 5), says NTFS, and
+/// names a device with no seek penalty on a bus that is reported and is not on the refused list. Media with a
+/// seek penalty, or that do not answer, are walked.
+[[nodiscard]] inline std::string_view enum_source_token(std::uint32_t drive_type, std::string_view fs_name,
+                                                        bool root_is_volume_root,
+                                                        const yuzu::agent::win::NtfsVolume& facts) noexcept {
+    const bool answered =
+        facts.status == yuzu::agent::BoundedStatus::Completed && facts.win_error == 0 && facts.ntfs;
+    const bool refused_bus = facts.bus_type == kBusUnknown || facts.bus_type == kBus1394 || facts.bus_type == kBusUsb ||
+                             facts.bus_type == kBusSd || facts.bus_type == kBusMmc;
+    return ntfs_source_candidate(drive_type, fs_name, root_is_volume_root) && answered &&
+                   facts.seek_penalty == yuzu::agent::win::SeekPenalty::none && !refused_bus
+               ? kNtfsEnumSource
+               : std::string_view{};
+}
+
+/// The volume name the NTFS reads take (`Volume{guid}`) from a volume GUID path `\\?\Volume{guid}\`; empty
+/// for anything else. The reads open by this name and never by a drive letter, so a letter re-pointed at
+/// another volume cannot move them.
+[[nodiscard]] inline std::string ntfs_volume_name(std::string_view guid_path) {
+    constexpr std::string_view kPrefix = "\\\\?\\";
+    if (!guid_path.starts_with(kPrefix) || !guid_path.ends_with('\\'))
+        return {};
+    const std::string_view name = guid_path.substr(kPrefix.size(), guid_path.size() - kPrefix.size() - 1);
+    return name.starts_with("Volume{") && yuzu::shared::ntfs::valid_volume_name(name) ? std::string(name)
+                                                                                      : std::string{};
 }
 
 // ---- the confinement primitive's refusals, read as the walk's own vocabulary ----

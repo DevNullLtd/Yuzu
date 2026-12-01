@@ -53,7 +53,9 @@ enum class Reason {
     // a macOS data volume, searched only through the firmlinks of the system volume
     firmlinks_only,
     // the device was busy: nothing was started, the slice ended early, or a busy slice made no progress
-    device_busy
+    device_busy,
+    // a read of a volume's NTFS file records failed: the search ends
+    ntfs_read_failed
 };
 
 // Whether a volume's matches carry extents; `unsupported` says a volume cannot report them.
@@ -113,6 +115,8 @@ enum class Extents { not_collected, collected, unsupported };
         return "firmlinks_only";
     case Reason::device_busy:
         return "device_busy";
+    case Reason::ntfs_read_failed:
+        return "ntfs_read_failed";
     }
     return "unknown";
 }
@@ -136,6 +140,8 @@ struct VolumeCoverage {
     Reason reason{Reason::none};
     Extents extents{Extents::not_collected};
     std::uint64_t entries{0};
+    // How the volume was searched when it was not walked, a closed token; empty prints no column.
+    std::string source{};
 };
 
 struct Gap {
@@ -201,6 +207,8 @@ struct CoverageEnvelope {
         rows.push_back("volume|" + encode_name(v.mount_point) + "|" + encode_name(v.fstype) + "|" +
                        to_token(v.state) + "|" + to_token(v.reason) +
                        "|extents=" + to_token(v.extents) + "|entries=" + std::to_string(v.entries));
+        if (!v.source.empty())
+            rows.back() += "|source=" + v.source;
     }
     for (const auto& g : e.gaps)
         rows.push_back("gap|" + encode_name(g.path) + "|" + to_token(g.cause));
