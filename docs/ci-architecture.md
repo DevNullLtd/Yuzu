@@ -4683,10 +4683,10 @@ agent-only (the `server` option is off for a non-Linux target), so a `build_serv
 
 Linux selects `--suite docs … --suite platform`; Windows selects `--suite agent
 --suite platform --suite proto --suite echo --suite gateway` (not `docs`) with `--exclude-suite docs` on its coverage guard; macOS runs
-everything but `--no-suite docs`. The five dual-labelled node tests
+everything but `--no-suite docs`. The six dual-labelled node tests
 (`shell bell script behaviour`, `tokens page rotate behaviour`,
-`echo timeline script behaviour`, `mcp http adapter behaviour` and
-`swagger page behaviour`; `['server', 'docs']`)
+`echo timeline script behaviour`, `mcp http adapter behaviour`,
+`swagger page behaviour` and `executions drawer script behaviour`; `['server', 'docs']`)
 therefore no longer run on Windows or macOS, by intent. Like its siblings, the
 `mcp http adapter behaviour` test skips (exit 77) wherever `node` is absent.
 Before moving an entry, grep the docs-suite tests, Python and shell, for a
