@@ -535,8 +535,9 @@ walking the kind (see [Upgrading](upgrading.md)).
 - **The alert.** `YuzuInventoryComponentCycleAtLimit` (warning, 24-hour hold) fires when more than
   5% of the devices that sent component rows ended their last cycle at a limit, with at least 20
   such devices. It is the kill criterion for the daily component collection, with one exception: a
-  device whose section was cut at the row or byte cap (`cut=`) is not counted by the gauge or the
-  alert; find those with the coverage filter (#9059, #9060). See the runbook below.
+  device whose section was cut at the row or byte cap (`cut=`) is not counted for that cut alone
+  (it is counted only if its token also carries `lim=1`); find those with the coverage filter
+  (#9059, #9060). See the runbook below.
 
 ### The component cycle at the limit
 
