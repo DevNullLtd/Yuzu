@@ -11324,6 +11324,7 @@ const std::string kHash5605(64, 'a');
 TEST_CASE("#5605 T6: a pass that throws before its first write leaves the backlog visible "
           "(a pass-end count would read a false 0)",
           "[spark][guardian][baseline][5605]") {
+    Spark4045Target t; // declared first: outlives the fixture's engine
     SparkReconcileFixture f{3'600'000, std::nullopt, SparkType::File};
     f.engine->drain_worker_for_test()->stop(); // parked: only apply_rules runs a pass
     auto* persister = f.engine->baseline_persister_for_test();
@@ -11339,7 +11340,6 @@ TEST_CASE("#5605 T6: a pass that throws before its first write leaves the backlo
     // throws before any write and staging is untouched.
     const auto firewalled_before = persister->firewalled_exceptions();
     rt->fail_next_snapshot_for_test();
-    Spark4045Target t;
     f.apply(make_file_hash_rule("r2", t.file().string())); // absent target: stages nothing
     REQUIRE(persister->firewalled_exceptions() == firewalled_before + 1);
     CHECK(rt->staged_baseline_count_for_test() == 1);
