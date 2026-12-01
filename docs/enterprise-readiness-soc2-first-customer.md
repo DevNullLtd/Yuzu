@@ -1264,16 +1264,23 @@ new (a description records only that it changed). The role grants a delete's cas
 group and on every group below it) are read inside the delete's own transaction after those groups
 are locked, and recorded one `management_group.role_cascade_removed` row per grant after the delete
 (a verb distinct from a deliberate `management_group.unassign_role`), at most 500 and then a
-`roles_truncated=<n>` row; the delete's `success` row carries `roles_removed=<n>`. Remaining gaps, not
-closed by this change: the member and descendant counts on the `attempted` row are read before the
-delete and are point-in-time; the groups below a deleted group are counted, not named; a delete whose
-commit is not acknowledged and cannot be read back is recorded `outcome_unknown` and is resolved by
-the operator reading the group; the audit store refusing a row part way through a delete leaves the
+`roles_truncated=<n>` row; the delete's `success` row carries `roles_removed=<n>`. A concurrent
+re-parent can no longer leave a parent cycle: the re-parent's cycle check and its update run in one
+transaction that locks the group and the new parent's ancestors. Remaining gaps, not closed by this
+change: the member and descendant counts on the `attempted` row, and the old values an update's
+`success` row records, are read before the `attempted` row and are point-in-time; the groups below a
+deleted group are counted, not named; the update row cuts each old and new value at 96 bytes (a
+change past byte 96 of a scope expression reads `x~->x~`) and a value that itself contains `->`
+reads ambiguously; a rename records only the new name, so a name that carried authority (see
+`rename-moves-service-group-authority` in the governance ledger) is not recorded as the old one; a
+delete whose commit is not acknowledged is resolved by asking the database how the transaction ended
+(committed, aborted), and when that cannot settle it the failure row is `outcome_unknown` and the
+operator reads the group; the audit store refusing a row part way through a delete leaves the
 remaining grants unrecorded in the audit trail (they are written to the server log, at most 20 named
 per delete); a group delete with more than 500 grants records the first 500 and the number of the
-rest, not their identities; the cascade row does not record the principal type; and the delete-time
-lock cannot be shown to be deadlock-free against a concurrent re-parent (one side gets a `503`).
-The stale-snapshot reach was ruled on by the project owner, relayed to the change's author as
+rest, not their identities; the cascade row does not record the principal type; and a delete racing a
+re-parent can still deadlock when either needs a second lock pass (one side gets a `503`, nothing is
+changed). The stale-snapshot reach was ruled on by the project owner, relayed to the change's author as
 2026-11-16 (no retrievable record is linked); that ruling covers the reach only, and the gaps above
 were recorded by the change's author afterwards and have not been separately accepted by anyone. The
 project owner is also the author of this change, so this is NOT an independent acceptance. A
