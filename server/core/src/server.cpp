@@ -718,6 +718,8 @@ public:
                                                  .rate_per_second = cfg_.principal_rate_limit,
                                                  .burst = 2.0 * cfg_.principal_rate_limit}) {
         // Register metric descriptions
+        metrics_.describe("yuzu_result_set_membership_cache_enabled",
+                          "Whether the result-set store enabled the member cache at startup", "gauge");
         metrics_.describe("yuzu_agents_connected", "Number of currently connected agents", "gauge");
         metrics_.describe("yuzu_server_software_lifecycle_store_read_degrade_total",
                           "Software lifecycle store reads that could not be answered, by reason "
