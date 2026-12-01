@@ -350,7 +350,7 @@ std::string label_of(const fs::path& p) {
 
 } // namespace
 
-TEST_CASE("file_search plugin: exactly one action, `search`, with the declared legs",
+TEST_CASE("file_search plugin: exactly two actions, `search` and `package_files`, with the declared legs",
           "[file_search][file_search_dispatcher][descriptors]") {
     auto plugin = load_plugin();
     if (!plugin) {
@@ -363,11 +363,12 @@ TEST_CASE("file_search plugin: exactly one action, `search`, with the declared l
     std::vector<std::string> actions;
     for (const char* const* a = plugin->descriptor->actions; a && *a; ++a)
         actions.emplace_back(*a);
-    REQUIRE(actions.size() == 1);
+    REQUIRE(actions.size() == 2);
     CHECK(actions[0] == "search");
+    CHECK(actions[1] == "package_files");
 
     REQUIRE(plugin->descriptor->action_descriptors != nullptr);
-    REQUIRE(plugin->descriptor->action_descriptor_count == 1);
+    REQUIRE(plugin->descriptor->action_descriptor_count == 2);
     const auto& d = plugin->descriptor->action_descriptors[0];
     CHECK(std::string_view{d.action} == "search");
     CHECK(d.linux_leg.support == YUZU_SUPPORT_CONSTRAINED);
@@ -376,6 +377,15 @@ TEST_CASE("file_search plugin: exactly one action, `search`, with the declared l
     CHECK(d.macos_leg.rung == 1);
     CHECK(d.windows_leg.support == YUZU_SUPPORT_CONSTRAINED);
     CHECK(d.windows_leg.rung == 1);
+
+    const auto& p = plugin->descriptor->action_descriptors[1];
+    CHECK(std::string_view{p.action} == "package_files");
+    CHECK(p.linux_leg.support == YUZU_SUPPORT_CONSTRAINED);
+    CHECK(p.linux_leg.rung == 1);
+    CHECK(p.macos_leg.support == YUZU_SUPPORT_PLANNED);
+    CHECK(p.macos_leg.rung == 1);
+    CHECK(p.windows_leg.support == YUZU_SUPPORT_PLANNED);
+    CHECK(p.windows_leg.rung == 1);
 }
 
 TEST_CASE("file_search plugin: an unknown action is refused with one non-status line",
