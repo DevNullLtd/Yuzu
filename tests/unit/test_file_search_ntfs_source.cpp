@@ -6,6 +6,8 @@
  * MUTATION NOTES (each case FAILS if the named production rule is removed):
  *  - resume: a position that moves past an unfinished record, or one that is not later than the last, fails
  *    the budget-cut cases (their union is compared with an uncut run, duplicates included).
+ *  - whole or none: counting a cut file's names before the cut (committing them, or ending the slice
+ *    without discarding them) fails the budget-cut cases (a name repeats across the two slices).
  *  - names: emitting only the matched leaf fails the alias case; re-asking from the start of a batch, or not
  *    re-asking at all, fails the partial-answer case.
  *  - never by id: passing a recall or offline record to the names read fails that case.
@@ -89,6 +91,7 @@ struct Fake {
     std::vector<ci::DirEntry> entries;
     std::vector<std::uint64_t> devs;
     int paces{0};
+    int discards{0}; // files the slice dropped uncounted
 
     void page(std::uint64_t start, std::uint64_t next, std::vector<UsnRecord> records) {
         win::UsnEnumPage p;
@@ -146,8 +149,12 @@ struct Fake {
         entries.clear();
         devs.clear();
         paces = 0;
+        discards = 0;
         const NtfsOps real = ops();
-        std::size_t rows = 0;
+        std::size_t rows = 0; // counted
+        Strs made;            // made, not yet counted
+        std::vector<ci::DirEntry> made_entries;
+        std::vector<std::uint64_t> made_devs;
         const NtfsConsider consider = [this](std::string_view name, bool is_dir) {
             if (is_dir && !directories)
                 return fsr::Match::no;
@@ -155,15 +162,33 @@ struct Fake {
                 return fsr::Match::not_evaluated;
             return name.ends_with(".hit") ? fsr::Match::yes : fsr::Match::no;
         };
-        const NtfsEmit emit = [this, &rows](const std::string& dir, const ci::DirEntry& e, std::uint64_t dev) {
-            if (rows >= room_rows)
-                return Emitted::no_room;
-            ++rows;
-            emitted.push_back(dir + "/" + e.name);
-            entries.push_back(e);
-            devs.push_back(dev);
-            return Emitted::row;
+        const auto drop = [&] {
+            made.clear();
+            made_entries.clear();
+            made_devs.clear();
         };
+        const NtfsEmit emit{
+            [&](const std::string& dir, const ci::DirEntry& e, std::uint64_t dev) {
+                if (rows + made.size() >= room_rows)
+                    return Emitted::no_room;
+                made.push_back(dir + "/" + e.name);
+                made_entries.push_back(e);
+                made_devs.push_back(dev);
+                return Emitted::row;
+            },
+            [&] {
+                const std::size_t n = made.size();
+                rows += n;
+                emitted.insert(emitted.end(), made.begin(), made.end());
+                entries.insert(entries.end(), made_entries.begin(), made_entries.end());
+                devs.insert(devs.end(), made_devs.begin(), made_devs.end());
+                drop();
+                return n;
+            },
+            [&] {
+                ++discards;
+                drop();
+            }};
         const std::function<bool()> full = [this] { return full_hook && full_hook(); };
         const std::function<void()> pace = [this] { ++paces; };
         const std::function<yuzu::shared::file_search::Clock::time_point()> now = [this] { return clock; };
@@ -619,21 +644,28 @@ TEST_CASE("file_search ntfs source: low record numbers are passed over, an unnam
     CHECK(r.walk.stats.entries == 7); // the two low records are not entries of the search
 }
 
-TEST_CASE("file_search ntfs source: a file the budget cuts is emitted again whole, and one no slice holds names the rest",
+TEST_CASE("file_search ntfs source: a slice that holds rows emits a file whole or not at all, so no name repeats; "
+          "one no slice holds names the rest",
           "[file_search][file_search_ntfs]") {
     Fake f;
     f.page(0, 100, {rec(20, u"a.hit"), rec(21, u"many.hit"), rec(22, u"z.hit")});
     f.names_of[21] = links({u"\\m1.hit", u"\\m2.hit", u"\\m3.hit"});
     f.room_rows = 3; // the slice's byte budget: three rows
     NtfsEnumResult r = f.slice();
-    CHECK(f.emitted == Strs{"/C:/a.hit", "/C:/m1.hit", "/C:/m2.hit"});
+    CHECK(f.emitted == Strs{"/C:/a.hit"}); // none of the cut file's names
+    CHECK(f.discards == 1);
     CHECK(r.walk.stop == ci::Stop::section_rows);
     CHECK(r.walk.position == at_position(0, 20)); // before the cut file, which was not finished
+    CHECK(r.walk.rows == 1);
     CHECK(r.walk.gaps.empty());
+    CHECK(r.walk.gaps_dropped == 0);
     // the next slice starts at that file with an empty budget and holds all of it
     r = f.slice(r.walk.position);
     CHECK(f.emitted == Strs{"/C:/m1.hit", "/C:/m2.hit", "/C:/m3.hit"});
+    CHECK(f.discards == 1); // z.hit does not fit what is left
     CHECK(r.walk.position == at_position(0, 21));
+    // every slice of the search together names each file once, in order
+    CHECK(f.run_to_end() == Strs{"/C:/a.hit", "/C:/m1.hit", "/C:/m2.hit", "/C:/m3.hit", "/C:/z.hit"});
 
     f.room_rows = 2; // no slice holds it: what fits is emitted, the rest are gaps, and the search goes on
     r = f.slice(at_position(0, 20));
@@ -649,6 +681,28 @@ TEST_CASE("file_search ntfs source: a file the budget cuts is emitted again whol
     CHECK(f.emitted == Strs{"/C:/m1.hit"});
     CHECK(r.walk.gaps.size() == 2);
     CHECK(r.walk.position == at_position(0, 21));
+}
+
+TEST_CASE("file_search ntfs source: a file the row cap would cut is dropped whole, with its gaps and counts",
+          "[file_search][file_search_ntfs]") {
+    Fake f;
+    f.page(0, 100, {rec(20, u"a.hit"), rec(21, u"many.hit"), rec(22, u"z.hit")});
+    // two names it can hold, then one it cannot, then a bad one: nothing of it is counted by the slice that cuts it
+    f.names_of[21] = links({u"\\m1.hit", u"\\m2.hit", u"\\m3.hit", u"no-leading-slash"});
+    f.limits.max_rows = 3;
+    NtfsEnumResult r = f.slice();
+    CHECK(f.emitted == Strs{"/C:/a.hit"});
+    CHECK(f.discards == 1);
+    CHECK(r.walk.stop == ci::Stop::section_rows);
+    CHECK(r.walk.position == at_position(0, 20));
+    CHECK(r.walk.gaps.empty());
+    CHECK(r.walk.gaps_dropped == 0);
+    CHECK(r.walk.stats.entries == 1);
+    // the cap that cut it holds it from an empty slice, and the bad name is counted once, there
+    r = f.slice(r.walk.position);
+    CHECK(f.emitted == Strs{"/C:/m1.hit", "/C:/m2.hit", "/C:/m3.hit"});
+    CHECK(r.walk.gaps_dropped == 1);
+    CHECK(f.run_to_end() == Strs{"/C:/a.hit", "/C:/m1.hit", "/C:/m2.hit", "/C:/m3.hit", "/C:/z.hit"});
 }
 
 TEST_CASE("file_search ntfs source: the position codec round-trips and orders by bytes as the numbers order",

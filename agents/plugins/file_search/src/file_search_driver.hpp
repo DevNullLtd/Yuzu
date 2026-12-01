@@ -331,10 +331,14 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
         // applied here, once per folder per slice. Each such label is the unit's mount point plus the resolved
         // path, so what lies below the volume is what follows the mount point.
         const bool from_records = in.unit.source == UnitSource::ntfs_enum;
+        // The gaps counting a name made but not yet counted adds, in order; see `make_name` below.
+        std::vector<std::function<void()>> effects;
         std::set<std::string> refused_folders;
         const auto refuse_folder = [&](std::string folder, fsr::GapCause cause) {
-            if (refused_folders.insert(folder).second)
-                add_gap(std::move(folder), cause);
+            effects.push_back([&, folder = std::move(folder), cause] {
+                if (refused_folders.insert(folder).second)
+                    add_gap(folder, cause);
+            });
             return Emitted::none;
         };
         // The folder the walk's dataless gap would name: the first one on the way to `dir` that the leg refuses to
@@ -351,8 +355,35 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
             return dir;
         };
 
-        // One matched name to its rows, the one code both sources use.
-        const NtfsEmit emit = [&](const std::string& dir, const ci::DirEntry& e, std::uint64_t dir_dev) {
+        // One matched name to its rows, the one code both sources use, in the two steps NtfsEmit names so that a
+        // file's names are counted all or none. `make_name` reads the name's facts and builds its rows and counts
+        // nothing: what counting it does (the folder's tally, a gap) waits in `made_per_dir` and `effects`, and its
+        // rows and bytes in `made_*`, where later names of the same file see them. `commit_names` counts
+        // everything made, in order; `discard_names` drops it.
+        std::vector<std::string> made_rows; // the match and extents rows of the names made
+        std::size_t made_bytes = 0;
+        std::size_t made_lines = 0;
+        std::size_t made_names = 0;                                 // the names that made rows
+        std::unordered_map<std::string, std::size_t> made_per_dir; // matches made per folder, not yet in per_dir
+        const auto discard_names = [&] {
+            effects.clear();
+            made_rows.clear();
+            made_per_dir.clear();
+            made_bytes = made_lines = made_names = 0;
+        };
+        const auto commit_names = [&] {
+            for (const auto& [dir, n] : made_per_dir)
+                per_dir[dir].matches += n;
+            for (const auto& effect : effects)
+                effect();
+            for (std::string& row : made_rows)
+                out.rows.push_back(std::move(row));
+            budget.add(made_bytes, made_lines);
+            const std::size_t rows = made_names;
+            discard_names();
+            return rows;
+        };
+        const auto make_name = [&](const std::string& dir, const ci::DirEntry& e, std::uint64_t dir_dev) {
             const bool is_dir = e.type == Type::dir;
             // The walk never enters a folder deeper than a Position names, and the leg cannot hop that far.
             if (from_records && static_cast<std::size_t>(std::count(
@@ -360,15 +391,17 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
                                     '/')) > fsr::kMaxPositionDepth)
                 return refuse_folder(dir, fsr::GapCause::depth);
             const std::string full = ci::walk_detail::join(dir, e.name);
-            DirTally& tally = per_dir[dir];
-            if (tally.matches >= kMaxMatchesPerDirectory) {
-                if (!tally.capped) {
-                    tally.capped = true;
-                    add_gap(dir, fsr::GapCause::match_cap);
-                }
+            if (per_dir[dir].matches + made_per_dir[dir] >= kMaxMatchesPerDirectory) {
+                effects.push_back([&, dir] {
+                    DirTally& tally = per_dir[dir];
+                    if (!tally.capped) {
+                        tally.capped = true;
+                        add_gap(dir, fsr::GapCause::match_cap);
+                    }
+                });
                 return Emitted::none;
             }
-            ++tally.matches;
+            ++made_per_dir[dir];
 
             MatchInfo m;
             m.path = full;
@@ -394,19 +427,24 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
             }
             std::string row = format_match_row(m);
             if (row.size() > kMaxMatchRowBytes || extents_row.size() > kMaxMatchRowBytes) {
-                add_gap(full, fsr::GapCause::name_too_long); // cannot be reported within the row bound
+                // cannot be reported within the row bound
+                effects.push_back([&, full] { add_gap(full, fsr::GapCause::name_too_long); });
                 return Emitted::none;
             }
             const std::size_t bytes = row.size() + 1 + (extents_row.empty() ? 0 : extents_row.size() + 1);
             const std::size_t lines = extents_row.empty() ? 1 : 2;
-            if (!budget.fits(bytes, lines)) // only the NTFS source gets here: the walk stops on rows_full first
+            // only the NTFS source gets here: the walk stops on rows_full first
+            if (!budget.fits(made_bytes + bytes, made_lines + lines))
                 return Emitted::no_room;
-            budget.add(bytes, lines);
-            out.rows.push_back(std::move(row));
+            made_bytes += bytes;
+            made_lines += lines;
+            ++made_names;
+            made_rows.push_back(std::move(row));
             if (!extents_row.empty())
-                out.rows.push_back(std::move(extents_row));
+                made_rows.push_back(std::move(extents_row));
             return Emitted::row;
         };
+        const NtfsEmit emit{make_name, commit_names, discard_names};
 
         const ci::OrderedVisit visit = [&](const std::string& dir, const ci::DirEntry& e, std::uint64_t dir_dev) {
             gov.pace();
@@ -420,7 +458,8 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
             case fsr::Match::yes:
                 break;
             }
-            return emit(dir, e, dir_dev) == Emitted::row;
+            emit.make(dir, e, dir_dev); // one name at a time: counted at once
+            return emit.commit() != 0;
         };
         // Full once one more match with its extents might not fit the budget: the walker's second row cap,
         // so the slice ends BEFORE a row would overflow and never drops one. Also true on a stop request, once

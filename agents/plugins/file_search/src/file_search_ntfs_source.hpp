@@ -23,10 +23,13 @@
  * matched.
  *
  * BUDGETS are walk_ordered's: entries (records finished here), rows, the byte budget and cancel hook
- * (`rows_full`, `Emitted::no_room`) and the deadline, asked before every record. A file whose names do not
- * all fit what is left of the slice's budget is left unfinished and emitted again, whole, by the next slice
- * (so a name of it can be reported twice, never missed); one that does not fit a slice that held no row
- * before it emits what fits and names the rest as name_too_long gaps.
+ * (`rows_full`, `Emitted::no_room`) and the deadline, asked before every record. A file's names are counted
+ * all or none: each is made first (`NtfsEmit::make`, which counts nothing) and they are counted together
+ * (`commit`). On a slice that already holds a row, a file whose names do not all fit what is left of the
+ * budget is dropped whole (`discard`) and the slice ends before it, at the last finished record, so the next
+ * slice emits it from its first name and no name is reported twice. On a slice that holds no row yet, what
+ * fits is emitted and the rest are named as name_too_long gaps: a file larger than a whole slice must still
+ * move the search on.
  *
  * THE POSITION. No new cursor grammar: Position{root_dev = the volume serial, no dirs, after = the 16 hex
  * digits of the page's start FRN then the 16 of the last finished record number}. Fixed width, so the byte
@@ -91,14 +94,22 @@ struct NtfsEnumResult {
     std::optional<SourceEnd> end;
 };
 
-/// What emitting one name came to. no_room: the slice's byte budget cannot take it and nothing was added.
+/// What making one name came to. row: its rows are made. none: it adds no row (a gap, or a cap). no_room: the
+/// slice's byte budget cannot take it on top of what is already made, and nothing was made.
 enum class Emitted { row, none, no_room };
 
 /// Kind and pattern, judged on a name alone.
 using NtfsConsider = std::function<fsr::Match(std::string_view name, bool is_dir)>;
-/// One name of a match: `dir` is its folder's label, `dir_dev` the volume serial.
-using NtfsEmit =
-    std::function<Emitted(const std::string& dir, const ci::DirEntry& entry, std::uint64_t dir_dev)>;
+
+/// The driver's side of a file's names, in two steps so they are counted all or none. `make` builds one name's
+/// rows (`dir` is its folder's label, `dir_dev` the volume serial) and counts nothing, neither rows, nor a
+/// tally, nor a gap; `commit` counts every name made since the last `commit` or `discard` and returns the rows
+/// that added; `discard` drops them uncounted.
+struct NtfsEmit {
+    std::function<Emitted(const std::string& dir, const ci::DirEntry& entry, std::uint64_t dir_dev)> make;
+    std::function<std::size_t()> commit;
+    std::function<void()> discard;
+};
 
 // ---- the position ----
 
@@ -389,18 +400,21 @@ private:
             out_.end = SourceEnd::read_pending;
     }
 
-    /// Every name of one match. false: the budget cut it, and the next slice emits it again from its first name.
+    /// Every name of one match, counted all or none. false: the slice already holds a row and the budget cannot
+    /// take every name, so none is counted and the slice ends before the file (the next one emits it whole).
     [[nodiscard]] bool file(const yuzu::shared::ntfs::UsnRecord& record, const win::FileNameEntry& answer) {
         if (answer.win_error != 0) {
             ++out_.walk.gaps_dropped;
             return true;
         }
-        const std::size_t rows_before = out_.walk.rows;
+        const bool empty_slice = out_.walk.rows == 0; // nothing counted yet: no way to stop before this file
+        std::size_t made_rows = 0;
+        std::size_t dropped = 0;
         bool full = false;
         for (const std::u16string& path : answer.paths) {
             const auto label = ntfs_path_label(mount_point_, path);
             if (!label) {
-                ++out_.walk.gaps_dropped;
+                ++dropped;
                 continue;
             }
             const auto slash = label->rfind('/');
@@ -411,23 +425,26 @@ private:
             entry.file_id = win_rules::stable_id(true, record.frn_lo, record.frn_hi);
             entry.leg_hint = std::uint64_t{record.attributes} << 32; // the Windows leg's: attributes, then tag 0
             if (!full) {
-                const Emitted made = out_.walk.rows < limits_.max_rows
-                                         ? emit_(label->substr(0, slash), entry, serial_)
+                const Emitted made = out_.walk.rows + made_rows < limits_.max_rows
+                                         ? emit_.make(label->substr(0, slash), entry, serial_)
                                          : Emitted::no_room;
                 if (made == Emitted::row)
-                    ++out_.walk.rows;
+                    ++made_rows;
                 if (made != Emitted::no_room)
                     continue;
-                if (rows_before != 0) {
+                if (!empty_slice) {
+                    emit_.discard();
                     out_.walk.stop = ci::Stop::section_rows;
                     return false;
                 }
                 full = true;
             }
-            add_gap(*label, fsr::GapCause::name_too_long);
+            add_gap(*label, fsr::GapCause::name_too_long); // only a slice with no row gets here
         }
+        out_.walk.rows += emit_.commit();
         if (answer.truncated || answer.paths.empty())
-            ++out_.walk.gaps_dropped;
+            ++dropped;
+        out_.walk.gaps_dropped += dropped;
         return true;
     }
 

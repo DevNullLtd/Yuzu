@@ -2801,7 +2801,7 @@ struct NtfsRig {
     static constexpr std::uint64_t kSerial = 0x342805EA2805ABC4ULL;
     Rig rig;
     std::map<std::uint64_t, yuzu::agent::win::UsnEnumPage> pages;
-    std::map<std::uint64_t, std::u16string> names_of; // by record number
+    std::map<std::uint64_t, std::vector<std::u16string>> names_of; // every name of a record, by record number
     std::function<void(yuzu::agent::win::UsnEnumPage&, std::uint64_t start)> page_hook;
     int reads_bound{0};
 
@@ -2833,7 +2833,7 @@ struct NtfsRig {
                 out.volume_serial = kSerial;
                 out.processed = static_cast<std::uint32_t>(ids.size());
                 for (const auto& id : ids)
-                    out.entries.push_back({.paths = {names_of.at(id.lo & kNtfsRecordNumberMask)}});
+                    out.entries.push_back({.paths = names_of.at(id.lo & kNtfsRecordNumberMask)});
                 return out;
             };
             return ops;
@@ -2846,6 +2846,15 @@ struct NtfsRig {
         rig.mounts.add("/C:", "NTFS", "0:5", "volume-guid", source);
     }
 
+    static std::u16string volume_path(const std::string& path) {
+        std::u16string wide(path.begin(), path.end());
+        std::ranges::replace(wide, u'/', u'\\');
+        return wide;
+    }
+
+    /// Another name (a hard link) of record `number`, below the volume. The names read answers it with the first.
+    void link(std::uint64_t number, const std::string& path) { names_of.at(number).push_back(volume_path(path)); }
+
     /// A record of page `start` (whose next page is `next`) named by `path` below the volume, and the same entry
     /// in the rig's tree, so the leg's facts and a walk both find it.
     void record(std::uint64_t start, std::uint64_t next, std::uint64_t number, const std::string& path,
@@ -2856,9 +2865,7 @@ struct NtfsRig {
         else
             rig.fs.add_file("/C:" + path, "x");
         const std::string leaf = path.substr(path.rfind('/') + 1);
-        std::u16string wide(path.begin(), path.end());
-        std::ranges::replace(wide, u'/', u'\\');
-        names_of[number] = wide;
+        names_of[number] = {volume_path(path)};
         auto& page = pages[start];
         page.status = yuzu::agent::BoundedStatus::Completed;
         page.volume_serial = kSerial;
@@ -2949,6 +2956,67 @@ TEST_CASE("file_search driver: an NTFS search cut by its budgets resumes by curs
         CHECK(row_of(run.slices.front(), "search|").starts_with(by_rows ? "search|ok|budget_rows|"
                                                                         : "search|ok|budget_entries|"));
     }
+}
+
+TEST_CASE("file_search driver: a multi-name file the row cap cuts is dropped whole, with its gaps, and counted by the next slice",
+          "[file_search][file_search_driver][ntfs]") {
+    NtfsRig n;
+    n.record(0, 100, 20, "/open/yuzu-fs-control-a.bin");
+    n.record(0, 100, 21, "/yuzu-fs-control-b1.bin");
+    n.link(21, "/cloud/b2.bin"); // the leg refuses the way to it: a gap and no row
+    n.link(21, "/other/b3.bin");
+    n.link(21, "/other/b4.bin");
+    n.record(0, 100, 22, "/yuzu-fs-control-c.bin");
+    n.rig.facts_override = [](const std::string& dir, const DirEntry&) {
+        FileFacts f;
+        if (under(dir, "/C:/cloud")) {
+            f.extents.state = ExtentsState::unsupported;
+            f.extents.note = win_rules::kNoteDatalessFolder;
+        }
+        return f;
+    };
+    n.rig.b.limits.max_rows = 3; // the file's third row is the fourth of the slice that holds a first file
+    const Run run = search(n.rig, kCtl, "/C:");
+    REQUIRE(run.slices.size() == 3);
+    CHECK(run.last().status == Status::ok);
+    CHECK(row_of(run.slices[0], "search|").starts_with("search|ok|budget_rows|"));
+    // the slice that cuts the file holds none of it: no row, no gap
+    CHECK(found(Run{{run.slices[0]}}) == Strs{"/C:/open/yuzu-fs-control-a.bin"});
+    CHECK(rows_of_kind(Run{{run.slices[0]}}, "gap|").empty());
+    // the next holds all of it, and the gap once
+    CHECK(found(Run{{run.slices[1]}}) ==
+          Strs{"/C:/yuzu-fs-control-b1.bin", "/C:/other/b3.bin", "/C:/other/b4.bin"});
+    CHECK(rows_of_kind(run, "gap|") == Strs{"gap|/C:/cloud|dataless"});
+    CHECK(found(run) == Strs{"/C:/open/yuzu-fs-control-a.bin", "/C:/yuzu-fs-control-b1.bin", "/C:/other/b3.bin",
+                             "/C:/other/b4.bin", "/C:/yuzu-fs-control-c.bin"});
+}
+
+TEST_CASE("file_search driver: a multi-name file the byte budget cuts is counted whole by the next slice, never twice",
+          "[file_search][file_search_driver][ntfs]") {
+    // Two files of 55 names, each name about 46 KB (60 folders of 255 characters, each written as three bytes):
+    // one fits a slice's match budget, both do not.
+    std::string deep;
+    for (int i = 0; i < 60; ++i)
+        deep += "/" + std::string(255, '%');
+    NtfsRig n;
+    Strs want;
+    for (std::uint64_t file = 0; file < 2; ++file) {
+        const std::string tag = std::to_string(file);
+        n.record(0, 100, 20 + file, "/yuzu-fs-control-" + tag + ".bin");
+        want.push_back("/C:/yuzu-fs-control-" + tag + ".bin");
+        for (int i = 1; i < 55; ++i) {
+            const std::string name = deep + "/f" + tag + "-" + std::to_string(i) + ".bin";
+            n.link(20 + file, name);
+            want.push_back("/C:" + name);
+        }
+    }
+    const Run run = search(n.rig, kCtl, "/C:");
+    REQUIRE(run.slices.size() == 2);
+    CHECK(row_of(run.slices[0], "search|").starts_with("search|ok|budget_rows|"));
+    CHECK(found(Run{{run.slices[0]}}).size() == 55); // the first file, and nothing of the second
+    CHECK(found(run) == want);                       // each name once, none missed
+    CHECK(count_rows(run, "gap|") == 0);
+    CHECK(complete(run));
 }
 
 TEST_CASE("file_search driver: a cursor is bound to its source, and stands when the choice comes back",
