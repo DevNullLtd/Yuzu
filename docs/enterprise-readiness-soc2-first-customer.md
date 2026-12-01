@@ -1274,12 +1274,12 @@ change past byte 96 of a scope expression reads `x~->x~`) and a value that itsel
 reads ambiguously; a rename records only the new name, so a name that carried authority (see
 `rename-moves-service-group-authority` in the PR's governance ledger) is not recorded as the old one; a
 delete whose commit is not acknowledged is resolved by asking the database how the transaction ended
-(`aborted` is `store_error`; `committed` with the group read back as gone is recorded as the delete), and
-otherwise (status unavailable or not yet known, or `committed` with the group still there) the failure row is `outcome_unknown` and the operator
+(`aborted` is `store_error`, nothing deleted by this request; `committed` with the group read back as gone is recorded as the delete), and
+otherwise (status unavailable or not yet known, or `committed` with the group still there or unreadable) the failure row is `outcome_unknown` and the operator
 re-checks the group after a short wait (a commit still in progress can land later); when the group
 turns out to be gone after an `outcome_unknown` there are no cascade rows, and who lost access is only
 in the server error log line `management_group.role_cascade_removed: group <id> ... outcome is not
-confirmed`, which names at most 20 grants; the audit store refusing a row part way through a delete leaves the
+confirmed`, which names at most 20 grants; a transaction id reused after a failover that lost WAL could answer `committed` for a different transaction, and only the group-present check guards that (not closed); the audit store refusing a row part way through a delete leaves the
 remaining grants unrecorded in the audit trail (they are written to the server log, at most 20 named
 per delete); a group delete with more than 500 grants records the first 500 and the number of the
 rest, not their identities; the cascade row does not record the principal type; and a delete racing a

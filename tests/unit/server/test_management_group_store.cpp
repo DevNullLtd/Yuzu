@@ -2083,7 +2083,9 @@ TEST_CASE("ManagementGroupStore: an unacknowledged COMMIT is resolved by the tra
         CHECK(res->outcome == Outcome::kUnknown);
         CHECK(store.get_group(gid).has_value());
     }
-    SECTION("pg_xact_status unavailable and the read fails: unknown") {
+    SECTION("pg_xact_status unavailable and the group table is broken: unknown, no read is made") {
+        // kSkip answers unknown before any read, so the broken table is never touched by the
+        // resolution (the hook runs, proving the break happened first).
         const auto gid = dg_group(store, "dg-status-read-fails");
         store.set_commit_fault_for_test(Fault::kRollBackAfterDelete, [&db, &fired] {
             ++fired;
@@ -2293,9 +2295,9 @@ TEST_CASE("ManagementGroupStore: update_group keeps its answers, and a lock set 
     }
 }
 
-// ── round 8: the resolution reads the group even when the status says committed, a broken status
-//    call runs the real failed branch, a throwing hook never escapes, the re-parent's lock does not
-//    stall foreign-key checks, and the update path's own failure cases ──
+// ── round 8: the group is read only after a committed status, a broken status call runs the real
+//    failed branch, a throwing hook never escapes, the re-parent's lock does not stall
+//    foreign-key checks, and the update path's own failure cases ──
 
 TEST_CASE("ManagementGroupStore: a committed status is confirmed by a read of the group, and a "
           "failed or absent status never counts as a delete",
@@ -2328,10 +2330,14 @@ TEST_CASE("ManagementGroupStore: a committed status is confirmed by a read of th
             g.created_by = "tester";
             CHECK(store.create_group(g).has_value());
         });
+        yuzu::test::LogCapture cap(spdlog::level::warn);
         auto res = store.delete_group_recording_grants(gid, 10);
+        cap.stop();
         REQUIRE(res.has_value());
         CHECK(fired == 1);
         CHECK(res->outcome == Outcome::kUnknown);
+        CHECK(cap.text().find("reported committed but the group exists") != std::string::npos);
+        CHECK(cap.text().find("could not be read") == std::string::npos);
     }
     SECTION("status committed but the read fails: unknown") {
         const auto gid = dg_group(store, "dg-c-unreadable");
@@ -2342,9 +2348,14 @@ TEST_CASE("ManagementGroupStore: a committed status is confirmed by a read of th
                                           "RENAME TO mg_renamed")};
             CHECK(d.ok());
         });
+        yuzu::test::LogCapture cap(spdlog::level::warn);
         auto res = store.delete_group_recording_grants(gid, 10);
+        cap.stop();
         REQUIRE(res.has_value());
         CHECK(res->outcome == Outcome::kUnknown);
+        CHECK(cap.text().find("reported committed but the group could not be read") !=
+              std::string::npos);
+        CHECK(cap.text().find("the group exists") == std::string::npos);
     }
     SECTION("the status call is made and FAILS (a refused argument): unknown, the read is moot") {
         // The failed lookup is observable in the log, so a regression that maps kBreak to the

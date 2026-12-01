@@ -2832,9 +2832,9 @@ TEST_CASE("DELETE /management-groups/{id}: an unacknowledged COMMIT that nothing
             ManagementGroupStore::CommitFaultForTest::kReportUnconfirmedAfterCommit, {},
             ManagementGroupStore::XactStatusFaultForTest::kSkip);
     }
-    SECTION("the status is unavailable and the read-back fails too") {
+    SECTION("the status says committed and the read of the group fails") {
         h.mgmt_bundle->set_commit_fault_for_test(
-            ManagementGroupStore::CommitFaultForTest::kRollBackAfterDelete,
+            ManagementGroupStore::CommitFaultForTest::kReportUnconfirmedAfterCommit,
             [&h] {
                 yuzu::server::pg::PgConn conn{PQconnectdb(h.mgmt_bundle.dsn().c_str())};
                 CHECK(PQstatus(conn.get()) == CONNECTION_OK);
@@ -2842,8 +2842,7 @@ TEST_CASE("DELETE /management-groups/{id}: an unacknowledged COMMIT that nothing
                     conn.get(),
                     "ALTER TABLE management_group_store.management_groups RENAME TO mg_renamed")};
                 CHECK(d.ok());
-            },
-            ManagementGroupStore::XactStatusFaultForTest::kSkip);
+            });
     }
 
     yuzu::test::LogCapture cap(spdlog::level::err);

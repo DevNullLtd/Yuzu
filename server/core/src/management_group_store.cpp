@@ -715,6 +715,14 @@ ManagementGroupStore::resolve_unconfirmed_delete(const std::string& id,
     const auto read = get_group_checked(id);
     if (read && !read->has_value())
         return DeleteOutcome::kCommitted;
+    if (read)
+        spdlog::warn("ManagementGroupStore: the transaction for group {} reported committed but "
+                     "the group exists; the unconfirmed delete stays unknown",
+                     ::yuzu::log_id_token(id));
+    else
+        spdlog::warn("ManagementGroupStore: the transaction for group {} reported committed but "
+                     "the group could not be read; the unconfirmed delete stays unknown",
+                     ::yuzu::log_id_token(id));
     return DeleteOutcome::kUnknown;
 }
 
@@ -850,8 +858,10 @@ ManagementGroupStore::delete_group_recording_grants(const std::string& id, std::
     }
     if (committed && fault == CommitFaultForTest::kReportUnconfirmedAfterCommit)
         committed = false; // test-only: the group IS gone; report the acknowledgement as lost
-    if (committed)
+    if (committed) {
+        out.outcome = DeleteOutcome::kCommitted; // explicit: the default is kUnknown
         return out;
+    }
     if (not_found)
         return std::unexpected("group not found");
     if (callback_ok) {

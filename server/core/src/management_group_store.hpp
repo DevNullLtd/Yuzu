@@ -159,10 +159,10 @@ public:
         /// COMMIT was not acknowledged and the database says the transaction ABORTED
         /// (`pg_xact_status`): nothing was deleted, definitively.
         kRolledBack,
-        /// COMMIT was not acknowledged and the transaction status and a read of the group do not
-        /// settle it (the status was unavailable, in progress or NULL; or it was "committed" and
+        /// COMMIT was not acknowledged and the answer does not confirm the delete (the status was
+        /// unavailable, in progress or NULL, with no read of the group; or it was "committed" and
         /// the group is still there or unreadable): the group may be deleted, now or later.
-        /// `grants` and `total` are what the transaction read.
+        /// `grants` and `total` are what the transaction read. Also the default value.
         kUnknown,
     };
 
@@ -176,8 +176,10 @@ public:
         /// the truncation. Counted in the same statement as the rows, so the two agree.
         std::size_t total{0};
         /// How the transaction ended. A caller MUST check it: `grants` and `total` describe a
-        /// delete only for `kCommitted`.
-        DeleteOutcome outcome{DeleteOutcome::kCommitted};
+        /// delete only for `kCommitted`. It defaults to `kUnknown`, so a return path that forgets
+        /// to set it reads as "not confirmed", never as a delete; the acknowledged-COMMIT return
+        /// sets `kCommitted` explicitly.
+        DeleteOutcome outcome{DeleteOutcome::kUnknown};
     };
     /// `delete_group` that also reports the role grants the cascade removes, read in the SAME
     /// transaction as the delete, so the list is the grants of the groups this transaction
@@ -235,8 +237,8 @@ public:
     /// the delete (after the UPDATE, in `update_group`). `kNeverSettle`: report the lock set as
     /// never settling (the delete and the re-parent in `update_group`). `xact_status` changes
     /// the `pg_xact_status` lookup of an unacknowledged delete COMMIT (see
-    /// `XactStatusFaultForTest`; `kSkip` stands in for "in progress" and "too old"), so the group
-    /// read decides. `on_fault`, when set, runs once at the point of the report, BEFORE the
+    /// `XactStatusFaultForTest`; `kSkip` stands in for "in progress" and "too old": the outcome
+    /// is `kUnknown` and the group is not read). `on_fault`, when set, runs once at the point of the report, BEFORE the
     /// outcome is resolved, so a test can break the lookups; only the delete path invokes it.
     /// The settings are atomics and the hook is guarded by a mutex, so a call racing a request is
     /// defined; no production code calls this
