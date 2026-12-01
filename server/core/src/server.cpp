@@ -23913,6 +23913,61 @@ private:
         wf_deps.workflow_run = workflow_run_fn; // same closure MCP execute_workflow gets
         wf_deps.workflow_idempotency_lookup = workflow_idempotency_lookup_fn; // and the same lookup
         wf_deps.authorize_dispatch = authorize_dispatch; // the step-pair dry run (sec-4)
+        // WP06 F4 (#6065 owns the dispatch-identity change and is NOT touched here): a policy
+        // fragment's check/postCheck/fix instruction later runs as the SYSTEM caller, so the
+        // per-action RBAC and ExecuteGate are never consulted at fire time. Authorize the AUTHOR
+        // (fragment create) for each instruction's (plugin, action) NOW, through the SAME
+        // `authorize_dispatch` closure MCP and the workflow execute twins share, as a non-system
+        // caller. A degraded instruction read refuses (503), never admits. An instruction that does
+        // not exist, or has no plugin or action, is a 400. The pair comes back as two fields.
+        // Residual: a principal demoted AFTER authoring keeps the stored fragment live (closing
+        // that needs an author column).
+        const AuthorizeInstructionFn authorize_instruction =
+            [this, authorize_dispatch](const httplib::Request& req,
+                                       const std::string& instruction_id) -> InstructionAuthority {
+            InstructionAuthority out;
+            auto sess = auth_routes_ ? auth_routes_->resolve_session(req) : std::nullopt;
+            if (!sess) {
+                out.status = 401;
+                out.message = "authentication required";
+                return out;
+            }
+            if (!instruction_store_) {
+                out.status = 503;
+                out.message = "instruction store unavailable";
+                return out;
+            }
+            auto def = instruction_store_->get_definition(instruction_id);
+            if (!def) {
+                out.status = 503;
+                out.message = "instruction store degraded — try again";
+                return out;
+            }
+            if (!*def || (*def)->plugin.empty() || (*def)->action.empty()) {
+                out.status = 400;
+                out.message = "unknown instruction (or one with no plugin.action): " +
+                              ::yuzu::log_token(instruction_id);
+                return out;
+            }
+            const auto caller = derive_dispatch_caller(*sess);
+            auto decision = authorize_dispatch(caller, (*def)->plugin, (*def)->action);
+            if (!decision) {
+                const auto text = yuzu::server::describe_dispatch_denial(
+                    decision.error().reason, (*def)->plugin, (*def)->action, decision.error(),
+                    yuzu::server::DenialSurface::kRest);
+                out.status = 403;
+                out.message = "instruction " + ::yuzu::log_token(instruction_id) + " (" +
+                              (*def)->plugin + "." + (*def)->action + "): " + text.message;
+                return out;
+            }
+            out.ok = true;
+            out.status = 200;
+            out.plugin = (*def)->plugin;
+            out.action = (*def)->action;
+            return out;
+        };
+        if (policy_admin_routes_)
+            policy_admin_routes_->set_authorize_instruction_fn(authorize_instruction);
         // The per-step credential liveness check of the v1 execute run: the SAME function MCP's
         // held-open streams re-validate through (tri-state; an engine principal's Active check
         // included), asked authoritatively: the API-token row and an engine principal are read

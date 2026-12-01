@@ -81,6 +81,18 @@ struct PolicyAdminHarness {
 
         routes.register_routes(sink, auth_fn, perm_fn, audit_fn, emit_fn, policy_store,
                                /*policy_evaluator=*/nullptr, &metrics);
+        // WP06 F4: a fragment that names an instruction needs its author authorised for it. The
+        // default admits every instruction as ("test", "pair"), so tests that are not about
+        // authorisation keep storing fragments; the authorisation tests replace it.
+        routes.set_authorize_instruction_fn(
+            [](const httplib::Request&, const std::string&) -> InstructionAuthority {
+                InstructionAuthority a;
+                a.ok = true;
+                a.status = 200;
+                a.plugin = "test";
+                a.action = "pair";
+                return a;
+            });
     }
 };
 
@@ -576,6 +588,29 @@ struct RefusalRoutes {
         auto emit_fn = [](const std::string&, const httplib::Request&, const nlohmann::json&,
                           const nlohmann::json&) {};
         routes.register_routes(sink, auth_fn, perm_fn, audit_fn, emit_fn, &ps, &*evaluator, &metrics);
+        // WP06 F4: these tests are about G01's refusal, not about who is authorised, so the
+        // authoriser here only resolves an id to the pair its definition has today and answers
+        // 400 for an unknown id, like the production closure minus the RBAC dry run.
+        routes.set_authorize_instruction_fn(
+            [this](const httplib::Request&, const std::string& id) -> InstructionAuthority {
+                InstructionAuthority a;
+                auto def = is.get_definition(id);
+                if (!def) {
+                    a.status = 503;
+                    a.message = "instruction store degraded";
+                    return a;
+                }
+                if (!*def) {
+                    a.status = 400;
+                    a.message = "unknown instruction: " + id;
+                    return a;
+                }
+                a.ok = true;
+                a.status = 200;
+                a.plugin = (*def)->plugin;
+                a.action = (*def)->action;
+                return a;
+            });
     }
 
     std::string define(const std::string& id, const std::string& plugin, const std::string& action,
@@ -782,14 +817,18 @@ TEST_CASE("authoring routes refuse a fragment, policy or enable that names a gat
     REQUIRE(frags.has_value());
     CHECK(frags->empty());
 
-    // An allowed instruction and an id that does not exist yet are both accepted.
+    // An allowed instruction is accepted. An id that does not exist is no longer accepted here
+    // (WP06 F4, D5 reverses #8662's "unknown instruction allowed"): the author is authorised for
+    // the pair the id resolves to, and an unknown id has none, so the route answers 400. G01's
+    // advisory check above still treats an unknown id as allowed; the authoriser is what refuses.
     auto ok = r.sink.Post("/api/policy-fragments", fragment_yaml("ok fragment", allowed), "text/plain");
     REQUIRE(ok);
     CHECK(ok->status == 201);
     auto unknown = r.sink.Post("/api/policy-fragments",
                                fragment_yaml("pack fragment", "defined.later"), "text/plain");
     REQUIRE(unknown);
-    CHECK(unknown->status == 201);
+    CHECK(unknown->status == 400);
+    CHECK(unknown->body.find("unknown instruction") != std::string::npos);
 
     // A fragment that reached the store another way (a pack install does not run the check):
     // policy create and enable both refuse it.
@@ -1129,4 +1168,226 @@ TEST_CASE("POST /api/policy-fragments: a fragment that is both refused by G01 an
     auto frags = r.ps.query_fragments();
     REQUIRE(frags.has_value());
     CHECK(frags->empty());
+}
+
+// ── WP06 F4 on G01 (D5, D8): authoring-time authorisation on POST /api/policy-fragments ──────────
+//
+// The route asks the authoriser (server.cpp's closure in production) about EVERY instruction the
+// YAML names, in check, fix, postCheck order, before the fragment is stored, and stores the pairs
+// it was told as the snapshot, two fields each. Unwired is refused. A fragment that names no
+// instruction needs no authoriser. G01's advisory check runs first and is unchanged.
+
+namespace {
+
+const std::string kThreeInstructionFragment = R"(
+apiVersion: yuzu.io/v1alpha1
+kind: PolicyFragment
+displayName: Authorised Fragment
+spec:
+  check:
+    instruction: snap.check
+    compliance: "result.ok == 'yes'"
+  fix:
+    instruction: snap.fix
+  postCheck:
+    instruction: snap.verify
+    compliance: "result.ok == 'yes'"
+)";
+
+InstructionAuthority authority_ok(std::string plugin, std::string action) {
+    InstructionAuthority a;
+    a.ok = true;
+    a.status = 200;
+    a.plugin = std::move(plugin);
+    a.action = std::move(action);
+    return a;
+}
+
+InstructionAuthority authority_refused(int status, std::string message) {
+    InstructionAuthority a;
+    a.ok = false;
+    a.status = status;
+    a.message = std::move(message);
+    return a;
+}
+
+size_t stored_fragment_count(PolicyStore& store) {
+    auto frags = store.query_fragments();
+    REQUIRE(frags.has_value());
+    return frags->size();
+}
+
+bool last_audit_has(const PolicyAdminHarness& h, const std::string& needle) {
+    return !h.audit_calls.empty() &&
+           h.audit_calls.back().detail.find(needle) != std::string::npos;
+}
+
+} // namespace
+
+TEST_CASE("POST /api/policy-fragments (D5): an unknown instruction is refused 400, audited, "
+          "and nothing is stored",
+          "[compliance][admin][pg][authoring][d5]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, policy_admin_store_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    PolicyStore store{pool};
+    REQUIRE(store.is_open());
+    PolicyAdminHarness h{&store};
+    h.routes.set_authorize_instruction_fn(
+        [](const httplib::Request&, const std::string& id) {
+            return authority_refused(400, "unknown instruction (or one with no plugin.action): " + id);
+        });
+
+    auto res = h.sink.Post("/api/policy-fragments", kFragmentYaml, "text/plain");
+    REQUIRE(res);
+    CHECK(res->status == 400);
+    CHECK(res->body.find("unknown instruction") != std::string::npos);
+    REQUIRE(!h.audit_calls.empty());
+    CHECK(h.audit_calls.back().action == "policy_fragment.create");
+    CHECK(h.audit_calls.back().result == "denied");
+    CHECK(last_audit_has(h, "reason=instruction_not_authorized"));
+    CHECK(last_audit_has(h, "role=check"));
+    CHECK(stored_fragment_count(store) == 0);
+}
+
+TEST_CASE("POST /api/policy-fragments (D5): an unwired authoriser refuses 503, never admits",
+          "[compliance][admin][pg][authoring][d5]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, policy_admin_store_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    PolicyStore store{pool};
+    REQUIRE(store.is_open());
+    PolicyAdminHarness h{&store};
+    h.routes.set_authorize_instruction_fn({}); // unwired
+
+    auto res = h.sink.Post("/api/policy-fragments", kFragmentYaml, "text/plain");
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    CHECK(last_audit_has(h, "reason=authorize_unwired"));
+    CHECK(stored_fragment_count(store) == 0);
+}
+
+TEST_CASE("POST /api/policy-fragments (D5): a caller the authoriser refuses is answered with the "
+          "authoriser's status and nothing is stored",
+          "[compliance][admin][pg][authoring][d5]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, policy_admin_store_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    PolicyStore store{pool};
+    REQUIRE(store.is_open());
+    PolicyAdminHarness h{&store};
+    h.routes.set_authorize_instruction_fn([](const httplib::Request&, const std::string&) {
+        return authority_refused(403, "instruction x (p.a): you may not run this");
+    });
+
+    auto res = h.sink.Post("/api/policy-fragments", kFragmentYaml, "text/plain");
+    REQUIRE(res);
+    CHECK(res->status == 403);
+    CHECK(res->body.find("you may not run this") != std::string::npos);
+    CHECK(h.audit_calls.back().result == "denied");
+    CHECK(stored_fragment_count(store) == 0);
+}
+
+TEST_CASE("POST /api/policy-fragments (D8): an answer with no plugin or no action is refused 503",
+          "[compliance][admin][pg][authoring][d8]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, policy_admin_store_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    PolicyStore store{pool};
+    REQUIRE(store.is_open());
+    PolicyAdminHarness h{&store};
+
+    h.routes.set_authorize_instruction_fn([](const httplib::Request&, const std::string&) {
+        return authority_ok("p", ""); // no action
+    });
+    auto no_action = h.sink.Post("/api/policy-fragments", kFragmentYaml, "text/plain");
+    REQUIRE(no_action);
+    CHECK(no_action->status == 503);
+    CHECK(last_audit_has(h, "reason=authorize_no_pair"));
+
+    h.routes.set_authorize_instruction_fn([](const httplib::Request&, const std::string&) {
+        return authority_ok("", "a"); // no plugin
+    });
+    auto no_plugin = h.sink.Post("/api/policy-fragments", kFragmentYaml, "text/plain");
+    REQUIRE(no_plugin);
+    CHECK(no_plugin->status == 503);
+    CHECK(stored_fragment_count(store) == 0);
+}
+
+TEST_CASE("POST /api/policy-fragments (D5, D8): every instruction is asked in check, fix, "
+          "postCheck order and the answers are stored as the snapshot, two fields each",
+          "[compliance][admin][pg][authoring][d5][d8]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, policy_admin_store_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    PolicyStore store{pool};
+    REQUIRE(store.is_open());
+    PolicyAdminHarness h{&store};
+    std::vector<std::string> asked;
+    h.routes.set_authorize_instruction_fn(
+        [&asked](const httplib::Request&, const std::string& id) {
+            asked.push_back(id);
+            if (id == "snap.check")
+                return authority_ok("pc.x", "ac");
+            if (id == "snap.fix")
+                return authority_ok("pf", "af.y");
+            return authority_ok("pv", "av");
+        });
+
+    auto res = h.sink.Post("/api/policy-fragments", kThreeInstructionFragment, "text/plain");
+    REQUIRE(res);
+    REQUIRE(res->status == 201);
+    CHECK(asked == std::vector<std::string>{"snap.check", "snap.fix", "snap.verify"});
+
+    auto frags = store.query_fragments();
+    REQUIRE(frags.has_value());
+    REQUIRE(frags->size() == 1);
+    const auto snapshot = nlohmann::json::parse((*frags)[0].instruction_pairs, nullptr, false);
+    const auto expected = nlohmann::json{
+        {"snap.check", {{"plugin", "pc.x"}, {"action", "ac"}}},
+        {"snap.fix", {{"plugin", "pf"}, {"action", "af.y"}}},
+        {"snap.verify", {{"plugin", "pv"}, {"action", "av"}}}};
+    CHECK(snapshot == expected);
+}
+
+TEST_CASE("POST /api/policy-fragments (D5): the first refused instruction stops the walk and is "
+          "named by its section",
+          "[compliance][admin][pg][authoring][d5]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, policy_admin_store_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    PolicyStore store{pool};
+    REQUIRE(store.is_open());
+    PolicyAdminHarness h{&store};
+    std::vector<std::string> asked;
+    h.routes.set_authorize_instruction_fn(
+        [&asked](const httplib::Request&, const std::string& id) {
+            asked.push_back(id);
+            if (id == "snap.fix")
+                return authority_refused(403, "no");
+            return authority_ok("p", "a");
+        });
+
+    auto res = h.sink.Post("/api/policy-fragments", kThreeInstructionFragment, "text/plain");
+    REQUIRE(res);
+    CHECK(res->status == 403);
+    CHECK(asked == std::vector<std::string>{"snap.check", "snap.fix"}); // never asks postCheck
+    CHECK(last_audit_has(h, "role=fix"));
+    CHECK(stored_fragment_count(store) == 0);
+}
+
+TEST_CASE("POST /api/policy-fragments (D5): a fragment that names no instruction needs no "
+          "authoriser and stores no snapshot",
+          "[compliance][admin][pg][authoring][d5]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, policy_admin_store_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    PolicyStore store{pool};
+    REQUIRE(store.is_open());
+    PolicyAdminHarness h{&store};
+    h.routes.set_authorize_instruction_fn({}); // unwired, and nothing asks it
+
+    auto res = h.sink.Post("/api/policy-fragments",
+                           "apiVersion: yuzu.io/v1alpha1\nkind: PolicyFragment\n"
+                           "displayName: No Instruction\n",
+                           "text/plain");
+    REQUIRE(res);
+    CHECK(res->status == 201);
+    auto frags = store.query_fragments();
+    REQUIRE(frags.has_value());
+    REQUIRE(frags->size() == 1);
+    CHECK((*frags)[0].instruction_pairs.empty());
 }

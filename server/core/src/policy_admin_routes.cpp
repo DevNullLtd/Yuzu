@@ -170,6 +170,42 @@ bool PolicyAdminRoutes::refuse_unusable_instructions(
     return false;
 }
 
+bool PolicyAdminRoutes::authorize_fragment_instructions(const httplib::Request& req,
+                                                        httplib::Response& res,
+                                                        const std::string& yaml_source,
+                                                        std::string& instruction_pairs_out) {
+    const auto refuse = [&](int status, const std::string& message, const std::string& detail_text) {
+        audit_fn_(req, "policy_fragment.create", "denied", "policy_fragment",
+                  PolicyStore::peek_fragment_name(yaml_source), detail_text);
+        res.status = status;
+        res.set_content(detail::a4_error(res, message), "application/json");
+        return false;
+    };
+    const auto named = PolicyStore::peek_fragment_instructions(yaml_source);
+    if (named.empty())
+        return true; // nothing will be dispatched: no authoriser needed, no snapshot to take
+    if (!authorize_instruction_fn_) // unwired = refused, never admitted
+        return refuse(503, "instruction authorization is not available", "reason=authorize_unwired");
+
+    // What was authorised, as two fields per id (D8): an instruction definition can be edited
+    // later, and the evaluator compares the pair it resolves to then with this.
+    nlohmann::json pairs = nlohmann::json::object();
+    for (const auto& n : named) {
+        if (pairs.contains(n.id))
+            continue; // one id named by two sections is authorised once; the first names the role
+        const auto a = authorize_instruction_fn_(req, n.id);
+        if (!a.ok)
+            return refuse(a.status == 0 ? 403 : a.status, a.message,
+                          "reason=instruction_not_authorized role=" + n.role);
+        if (a.plugin.empty() || a.action.empty())
+            return refuse(503, "instruction authorization returned no plugin and action",
+                          "reason=authorize_no_pair role=" + n.role);
+        pairs[n.id] = nlohmann::json{{"plugin", a.plugin}, {"action", a.action}};
+    }
+    instruction_pairs_out = pairs.dump();
+    return true;
+}
+
 void PolicyAdminRoutes::register_routes(HttpRouteSink& sink,
                                         AuthFn auth_fn,
                                         PermFn perm_fn,
@@ -222,9 +258,14 @@ void PolicyAdminRoutes::register_routes(HttpRouteSink& sink,
                                              PolicyStore::peek_fragment_name(yaml_source)))
                 return;
 
-            // WP06 F4, interim: no authorisation snapshot is taken here yet (it arrives with the
-            // authoring-time check); "" stores none. Until then this is today's behaviour.
-            auto result = policy_store_->create_fragment(yaml_source, /*instruction_pairs=*/"");
+            // WP06 F4: the author must be authorised for every instruction the fragment will later
+            // run as the system caller, and what was authorised is stored with it. Runs after the
+            // G01 advisory check above, which is unchanged.
+            std::string instruction_pairs;
+            if (!authorize_fragment_instructions(req, res, yaml_source, instruction_pairs))
+                return;
+
+            auto result = policy_store_->create_fragment(yaml_source, instruction_pairs);
             if (!result) {
                 // #396: store-level kConflictPrefix maps to HTTP 409. Strip
                 // the internal prefix from the operator-facing JSON body
